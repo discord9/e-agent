@@ -2754,6 +2754,34 @@ impl SessionStore {
         Ok(zero_copy_marker(&entries).map(|marker| entries[marker].clone()))
     }
 
+    /// The first `bound` LOGICAL stored entries, read for the public
+    /// provenance probe below. JSONL's file IO runs on a blocking thread so a
+    /// probe from an async caller never blocks the executor.
+    async fn leading_entries(
+        &self,
+        root: &Path,
+        name: &str,
+        bound: usize,
+    ) -> Result<Vec<SessionEntry>> {
+        Ok(match self {
+            SessionStore::Jsonl => {
+                let (root, name) = (root.to_owned(), name.to_owned());
+                tokio::task::spawn_blocking(move || jsonl_first_entries(&root, &name, bound))
+                    .await
+                    .map_err(anyhow::Error::from)??
+            }
+            #[cfg(feature = "greptime")]
+            SessionStore::Greptime { session, .. } => session.load_first(bound).await?,
+            #[cfg(feature = "sqlite")]
+            SessionStore::Sqlite { session, .. } => session
+                .lock()
+                .await
+                .load_first(bound)
+                .await
+                .map_err(anyhow::Error::msg)?,
+        })
+    }
+
     /// Depth limit for a fork ancestry walk. A chain longer than this is
     /// treated as a cycle and fails closed instead of resolving forever.
     const FORK_CHAIN_LIMIT: usize = 32;
@@ -2780,17 +2808,34 @@ impl SessionStore {
         Ok(None)
     }
 
-    /// Public, deliberately cheap probe for the sessions list: does this
-    /// session's stored log BEGIN with its own zero-copy fork marker?
+    /// Public provenance probe for the sessions list: does this session's
+    /// stored log begin with a PINNED zero-copy fork marker?
     ///
     /// A zero-copy fork child physically stores only its own rows, so
     /// [`Self::count_entries`] is not its readable history length. Making that
-    /// count exact would mean scanning/paging the owner's transcript on every
-    /// sidebar poll, so the list only flags the row instead. Bounded on every
-    /// backend: a handful of leading rows, never the transcript.
-    pub async fn has_zero_copy_leading_marker(&self, root: &Path, name: &str) -> Result<bool> {
-        self.has_leading_fork_marker(root, name, Self::FORK_PROBE)
-            .await
+    /// count exact would mean scanning/paging the owner's transcript, so the
+    /// list only flags the row instead — and only when the provenance is
+    /// unambiguous. A pinned marker (`at: None` carrying the owner row's `seq`)
+    /// can only be a zero-copy child, while the pre-`0e32549` copy-based layout
+    /// ALSO begins with its marker (`at: Some(..)`) and stores the prefix right
+    /// after it; content alone cannot separate the two, so a positional marker
+    /// answers `false`. A marker with neither `at` nor `seq` is unusable and
+    /// also answers `false`: the hint is omitted rather than guessed.
+    ///
+    /// Callers run this ONCE per session build/resume, never per poll, and only
+    /// a handful of leading rows are read (JSONL on a blocking thread).
+    pub async fn has_pinned_fork_prefix(&self, root: &Path, name: &str) -> Result<bool> {
+        let entries = self.leading_entries(root, name, Self::FORK_PROBE).await?;
+        Ok(zero_copy_marker(&entries).is_some_and(|marker| {
+            matches!(
+                &entries[marker],
+                SessionEntry::ForkedFrom {
+                    at: None,
+                    seq: Some(_),
+                    ..
+                }
+            )
+        }))
     }
 
     /// How many leading LOGICAL entries the fork-marker probe reads: the

@@ -7683,6 +7683,54 @@ async function main(){
         "archHidden=" + (gxArchRow3 && gxBox(gxArchRow3).hidden)
         + " orphHidden=" + gxBox(gxRow("未关联")).hidden);
     // =====================================================================
+    // 含继承 fork 行的计数提示：可见文字（不能只在 tooltip 里）+
+    // 轮询/详情合并不能保留缓存里的 true（后端只在 true 时上线该字段，
+    // false 省略，Object.assign 会让旧 true 盖过「本轮没带」的行）。
+    // =====================================================================
+    sessionsData = [
+      { id: "ih1", status: "Idle", title: "IH 普通会话", created_at: "2024-01-01T00:00:00Z", entry_count: 7, busy: false, active: true },
+      { id: "ih-fork", status: "Idle", title: "IH fork 子会话", created_at: "2024-01-02T00:00:00Z", entry_count: 2, busy: false, active: true, inherited_history: true },
+    ];
+    sessionsDataB = [];
+    state.workspaceLists = {};
+    state.workspaceErrors = {};
+    state.sidebar.expanded = new Set();
+    await pollAllWorkspaces();
+    await flush();
+    await flush();
+    renderSidebarTree(true);
+    const ihRows = [...elsById["sidebarTree"].querySelectorAll(".tree-row")];
+    const ihRow = (t) => ihRows.find((r) => (r.textContent || "").includes(t));
+    const ihForkRow = ihRow("IH fork 子会话");
+    const ihPlainRow = ihRow("IH 普通会话");
+    const ihCount = ihForkRow && ihForkRow.querySelector(".tree-count");
+    chk("inherited hint: fork 行把计数渲染成可见文字",
+        !!ihCount && ihCount.textContent === "2 条自有 · 含继承",
+        "text=" + (ihCount && ihCount.textContent));
+    chk("inherited hint: 可见计数的 tooltip 说明不含继承行",
+        !!ihCount && (ihCount.title || "").includes("继承的历史不计入"),
+        "title=" + (ihCount && ihCount.title));
+    chk("inherited hint: 行 tooltip 同样带提示",
+        !!ihForkRow && (ihForkRow.title || "").includes("2 条自有 · 含继承"),
+        "rowTitle=" + (ihForkRow && ihForkRow.title));
+    chk("inherited hint: 普通会话不渲染计数行、仍是 hover 里的 N 条",
+        !!ihPlainRow && !ihPlainRow.querySelector(".tree-count")
+        && (ihPlainRow.title || "").includes("7 条"),
+        "rowTitle=" + (ihPlainRow && ihPlainRow.title));
+    // 合并：本轮行省略 inherited_history（= false）→ 缓存里的 true 必须清掉。
+    const ihMerged = mergePolledSessions(
+      [{ id: "ih-fork", entry_count: 2, inherited_history: true }],
+      [{ id: "ih-fork", entry_count: 3 }]);
+    chk("inherited hint: 合并时缺省字段清除缓存的 true",
+        ihMerged.length === 1 && ihMerged[0].inherited_history === false
+        && ihMerged[0].entry_count === 3, JSON.stringify(ihMerged));
+    const ihKeep = mergePolledSessions(
+      [{ id: "ih-fork", entry_count: 2 }],
+      [{ id: "ih-fork", entry_count: 3, inherited_history: true }]);
+    chk("inherited hint: 合并保留本轮携带的 true",
+        ihKeep.length === 1 && ihKeep[0].inherited_history === true, JSON.stringify(ihKeep));
+
+    // =====================================================================
     // perf 修复回归：聚合轮询整轮一次渲染 + 签名去重 + setTimeout 链防重入
     // + 聊天视图停轮询 + 侧边栏 hidden 跳过树渲染 + 任务面板签名去重
     // + 500ms output 轮询防重入

@@ -229,7 +229,13 @@ function pollWorkspaceSessions(ws) {
    a detail row. A snapshot row absent from both sets is no longer current. */
 function mergePolledSessions(detailRows, windowRows) {
   const byId = new Map((detailRows || []).map((s) => [s.id, s]));
-  for (const s of windowRows) byId.set(s.id, Object.assign({}, byId.get(s.id) || {}, s));
+  for (const s of windowRows) {
+    // inherited_history 只在 true 时上线（false 被省略）：显式取本轮的值，
+    // 否则 Object.assign 会让缓存里的 true 盖过「本轮没带这个标志」的旧行，
+    // 已恢复为普通/子会话的行会一直显示「含继承」。
+    byId.set(s.id, Object.assign({}, byId.get(s.id) || {}, s,
+      { inherited_history: s.inherited_history === true }));
+  }
   return Array.from(byId.values());
 }
 
@@ -2962,6 +2968,13 @@ function buildTreeRoot(s, kids, wsId) {
     const activity = el("div", "tree-activity", activityShort);
     activity.title = String(summary.full || activityShort);   // 完整 30 字摘要留给 hover
     main.append(activity);
+  }
+  // 含继承的 fork 行：计数作为可见文字（不只在 tooltip 里），tooltip 保留更长
+  // 的解释。普通行不受影响（仍是 hover 里的「N 条」）。
+  if (inherited) {
+    const countEl = el("div", "tree-count", countHint);
+    countEl.title = countTitle;
+    main.append(countEl);
   }
   row.append(toggle, dot, main);
   if (statusBadge) row.append(statusBadge);

@@ -500,6 +500,13 @@ pub struct LiveSession {
     model_name: Mutex<String>,
     pub role_name: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// Whether this session's own store begins with a PINNED zero-copy fork
+    /// marker, i.e. its readable transcript continues into the owner's rows
+    /// that `entry_count` cannot count. Probed ONCE at build/resume (a bounded
+    /// leading-marker read) and cached here: `list_sessions` polls this field,
+    /// never the store — SQL backends would otherwise group keys and fetch
+    /// versions on every sidebar tick.
+    pub inherited_history: bool,
 }
 
 impl LiveSession {
@@ -724,16 +731,6 @@ async fn session_meta(id: &str, session: &LiveSession, root: &std::path::Path) -
         .await
         .map(|count| count.max(0) as usize)
         .unwrap_or(0);
-    // A zero-copy fork child's `entry_count` covers only the rows IT stores;
-    // its inherited prefix lives in the owner's transcript. Flag the row so
-    // the sidebar can say so instead of showing a misleading total — the
-    // probe below reads a few leading rows and never the inherited history
-    // (an exact total would mean scanning/paging the owner on every poll).
-    let inherited_history = session
-        .store
-        .has_zero_copy_leading_marker(root, id)
-        .await
-        .unwrap_or(false);
     SessionMeta {
         id: id.to_owned(),
         model: session.model_name(),
@@ -760,8 +757,22 @@ async fn session_meta(id: &str, session: &LiveSession, root: &std::path::Path) -
         // The label lives in running_tasks; `list_sessions` fills it for
         // subagent items after the merge.
         label: None,
-        inherited_history,
+        // Cached at build/resume: a zero-copy fork child's `entry_count`
+        // covers only the rows IT stores, so the row says so instead of
+        // showing a misleading total. Never probed here — the list polls.
+        inherited_history: session.inherited_history,
     }
+}
+
+/// The row's inherited-history hint, computed ONCE when a session is built or
+/// resumed: a bounded leading-marker probe (see
+/// [`SessionStore::has_pinned_fork_prefix`]). Never call this from a list/poll
+/// path — the SQL backends would re-group keys and fetch versions every tick.
+async fn inherited_history_for(store: &SessionStore, root: &std::path::Path, id: &str) -> bool {
+    store
+        .has_pinned_fork_prefix(root, id)
+        .await
+        .unwrap_or(false)
 }
 
 fn error(status: StatusCode, message: impl Into<String>) -> (StatusCode, String) {
@@ -920,6 +931,16 @@ fn merge_session_metas(
         }
     }
     let mut metas: Vec<SessionMeta> = by_id.into_values().collect();
+    // Subagent rows never show the inherited-history hint: a forked child that
+    // was resumed AS a subagent still physically begins with its marker, but
+    // the hint is a main-session reading aid (and a parent link is only known
+    // after this merge backfills it from the historical snapshot). One rule,
+    // applied after the backfill, covers live and historical rows alike.
+    for meta in &mut metas {
+        if meta.parent_session_id.is_some() {
+            meta.inherited_history = false;
+        }
+    }
     // Backend sort (the frontend renders the array order as-is): pinned
     // sessions first (`pinned = Some(true)`), then unarchived sessions
     // before archived ones (`archived = Some(true)` sorts last), then
@@ -1557,6 +1578,7 @@ async fn create_session(
     // the same permit.
     let root = state.factory.root();
     let built = build_session(&state.factory, &id).await?;
+    let inherited_history = inherited_history_for(&built.store, root, &id).await;
     let initial_prompt = body.initial_prompt.filter(|p| !p.trim().is_empty());
     let session = Arc::new(LiveSession {
         handle: built.handle,
@@ -1571,6 +1593,7 @@ async fn create_session(
         role_name: built.role_name,
         created_at: chrono::Utc::now(),
         local_permit: Some(built.local_permit),
+        inherited_history,
     });
     state.registry.insert(id.clone(), session.clone());
     // 桌宠总结：每个 turn（Busy→Idle）结束时后台生成一句话中文总结并缓存。
@@ -2952,6 +2975,8 @@ async fn session_fork(
         })?;
     let new_id = built.session.clone();
     debug_assert_eq!(new_id, target_id);
+    let inherited_history =
+        inherited_history_for(&built.store, state.factory.root(), &new_id).await;
     let session = Arc::new(LiveSession {
         handle: built.handle,
         task: built.runner.start(None),
@@ -2962,6 +2987,7 @@ async fn session_fork(
         role_name: built.role_name,
         created_at: chrono::Utc::now(),
         local_permit: Some(built.local_permit),
+        inherited_history,
     });
     state.registry.insert(new_id.clone(), session);
     Ok((
@@ -6078,6 +6104,7 @@ model = "deepseek-chat"
                 role_name: None,
                 created_at: chrono::Utc::now(),
                 local_permit: None,
+                inherited_history: false,
             }),
         );
         let app = router(state.clone());
@@ -6318,6 +6345,7 @@ model = "deepseek-chat"
                 role_name: None,
                 created_at: chrono::Utc::now(),
                 local_permit: None,
+                inherited_history: false,
             }),
         );
         let app = router(state.clone());
@@ -6459,6 +6487,7 @@ model = "deepseek-chat"
                 role_name: None,
                 created_at: chrono::Utc::now(),
                 local_permit: None,
+                inherited_history: false,
             }),
         );
         let app = router(state.clone());
@@ -6788,9 +6817,27 @@ model = "deepseek-chat"
         (id.to_owned(), live_session_with_handle(handle))
     }
 
+    /// A live session carrying the cached inherited-history hint. Production
+    /// probes the store ONCE at build/resume; tests set the cached value
+    /// directly so `session_meta`/`list_sessions` are tested without a probe.
+    fn live_session_with_hint(id: &str, inherited_history: bool) -> (String, Arc<LiveSession>) {
+        let (handle, _emitter, _commands) = crate::runner::session_test_channel();
+        (
+            id.to_owned(),
+            live_session_with_handle_hint(handle, inherited_history),
+        )
+    }
+
     /// A `LiveSession` sharing the given test handle (the caller keeps the
     /// emitter so it can push events into the broadcast channel).
     fn live_session_with_handle(handle: crate::runner::SessionHandle) -> Arc<LiveSession> {
+        live_session_with_handle_hint(handle, false)
+    }
+
+    fn live_session_with_handle_hint(
+        handle: crate::runner::SessionHandle,
+        inherited_history: bool,
+    ) -> Arc<LiveSession> {
         let workspace = crate::workspace::Workspace::new(std::env::temp_dir()).unwrap();
         let (_tools, background) = crate::tools::builtins(workspace, None, false, None);
         Arc::new(LiveSession {
@@ -6803,6 +6850,7 @@ model = "deepseek-chat"
             role_name: None,
             created_at: chrono::Utc::now(),
             local_permit: None,
+            inherited_history,
         })
     }
 
@@ -6836,6 +6884,7 @@ model = "deepseek-chat"
                 role_name: None,
                 created_at: chrono::Utc::now(),
                 local_permit: None,
+                inherited_history: false,
             }),
             rx,
         )
@@ -7465,9 +7514,13 @@ model = "deepseek-chat"
     /// physically stores only its own rows, so `entry_count` is 1 even though
     /// its readable transcript is much longer. The row is FLAGGED instead
     /// (`inherited_history`) — no inherited-count field, no faked total, no
-    /// per-poll history scan — and the flag comes from the same bounded
-    /// leading-marker probe. An ordinary session, and every historical row,
-    /// keeps the pre-existing "N 条" wire shape (the key is simply absent).
+    /// per-poll history scan — and the flag comes from a bounded leading-marker
+    /// probe run ONCE at build/resume, cached on the live session.
+    ///
+    /// Only unambiguous provenance earns the flag: a PINNED marker (`at: None`
+    /// + `seq`). A legacy copy-based layout also BEGINS with its marker, so
+    /// `at: Some(..)` (including `at: 0`) and an unusable marker with neither
+    /// field answer `false` — the hint is omitted rather than guessed.
     #[tokio::test]
     async fn fork_child_row_flags_inherited_history_without_faking_the_count() {
         use crate::session::Session;
@@ -7485,40 +7538,68 @@ model = "deepseek-chat"
             ],
         )
         .unwrap();
+        let marker = |at: Option<usize>, seq: Option<i64>| {
+            [SessionEntry::ForkedFrom {
+                source: owner.into(),
+                at,
+                event_time: None,
+                seq,
+            }]
+        };
         // Zero-copy child: ONE marker row pinning the owner's last row.
         let child = "inherited-fork";
+        Session::append(&root, child, &marker(None, Some(3))).unwrap();
+        // Legacy copy-based layouts: the marker leads there too, but their rows
+        // after it are COPIES, so the count is not misleading.
+        let legacy = "inherited-legacy-copy";
         Session::append(
             &root,
-            child,
-            &[SessionEntry::ForkedFrom {
-                source: owner.into(),
-                at: None,
-                event_time: None,
-                seq: Some(3),
-            }],
+            legacy,
+            &[
+                marker(Some(2), None)[0].clone(),
+                user_message("q0"),
+                assistant_message("a0"),
+            ],
         )
         .unwrap();
+        let at_zero = "inherited-legacy-at0";
+        Session::append(&root, at_zero, &marker(Some(0), None)).unwrap();
+        // Unusable marker (neither `at` nor `seq`): provenance is unknown.
+        let unusable = "inherited-unusable";
+        Session::append(&root, unusable, &marker(None, None)).unwrap();
         // An ordinary session with the same own-row count.
         let ordinary = "inherited-ordinary";
         Session::append(&root, ordinary, &[user_message("q0")]).unwrap();
 
         // The readable transcript really is longer than what the child stores.
-        let resolved = SessionStore::Jsonl
-            .load_fork_located(&root, child)
-            .await
-            .unwrap();
+        let store = SessionStore::Jsonl;
+        let resolved = store.load_fork_located(&root, child).await.unwrap();
         assert_eq!(resolved.inherited, 4);
         assert_eq!(resolved.entries.len(), 5);
 
-        let (_, child_session) = live_session(child);
-        let (_, ordinary_session) = live_session(ordinary);
+        // The ONE build-time probe: pinned → true, everything ambiguous → false.
+        assert!(store.has_pinned_fork_prefix(&root, child).await.unwrap());
+        assert!(
+            !store.has_pinned_fork_prefix(&root, legacy).await.unwrap(),
+            "a legacy copy-based marker must not claim inherited history"
+        );
+        assert!(!store.has_pinned_fork_prefix(&root, at_zero).await.unwrap());
+        assert!(!store.has_pinned_fork_prefix(&root, unusable).await.unwrap());
+        assert!(!store.has_pinned_fork_prefix(&root, ordinary).await.unwrap());
+
+        let (_, child_session) =
+            live_session_with_hint(child, inherited_history_for(&store, &root, child).await);
+        let (_, ordinary_session) = live_session_with_hint(
+            ordinary,
+            inherited_history_for(&store, &root, ordinary).await,
+        );
         let child_meta = session_meta(child, &child_session, &root).await;
         let ordinary_meta = session_meta(ordinary, &ordinary_session, &root).await;
         // The own count is NOT inflated ...
         assert_eq!(child_meta.entry_count, 1, "own physical rows only");
         assert_eq!(ordinary_meta.entry_count, 1);
         // ... the fork child is flagged, the ordinary session is not.
-        assert!(child_meta.inherited_history, "leading marker ⇒ inherited");
+        assert!(child_meta.inherited_history, "pinned marker ⇒ inherited");
         assert!(!ordinary_meta.inherited_history);
 
         // Wire shape: the flag appears ONLY for the fork child, every
@@ -7589,6 +7670,69 @@ model = "deepseek-chat"
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Subagent rows never show the inherited-history hint: a forked child
+    /// resumed AS a subagent still physically begins with its pinned marker,
+    /// but the parent link only arrives with the historical snapshot in the
+    /// merge — so the merge itself must clear the cached live flag.
+    #[test]
+    fn merged_rows_drop_the_inherited_hint_for_subagents() {
+        use crate::session_store::SessionMeta as HistoryMeta;
+        let dt = |secs: i64| chrono::DateTime::from_timestamp(secs, 0).unwrap();
+        let naive = |secs: i64| {
+            chrono::DateTime::from_timestamp(secs, 0)
+                .unwrap()
+                .naive_utc()
+        };
+        let live = |id: &str| SessionMeta {
+            id: id.to_owned(),
+            model: "web-model".into(),
+            role: None,
+            created_at: dt(0),
+            last_active_at: dt(0),
+            status: "Idle".into(),
+            entry_count: 1,
+            busy: false,
+            active: true,
+            parent_session_id: None,
+            title: None,
+            pinned: None,
+            archived: None,
+            label: None,
+            inherited_history: true,
+        };
+        let backfilled_child = HistoryMeta {
+            session_id: "fork-as-subagent".into(),
+            created_at: naive(0),
+            last_active_at: naive(10),
+            model: None,
+            role: None,
+            entry_count: 1,
+            parent_session_id: Some("parent-main".into()),
+            parent_task_id: None,
+            title: None,
+            pinned: None,
+            archived: None,
+            writer: None,
+            label: None,
+        };
+        let merged = merge_session_metas(
+            vec![live("fork-root"), live("fork-as-subagent")],
+            vec![backfilled_child],
+        );
+        let by_id: HashMap<&str, &SessionMeta> =
+            merged.iter().map(|m| (m.id.as_str(), m)).collect();
+        assert!(
+            by_id["fork-root"].inherited_history,
+            "a main-session fork keeps the hint"
+        );
+        let child = by_id["fork-as-subagent"];
+        assert_eq!(child.parent_session_id.as_deref(), Some("parent-main"));
+        assert!(
+            !child.inherited_history,
+            "a subagent row never shows the inherited hint"
+        );
     }
 
     /// The list merge: registry sessions stay active (and win over an
@@ -9151,6 +9295,7 @@ model = "deepseek-chat"
             role_name: None,
             created_at: chrono::Utc::now(),
             local_permit: None,
+            inherited_history: false,
         });
         state.registry.insert("web-cancel".into(), session);
 
