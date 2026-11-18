@@ -692,6 +692,23 @@ pub struct SessionMeta {
     /// this session; the frontend falls back to the session id. Filled by
     /// `list_sessions` after the merge; `None` everywhere else.
     pub label: Option<String>,
+    /// True when this session's own store BEGINS with a zero-copy fork
+    /// marker, i.e. it visibly carries inherited history on top of the rows
+    /// `entry_count` counted. The frontend renders an honest hint
+    /// ("N 条自有 · 含继承") instead of a fake total: computing the exact
+    /// inherited count would mean scanning/paging the owner's transcript on
+    /// every poll, so this is a bounded leading-marker probe and nothing
+    /// else. `false` serializes as absent (the pre-existing wire shape), and
+    /// historical rows simply stay `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inherited_history: bool,
+}
+
+/// `skip_serializing_if` helper: `inherited_history: false` (every ordinary
+/// session) keeps the old row shape, so clients that predate the field see
+/// byte-identical JSON.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 async fn session_meta(id: &str, session: &LiveSession, root: &std::path::Path) -> SessionMeta {
@@ -707,6 +724,16 @@ async fn session_meta(id: &str, session: &LiveSession, root: &std::path::Path) -
         .await
         .map(|count| count.max(0) as usize)
         .unwrap_or(0);
+    // A zero-copy fork child's `entry_count` covers only the rows IT stores;
+    // its inherited prefix lives in the owner's transcript. Flag the row so
+    // the sidebar can say so instead of showing a misleading total — the
+    // probe below reads a few leading rows and never the inherited history
+    // (an exact total would mean scanning/paging the owner on every poll).
+    let inherited_history = session
+        .store
+        .has_zero_copy_leading_marker(root, id)
+        .await
+        .unwrap_or(false);
     SessionMeta {
         id: id.to_owned(),
         model: session.model_name(),
@@ -733,6 +760,7 @@ async fn session_meta(id: &str, session: &LiveSession, root: &std::path::Path) -
         // The label lives in running_tasks; `list_sessions` fills it for
         // subagent items after the merge.
         label: None,
+        inherited_history,
     }
 }
 
@@ -882,6 +910,11 @@ fn merge_session_metas(
                     archived: meta.archived,
                     // Label lives in running_tasks; `list_sessions` fills it.
                     label: None,
+                    // A finished fork child's own rows may still begin with a
+                    // marker, but this path never probes a store (the list
+                    // must stay one metadata read): historical rows keep the
+                    // old "N 条" rendering.
+                    inherited_history: false,
                 });
             }
         }
@@ -4192,6 +4225,7 @@ mod tests {
             pinned: Some(pinned),
             archived: Some(archived),
             label: None,
+            inherited_history: false,
         }
     }
 
@@ -7427,6 +7461,136 @@ model = "deepseek-chat"
         assert_eq!(value["entry_count"], 0);
     }
 
+    /// A zero-copy fork child's row stays honest about its count: the child
+    /// physically stores only its own rows, so `entry_count` is 1 even though
+    /// its readable transcript is much longer. The row is FLAGGED instead
+    /// (`inherited_history`) — no inherited-count field, no faked total, no
+    /// per-poll history scan — and the flag comes from the same bounded
+    /// leading-marker probe. An ordinary session, and every historical row,
+    /// keeps the pre-existing "N 条" wire shape (the key is simply absent).
+    #[tokio::test]
+    async fn fork_child_row_flags_inherited_history_without_faking_the_count() {
+        use crate::session::Session;
+
+        let (state, root) = fork_test_state("fork-inherited-flag");
+        let owner = "inherited-src";
+        Session::append(
+            &root,
+            owner,
+            &[
+                user_message("q0"),
+                assistant_message("a0"),
+                user_message("q1"),
+                assistant_message("a1"),
+            ],
+        )
+        .unwrap();
+        // Zero-copy child: ONE marker row pinning the owner's last row.
+        let child = "inherited-fork";
+        Session::append(
+            &root,
+            child,
+            &[SessionEntry::ForkedFrom {
+                source: owner.into(),
+                at: None,
+                event_time: None,
+                seq: Some(3),
+            }],
+        )
+        .unwrap();
+        // An ordinary session with the same own-row count.
+        let ordinary = "inherited-ordinary";
+        Session::append(&root, ordinary, &[user_message("q0")]).unwrap();
+
+        // The readable transcript really is longer than what the child stores.
+        let resolved = SessionStore::Jsonl
+            .load_fork_located(&root, child)
+            .await
+            .unwrap();
+        assert_eq!(resolved.inherited, 4);
+        assert_eq!(resolved.entries.len(), 5);
+
+        let (_, child_session) = live_session(child);
+        let (_, ordinary_session) = live_session(ordinary);
+        let child_meta = session_meta(child, &child_session, &root).await;
+        let ordinary_meta = session_meta(ordinary, &ordinary_session, &root).await;
+        // The own count is NOT inflated ...
+        assert_eq!(child_meta.entry_count, 1, "own physical rows only");
+        assert_eq!(ordinary_meta.entry_count, 1);
+        // ... the fork child is flagged, the ordinary session is not.
+        assert!(child_meta.inherited_history, "leading marker ⇒ inherited");
+        assert!(!ordinary_meta.inherited_history);
+
+        // Wire shape: the flag appears ONLY for the fork child, every
+        // pre-existing key is untouched, and a row without the flag still
+        // deserializes (an old client/fixture never sends it).
+        let child_value = serde_json::to_value(&child_meta).unwrap();
+        let ordinary_value = serde_json::to_value(&ordinary_meta).unwrap();
+        for key in [
+            "id",
+            "model",
+            "role",
+            "created_at",
+            "last_active_at",
+            "status",
+            "entry_count",
+            "busy",
+            "active",
+            "parent_session_id",
+            "title",
+            "pinned",
+            "archived",
+            "label",
+        ] {
+            assert!(child_value.get(key).is_some(), "missing field {key}");
+            assert!(ordinary_value.get(key).is_some(), "missing field {key}");
+        }
+        assert_eq!(child_value["inherited_history"], true);
+        assert_eq!(child_value["entry_count"], 1);
+        assert!(
+            ordinary_value.get("inherited_history").is_none(),
+            "false is skipped on the wire: {ordinary_value}"
+        );
+
+        // Full list + sidebar window carry the same flag; the ordinary row
+        // round-trips through `SessionMeta` unchanged.
+        state.registry.insert(child.to_owned(), child_session);
+        state.registry.insert(ordinary.to_owned(), ordinary_session);
+        let listed = list_sessions(
+            State(state.clone()),
+            Query(ListSessionsQuery {
+                exclude: None,
+                mode: None,
+            }),
+        )
+        .await;
+        let listed: Vec<SessionMeta> = serde_json::from_slice(
+            &axum::body::to_bytes(listed.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let by_id: HashMap<&str, &SessionMeta> =
+            listed.iter().map(|m| (m.id.as_str(), m)).collect();
+        let ids: Vec<&str> = listed.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids.len(), 2, "one live row per session: {ids:?}");
+        assert!(by_id[child].inherited_history);
+        assert_eq!(by_id[child].entry_count, 1);
+        assert!(!by_id[ordinary].inherited_history);
+        let sidebar = compact_sidebar(listed);
+        for row in &sidebar.sessions {
+            assert_eq!(
+                row.inherited_history,
+                row.id == child,
+                "the window keeps the flag per row: {} {}",
+                row.id,
+                row.inherited_history
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The list merge: registry sessions stay active (and win over an
     /// overlapping history row), historical metadata-table sessions come in
     /// inactive and resumable ("Idle").
@@ -7454,6 +7618,7 @@ model = "deepseek-chat"
             pinned: None,
             archived: None,
             label: None,
+            inherited_history: false,
         };
         let history = |id: &str, created: i64, count: i64, title: Option<&str>| HistoryMeta {
             session_id: id.to_owned(),
@@ -7579,6 +7744,7 @@ model = "deepseek-chat"
             pinned: None,
             archived: None,
             label: None,
+            inherited_history: false,
         };
         let history = |id: &str, created: i64, count: i64, archived: Option<bool>| HistoryMeta {
             session_id: id.to_owned(),
@@ -7667,6 +7833,7 @@ model = "deepseek-chat"
             pinned: None,
             archived: None,
             label: None,
+            inherited_history: false,
         };
         let mut live = meta(false);
         apply_subagent_label(&mut live, Some("delegate task".into()));
@@ -7978,6 +8145,7 @@ model = "deepseek-chat"
             pinned,
             archived,
             label: None,
+            inherited_history: false,
         };
         // Archived unpinned (main or child) → excluded.
         assert!(sidebar_excluded(&meta(Some(true), None, None, true)));

@@ -2767,12 +2767,11 @@ impl SessionStore {
     /// transcript) and return `None` for an ordinary session, which keeps its
     /// bounded physical page.
     async fn leading_fork_history(&self, root: &Path, name: &str) -> Result<Option<LoadedLocated>> {
-        // The marker is the FIRST stored entry (a lone `ForkedFrom`, or the
-        // child's frozen `GoalUpdated` right before it), so three LOGICAL
-        // entries are enough. The bound is 3 rather than 2 so the probe still
-        // sees both when a backend numbers the first row `seq = 1`.
-        const PROBE: usize = 3;
-        if self.is_jsonl() || self.has_leading_fork_marker(root, name, PROBE).await? {
+        if self.is_jsonl()
+            || self
+                .has_leading_fork_marker(root, name, Self::FORK_PROBE)
+                .await?
+        {
             // Head-oriented: a fork child that compacted on its own serves its
             // own head, and the inherited context is only materialized when it
             // really is the model context.
@@ -2780,6 +2779,25 @@ impl SessionStore {
         }
         Ok(None)
     }
+
+    /// Public, deliberately cheap probe for the sessions list: does this
+    /// session's stored log BEGIN with its own zero-copy fork marker?
+    ///
+    /// A zero-copy fork child physically stores only its own rows, so
+    /// [`Self::count_entries`] is not its readable history length. Making that
+    /// count exact would mean scanning/paging the owner's transcript on every
+    /// sidebar poll, so the list only flags the row instead. Bounded on every
+    /// backend: a handful of leading rows, never the transcript.
+    pub async fn has_zero_copy_leading_marker(&self, root: &Path, name: &str) -> Result<bool> {
+        self.has_leading_fork_marker(root, name, Self::FORK_PROBE)
+            .await
+    }
+
+    /// How many leading LOGICAL entries the fork-marker probe reads: the
+    /// marker is the FIRST stored entry (a lone `ForkedFrom`, or the child's
+    /// frozen `GoalUpdated` right before it), and 3 rather than 2 so the probe
+    /// still sees both when a backend numbers the first row `seq = 1`.
+    const FORK_PROBE: usize = 3;
 
     /// Bounded probe: does this session's stored log BEGIN with its own
     /// zero-copy fork marker?
@@ -2792,11 +2810,7 @@ impl SessionStore {
     /// counts physical versions).
     async fn has_leading_fork_marker(&self, root: &Path, name: &str, bound: usize) -> Result<bool> {
         let entries = match self {
-            SessionStore::Jsonl => Session::load(root, name)?
-                .entries
-                .into_iter()
-                .take(bound)
-                .collect(),
+            SessionStore::Jsonl => jsonl_first_entries(root, name, bound)?,
             #[cfg(feature = "greptime")]
             SessionStore::Greptime { session, .. } => session.load_first(bound).await?,
             #[cfg(feature = "sqlite")]
@@ -3958,6 +3972,47 @@ fn jsonl_read_meta_snapshot(root: &Path, session: &str) -> anyhow::Result<Option
         }
     }
     Ok(latest)
+}
+
+/// Read only the FIRST `bound` stored entries of `<id>.jsonl` — the JSONL
+/// analogue of the DB backends' `load_first`, used by the fork-marker probe so
+/// an ordinary session never pays for a full transcript parse. Missing
+/// transcript = no entries (a legacy `.json` document holds messages only and
+/// can never begin with a fork marker). The caller reads this on a blocking
+/// thread.
+fn jsonl_first_entries(
+    root: &Path,
+    session: &str,
+    bound: usize,
+) -> anyhow::Result<Vec<SessionEntry>> {
+    let sidecar = jsonl_meta_sidecar_path(root, session)?; // validates the name
+    let transcript = sidecar.with_file_name(format!("{session}.jsonl"));
+    let Ok(file) = std::fs::File::open(&transcript) else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::with_capacity(bound.min(16));
+    if bound == 0 {
+        return Ok(entries);
+    }
+    for (index, line) in std::io::BufReader::new(file).lines().enumerate() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        entries.push(
+            serde_json::from_str::<SessionEntry>(&line).with_context(|| {
+                format!(
+                    "cannot decode session {} line {}",
+                    transcript.display(),
+                    index + 1
+                )
+            })?,
+        );
+        if entries.len() == bound {
+            break;
+        }
+    }
+    Ok(entries)
 }
 
 /// Count a session's transcript entries by counting the non-empty lines of

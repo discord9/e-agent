@@ -28,6 +28,7 @@ function validateSession(s) {
   if (s.label !== undefined && s.label !== null && typeof s.label !== "string") problems.push("label 非字符串");
   if (s.pinned !== undefined && s.pinned !== null && typeof s.pinned !== "boolean") problems.push("pinned 非布尔");
   if (s.archived !== undefined && s.archived !== null && typeof s.archived !== "boolean") problems.push("archived 非布尔");
+  if (s.inherited_history !== undefined && s.inherited_history !== null && typeof s.inherited_history !== "boolean") problems.push("inherited_history 非布尔");
   return problems;
 }
 
@@ -2435,7 +2436,8 @@ function sidebarTreeSig() {
       + JSON.stringify((workspaceSnapshotFor(ws) || {}).summaries || {}) + ":"
       + JSON.stringify(list.map((s) => [
         s.id, s.title || "", s.label || "", s.status, s.busy ? 1 : 0, s.active === false ? 0 : 1,
-        s.entry_count ?? null, s.parent_session_id || "", s.pinned === true ? 1 : 0,
+        s.entry_count ?? null, s.inherited_history === true ? 1 : 0,
+        s.parent_session_id || "", s.pinned === true ? 1 : 0,
         s.archived === true ? 1 : 0, s.model || "",
       ])));
   }
@@ -2901,8 +2903,16 @@ function buildTreeRoot(s, kids, wsId) {
   const hasTitle = !!s.title;
   const titleEl = el("span", "tree-id" + (hasTitle ? " has-title" : ""),
     hasTitle ? "" : s.id);
-  const countHint = (s.entry_count ?? 0) + " 条";
-  titleEl.title = (s.title || s.id) + " · " + countHint; // titleEl 自有 title，需保留计数
+  // 零复制 fork 子会话只物理存了自己的行，继承的上文在来源会话里。
+  // 不伪造总数（精确总数要扫描/翻页父会话历史），只把「含继承」标出来：
+  // 「2 条自有 · 含继承」+ tooltip 说明计数不含继承行。
+  const ownCount = s.entry_count ?? 0;
+  const inherited = s.inherited_history === true;
+  const countHint = inherited ? ownCount + " 条自有 · 含继承" : ownCount + " 条";
+  const countTitle = inherited
+    ? countHint + "（继承的历史不计入这个计数）"
+    : countHint;
+  titleEl.title = (s.title || s.id) + " · " + countTitle; // titleEl 自有 title，需保留计数
   if (hasTitle) {
     titleEl.append(
       el("span", "tree-title", s.title),
@@ -2956,7 +2966,7 @@ function buildTreeRoot(s, kids, wsId) {
   row.append(toggle, dot, main);
   if (statusBadge) row.append(statusBadge);
   row.append(pin, archive);
-  row.title = (s.title || s.id) + " · " + countHint + (s.model ? " · " + s.model : "")
+  row.title = (s.title || s.id) + " · " + countTitle + (s.model ? " · " + s.model : "")
     + (s.status === "WaitingInput" ? "（等待回答）" : s.busy ? "（处理中）" : "")
     + (hasRunningKids ? "（任务处理中）" : "");
   row.addEventListener("click", (ev) => {
