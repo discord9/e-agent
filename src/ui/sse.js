@@ -14,6 +14,42 @@ function setConn(stateName, text) {
   els.connState.textContent = text;
 }
 
+/* 移动端后台恢复：浏览器可以「半死」地挂起 fetch 流——既不 done 也不
+   error，回到前台再也不会重建连接（消息一直陈旧到整页刷新）。这里只补
+   一个活性时间戳（服务端每 15s 一个 `: ping` 注释帧，注释也算活性）与
+   四个恢复入口（visibilitychange / pageshow[bfcache] / online / focus）。
+   恢复动作就是重连当前 live 流：新的 runner bootstrap 才是权威 head，
+   已错过的消息由它补齐——不重载 history、不递增代次。 */
+const SSE_STALE_MS = 30000;              // >2 个心跳无数据 → 认为流已死
+const SSE_HIDDEN_RECONNECT_MS = 10000;   // 短暂切标签页保留原流
+
+/* 原地重建当前 live 流：同一会话/workspace/代次。connectSSE 内部会
+   stopSSE（abort 旧控制器）并安装新控制器，因此不会留下第二条流。
+   历史/已结束会话（sse.stopped）、无 token、无会话一律不重连。 */
+function reconnectCurrentSSE() {
+  if (!state.token || !state.sessionId || document.hidden || state.sse.stopped) return;
+  const id = state.sessionId;
+  const wsId = state.workspace.id;
+  const epoch = sessionOpenEpoch;
+  if (!stillCurrent(id, wsId, epoch)) return;
+  connectSSE(id, wsId, epoch, true);
+}
+
+/* 恢复入口的陈旧判定：只有「后台待久了」或「流静默超过两个心跳」才重连，
+   快速切回且流仍然活着时不重连。hiddenAt 在可见这一刻就消费掉（无会话/
+   无 token/已结束也清），否则它会残留到下一次恢复判定，把刚打开的会话
+   当成「后台待了很久」而多连一次。 */
+function maybeReconnectSSEAfterVisible() {
+  if (document.hidden) return;             // 仍在后台：hiddenAt 留给真正的可见事件
+  const hiddenAt = state.sse.hiddenAt;
+  state.sse.hiddenAt = 0;
+  if (!state.token || !state.sessionId || state.sse.stopped) return;
+  const now = Date.now();
+  const hiddenFor = hiddenAt ? now - hiddenAt : 0;
+  const idleFor = state.sse.lastActivityAt ? now - state.sse.lastActivityAt : 0;
+  if (hiddenFor >= SSE_HIDDEN_RECONNECT_MS || idleFor >= SSE_STALE_MS) reconnectCurrentSSE();
+}
+
 /* 三重校验：发起打开时的上下文（同代次、同 workspace、同会话）是否仍成立。
    连接启动、每条流分块消费、重连调度与触发、以及 handleSSEBlock 每个事件块
    处理前都调用它——陈旧流（来自已被取代的会话/workspace/代次）的任意内容
@@ -111,6 +147,7 @@ function connectSSE(id, wsId, epoch, webAttach) {
   delete state.lastStatusPayload[wsId + ":" + id];
   stopSSE();
   state.sse.stopped = false;
+  state.sse.lastActivityAt = Date.now();
   // 每次会话连接重置“（压缩前）”用量标注：标注是 per-session 状态，旧的
   // 压缩标注绝不能串到新会话（新会话的 snapshot/live 事件会重新推导）。
   state.usagePreCompaction = false;
@@ -126,6 +163,9 @@ function connectSSE(id, wsId, epoch, webAttach) {
     },
     signal: ctrl.signal,
   }).then((res) => {
+    // A response from a stream that has already been replaced (reconnect /
+    // session switch) must not install a reader or touch connection UI.
+    if (ctrl !== state.sse.ctrl) { try { ctrl.abort(); } catch (e) { /* 忽略 */ } return; }
     if (res.status === 401 || res.status === 403) {
       setBanner("⚠ 认证失败：请检查 Token。");
       throw new Error("auth");
@@ -210,6 +250,10 @@ function connectSSE(id, wsId, epoch, webAttach) {
     throw new Error("stream end");
   }).catch((err) => {
     if (err && err.name === "AbortError") return;   // 主动停止
+    // 已被取代的流（重连/切换）走到这里只可能是 readSSEStream 主动早退后
+    // 被 `stream end` 兜住：绝不能让它再调度一次重连，否则新旧流会互相
+    // 叠加（重复 bootstrap / 重复块）。只有当前控制器能驱动重连。
+    if (ctrl !== state.sse.ctrl) return;
     if (state.sse.stopped) return;
     if (err && (err.message === "auth" || err.message === "gone" || err.message === "silent-gone")) {
       state.sse.stopped = true;   // 认证失败 / 会话不存在 / 历史无流：都不重连（404 重连也 404）
@@ -220,16 +264,22 @@ function connectSSE(id, wsId, epoch, webAttach) {
 }
 
 /* 逐块读取 SSE：按空行切分事件块（兼容 \r\n 行尾）。
-   每次 read 前后都做三重校验：停止/切换后迟到的流立即早退（abort 的是
-   本流自己的 ctrl——绝不能动 state.sse.ctrl，那可能已是新流的控制器）。 */
+   每次 read 前后都做三重校验：停止/切换/重连后迟到的流立即早退（abort 的
+   是本流自己的 ctrl——绝不能动 state.sse.ctrl，那可能已是新流的控制器）。 */
 async function readSSEStream(reader, id, wsId, epoch, ctrl) {
   const decoder = new TextDecoder();
   let buf = "";
+  // 被取代（代次/会话/workspace 变了，或控制器已被重连换掉）即早退。
+  // 控制器身份是新增的一道门槛：同一会话内重连时代次不变，只有 ctrl 变了。
+  const stale = () => ctrl !== state.sse.ctrl || !stillCurrent(id, wsId, epoch);
   for (;;) {
-    if (!stillCurrent(id, wsId, epoch)) { try { ctrl && ctrl.abort(); } catch (e) { /* 忽略 */ } return; }
+    if (stale()) { try { ctrl && ctrl.abort(); } catch (e) { /* 忽略 */ } return; }
     const { done, value } = await reader.read();
+    // read() 挂起期间可能已重连：旧流的迟到块绝不能在新的 bootstrap 之后
+    // 追加（那会重复消息/工具卡）。
+    if (stale()) { try { ctrl && ctrl.abort(); } catch (e) { /* 忽略 */ } return; }
     if (done) break;
-    if (!stillCurrent(id, wsId, epoch)) { try { ctrl && ctrl.abort(); } catch (e) { /* 忽略 */ } return; }
+    state.sse.lastActivityAt = Date.now();   // 数据帧与 `: ping` 注释帧都算活性
     buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
     let idx;
     while ((idx = buf.indexOf("\n\n")) !== -1) {
@@ -966,12 +1016,16 @@ function init() {
   // 页面隐藏（切标签页/最小化）时暂停会话 2s 轮询：后台标签页无需拉取，
   // 避免 5 workspace × 多条轮询持续打服务器；重新可见时立即补一轮会话 +
   // 任务。任务节奏只受可见性约束（与侧边栏开关无关）。
+  // 顺带记录/清除后台时间戳：SSE 流在移动端后台可能半死（无 done/error），
+  // 回到前台时由陈旧判定决定是否原地重连（见 maybeReconnectSSEAfterVisible）。
   // 只挂一次：init 是唯一启动入口。
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
+      state.sse.hiddenAt = Date.now();
       stopPolling();
       stopTaskPolling();
     } else {
+      maybeReconnectSSEAfterVisible();
       if (shouldPollSessions()) {
         startPolling();
         pollSessions();
@@ -982,6 +1036,16 @@ function init() {
       startTaskPolling();
     }
   });
+  // 恢复 SSE 的其余入口（都与上面的重连共用同一守卫，幂等且不会叠流）：
+  // - pageshow.persisted：bfcache 恢复，旧 fetch 流基本必然已死 → 直接重连
+  // - online：网络切换后旧流不会自愈 → 可见时重连
+  // - focus：iOS 某些恢复路径只给 focus，不给可靠的 visibilitychange →
+  //   走陈旧判定，普通输入框获得焦点不会重连
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) reconnectCurrentSSE();
+  });
+  window.addEventListener("online", () => { reconnectCurrentSSE(); });
+  window.addEventListener("focus", () => { maybeReconnectSSEAfterVisible(); });
 }
 
 init();

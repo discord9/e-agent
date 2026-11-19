@@ -55,7 +55,9 @@ const state = {
   pollGen: 0,              // 轮询代次：stopPolling 递增，使在途轮询的续调度失效
   lastValidateSig: null,     // 上一轮校验问题签名（相同则不再刷 banner）
   validateBannerUp: false,   // 当前 banner 是否由校验提示占用（恢复数据后只清自己的）
-  sse: { ctrl: null, retryTimer: null, stopped: false },
+  sse: { ctrl: null, retryTimer: null, stopped: false,
+         lastActivityAt: 0,  // 最近一次流活性（数据帧/心跳注释帧）：后台半死流的陈旧判定
+         hiddenAt: 0 },      // 进入后台的时刻：短暂切回不重连，久待才重建流（见 sse.js）
   acc: null,                 // 增量渲染累积器（见 newAccumulator）
   nextBeforeSeq: null,       // 历史分页游标：下一段更早历史的 before_seq（loadHistory 响应里取；null=没有更多）
   nextOlderSession: null,    // 该游标所属的会话 id（zero-copy fork 的继承前缀：更早的行存在源会话里；null=本会话）

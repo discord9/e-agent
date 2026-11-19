@@ -298,10 +298,14 @@ elsById["tasksToggleBar"].appendChild(_togLabel);
 const _ls={};
 globalThis.localStorage={ getItem:k=>_ls[k]??null, setItem:(k,v)=>{_ls[k]=v;}, removeItem:k=>{delete _ls[k];} };
 const _docEl = new El("html");
+/* 文件级监听器按类型累积（真实 DOM 语义：同一 type 的多个监听器共存，
+   dispatch 时按注册顺序全部调用）。单槽桩会让 usage-dashboard.js 的
+   visibilitychange 覆盖 sse.js init() 注册的那个，前端可见性逻辑就测不到。 */
 const _docListeners={};
-globalThis.document={ createElement:t=>new El(t), createComment:t=>new El("#comment"), createTextNode:t=>({text:String(t), _parent:null}),
-  getElementById:id=>elsById[id], addEventListener(type,fn){ _docListeners[type]=fn; },
-  dispatchEvent(e){ if(_docListeners[e.type]) _docListeners[e.type](e); }, documentElement:_docEl };
+globalThis.document={ hidden:false, createElement:t=>new El(t), createComment:t=>new El("#comment"), createTextNode:t=>({text:String(t), _parent:null}),
+  getElementById:id=>elsById[id],
+  addEventListener(type,fn){ (_docListeners[type]||(_docListeners[type]=[])).push(fn); },
+  dispatchEvent(e){ for(const fn of (_docListeners[e.type]||[]).slice()) fn(e); }, documentElement:_docEl };
 globalThis.navigator={ onLine:true };
 globalThis.TextEncoder=class { encode(s){ return new Uint8Array(Array.from(unescape(encodeURIComponent(String(s)))).map(c=>c.charCodeAt(0))); } };
 globalThis.confirm=()=>true;
@@ -309,7 +313,12 @@ let testSelection={ isCollapsed:true, anchorNode:null, focusNode:null };
 // gjs 自带 window 全局（不可整体替换）：就地补上页面需要的属性
 window.getSelection=()=>testSelection;
 window.visualViewport=null; window.innerHeight=800;
-window.addEventListener=()=>{}; window.confirm=()=>true; window.setTimeout=()=>0; window.clearTimeout=()=>{};
+/* window 级监听器同样累积并可手动 dispatch：pageshow/online/focus 的恢复
+   路径只有从这里驱动（gjs 没有真实事件循环）。 */
+const _winListeners={};
+window.addEventListener=(type,fn)=>{ (_winListeners[type]||(_winListeners[type]=[])).push(fn); };
+window.dispatchEvent=(e)=>{ for(const fn of (_winListeners[e.type]||[]).slice()) fn(e); };
+window.confirm=()=>true; window.setTimeout=()=>0; window.clearTimeout=()=>{};
 globalThis.history={ replaceState(){} };
 globalThis.location={ pathname:"/", search:"__DEEP_LINK_SEARCH__", hash:"", origin:"http://127.0.0.1:19002" };
 /* URL 解析入口可配置：DEEP_LINK env → location.search（?session=<id>），
@@ -581,6 +590,25 @@ function bootstrapStream(fix) {
   return { getReader(){ return { read: async()=> i < chunks.length
     ? { done:false, value: chunks[i++] } : { done:true } }; } };
 }
+/* 手动推进的 attach 流（attachById 里 {manual:true, ...}）：首个 read 立即
+   回 bootstrap，其后的 read 永久挂起，resolver 按连接顺序收进 visStreamReads。
+   用于「重连后旧流的迟到块不得追加」与「连续两次重连不重复渲染」断言——
+   gjs 里 abort 不会 reject 已挂起的 read，正好模拟浏览器里半死流的迟到补发。 */
+let visStreamReads = [];
+function streamManualBootstrap(fix) {
+  const payload = JSON.stringify({
+    entries: fix.entries || [],
+    locations: fix.locations || [],
+    replay: fix.replay || [],
+    next_before_seq: fix.next_before_seq !== undefined ? fix.next_before_seq : null,
+  });
+  const chunk = "event: bootstrap\ndata: " + payload + "\n\n";
+  let sent = false;
+  return { getReader(){ return { read: async()=>{
+    if (!sent) { sent = true; return { done:false, value: chunk }; }
+    return new Promise((resolve) => { visStreamReads.push(resolve); });
+  } }; } };
+}
 let historyResolve = null;
 let a1StreamManualNotice = false;
 // fork 面板测试用：/fork-candidates 候选与 /fork POST 响应（测试中可变）
@@ -652,6 +680,7 @@ globalThis.fetch=(url,opts={})=>{
         if (fix.netfail) return Promise.reject(new TypeError("network error"));
         if (fix.hang) return abortable(new Promise(() => {}), signal);
         if (fix.status && fix.status !== 200) return resp(fix.status, fix.body || {}, signal);
+        if (fix.manual) return resp(200, streamManualBootstrap(fix), signal);
         return resp(200, bootstrapStream(fix), signal);
       }
       // SSE 404 语义测试：命中这些 id 的 /events 返回 404（优先于下方具体会话路由）
@@ -2143,6 +2172,127 @@ async function main(){
     chk("reconnect resets initSource", state.initSource===null || state.initSource!=null, "after="+state.initSource);
     await flush();
     chk("reconnect reconnected", state.sse.ctrl!=null);
+
+    // ---- 移动端后台恢复：半死 SSE 流的可见性重连 ----
+    // 真实病因：fetch+ReadableStream 被手机后台「半死」挂起时不 done/不 error，
+    // 回到前台也不会重建，消息一直陈旧到整页刷新。恢复手段是原地重连当前
+    // live 流（新的 runner bootstrap 是权威 head）。
+    // 桩：s1 的 attach 换成可手动推进的流——首个 read 回 bootstrap，其后
+    // 挂起，resolver 进 visStreamReads（按连接顺序），用来补发迟到块。
+    {
+      const visAttach = () => FETCHES.filter((u) => u === "/api/sessions/s1/events?view=web").length;
+      const visHeadCount = () => (elsById["messages"].textContent.match(/VIS-基线/g) || []).length;
+      attachById.set("s1", { manual: true, entries: [{ type: "notice", text: "VIS-基线" }] });
+      openSession("s1");
+      await flush(); await flush();
+      chk("vis live stream attached with a pending read",
+          state.sse.ctrl !== null && visStreamReads.length === 1 && visHeadCount() === 1,
+          "reads=" + visStreamReads.length + " head=" + visHeadCount()
+          + " text=" + elsById["messages"].textContent);
+
+      // 1) 隐藏时记录时间戳；2) 快速切回（流新鲜）不重连
+      const visBefore = visAttach();
+      document.hidden = true;
+      document.dispatchEvent({type: "visibilitychange"});
+      chk("vis hidden records hiddenAt", state.sse.hiddenAt > 0,
+          "hiddenAt=" + state.sse.hiddenAt);
+      document.hidden = false;
+      document.dispatchEvent({type: "visibilitychange"});
+      await flush();
+      chk("vis quick visible return does not reconnect",
+          visAttach() === visBefore && state.sse.hiddenAt === 0,
+          "before=" + visBefore + " after=" + visAttach()
+          + " hiddenAt=" + state.sse.hiddenAt);
+
+      // 3) 后台久待后回前台（或流静默超两个心跳）→ 重连一次，head 只有一份
+      state.sse.hiddenAt = Date.now() - 60000;
+      state.sse.lastActivityAt = Date.now() - 60000;
+      document.dispatchEvent({type: "visibilitychange"});
+      await flush(); await flush();
+      chk("vis stale visible return fetches a fresh events stream",
+          visAttach() === visBefore + 1 && visStreamReads.length === 2,
+          "fetches=" + (visAttach() - visBefore) + " reads=" + visStreamReads.length);
+      chk("vis stale reconnect keeps one copy of the head", visHeadCount() === 1,
+          "head=" + visHeadCount() + " text=" + elsById["messages"].textContent);
+
+      // 4) 被替换的旧流迟到块绝不能在新的 bootstrap 之后追加（同一代次内
+      //    只有控制器身份能区分新旧流），也不得因此调度重连
+      visStreamReads[0]({done: false, value: "event: UserPrompt\ndata: "
+        + JSON.stringify({type: "user_prompt", session_id: "s1", seq: 90, text: "陈旧迟到块"})
+        + "\n\n"});
+      await flush(); await flush();
+      chk("vis replaced stream cannot append after the new bootstrap",
+          !elsById["messages"].textContent.includes("陈旧迟到块")
+          && state.sse.retryTimer === null && visAttach() === visBefore + 1,
+          "retryTimer=" + String(state.sse.retryTimer)
+          + " fetches=" + (visAttach() - visBefore));
+
+      // 5) 连续第二次重连同样不重复渲染
+      state.sse.hiddenAt = Date.now() - 60000;
+      state.sse.lastActivityAt = Date.now() - 60000;
+      document.dispatchEvent({type: "visibilitychange"});
+      await flush(); await flush();
+      chk("vis second reconnect does not duplicate a message",
+          visAttach() === visBefore + 2 && visHeadCount() === 1,
+          "fetches=" + (visAttach() - visBefore) + " head=" + visHeadCount()
+          + " text=" + elsById["messages"].textContent);
+
+      // 6) iOS 只给 focus 的恢复路径：流静默 → 重连；新鲜流上的输入框聚焦 → 不重连
+      state.sse.hiddenAt = 0;
+      state.sse.lastActivityAt = Date.now() - 60000;
+      window.dispatchEvent({type: "focus"});
+      await flush(); await flush();
+      chk("vis focus with a silent stream reconnects", visAttach() === visBefore + 3,
+          "fetches=" + (visAttach() - visBefore));
+      state.sse.lastActivityAt = Date.now();
+      window.dispatchEvent({type: "focus"});
+      await flush();
+      chk("vis focus on a fresh stream does not reconnect", visAttach() === visBefore + 3,
+          "fetches=" + (visAttach() - visBefore));
+
+      // 7) pageshow：bfcache 恢复必重连；普通 pageshow 不动
+      window.dispatchEvent({type: "pageshow", persisted: false});
+      await flush();
+      chk("vis plain pageshow keeps the stream", visAttach() === visBefore + 3,
+          "fetches=" + (visAttach() - visBefore));
+      window.dispatchEvent({type: "pageshow", persisted: true});
+      await flush(); await flush();
+      chk("vis bfcache pageshow reconnects", visAttach() === visBefore + 4,
+          "fetches=" + (visAttach() - visBefore));
+
+      // 8) online：隐藏时不重连，可见时重连（网络切换后旧流不会自愈）
+      document.hidden = true;
+      window.dispatchEvent({type: "online"});
+      await flush();
+      chk("vis hidden online stays stopped", visAttach() === visBefore + 4,
+          "fetches=" + (visAttach() - visBefore));
+      document.hidden = false;
+      window.dispatchEvent({type: "online"});
+      await flush(); await flush();
+      chk("vis online reconnects when visible", visAttach() === visBefore + 5,
+          "fetches=" + (visAttach() - visBefore));
+
+      // 9) 历史/已结束会话（stopped）与无会话一律不重连
+      state.sse.stopped = true;
+      const visStoppedBefore = visAttach();
+      state.sse.hiddenAt = Date.now() - 60000;
+      state.sse.lastActivityAt = Date.now() - 60000;
+      document.dispatchEvent({type: "visibilitychange"});
+      window.dispatchEvent({type: "pageshow", persisted: true});
+      await flush(); await flush();
+      chk("vis ended session is never reconnected", visAttach() === visStoppedBefore,
+          "fetches=" + (visAttach() - visStoppedBefore));
+      state.sse.stopped = false;
+
+      // 还原：s1 回到常规 bootstrap 桩（后续 resync/分页用例依赖它）
+      attachById.delete("s1");
+      visStreamReads = [];
+      state.sse.hiddenAt = 0;
+      openSession("s1");
+      await flush(); await flush();
+      chk("vis restored default s1 stream", visAttach() === visStoppedBefore + 1,
+          "fetches=" + (visAttach() - visStoppedBefore));
+    }
 
     // resync 追平：注入一个 resync 块，验证强制整体替换 transcript 并按事件日志重放
     const _resyncTaskFetchBefore = FETCHES.filter((u) => u === "/api/tasks").length;
