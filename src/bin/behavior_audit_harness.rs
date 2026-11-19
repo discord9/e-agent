@@ -3,12 +3,14 @@
 //!
 //! Usage:
 //!   behavior_audit_harness --help
-//!   behavior_audit_harness [FILE]
+//!   behavior_audit_harness [--context-prefix FILE] [FILE | -]
 //!
 //! Reads JSONL from `FILE` (or stdin when `FILE` is absent or `-`). Each line
 //! is either a raw `e_agent::agent::SessionEntry` JSON — a JSONL session line
 //! or a SQLite/GreptimeDB `payload` column value — or the
-//! `{"seq": <int>, "entry": <SessionEntry>}` envelope.
+//! `{"seq": <int>, "entry": <SessionEntry>}` envelope. Envelope sequences
+//! supply synthetic locations for bounded output receipts; raw entries have
+//! no location. An optional prefix file supplies the agent's system context.
 //!
 //! Known current `SessionEntry` variants are deserialized with `serde_json`;
 //! a malformed known entry is a hard error. A line whose TOP-LEVEL `type` is
@@ -46,6 +48,7 @@ use serde_json::{Value, json};
 use e_agent::agent::{
     Agent, AssistantMessage, Message, Model, ModelDeltaKind, SessionEntry, ToolSpec, Usage,
 };
+use e_agent::session_store::{EntryLocation, LocatedKey};
 use e_agent::tools::builtins_with_bash_timeout;
 use e_agent::workspace::Workspace;
 
@@ -54,12 +57,14 @@ behavior_audit_harness — replay real e-agent session entries through Agent::co
 
 Usage:
   behavior_audit_harness [--help]
-  behavior_audit_harness [FILE | -]
+  behavior_audit_harness [--context-prefix FILE] [FILE | -]
 
 Reads JSONL from FILE (stdin when FILE is absent or `-`). Each line is either
 a raw SessionEntry JSON (a JSONL session line or a DB payload value) or
 {\"seq\": <int>, \"entry\": <SessionEntry>}. Unknown top-level \"type\" values
-are skipped and counted; a malformed known entry is a hard error.
+are skipped and counted; a malformed known entry is a hard error. Envelope
+sequences are used for truncated-output refs; refs are not resolvable here.
+--context-prefix FILE reads UTF-8 system context to prepend to the messages.
 
 Writes one JSON object to stdout:
   {\"messages\": [...], \"tool_specs\": [...], \"entries\": N, \"skipped_unknown\": K}
@@ -158,6 +163,7 @@ impl Drop for TempWorkspace {
 #[derive(Debug)]
 struct ParsedHistory {
     entries: Vec<SessionEntry>,
+    locations: Vec<Option<EntryLocation>>,
     skipped_unknown: usize,
 }
 
@@ -168,47 +174,67 @@ struct ContextBundle {
 }
 
 fn main() {
-    if let Err(error) = run_cli() {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    if let Err(error) = run_cli(std::env::args().skip(1), stdin.lock(), stdout.lock()) {
         eprintln!("error: {error:#}");
         std::process::exit(1);
     }
 }
 
-fn run_cli() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.as_slice() {
-        [flag] if flag == "-h" || flag == "--help" => {
-            println!("{USAGE}");
-            Ok(())
+fn run_cli(
+    args: impl IntoIterator<Item = String>,
+    stdin: impl BufRead,
+    mut out: impl Write,
+) -> Result<()> {
+    let mut args = args.into_iter();
+    let mut path = None;
+    let mut prefix_path = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                writeln!(out, "{USAGE}")?;
+                return Ok(());
+            }
+            "--context-prefix" => {
+                if prefix_path.is_some() {
+                    bail!("--context-prefix can only be specified once");
+                }
+                prefix_path = Some(
+                    args.next()
+                        .context("--context-prefix requires a file path")?,
+                );
+            }
+            _ if arg.starts_with('-') && arg != "-" => bail!("unknown option {arg}\n\n{USAGE}"),
+            _ if path.is_none() => path = Some(arg),
+            _ => bail!("unexpected argument {arg}\n\n{USAGE}"),
         }
-        [] => {
-            let stdin = io::stdin();
-            run(stdin.lock(), io::stdout().lock())
-        }
-        [path] if path == "-" => {
-            let stdin = io::stdin();
-            run(stdin.lock(), io::stdout().lock())
-        }
-        [path] => {
+    }
+    let prefix = prefix_path
+        .map(|path| {
+            std::fs::read_to_string(&path)
+                .with_context(|| format!("cannot read context prefix {path}"))
+        })
+        .transpose()?;
+    match path.as_deref() {
+        None | Some("-") => run(stdin, out, prefix),
+        Some(path) => {
             let file = std::fs::File::open(path).with_context(|| format!("cannot open {path}"))?;
-            run(BufReader::new(file), io::stdout().lock())
+            run(BufReader::new(file), out, prefix)
         }
-        _ => bail!("unexpected arguments\n\n{USAGE}"),
     }
 }
 
 /// The whole harness: parse JSONL, rebuild the real agent context, emit the
 /// report.
-fn run(reader: impl BufRead, out: impl Write) -> Result<()> {
-    let ParsedHistory {
-        entries,
-        skipped_unknown,
-    } = parse_entries(reader)?;
-    let entry_count = entries.len();
+fn run(reader: impl BufRead, out: impl Write, prefix: Option<String>) -> Result<()> {
+    let history = parse_entries(reader)?;
+    let entry_count = history.entries.len();
+    let skipped_unknown = history.skipped_unknown;
     let ContextBundle {
         messages,
         tool_specs,
-    } = build_context(entries)?;
+    } = build_context(history, prefix)?;
     let tool_specs: Vec<ToolSpecJson<'_>> = tool_specs.iter().map(ToolSpecJson::from).collect();
     let report = json!({
         "messages": messages,
@@ -231,6 +257,7 @@ fn run(reader: impl BufRead, out: impl Write) -> Result<()> {
 /// stays owned by the `SessionEntry` enum and is never duplicated here.
 fn parse_entries(reader: impl BufRead) -> Result<ParsedHistory> {
     let mut entries = Vec::new();
+    let mut locations = Vec::new();
     let mut skipped_unknown = 0usize;
     for (index, line) in reader.lines().enumerate() {
         let line_number = index + 1;
@@ -242,15 +269,35 @@ fn parse_entries(reader: impl BufRead) -> Result<ParsedHistory> {
         }
         let value: Value = serde_json::from_str(trimmed)
             .with_context(|| format!("line {line_number}: not valid JSON"))?;
-        // Accept the `{"seq": n, "entry": {...}}` envelope as well as a raw
-        // entry. The envelope is detected by its top-level `entry` key.
-        let entry = match &value {
-            Value::Object(object) if object.contains_key("entry") => &object["entry"],
-            _ => &value,
+        // A raw entry's own type takes precedence over an `entry` field.
+        let (entry, location) = match &value {
+            Value::Object(object)
+                if !object.contains_key("type") && object.contains_key("entry") =>
+            {
+                let seq = object.get("seq").and_then(Value::as_i64).with_context(|| {
+                    format!("line {line_number}: envelope `seq` must be a signed 64-bit integer")
+                })?;
+                // The envelope has only a sequence, not a backend identity or
+                // payload hash. These locations reproduce direct projection refs;
+                // this harness has no session store to resolve them.
+                let location = EntryLocation {
+                    backend: "jsonl",
+                    fingerprint: String::new(),
+                    backend_fp: String::new(),
+                    session: String::new(),
+                    key: LocatedKey::Jsonl { ordinal: seq },
+                    entry_hash: String::new(),
+                };
+                (&object["entry"], Some(location))
+            }
+            _ => (&value, None),
         };
         let tag = entry.get("type").and_then(Value::as_str);
         match serde_json::from_value::<SessionEntry>(entry.clone()) {
-            Ok(entry) => entries.push(entry),
+            Ok(entry) => {
+                entries.push(entry);
+                locations.push(location);
+            }
             Err(error) => match tag {
                 Some(tag) if is_unknown_top_level_type(&error.to_string(), tag) => {
                     skipped_unknown += 1;
@@ -276,6 +323,7 @@ fn parse_entries(reader: impl BufRead) -> Result<ParsedHistory> {
     }
     Ok(ParsedHistory {
         entries,
+        locations,
         skipped_unknown,
     })
 }
@@ -288,7 +336,7 @@ fn is_unknown_top_level_type(message: &str, tag: &str) -> bool {
 
 /// Build the real agent (real builtin tool specs, stub model) and project the
 /// restored history through `Agent::context_request`.
-fn build_context(entries: Vec<SessionEntry>) -> Result<ContextBundle> {
+fn build_context(history: ParsedHistory, prefix: Option<String>) -> Result<ContextBundle> {
     let workspace = TempWorkspace::create()?;
     let root = Workspace::new(workspace.path())
         .map_err(|error| anyhow::anyhow!("cannot open the temporary workspace: {error}"))?;
@@ -305,7 +353,11 @@ fn build_context(entries: Vec<SessionEntry>) -> Result<ContextBundle> {
     // the tools before `Agent::new` takes ownership of them.
     let tool_specs: Vec<ToolSpec> = tools.iter().map(|tool| tool.spec()).collect();
     let mut agent = Agent::new(Box::new(StubModel), tools);
-    agent.restore_history(entries);
+    agent.restore_history(history.entries);
+    agent.restore_locations(history.locations);
+    if let Some(prefix) = prefix {
+        agent.set_context_prefix(prefix);
+    }
     Ok(ContextBundle {
         messages: agent.context_request(),
         tool_specs,
@@ -354,7 +406,7 @@ mod tests {
         let ContextBundle {
             messages,
             tool_specs,
-        } = build_context(history.entries).expect("context must build");
+        } = build_context(history, None).expect("context must build");
 
         // 1 session-goal message + compaction summary + retained tail +
         // notice + background completion + prompt + assistant + tool.
@@ -492,7 +544,7 @@ mod tests {
         let history = parse(input);
         assert_eq!(history.skipped_unknown, 2);
         assert_eq!(history.entries.len(), 2);
-        let messages = build_context(history.entries).unwrap().messages;
+        let messages = build_context(history, None).unwrap().messages;
         assert_eq!(messages.len(), 2, "{messages:#?}");
         assert_eq!(user_content(&messages[0]), "first");
         assert_eq!(user_content(&messages[1]), "after");
@@ -512,12 +564,144 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(history.entries[0], expected);
-        let messages = build_context(history.entries).unwrap().messages;
+        let messages = build_context(history, None).unwrap().messages;
         assert_eq!(user_content(&messages[0]), "wrapped");
         assert!(matches!(
             &messages[1],
             Message::Assistant(assistant) if assistant.content.as_deref() == Some("answer")
         ));
+    }
+
+    #[test]
+    fn located_tool_output_is_bounded_but_raw_output_is_full() {
+        let long_output = "x".repeat(e_agent::output_receipt::PROJECTION_THRESHOLD + 1000);
+        let assistant = |id| {
+            json!({"type":"message","message":{"Assistant":{
+                "content":null,"tool_calls":[{"id":id,"name":"bash","arguments":"{}"}]
+            }}})
+        };
+        let tool = |id| {
+            json!({"type":"message","message":{"Tool":{
+                "call_id":id,"name":"bash","content":long_output,"is_error":false
+            }}})
+        };
+        let input = [
+            assistant("raw"),
+            json!({"seq":10,"entry":{"type":"future_entry"}}),
+            tool("raw"),
+            json!({"seq":11,"entry":assistant("located")}),
+            json!({"type":"future_entry","entry":"not an envelope"}),
+            json!({"seq":42,"entry":tool("located")}),
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let history = parse(&input);
+        assert_eq!(history.skipped_unknown, 2);
+        assert_eq!(history.entries.len(), 4);
+        assert!(history.locations[0].is_none());
+        assert!(history.locations[1].is_none());
+        assert_eq!(history.locations[2].as_ref().unwrap().key.seq(), 11);
+        assert_eq!(history.locations[3].as_ref().unwrap().key.seq(), 42);
+
+        let messages = build_context(history, None).unwrap().messages;
+        assert_eq!(messages.len(), 4);
+        assert!(matches!(&messages[1], Message::Tool { content, .. } if content == &long_output));
+        let Message::Tool { content, .. } = &messages[3] else {
+            panic!("expected a tool result");
+        };
+        assert!(content.contains("[truncated: 1000 bytes omitted; read_output ref=eout1.42.t]"));
+        assert!(content.len() < long_output.len());
+    }
+
+    #[test]
+    fn context_prefix_file_precedes_session_goal() {
+        let dir = TempWorkspace::create().unwrap();
+        let prefix_path = dir.path().join("prefix.txt");
+        let input_path = dir.path().join("history.jsonl");
+        std::fs::write(&prefix_path, "Main prompt\nAGENTS instructions\n").unwrap();
+        std::fs::write(&input_path, CURRENT_FIXTURE).unwrap();
+        let args = vec![
+            input_path.to_str().unwrap().to_owned(),
+            "--context-prefix".into(),
+            prefix_path.to_str().unwrap().to_owned(),
+        ];
+        let mut output = Vec::new();
+        run_cli(args, Cursor::new(""), &mut output).unwrap();
+        let result: Value = serde_json::from_slice(&output).unwrap();
+        let messages: Vec<Message> = serde_json::from_value(result["messages"].clone()).unwrap();
+        assert!(matches!(
+            &messages[0], Message::System { content } if content == "Main prompt\nAGENTS instructions\n"
+        ));
+        assert!(matches!(
+            &messages[1], Message::System { content } if content.starts_with("[session goal]\n")
+                && content.contains("ship the behavior audit harness")
+        ));
+        assert_eq!(
+            user_content(&messages[2]),
+            "[compacted summary of earlier conversation]\nrolled up the build investigation"
+        );
+
+        // The flag also works with stdin and is absent by default.
+        let mut output = Vec::new();
+        run_cli(
+            [
+                "--context-prefix".into(),
+                prefix_path.to_str().unwrap().to_owned(),
+                "-".into(),
+            ],
+            Cursor::new(CURRENT_FIXTURE),
+            &mut output,
+        )
+        .unwrap();
+        let stdin_result: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(stdin_result["messages"], result["messages"]);
+        let mut output = Vec::new();
+        run_cli(Vec::new(), Cursor::new(CURRENT_FIXTURE), &mut output).unwrap();
+        let default_result: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(
+            default_result["messages"].as_array().unwrap(),
+            &result["messages"].as_array().unwrap()[1..]
+        );
+    }
+
+    #[test]
+    fn context_prefix_cli_reports_missing_or_invalid_file() {
+        let mut output = Vec::new();
+        let error = run_cli(["--context-prefix".into()], Cursor::new(""), &mut output).unwrap_err();
+        assert!(format!("{error:#}").contains("--context-prefix requires a file path"));
+        assert!(output.is_empty());
+
+        let dir = TempWorkspace::create().unwrap();
+        let prefix_path = dir.path().join("not-utf8.txt");
+        std::fs::write(&prefix_path, [0xff]).unwrap();
+        let error = run_cli(
+            [
+                "--context-prefix".into(),
+                prefix_path.to_str().unwrap().to_owned(),
+            ],
+            Cursor::new(""),
+            &mut output,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("cannot read context prefix"));
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn envelope_requires_an_integer_sequence() {
+        for seq in [Value::Null, json!("7"), json!(1.5)] {
+            let input = json!({"seq":seq,"entry":{"type":"notice","text":"ok"}}).to_string();
+            let error = parse_entries(Cursor::new(input)).unwrap_err();
+            assert!(
+                format!("{error:#}")
+                    .contains("line 1: envelope `seq` must be a signed 64-bit integer")
+            );
+        }
+        let error =
+            parse_entries(Cursor::new(r#"{"entry":{"type":"notice","text":"ok"}}"#)).unwrap_err();
+        assert!(format!("{error:#}").contains("line 1: envelope `seq`"));
     }
 
     #[test]
@@ -552,7 +736,7 @@ mod tests {
         let history = parse(input);
         assert_eq!(history.skipped_unknown, 0);
         assert_eq!(history.entries.len(), 4);
-        let messages = build_context(history.entries).unwrap().messages;
+        let messages = build_context(history, None).unwrap().messages;
         // goal (system) + compaction summary + background completion
         assert_eq!(messages.len(), 3, "{messages:#?}");
         assert!(matches!(
@@ -597,7 +781,7 @@ mod tests {
 
         let before = MODEL_CALLS.load(Ordering::SeqCst);
         let history = parse(&input);
-        let messages = build_context(history.entries).unwrap().messages;
+        let messages = build_context(history, None).unwrap().messages;
         assert_eq!(MODEL_CALLS.load(Ordering::SeqCst), before);
         assert!(!marker.exists(), "the harness must never execute a tool");
         assert!(
@@ -612,7 +796,7 @@ mod tests {
 
     #[test]
     fn tool_spec_json_mirrors_the_actual_spec_fields() {
-        let bundle = build_context(vec![]).unwrap();
+        let bundle = build_context(parse(""), None).unwrap();
         assert_eq!(bundle.messages.len(), 0, "an empty history has no messages");
         let bash = bundle
             .tool_specs
