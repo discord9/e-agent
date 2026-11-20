@@ -1410,7 +1410,16 @@ function commitCompactionBoundary(summary, acc) {
 function renderEntry(entry, acc, pendingCards) {
   switch (entry.type) {
     case "message": return renderMessage(entry.message, acc, pendingCards);
-    case "compaction": return appendCompaction(entry.summary);
+    case "compaction":
+      // `retained` 是这次压缩留进模型上下文的尾部快照。history 的 head 段
+      // 以这次压缩开篇（更早的 Message 条目根本不在这一页），所以压缩前的
+      // 上下文只存在于这里，必须补渲染。顺序与 live 滚动一致：retained 尾部
+      // → 分界线 → 摘要（appendCompaction）。retained 不是独立条目，只由这
+      // 一处渲染，不会重复。
+      for (const message of entry.retained || []) {
+        renderMessage(message, acc, pendingCards);
+      }
+      return appendCompaction(entry.summary);
     case "notice":
     case "display": return appendNotice(entry.text);
     case "error": return appendError(entry.text);

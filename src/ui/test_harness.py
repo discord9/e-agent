@@ -9565,6 +9565,48 @@ async function main(){
     state.tasks.composerOpen = false; state.tasks.finishedCollapsed = true;
     lastTasksSig = fcSave.sig; lastTasksRenderedSig = fcSave.renderedSig;
     state.workspaces = fcSave.ws; state.workspace = fcSave.workspace; state.token = fcSave.token;
+
+    // ---- history 压缩边界：retained 尾部必须渲染在分界线之前 ----
+    // 服务端 head 段以最后一次压缩开篇（更早的 Message 条目根本不在这一页），
+    // 压缩前的上下文只存在于 entry.retained 里。重放顺序须与 live 滚动一致：
+    // retained 尾部 → 「—— 上下文已压缩 ——」→ 「摘要: …」→ 压缩后的条目，
+    // 且 retained 不是独立条目，只能渲染一次。
+    {
+      const retainedMessages = [
+        {User:{content:"保留用户消息", images:[]}},
+        {Assistant:{content:"保留助手消息",
+          tool_calls:[{id:"call-ret", name:"bash", arguments:'{"command":"echo retained"}'}],
+          reasoning:null}},
+        {Tool:{call_id:"call-ret", name:"bash", content:"保留工具结果", is_error:false, synthetic:false}},
+      ];
+      elsById["messages"].innerHTML = "";
+      renderEntries([
+        {type:"compaction", summary:"保留尾巴的摘要", retained: retainedMessages},
+        {type:"message", message:{User:{content:"压缩后用户消息", images:[]}}},
+      ], false);
+      const nodes = [...elsById["messages"].children];
+      const textOf = (node) => { const out = []; dumpText(node, out); return out.join("\n"); };
+      const at = (needle) => nodes.findIndex((node) => textOf(node).includes(needle));
+      const iUser = at("保留用户消息"), iAsst = at("保留助手消息"), iTool = at("保留工具结果");
+      const iBoundary = at("—— 上下文已压缩 ——"), iSummary = at("摘要: 保留尾巴的摘要");
+      const iAfter = at("压缩后用户消息");
+      chk("history compaction renders retained tail before the boundary",
+          iUser >= 0 && iAsst >= 0 && iTool >= 0 && iBoundary >= 0 && iSummary >= 0 && iAfter >= 0
+          && iUser < iAsst && iAsst < iTool && iTool < iBoundary
+          && iBoundary < iSummary && iSummary < iAfter,
+          "order=" + [iUser, iAsst, iTool, iBoundary, iSummary, iAfter].join(","));
+      chk("history compaction retained messages are not duplicated",
+          nodes.filter((node) => textOf(node).includes("保留用户消息")).length === 1
+          && nodes.filter((node) => textOf(node).includes("保留助手消息")).length === 1
+          && nodes.filter((node) => textOf(node).includes("保留工具结果")).length === 1
+          && nodes.filter((node) => textOf(node).includes("—— 上下文已压缩 ——")).length === 1,
+          "nodes=" + nodes.length);
+      const retainedToolCard = nodes.find((node) => node.classList && node.classList.contains("tool-card"));
+      chk("history compaction retained tool call keeps its result card",
+          !!retainedToolCard
+          && retainedToolCard.querySelector(".tool-state").textContent === "完成"
+          && textOf(retainedToolCard).includes("保留工具结果"));
+    }
   } catch(e){ console.log("MAIN ERROR:", String(e), "STACK:", e && e.stack); fail++; }
 
   console.log(fail===0 ? "ALL PASS" : fail+" FAILURES");
