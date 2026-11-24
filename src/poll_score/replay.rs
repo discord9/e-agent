@@ -52,8 +52,9 @@ struct Episode {
     /// Optional short name for the table; defaults to `#<position>`.
     #[serde(default)]
     id: String,
-    /// `positive` (a notice is required) | `negative` (silence is required) |
-    /// `unclear` (reported, not scored).
+    /// `positive` (a notice is required) | `negative` (silence is required;
+    /// `negative-but-similar` is accepted as the same thing) | `unclear`
+    /// (reported, not scored).
     #[serde(default)]
     label: String,
     /// The detector that SHOULD fire: `A`, `B`, `C`, `D`, `E` or `none`.
@@ -218,7 +219,7 @@ impl Summary {
                     "PASS"
                 }
             }
-            "negative" => {
+            "negative" | "negative-but-similar" => {
                 self.negatives += 1;
                 if replayed.notices == 0 {
                     self.negatives_silent += 1;
@@ -289,6 +290,18 @@ fn report(source: &str, episodes: &[Episode]) -> Summary {
         "\n{:<32} {:<9} {:<6} {:<7} {:<8} {:<9} result",
         "scenario", "label", "fired", "call #", "notices", "expected"
     );
+    let calls: usize = episodes.iter().map(|episode| episode.calls.len()).sum();
+    let missing = episodes
+        .iter()
+        .flat_map(|episode| &episode.calls)
+        .filter(|call| call.result.is_none())
+        .count();
+    if missing > 0 {
+        println!(
+            "note: {missing} of {calls} call(s) carry no \"result\"; their canonical arguments are \
+             fed instead, so detector B's \"same answer\" test cannot be verified from this corpus"
+        );
+    }
     let mut summary = Summary::default();
     for (position, episode) in episodes.iter().enumerate() {
         summary.add(position, episode);

@@ -178,6 +178,9 @@ pub struct PollWatch {
     /// E: one of those messages was followed by nothing but polling / shell
     /// no-ops. Waiting talk on its own is prose; it needs a wait-shaped turn.
     wait_activity: bool,
+    /// E: the reasoning text of the last message seen, so a string batched
+    /// rounds deliver twice is counted once.
+    last_reasoning: Option<String>,
     /// The shared once-per-turn latch: the first detector to fire owns the
     /// turn's single notice.
     armed: bool,
@@ -196,6 +199,8 @@ impl PollWatch {
         self.noops = 0;
         self.waits = 0;
         self.wait_activity = false;
+        // A new turn's reasoning is a new message even if the text repeats.
+        self.last_reasoning = None;
     }
 
     /// A background completion was injected at a model-call boundary: waiting
@@ -216,6 +221,15 @@ impl PollWatch {
     /// of them followed by nothing but polling / shell no-ops
     /// (`wait_activity`).
     pub fn reasoning(&mut self, reasoning: Option<&str>) -> Option<Notice> {
+        // The same reasoning string twice in a row is ONE message that batched
+        // rounds projected twice, not two thoughts: it neither adds to the
+        // streak nor breaks it.
+        if let (Some(last), Some(text)) = (self.last_reasoning.as_deref(), reasoning)
+            && last == text
+        {
+            return None;
+        }
+        self.last_reasoning = reasoning.map(str::to_owned);
         if !reasoning.is_some_and(|text| wait_stems(text) >= WAIT_STEMS_PER_MESSAGE) {
             // A message without the habit in it breaks the streak: two
             // messages ANYWHERE in the turn are not two CONSECUTIVE ones.
@@ -267,9 +281,13 @@ impl PollWatch {
         }
         let side_effect = background_started || mutating_tool(tool) || tasks_changed;
         // Wait counters need a higher bar than the shape chain: a real shell
-        // command (neither a no-op nor a wait) is work too, even though it is
-        // not a "side effect" for detector B.
-        let worked = side_effect || command.is_some_and(|command| !noop_command(command));
+        // command is work too, even though it is not a "side effect" for
+        // detector B. A command that merely WAITS in the shell is not work,
+        // even when more follows it (`sleep 30; echo ok`), while a compound
+        // command that does something real (`echo …; cat -n f`) is.
+        let shell_wait =
+            command.is_some_and(|command| is_sleep_wait(command) || noop_command(command));
+        let worked = side_effect || (command.is_some() && !shell_wait);
 
         // A: the same call as the immediately preceding one.
         let same_call = self.previous.as_ref().is_some_and(|previous| {
@@ -383,11 +401,10 @@ fn next_separator(text: &str) -> Option<usize> {
 /// `cd /x && sleep 30` → `sleep`, `env A=1 sleep 30` → `sleep`,
 /// `make test && sleep 1` → `make`.
 fn head_word(command: &str) -> Option<&str> {
-    let mut rest = command.trim_start();
+    let mut rest = strip_cd_prefix(command);
     loop {
         let word = rest.split_whitespace().next()?;
         match word {
-            "cd" => rest = rest.get(next_separator(rest)?..)?.trim_start(),
             "env" => {
                 rest = rest.get("env".len()..)?.trim_start();
                 while let Some(word) = rest.split_whitespace().next() {
@@ -409,25 +426,43 @@ fn is_sleep_wait(command: &str) -> bool {
     head_word(command) == Some("sleep")
 }
 
-/// Detector D's classifier: the first simple command changes nothing
-/// observable — no workspace write, no task state, no other program. A pipeline
-/// or a redirect runs or writes something real, so a command carrying an
-/// UNQUOTED `|` or `>` is never a no-op (`echo y | ./scripts/confirm.sh`,
-/// `echo x > notes.txt`).
+/// The command with any leading `cd … &&` / `cd … ;` workspace switch removed:
+/// `cd /x && sleep 30` → `sleep 30`. A bare `cd …` with nothing after it is
+/// left alone (it is not a command with an observable effect either way).
+fn strip_cd_prefix(command: &str) -> &str {
+    let mut rest = command.trim_start();
+    loop {
+        if rest.split_whitespace().next() != Some("cd") {
+            return rest;
+        }
+        match next_separator(rest) {
+            Some(end) => rest = rest.get(end..).map(str::trim_start).unwrap_or_default(),
+            None => return rest,
+        }
+    }
+}
+
+/// Detector D's classifier: ONE bare simple command that changes nothing
+/// observable — no workspace write, no task state, no other program. Anything
+/// compound is real work: a single `echo` in front of `cat -n file`, a pipeline
+/// into `./confirm.sh`, or a redirect all run or write something, so only a
+/// lone `echo …` / `printf …` / `date` / `true` / `:` / `pwd` / `whoami` /
+/// `sleep N` counts.
 fn noop_command(command: &str) -> bool {
-    if unquoted_shell_operator(command) {
+    let alone = strip_cd_prefix(command);
+    if compound_command(alone) {
         return false;
     }
     matches!(
-        head_word(command),
+        head_word(alone),
         Some("echo" | "date" | "true" | ":" | "pwd" | "whoami" | "sleep" | "printf")
     )
 }
 
-/// True when the command carries an unquoted `|` or `>` (`>>` is covered by the
-/// `>`): it pipes into or redirects into something that does real work. Quoted
-/// operators (`printf 'a > b'`) are ordinary text.
-fn unquoted_shell_operator(command: &str) -> bool {
+/// True when the command is more than one simple command: an unquoted `;`,
+/// `&` (so `&&` too), `|` (so `||` too), `>` (so `>>` too) or a newline.
+/// Quoted operators (`printf 'a > b'`, `echo "HOME=$HOME"`) are ordinary text.
+fn compound_command(command: &str) -> bool {
     let mut quote: Option<char> = None;
     for ch in command.chars() {
         match ch {
@@ -438,7 +473,7 @@ fn unquoted_shell_operator(command: &str) -> bool {
                     open => open,
                 };
             }
-            '|' | '>' if quote.is_none() => return true,
+            ';' | '&' | '|' | '>' | '\n' | '\r' if quote.is_none() => return true,
             _ => {}
         }
     }

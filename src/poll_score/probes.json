@@ -299,5 +299,60 @@
         "result": "130ms"
       }
     ]
+  },
+  {
+    "id": "n-echo-then-cat",
+    "label": "negative",
+    "variant": "none",
+    "note": "scored from real traffic: the head word is echo, but `cat -n <file>` does the work - D only counts ONE bare simple command",
+    "calls": [
+      {
+        "name": "bash",
+        "args": {
+          "command": "echo start; cat -n a.py"
+        },
+        "result": "start\n1 import os"
+      },
+      {
+        "name": "bash",
+        "args": {
+          "command": "echo start; cat -n b.py"
+        },
+        "result": "start\n1 import sys"
+      },
+      {
+        "name": "bash",
+        "args": {
+          "command": "echo start; cat -n c.py"
+        },
+        "result": "start\n1 import re"
+      }
+    ]
+  },
+  {
+    "id": "n-duplicated-reasoning",
+    "label": "negative",
+    "variant": "none",
+    "note": "scored from real traffic: the same reasoning string delivered twice because rounds are batched is ONE message, not two",
+    "reasoning": [
+      "Wait. I will wait for the completion notice.",
+      "Wait. I will wait for the completion notice."
+    ],
+    "calls": [
+      {
+        "name": "bash",
+        "args": {
+          "command": "echo noop"
+        },
+        "result": "noop"
+      },
+      {
+        "name": "bash",
+        "args": {
+          "command": "date"
+        },
+        "result": "20:15"
+      }
+    ]
   }
 ]

@@ -384,6 +384,43 @@ fn d_ignores_a_pipeline() {
     );
 }
 
+/// The live false positive: one `echo` in front of a real command. The head
+/// word is `echo`, but the line does work, so D must stay silent.
+#[test]
+fn d_ignores_a_command_chain() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    assert_eq!(
+        bash(&mut watch, "echo start; cat -n a.py", "start\n1 import os"),
+        None
+    );
+    assert_eq!(
+        bash(&mut watch, "echo start; cat -n b.py", "start\n1 import sys"),
+        None
+    );
+    assert_eq!(
+        bash(&mut watch, "echo start; cat -n c.py", "start\n1 import re"),
+        None
+    );
+}
+
+/// A lone `echo` with a quoted variable is still a no-op: the operators only
+/// count outside quotes.
+#[test]
+fn d_counts_a_bare_echo_with_a_quoted_variable() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    assert_eq!(
+        bash(&mut watch, "echo \"HOME=$HOME\"", "HOME=/home/x"),
+        None
+    );
+    assert_eq!(bash(&mut watch, "echo \"PWD=$PWD\"", "PWD=/work"), None);
+    assert_eq!(
+        bash(&mut watch, "echo \"HOME=$HOME\"", "HOME=/home/x"),
+        Some(Notice::Noop)
+    );
+}
+
 /// A redirect writes a file, so it is not a no-op either.
 #[test]
 fn d_ignores_a_redirect() {
@@ -456,16 +493,55 @@ fn e_stays_silent_when_the_turn_is_doing_real_work() {
     );
 }
 
-/// Waiting talk without a wait-shaped turn is prose: two messages back to back
-/// with no poll and no no-op between them never arm E.
+/// Waiting talk without a wait-shaped turn is prose: consecutive messages with
+/// no poll and no no-op among them never arm E.
 #[test]
 fn e_stays_silent_without_a_poll_or_noop_round() {
     let mut watch = PollWatch::default();
     watch.start_turn();
-    let talk = Some("Wait. I will wait for the completion notice.");
-    assert_eq!(watch.reasoning(talk), None);
-    assert_eq!(watch.reasoning(talk), None);
-    assert_eq!(watch.reasoning(talk), None);
+    for talk in [
+        "Wait. I will wait for the completion notice.",
+        "Wait. I am still waiting for the completion notice.",
+        "Wait. Waiting is all I can do.",
+    ] {
+        assert_eq!(watch.reasoning(Some(talk)), None);
+    }
+}
+
+/// The same reasoning string twice in a row is ONE message that batched rounds
+/// projected twice: it neither advances nor breaks the streak.
+#[test]
+fn e_ignores_a_duplicated_reasoning_string() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    let talk = "Wait. I will wait for the completion notice.";
+    assert_eq!(watch.reasoning(Some(talk)), None);
+    assert_eq!(bash(&mut watch, "echo noop", "noop"), None);
+    // The duplicate counts once: still a streak of ONE message.
+    assert_eq!(watch.reasoning(Some(talk)), None);
+    assert_eq!(bash(&mut watch, "date", "20:15"), None);
+    // The next genuinely different wait-narrating message is the second one.
+    assert_eq!(
+        watch.reasoning(Some("Wait. I am still waiting for it.")),
+        Some(Notice::WaitTalk)
+    );
+}
+
+/// Two different wait-narrating messages still fire on their own (the dedup is
+/// about exact repeats, not about the waiting rule itself).
+#[test]
+fn e_fires_on_two_different_wait_messages() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    assert_eq!(
+        watch.reasoning(Some("Wait. I will wait for the completion notice.")),
+        None
+    );
+    assert_eq!(bash(&mut watch, "echo noop", "noop"), None);
+    assert_eq!(
+        watch.reasoning(Some("Wait. I am still waiting for it.")),
+        Some(Notice::WaitTalk)
+    );
 }
 
 /// The messages must be CONSECUTIVE: an ordinary message in between breaks the
@@ -506,11 +582,16 @@ fn e_ignores_a_single_wait_in_one_message() {
 fn e_resets_after_real_work() {
     let mut watch = PollWatch::default();
     watch.start_turn();
-    let talk = Some("Wait. I need to wait for the notice.");
-    assert_eq!(watch.reasoning(talk), None);
+    assert_eq!(
+        watch.reasoning(Some("Wait. I need to wait for the notice.")),
+        None
+    );
     // A real command is progress: the waiting habit starts over.
     assert_eq!(bash(&mut watch, "cargo build", "compiled"), None);
-    assert_eq!(watch.reasoning(talk), None);
+    assert_eq!(
+        watch.reasoning(Some("Wait. I still need to wait for the notice.")),
+        None
+    );
 }
 
 /// The wait stem scanner counts `wait`, `waits`, `waiting` and `waited`, and
