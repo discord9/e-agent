@@ -26,11 +26,16 @@
 //! caught by the framing instead.
 //!
 //! A request carries the CLI's own envelope (`requestType`, `requestId`, and a
-//! conversation-derived `request.sessionId`), is repaired rather than refused
-//! where the wire tolerates it (empty parts, missing call/response ids, a
-//! drifted response name, a missing tool schema), and a 404 for a bare flash
-//! model is retried ONCE against that family's shared `-tiered` endpoint: a
-//! pinned client version is only allowed to reach that one.
+//! conversation-derived `request.sessionId`) and a DISCOVERED `project`:
+//! `loadCodeAssist` (once per instance, see `project_id`) names the account's
+//! `cloudaicompanionProject` — a real id for GCP/Workspace, the consumer
+//! literal [`PROJECT`] for `agy`'s own — and anything less falls back to that
+//! literal without failing the turn.
+//! The body is repaired rather than refused where the wire tolerates it (empty
+//! parts, missing call/response ids, a drifted response name, a missing tool
+//! schema), and a 404 for a bare flash model is retried ONCE against that
+//! family's shared `-tiered` endpoint: a pinned client version is only allowed
+//! to reach that one.
 //! Error messages carry the HTTP status, an allowlisted provider error code,
 //! and allowlisted `finishReason` constants only: a provider body can quote the
 //! submitted credentials and those messages are persisted in the session log.
@@ -55,9 +60,10 @@
 //! but no source shows a 429 flipping on those alone.
 //!
 //! Non-goals: model listing (`fetchAvailableModels`), image input
-//! (`supports_vision` is false), a retry framework (one 401 -> refresh ->
-//! retry, and one 404 -> `-tiered` fallback, never a loop), and any
-//! `generationConfig` reasoning mapping (a `thinkingConfig` is
+//! (`supports_vision` is false), account provisioning (`onboardUser`, the
+//! fallback reference clients use when discovery is empty), a retry framework
+//! (one 401 -> refresh -> retry, and one 404 -> `-tiered` fallback, never a
+//! loop), and any `generationConfig` reasoning mapping (a `thinkingConfig` is
 //! accepted with HTTP 200 but changed nothing observable, so
 //! `reasoning_effort`/`thinking` are inert on this wire).
 
@@ -84,7 +90,14 @@ pub(crate) const STREAM_URL: &str =
     "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse";
 /// Google OAuth refresh endpoint.
 pub(crate) const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-/// The only project id this endpoint accepts.
+/// Project discovery on the generation host: its `cloudaicompanionProject` is
+/// the id a generation body carries. It is per ACCOUNT, so no config key.
+pub(crate) const LOAD_ASSIST_URL: &str =
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
+/// The fallback project id: the literal `loadCodeAssist` itself returns for a
+/// CONSUMER account (`agy`'s own login). A GCP/Workspace account gets a real id
+/// from discovery instead; this stands in when discovery reports nothing, fails,
+/// or has not run yet.
 pub(crate) const PROJECT: &str = "aicode-consumers";
 /// `requestType` every CLI generation request carries.
 pub(crate) const REQUEST_TYPE: &str = "agent";
@@ -173,6 +186,12 @@ pub struct AntigravityModel {
     /// contents and then frozen, so each turn of the session — and every clone
     /// of this model — sends the same conversation segment.
     conversation: std::sync::Arc<std::sync::OnceLock<String>>,
+    /// The generation host's `loadCodeAssist` (see [`LOAD_ASSIST_URL`]).
+    load_assist_url: String,
+    /// The project id every body carries: discovered ONCE per model instance
+    /// by [`Self::project_id`], frozen like `conversation`, [`PROJECT`] on a
+    /// discovery that produced nothing.
+    project: std::sync::Arc<std::sync::OnceLock<String>>,
 }
 
 impl AntigravityModel {
@@ -205,6 +224,7 @@ impl AntigravityModel {
             reasoning_effort,
             stream_url: STREAM_URL.into(),
             token_endpoint: TOKEN_URL.into(),
+            load_assist_url: LOAD_ASSIST_URL.into(),
             token_file: home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
             cache_file: config_dir.join("antigravity-token.json"),
             client_id,
@@ -212,6 +232,7 @@ impl AntigravityModel {
             min_interval: Duration::from_millis(min_interval_ms.unwrap_or(DEFAULT_MIN_INTERVAL_MS)),
             last_request: Default::default(),
             conversation: Default::default(),
+            project: Default::default(),
         })
     }
 
@@ -229,12 +250,75 @@ impl AntigravityModel {
         (conversation, uuid_like(digest))
     }
 
+    /// The project id one request body carries, discovered once per model
+    /// instance by [`Self::discover_project`] and then frozen like
+    /// `conversation` (a clone shares the answer, sequential turns under
+    /// `&mut self` never race here).
+    async fn project_id(&self, token: &str) -> String {
+        if let Some(project) = self.project.get() {
+            return project.clone();
+        }
+        // A discovery that produced nothing is cached as the literal too: the
+        // account's project does not change within one model instance, and a
+        // failing lookup must not be retried on every turn.
+        let discovered = self
+            .discover_project(token)
+            .await
+            .unwrap_or_else(|| PROJECT.to_owned());
+        self.project.get_or_init(|| discovered).clone()
+    }
+
+    /// Ask `loadCodeAssist` for `cloudaicompanionProject` (the TOP-LEVEL field
+    /// of its body — no `response` envelope here, unlike the generation
+    /// stream). NEVER a turn failure: any failure, or an absent/empty field,
+    /// yields `None` and [`Self::project_id`] caches [`PROJECT`]; only a
+    /// generation error fails a turn. A failed body is never read or logged.
+    async fn discover_project(&self, token: &str) -> Option<String> {
+        self.pace().await;
+        let response = self
+            .client
+            .post(&self.load_assist_url)
+            // The same headers as generation: bearer token, the CLI user
+            // agent, and JSON content (`json()` sets the content type).
+            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .bearer_auth(token)
+            .json(&json!({"metadata": {"ideType": "ANTIGRAVITY"}}))
+            .send()
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::debug!("Antigravity project discovery failed ({error}); using {PROJECT}");
+                return None;
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            tracing::debug!("Antigravity project discovery: HTTP {status}; using {PROJECT}");
+            return None;
+        }
+        match response.json::<Value>().await {
+            Ok(body) => match body["cloudaicompanionProject"].as_str() {
+                Some(project) if !project.trim().is_empty() => Some(project.trim().to_owned()),
+                _ => {
+                    tracing::debug!("Antigravity project discovery is empty; using {PROJECT}");
+                    None
+                }
+            },
+            Err(error) => {
+                tracing::debug!("Antigravity project discovery unreadable: {error}");
+                None
+            }
+        }
+    }
+
     /// Reserve the next request slot: read the previous start under the lock,
     /// store this one, and RELEASE the lock before sleeping, so the network
     /// call never holds it. Taking the decision under the lock is what makes
     /// concurrent callers serialize — two parallel rounds cannot both pass at
     /// once, and each one waits its own remainder. Every request (the
-    /// generation POST, a refresh, the post-401 retry) goes through here.
+    /// generation POST, a refresh, the post-401 retry, the project discovery)
+    /// goes through here.
     async fn pace(&self) {
         if self.min_interval.is_zero() {
             return;
@@ -552,6 +636,8 @@ impl AntigravityModel {
         // PER REQUEST by `complete`, not here: its step counts the requests of
         // one turn, and the retries are made there.
         Ok(json!({
+            // The fallback: `complete` replaces it with the discovered id
+            // before the first POST (see `project_id`).
             "project": PROJECT,
             "model": self.model,
             "requestType": REQUEST_TYPE,
@@ -598,6 +684,9 @@ impl Model for AntigravityModel {
         let mut step = 0;
         set_request_id(&mut request, &conversation, &trajectory, step);
         let token = self.access_token().await?;
+        // The builder's `project` is the fallback; the discovered id replaces
+        // it here, before the first POST, and rides every retry below too.
+        request["project"] = json!(self.project_id(&token).await);
         let mut response = self.send(&token, &request).await?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             // One bounded recovery: refresh once, then retry the same body.

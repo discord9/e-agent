@@ -226,6 +226,10 @@ fn model_for(fake: &Fake, token_file: PathBuf, cache_file: PathBuf) -> Antigravi
             fake.address
         ),
         token_endpoint: format!("http://{}/token", fake.address),
+        // Discovery is pointed away from the fake by default: these tests
+        // count their own requests, and a refused connection is an instant
+        // fallback to `PROJECT` (the discovery tests set this at the fake).
+        load_assist_url: "http://127.0.0.1:1/v1internal:loadCodeAssist".into(),
         token_file,
         cache_file,
         client_id: Some(TEST_CLIENT_ID.into()),
@@ -234,6 +238,7 @@ fn model_for(fake: &Fake, token_file: PathBuf, cache_file: PathBuf) -> Antigravi
         // tests set a real interval on the model.
         min_interval: std::time::Duration::ZERO,
         conversation: Default::default(),
+        project: Default::default(),
         last_request: Default::default(),
     }
 }
@@ -353,6 +358,169 @@ async fn streams_text_deltas_and_maps_usage() {
         "bash"
     );
     assert!(!dir.path().join("cache/antigravity-token.json").exists());
+}
+
+/// A model whose discovery POST and generation POSTs all reach ONE fake: the
+/// `loadCodeAssist` request is answered with `discovery`, every other one with
+/// one text turn. The fake is returned so a caller can count and inspect.
+async fn discovery_model(
+    dir: &Path,
+    discovery: (u16, String),
+    turns: usize,
+) -> (AntigravityModel, Fake) {
+    let token_file = write_agy_token(
+        dir,
+        "test-token",
+        Utc::now() + ChronoDuration::hours(1),
+        "refresh-token",
+    );
+    let body = sse_body(&[text_element("ok")]);
+    let fake = spawn_fake(turns + 1, move |_, path| {
+        if path.contains("loadCodeAssist") {
+            discovery.clone()
+        } else {
+            (200, body.clone())
+        }
+    })
+    .await;
+    let mut model = model_for(&fake, token_file, dir.join("cache/token.json"));
+    model.load_assist_url = format!("http://{}/v1internal:loadCodeAssist", fake.address);
+    (model, fake)
+}
+
+/// The project id a discovery POST reports is the one the generation body
+/// carries, and the discovery POST itself sends the generation headers.
+#[tokio::test]
+async fn discovered_project_rides_the_generation_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut model, fake) = discovery_model(
+        dir.path(),
+        (
+            200,
+            json!({"cloudaicompanionProject": "gcp-project-42"}).to_string(),
+        ),
+        1,
+    )
+    .await;
+    let (assistant, _) = model
+        .complete(
+            &[Message::User {
+                content: "say ok".into(),
+                images: Vec::new(),
+            }],
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(assistant.content.as_deref(), Some("ok"));
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2, "one discovery, one generation");
+    let (path, headers, body) = &requests[0];
+    assert_eq!(path, "/v1internal:loadCodeAssist");
+    assert_eq!(body["metadata"]["ideType"], "ANTIGRAVITY");
+    let lower = headers.to_ascii_lowercase();
+    assert!(
+        lower.contains("authorization: bearer test-token"),
+        "{lower}"
+    );
+    assert!(
+        headers.contains(&format!("user-agent: {USER_AGENT}")),
+        "{headers}"
+    );
+    assert!(lower.contains("content-type: application/json"), "{lower}");
+    assert_eq!(requests[1].2["project"], "gcp-project-42");
+}
+
+/// Discovery that names nothing — an empty field, or no field at all — keeps
+/// the consumer literal: that IS what a consumer account is told anyway.
+#[tokio::test]
+async fn empty_discovered_project_keeps_the_consumer_literal() {
+    for discovery in [json!({"cloudaicompanionProject": ""}), json!({})] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut model, fake) = discovery_model(dir.path(), (200, discovery.to_string()), 1).await;
+        model
+            .complete(
+                &[Message::User {
+                    content: "say ok".into(),
+                    images: Vec::new(),
+                }],
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 2, "{discovery}");
+        assert_eq!(requests[1].2["project"], PROJECT, "{discovery}");
+    }
+}
+
+/// A FAILED discovery is not a failed turn: a 500 falls back to the literal and
+/// the generation goes ahead. Only a generation error fails a turn.
+#[tokio::test]
+async fn discovery_failure_keeps_the_consumer_literal_and_the_turn_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut model, fake) = discovery_model(
+        dir.path(),
+        (500, json!({"error": {"code": 500}}).to_string()),
+        1,
+    )
+    .await;
+    let (assistant, _) = model
+        .complete(
+            &[Message::User {
+                content: "say ok".into(),
+                images: Vec::new(),
+            }],
+            &[],
+            None,
+        )
+        .await
+        .expect("a failed discovery does not fail the turn");
+    assert_eq!(assistant.content.as_deref(), Some("ok"));
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2, "discovery, then the generation");
+    assert_eq!(requests[1].2["project"], PROJECT);
+}
+
+/// The project is looked up ONCE per model instance: two turns make one
+/// discovery POST, and both bodies carry the discovered id.
+#[tokio::test]
+async fn discovery_runs_once_per_model_across_two_turns() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut model, fake) = discovery_model(
+        dir.path(),
+        (
+            200,
+            json!({"cloudaicompanionProject": "gcp-project-42"}).to_string(),
+        ),
+        2,
+    )
+    .await;
+    for _ in 0..2 {
+        model
+            .complete(
+                &[Message::User {
+                    content: "say ok".into(),
+                    images: Vec::new(),
+                }],
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 3, "one discovery, two generations");
+    let discoveries = requests
+        .iter()
+        .filter(|(path, _, _)| path.contains("loadCodeAssist"))
+        .count();
+    assert_eq!(discoveries, 1, "fetched once per model instance");
+    for request in &requests[1..] {
+        assert_eq!(request.2["project"], "gcp-project-42");
+    }
 }
 
 #[tokio::test]
@@ -1262,6 +1430,7 @@ fn tool_result_body_echoes_signature_and_function_response() {
         reasoning_effort: None,
         stream_url: "http://127.0.0.1:1/stream".into(),
         token_endpoint: "http://127.0.0.1:1/token".into(),
+        load_assist_url: "http://127.0.0.1:1/v1internal:loadCodeAssist".into(),
         token_file: dir.path().join("agy.json"),
         cache_file: dir.path().join("cache.json"),
         client_id: None,
@@ -1269,6 +1438,7 @@ fn tool_result_body_echoes_signature_and_function_response() {
         min_interval: std::time::Duration::ZERO,
         last_request: Default::default(),
         conversation: Default::default(),
+        project: Default::default(),
     };
     let messages = vec![
         Message::User {
@@ -2719,6 +2889,7 @@ fn history_tool_schema_rides_the_wire() {
         reasoning_effort: None,
         stream_url: "http://127.0.0.1:1/stream".into(),
         token_endpoint: "http://127.0.0.1:1/token".into(),
+        load_assist_url: "http://127.0.0.1:1/v1internal:loadCodeAssist".into(),
         token_file: dir.path().join("agy.json"),
         cache_file: dir.path().join("cache.json"),
         client_id: None,
@@ -2726,6 +2897,7 @@ fn history_tool_schema_rides_the_wire() {
         min_interval: std::time::Duration::ZERO,
         last_request: Default::default(),
         conversation: Default::default(),
+        project: Default::default(),
     };
     let specs = builtin_specs(dir.path());
     assert!(specs.iter().any(|spec| spec.name == "history"));
@@ -2897,6 +3069,7 @@ fn request_metadata_carries_type_id_and_derived_session() {
         reasoning_effort: None,
         stream_url: "http://127.0.0.1:1/stream".into(),
         token_endpoint: "http://127.0.0.1:1/token".into(),
+        load_assist_url: "http://127.0.0.1:1/v1internal:loadCodeAssist".into(),
         token_file: dir.path().join("agy.json"),
         cache_file: dir.path().join("cache.json"),
         client_id: None,
@@ -2904,6 +3077,7 @@ fn request_metadata_carries_type_id_and_derived_session() {
         min_interval: std::time::Duration::ZERO,
         last_request: Default::default(),
         conversation: Default::default(),
+        project: Default::default(),
     };
     let user = Message::User {
         content: "hi".into(),
@@ -3164,6 +3338,7 @@ fn request_repair_fills_ids_aligns_names_and_drops_empty_parts() {
         reasoning_effort: None,
         stream_url: "http://127.0.0.1:1/stream".into(),
         token_endpoint: "http://127.0.0.1:1/token".into(),
+        load_assist_url: "http://127.0.0.1:1/v1internal:loadCodeAssist".into(),
         token_file: dir.path().join("agy.json"),
         cache_file: dir.path().join("cache.json"),
         client_id: None,
@@ -3171,6 +3346,7 @@ fn request_repair_fills_ids_aligns_names_and_drops_empty_parts() {
         min_interval: std::time::Duration::ZERO,
         last_request: Default::default(),
         conversation: Default::default(),
+        project: Default::default(),
     };
     let messages = vec![
         // An empty prompt part would be an empty `text` part on the wire.
