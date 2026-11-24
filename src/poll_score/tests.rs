@@ -194,6 +194,65 @@ fn b_stays_silent_when_a_write_between_the_polls_made_progress() {
     assert_eq!(bash(&mut watch, "echo wait3", "wait3"), None);
 }
 
+/// A numeric item selector is not a poll counter: a sweep that reports its own
+/// full results keeps coming back with a different answer, so B stays silent.
+#[test]
+fn b_ignores_a_numeric_sweep_that_reports_full_results() {
+    let report = |size: &str, mean: &str, allocs: &str| {
+        format!(
+            "size={size}\n  iterations: 200\n  mean: {mean}\n  stddev: 0.8ms\n  p50: 12.1ms\n  p99: 14.8ms\n  throughput: 8.1 Mops/s\n  allocations: {allocs}\n  peak memory: 1.2MB\n  status: ok"
+        )
+    };
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    for (size, mean, allocs) in [
+        ("100", "12.4ms", "3"),
+        ("200", "48.2ms", "7"),
+        ("300", "130.9ms", "0"),
+    ] {
+        let command = format!("./bench --size {size}");
+        assert_eq!(
+            bash(&mut watch, &command, &report(size, mean, allocs)),
+            None
+        );
+    }
+}
+
+/// The same shape with the SAME answer still arms B, however long the answer
+/// is (the result is part of the shape, not a veto).
+#[test]
+fn b_fires_when_the_long_results_match_exactly() {
+    let report = "size=1\n  iterations: 200\n  mean: 12.4ms\n  stddev: 0.8ms\n  p50: 12.1ms\n  p99: 14.8ms\n  throughput: 8.1 Mops/s\n  allocations: 3\n  peak memory: 1.2MB\n  status: ok";
+    assert!(
+        report.len() > NEAR_RESULT_BYTES,
+        "the exact-match branch needs a long result"
+    );
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    assert_eq!(bash(&mut watch, "./bench --size 1", report), None);
+    assert_eq!(bash(&mut watch, "./bench --size 2", report), None);
+    assert_eq!(
+        bash(&mut watch, "./bench --size 3", report),
+        Some(Notice::Shape)
+    );
+}
+
+/// Documented limit, kept as a test so it cannot change silently: a result that
+/// differs ONLY in its digits is the same answer as far as B can tell — which
+/// is exactly what makes `echo wait1/2/3` a repeat. A terse numeric sweep looks
+/// identical, so it still arms (see `probes.json` `u-terse-sweep-output`).
+#[test]
+fn b_treats_terse_digit_only_results_as_the_same_answer() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    assert_eq!(bash(&mut watch, "./bench --size 100", "12ms"), None);
+    assert_eq!(bash(&mut watch, "./bench --size 200", "48ms"), None);
+    assert_eq!(
+        bash(&mut watch, "./bench --size 300", "130ms"),
+        Some(Notice::Shape)
+    );
+}
+
 /// File tools are never shape-checked: reading five different files in a row is
 /// ordinary work.
 #[test]
@@ -305,6 +364,38 @@ fn d_resets_on_a_real_command() {
     assert_eq!(bash(&mut watch, "echo noop3", "noop3"), None);
 }
 
+/// A pipeline runs a real program, so the head word `echo` does not make the
+/// command a no-op.
+#[test]
+fn d_ignores_a_pipeline() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    assert_eq!(
+        bash(&mut watch, "echo y | ./scripts/confirm.sh", "confirmed"),
+        None
+    );
+    assert_eq!(
+        bash(&mut watch, "echo n | ./scripts/confirm.sh", "cancelled"),
+        None
+    );
+    assert_eq!(
+        bash(&mut watch, "echo y | ./scripts/confirm.sh", "confirmed"),
+        None
+    );
+}
+
+/// A redirect writes a file, so it is not a no-op either.
+#[test]
+fn d_ignores_a_redirect() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    assert_eq!(bash(&mut watch, "echo one > notes.txt", "wrote"), None);
+    assert_eq!(bash(&mut watch, "echo two > notes.txt", "wrote"), None);
+    assert_eq!(bash(&mut watch, "echo three >> notes.txt", "wrote"), None);
+    // The operator only counts outside quotes: printing it is still a no-op.
+    assert_eq!(bash(&mut watch, "printf 'a > b'", "a > b"), None);
+}
+
 /// A workspace write resets the no-op counter too.
 #[test]
 fn d_resets_when_a_write_file_lands_between_the_no_ops() {
@@ -324,8 +415,9 @@ fn d_resets_when_a_write_file_lands_between_the_no_ops() {
     assert_eq!(bash(&mut watch, "date", "20:16"), None);
 }
 
-/// Detector E: a second message in the turn whose reasoning repeats the wait
-/// stem arms; a single stray "wait" per message never does.
+/// Detector E: a second consecutive message whose reasoning repeats the wait
+/// stem arms, provided the turn is doing nothing but shell no-ops. A single
+/// stray "wait" per message never does.
 #[test]
 fn e_fires_on_the_second_wait_talk_message() {
     let mut watch = PollWatch::default();
@@ -334,9 +426,66 @@ fn e_fires_on_the_second_wait_talk_message() {
         watch.reasoning(Some("Wait. I should wait for the completion notice.")),
         None
     );
+    // Corroboration: the round that message described did nothing but poll.
+    assert_eq!(bash(&mut watch, "echo noop", "noop"), None);
     assert_eq!(
         watch.reasoning(Some("Wait. I will wait for the completion notice again.")),
         Some(Notice::WaitTalk)
+    );
+}
+
+/// The interjection sense of "wait" is not waiting for a task: when the turn is
+/// doing real work (reading code), E stays silent.
+#[test]
+fn e_stays_silent_when_the_turn_is_doing_real_work() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    assert_eq!(
+        watch.reasoning(Some("Wait, that is the wrong borrow. Wait, it is in a.rs.")),
+        None
+    );
+    assert_eq!(
+        call(&mut watch, "read_file", r#"{"path":"a.rs"}"#, "fn a() {}"),
+        None
+    );
+    assert_eq!(
+        watch.reasoning(Some(
+            "Wait, the call site is wrong. Wait, no, it is the borrow."
+        )),
+        None
+    );
+}
+
+/// Waiting talk without a wait-shaped turn is prose: two messages back to back
+/// with no poll and no no-op between them never arm E.
+#[test]
+fn e_stays_silent_without_a_poll_or_noop_round() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    let talk = Some("Wait. I will wait for the completion notice.");
+    assert_eq!(watch.reasoning(talk), None);
+    assert_eq!(watch.reasoning(talk), None);
+    assert_eq!(watch.reasoning(talk), None);
+}
+
+/// The messages must be CONSECUTIVE: an ordinary message in between breaks the
+/// streak.
+#[test]
+fn e_needs_consecutive_wait_talk_messages() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    assert_eq!(
+        watch.reasoning(Some("Wait. I will wait for the notice.")),
+        None
+    );
+    assert_eq!(bash(&mut watch, "echo noop", "noop"), None);
+    assert_eq!(
+        watch.reasoning(Some("Now let me look at the borrow check.")),
+        None
+    );
+    assert_eq!(
+        watch.reasoning(Some("Wait. I will wait for the notice again.")),
+        None
     );
 }
 

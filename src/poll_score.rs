@@ -13,10 +13,17 @@
 //! | detector | trigger | fires on |
 //! |----------|---------|----------|
 //! | [`Notice::Repeat`]   | same tool + canonical arguments + identical result | 2nd call |
-//! | [`Notice::Shape`]    | same digit-normalised `bash`/poll shape             | 3rd call |
+//! | [`Notice::Shape`]    | same digit-normalised `bash`/poll shape AND result | 3rd call |
 //! | [`Notice::Sleep`]    | `bash` whose first command is `sleep`              | 2nd in a turn |
-//! | [`Notice::Noop`]     | `bash` whose first command is a no-op              | 3rd in a turn |
-//! | [`Notice::WaitTalk`] | assistant reasoning repeating the `wait` stem      | 2nd message in a turn |
+//! | [`Notice::Noop`]     | `bash` whose first command is a no-op (no `|`/`>`)  | 3rd in a turn |
+//! | [`Notice::WaitTalk`] | consecutive assistant messages repeating `wait`     | 2nd message in a turn |
+//!
+//! Two of them are deliberately narrow, because a shape that looks like a poll
+//! is often real work: [`Notice::Shape`] also requires the RESULTS to match (a
+//! numeric item selector such as `./bench --size 100/200/300` produces
+//! different results, a poll counter does not), and [`Notice::WaitTalk`] also
+//! requires the turn to be doing nothing but polling / shell no-ops (saying
+//! "wait" while debugging a borrow error is prose, not waiting).
 //!
 //! Precedence, highest first: Repeat, Shape, Sleep, Noop, WaitTalk. A `sleep`
 //! is also a no-op (so `Sleep` and `Noop` both accrue on the same call), but
@@ -55,6 +62,13 @@ const WAIT_TALK_AT: u32 = 2;
 /// `wait` stems needed INSIDE one message to count as sustained waiting talk
 /// (`wait`, `waits`, `waiting`, `waited`), so a single stray "wait" is ignored.
 const WAIT_STEMS_PER_MESSAGE: usize = 2;
+
+/// Detector B compares results, not just command shapes: a result at most this
+/// many bytes only has to match with its digits erased (a poll echoes the
+/// counter back — `wait1`/`wait2`), while anything longer must match exactly,
+/// because a long output that differs even in its digits is a different run
+/// (`./bench --size 100` reports its own timings), not the same answer again.
+const NEAR_RESULT_BYTES: usize = 120;
 
 /// Compact, key-sorted JSON: object keys sorted recursively, array order
 /// preserved, no whitespace. Two calls are "the same call" exactly when their
@@ -113,19 +127,32 @@ struct Call {
     digest: String,
 }
 
+/// Detector B's notion of "the same shape": the tool, its digit-normalised
+/// command, and the result fingerprint (see [`result_fingerprint`]). The result
+/// belongs in the key because calls with alike command lines are only a repeat
+/// when they also come back with alike answers.
+#[derive(PartialEq, Eq)]
+struct Shape {
+    tool: String,
+    command: String,
+    result: String,
+}
+
 /// Which detector reported the advisory notice. The caller maps it to the
 /// constant text that describes what was actually observed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Notice {
     /// A: the immediately preceding call was the same call.
     Repeat,
-    /// B: three consecutive calls of the same digit-normalised shape.
+    /// B: three consecutive calls of the same digit-normalised shape whose
+    /// results match too.
     Shape,
     /// C: a second `sleep`-first command this turn.
     Sleep,
-    /// D: a third do-nothing command this turn.
+    /// D: a third do-nothing command this turn (no pipeline, no redirect).
     Noop,
-    /// E: a second assistant message this turn that talks about waiting.
+    /// E: a second consecutive assistant message that talks about waiting
+    /// while the turn does nothing but poll and no-op.
     WaitTalk,
 }
 
@@ -139,13 +166,18 @@ pub struct PollWatch {
     /// A: the previous call and how many times it has just repeated.
     previous: Option<Call>,
     repeats: u32,
-    /// B: the previous shape and how many consecutive calls share it.
-    shape: Option<(String, String)>,
+    /// B: the previous shape (command and result) and how many consecutive
+    /// calls share it.
+    shape: Option<Shape>,
     shapes: u32,
-    /// C, D, E: per-turn counters.
+    /// C, D: per-turn counters.
     sleeps: u32,
     noops: u32,
+    /// E: consecutive assistant messages whose reasoning repeats the wait stem.
     waits: u32,
+    /// E: one of those messages was followed by nothing but polling / shell
+    /// no-ops. Waiting talk on its own is prose; it needs a wait-shaped turn.
+    wait_activity: bool,
     /// The shared once-per-turn latch: the first detector to fire owns the
     /// turn's single notice.
     armed: bool,
@@ -163,6 +195,7 @@ impl PollWatch {
         self.sleeps = 0;
         self.noops = 0;
         self.waits = 0;
+        self.wait_activity = false;
     }
 
     /// A background completion was injected at a model-call boundary: waiting
@@ -171,15 +204,27 @@ impl PollWatch {
         self.sleeps = 0;
         self.noops = 0;
         self.waits = 0;
+        self.wait_activity = false;
     }
 
     /// Detector E, called once per assistant message with its reasoning text.
+    ///
+    /// Waiting talk on its own proves nothing: "Wait, that is the wrong borrow"
+    /// is reasoning about a mistake. E therefore wants TWO CONSECUTIVE messages
+    /// that repeat the stem, no real progress between them (any write/edit, or
+    /// a real command, clears the streak in [`Self::observe`]), and at least one
+    /// of them followed by nothing but polling / shell no-ops
+    /// (`wait_activity`).
     pub fn reasoning(&mut self, reasoning: Option<&str>) -> Option<Notice> {
         if !reasoning.is_some_and(|text| wait_stems(text) >= WAIT_STEMS_PER_MESSAGE) {
+            // A message without the habit in it breaks the streak: two
+            // messages ANYWHERE in the turn are not two CONSECUTIVE ones.
+            self.waits = 0;
+            self.wait_activity = false;
             return None;
         }
         self.waits = self.waits.saturating_add(1);
-        if self.waits == WAIT_TALK_AT {
+        if self.waits >= WAIT_TALK_AT && self.wait_activity {
             return self.arm(Some(Notice::WaitTalk));
         }
         None
@@ -240,13 +285,19 @@ impl PollWatch {
         self.previous = Some(Call {
             tool: tool.to_owned(),
             arguments: canonical,
-            digest: result_digest,
+            digest: result_digest.clone(),
         });
 
         // B: only polling-prone tools. A file tool is NEVER here — reading five
-        // different files in a row is ordinary work, not thrash.
-        let shape = polling_tool(tool)
-            .then(|| (tool.to_owned(), command.map(shape_of).unwrap_or_default()));
+        // different files in a row is ordinary work, not thrash. The result is
+        // part of the shape: a numeric item selector (`--size 100/200/300`, or
+        // three different numbered test suites) makes the calls do different
+        // work, while a poll counter comes back with the same answer.
+        let shape = polling_tool(tool).then(|| Shape {
+            tool: tool.to_owned(),
+            command: command.map(shape_of).unwrap_or_default(),
+            result: result_fingerprint(result, &result_digest),
+        });
         self.shapes = if side_effect || shape.is_none() || self.shape != shape {
             1
         } else {
@@ -260,13 +311,22 @@ impl PollWatch {
             self.sleeps = 0;
             self.noops = 0;
             self.waits = 0;
+            self.wait_activity = false;
         }
         let sleep_wait = tool == "bash" && command.is_some_and(is_sleep_wait);
+        let noop = tool == "bash" && command.is_some_and(noop_command);
         if sleep_wait {
             self.sleeps = self.sleeps.saturating_add(1);
         }
-        if tool == "bash" && command.is_some_and(noop_command) {
+        if noop {
             self.noops = self.noops.saturating_add(1);
+        }
+        // E's corroboration: while a wait-talk streak is running, remember
+        // whether the turn is really doing nothing but polling and shell
+        // no-ops. `worked` above already ended the streak on real progress, so
+        // a call that reaches here with a streak alive made no progress either.
+        if self.waits > 0 && (tool == "get_background_tasks" || sleep_wait || noop) {
+            self.wait_activity = true;
         }
 
         // Precedence: the most literal evidence wins, and only one notice can
@@ -350,14 +410,39 @@ fn is_sleep_wait(command: &str) -> bool {
 }
 
 /// Detector D's classifier: the first simple command changes nothing
-/// observable — no workspace write, no task state. `printf` counts only with
-/// no redirect (`>` anywhere in the command means it writes).
+/// observable — no workspace write, no task state, no other program. A pipeline
+/// or a redirect runs or writes something real, so a command carrying an
+/// UNQUOTED `|` or `>` is never a no-op (`echo y | ./scripts/confirm.sh`,
+/// `echo x > notes.txt`).
 fn noop_command(command: &str) -> bool {
-    match head_word(command) {
-        Some("echo" | "date" | "true" | ":" | "pwd" | "whoami" | "sleep") => true,
-        Some("printf") => !command.contains('>'),
-        _ => false,
+    if unquoted_shell_operator(command) {
+        return false;
     }
+    matches!(
+        head_word(command),
+        Some("echo" | "date" | "true" | ":" | "pwd" | "whoami" | "sleep" | "printf")
+    )
+}
+
+/// True when the command carries an unquoted `|` or `>` (`>>` is covered by the
+/// `>`): it pipes into or redirects into something that does real work. Quoted
+/// operators (`printf 'a > b'`) are ordinary text.
+fn unquoted_shell_operator(command: &str) -> bool {
+    let mut quote: Option<char> = None;
+    for ch in command.chars() {
+        match ch {
+            '\'' | '"' => {
+                quote = match quote {
+                    Some(open) if open == ch => None,
+                    None => Some(ch),
+                    open => open,
+                };
+            }
+            '|' | '>' if quote.is_none() => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Detector B's shape: every run of ASCII digits becomes `#`, whitespace runs
@@ -384,6 +469,18 @@ fn shape_of(command: &str) -> String {
         }
     }
     out.trim_end().to_owned()
+}
+
+/// Detector B's result fingerprint: a SHORT result is compared with its digits
+/// erased (a poll echoes the counter back — `wait1`, `wait2`), while a longer
+/// one must match exactly, because a long output that differs even in its digits
+/// is a different run, not the same answer repeated.
+fn result_fingerprint(result: &str, digest: &str) -> String {
+    if result.len() <= NEAR_RESULT_BYTES {
+        format!("n:{}", shape_of(result))
+    } else {
+        format!("h:{digest}")
+    }
 }
 
 /// Detector E's classifier: how often `wait` appears as a word stem (`wait`,
@@ -418,5 +515,7 @@ fn wait_stems(text: &str) -> usize {
         .count()
 }
 
+#[cfg(test)]
+mod replay;
 #[cfg(test)]
 mod tests;
