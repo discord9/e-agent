@@ -1,0 +1,422 @@
+//! Advisory detectors for a turn spent waiting instead of ending.
+//!
+//! `get_background_tasks` renders only `#id: label (role)`, optional tags and
+//! (for bash tasks) the full command — no output, no progress, no timestamps —
+//! and a background completion is pushed into the next model call on its own,
+//! so an identical second call cannot change the answer. The file keeps its
+//! historical name; nothing here scores anything. Five BINARY detectors watch
+//! finished tool calls and the current turn's reasoning, and the first one to
+//! fire reports one [`Notice`]; the caller (`Agent::run_loop`) renders it as a
+//! single advisory `SessionEntry::Notice` on the next request. Nothing here
+//! edits a tool result, ends a turn, or keeps a score.
+//!
+//! | detector | trigger | fires on |
+//! |----------|---------|----------|
+//! | [`Notice::Repeat`]   | same tool + canonical arguments + identical result | 2nd call |
+//! | [`Notice::Shape`]    | same digit-normalised `bash`/poll shape             | 3rd call |
+//! | [`Notice::Sleep`]    | `bash` whose first command is `sleep`              | 2nd in a turn |
+//! | [`Notice::Noop`]     | `bash` whose first command is a no-op              | 3rd in a turn |
+//! | [`Notice::WaitTalk`] | assistant reasoning repeating the `wait` stem      | 2nd message in a turn |
+//!
+//! Precedence, highest first: Repeat, Shape, Sleep, Noop, WaitTalk. A `sleep`
+//! is also a no-op (so `Sleep` and `Noop` both accrue on the same call), but
+//! `Sleep` fires one call earlier and wins there. Shape never overlaps Repeat
+//! on the same call: Repeat needs (tool, arguments, result) to be identical and
+//! a `bash` shape match needs the arguments to differ by more than key order.
+//! The once-per-turn latch ([`PollWatch::arm`]) caps delivery at one notice per
+//! turn, so two detectors can never produce two notices in the same turn.
+
+use serde_json::Value;
+
+/// Detector A fires on the FIRST repeat — the SECOND occurrence of the same
+/// call. One identical pair is proof already: the second call returned
+/// everything the first one did, so it cannot have changed the answer.
+const REPEAT_AT: u32 = 1;
+
+/// Detector B fires on the THIRD consecutive same-shape call. Calls whose
+/// arguments differ (even only by a counter) can still be two genuinely
+/// different steps, so it takes a third before the run is called thrash.
+const SHAPE_AT: u32 = 3;
+
+/// Detector C fires on the SECOND `sleep`-first command in a turn: one short
+/// sleep is legitimate pacing, a second one is waiting instead of ending the
+/// turn.
+const SLEEP_AT: u32 = 2;
+
+/// Detector D fires on the THIRD no-op command in a turn. D's set is wider than
+/// C's (`date`, `echo`, `pwd`, …), so it needs a third occurrence; C, which
+/// recognises the single clearest wait command, already fires at two.
+const NOOP_AT: u32 = 3;
+
+/// Detector E fires on the SECOND assistant message of a turn whose reasoning
+/// carries the `wait` stem. One message is a stray thought, two are a habit.
+const WAIT_TALK_AT: u32 = 2;
+
+/// `wait` stems needed INSIDE one message to count as sustained waiting talk
+/// (`wait`, `waits`, `waiting`, `waited`), so a single stray "wait" is ignored.
+const WAIT_STEMS_PER_MESSAGE: usize = 2;
+
+/// Compact, key-sorted JSON: object keys sorted recursively, array order
+/// preserved, no whitespace. Two calls are "the same call" exactly when their
+/// canonical forms match.
+pub fn canonicalize_arguments(value: &Value) -> String {
+    fn push(value: &Value, out: &mut String) {
+        match value {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort_unstable();
+                out.push('{');
+                for (index, key) in keys.into_iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    // Reuse serde's string escaping so unicode and quotes
+                    // canonicalize exactly like the rest of the wire format.
+                    out.push_str(&Value::String(key.clone()).to_string());
+                    out.push(':');
+                    push(&map[key], out);
+                }
+                out.push('}');
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    push(item, out);
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut out = String::new();
+    push(value, &mut out);
+    out
+}
+
+/// First 16 hex chars of the sha256 of a result text, so comparing results
+/// costs constant space even for a megabyte-sized tool output.
+fn digest(text: &str) -> String {
+    crate::agent::image_sha256(text.as_bytes())
+        .chars()
+        .take(16)
+        .collect()
+}
+
+/// One observed call, reduced to what "the same call" means (detector A).
+#[derive(PartialEq, Eq)]
+struct Call {
+    tool: String,
+    arguments: String,
+    digest: String,
+}
+
+/// Which detector reported the advisory notice. The caller maps it to the
+/// constant text that describes what was actually observed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Notice {
+    /// A: the immediately preceding call was the same call.
+    Repeat,
+    /// B: three consecutive calls of the same digit-normalised shape.
+    Shape,
+    /// C: a second `sleep`-first command this turn.
+    Sleep,
+    /// D: a third do-nothing command this turn.
+    Noop,
+    /// E: a second assistant message this turn that talks about waiting.
+    WaitTalk,
+}
+
+/// Consecutive-call and per-turn wait detectors for one session.
+///
+/// The chains (A, B) are a property of the tool-call sequence and survive a
+/// turn boundary; the counters (C, D, E) and the arming latch are per turn and
+/// reset in [`Self::start_turn`].
+#[derive(Default)]
+pub struct PollWatch {
+    /// A: the previous call and how many times it has just repeated.
+    previous: Option<Call>,
+    repeats: u32,
+    /// B: the previous shape and how many consecutive calls share it.
+    shape: Option<(String, String)>,
+    shapes: u32,
+    /// C, D, E: per-turn counters.
+    sleeps: u32,
+    noops: u32,
+    waits: u32,
+    /// The shared once-per-turn latch: the first detector to fire owns the
+    /// turn's single notice.
+    armed: bool,
+    /// Digest of the previous `get_background_tasks` result, so a changed
+    /// running-task set is recognised as progress.
+    poll: Option<String>,
+}
+
+impl PollWatch {
+    /// A new turn: the per-turn counters and the arming latch start over. The
+    /// repeat and shape chains do NOT: a turn boundary is not evidence that the
+    /// calls themselves changed.
+    pub fn start_turn(&mut self) {
+        self.armed = false;
+        self.sleeps = 0;
+        self.noops = 0;
+        self.waits = 0;
+    }
+
+    /// A background completion was injected at a model-call boundary: waiting
+    /// did produce something, so the per-turn wait counters start over.
+    pub fn background_completed(&mut self) {
+        self.sleeps = 0;
+        self.noops = 0;
+        self.waits = 0;
+    }
+
+    /// Detector E, called once per assistant message with its reasoning text.
+    pub fn reasoning(&mut self, reasoning: Option<&str>) -> Option<Notice> {
+        if !reasoning.is_some_and(|text| wait_stems(text) >= WAIT_STEMS_PER_MESSAGE) {
+            return None;
+        }
+        self.waits = self.waits.saturating_add(1);
+        if self.waits == WAIT_TALK_AT {
+            return self.arm(Some(Notice::WaitTalk));
+        }
+        None
+    }
+
+    /// Detectors A–D, called once per finished tool call.
+    ///
+    /// `background_started` is [`crate::agent::ToolOutput::background_started`]:
+    /// a call that launched background work is progress, whatever it looked
+    /// like.
+    pub fn observe(
+        &mut self,
+        tool: &str,
+        arguments: &str,
+        result: &str,
+        background_started: bool,
+    ) -> Option<Notice> {
+        let parsed: Option<Value> = serde_json::from_str(arguments).ok();
+        let canonical = match parsed.as_ref() {
+            Some(value) => canonicalize_arguments(value),
+            // Not JSON (a malformed call): compare verbatim. A canonical form
+            // is always valid JSON, so the two can never collide.
+            None => arguments.to_owned(),
+        };
+        let command = parsed
+            .as_ref()
+            .and_then(|value| value.get("command"))
+            .and_then(Value::as_str);
+
+        let result_digest = digest(result);
+        // An observed side effect: work started outside the shell, a workspace
+        // write, or a running-task set that actually moved.
+        let tasks_changed = tool == "get_background_tasks"
+            && self
+                .poll
+                .as_ref()
+                .is_some_and(|last| last != &result_digest);
+        if tool == "get_background_tasks" {
+            self.poll = Some(result_digest.clone());
+        }
+        let side_effect = background_started || mutating_tool(tool) || tasks_changed;
+        // Wait counters need a higher bar than the shape chain: a real shell
+        // command (neither a no-op nor a wait) is work too, even though it is
+        // not a "side effect" for detector B.
+        let worked = side_effect || command.is_some_and(|command| !noop_command(command));
+
+        // A: the same call as the immediately preceding one.
+        let same_call = self.previous.as_ref().is_some_and(|previous| {
+            previous.tool == tool
+                && previous.arguments == canonical
+                && previous.digest == result_digest
+        });
+        self.repeats = if same_call {
+            self.repeats.saturating_add(1)
+        } else {
+            0
+        };
+        self.previous = Some(Call {
+            tool: tool.to_owned(),
+            arguments: canonical,
+            digest: result_digest,
+        });
+
+        // B: only polling-prone tools. A file tool is NEVER here — reading five
+        // different files in a row is ordinary work, not thrash.
+        let shape = polling_tool(tool)
+            .then(|| (tool.to_owned(), command.map(shape_of).unwrap_or_default()));
+        self.shapes = if side_effect || shape.is_none() || self.shape != shape {
+            1
+        } else {
+            self.shapes.saturating_add(1)
+        };
+        self.shape = shape;
+
+        // C, D: shell-only waiting. `sleep` is a no-op too, so both counters
+        // accrue on it; C just fires first.
+        if worked {
+            self.sleeps = 0;
+            self.noops = 0;
+            self.waits = 0;
+        }
+        let sleep_wait = tool == "bash" && command.is_some_and(is_sleep_wait);
+        if sleep_wait {
+            self.sleeps = self.sleeps.saturating_add(1);
+        }
+        if tool == "bash" && command.is_some_and(noop_command) {
+            self.noops = self.noops.saturating_add(1);
+        }
+
+        // Precedence: the most literal evidence wins, and only one notice can
+        // be armed per turn.
+        let notice = if self.repeats == REPEAT_AT {
+            Some(Notice::Repeat)
+        } else if self.shapes == SHAPE_AT && polling_tool(tool) {
+            Some(Notice::Shape)
+        } else if sleep_wait && self.sleeps == SLEEP_AT {
+            Some(Notice::Sleep)
+        } else if self.noops == NOOP_AT {
+            Some(Notice::Noop)
+        } else {
+            None
+        };
+        self.arm(notice)
+    }
+
+    /// The shared once-per-turn latch: whichever detector fires first wins, so
+    /// two detectors never produce two notices in one turn.
+    fn arm(&mut self, notice: Option<Notice>) -> Option<Notice> {
+        match notice {
+            Some(notice) if !self.armed => {
+                self.armed = true;
+                Some(notice)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Tools whose success changes the workspace, so a run of polling-shaped calls
+/// around them is not polling.
+fn mutating_tool(tool: &str) -> bool {
+    matches!(tool, "write_file" | "edit_file")
+}
+
+/// Tools detector B covers: the ones this agent polls with. A file tool is
+/// deliberately absent (five different reads in a row must never fire).
+fn polling_tool(tool: &str) -> bool {
+    matches!(tool, "bash" | "get_background_tasks")
+}
+
+/// Byte index just past the first `&&`, `;` or `|` separator, if any.
+fn next_separator(text: &str) -> Option<usize> {
+    let and = text.find("&&").map(|index| index + 2);
+    let semi = text.find(';').map(|index| index + 1);
+    let pipe = text.find('|').map(|index| index + 1);
+    and.into_iter().chain(semi).chain(pipe).min()
+}
+
+/// The head word of the command's FIRST simple command, after stripping a
+/// leading `cd …` workspace switch and any `env NAME=value …` prefix:
+/// `cd /x && sleep 30` → `sleep`, `env A=1 sleep 30` → `sleep`,
+/// `make test && sleep 1` → `make`.
+fn head_word(command: &str) -> Option<&str> {
+    let mut rest = command.trim_start();
+    loop {
+        let word = rest.split_whitespace().next()?;
+        match word {
+            "cd" => rest = rest.get(next_separator(rest)?..)?.trim_start(),
+            "env" => {
+                rest = rest.get("env".len()..)?.trim_start();
+                while let Some(word) = rest.split_whitespace().next() {
+                    if !word.contains('=') {
+                        break;
+                    }
+                    rest = rest.get(word.len()..)?.trim_start();
+                }
+            }
+            other => return Some(other),
+        }
+    }
+}
+
+/// Detector C's classifier: the first simple command is `sleep`. A command
+/// that merely CONTAINS a sleep later (`make test && sleep 1`) is real work,
+/// not waiting.
+fn is_sleep_wait(command: &str) -> bool {
+    head_word(command) == Some("sleep")
+}
+
+/// Detector D's classifier: the first simple command changes nothing
+/// observable — no workspace write, no task state. `printf` counts only with
+/// no redirect (`>` anywhere in the command means it writes).
+fn noop_command(command: &str) -> bool {
+    match head_word(command) {
+        Some("echo" | "date" | "true" | ":" | "pwd" | "whoami" | "sleep") => true,
+        Some("printf") => !command.contains('>'),
+        _ => false,
+    }
+}
+
+/// Detector B's shape: every run of ASCII digits becomes `#`, whitespace runs
+/// collapse to one space, ends are trimmed. `echo wait1` and `echo wait2` both
+/// shape as `echo wait#`.
+fn shape_of(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut in_digits = false;
+    for ch in command.trim().chars() {
+        if ch.is_ascii_digit() {
+            if !in_digits {
+                out.push('#');
+                in_digits = true;
+            }
+            continue;
+        }
+        in_digits = false;
+        if ch.is_whitespace() {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// Detector E's classifier: how often `wait` appears as a word stem (`wait`,
+/// `waits`, `waiting`, `waited`), case-insensitively.
+fn wait_stems(text: &str) -> usize {
+    /// True when `text` starts a new word (end of string counts too).
+    fn word_end(text: &str) -> bool {
+        match text.chars().next() {
+            Some(ch) => !ch.is_alphanumeric(),
+            None => true,
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    lower
+        .match_indices("wait")
+        .filter(|(index, _)| {
+            let before_ok = match lower[..*index].chars().next_back() {
+                Some(ch) => !ch.is_alphanumeric(),
+                None => true,
+            };
+            let rest = &lower[*index + "wait".len()..];
+            // `waiter` is not waiting talk: only the inflections of the stem
+            // count, plus any word that simply ends there (`wait.`).
+            let mut after_ok = word_end(rest);
+            for suffix in ["s", "ing", "ed"] {
+                if let Some(after) = rest.strip_prefix(suffix) {
+                    after_ok |= word_end(after);
+                }
+            }
+            before_ok && after_ok
+        })
+        .count()
+}
+
+#[cfg(test)]
+mod tests;
