@@ -88,6 +88,10 @@ struct EpisodeCall {
     /// [`crate::agent::ToolOutput::background_started`] for this call.
     #[serde(default)]
     background_started: bool,
+    /// The call FAILED (a `Result::Err` in the live path). Detector F only sees
+    /// failures, so a corpus that wants F must say which calls failed.
+    #[serde(default)]
+    error: bool,
 }
 
 /// What one replayed episode did.
@@ -130,8 +134,18 @@ fn replay(episode: &Episode) -> Replayed {
             .result
             .clone()
             .unwrap_or_else(|| canonicalize_arguments(&call.args));
+        // `bash background: true` always starts a background task in the live
+        // path, so the launch flag is inferred when a corpus only records the
+        // argument.
+        let started = call.background_started
+            || (call.name == "bash"
+                && call
+                    .args
+                    .get("background")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false));
         replayed.record(
-            watch.observe(&call.name, &arguments, &result, call.background_started),
+            watch.observe(&call.name, &arguments, &result, started, call.error),
             index,
         );
     }
@@ -151,13 +165,14 @@ fn detector_name(notice: Notice) -> &'static str {
         Notice::Sleep => "C",
         Notice::Noop => "D",
         Notice::WaitTalk => "E",
+        Notice::SameError => "F",
     }
 }
 
 /// The detector a `variant` field names, or `"-"` for `none`/unknown.
 fn variant_name(variant: &str) -> &str {
     match variant {
-        "A" | "B" | "C" | "D" | "E" => variant,
+        "A" | "B" | "C" | "D" | "E" | "F" => variant,
         _ => "-",
     }
 }
@@ -205,6 +220,7 @@ impl Summary {
                     "C" => "C",
                     "D" => "D",
                     "E" => "E",
+                    "F" => "F",
                     _ => "-",
                 };
                 *self.positives_by_variant.entry(key).or_default() += 1;
@@ -365,7 +381,7 @@ BOTH FILES: {positives} positive scenario(s), {negatives} negative scenario(s), 
     // The corpus must stay big enough and must exercise every detector.
     assert!(positives >= 12, "{positives} positives");
     assert!(negatives >= 12, "{negatives} negatives");
-    for detector in ["A", "B", "C", "D", "E"] {
+    for detector in ["A", "B", "C", "D", "E", "F"] {
         assert!(
             positives_by_variant.get(detector).copied().unwrap_or(0) > 0,
             "no positive scenario for detector {detector}: {positives_by_variant:?}"

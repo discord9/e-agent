@@ -15,9 +15,25 @@ const SNAPSHOT: &str = "1 background task(s) running:\n#1: build (bash)";
 /// The same list after `#1` finished: the poll DID learn something.
 const FINISHED: &str = "No background tasks running.";
 
-/// One finished call, no background task started.
+/// One finished call, no background task started, no failure.
 fn call(watch: &mut PollWatch, tool: &str, arguments: &str, result: &str) -> Option<Notice> {
-    watch.observe(tool, arguments, result, false)
+    watch.observe(tool, arguments, result, false, false)
+}
+
+/// One finished call that FAILED, no background task started.
+fn failed(watch: &mut PollWatch, tool: &str, arguments: &str, result: &str) -> Option<Notice> {
+    watch.observe(tool, arguments, result, false, true)
+}
+
+/// One `bash` call that launched a background task.
+fn bash_launch(watch: &mut PollWatch, command: &str, result: &str) -> Option<Notice> {
+    watch.observe(
+        "bash",
+        &json!({ "command": command, "background": true }).to_string(),
+        result,
+        true,
+        false,
+    )
 }
 
 /// One finished `bash` call with this command.
@@ -590,6 +606,108 @@ fn e_resets_after_real_work() {
     assert_eq!(bash(&mut watch, "cargo build", "compiled"), None);
     assert_eq!(
         watch.reasoning(Some("Wait. I still need to wait for the notice.")),
+        None
+    );
+}
+
+/// Detector F: the real corpus family — a different path every time, the same
+/// failure every time. The third one (in a turn) arms exactly one notice.
+#[test]
+fn f_fires_on_the_third_same_error_from_different_paths() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    let error = "read failed: No such file or directory (os error 2)";
+    assert_eq!(
+        failed(&mut watch, "read_file", r#"{"path":"~/a.rs"}"#, error),
+        None
+    );
+    assert_eq!(
+        failed(&mut watch, "read_file", r#"{"path":"/b.rs"}"#, error),
+        None
+    );
+    assert_eq!(
+        failed(&mut watch, "read_file", r#"{"path":"c.rs"}"#, error),
+        Some(Notice::SameError)
+    );
+    // The chain keeps counting, so the same family gets no second notice.
+    assert_eq!(
+        failed(&mut watch, "read_file", r#"{"path":"d.rs"}"#, error),
+        None
+    );
+}
+
+/// A success is progress: it clears the failure chain.
+#[test]
+fn f_stays_silent_when_a_success_interrupts_the_failures() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    let error = "read failed: No such file or directory (os error 2)";
+    assert_eq!(
+        failed(&mut watch, "read_file", r#"{"path":"a.rs"}"#, error),
+        None
+    );
+    assert_eq!(
+        failed(&mut watch, "read_file", r#"{"path":"b.rs"}"#, error),
+        None
+    );
+    assert_eq!(
+        call(&mut watch, "read_file", r#"{"path":"c.rs"}"#, "fn c() {}"),
+        None
+    );
+    assert_eq!(
+        failed(&mut watch, "read_file", r#"{"path":"d.rs"}"#, error),
+        None
+    );
+}
+
+/// Different failures are different failures: an errno change is not a repeat,
+/// and a different tool never accumulates with this one.
+#[test]
+fn f_keeps_different_errors_and_tools_apart() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    assert_eq!(
+        failed(&mut watch, "read_file", r#"{"path":"a"}"#, "os error 2"),
+        None
+    );
+    assert_eq!(
+        failed(&mut watch, "read_file", r#"{"path":"b"}"#, "os error 3"),
+        None
+    );
+    assert_eq!(
+        failed(&mut watch, "bash", r#"{"command":"cat a"}"#, "os error 3"),
+        None
+    );
+    assert_eq!(
+        failed(&mut watch, "bash", r#"{"command":"cat b"}"#, "os error 3"),
+        None
+    );
+}
+
+/// A background launch is not a blocking wait: `bash background: true` with a
+/// sleep inside never feeds C.
+#[test]
+fn c_ignores_a_backgrounded_sleep() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    assert_eq!(
+        bash_launch(
+            &mut watch,
+            "sleep 60",
+            "started background task 1: sleep 60"
+        ),
+        None
+    );
+    assert_eq!(
+        bash_launch(
+            &mut watch,
+            "sleep 90",
+            "started background task 2: sleep 90"
+        ),
+        None
+    );
+    assert_eq!(
+        watch.observe("bash", r#"{"command":"sleep 5"}"#, "ok", false, false),
         None
     );
 }

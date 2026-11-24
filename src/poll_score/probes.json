@@ -354,5 +354,45 @@
         "result": "20:15"
       }
     ]
+  },
+  {
+    "id": "n-same-error-two-families",
+    "label": "negative",
+    "variant": "none",
+    "note": "from real #20: two error families of two calls each - different errnos are different failures and neither family reaches three",
+    "calls": [
+      {
+        "name": "read_file",
+        "args": {
+          "path": "/root/a.rs"
+        },
+        "result": "read failed: No such file or directory (os error 2)",
+        "error": true
+      },
+      {
+        "name": "read_file",
+        "args": {
+          "path": "/root/b.rs"
+        },
+        "result": "read failed: No such file or directory (os error 2)",
+        "error": true
+      },
+      {
+        "name": "read_file",
+        "args": {
+          "path": "a.rs"
+        },
+        "result": "read failed: No such file or directory (os error 3)",
+        "error": true
+      },
+      {
+        "name": "read_file",
+        "args": {
+          "path": "b.rs"
+        },
+        "result": "read failed: No such file or directory (os error 3)",
+        "error": true
+      }
+    ]
   }
 ]

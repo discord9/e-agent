@@ -56,6 +56,10 @@ pub(crate) const WAIT_COMMAND_NOTICE: &str = "Waiting in the shell does not adva
 /// saying it will wait.
 pub(crate) const WAIT_TALK_NOTICE: &str = "Your reasoning keeps saying you will wait, but nothing advances while the turn stays open. The background completion is injected automatically at the next model call: end the turn and wait for it instead of narrating another wait.";
 
+/// Detector F: the same tool keeps failing with the same error, whatever the
+/// arguments were changed to.
+pub(crate) const SAME_ERROR_NOTICE: &str = "The same error came back again: a different path or argument does not change the reason, so retrying with another input cannot succeed. Act on the error, or stop and report it.";
+
 impl poll_score::Notice {
     /// The constant text for what this detector actually observed.
     pub(crate) fn text(self) -> &'static str {
@@ -64,6 +68,7 @@ impl poll_score::Notice {
             poll_score::Notice::Shape => REPEAT_SHAPE_NOTICE,
             poll_score::Notice::Sleep | poll_score::Notice::Noop => WAIT_COMMAND_NOTICE,
             poll_score::Notice::WaitTalk => WAIT_TALK_NOTICE,
+            poll_score::Notice::SameError => SAME_ERROR_NOTICE,
         }
     }
 }
@@ -2798,9 +2803,13 @@ impl Agent {
                     let started = result
                         .as_ref()
                         .is_ok_and(|output| output.background_started);
-                    let armed =
-                        self.poll_watch
-                            .observe(&call.name, &call.arguments, &content, started);
+                    let armed = self.poll_watch.observe(
+                        &call.name,
+                        &call.arguments,
+                        &content,
+                        started,
+                        result.is_err(),
+                    );
                     poll_notice = poll_notice.or(armed);
                 }
                 let is_error = result.is_err();

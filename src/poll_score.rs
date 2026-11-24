@@ -17,6 +17,7 @@
 //! | [`Notice::Sleep`]    | `bash` whose first command is `sleep`              | 2nd in a turn |
 //! | [`Notice::Noop`]     | `bash` whose first command is a no-op (no `|`/`>`)  | 3rd in a turn |
 //! | [`Notice::WaitTalk`] | consecutive assistant messages repeating `wait`     | 2nd message in a turn |
+//! | [`Notice::SameError`]| same tool returning the same failure, any arguments   | 3rd call in a turn |
 //!
 //! Two of them are deliberately narrow, because a shape that looks like a poll
 //! is often real work: [`Notice::Shape`] also requires the RESULTS to match (a
@@ -62,6 +63,12 @@ const WAIT_TALK_AT: u32 = 2;
 /// `wait` stems needed INSIDE one message to count as sustained waiting talk
 /// (`wait`, `waits`, `waiting`, `waited`), so a single stray "wait" is ignored.
 const WAIT_STEMS_PER_MESSAGE: usize = 2;
+
+/// Detector F fires on the THIRD consecutive call that comes back with the same
+/// failure from the same tool. The first two can be legitimate probing (a wrong
+/// path followed by a corrected one); by the third, a different argument has
+/// already been shown not to change the reason.
+const SAME_ERROR_AT: u32 = 3;
 
 /// Detector B compares results, not just command shapes: a result at most this
 /// many bytes only has to match with its digits erased (a poll echoes the
@@ -154,6 +161,9 @@ pub enum Notice {
     /// E: a second consecutive assistant message that talks about waiting
     /// while the turn does nothing but poll and no-op.
     WaitTalk,
+    /// F: the same tool returned the same failure again, whatever the
+    /// arguments — retrying with another input changed nothing.
+    SameError,
 }
 
 /// Consecutive-call and per-turn wait detectors for one session.
@@ -181,6 +191,10 @@ pub struct PollWatch {
     /// E: the reasoning text of the last message seen, so a string batched
     /// rounds deliver twice is counted once.
     last_reasoning: Option<String>,
+    /// F: the previous failed call (tool, digit-normalised error text) and how
+    /// many consecutive calls share that failure.
+    error: Option<(String, String)>,
+    errors: u32,
     /// The shared once-per-turn latch: the first detector to fire owns the
     /// turn's single notice.
     armed: bool,
@@ -201,6 +215,8 @@ impl PollWatch {
         self.wait_activity = false;
         // A new turn's reasoning is a new message even if the text repeats.
         self.last_reasoning = None;
+        self.error = None;
+        self.errors = 0;
     }
 
     /// A background completion was injected at a model-call boundary: waiting
@@ -210,6 +226,8 @@ impl PollWatch {
         self.noops = 0;
         self.waits = 0;
         self.wait_activity = false;
+        self.error = None;
+        self.errors = 0;
     }
 
     /// Detector E, called once per assistant message with its reasoning text.
@@ -248,13 +266,16 @@ impl PollWatch {
     ///
     /// `background_started` is [`crate::agent::ToolOutput::background_started`]:
     /// a call that launched background work is progress, whatever it looked
-    /// like.
+    /// like, and it never counts as a blocking wait. `failed` is the
+    /// `Result::is_err` of the call, which detector F needs to tell a repeated
+    /// FAILURE from a repeated answer.
     pub fn observe(
         &mut self,
         tool: &str,
         arguments: &str,
         result: &str,
         background_started: bool,
+        failed: bool,
     ) -> Option<Notice> {
         let parsed: Option<Value> = serde_json::from_str(arguments).ok();
         let canonical = match parsed.as_ref() {
@@ -330,8 +351,13 @@ impl PollWatch {
             self.noops = 0;
             self.waits = 0;
             self.wait_activity = false;
+            self.error = None;
+            self.errors = 0;
         }
-        let sleep_wait = tool == "bash" && command.is_some_and(is_sleep_wait);
+        // A launch returns immediately: `bash background: true` with a `sleep`
+        // inside is not a blocking wait, so it never feeds C.
+        let sleep_wait =
+            tool == "bash" && !background_started && command.is_some_and(is_sleep_wait);
         let noop = tool == "bash" && command.is_some_and(noop_command);
         if sleep_wait {
             self.sleeps = self.sleeps.saturating_add(1);
@@ -347,6 +373,18 @@ impl PollWatch {
             self.wait_activity = true;
         }
 
+        // F: the same FAILURE from the same tool, whatever the arguments. The
+        // error text is normalised like B's commands (digits erased, whitespace
+        // collapsed), so `os error 2` and `os error 3` are different failures
+        // while the same message with a different path is the same one.
+        let failure = failed.then(|| (tool.to_owned(), error_shape(result)));
+        self.errors = match (&failure, &self.error) {
+            (Some(current), Some(previous)) if current == previous => self.errors.saturating_add(1),
+            (Some(_), _) => 1,
+            (None, _) => 0,
+        };
+        self.error = failure;
+
         // Precedence: the most literal evidence wins, and only one notice can
         // be armed per turn.
         let notice = if self.repeats == REPEAT_AT {
@@ -357,6 +395,8 @@ impl PollWatch {
             Some(Notice::Sleep)
         } else if self.noops == NOOP_AT {
             Some(Notice::Noop)
+        } else if self.errors == SAME_ERROR_AT {
+            Some(Notice::SameError)
         } else {
             None
         };
@@ -504,6 +544,14 @@ fn shape_of(command: &str) -> String {
         }
     }
     out.trim_end().to_owned()
+}
+
+/// Detector F's error fingerprint: whitespace collapsed and ends trimmed, so the
+/// same failure reported with a different layout is the same failure. Digits are
+/// deliberately KEPT: `os error 2` and `os error 3` are different failures, and
+/// erasing them would merge an errno change into a repeat.
+fn error_shape(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Detector B's result fingerprint: a SHORT result is compared with its digits
