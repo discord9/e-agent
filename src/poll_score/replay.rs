@@ -326,6 +326,25 @@ fn report(source: &str, episodes: &[Episode]) -> Summary {
     summary
 }
 
+/// Per-episode first firing, without printing: the log miner reports its
+/// per-detector tallies from this, so the numbers it prints come from the same
+/// driver this harness uses.
+pub(super) fn fired_per_episode(text: &str) -> Vec<Option<&'static str>> {
+    let (episodes, skipped) = parse_corpus(text);
+    assert_eq!(
+        skipped, 0,
+        "{skipped} unparsable line(s) in the mined corpus"
+    );
+    episodes
+        .iter()
+        .map(|episode| {
+            replay(episode)
+                .fired
+                .map(|(notice, _)| detector_name(notice))
+        })
+        .collect()
+}
+
 /// Parse a corpus: a JSON array, or one JSON object per line. Unparsable lines
 /// are counted instead of aborting, so a foreign corpus cannot break the run.
 fn parse_corpus(text: &str) -> (Vec<Episode>, usize) {
@@ -429,6 +448,57 @@ fn corpus_from_env_replays_a_file_on_disk() {
     assert!(
         summary.failures.is_empty(),
         "{} episode(s) in {} failed:\n{}",
+        summary.failures.len(),
+        path.display(),
+        summary.failures.join("\n")
+    );
+}
+
+/// The real-traffic corpus the log miner writes
+/// (`cargo test --lib poll_score::mine -- --nocapture`). Untracked scratch, so
+/// its presence is machine state, never a checked-in fixture.
+const REAL_CORPUS: &str = ".e-agent/corpus/real.jsonl";
+
+/// Replay the mined real-traffic corpus when this machine has one, and skip
+/// when it does not: `POLL_CORPUS` overrides the default path (same variable
+/// the test above uses), so a corpus elsewhere is one env var away.
+///
+/// Every episode the miner writes is labelled `unclear`, so this scores
+/// nothing and cannot fail on a judgement call — it prints which detector
+/// fired on which real turn (with the file and line range in each row), which
+/// is the input to the human audit.
+#[test]
+fn real_corpus_replays_when_present() {
+    let path = std::env::var_os("POLL_CORPUS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(REAL_CORPUS));
+    if !path.exists() {
+        println!(
+            "{} does not exist: real-traffic replay skipped",
+            path.display()
+        );
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        println!("{} is unreadable: replay skipped", path.display());
+        return;
+    };
+    let (episodes, skipped) = parse_corpus(&text);
+    assert_eq!(
+        skipped,
+        0,
+        "{skipped} unparsable line(s) in {}",
+        path.display()
+    );
+    println!(
+        "replaying {} real turn(s) from {} (all `unclear`: no verdicts)",
+        episodes.len(),
+        path.display()
+    );
+    let summary = report(&path.display().to_string(), &episodes);
+    assert!(
+        summary.failures.is_empty(),
+        "{} turn(s) in {} failed:\n{}",
         summary.failures.len(),
         path.display(),
         summary.failures.join("\n")

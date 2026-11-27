@@ -599,6 +599,8 @@ fn wait_stems(text: &str) -> usize {
 }
 
 #[cfg(test)]
+mod mine;
+#[cfg(test)]
 mod replay;
 #[cfg(test)]
 mod tests;
