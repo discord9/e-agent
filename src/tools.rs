@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use crate::agent::{Tool, ToolOutput, ToolSpec};
 use crate::workspace::Workspace;
 
-mod acp;
 mod background;
 mod bash;
 mod file;
@@ -30,7 +29,6 @@ use user_input::RequestUserInput;
 pub(crate) use user_input::parse_questions;
 use web::*;
 
-pub(crate) use acp::acp_tool;
 pub use background::{
     BackgroundTaskInfo, BackgroundTasks, ExitSlot, OutputSlot, SpoolWindow, TaskDisplayMeta,
     TaskExit, TaskSpool, new_exit_slot,
@@ -498,9 +496,14 @@ fn tools_with_background_and_web_search(
     tools.push(Box::new(History));
     // Session links are runner-intercepted for the same reason: the row is
     // keyed by the runner's workspace/session, and number resolution runs
-    // against its root. The verb is part of each tool name.
-    tools.push(Box::new(link_ref::LinkRef));
-    tools.push(Box::new(link_ref::UnlinkRef));
+    // against its workspace. The verb is part of each tool name. A read-only
+    // role keeps only the read verb — the same rule notes writes follow
+    // (nothing mutating is registered at all, rather than registered-then-
+    // refused).
+    if !read_only {
+        tools.push(Box::new(link_ref::LinkRef));
+        tools.push(Box::new(link_ref::UnlinkRef));
+    }
     tools.push(Box::new(link_ref::ListRefs));
     tools
 }
