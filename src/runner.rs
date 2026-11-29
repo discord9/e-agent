@@ -564,6 +564,13 @@ pub enum SessionCommand {
         source: String,
         body: String,
     },
+    /// "Check now" for this session's PR/issue watcher. It rides the ordinary
+    /// steering channel; the runner forwards it to the watcher it owns and the
+    /// watcher answers with what the wake did. Dropping `reply` unanswered is
+    /// the answer "this session has no watcher to wake".
+    WatchRefs {
+        reply: crate::ref_watch::WakeReply,
+    },
     /// A tool asking the human mid-call (`SessionHandle::ask_user`). The
     /// runner surfaces `request` as this session's blocking question and
     /// answers `reply` with the chosen option id (`None` = cancelled), so a
@@ -1189,6 +1196,30 @@ impl SessionHandle {
             shared.commands_open = false;
         }
     }
+    /// Wake this session's PR/issue watcher for one ORDINARY poll ("check
+    /// now"). The request rides the existing steering command channel; the
+    /// runner forwards it to the watcher it owns and the watcher answers what
+    /// the wake did (`None` = no watcher to wake). A closed channel is the
+    /// same "no longer live" failure every other steering call reports.
+    pub fn watch_refs_now(
+        &self,
+    ) -> Result<oneshot::Receiver<Option<crate::ref_watch::Wake>>, String> {
+        let mut shared = self.shared.lock().unwrap();
+        if !shared.commands_open || self.commands.is_closed() {
+            return Err("target session is no longer live".into());
+        }
+        let (reply, answer) = oneshot::channel();
+        if self
+            .commands
+            .send(SessionCommand::WatchRefs { reply })
+            .is_err()
+        {
+            shared.commands_open = false;
+            return Err("target session is no longer live".to_owned());
+        }
+        Ok(answer)
+    }
+
     /// Queue a human goal mutation (create / pause / resume / clear). The
     /// runner applies it at the next safe point and persists a
     /// `GoalUpdated` entry; failures surface as `AgentEvent::Error`.
@@ -1505,6 +1536,10 @@ pub struct SessionRunner {
     /// The PR watcher's background-registry id. It is aborted when this
     /// runner goes away, so the watcher never outlives its session.
     ref_watch: Option<u64>,
+    /// The "check now" signal for that watcher. It is the ONLY handle a
+    /// session has on its watcher (the command channel carries the request),
+    /// so a session without a watcher has nothing to wake.
+    ref_watch_wake: Option<mpsc::UnboundedSender<crate::ref_watch::WakeReply>>,
     #[cfg(test)]
     ref_watch_interval: Option<std::time::Duration>,
     #[cfg(test)]
@@ -1845,6 +1880,7 @@ impl SessionRunner {
                 session,
                 shared,
                 ref_watch: None,
+                ref_watch_wake: None,
                 #[cfg(test)]
                 ref_watch_interval: None,
                 #[cfg(test)]
@@ -1974,7 +2010,10 @@ impl SessionRunner {
             program,
             move |text| sender.send(AgentEvent::Notice(text)).is_ok(),
         ) {
-            Ok(id) => self.ref_watch = Some(id),
+            Ok((id, wake)) => {
+                self.ref_watch = Some(id);
+                self.ref_watch_wake = Some(wake);
+            }
             Err(error) => tracing::warn!("cannot start PR watcher: {error}"),
         }
     }
@@ -2920,6 +2959,17 @@ impl SessionRunner {
             }
             SessionCommand::WebAttach(reply) => {
                 self.pending_web_attaches.push(reply);
+                Steering::None
+            }
+            SessionCommand::WatchRefs { reply } => {
+                // The watcher is a task this runner owns, so the wake is
+                // forwarded straight to it — no second command channel, no
+                // scheduler. Dropping `reply` (no watcher, or a watcher
+                // already gone) IS the answer; the caller sees a closed
+                // reply, never a silent success.
+                if let Some(wake) = self.ref_watch_wake.as_ref() {
+                    let _ = wake.send(reply);
+                }
                 Steering::None
             }
             SessionCommand::AskUser { .. } => {

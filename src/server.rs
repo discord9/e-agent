@@ -30,6 +30,7 @@
 //! | POST   | `/api/sessions/{id}/refs`         | add one PR/issue link             |
 //! | DELETE | `/api/sessions/{id}/refs`         | remove one PR/issue link          |
 //! | GET    | `/api/sessions/{id}/refs/status`  | chip states + detail lines, `gh`-backed, 60 s cache |
+//! | POST   | `/api/sessions/{id}/refs/watch`   | "check now": wake the PR watcher for one ordinary poll |
 //! | DELETE | `/api/sessions/{id}`              | cancel + remove from the registry  |
 //! | GET    | `/api/tasks`                        | running background tasks, all sessions |
 //! | DELETE | `/api/sessions/{id}/tasks/{task_id}` | cancel one background task          |
@@ -295,6 +296,7 @@ fn router(state: Arc<AppState>) -> Router {
                 .delete(remove_session_link),
         )
         .route("/api/sessions/{id}/refs/status", get(session_link_statuses))
+        .route("/api/sessions/{id}/refs/watch", post(wake_session_refs))
         .route("/api/sessions/{id}/pin", put(session_pin))
         .route("/api/sessions/{id}/archive", put(session_archive))
         .route("/api/sessions/{id}", delete(delete_session))
@@ -2385,6 +2387,72 @@ async fn remove_session_link(
         supported: true,
         refs: ref_chips(workspace.as_deref(), refs).await,
     }))
+}
+
+/// One wake's answer. `state` is exactly one of `woken`, `nothing` and
+/// `rate-limited`; `until` (epoch seconds) names the reset a rate-limited
+/// watcher may not poll before, and belongs to that state only.
+#[derive(Serialize)]
+struct RefWatchWakeView {
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    until: Option<i64>,
+}
+
+/// `POST /api/sessions/{id}/refs/watch` — "check now": wake this session's
+/// PR/issue watcher so it polls its links immediately instead of waiting out
+/// the five-minute cadence.
+///
+/// It is ONE ORDINARY poll of that loop — same staging, same baselines, same
+/// notice rules, same cursor advancement — and it never bypasses a rate limit:
+/// while a `403`/`429` window is in force the watcher issues no request and
+/// reports the reset instead. 202 with what the wake did, 409 when the session
+/// is not live or has no watcher to wake (a subagent, a closed session).
+async fn wake_session_refs(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    // The wake is served at the runner's next intake point, so a session in a
+    // long turn may take a while to answer. Never hang the request on it.
+    const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+    let conflict = |message: String| {
+        (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response()
+    };
+    let answer = match live(&state, &id) {
+        Ok(SessionRef::Live(session)) => match session.handle.watch_refs_now() {
+            Ok(answer) => answer,
+            Err(_) => return conflict(format!("session {id} is not live")),
+        },
+        // Only the main session starts a watcher: a live subagent has nothing
+        // to wake, and saying so is better than a hollow 202.
+        Ok(SessionRef::Subagent { .. }) => {
+            return conflict(format!("session {id} has no ref watcher"));
+        }
+        Err(_) => return conflict(format!("session {id} is not live")),
+    };
+    let Ok(answered) = tokio::time::timeout(ANSWER_WAIT, answer).await else {
+        return conflict(format!("session {id} did not answer the wake"));
+    };
+    let Ok(Some(wake)) = answered else {
+        // A dropped reply is the runner's answer "no watcher".
+        return conflict(format!("session {id} has no ref watcher"));
+    };
+    let view = match wake {
+        crate::ref_watch::Wake::Polled => RefWatchWakeView {
+            state: "woken",
+            until: None,
+        },
+        crate::ref_watch::Wake::Nothing => RefWatchWakeView {
+            state: "nothing",
+            until: None,
+        },
+        crate::ref_watch::Wake::RateLimited { until } => RefWatchWakeView {
+            state: "rate-limited",
+            until,
+        },
+    };
+    (StatusCode::ACCEPTED, Json(view)).into_response()
 }
 
 /// Cap for user-assigned session titles: longer titles are truncated
@@ -12421,5 +12489,130 @@ model = "deepseek-chat"
             .unwrap_err();
         assert!(error.contains("already live locally"), "{error}");
         drop(built);
+    }
+
+    /// A live session whose command channel this test drives: `answer` is what
+    /// the session's (fake) watcher replies to a wake.
+    fn live_session_answering(
+        state: &Arc<AppState>,
+        id: &str,
+        answer: Option<crate::ref_watch::Wake>,
+    ) {
+        let (handle, _emitter, mut commands) = crate::runner::session_test_channel();
+        tokio::spawn(async move {
+            if let Some(crate::runner::SessionCommand::WatchRefs { reply }) = commands.recv().await
+            {
+                // A failed send just means the endpoint hung up.
+                let _ = reply.send(answer);
+            }
+        });
+        state
+            .registry
+            .insert(id.to_owned(), live_session_with_handle(handle));
+    }
+
+    fn jsonl_app_state(token: &str) -> Arc<AppState> {
+        Arc::new(AppState {
+            factory: crate::session_factory::SessionFactory::test_factory(std::env::temp_dir()),
+            registry: Arc::new(SessionRegistry::default()),
+            token: token.to_owned(),
+            meta_store: SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            shutdown: watch::channel(()).0,
+        })
+    }
+
+    async fn wake_refs(state: Arc<AppState>, id: &str) -> (StatusCode, serde_json::Value) {
+        use tower::util::ServiceExt;
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/sessions/{id}/refs/watch"))
+                    .method("POST")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view = serde_json::from_slice(&body)
+            .unwrap_or_else(|_| serde_json::json!({ "raw": String::from_utf8_lossy(&body) }));
+        (status, view)
+    }
+
+    /// `POST /api/sessions/{id}/refs/watch` on an id that is not live: a clear
+    /// 409 with a JSON error — never a panic and never a 500.
+    #[tokio::test]
+    async fn refs_watch_reports_409_for_a_session_that_is_not_live() {
+        let state = jsonl_app_state("sekrit");
+        let (status, view) = wake_refs(state, "not-live").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            view["error"], "session not-live is not live",
+            "the 409 explains itself: {view}"
+        );
+
+        // No bearer token: the same route is behind the same auth as the
+        // other refs endpoints.
+        use tower::util::ServiceExt;
+        let response = router(jsonl_app_state("sekrit"))
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/not-live/refs/watch")
+                    .method("POST")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// A live session with no watcher (a subagent, or one that never started
+    /// one) has nothing to wake: 409, not a hollow 202.
+    #[tokio::test]
+    async fn refs_watch_reports_409_when_the_session_has_no_watcher() {
+        let state = jsonl_app_state("sekrit");
+        live_session_answering(&state, "no-watcher", None);
+        let (status, view) = wake_refs(state, "no-watcher").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(view["error"], "session no-watcher has no ref watcher");
+    }
+
+    /// The three states a wake can report, in one small JSON object — and no
+    /// new field on the status payload.
+    #[tokio::test]
+    async fn refs_watch_reports_woken_nothing_and_the_rate_limit() {
+        let state = jsonl_app_state("sekrit");
+        live_session_answering(&state, "woken", Some(crate::ref_watch::Wake::Polled));
+        live_session_answering(&state, "nothing", Some(crate::ref_watch::Wake::Nothing));
+        live_session_answering(
+            &state,
+            "limited",
+            Some(crate::ref_watch::Wake::RateLimited {
+                until: Some(1_800_000_000),
+            }),
+        );
+        let (status, view) = wake_refs(state.clone(), "woken").await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(view, serde_json::json!({ "state": "woken" }));
+        let (status, view) = wake_refs(state.clone(), "nothing").await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(view, serde_json::json!({ "state": "nothing" }));
+        let (status, view) = wake_refs(state, "limited").await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "a rate limit is a state, not an error"
+        );
+        assert_eq!(
+            view,
+            serde_json::json!({ "state": "rate-limited", "until": 1_800_000_000 })
+        );
     }
 }

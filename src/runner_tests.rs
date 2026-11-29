@@ -20305,3 +20305,382 @@ printf 'HTTP/2.0 200 OK\r\nEtag: %s\r\n\r\n%s' "$current" "$body"
     );
     task.abort();
 }
+
+/// The fake `gh` behind the "check now" tests: one PR (#27) whose single check
+/// is green while `<root>/mode` says `green` and red when it says `red`, with
+/// the ETag revalidation every poll depends on. Each invocation appends its
+/// path to `<root>/requests`, which is what these tests count.
+#[cfg(all(unix, feature = "sqlite"))]
+fn check_now_gh(root: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = root.join("gh-check-now");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+dir='{root}'
+path=''
+etag=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -H)
+      shift
+      case "$1" in
+        If-None-Match:*) etag=$(printf '%s' "$1" | sed 's/^If-None-Match: *//') ;;
+      esac
+      ;;
+    -f) shift ;;
+    api|-i|--hostname|github.com|--method|GET) ;;
+    *) path="$1" ;;
+  esac
+  shift
+done
+printf '%s\n' "$path" >> "$dir/requests"
+mode=$(cat "$dir/mode")
+case "$path" in
+  repos/acme/widget/pulls/27)
+    case "$mode" in red) current=pr-red ;; *) current=pr-green ;; esac
+    body='{{"state":"OPEN","merged":false,"head":{{"sha":"abc123"}}}}'
+    ;;
+  repos/acme/widget/commits/abc123/check-runs*)
+    case "$mode" in
+      red) current=checks-red; body='{{"check_runs":[{{"name":"build","status":"COMPLETED","conclusion":"FAILURE"}}]}}' ;;
+      *) current=checks-green; body='{{"check_runs":[{{"name":"build","status":"COMPLETED","conclusion":"SUCCESS"}}]}}' ;;
+    esac
+    ;;
+  repos/acme/widget/commits/abc123/status*) current=status; body='{{"statuses":[]}}' ;;
+  repos/acme/widget/pulls/27/reviews*) current=reviews; body='[]' ;;
+  repos/acme/widget/issues/27/comments*|repos/acme/widget/pulls/27/comments*)
+    current=comments; body='[]' ;;
+  graphql)
+    current=decision
+    body='{{"data":{{"repository":{{"pullRequest":{{"reviewDecision":null}}}}}}}}'
+    ;;
+  *)
+    printf 'HTTP/2.0 404 Not Found\r\n\r\n'
+    exit 1
+    ;;
+esac
+if [ "$etag" = "$current" ]; then
+  printf 'HTTP/2.0 304 Not Modified\r\n\r\n'
+  exit 1
+fi
+printf 'HTTP/2.0 200 OK\r\nEtag: %s\r\n\r\n%s' "$current" "$body"
+"#,
+            root = root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join("mode"), "green").unwrap();
+    script
+}
+
+/// One in-memory SQLite store holding a single linked PR for `session`.
+#[cfg(all(unix, feature = "sqlite"))]
+async fn check_now_store(session: &str, root: &std::path::Path) -> SessionStore {
+    let store = SessionStore::Sqlite {
+        session: Arc::new(tokio::sync::Mutex::new(
+            crate::session_sqlite::SqliteSession::connect(":memory:", "workspace", session)
+                .await
+                .expect("in-memory SQLite"),
+        )),
+        path: ":memory:".into(),
+    };
+    store
+        .add_ref(
+            root,
+            session,
+            "pr",
+            "https://github.com/acme/widget/pull/27",
+        )
+        .await
+        .unwrap();
+    store
+}
+
+/// How many `gh` invocations the fixture has recorded so far.
+#[cfg(all(unix, feature = "sqlite"))]
+fn gh_calls(root: &std::path::Path) -> usize {
+    std::fs::read_to_string(root.join("requests"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// Wait until the fixture stops being asked anything: the start-up baseline
+/// poll is over and (at an hour's cadence) nothing else will poll.
+#[cfg(all(unix, feature = "sqlite"))]
+async fn settle(root: &std::path::Path) -> usize {
+    let mut last = usize::MAX;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let now = gh_calls(root);
+        if now == last && now > 0 {
+            return now;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the watcher's baseline poll never settled (calls={now}, requests={:?})",
+            std::fs::read_to_string(root.join("requests")).unwrap_or_default()
+        );
+        last = now;
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+}
+
+/// `👁` "check now": with an hour between scheduled polls, an explicit wake must
+/// poll IMMEDIATELY — and that poll is one ordinary tick, so a real change
+/// behind it fires exactly one notice (never a second path, never a duplicate).
+#[cfg(all(unix, feature = "sqlite"))]
+#[tokio::test]
+async fn a_check_now_wake_polls_immediately_and_reports_the_change_once() {
+    use crate::ref_watch::{DISCLAIMER, HEADER, Wake};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let script = check_now_gh(root);
+    let session = format!("watch-now-{}", crate::session::new_id());
+    let store = check_now_store(&session, root).await;
+    let (_, background) = crate::tools::builtins(
+        crate::workspace::Workspace::new(root).unwrap(),
+        SandboxPolicy::fixed(None),
+        false,
+        None,
+    );
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: vec![(
+                AssistantMessage {
+                    content: Some("reacted".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                },
+                None,
+            )]
+            .into(),
+            calls: calls.clone(),
+        }),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        store.clone(),
+        root.into(),
+        session.clone(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner = runner
+        .with_background_tasks(background.clone())
+        .with_ref_watch_interval(std::time::Duration::from_secs(3600))
+        .with_ref_watch_program(script.display().to_string())
+        .with_ref_watch();
+    let (_, mut events, _status) = handle.attach();
+    let mut task = runner.start(None);
+
+    let baseline = settle(root).await;
+    // The hour-long cadence is the whole point: no timer poll is coming.
+    std::fs::write(root.join("mode"), "red").unwrap();
+    assert_eq!(gh_calls(root), baseline, "nothing may poll before the wake");
+
+    let answer = handle
+        .watch_refs_now()
+        .expect("the live runner accepts a wake");
+    let wake = tokio::time::timeout(std::time::Duration::from_secs(5), answer)
+        .await
+        .expect("the watcher answers the wake")
+        .expect("the wake reply channel is alive")
+        .expect("this session has a watcher");
+    assert_eq!(wake, Wake::Polled, "the wake ran an ordinary poll");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while gh_calls(root) == baseline {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a wake must poll immediately, not at the next hour (requests={:?})",
+            std::fs::read_to_string(root.join("requests")).unwrap_or_default()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let mut seen = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.unwrap() {
+                AgentEvent::AssistantText(answer) if answer == "reacted" => break,
+                event => seen.push(format!("{event:?}")),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the woken poll must report the change: events={seen:?}"));
+
+    let loaded = store.load(root, &session).await.unwrap();
+    let notices = loaded
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                SessionEntry::Notice { text } if text.starts_with(HEADER)
+            )
+        })
+        .count();
+    assert_eq!(notices, 1, "the pending change is exactly one notice");
+    assert!(
+        loaded.entries.iter().any(|entry| matches!(
+            entry,
+            SessionEntry::Notice { text }
+                if text.contains("检查失败：build（1 项）") && text.ends_with(DISCLAIMER)
+        )),
+        "the notice is the ordinary one"
+    );
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        1,
+        "and exactly one automatic turn"
+    );
+    task.abort();
+}
+
+/// Control for the test above: without a wake, the same setup polls NOTHING in
+/// the same short window — so the wake test cannot be passing on the timer.
+#[cfg(all(unix, feature = "sqlite"))]
+#[tokio::test]
+async fn without_a_wake_the_same_setup_polls_nothing() {
+    use crate::ref_watch::HEADER;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let script = check_now_gh(root);
+    let session = format!("watch-idle-{}", crate::session::new_id());
+    let store = check_now_store(&session, root).await;
+    let (_, background) = crate::tools::builtins(
+        crate::workspace::Workspace::new(root).unwrap(),
+        SandboxPolicy::fixed(None),
+        false,
+        None,
+    );
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: VecDeque::new(),
+            calls: calls.clone(),
+        }),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    let (runner, _handle) = SessionRunner::new(
+        agent,
+        store.clone(),
+        root.into(),
+        session.clone(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner = runner
+        .with_background_tasks(background.clone())
+        .with_ref_watch_interval(std::time::Duration::from_secs(3600))
+        .with_ref_watch_program(script.display().to_string())
+        .with_ref_watch();
+    let mut task = runner.start(None);
+
+    let baseline = settle(root).await;
+    std::fs::write(root.join("mode"), "red").unwrap();
+    // Longer than the wake test's whole deadline: a timer poll would show up.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(
+        gh_calls(root),
+        baseline,
+        "an hour's cadence must poll nothing inside this window"
+    );
+    assert_eq!(calls.lock().unwrap().len(), 0, "and no automatic turn");
+    let loaded = store.load(root, &session).await.unwrap();
+    assert!(
+        !loaded.entries.iter().any(|entry| matches!(
+            entry,
+            SessionEntry::Notice { text } if text.starts_with(HEADER)
+        )),
+        "an unpolled change is never noticed"
+    );
+    task.abort();
+}
+
+/// A rate limit is not bypassed by a manual wake: while a `403` window is in
+/// force the watcher issues NO request and the wake reports the reset instead.
+#[cfg(all(unix, feature = "sqlite"))]
+#[tokio::test]
+async fn a_rate_limited_watcher_is_not_woken_into_a_request() {
+    use crate::ref_watch::Wake;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let session = format!("watch-limited-{}", crate::session::new_id());
+    let store = check_now_store(&session, root).await;
+    // Every read is one `403` whose reset is an hour away: the watcher pauses
+    // on its baseline poll and may not poll again before that second.
+    let reset = chrono::Utc::now().timestamp() + 3600;
+    let script = root.join("gh-rate-limited");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf 'call\\n' >> '{root}/requests'\n\
+             printf 'HTTP/2.0 403 Forbidden\\r\\nX-RateLimit-Reset: {reset}\\r\\n\\r\\n{{}}'\n",
+            root = root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (_, background) = crate::tools::builtins(
+        crate::workspace::Workspace::new(root).unwrap(),
+        SandboxPolicy::fixed(None),
+        false,
+        None,
+    );
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: VecDeque::new(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    let (runner, handle) =
+        SessionRunner::new(agent, store, root.into(), session, IdlePolicy::WaitForInput);
+    let runner = runner
+        .with_background_tasks(background.clone())
+        .with_ref_watch_interval(std::time::Duration::from_secs(3600))
+        .with_ref_watch_program(script.display().to_string())
+        .with_ref_watch();
+    let mut task = runner.start(None);
+
+    let baseline = settle(root).await;
+    assert_eq!(baseline, 1, "one rate-limited read ends the baseline poll");
+
+    let answer = handle.watch_refs_now().expect("the runner accepts a wake");
+    let wake = tokio::time::timeout(std::time::Duration::from_secs(5), answer)
+        .await
+        .expect("the watcher answers the wake")
+        .expect("the wake reply channel is alive")
+        .expect("this session has a watcher");
+    match wake {
+        Wake::RateLimited { until } => {
+            let until = until.expect("a reset names the instant it ends at");
+            assert!(
+                until >= reset - 1,
+                "the reported reset is GitHub's ({until} vs {reset})"
+            );
+        }
+        other => panic!("a paused watcher must report the limit, got {other:?}"),
+    }
+    // The pause is a real pause: no request before the reset.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        gh_calls(root),
+        baseline,
+        "a wake must not issue a request before X-RateLimit-Reset (requests={:?})",
+        std::fs::read_to_string(root.join("requests")).unwrap_or_default()
+    );
+    task.abort();
+}
