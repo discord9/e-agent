@@ -378,7 +378,15 @@ The `/api` surface (JSON except for the SSE endpoint):
 A session can hold pull-request, issue, and plain links (`link_ref`,
 `list_refs`, `unlink_ref`; SQLite/Greptime backends only, and MAIN SESSION ONLY
 — a subagent is offered none of the three and never watches anything, because
-it exists to finish one delegated task and must not start turns of its own). In
+it exists to finish one delegated task and must not start turns of its own). A
+GitHub PR/issue link is stored as the OBJECT it denotes: the URL is
+canonicalized on the way in (`https://github.com/Owner/Repo/pull/27#discussion`
+→ `https://github.com/owner/repo/pull/27`, `/pulls/` → `/pull/`, an issue keeps
+`/issues/`), so one pull request is one row however it was typed, and adding
+another spelling of a linked object is an idempotent no-op that returns the
+existing row. Every other URL is stored exactly as given. Existing databases are
+normalized once on open (a fragment and a differently-cased duplicate collapse
+into one row, earliest position kept). In
 the web UI each link is a chip: the label stays the full identity
 (`owner/repo#27`), shortened to `#27` when the link lives in the session's own
 repository — that session's
@@ -616,5 +624,8 @@ starts.
   ETag/rate-limit handling, and drops merged/closed links. A chip's state stays
   a 60-second in-memory `gh` read (`unknown` whenever that read fails), with no
   status for plain links.
+- No cross-forge link canonicalization: only GitHub PR/issue object URLs are
+  folded into one row. A GitLab or plain URL keeps the text it was given, so
+  two spellings of it remain two links.
 - The web server has no multi-user model: one token, one workspace per process.
 - Windows support is narrower than Linux (see the sandbox notes above).

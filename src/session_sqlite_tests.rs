@@ -6695,3 +6695,201 @@ async fn old_kind_keyed_session_refs_migrate_to_url_identity() {
     drop(session);
     drop(dir);
 }
+
+/// Item A: the store keeps a GitHub link as the OBJECT it denotes, so a
+/// database written before that still holds `#discussion` fragments and other
+/// casing for one pull request. Reconnecting folds them into the one row they
+/// always denoted, and the EARLIEST `created_at_us` survives (that is the
+/// position the human first saw the chip in).
+#[tokio::test]
+async fn existing_link_rows_collapse_to_one_canonical_row() {
+    let (dir, path) = temp_db();
+    let p = path.to_str().unwrap();
+    {
+        let db = turso::Builder::new_local(p).build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute(
+            "CREATE TABLE session_refs (\
+             workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, url TEXT NOT NULL, \
+             kind TEXT NOT NULL, created_at_us INTEGER NOT NULL, \
+             PRIMARY KEY (workspace_id, session_id, url))",
+            (),
+        )
+        .await
+        .unwrap();
+        for (url, kind, created) in [
+            (
+                "https://github.com/acme/widget/pull/27#discussion_r1729",
+                "pr",
+                300_i64,
+            ),
+            ("https://github.com/Acme/Widget/pull/27", "pr", 100_i64),
+            ("https://github.com/ACME/WIDGET/pulls/27/", "pr", 200_i64),
+            // A non-GitHub URL is not an object GitHub serves: it is kept
+            // exactly as it was stored.
+            ("https://example.com/Notes/One#frag", "link", 400_i64),
+        ] {
+            conn.execute(
+                "INSERT INTO session_refs (workspace_id, session_id, url, kind, created_at_us) \
+                 VALUES ('w', 's', ?1, ?2, ?3)",
+                (url, kind, created),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    let session = SqliteSession::connect(p, "w", "s").await.expect("connect");
+    assert_eq!(
+        session.session_refs("s").await.unwrap(),
+        vec![
+            (
+                "pr".to_owned(),
+                "https://github.com/acme/widget/pull/27".to_owned()
+            ),
+            (
+                "link".to_owned(),
+                "https://example.com/Notes/One#frag".to_owned()
+            ),
+        ],
+        "three spellings of one pull request are one row"
+    );
+    drop(session);
+
+    let db = turso::Builder::new_local(p).build().await.unwrap();
+    let conn = db.connect().unwrap();
+    let mut rows = conn
+        .query(
+            "SELECT url, created_at_us FROM session_refs WHERE kind = 'pr'",
+            (),
+        )
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().expect("one surviving row");
+    assert_eq!(
+        row.get_value(1).unwrap().as_integer().copied(),
+        Some(100),
+        "the earliest add instant survives the collapse"
+    );
+
+    // The repair is idempotent: a second connect leaves it alone.
+    let session = SqliteSession::connect(p, "w", "s")
+        .await
+        .expect("reconnect");
+    assert_eq!(session.session_refs("s").await.unwrap().len(), 2);
+    drop(session);
+    drop(dir);
+}
+
+/// Item A: `SessionStore::add_ref` stores the canonical URL, so adding any
+/// ALIAS of an already-linked object is an idempotent no-op that returns the
+/// existing row — its canonical url and its label — instead of a second row.
+#[tokio::test]
+async fn adding_an_alias_of_a_linked_object_is_one_idempotent_row() {
+    use crate::session_store::{SessionRef, SessionStore};
+
+    let (dir, session, sid) = fresh_session().await;
+    let root = dir.path().to_path_buf();
+    let store = SessionStore::Sqlite {
+        session: std::sync::Arc::new(tokio::sync::Mutex::new(session)),
+        path: root.join("sessions.db").to_string_lossy().into_owned(),
+    };
+    let first = store
+        .add_ref(
+            &root,
+            &sid,
+            "pr",
+            "https://github.com/Acme/Widget/pull/27#discussion_r1729",
+        )
+        .await
+        .expect("add");
+    assert_eq!(
+        first,
+        vec![SessionRef {
+            kind: "pr".into(),
+            url: "https://github.com/acme/widget/pull/27".into(),
+            label: "acme/widget#27".into(),
+        }],
+        "the fragment and the owner's casing are not part of the identity"
+    );
+    for alias in [
+        "https://github.com/acme/widget/pulls/27",
+        "https://github.com/ACME/WIDGET/pull/27/",
+        "https://github.com/acme/widget/pull/27",
+    ] {
+        assert_eq!(
+            store.add_ref(&root, &sid, "pr", alias).await.unwrap(),
+            first,
+            "{alias} denotes the linked object, so the add is a no-op"
+        );
+    }
+    assert_eq!(store.list_refs(&root, &sid).await.unwrap().len(), 1);
+
+    // An alias also removes the one row: the URL is canonicalized the same
+    // way on both sides.
+    assert!(
+        store
+            .remove_ref(
+                &root,
+                &sid,
+                "https://github.com/Acme/Widget/pull/27#discussion_r1729"
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(root);
+}
+
+/// Item B: the add-time baseline slot is announced BEFORE the row becomes
+/// visible. A watcher that scans in between must find the reservation — a
+/// missing one makes it baseline on its own later read, and a close that
+/// happened in the gap is then never reported.
+#[tokio::test]
+async fn the_add_time_baseline_is_reserved_before_the_row_is_visible() {
+    use crate::session_store::SessionStore;
+
+    let (dir, session, sid) = fresh_session().await;
+    let root = dir.path().to_path_buf();
+    let store = SessionStore::Sqlite {
+        session: std::sync::Arc::new(tokio::sync::Mutex::new(session)),
+        path: root.join("sessions.db").to_string_lossy().into_owned(),
+    };
+    let canonical = "https://github.com/acme/widget/pull/28";
+    let target = crate::link_status::target("pr", canonical).expect("a GitHub target");
+    let adding = tokio::spawn({
+        let store = store.clone();
+        let root = root.clone();
+        let sid = sid.clone();
+        async move {
+            store
+                .add_ref(
+                    &root,
+                    &sid,
+                    "pr",
+                    "https://github.com/Acme/Widget/pull/28#discussion_r9",
+                )
+                .await
+        }
+    });
+
+    // The watcher's scan: as soon as the row is readable, the reservation it
+    // needs must already be there.
+    let mut mid_flight = None;
+    for _ in 0..10_000 {
+        if !store.list_refs(&root, &sid).await.unwrap().is_empty() {
+            mid_flight = Some(crate::link_status::claim_add(&sid, &target).is_some());
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let refs = adding.await.unwrap().expect("add");
+    assert_eq!(refs.len(), 1);
+    let reserved =
+        mid_flight.unwrap_or_else(|| crate::link_status::claim_add(&sid, &target).is_some());
+    assert!(
+        reserved,
+        "the row exists, so its reserved add-time baseline must too"
+    );
+    drop(root);
+}

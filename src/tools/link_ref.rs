@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::agent::{Tool, ToolOutput, ToolSpec};
 use crate::session_store::{
-    SessionRef, SessionStore, parse_ref_url, ref_kind_from_url, session_ref_label_for_kind,
+    SessionRef, SessionStore, canonical_ref_url, ref_kind_from_url, session_ref_label_for_kind,
 };
 
 /// The three registered tools. Zero state: the runner intercepts execution
@@ -244,27 +244,14 @@ pub(crate) async fn execute(
         return Ok(render(refs));
     }
     let resolved = resolve_selector(workspace, selector).await?;
-    // The stored set is the authority on whether this add CREATES the row —
-    // the same fact the backend's insert knows. An idempotent re-add of an
-    // already-linked URL must not publish a second baseline: the add-time one
-    // belongs to the lifetime that is still running, and replacing it would
-    // move the baseline past a change the watcher still has to report.
-    let already_linked = store
-        .list_refs(root, session)
-        .await
-        .map_err(|e| format!("{e:#}"))?
-        .iter()
-        .any(|link| link.url == resolved.url);
+    // The store canonicalizes the URL, and only a row this add CREATES gets a
+    // new add-time baseline: an idempotent re-add of an already-linked object
+    // keeps the one that is still running, and the row, label and url it
+    // returns are the existing ones.
     let refs = store
         .add_ref(root, session, resolved.kind, &resolved.url)
         .await
         .map_err(|e| format!("{e:#}"))?;
-    if !already_linked {
-        // One observation right away, off the tool's critical path. It
-        // becomes this session's pending baseline for the watcher — a real
-        // re-insert seeds one, which no later display refresh can replace.
-        crate::link_status::prewarm(session, resolved.kind, &resolved.url);
-    }
     Ok(render(refs))
 }
 
@@ -322,8 +309,6 @@ async fn resolve_selector(
 ) -> Result<Resolved, String> {
     match selector {
         Selector::Url { url, kind } => {
-            let parsed = parse_ref_url(&url)?;
-            let url = parsed.to_string();
             // An explicit kind is honoured verbatim. Without one, only a
             // recognised PR/issue path may be inferred — a docs URL is not a
             // pull request, so it is refused instead of filed as one.
@@ -335,7 +320,13 @@ async fn resolve_selector(
                     )
                 })?,
             };
-            Ok(Resolved { kind, url })
+            // One PR is one row whatever the caller typed: the stored URL is
+            // the canonical object URL, so the label and the copy action name
+            // it the same way every time.
+            Ok(Resolved {
+                kind,
+                url: canonical_ref_url(&url)?,
+            })
         }
         Selector::Number { kind, number, repo } => {
             let url = resolve_number(workspace, kind, number, repo.as_deref()).await?;
@@ -360,7 +351,7 @@ struct Removal {
 async fn resolve_removal(workspace: Option<&Path>, selector: Selector) -> Result<Removal, String> {
     match selector {
         Selector::Url { url, kind } => {
-            let url = parse_ref_url(&url)?.to_string();
+            let url = canonical_ref_url(&url)?;
             let kind = kind.or_else(|| ref_kind_from_url(&url));
             Ok(Removal {
                 display: session_ref_label_for_kind(kind.unwrap_or("link"), &url),
@@ -487,7 +478,7 @@ pub(crate) async fn resolve_number(
         }
     };
     let action = if kind == "pr" { "pull" } else { "issues" };
-    Ok(parse_ref_url(&format!("https://{GITHUB_HOST}/{path}/{action}/{number}"))?.to_string())
+    canonical_ref_url(&format!("https://{GITHUB_HOST}/{path}/{action}/{number}"))
 }
 
 fn is_github_host(host: &str) -> bool {
@@ -965,6 +956,47 @@ mod tool_tests {
             workspace,
             "s",
             &json!({ "url": url }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unlinked, r#"{"prs":[],"issues":[],"links":[]}"#);
+    }
+
+    /// Item A: the tool stores and reports the OBJECT a GitHub URL denotes.
+    /// Adding an alias of a linked pull request is an idempotent no-op that
+    /// answers with the existing row — canonical url, canonical label — and an
+    /// alias unlinks that one row.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn an_alias_of_a_linked_pr_is_the_same_one_link() {
+        let store = in_memory_store().await;
+        let root = std::path::Path::new("/not-a-repo");
+        let canonical = r#"{"prs":[{"label":"alias-probe/widget#27","url":"https://github.com/alias-probe/widget/pull/27"}],"issues":[],"links":[]}"#;
+        for alias in [
+            "https://github.com/Alias-Probe/Widget/pull/27#discussion_r1729",
+            "https://github.com/ALIAS-PROBE/WIDGET/pulls/27/",
+            "https://github.com/alias-probe/widget/pull/27",
+        ] {
+            let listed = execute(
+                "link_ref",
+                &store,
+                root,
+                None,
+                "s",
+                &json!({ "kind": "pr", "url": alias }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(listed, canonical, "{alias} is the same pull request");
+        }
+        // The alias removes the one row it denotes.
+        let unlinked = execute(
+            "unlink_ref",
+            &store,
+            root,
+            None,
+            "s",
+            &json!({ "url": "https://github.com/Alias-Probe/Widget/pull/27#discussion_r1729" }),
         )
         .await
         .unwrap();

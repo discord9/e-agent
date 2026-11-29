@@ -84,9 +84,12 @@ CREATE TABLE IF NOT EXISTS running_tasks (
 "#;
 
 /// DDL for the session PR/issue link table. Idempotent. One row per
-/// (workspace, session, normalised url): the URL ALONE is the identity, and
-/// `kind` is an attribute of that URL — linking the same URL once as a plain
-/// `link` and once as a `pr` is one link, and an unlink by URL needs no kind.
+/// (workspace, session, url): the URL ALONE is the identity, and `kind` is an
+/// attribute of that URL — linking the same URL once as a plain `link` and
+/// once as a `pr` is one link, and an unlink by URL needs no kind. The url is
+/// stored CANONICAL (the GitHub object it denotes, see
+/// [`crate::session_store::canonical_ref_url`]), so one pull request can only
+/// ever be one row.
 /// `created_at_us` orders the chips oldest-first; a re-add keeps its original
 /// position. This is a separate row table on purpose: links are not
 /// session metadata, so writes never touch the `sessions` snapshot log.
@@ -347,6 +350,119 @@ async fn rebuild_session_refs_url_identity(conn: &mut turso::Connection) -> Resu
     }
 }
 
+/// One stored link row: (workspace, session, url, kind, created_at_us).
+type StoredRef = (String, String, String, String, i64);
+
+/// Every stored link row, in no particular order.
+async fn stored_refs(conn: &turso::Connection) -> Result<Vec<StoredRef>, String> {
+    let mut rows = conn
+        .query(
+            "SELECT workspace_id, session_id, url, kind, created_at_us FROM session_refs",
+            (),
+        )
+        .await
+        .map_err(|e| format!("cannot read session links: {e}"))?;
+    let mut stored = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("cannot read session links: {e}"))?
+    {
+        let text = |index: usize| -> Result<String, String> {
+            Ok(row
+                .get_value(index)
+                .map_err(|e| format!("cannot read session links: {e}"))?
+                .as_text()
+                .cloned()
+                .unwrap_or_default())
+        };
+        let created = row
+            .get_value(4)
+            .map_err(|e| format!("cannot read session links: {e}"))?
+            .as_integer()
+            .copied()
+            .unwrap_or_default();
+        stored.push((text(0)?, text(1)?, text(2)?, text(3)?, created));
+    }
+    stored.sort();
+    Ok(stored)
+}
+
+/// The same rows with every URL replaced by the canonical URL of the object
+/// it denotes ([`crate::session_store::canonical_ref_url`]), one row per
+/// (workspace, session, canonical url). Two rows that collapse into one keep
+/// the EARLIEST `created_at_us` — and that row's kind — so a chip keeps the
+/// position the human first saw it in.
+fn canonical_refs(stored: &[StoredRef]) -> Vec<StoredRef> {
+    let mut merged: std::collections::BTreeMap<(String, String, String), (String, i64)> =
+        std::collections::BTreeMap::new();
+    for (workspace, session, url, kind, created) in stored {
+        let url = crate::session_store::canonical_ref_url(url).unwrap_or_else(|_| url.clone());
+        let slot = merged
+            .entry((workspace.clone(), session.clone(), url))
+            .or_insert_with(|| (kind.clone(), *created));
+        if *created < slot.1 {
+            *slot = (kind.clone(), *created);
+        }
+    }
+    merged
+        .into_iter()
+        .map(|((workspace, session, url), (kind, created))| {
+            (workspace, session, url, kind, created)
+        })
+        .collect()
+}
+
+/// Rewrite stored links as their canonical object URL, once. A database that
+/// already says what it means is only READ: the repair takes the write lock
+/// (and rewrites the table in ONE transaction) only when a row needs it.
+async fn normalize_session_ref_urls(conn: &mut turso::Connection) -> Result<(), String> {
+    let stored = stored_refs(conn).await?;
+    if canonical_refs(&stored) == stored {
+        return Ok(());
+    }
+    // Re-read inside the write transaction: the repair must not drop a link
+    // another process added between the probe and the rewrite.
+    let tx = conn
+        .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+        .await
+        .map_err(|e| format!("cannot begin session_refs normalization: {e}"))?;
+    let outcome: Result<(), String> = async {
+        let stored = stored_refs(&tx).await?;
+        tx.execute("DELETE FROM session_refs", ())
+            .await
+            .map_err(|e| format!("cannot normalize session links: {e}"))?;
+        for (workspace, session, url, kind, created) in canonical_refs(&stored) {
+            tx.execute(
+                "INSERT INTO session_refs \
+                 (workspace_id, session_id, url, kind, created_at_us) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                (
+                    workspace.as_str(),
+                    session.as_str(),
+                    url.as_str(),
+                    kind.as_str(),
+                    created,
+                ),
+            )
+            .await
+            .map_err(|e| format!("cannot normalize session links: {e}"))?;
+        }
+        Ok(())
+    }
+    .await;
+    match outcome {
+        Ok(()) => tx
+            .commit()
+            .await
+            .map_err(|e| format!("cannot commit session_refs normalization: {e}")),
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
+}
+
 impl SqliteSession {
     /// Connect to the SQLite/turso database file and ensure the tables
     /// exist. `db_path` is a path to a SQLite-compatible database file
@@ -446,6 +562,12 @@ impl SqliteSession {
                 rebuild_session_refs_url_identity(&mut conn).await?;
             }
         }
+        // The stored URL is the OBJECT's canonical URL now, so the fragment
+        // and casing spellings an older build stored are folded into the one
+        // row they always denoted (earliest `created_at_us` wins). Without
+        // this a database would silently keep duplicates that a re-add of the
+        // canonical URL can no longer reach.
+        normalize_session_ref_urls(&mut conn).await?;
 
         // Idempotent schema migration for the `title`, `pinned`,
         // `archived` and `writer` columns — a table-structure evolution:

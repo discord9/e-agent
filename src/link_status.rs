@@ -10,7 +10,7 @@
 //! unparseable answer) maps to `unknown`. Nothing here guesses: an `unknown`
 //! link keeps its row, its label, and its place in the list.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -69,13 +69,22 @@ pub(crate) enum ReviewDecision {
 impl ReviewDecision {
     /// Map one GitHub token. Case-insensitive; any other token (including
     /// `DISMISSED`, which a reviews-list walker must handle itself because it
-    /// clears an earlier decision) is not a decision.
+    /// clears an earlier decision) is not a decision — and, for the watcher,
+    /// not "no decision" either: an unknown token is a document it cannot
+    /// read, never a silent `None` that would make the next real approval
+    /// look like a second one.
     pub(crate) fn from_token(raw: &str) -> Option<Self> {
         match raw.to_ascii_uppercase().as_str() {
             "CHANGES_REQUESTED" => Some(Self::Changes),
             "APPROVED" => Some(Self::Approved),
             _ => None,
         }
+    }
+
+    /// Whether GitHub's own token MEANS "no decision yet". `null` (absent) and
+    /// `REVIEW_REQUIRED` are the two answers that do; nothing else is.
+    pub(crate) fn is_no_decision(raw: &str) -> bool {
+        raw.eq_ignore_ascii_case("REVIEW_REQUIRED")
     }
 }
 
@@ -167,13 +176,11 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    /// The canonical GitHub OBJECT this link names — one entry per (repo,
-    /// number, kind). Storage and chips are keyed by URL, but a watcher polls
-    /// and deduplicates by object: `…/pull/27` and `…/pull/27#discussion_r1`
-    /// are two URLs for one pull request.
-    pub(crate) fn key(&self) -> String {
-        let kind = if self.pr { "pr" } else { "issue" };
-        format!("{}#{} ({kind})", self.repo, self.number)
+    /// The stored URL. The store keeps one PR/issue as the OBJECT it denotes
+    /// (see `session_store::canonical_ref_url`), so the URL IS the object's
+    /// identity: one row, one chip, one watch, one cache entry.
+    pub(crate) fn key(&self) -> &str {
+        &self.url
     }
 }
 
@@ -597,35 +604,66 @@ impl StatusCache {
 /// and the watcher's first poll would silently become the baseline and never
 /// be reported. Process-local; bounded by a TTL.
 ///
-/// The entry is published when the ADD happens, before the `gh` observation
-/// exists, and the observation fills it in. That ordering is the point: a
-/// watcher that synchronizes while the observation is still in flight waits
-/// for it (see [`AddBaselines::take`]) instead of taking its own, later read
-/// as the baseline — which is how a close right after an add used to vanish.
+/// The entry is published when the ADD happens, before the row it describes
+/// exists and before the `gh` observation does, and the observation fills it
+/// in. That ordering is the point: a watcher that scans while the observation
+/// is still in flight finds the reservation and waits for it (see
+/// [`AddWait::resolve`]) instead of taking its own, later read as the baseline
+/// — which is how a close right after an add used to vanish.
 #[derive(Default)]
 struct AddBaselines {
     entries: Mutex<HashMap<Added, AddPending>>,
-    /// How many times each session unlinked each GitHub OBJECT. A watch (or a
-    /// terminal marker) recorded under an older count describes a link that
-    /// no longer exists, so it must re-baseline from a fresh add rather than
-    /// compare against state it can no longer vouch for.
+    /// The links THIS SESSION unlinked since its watcher last picked them up.
+    /// A watch (or a terminal marker) recorded before that describes a link
+    /// that no longer exists, so it must re-baseline from a fresh add rather
+    /// than compare against state it can no longer vouch for. A token is
+    /// consumed when the new watch is built and dropped when the link is gone
+    /// for good, so a long-running server keeps one per LIVE re-add at most.
     ///
-    /// Keyed by session AND object, never by the object alone: a link is one
-    /// session's row, and a process-wide count would make one session's
+    /// Keyed by session AND link, never by the link alone: a link is one
+    /// session's row, and a process-wide marker would make one session's
     /// unlink re-baseline every other session watching the same pull request —
     /// silently swallowing a change nobody asked that session to forget.
-    removed: Mutex<HashMap<Added, u64>>,
+    removed: Mutex<HashSet<Added>>,
 }
 
-/// One announced add whose observation the watcher has not taken yet.
+/// One announced add whose observation the watcher has not claimed yet.
 struct AddPending {
     /// When the row was published: the watcher's baseline boundary.
     at: DateTime<Utc>,
     /// When this entry was published, which is what bounds its lifetime —
     /// `at` is the caller's add instant and nothing says it is "now".
     announced: DateTime<Utc>,
-    /// The observation, once the prewarm answers.
+    /// The observation, once the add answers.
     answer: tokio::sync::watch::Receiver<Option<LinkStatus>>,
+}
+
+/// One claimed, not-yet-answered add-time observation. The claim itself never
+/// blocks: the watcher polls the links that are ready first and only then
+/// waits for this one, bounded by ITS OWN deadline (the add's instant plus
+/// [`BASELINE_WAIT`]), so a stalled add cannot hold up a link that was already
+/// being watched.
+pub(crate) struct AddWait {
+    at: DateTime<Utc>,
+    announced: DateTime<Utc>,
+    answer: tokio::sync::watch::Receiver<Option<LinkStatus>>,
+}
+
+impl AddWait {
+    /// Wait for the add-time observation, for no longer than this add's own
+    /// remaining deadline. `None` means there is no baseline: the add failed,
+    /// the observation never arrived, or it was never an observation at all —
+    /// the watcher then takes its OWN silent read, at the moment it sees the
+    /// link.
+    pub(crate) async fn resolve(self) -> Option<(DateTime<Utc>, LinkStatus)> {
+        let deadline = self.announced + chrono::TimeDelta::seconds(BASELINE_WAIT.as_secs() as i64);
+        let limit = deadline
+            .signed_duration_since(Utc::now())
+            .to_std()
+            .unwrap_or_default();
+        let status = wait_for_add(self.answer, limit).await?;
+        (status.watch.is_some()).then_some((self.at, status))
+    }
 }
 
 /// One link ADDED in one session. Two sessions adding the same link keep
@@ -695,37 +733,62 @@ impl AddBaselines {
     /// observation did not land within [`BASELINE_WAIT`], or when the add
     /// itself failed: the watcher then takes its OWN silent read as the
     /// baseline, at the moment it sees the link.
-    async fn take(&self, session: &str, key: &str) -> Option<(DateTime<Utc>, LinkStatus)> {
+    fn claim(&self, session: &str, key: &str) -> Option<AddWait> {
         let added = self
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(&Added::new(session, key))?;
-        let status = wait_for_add(added.answer, BASELINE_WAIT).await?;
-        (status.watch.is_some()).then_some((added.at, status))
+        Some(AddWait {
+            at: added.at,
+            announced: added.announced,
+            answer: added.answer,
+        })
     }
 
-    fn removed(&self, session: &str, key: &str) -> u64 {
+    /// Drop one reservation nobody filled: a wait on it must end, and no slot
+    /// may outlive the add that failed.
+    fn cancel(&self, session: &str, key: &str) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&Added::new(session, key));
+    }
+
+    fn unlinked(&self, session: &str, key: &str) -> bool {
         self.removed
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .get(&Added::new(session, key))
-            .copied()
-            .unwrap_or_default()
+            .contains(&Added::new(session, key))
+    }
+
+    fn consume(&self, session: &str, key: &str) {
+        self.removed
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&Added::new(session, key));
+    }
+
+    /// Drop every lifetime token whose link this session no longer has: a
+    /// removal that never became a re-add left a watch that is already gone,
+    /// so its token must go with it.
+    fn retain(&self, session: &str, live: &HashSet<&str>) {
+        self.removed
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .retain(|added| added.session != session || live.contains(added.link.as_str()));
     }
 
     /// A removal invalidates everything THIS SESSION's link owned: the
-    /// pending add (it can never seed a re-add) and every watch seeded under
-    /// the previous lifetime (the count moved). Another session's link to the
-    /// same object is a different row, a different add, and a different
+    /// pending add (it can never seed a re-add) and every watch seeded before
+    /// it (the token marks a lifetime that ended). Another session's link to
+    /// the same object is a different row, a different add, and a different
     /// lifetime, so it keeps its baseline.
     fn forget(&self, session: &str, key: &str) {
-        *self
-            .removed
+        self.removed
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .entry(Added::new(session, key))
-            .or_insert(0) += 1;
+            .insert(Added::new(session, key));
         self.entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -734,7 +797,7 @@ impl AddBaselines {
 }
 
 /// Wait, bounded, for one add-time observation. A closed channel means the
-/// prewarm went away without answering — a failed add, not a baseline.
+/// add went away without answering — a failed add, not a baseline.
 async fn wait_for_add(
     mut answer: tokio::sync::watch::Receiver<Option<LinkStatus>>,
     limit: Duration,
@@ -770,7 +833,7 @@ pub(crate) fn cache() -> &'static StatusCache {
 /// A cached observation without a fetch. `None` means "we did not look";
 /// `Some(unknown)` means the observation was attempted and failed.
 pub(crate) fn cached(target: &Target) -> Option<LinkStatus> {
-    cache().fresh(&target.key(), Instant::now())
+    cache().fresh(target.key(), Instant::now())
 }
 
 /// The state token for one stored link, only when a fresh observation exists.
@@ -780,41 +843,67 @@ pub(crate) fn cached_state(kind: &str, url: &str) -> Option<&'static str> {
     cached(&target).map(|status| status.state)
 }
 
-/// Consume the add-time baseline for one link in one session, waiting
-/// (bounded) for the add-time observation if it is still in flight. `None`
-/// means this session never announced the link — a row that predates the
-/// watcher, i.e. a restart — or that the add itself failed, so the watcher
-/// takes its own silent read at the moment it first sees the link. Used by
-/// the PR watcher only; the chip cache TTL does not apply, and a DISPLAY
-/// refresh writes the chip cache, never this.
+/// Claim the add-time baseline of one link in one session WITHOUT waiting for
+/// it, so the watcher can poll the links that are ready first and wait for
+/// this one during that link's own turn. `None` means this session never
+/// announced the link — a row that predates the watcher, i.e. a restart — and
+/// the watcher then takes its own silent read at the moment it first sees the
+/// link. Used by the PR watcher only; the chip cache TTL does not apply, and
+/// a DISPLAY refresh writes the chip cache, never this.
+pub(crate) fn claim_add(session: &str, target: &Target) -> Option<AddWait> {
+    baselines().claim(session, target.key())
+}
+
+/// [`claim_add`] and its bounded wait in one step: the add-time baseline, when
+/// the add answered within its own deadline. The watcher claims and waits
+/// separately (see `ref_watch::Watcher::poll`); this is the one-step form the
+/// tests use.
+#[cfg(test)]
 pub(crate) async fn take_add(
     session: &str,
     target: &Target,
 ) -> Option<(DateTime<Utc>, LinkStatus)> {
-    baselines().take(session, &target.key()).await
+    claim_add(session, target)?.resolve().await
 }
 
-/// How many times THIS SESSION has unlinked this object. A watch recorded
-/// under an older count was seeded for a link that has since been unlinked.
-pub(crate) fn removals(session: &str, target: &Target) -> u64 {
-    baselines().removed(session, &target.key())
+/// Whether THIS SESSION unlinked this link since its watch was seeded. A watch
+/// (or a terminal marker) recorded before that describes a lifetime that
+/// ended, so it must re-baseline from a fresh add rather than compare against
+/// state it can no longer vouch for. `key` is the link's stored URL.
+pub(crate) fn unlinked(session: &str, key: &str) -> bool {
+    baselines().unlinked(session, key)
+}
+
+/// Consume a lifetime token: the link is back, and a watch has been rebuilt
+/// from its new add.
+pub(crate) fn consume_unlink(session: &str, key: &str) {
+    baselines().consume(session, key)
+}
+
+/// Keep only the lifetime tokens of links this session still has.
+pub(crate) fn retain_unlinks(session: &str, live: &HashSet<&str>) {
+    baselines().retain(session, live)
 }
 
 /// Drop every cached observation for one link in one session (removal). The
 /// add-time baseline goes with it: it belongs to the lifetime that just ended,
-/// so a re-add must establish its own. That session's removal count moves,
-/// which is how its running watcher learns that its baseline no longer
-/// describes a live link.
+/// so a re-add must establish its own. A lifetime token is left in its place,
+/// which is how that session's running watcher learns that the baseline it
+/// holds no longer describes a live link.
 ///
 /// The chip cache is process-wide (one link, one observation) and is cleared
 /// for everyone; only the LIFETIME below is per session, because only the
 /// lifetime describes one session's row.
 pub(crate) fn forget(session: &str, kind: &str, url: &str) {
-    let Some(target) = target(kind, url) else {
+    // The caller names the link however they like (`#discussion` fragment, a
+    // differently-cased owner); the entry it has to drop is the canonical
+    // one, exactly like the add that created it.
+    let canonical = crate::session_store::canonical_ref_url(url).unwrap_or_else(|_| url.to_owned());
+    let Some(target) = target(kind, &canonical) else {
         return;
     };
-    cache().forget(&target.key());
-    baselines().forget(session, &target.key());
+    cache().forget(target.key());
+    baselines().forget(session, target.key());
 }
 
 /// Status for one link at `now`: a fresh entry is reused, otherwise exactly
@@ -834,54 +923,89 @@ pub(crate) async fn refresh(cache: &StatusCache, target: &Target, now: Instant) 
     status_force(cache, target, now, || gh_status(target)).await
 }
 
-/// Capture one link's ADD-TIME observation in the background. This is the
-/// link-add path: it returns immediately (a `gh` timeout must never stall a
-/// tool result) and the result lands in the 60 s chip window AND as that
-/// session's pending baseline for the watcher. A display refresh never
-/// overwrites the baseline, and a cache hit older than the add is fetched
-/// again instead of reused: the baseline has to describe the link as it was
-/// ADDED.
-pub(crate) fn prewarm(session: &str, kind: &str, url: &str) {
-    #[cfg(test)]
-    {
-        // Unit tests must not launch real `gh` processes or pollute the
-        // process-wide cache; the fetch/baseline behavior is covered by
-        // `prewarm_for_test`. Record the call so the add path can prove it
-        // asks for exactly one observation.
-        PREWARM_URLS.with(|urls| urls.borrow_mut().push(format!("{kind} {url}")));
-        let _ = session;
-    }
-    #[cfg(not(test))]
-    prewarm_live(session, kind, url);
+/// One link's add-time baseline reservation: the slot exists BEFORE the row
+/// it describes, so a watcher that scans in between finds it (and waits for
+/// it during its own turn) instead of baselining on its own later read. The
+/// add fills it with [`Reservation::observe`]; dropping it unfilled CANCELS
+/// the reservation, which is what a failed insert leaves behind — no stale
+/// slot and no wait left over.
+pub(crate) struct Reservation {
+    session: String,
+    kind: String,
+    url: String,
+    slot: Option<tokio::sync::watch::Sender<Option<LinkStatus>>>,
 }
 
-/// The production prewarm (split out so test builds contain no unreachable
-/// fetch path).
-#[cfg(not(test))]
-fn prewarm_live(session: &str, kind: &str, url: &str) {
-    let Some(target) = target(kind, url) else {
-        return;
-    };
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    // The add instant: a hit stamped before it predates the add.
-    let added = Instant::now();
-    let session = session.to_owned();
-    // Announce BEFORE the fetch: the row is already visible to the watcher,
-    // so the pending slot (not the watcher's own later read) is what its
-    // baseline comes from.
-    let slot = baselines().announce(&session, &target.key());
-    runtime.spawn(async move {
-        let fetched = target.clone();
-        prewarm_with(
-            &target,
-            added,
-            slot,
-            || async move { gh_status(&fetched).await },
-        )
-        .await;
-    });
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.slot.take().is_some() {
+            let Some(target) = target(&self.kind, &self.url) else {
+                return;
+            };
+            baselines().cancel(&self.session, target.key());
+        }
+    }
+}
+
+impl Reservation {
+    /// Answer the reservation: fetch the add-time observation, off the
+    /// caller's path (a `gh` timeout must never stall a tool result). It lands
+    /// in the 60 s chip window AND as that session's pending baseline for the
+    /// watcher. A display refresh never overwrites the baseline, and a cache
+    /// hit older than the add is fetched again instead of reused: the baseline
+    /// has to describe the link as it was ADDED.
+    pub(crate) fn observe(mut self) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        #[cfg(test)]
+        {
+            // Unit tests must not launch real `gh` processes or pollute the
+            // process-wide cache; the fetch/baseline behavior is covered by
+            // `prewarm_for_test`. Record the call so the add path can prove it
+            // asks for exactly one observation, and leave the slot unanswered:
+            // no test waits on an add it never observed.
+            PREWARM_URLS.with(|urls| {
+                urls.borrow_mut()
+                    .push(format!("{} {}", self.kind, self.url))
+            });
+            let _ = slot;
+        }
+        #[cfg(not(test))]
+        {
+            let Some(target) = target(&self.kind, &self.url) else {
+                return;
+            };
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            // The add instant: a hit stamped before it predates the add.
+            let added = Instant::now();
+            runtime.spawn(async move {
+                let fetched = target.clone();
+                prewarm_with(
+                    &target,
+                    added,
+                    slot,
+                    || async move { gh_status(&fetched).await },
+                )
+                .await;
+            });
+        }
+    }
+}
+
+/// Reserve the add-time baseline of a link that is ABOUT TO become visible
+/// (see [`Reservation`]). `None` for a link `gh` cannot be asked about: a
+/// plain link, another forge, or an image-free shape — nothing to observe.
+pub(crate) fn reserve(session: &str, kind: &str, url: &str) -> Option<Reservation> {
+    let target = target(kind, url)?;
+    Some(Reservation {
+        session: session.to_owned(),
+        kind: kind.to_owned(),
+        url: url.to_owned(),
+        slot: Some(baselines().announce(session, target.key())),
+    })
 }
 
 /// Capture one add-time baseline: reuse an observation that landed AT OR
@@ -899,7 +1023,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = LinkStatus>,
 {
-    let key = target.key();
+    let key = target.key().to_owned();
     let status = match cache().stamped(&key) {
         Some((stored_at, status)) if stored_at >= added => status,
         _ => status_force(cache(), target, Instant::now(), fetch).await,
@@ -920,7 +1044,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = LinkStatus>,
 {
-    let key = target.key();
+    let key = target.key().to_owned();
     if let Some(hit) = cache.fresh(&key, now) {
         return hit;
     }
@@ -955,7 +1079,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = LinkStatus>,
 {
-    let key = target.key();
+    let key = target.key().to_owned();
     let begun = Instant::now();
     let gate = {
         let mut in_flight = cache.in_flight.lock().await;
@@ -986,7 +1110,7 @@ pub(crate) fn seed_for_test(kind: &str, url: &str, status: LinkStatus) {
     let Some(target) = target(kind, url) else {
         return;
     };
-    cache().store(&target.key(), Instant::now(), status);
+    cache().store(target.key(), Instant::now(), status);
 }
 
 /// Record an add-time baseline without a fetch, the way `prewarm` does for a
@@ -1009,7 +1133,7 @@ pub(crate) fn seed_baseline_at_for_test(
     let Some(target) = target(kind, url) else {
         return;
     };
-    let slot = baselines().announce_at(session, &target.key(), at);
+    let slot = baselines().announce_at(session, target.key(), at);
     let _ = slot.send(Some(status));
 }
 
@@ -1029,11 +1153,35 @@ where
 {
     let target = target(kind, url)?;
     let added = Instant::now();
-    let slot = baselines().announce(session, &target.key());
+    let slot = baselines().announce(session, target.key());
     let runtime = tokio::runtime::Handle::try_current().ok()?;
     Some(runtime.spawn(async move {
         prewarm_with(&target, added, slot, fetch).await;
     }))
+}
+
+/// How many pending adds and removal tokens this session still holds. A
+/// long-running server keeps neither: an add is consumed by the watch it
+/// seeds (or cancelled by a failed insert), and a removal token dies with the
+/// watch (or terminal marker) it invalidated.
+#[cfg(test)]
+pub(crate) fn bookkeeping_for_test(session: &str) -> (usize, usize) {
+    let baselines = baselines();
+    let pending = baselines
+        .entries
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .keys()
+        .filter(|added| added.session == session)
+        .count();
+    let removed = baselines
+        .removed
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .iter()
+        .filter(|added| added.session == session)
+        .count();
+    (pending, removed)
 }
 
 #[cfg(test)]
@@ -1238,7 +1386,7 @@ mod tests {
         assert!(!target_of("issue", "https://github.com/acme/widget/issues/22").pr);
         assert_eq!(
             target_of("pr", "https://github.com/acme/widget/pull/27").key(),
-            "acme/widget#27 (pr)"
+            "https://github.com/acme/widget/pull/27"
         );
         for (kind, url) in [
             ("link", "https://github.com/acme/widget/pull/27"),
@@ -1379,7 +1527,7 @@ mod tests {
                 .entries
                 .lock()
                 .unwrap()
-                .get(&Added::new("cache-probe", &target_of("pr", url).key()))
+                .get(&Added::new("cache-probe", target_of("pr", url).key()))
                 .is_none(),
             "a display observation is never an add-time baseline"
         );
@@ -1431,7 +1579,7 @@ mod tests {
         })
         .await;
         assert_eq!(refreshed.state, APPROVED);
-        let slot = baselines().announce("s2", &target.key());
+        let slot = baselines().announce("s2", target.key());
         let reused = prewarm_with(&target, added, slot, || async {
             panic!("a hit stamped after the add is reused");
         })
@@ -1452,7 +1600,7 @@ mod tests {
         .expect("an add always captures a baseline");
         handle.await.unwrap();
         assert!(
-            cache().stamped(&target.key()).unwrap().0 >= later,
+            cache().stamped(target.key()).unwrap().0 >= later,
             "the pre-add hit was replaced by a fresh observation"
         );
         assert_eq!(
@@ -1472,13 +1620,17 @@ mod tests {
     #[tokio::test]
     async fn a_pending_add_is_waited_for_and_a_removal_invalidates_it() {
         let baselines = Arc::new(AddBaselines::default());
-        let key = "pending-probe/widget#27 (pr)";
+        let key = "https://github.com/pending-probe/widget/pull/27";
 
-        // In flight: `take` waits for the answer instead of reporting none.
+        // In flight: the wait answers from the slot instead of reporting none.
         let slot = baselines.announce("s", key);
         let waiter = baselines.clone();
-        let waiting = tokio::spawn(async move { waiter.take("s", key).await });
-        // The entry is gone from the map once taken, so this is the only
+        let key_owned = key.to_owned();
+        let waiting = tokio::spawn(async move {
+            let wait = waiter.claim("s", &key_owned)?;
+            wait.resolve().await
+        });
+        // The entry is gone from the map once claimed, so this is the only
         // reader; answering it is what unblocks the wait.
         slot.send(Some(status_for_test(READY, None, Vec::new(), None)))
             .unwrap();
@@ -1489,21 +1641,28 @@ mod tests {
         assert_eq!(status.state, READY);
         assert!(at <= Utc::now());
 
-        // A restart (no announcement) has no baseline to take.
-        assert!(baselines.take("s", key).await.is_none());
+        // A restart (no announcement) has no baseline to claim.
+        assert!(baselines.claim("s", key).is_none());
 
         // A FAILED add answers with `unknown`, which is not a baseline: the
         // watcher takes its own silent read instead of seeding silence.
         let slot = baselines.announce("s", key);
         slot.send(Some(LinkStatus::unknown())).unwrap();
-        assert!(baselines.take("s", key).await.is_none());
+        assert!(
+            baselines
+                .claim("s", key)
+                .expect("the entry is still there")
+                .resolve()
+                .await
+                .is_none()
+        );
 
-        // A removal drops the pending add and moves the lifetime counter that
-        // a watch compares itself against. This half uses the PROCESS-wide
+        // A removal drops the pending add and leaves the lifetime token a
+        // watch compares itself against. This half uses the PROCESS-wide
         // baseline store `forget` writes, on a URL no other test touches.
         let url = "https://github.com/pending-probe/widget/pull/31";
         let target = target_of("pr", url);
-        assert_eq!(removals("removed", &target), 0);
+        assert!(!unlinked("removed", target.key()));
         seed_baseline_for_test(
             "removed",
             "pr",
@@ -1511,12 +1670,93 @@ mod tests {
             status_for_test(READY, None, Vec::new(), None),
         );
         forget("removed", "pr", url);
-        assert_eq!(removals("removed", &target), 1, "removal moves the count");
+        assert!(
+            unlinked("removed", target.key()),
+            "removal marks the lifetime that ended"
+        );
         assert!(
             take_add("removed", &target).await.is_none(),
             "a removed link can never seed a re-add"
         );
+        consume_unlink("removed", target.key());
+        assert!(!unlinked("removed", target.key()), "the token is consumed");
         let _ = &baselines;
+    }
+
+    /// A removal names the link the same way an add does: any alias of the
+    /// stored URL drops the ONE canonical cache entry and leaves the lifetime
+    /// token on the canonical key.
+    #[test]
+    fn an_unlink_by_an_alias_clears_the_canonical_entry() {
+        let url = "https://github.com/alias-forget/widget/pull/73";
+        seed_for_test("pr", url, status_for_test(READY, None, Vec::new(), None));
+        assert_eq!(cached_state("pr", url), Some(READY));
+        forget(
+            "alias-forget",
+            "pr",
+            "https://github.com/Alias-Forget/Widget/pulls/73/#discussion_r2",
+        );
+        assert_eq!(cached_state("pr", url), None, "the one entry is gone");
+        assert!(
+            unlinked("alias-forget", url),
+            "the lifetime token is on the canonical key"
+        );
+        consume_unlink("alias-forget", url);
+    }
+
+    /// Item E, the deadline half: the wait for an add-time observation is
+    /// bounded by THAT ADD's deadline, not by a fresh one. A reservation whose
+    /// deadline has already gone answers at once, so a stalled add falls back
+    /// to the watcher's own silent read instead of blocking the poll.
+    #[tokio::test]
+    async fn a_stalled_add_falls_back_at_its_own_deadline() {
+        let (_keep, pending) = tokio::sync::watch::channel::<Option<LinkStatus>>(None);
+        let stale = AddWait {
+            at: Utc::now() - chrono::TimeDelta::minutes(5),
+            announced: Utc::now() - chrono::TimeDelta::minutes(5),
+            answer: pending,
+        };
+        let begun = Instant::now();
+        assert!(stale.resolve().await.is_none(), "no observation arrived");
+        assert!(
+            begun.elapsed() < BASELINE_WAIT / 2,
+            "an add past its deadline is not waited out again"
+        );
+    }
+
+    /// Item B, the failure half: an insert that fails drops its reservation,
+    /// which CANCELS it — no stale slot for a watcher to find, and a waiter is
+    /// released at once instead of waiting out the deadline.
+    #[tokio::test]
+    async fn a_dropped_reservation_leaves_no_slot_and_no_wait() {
+        let url = "https://github.com/reserve-probe/widget/pull/71";
+        let target = target_of("pr", url);
+
+        // A waiter is released by the slot going away, not only by an answer.
+        let reservation = reserve("reserve-probe", "pr", url).expect("a GitHub link reserves");
+        let wait = claim_add("reserve-probe", &target).expect("announced before the row");
+        let waiting = tokio::spawn(async move { wait.resolve().await });
+        drop(reservation);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), waiting)
+                .await
+                .expect("a cancelled slot releases its waiter instead of leaking it")
+                .unwrap()
+                .is_none()
+        );
+
+        // Nothing claims it: the drop removes the entry outright.
+        drop(reserve("reserve-probe", "pr", url).expect("a GitHub link reserves"));
+        assert_eq!(
+            bookkeeping_for_test("reserve-probe"),
+            (0, 0),
+            "a failed add leaves no slot behind"
+        );
+        assert!(claim_add("reserve-probe", &target).is_none());
+
+        // A plain link is not something `gh` answers about, so it reserves
+        // nothing at all.
+        assert!(reserve("reserve-probe", "link", "https://example.com/x").is_none());
     }
 
     /// One session's unlink is one session's row. The chip cache is shared
@@ -1540,14 +1780,13 @@ mod tests {
             url,
             status_for_test(READY, None, Vec::new(), None),
         );
-        assert_eq!(removals("session-b", &target), 0);
+        assert!(!unlinked("session-b", target.key()));
 
         forget("session-a", "pr", url);
 
-        assert_eq!(removals("session-a", &target), 1, "A's link ended");
-        assert_eq!(
-            removals("session-b", &target),
-            0,
+        assert!(unlinked("session-a", target.key()), "A's link ended");
+        assert!(
+            !unlinked("session-b", target.key()),
             "B's link is a different row and still runs"
         );
         assert!(
@@ -1558,8 +1797,8 @@ mod tests {
             take_add("session-b", &target).await.is_some(),
             "B's own add-time baseline is untouched by A's unlink"
         );
-        // The counter is per session: a third session never unlinked it.
-        assert_eq!(removals("session-c", &target), 0);
+        // The token is per session: a third session never unlinked it.
+        assert!(!unlinked("session-c", target.key()));
     }
 
     #[tokio::test]
@@ -1637,7 +1876,7 @@ mod tests {
                 "pr",
                 &format!("https://github.com/acme/widget/pull/{number}"),
             );
-            cache.store(&target.key(), now, LinkStatus::unknown());
+            cache.store(target.key(), now, LinkStatus::unknown());
         }
         assert_eq!(cache.entries.lock().unwrap().len(), 200);
 

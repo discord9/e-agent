@@ -919,6 +919,44 @@ pub(crate) fn parse_ref_url(raw: &str) -> Result<url::Url, String> {
     Ok(parsed)
 }
 
+/// The canonical URL for one stored link: a GitHub pull request or issue is
+/// stored as the OBJECT it denotes, so one PR is one row however the caller
+/// spelled it — `https://github.com/Owner/Repo/pull/27#discussion` and
+/// `https://github.com/owner/repo/pulls/27/` both become
+/// `https://github.com/owner/repo/pull/27` (`/issues/N` stays an issue).
+///
+/// The object's KIND comes from the URL's own action, never from what the
+/// caller claimed: the path is the evidence, so the same URL can never
+/// canonicalize two ways. Every other URL — another forge, or a GitHub page
+/// that is not an object (`/pull/27/files`, a compare page) — is stored
+/// exactly as parsed, so nothing is rewritten on a guess.
+pub(crate) fn canonical_ref_url(raw: &str) -> Result<String, String> {
+    let parsed = parse_ref_url(raw)?;
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    let unchanged = parsed.to_string();
+    let object_host = host.strip_prefix("www.").unwrap_or(&host) == "github.com";
+    if !object_host || parsed.port().is_some() {
+        return Ok(unchanged);
+    }
+    let segments = url_segments(&parsed);
+    let [owner, repo, action, number] = segments.as_slice() else {
+        return Ok(unchanged);
+    };
+    let action = match *action {
+        "pull" | "pulls" => "pull",
+        "issues" | "issue" => "issues",
+        _ => return Ok(unchanged),
+    };
+    let Ok(number) = number.parse::<u64>() else {
+        return Ok(unchanged);
+    };
+    Ok(format!(
+        "https://github.com/{}/{}/{action}/{number}",
+        owner.to_ascii_lowercase(),
+        repo.to_ascii_lowercase()
+    ))
+}
+
 /// Path segments of a URL, empty segments dropped.
 fn url_segments(parsed: &url::Url) -> Vec<&str> {
     parsed
@@ -4329,10 +4367,16 @@ impl SessionStore {
             .collect())
     }
 
-    /// Insert one link and return the session's list in stored order. Adding
-    /// an exact duplicate is a no-op on every backend that claims support
-    /// (SQLite `INSERT OR IGNORE` on the row key; Greptime's time index is
-    /// derived from the key, so the same insert lands on the same row).
+    /// Insert one link and return the session's list in stored order. The URL
+    /// is stored in its CANONICAL form ([`canonical_ref_url`]), so adding any
+    /// spelling of an already-linked object is an idempotent no-op: the row,
+    /// its label and its position stay the existing ones.
+    ///
+    /// The add-time baseline of a row this call CREATES is reserved BEFORE the
+    /// row becomes visible (see `link_status::reserve`): a watcher that scans
+    /// in between must find the reservation, because taking its own later read
+    /// as the baseline is how a close right after an add used to vanish. A
+    /// failed insert drops the reservation, so no slot and no wait outlive it.
     pub async fn add_ref(
         &self,
         root: &Path,
@@ -4344,7 +4388,17 @@ impl SessionStore {
             anyhow::bail!(SESSION_REFS_UNSUPPORTED);
         }
         validate_ref_kind(kind).map_err(anyhow::Error::msg)?;
-        let url = parse_ref_url(url).map_err(anyhow::Error::msg)?.to_string();
+        let url = canonical_ref_url(url).map_err(anyhow::Error::msg)?;
+        let created = !self
+            .list_refs(root, session)
+            .await?
+            .iter()
+            .any(|link| link.url == url);
+        let reservation = if created {
+            crate::link_status::reserve(session, kind, &url)
+        } else {
+            None
+        };
         match self {
             SessionStore::Jsonl => unreachable!("checked above"),
             #[cfg(feature = "greptime")]
@@ -4359,13 +4413,19 @@ impl SessionStore {
                 .await
                 .map_err(anyhow::Error::msg)?,
         }
+        if let Some(reservation) = reservation {
+            // The row exists now: fetch its add-time observation off the
+            // caller's path and hand it to that session's watcher.
+            reservation.observe();
+        }
         self.list_refs(root, session).await
     }
 
     /// Remove one link by its URL and return the remaining list. The URL
     /// alone is the identity — `kind` is an attribute, never part of the key —
-    /// so an unlink never has to infer (or be told) which list a URL is in.
-    /// Removing an absent link is a no-op.
+    /// and it is canonicalized the same way an add is, so removing any
+    /// spelling of the object removes its one row. Removing an absent link is
+    /// a no-op.
     pub async fn remove_ref(
         &self,
         root: &Path,
@@ -4375,7 +4435,7 @@ impl SessionStore {
         if !self.supports_session_refs() {
             anyhow::bail!(SESSION_REFS_UNSUPPORTED);
         }
-        let url = parse_ref_url(url).map_err(anyhow::Error::msg)?.to_string();
+        let url = canonical_ref_url(url).map_err(anyhow::Error::msg)?;
         match self {
             SessionStore::Jsonl => unreachable!("checked above"),
             #[cfg(feature = "greptime")]

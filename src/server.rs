@@ -2349,14 +2349,13 @@ async fn add_session_link(
             ));
         }
     };
+    // The store canonicalizes the URL (one PR is one row whatever the caller
+    // typed) and starts the add-time observation itself, BEFORE the row is
+    // visible — the same path the tool takes.
     let refs = store
         .add_ref(root, &id, &kind, &url)
         .await
         .map_err(|e| error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    // The editor's add path gets the same one immediate, non-blocking
-    // observation as the tool: the chip reflects it, and it is THIS session's
-    // add-time baseline for the watcher — a later refresh never replaces it.
-    crate::link_status::prewarm(&id, &kind, &url);
     Ok(Json(SessionLinksView {
         supported: true,
         refs: ref_chips(workspace.as_deref(), refs).await,
