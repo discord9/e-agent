@@ -1070,6 +1070,7 @@ function applyChatRefStatus(st, url) {
   } else if (dot) {
     dot.remove();
   }
+  syncChatRefBadge(chip, status);
   const popover = chip.querySelector(".chat-ref-popover");
   if (popover) appendChatRefPopoverContent(popover, ref, status, st);
 }
@@ -1209,6 +1210,17 @@ function appendChatRefPopoverContent(popover, ref, status, st) {
     if (status.title) popover.append(el("span", "chat-ref-popover-title", status.title));
     const line = status.state_line || status.detail || "";
     if (line) popover.append(el("span", "chat-ref-popover-state", line));
+    // 状态行只印计数；popover 这一行给出失败检查的名字（服务端没读到就没有
+    // 这个字段，这里也就没有这一行）。
+    const failing = Array.isArray(status.failing) ? status.failing : [];
+    if (failing.length) {
+      popover.append(el("span", "chat-ref-popover-state", "检查失败 " + failing.join(", ")));
+    }
+    // 未解决评论：读到且 > 0 才印；读不到就不出现，不写 `0`。
+    const unresolved = chatRefUnresolvedText(status);
+    if (unresolved) {
+      popover.append(el("span", "chat-ref-popover-state", "未解决评论 " + unresolved));
+    }
   }
   const links = el("span", "chat-ref-popover-links");
   links.append(...chatRefPopoverAnchors(ref, status));
@@ -1283,6 +1295,32 @@ function makeChatRefPopover(chip, ref) {
   return popover;
 }
 
+/* 未解决评论的数量文案：服务端没读到（字段缺失）就什么都不画——绝不冒充 0；
+   已知为 0 也不画（安静）。命中页数上限时是下限，印 `3+`；精确值很大时压成
+   `99+`，chip 上不铺开。 */
+function chatRefUnresolvedText(status) {
+  const count = status && typeof status.unresolved === "number" ? status.unresolved : null;
+  if (count === null || count <= 0) return "";
+  if (status.unresolved_capped) return count + "+";
+  return count > 99 ? "99+" : String(count);
+}
+
+/* Chip 上的未解决评论徽章：只在真的读到且 > 0 时存在（retry 后原地重建）。 */
+function syncChatRefBadge(chip, status) {
+  const text = chatRefUnresolvedText(status);
+  let badge = chip.querySelector(".chat-ref-badge");
+  if (!text) {
+    if (badge) badge.remove();
+    return;
+  }
+  if (!badge) {
+    badge = el("span", "chat-ref-badge");
+    chip.insertBefore(badge, chip.querySelector(".chat-ref-remove"));
+  }
+  badge.textContent = text;
+  badge.setAttribute("aria-label", "未解决评论 " + text);
+}
+
 function buildChatRefChip(ref, st) {
   const status = st.statuses && st.statuses[ref.url];
   const kindClass = ref.kind === "issue" ? "issue" : (ref.kind === "link" ? "link" : "pr");
@@ -1316,6 +1354,7 @@ function buildChatRefChip(ref, st) {
     removeChatRef(ref);
   });
   chip.append(remove);
+  syncChatRefBadge(chip, status);
   return chip;
 }
 

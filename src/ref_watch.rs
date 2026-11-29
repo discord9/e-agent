@@ -1247,7 +1247,9 @@ fn gh_fetch(program: String) -> impl Fn(Request) -> BoxFuture<'static, Reply> + 
     }
 }
 
-async fn gh_get(program: &str, request: Request) -> Reply {
+/// The one `gh api` invocation both the watcher and the chip's thread read
+/// use: same command line, same header parsing, same timeout.
+pub(crate) async fn gh_get(program: &str, request: Request) -> Reply {
     let mut command = tokio::process::Command::new(program);
     // The watcher is cancelled by aborting its task; without this the `gh`
     // child would keep running after the session is gone.

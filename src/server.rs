@@ -7473,6 +7473,47 @@ model = "deepseek-chat"
         assert!(labels.contains(&"example.org/docs/x"), "{labels:?}");
     }
 
+    /// The review-comment count is OPTIONAL on the wire: an observed pull
+    /// request carries the number (plus the failing check names the popover
+    /// prints), and a link nobody read carries NEITHER key — an unobserved
+    /// link must never arrive as `0`.
+    #[test]
+    fn link_status_json_carries_the_unresolved_count_only_when_it_was_read() {
+        use crate::link_status::{LinkStatus, READY};
+        let read = "https://github.com/acme/widget/pull/27";
+        let unread = "https://github.com/acme/widget/pull/28";
+        let mut observed = crate::link_status::status_for_test(
+            READY,
+            None,
+            vec!["build".into()],
+            Some("APPROVED"),
+        );
+        observed.failing = vec!["build".into(), "test".into()];
+        observed.unresolved = Some(3);
+        observed.unresolved_capped = true;
+        let view = SessionLinkStatusView {
+            supported: true,
+            statuses: std::collections::BTreeMap::from([
+                (read.to_owned(), observed),
+                (unread.to_owned(), LinkStatus::unknown()),
+            ]),
+        };
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["statuses"][read]["unresolved"], 3);
+        assert_eq!(json["statuses"][read]["unresolved_capped"], true);
+        assert_eq!(
+            json["statuses"][read]["failing"],
+            serde_json::json!(["build", "test"])
+        );
+        assert!(
+            json["statuses"][unread].get("unresolved").is_none(),
+            "an unread count is absent, never 0: {}",
+            json["statuses"][unread]
+        );
+        assert!(json["statuses"][unread].get("unresolved_capped").is_none());
+        assert!(json["statuses"][unread].get("failing").is_none());
+    }
+
     /// The chip label: the session's OWN repository drops the `owner/repo`
     /// prefix (`#27`), because the session's `origin` already names it.
     /// Another repo, another host, a plain link, and an unknown origin all keep

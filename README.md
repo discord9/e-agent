@@ -404,9 +404,13 @@ repository — that session's
 | *(none)* | never observed, or a plain link; nothing was looked up |
 
 Blockers win: conflict or failing check, then changes requested, then draft,
-then merged/closed, then approved, then ready. Hovering or focusing a chip
+then merged/closed, then approved, then ready. A chip also carries a small
+count badge when the pull request has **unresolved review comments** (`3`, or
+`3+` when the count stopped at the 500-thread cap); a link whose count was never
+read shows no badge — "not read" is not "none". Hovering or focusing a chip
 opens a real popover (a native `title` tooltip cannot hold links): the PR/issue
-title, the state line `state · merge · review · checks · head`, and clickable
+title, the state line `state · merge · review · checks · head`, the failing
+check names when a check is failing, the unresolved-comment count, and clickable
 new-tab links to the PR/issue, the checks/actions page, the head commit, and
 the review/files page. A plain link's popover contains just the link. Escape
 closes it; moving away closes after a short grace so the pointer can travel

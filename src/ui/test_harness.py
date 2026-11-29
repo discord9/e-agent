@@ -915,7 +915,7 @@ async function main(){
       state.workspace={id:"refs-ws", name:"Refs", url:"", token:""};
       state.token="";
       state.sessionId="refs-test";
-      const ready={state:"ready", detail:"READY · merge clean · review approved · checks 2✓ · head 255e5c0 · One identity for a link", state_line:"READY · merge clean · review approved · checks 2✓ · head 255e5c0", title:"One identity for a link", head:"255e5c0deadbeefcafe"};
+      const ready={state:"ready", detail:"READY · merge clean · review approved · checks 2✓ · head 255e5c0 · One identity for a link", state_line:"READY · merge clean · review approved · checks 2✓ · head 255e5c0", title:"One identity for a link", head:"255e5c0deadbeefcafe", failing:["build","test"], unresolved:3};
       const unknown={state:"unknown", detail:"UNKNOWN", state_line:"UNKNOWN"};
       state.sessionRefs={
         id:"refs-test", supported:true,
@@ -937,6 +937,9 @@ async function main(){
       const prChip=chipFor(prUrl);
       const prLink=prChip.querySelector(".chat-ref-link");
       const pop=prChip.querySelector(".chat-ref-popover");
+      const badge=prChip.querySelector(".chat-ref-badge");
+      focusedChk("unresolved comments paint a compact badge",
+        !!badge && badge.textContent==="3" && badge.className==="chat-ref-badge");
       focusedChk("native title tooltip removed", !prLink.getAttribute("title"));
       focusedChk("popover hidden before focus/hover", pop.hidden===true);
       for (const fn of prChip._listeners["focusin"]||[]) fn({type:"focusin"});
@@ -957,6 +960,10 @@ async function main(){
       focusedChk("title + state line are plain text",
         pop.textContent.includes("One identity for a link")
         && pop.textContent.includes("READY · merge clean · review approved · checks 2✓ · head 255e5c0"));
+      focusedChk("popover names the failing checks",
+        pop.textContent.includes("检查失败 build, test"));
+      focusedChk("popover counts the unresolved comments",
+        pop.textContent.includes("未解决评论 3"));
       for (const fn of prChip._listeners["keydown"]||[]) fn({key:"Escape", preventDefault(){}, stopPropagation(){}});
       focusedChk("Escape closes popover", pop.hidden===true);
 
@@ -986,6 +993,22 @@ async function main(){
         plainPop.querySelectorAll("a").length===1
         && plainPop.querySelectorAll("a")[0].getAttribute("href")===plainUrl
         && !plainPop.querySelector(".chat-ref-popover-action"));
+      // 未解决评论只在真读到且 > 0 时出现：查过失败的、从未查过的、普通链接
+      // 都不画徽章（0 也不画），读不到绝不冒充 0。
+      focusedChk("no badge when the count was not read",
+        !unknownChip.querySelector(".chat-ref-badge")
+        && !neverChip.querySelector(".chat-ref-badge")
+        && !plainChip.querySelector(".chat-ref-badge"));
+      focusedChk("an unknown count shows no popover row",
+        !unknownPop.textContent.includes("未解决评论")
+        && !neverPop.textContent.includes("未解决评论"));
+      focusedChk("a capped count is a floor, not exact",
+        chatRefUnresolvedText({unresolved:3, unresolved_capped:true})==="3+"
+        && chatRefUnresolvedText({unresolved:120, unresolved_capped:true})==="120+"
+        && chatRefUnresolvedText({unresolved:3, unresolved_capped:false})==="3"
+        && chatRefUnresolvedText({unresolved:120, unresolved_capped:false})==="99+"
+        && chatRefUnresolvedText({unresolved:0})===""
+        && chatRefUnresolvedText({})==="");
 
       // A retry is ONE uncached status fetch, in place, with no prompt/turn.
       // Re-open the unknown popover (the later focus tests closed it).

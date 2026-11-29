@@ -469,6 +469,15 @@
     background: transparent;
     box-shadow: inset 0 0 0 1px var(--base0);
   }
+  /* 未解决评论数：和状态圆点同一视觉重量（小、不抢），只在真读到且 > 0 时
+     出现；`3+` 表示命中了页数上限，是下限而不是精确值。 */
+  .chat-ref-badge {
+    flex: none;
+    color: var(--status-red);
+    font-size: 10px;
+    line-height: 1.4;
+    font-variant-numeric: tabular-nums;
+  }
   .chat-ref-details { display: block; flex-basis: 100%; }
   .chat-ref-detail {
     display: block;

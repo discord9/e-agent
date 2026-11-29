@@ -8,6 +8,13 @@ does not yet follow semantic versioning strictly.
 
 ### Added
 
+- **Link chips show failing checks and unresolved comments** — hovering a
+  session link now lists the failing check names and the number of unresolved
+  review comments; the chip itself carries a small count badge (`3`, or `3+`
+  when the count stopped at the 500-thread cap). The count comes from GitHub's
+  `reviewThreads`, is cached with the rest of the chip state (60 s), and is
+  **absent** — never `0` — when the read failed, because "not read" and "none"
+  are different answers.
 - **配置热重载 (config hot reload)** — the headless server and the TUI now
   poll the config files (`config.toml` + project `.e-agent/config.toml`)
   and, on a valid change, atomically swap the effective config: edited

@@ -28,6 +28,15 @@ pub(crate) const CACHE_TTL: Duration = Duration::from_secs(60);
 /// One `gh` call may not hang a request for longer than this.
 const GH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How many review threads one page of `reviewThreads` asks for.
+const THREAD_PAGE: u32 = 100;
+
+/// How many thread pages ONE observation may follow. A pull request with more
+/// than `THREAD_PAGE * MAX_THREAD_PAGES` (500) review threads stops here, and
+/// the count is reported as a FLOOR (`capped`), never as exact and never as a
+/// failed read: the answers collected so far are still true ones.
+const MAX_THREAD_PAGES: usize = 5;
+
 /// The state tokens. A token is BOTH the colour class the chip's dot paints
 /// and the source of the word the detail line prints. `unknown` paints no dot
 /// at all — the chip never shows a placeholder word.
@@ -122,6 +131,21 @@ pub(crate) struct LinkStatus {
     /// the full value is what a commit URL needs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// Names of the checks failing in this observation, in API order. Empty
+    /// means none failed; the field is absent when nothing was read. Shared
+    /// with the watcher baseline (same list, one observation).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<String>,
+    /// Unresolved review threads, when the PR's threads were read. `None` is
+    /// "not read, or the read failed" — NEVER `Some(0)`, which would claim a
+    /// clean PR nobody looked at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unresolved: Option<u32>,
+    /// The thread read stopped at [`MAX_THREAD_PAGES`] with another page
+    /// advertised, so `unresolved` is a FLOOR (the frontend paints `3+`), not
+    /// an exact count.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unresolved_capped: bool,
     /// Internal only: the same observation in the shape the PR watcher
     /// compares against. Never serialized.
     #[serde(skip)]
@@ -145,6 +169,9 @@ impl LinkStatus {
             state_line,
             title,
             head: None,
+            failing: Vec::new(),
+            unresolved: None,
+            unresolved_capped: false,
             watch: None,
         }
     }
@@ -158,6 +185,9 @@ impl LinkStatus {
             state_line: word(UNKNOWN).to_owned(),
             title: None,
             head: None,
+            failing: Vec::new(),
+            unresolved: None,
+            unresolved_capped: false,
             watch: None,
         }
     }
@@ -318,10 +348,157 @@ async fn gh_status_with(program: &str, target: &Target) -> LinkStatus {
         return LinkStatus::unknown();
     };
     if target.pr {
-        pr_status(&json)
+        let mut status = pr_status(&json);
+        // A SECOND, STAGED read: `gh pr view --json` has no review-thread
+        // field, so the unresolved count comes from GraphQL. It is staged the
+        // way the watcher stages its own secondary reads — a failure leaves
+        // the count UNKNOWN and keeps everything the first read established
+        // (state, checks, decision, title). A rate limit is not retried here:
+        // the answer is cached for the chip's TTL like any other failure, which
+        // is exactly the backoff this display path already has.
+        let threads = unresolved_threads(program, target).await;
+        status.unresolved = threads.unresolved;
+        status.unresolved_capped = threads.capped;
+        status
     } else {
+        // An issue has no review threads: nothing to read, so nothing is
+        // claimed either.
         issue_status(&json)
     }
+}
+
+/// The review-thread count as an observation. `unresolved: None` is "never
+/// read, or the read failed" — the chip paints nothing rather than `0`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Threads {
+    unresolved: Option<u32>,
+    /// The read hit [`MAX_THREAD_PAGES`] with another page advertised, so
+    /// `unresolved` is a floor.
+    capped: bool,
+}
+
+/// One page of `reviewThreads`: how many threads in it are unresolved, and
+/// where the next page starts (`None` = this was the last page).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ThreadPage {
+    unresolved: u32,
+    next: Option<String>,
+}
+
+/// Map ONE `reviewThreads` page onto its unresolved count and its
+/// continuation. `None` is a document this cannot read — a GraphQL `errors`
+/// report, a missing `reviewThreads`, or a node that does not answer
+/// `isResolved` with a boolean — and every caller turns that into an UNKNOWN
+/// count, never into zero.
+fn thread_page(doc: &Value) -> Option<ThreadPage> {
+    if doc.get("errors").is_some() {
+        return None;
+    }
+    let threads = doc.pointer("/data/repository/pullRequest/reviewThreads")?;
+    let nodes = threads.get("nodes")?.as_array()?;
+    let mut unresolved = 0u32;
+    for node in nodes {
+        // A node without a boolean `isResolved` makes the page unusable: the
+        // excluded thread could be an unresolved one.
+        if !node.get("isResolved")?.as_bool()? {
+            unresolved = unresolved.saturating_add(1);
+        }
+    }
+    // `hasNextPage` without a cursor cannot be followed, and treating the
+    // page as whole would report a floor as exact.
+    let next = match threads.pointer("/pageInfo/hasNextPage")?.as_bool()? {
+        false => None,
+        true => Some(threads.pointer("/pageInfo/endCursor")?.as_str()?.to_owned()),
+    };
+    Some(ThreadPage { unresolved, next })
+}
+
+/// Count the unresolved review threads of one pull request, page by page, up
+/// to [`MAX_THREAD_PAGES`]. The count is only exact when the walk reached the
+/// last page; a walk that stops at the cap reports a FLOOR.
+async fn unresolved_threads(program: &str, target: &Target) -> Threads {
+    let mut total = 0u32;
+    let mut cursor: Option<String> = None;
+    for _ in 0..MAX_THREAD_PAGES {
+        let Some(query) = threads_query(target, cursor.as_deref()) else {
+            return Threads::default();
+        };
+        // The exact same `gh api graphql` plumbing (and the same HTTP-status
+        // reading) the watcher's aggregate-review read uses: one command line,
+        // no second HTTP path and no scheduler.
+        let reply = crate::ref_watch::gh_get(
+            program,
+            crate::ref_watch::Request {
+                path: "graphql".to_owned(),
+                etag: None,
+                query: Some(query),
+            },
+        )
+        .await;
+        // A 403/429 (or any other status) is a failed read here: the chip
+        // cache stores the `unknown` answer and the next explicit ask is a TTL
+        // away, so a rate-limited repository cannot become a retry storm.
+        if reply.status != 200 {
+            return Threads::default();
+        }
+        let Some(page) = serde_json::from_slice::<Value>(&reply.body)
+            .ok()
+            .as_ref()
+            .and_then(thread_page)
+        else {
+            return Threads::default();
+        };
+        total = total.saturating_add(page.unresolved);
+        match page.next {
+            None => {
+                return Threads {
+                    unresolved: Some(total),
+                    capped: false,
+                };
+            }
+            Some(next) => cursor = Some(next),
+        }
+    }
+    // Still another page advertised after the last allowed one: the floor.
+    Threads {
+        unresolved: Some(total),
+        capped: true,
+    }
+}
+
+/// The GraphQL document one thread page is read through. `cursor` is the
+/// previous page's `endCursor`; `None` asks for the first page. A cursor is
+/// opaque, so anything that could break out of the GraphQL string is refused
+/// instead of interpolated.
+fn threads_query(target: &Target, cursor: Option<&str>) -> Option<String> {
+    let (owner, name) = target.repo.split_once('/')?;
+    let safe = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let number = target.number.parse::<u64>().ok()?;
+    let after = match cursor {
+        None => String::new(),
+        Some(cursor)
+            if !cursor.is_empty()
+                && cursor.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '+' | '/' | '=')
+                }) =>
+        {
+            format!(", after: \"{cursor}\"")
+        }
+        Some(_) => return None,
+    };
+    (safe(owner) && safe(name)).then(|| {
+        format!(
+            "query RefThreads {{ repository(owner: \"{owner}\", name: \"{name}\") \
+             {{ pullRequest(number: {number}) \
+             {{ reviewThreads(first: {THREAD_PAGE}{after}) \
+             {{ pageInfo {{ hasNextPage endCursor }} nodes {{ isResolved }} }} }} }} }}"
+        )
+    })
 }
 
 /// Map one `gh pr view --json …` document.
@@ -401,6 +578,11 @@ fn pr_status(json: &Value) -> LinkStatus {
         .map(str::trim)
         .filter(|head| !head.is_empty())
         .map(str::to_owned);
+    // The failing names are the popover's `检查失败 …` row AND the watcher's
+    // baseline half: one list, so the chip cannot name a check the watcher
+    // would not report.
+    let names = failing_names(json.get("statusCheckRollup"));
+    status.failing = names.clone();
     status.watch = Some(WatchBaseline {
         terminal: if merged {
             Some("merged")
@@ -409,7 +591,7 @@ fn pr_status(json: &Value) -> LinkStatus {
         } else {
             None
         },
-        failing: failing_names(json.get("statusCheckRollup")),
+        failing: names,
         review,
     });
     status
@@ -1454,6 +1636,214 @@ mod tests {
         assert_eq!(gh_status_with(&refused, &target).await.state, UNKNOWN);
         let noisy = script("gh-noisy", "echo 'not json'");
         assert_eq!(gh_status_with(&noisy, &target).await.state, UNKNOWN);
+    }
+
+    /// A `gh` fixture whose `$1` says which call this is: `pr`/`issue` (the
+    /// document view) or `api` (the staged GraphQL read), so one script can
+    /// answer a whole staged observation.
+    #[cfg(unix)]
+    fn staged_fixture(dir: &std::path::Path, name: &str, pr: &Value, api: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        let body = format!(
+            "case \"$1\" in\n  api)\n{api}\n    ;;\n  *)\n    cat <<'EOF'\n{pr}\nEOF\n    ;;\nesac"
+        );
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    }
+
+    /// One `reviewThreads` page as `gh api -i` prints it: status line, headers,
+    /// blank line, GraphQL body.
+    fn thread_answer(nodes: Value, has_next: bool) -> String {
+        let doc = json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
+            "pageInfo": {"hasNextPage": has_next, "endCursor": "CURSOR"},
+            "nodes": nodes,
+        }}}}});
+        format!("printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{doc}'")
+    }
+
+    /// The pure half of the thread read: one page maps onto its unresolved
+    /// count and its continuation, and a page that cannot be read is `None` —
+    /// the caller's "unknown", never zero.
+    #[test]
+    fn a_thread_page_maps_the_unresolved_count_and_its_continuation() {
+        let page = |nodes: Value, has_next: bool| {
+            json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
+                "pageInfo": {"hasNextPage": has_next, "endCursor": "CURSOR"},
+                "nodes": nodes,
+            }}}}})
+        };
+        // Zero unresolved: every thread is resolved, or there are no threads.
+        assert_eq!(
+            thread_page(&page(
+                json!([{"isResolved": true}, {"isResolved": true}]),
+                false
+            )),
+            Some(ThreadPage {
+                unresolved: 0,
+                next: None
+            })
+        );
+        assert_eq!(
+            thread_page(&page(json!([]), false)),
+            Some(ThreadPage {
+                unresolved: 0,
+                next: None
+            })
+        );
+        // Several unresolved: only the `isResolved: false` nodes count.
+        assert_eq!(
+            thread_page(&page(
+                json!([
+                    {"isResolved": false},
+                    {"isResolved": true},
+                    {"isResolved": false},
+                    {"isResolved": false},
+                ]),
+                false
+            )),
+            Some(ThreadPage {
+                unresolved: 3,
+                next: None
+            })
+        );
+        // `hasNextPage` keeps the cursor: the caller must follow it, and the
+        // count is not exact until a page says there is no next one.
+        assert_eq!(
+            thread_page(&page(
+                json!([{"isResolved": false}, {"isResolved": true}]),
+                true
+            )),
+            Some(ThreadPage {
+                unresolved: 1,
+                next: Some("CURSOR".to_owned())
+            })
+        );
+        // A malformed node makes the page unusable: the thread it failed on
+        // could have been an unresolved one.
+        for broken in [
+            json!([{"isResolved": true}, {"isResolved": "false"}]),
+            json!([{"isResolved": true}, {"resolved": false}]),
+            json!([{"isResolved": true}, null]),
+        ] {
+            assert_eq!(thread_page(&page(broken, false)), None);
+        }
+        // A missing field is not "no threads": the whole read is unknown.
+        assert_eq!(thread_page(&json!({"data": {"repository": null}})), None);
+        assert_eq!(
+            thread_page(&json!({"data": {"repository": {"pullRequest": {}}}})),
+            None
+        );
+        // A `200` carrying GraphQL `errors` is a failed read.
+        assert_eq!(
+            thread_page(&json!({"errors": [{"message": "rate limited"}]})),
+            None
+        );
+    }
+
+    /// The staged walk: pages are followed to their end, and the count is the
+    /// sum of the unresolved nodes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_unresolved_count_follows_every_thread_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = pr_fixture(
+            "OPEN",
+            false,
+            None,
+            Some("APPROVED"),
+            Some("CLEAN"),
+            green_checks(),
+        );
+        let first = thread_answer(json!([{"isResolved": false}, {"isResolved": true}]), true);
+        let second = thread_answer(json!([{"isResolved": false}, {"isResolved": false}]), false);
+        let api = format!(
+            "    case \"$*\" in\n      *after:*) {second} ;;\n      *) {first} ;;\n    esac"
+        );
+        let gh = staged_fixture(dir.path(), "gh-threads", &pr, &api);
+        let target = target_of("pr", "https://github.com/acme/widget/pull/27");
+        let status = gh_status_with(&gh, &target).await;
+        assert_eq!(
+            status.unresolved,
+            Some(3),
+            "1 unresolved on page one + 2 on page two"
+        );
+        assert!(
+            !status.unresolved_capped,
+            "the last page said there is none more"
+        );
+        // The rest of the observation is untouched by the second read.
+        assert_eq!(status.state, READY);
+        assert!(status.state_line.contains("review approved"));
+    }
+
+    /// The cap is a FLOOR, not a failure and not an exact count: the walk
+    /// stops after `MAX_THREAD_PAGES` pages and says so.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_thread_walk_that_hits_the_cap_reports_a_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let pr = pr_fixture("OPEN", false, None, None, Some("CLEAN"), green_checks());
+        let page = thread_answer(json!([{"isResolved": false}]), true);
+        let api = format!("    echo call >> '{}'\n    {page}", calls.display());
+        let gh = staged_fixture(dir.path(), "gh-capped", &pr, &api);
+        let target = target_of("pr", "https://github.com/acme/widget/pull/27");
+        let status = gh_status_with(&gh, &target).await;
+        assert_eq!(
+            status.unresolved,
+            Some(MAX_THREAD_PAGES as u32),
+            "one unresolved thread per page, and the walk stopped at the cap"
+        );
+        assert!(
+            status.unresolved_capped,
+            "another page was still advertised"
+        );
+        let walked = std::fs::read_to_string(&calls).unwrap().lines().count();
+        assert_eq!(walked, MAX_THREAD_PAGES, "the cap bounds the walk");
+        assert_eq!(status.state, READY, "the floor still keeps the state");
+    }
+
+    /// A thread read that fails leaves the count UNKNOWN — never `Some(0)` —
+    /// and does not throw away the observation the first read already made.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_thread_read_keeps_the_observation_and_says_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let pr = pr_fixture(
+            "OPEN",
+            false,
+            None,
+            Some("APPROVED"),
+            Some("CLEAN"),
+            green_checks(),
+        );
+        let refused = staged_fixture(
+            dir.path(),
+            "gh-threadless",
+            &pr,
+            "    echo 'gh: API rate limit exceeded (HTTP 403)' >&2; exit 1",
+        );
+        let target = target_of("pr", "https://github.com/acme/widget/pull/27");
+        let status = gh_status_with(&refused, &target).await;
+        assert_eq!(status.unresolved, None, "not read is not zero");
+        assert!(!status.unresolved_capped, "an unread count is no floor");
+        // State, checks, and the review decision still landed.
+        assert_eq!(status.state, READY);
+        assert!(
+            status.state_line.contains("checks 3✓"),
+            "{}",
+            status.state_line
+        );
+        assert!(status.state_line.contains("review approved"));
+        assert_eq!(
+            status
+                .watch
+                .expect("the baseline still describes the observation")
+                .review,
+            Some(ReviewDecision::Approved)
+        );
     }
 
     #[tokio::test]
