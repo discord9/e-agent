@@ -396,6 +396,10 @@
     gap: 10px;
     flex: 0 0 auto;
   }
+  /* 头部里只有链接条（.chat-refs）让位：16 条链接时它把余量吃光并横向滚动，
+     标题/状态/用量/压缩按钮保持原尺寸 —— 否则它们被挤到换行，头部高度就会
+     随链接数量变化。 */
+  .chat-head > :not(.chat-refs) { flex-shrink: 0; }
   .chat-head .dim { font-size: 13px; }
   /* 顶部会话标识：标题（可点击重命名）+ id 小字两行；无标题只显示完整 id */
   .chat-session-id {
@@ -424,15 +428,81 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  /* 会话 PR/issue 链接 chips + 内联编辑器（头部一行，可换行） */
+  /* 会话 PR/issue 链接 chips + 内联编辑器。chips 只占一行、定高、横向滚动：
+     头部高度不随链接数量变化。分三层，各有单一职责：
+       .chat-refs        列：上面一行（chips + 按钮），编辑器/详情各占一行
+       .chat-ref-row     那一行：滚动区 + `+ 链接` / `↻`（按钮在滚动区之外）
+       .chat-ref-scroll  横向滚动区：只装 chips，不换行、定高
+     这一行绝不用 flex-wrap：换行按「未收缩」的内容宽度分行，16 个 chip 会把
+     两个按钮挤到下一行，头部就长高了。 */
   .chat-refs {
-    display: inline-flex;
-    align-items: center;
-    flex-wrap: wrap;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
     gap: 4px;
     max-width: 46vw;
+    min-width: 0;
     font-size: 12px;
   }
+  .chat-ref-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    min-width: 0;
+  }
+  /* 渐隐提示的定位锚点：随滚动区尺寸走，不随 chips 滚动 */
+  .chat-ref-scroll-wrap {
+    position: relative;
+    min-width: 0;
+  }
+  /* 唯一一行 chips：不换行、定高、横向滚动。滚动条隐藏（原生滚动条会按
+     内容有无撑高/压低这一行的固定高度，正是头部高度抖动的来源），改用
+     右/左边缘渐隐作为「右边还有内容」的提示。 */
+  .chat-ref-scroll {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 4px;
+    flex: 0 1 auto;            /* 放得下按内容宽度，放不下收缩并滚动 */
+    height: 22px;              /* 一行 chip 的高度（18px 行盒 + 2 内边距 + 2 边框） */
+    min-width: 0;
+    overflow-x: auto;
+    overflow-y: hidden;        /* 横向滚动必然同时裁 y —— popover 因此改为 fixed */
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    border-radius: 4px;
+  }
+  .chat-ref-scroll::-webkit-scrollbar { display: none; }
+  /* 键盘可达的滚动区：Tab 进来后用左右方向键滚动 */
+  .chat-ref-scroll:focus-visible {
+    outline: 1px solid var(--blue);
+    outline-offset: 1px;
+  }
+  /* chips 不参与压缩：宁可滚动，也不要挤成一团 */
+  .chat-ref-scroll > .chat-ref-chip { flex: 0 0 auto; }
+  /* 边缘渐隐：只在真的还有内容的那一侧出现（JS 在滚动/尺寸变化时切换） */
+  .chat-ref-scroll-wrap::before,
+  .chat-ref-scroll-wrap::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 20px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .12s;
+  }
+  .chat-ref-scroll-wrap::before {
+    left: 0;
+    background: linear-gradient(to right, var(--base3), transparent);
+  }
+  .chat-ref-scroll-wrap::after {
+    right: 0;
+    background: linear-gradient(to left, var(--base3), transparent);
+  }
+  .chat-ref-scroll-wrap.more-left::before,
+  .chat-ref-scroll-wrap.more-right::after { opacity: 1; }
   .chat-ref-chip {
     position: relative;
     display: inline-flex;
@@ -478,19 +548,6 @@
     line-height: 1.4;
     font-variant-numeric: tabular-nums;
   }
-  .chat-ref-details { display: block; flex-basis: 100%; }
-  .chat-ref-detail {
-    display: block;
-    font-size: 11px;
-    line-height: 1.5;
-    color: var(--base01);
-    max-width: 46vw;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    text-decoration: none;
-  }
-  .chat-ref-detail:hover { color: var(--blue); text-decoration: underline; }
   .chat-ref-chip a { color: var(--base02); text-decoration: none; }
   .chat-ref-chip a:hover { color: var(--blue); text-decoration: underline; }
   .chat-ref-chip .chat-ref-popover-link {
@@ -498,16 +555,22 @@
     text-decoration: underline;
   }
   .chat-ref-chip .chat-ref-popover-link:hover { color: var(--cyan); }
-  /* Real detail popover: hover/focus only; the chip's click still opens the
-     link, and the popover floats over the conversation. */
-  .chat-ref-popover {
-    position: absolute;
-    top: calc(100% + 6px);
+  /* 头部只剩「标题行 + chips + 按钮组」：chip 详情和添加链接的编辑器都走浮层。
+     两个浮层共用一套盒子：
+       - `position: fixed`（而不是 absolute）：chips 住在一个 `overflow-x:auto`
+         的横向滚动区里，而 `overflow-x:auto` 会同时裁掉 y 轴，absolute 的浮层
+         会被那条滚动区裁掉；fixed 的包含块是视口，不受裁切；
+       - 位置由 positionChatRefFloat() 按锚点的 viewport rect 计算：优先放在
+         锚点下方，下方放不下就翻到上方，两个方向都夹在视口内（8px 边距）；
+         打开期间随任何 scroll/resize 重算（滚动区可以从它下面滑过）；
+       - 内容超过视口高度时浮层内部滚动（max-height + overflow-y:auto）。 */
+  .chat-ref-popover,
+  .chat-ref-float {
+    position: fixed;
+    top: 0;
     left: 0;
-    z-index: 30;
+    z-index: 40;
     display: block;
-    min-width: 230px;
-    max-width: min(380px, calc(100vw - 24px));
     padding: 8px 10px;
     background: var(--base3);
     color: var(--base02);
@@ -518,7 +581,29 @@
     white-space: normal;
     font-size: 12px;
     line-height: 1.5;
+    max-height: calc(100vh - 16px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
   }
+  .chat-ref-popover {
+    min-width: 230px;
+    max-width: min(380px, calc(100vw - 24px));
+  }
+  /* 添加链接的编辑器浮层：宽度跟内容走，窄屏不满宽出界 */
+  .chat-ref-float-editor { width: min(360px, calc(100vw - 16px)); }
+  .chat-ref-float .chat-ref-editor {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+  }
+  .chat-ref-float .chat-ref-editor input {
+    flex: 1 1 12em;
+    width: auto;
+    min-width: 0;
+    max-width: none;
+  }
+  .chat-ref-float .chat-ref-editor .chat-ref-error { flex: 1 1 100%; }
   .chat-ref-popover-label {
     display: block;
     color: var(--base01);
@@ -534,6 +619,17 @@
   .chat-ref-popover-state {
     display: block;
     margin-top: 2px;
+    color: var(--base01);
+    font-size: 11px;
+    overflow-wrap: anywhere;
+  }
+  /* 逐行详情（原来是头部里内联的整张详情表）：现在每条链接的详情行都在
+     它自己的 chip 浮层里，头部只留标题行 + chips + 按钮。 */
+  .chat-ref-popover-detail {
+    display: block;
+    margin-top: 4px;
+    padding-top: 4px;
+    border-top: 1px dashed var(--base1);
     color: var(--base01);
     font-size: 11px;
     overflow-wrap: anywhere;
@@ -574,6 +670,31 @@
     padding: 1px 7px;
     font-size: 11px;
     cursor: pointer;
+  }
+  /* 控件组：`+ 链接` / `↻`，以及以后加到同一组里的图标按钮。整组固定在这一行
+     的右侧、在滚动区之外（chips 滚走时不跟着走），并且永远不收缩 —— 收缩全部
+     由滚动区吸收，否则 `+ 链接` 会被挤成两行字，整行跟着长高。
+     组内图标按钮统一为 22×22 的正方形：以后再加一个同尺寸图标（比如「立即
+     检查」）时，宽度只多一个 22px 格子，这一行和头部的高度都不变。 */
+  .chat-ref-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+  }
+  .chat-ref-actions > button {
+    flex: none;
+    white-space: nowrap;
+    height: 20px;          /* 组内按钮同一高度：加几个都不会让这一行长高 */
+    padding: 1px 7px;
+    font-size: 11px;
+    line-height: 1.4;
+  }
+  /* `+ 链接` 是文字按钮（按内容宽度），组里其余都是同尺寸的图标按钮 */
+  .chat-ref-actions > button:not(.chat-ref-add) {
+    width: 22px;
+    padding: 1px 0;
+    text-align: center;
   }
   .chat-ref-add:hover, .chat-ref-refresh:hover:not(:disabled),
   .chat-ref-editor button:hover { color: var(--blue); border-color: var(--blue); }
@@ -2548,6 +2669,11 @@
        保证 390px 下单行（或最多两行）不横向溢出。与 mobile-topbar 同模式：
        仅移动端媒体查询内收紧，桌面端（>480px）零改动。 */
     .chat-head { gap: 6px; flex-wrap: wrap; }
+    /* 窄屏头部本来就会换行：链接条在这里必须占一个「与链接数量无关」的
+       固定槽位（46vw 起步、吃掉行内余量），否则 2 条和 16 条会让头部换行
+       结果不同、高度跟着变。桌面（>600px）头部不换行，链接条仍按内容宽度
+       排布，视觉不变。 */
+    .chat-refs { flex: 1 1 46vw; max-width: 100%; }
     .chat-session-id { min-width: 0; max-width: 34vw; }
     .chat-session-id .chat-sid-title { font-size: 12px; max-width: 34vw; }
     .chat-session-id .chat-sid-id { max-width: 34vw; }

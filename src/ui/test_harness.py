@@ -1069,17 +1069,214 @@ async function main(){
             chipFor(neverUrl).querySelector(".chat-ref-dot").className==="chat-ref-dot unknown");
           globalThis.fetch=originalFetch;
           try {
-            // The expanded detail rows are real links too, not title tooltips.
-            state.sessionRefs.editorOpen=true;
+            // 内联详情表已删除：每条链接的整串 detail 落在它自己的 chip 浮层里，
+            // 头部不再插入任何逐行详情。
+            state.sessionRefs.editorOpen=false;
             renderChatRefs();
-            const detail=host.querySelector(".chat-ref-detail");
-            focusedChk("detail row is a clickable link",
-              !!detail && detail.getAttribute("href")===prUrl
-              && detail.getAttribute("target")==="_blank"
-              && String(detail.getAttribute("rel")||"").includes("noopener")
-              && !detail.getAttribute("title"));
+            const dChip=chipFor(prUrl);
+            const dPop=dChip.querySelector(".chat-ref-popover");
+            const dRow=dPop.querySelector(".chat-ref-popover-detail");
+            focusedChk("no inline detail table in the header",
+              !host.querySelector(".chat-ref-details") && !host.querySelector(".chat-ref-detail"));
+            focusedChk("the full per-link detail moved into the chip popover",
+              !!dRow && dRow.textContent===ready.detail
+              && dRow.classList.contains("chat-ref-popover-detail"));
           } catch (e) {
-            focusedChk("detail row is a clickable link", false, String(e && e.stack || e));
+            focusedChk("the full per-link detail moved into the chip popover", false,
+              String(e && e.stack || e));
+          }
+          try {
+            /* ---- 一行定高、横向滚动的 chips 条 ----------------------------
+               假 DOM 没有布局引擎（scrollWidth/clientWidth/offsetWidth 都不
+               存在），所以「一行、定高、可滚动」由两处证明：
+               (a) 这里断言 DOM 形状（chips 只住在一条 inner 滚动区里，按钮和
+                   编辑器在区外）以及定位/渐隐的 JS 计算；
+               (b) python 侧静态断言 style.css 的声明（nowrap / 定高 /
+                   overflow-x / flex:0 0 auto / position:fixed）。
+               真实像素高度（2 chips == 16 chips）由浏览器测量给出，不在
+               gjs 里伪称。 */
+            const stripAfter = host.querySelector(".chat-ref-scroll");
+            const wrapAfter = host.querySelector(".chat-ref-scroll-wrap");
+            focusedChk("chips live in one inner scroll strip",
+              !!stripAfter && !!wrapAfter
+              && stripAfter.querySelectorAll(".chat-ref-chip").length === 4
+              && wrapAfter.querySelectorAll(".chat-ref-chip").length === 4
+              && host.querySelectorAll(".chat-ref-scroll").length === 1);
+            const rowAfter = host.querySelector(".chat-ref-row");
+            const actionsAfter = host.querySelector(".chat-ref-actions");
+            focusedChk("the actions are pinned outside the scroll strip, in the same row",
+              !!rowAfter && !!actionsAfter
+              && !stripAfter.querySelector(".chat-ref-add")
+              && !stripAfter.querySelector(".chat-ref-refresh")
+              && host.querySelector(".chat-ref-add").parentNode === actionsAfter
+              && host.querySelector(".chat-ref-refresh").parentNode === actionsAfter
+              && actionsAfter.parentNode === rowAfter
+              && rowAfter.children.length === 2);
+            focusedChk("the strip is a keyboard-reachable, named scroll region",
+              stripAfter.getAttribute("tabindex") === "0"
+              && stripAfter.getAttribute("role") === "group"
+              && stripAfter.getAttribute("aria-label") === "会话链接");
+            focusedChk("chip aria-labels are unchanged by the wrapper",
+              chipFor(prUrl).querySelector(".chat-ref-link").getAttribute("aria-label")
+                === "打开 acme/widget#27"
+              && host.querySelector(".chat-ref-refresh").getAttribute("aria-label")
+                === "刷新全部链接状态");
+
+            // 16 links: still ONE strip, and the header gets no extra rows.
+            const many = [];
+            for (let i = 0; i < 16; i++) {
+              many.push({ kind: "pr", url: "https://github.com/acme/widget/pull/" + (100 + i),
+                label: "acme/widget#" + (100 + i), short: "#" + (100 + i) });
+            }
+            const keepRefs = state.sessionRefs.refs;
+            state.sessionRefs.refs = many;
+            state.sessionRefs.editorOpen = false;   // 上一块把它打开了：先回到收起态
+            renderChatRefs();
+            const strip16 = host.querySelector(".chat-ref-scroll");
+            focusedChk("16 links render as one strip of 16 chips",
+              host.querySelectorAll(".chat-ref-scroll").length === 1
+              && strip16.children.length === 16
+              && host.querySelectorAll(".chat-ref-chip").length === 16);
+            focusedChk("16 links add no per-link element to the header row",
+              host.children.length === 1
+              && host.children[0]._classes.has("chat-ref-row")
+              && host.querySelector(".chat-ref-row").children.length === 2
+              && host.querySelectorAll(".chat-ref-row").length === 1);
+
+            // 编辑器是浮层（fixed），不再往头部插内联元素。
+            state.sessionRefs.refs = keepRefs;
+            state.sessionRefs.editorOpen = true;
+            renderChatRefs();
+            const stripEdit = host.querySelector(".chat-ref-scroll");
+            const floatEdit = host.querySelector(".chat-ref-float-editor");
+            focusedChk("+ 链接 opens a dialog float instead of inline header rows",
+              !!floatEdit
+              && floatEdit.getAttribute("role")==="dialog"
+              && floatEdit.getAttribute("aria-modal")==="false"
+              && floatEdit.getAttribute("aria-label")==="添加链接"
+              && !!floatEdit.querySelector(".chat-ref-kind")
+              && !!floatEdit.querySelector(".chat-ref-input")
+              && !!floatEdit.querySelector(".chat-ref-submit")
+              && !!floatEdit.querySelector(".chat-ref-cancel"));
+            focusedChk("the editor float is not inside the strip",
+              !!floatEdit && !stripEdit.contains(floatEdit)
+              && !host.querySelector(".chat-ref-details"));
+            const addBtnEdit = host.querySelector(".chat-ref-add");
+            focusedChk("the + 链接 toggle reports its state",
+              addBtnEdit.textContent==="关闭"
+              && addBtnEdit.getAttribute("aria-expanded")==="true"
+              && addBtnEdit.getAttribute("aria-haspopup")==="dialog"
+              && addBtnEdit.getAttribute("aria-label")==="关闭添加链接");
+            // Esc 关闭 + 焦点回到按钮（stub 的 focus() 是 no-op：记下来）。
+            const origFocus = El.prototype.focus;
+            let lastFocused = null;
+            El.prototype.focus = function () { lastFocused = this; };
+            floatEdit._listeners["keydown"] && floatEdit._listeners["keydown"][0]
+              ? floatEdit._listeners["keydown"][0]({key:"Escape", preventDefault(){}, stopPropagation(){}})
+              : null;
+            const addAfterEsc = host.querySelector(".chat-ref-add");
+            focusedChk("Esc closes the editor float and returns focus to + 链接",
+              !host.querySelector(".chat-ref-float")
+              && addAfterEsc.textContent==="+ 链接"
+              && addAfterEsc.getAttribute("aria-expanded")==="false"
+              && lastFocused===addAfterEsc);
+            // 点击外部（pointerdown）关闭；点 chips 滚动区不算「外部」。
+            state.sessionRefs.editorOpen = true;
+            renderChatRefs();
+            const floatAgain = host.querySelector(".chat-ref-float-editor");
+            document.dispatchEvent({type:"pointerdown", target:chipFor(prUrl)});
+            const stillOpenAfterStripPress = !!host.querySelector(".chat-ref-float");
+            document.dispatchEvent({type:"pointerdown",
+              target:host.querySelector(".chat-ref-scroll-wrap")});
+            const stillOpenAfterWrapPress = !!host.querySelector(".chat-ref-float");
+            document.dispatchEvent({type:"pointerdown", target:elsById["messages"]});
+            const closedAfterOutsidePress = !host.querySelector(".chat-ref-float");
+            focusedChk("outside pointerdown closes the float (strip presses do not)",
+              !!floatAgain && stillOpenAfterStripPress && stillOpenAfterWrapPress
+              && closedAfterOutsidePress
+              && (host.querySelector(".chat-ref-add").getAttribute("aria-expanded")==="false"));
+            El.prototype.focus = origFocus;
+
+            // A rebuild (status refresh / add / remove) keeps the owner's
+            // horizontal position instead of snapping back to the left edge.
+            // （重新取一次：上面的浮层开关已经重建过条带。）
+            host.querySelector(".chat-ref-scroll").scrollLeft = 137;
+            renderChatRefs();
+            focusedChk("a chip rebuild keeps the strip's horizontal position",
+              (host.querySelector(".chat-ref-scroll") || {}).scrollLeft === 137);
+            state.sessionRefs.refs = keepRefs;
+            state.sessionRefs.editorOpen = false;
+            renderChatRefs();
+
+            // Edge fades: only the side that still has hidden content.
+            const stripHint = host.querySelector(".chat-ref-scroll");
+            const wrapHint = host.querySelector(".chat-ref-scroll-wrap");
+            stripHint.scrollLeft = 0; stripHint.clientWidth = 200; stripHint.scrollWidth = 900;
+            syncChatRefScrollHint();
+            const hintStart = wrapHint._classes.has("more-right") && !wrapHint._classes.has("more-left");
+            stripHint.scrollLeft = 700;
+            syncChatRefScrollHint();
+            const hintEnd = !wrapHint._classes.has("more-right") && wrapHint._classes.has("more-left");
+            stripHint.scrollLeft = 300;
+            syncChatRefScrollHint();
+            const hintBoth = wrapHint._classes.has("more-right") && wrapHint._classes.has("more-left");
+            stripHint.scrollLeft = 0; stripHint.clientWidth = 900; stripHint.scrollWidth = 900;
+            syncChatRefScrollHint();
+            const hintNone = !wrapHint._classes.has("more-right") && !wrapHint._classes.has("more-left");
+            focusedChk("edge fades appear only where content is hidden",
+              hintStart && hintEnd && hintBoth && hintNone,
+              "start=" + hintStart + " end=" + hintEnd + " both=" + hintBoth + " none=" + hintNone);
+
+            // The popover is viewport-anchored: it clamps inside the viewport,
+            // flips above the chip when there is no room below, and re-anchors
+            // on scroll while it is open.
+            const scrollChip = chipFor(prUrl);
+            const scrollPop = scrollChip.querySelector(".chat-ref-popover");
+            let chipRect = { left: 380, right: 400, top: 24, bottom: 40, width: 20, height: 16 };
+            scrollChip.getBoundingClientRect = () => chipRect;
+            scrollPop.hidden = false;   // 量尺寸前必须已布局（hidden → offsetHeight 0）
+            scrollPop.offsetWidth = 240; scrollPop.offsetHeight = 80;
+            const prevVW = window.innerWidth, prevVH = window.innerHeight;
+            window.innerWidth = 420; window.innerHeight = 600;   // 窄视口：右侧放不下
+            positionChatRefFloat(scrollChip, scrollPop);
+            focusedChk("the popover clamps inside the viewport",
+              scrollPop.style.left === "172px" && scrollPop.style.top === "46px",
+              "left=" + scrollPop.style.left + " top=" + scrollPop.style.top);
+            chipRect = { left: 380, right: 400, top: 500, bottom: 520, width: 20, height: 16 };
+            positionChatRefFloat(scrollChip, scrollPop);
+            focusedChk("the popover flips above the chip when there is no room below",
+              scrollPop.style.top === "414px", "top=" + scrollPop.style.top);
+            // Open it, then simulate the strip scrolling 120px to the left:
+            // the anchor must follow the chip's new viewport rect.
+            const recorded = [];
+            const prevAddListener = window.addEventListener;
+            window.addEventListener = (type, fn, opts) => {
+              recorded.push({ type, fn, capture: opts === true || !!(opts && opts.capture) });
+            };
+            chatRefWindowBound = false;
+            renderChatRefs();
+            const liveChip = chipFor(prUrl);
+            const livePop = liveChip.querySelector(".chat-ref-popover");
+            window.addEventListener = prevAddListener;
+            let liveRect = { left: 300, right: 320, top: 24, bottom: 40, width: 20, height: 16 };
+            window.innerWidth = 900;   // 宽视口：left 不被夹紧，位移可直接比较
+            liveChip.getBoundingClientRect = () => liveRect;
+            livePop.hidden = false;
+            livePop.offsetWidth = 200; livePop.offsetHeight = 60;
+            for (const fn of liveChip._listeners["focusin"]||[]) fn({type:"focusin"});
+            const openedAt = livePop.style.left;
+            liveRect = { left: 180, right: 200, top: 24, bottom: 40, width: 20, height: 16 };
+            const scrollHandler = recorded.find((entry) => entry.type === "scroll");
+            if (scrollHandler) scrollHandler.fn({ type: "scroll" });
+            focusedChk("scroll and resize listeners are registered for the open popover",
+              !!scrollHandler && scrollHandler.capture === true
+              && recorded.some((entry) => entry.type === "resize"));
+            focusedChk("an open popover re-anchors when the strip scrolls under it",
+              openedAt === "300px" && livePop.style.left === "180px",
+              "open=" + openedAt + " after=" + livePop.style.left);
+            window.innerWidth = prevVW; window.innerHeight = prevVH;
+          } catch (e) {
+            focusedChk("one-row scroll strip assertions", false, String(e && e.stack || e));
           }
           console.log(focusedFail===0 ? "ALL PASS" : focusedFail+" FAILURES");
           imports.system.exit(0);
@@ -10210,7 +10407,51 @@ _usage_responsive_ok = ('@media (max-width: 720px)' in _usage_css
     and 'color: var(--base01);' in _usage_css
     and '@media (prefers-reduced-motion: reduce)' in _usage_css)
 print(("PASS" if _usage_responsive_ok else "FAIL") + " usage responsive/focus/reduced-motion rules")
-if not (_usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok):
+# 会话链接 chips 条：gjs 没有布局引擎，所以「一行、定高、横向滚动、按钮钉在
+# 区外、popover 不被裁」在这里只能静态断言 style.css / sessions.js 的声明；
+# 真实像素高度（2 chips vs 16 chips）由浏览器测量，不在这里假装。
+def _rule(sel):
+    # 选择器里的空白/逗号按「任意空白」匹配：.a,\n  .b 这类多行写法也能命中。
+    pat = re.escape(sel).replace('\\ ', r'\s+').replace(',', r'\s*,\s*')
+    m = re.search(pat + r'\s*\{([^}]*)\}', _usage_css)
+    return re.sub(r'\s+', ' ', m.group(1)) if m else ''
+_refs_strip = _rule('.chat-ref-scroll')
+_refs_host = _rule('.chat-refs')
+_refs_pop_css = _rule('.chat-ref-popover')
+_refs_float_css = _rule('.chat-ref-popover, .chat-ref-float')
+_refs_pop_css = _rule('.chat-ref-popover')
+_refs_strip_css_ok = bool(
+    # 三层各自单一职责：列宿主 / 那一行（滚动区 + 按钮，永不换行）/ 滚动区。
+    _refs_host and 'flex-direction: column' in _refs_host
+    and 'flex-wrap' not in _rule('.chat-ref-row')           # 这一行绝不换行
+    and _refs_strip and 'flex-wrap: nowrap' in _refs_strip  # chips 永不换行
+    and 'height: 22px' in _refs_strip                       # 定高：不随链接数变化
+    and 'overflow-x: auto' in _refs_strip
+    and 'overflow-y: hidden' in _refs_strip
+    and 'scrollbar-width: none' in _refs_strip              # 原生滚动条会改变行高
+    and 'flex: 0 0 auto' in _rule('.chat-ref-scroll > .chat-ref-chip')
+    and '.chat-ref-scroll:focus-visible' in _usage_css
+    and '.chat-ref-scroll-wrap.more-left::before,' in _usage_css
+    # 两个浮层共用一套 fixed 盒子（视口内、可内部滚动），且没有内联详情表了
+    and 'position: fixed' in _refs_float_css
+    and 'max-height: calc(100vh - 16px)' in _refs_float_css
+    and 'overflow-y: auto' in _refs_float_css
+    and 'position: absolute' not in _refs_pop_css
+    and '.chat-ref-details' not in _usage_css and '.chat-ref-detail ' not in _usage_css
+    # 头部只有链接条让位：其它项目不被挤到换行
+    and '.chat-head > :not(.chat-refs) { flex-shrink: 0; }' in _usage_css
+    and 'chat-ref-scroll-wrap' in js
+    # 控件组固定在滚动区之外、永不收缩，组内图标按钮统一 22px 正方形
+    and 'flex: none' in _rule('.chat-ref-actions')
+    and 'flex: none' in _rule('.chat-ref-actions > button')
+    and 'height: 20px' in _rule('.chat-ref-actions > button')   # 组内按钮同高
+    and 'width: 22px' in _rule('.chat-ref-actions > button:not(.chat-ref-add)')
+    # 窄屏头部会换行：链接条占一个与链接数无关的槽位（46vw 起步 + 余量）。
+    and '.chat-refs { flex: 1 1 46vw; max-width: 100%; }' in _usage_css)
+print(("PASS" if _refs_strip_css_ok else "FAIL")
+      + " refs strip: one nowrap fixed-height scroll row, pinned actions, fixed popover")
+if not (_usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok
+        and _refs_strip_css_ok):
     sys.exit(1)
 
 
@@ -10218,4 +10459,4 @@ if MODE == 'connector':
     sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _task_card_indent_ok and _task_connector_ok else 1)
 if MODE == 'header':
     sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _header_busy_ok else 1)
-sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _css_ok and _spin_ok and _status_rules_ok and _status_contrast_ok and _status_scope_ok and _header_busy_ok and _marker_ok and _empty_ok and _diagram_font_ok and _usage_mobile_ok and _chip_ok and _diff_rules_ok and _args_expand_css_ok and _txt_ok and _contrast_ok and _viewport_ok and _zoom_guard_ok and _icon_ok and _usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok else 1)
+sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _refs_strip_css_ok and _css_ok and _spin_ok and _status_rules_ok and _status_contrast_ok and _status_scope_ok and _header_busy_ok and _marker_ok and _empty_ok and _diagram_font_ok and _usage_mobile_ok and _chip_ok and _diff_rules_ok and _args_expand_css_ok and _txt_ok and _contrast_ok and _viewport_ok and _zoom_guard_ok and _icon_ok and _usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok else 1)

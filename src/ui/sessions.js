@@ -1072,7 +1072,13 @@ function applyChatRefStatus(st, url) {
   }
   syncChatRefBadge(chip, status);
   const popover = chip.querySelector(".chat-ref-popover");
-  if (popover) appendChatRefPopoverContent(popover, ref, status, st);
+  if (popover) {
+    appendChatRefPopoverContent(popover, ref, status, st);
+    // 内容变了高度也会变：开着的 popover 重新按锚定位置量一次。
+    if (activeChatRefPopover && activeChatRefPopover.root === popover) {
+      positionChatRefFloat(chip, popover);
+    }
+  }
 }
 
 /* Per-link retry: one uncached status observation, in place. */
@@ -1145,6 +1151,156 @@ function closeChatRefPopover() {
   activeChatRefPopover = null;
   if (active.timer) clearTimeout(active.timer);
   active.root.hidden = true;
+}
+
+/* Anchor an open float (chip detail popover or the add-link editor) to its
+   anchor in VIEWPORT coordinates. Both floats are `position:fixed` because the
+   chips live in an `overflow-x:auto` strip, and `overflow-x:auto` also clips the
+   y axis — an absolutely positioned float would be cut off by that strip.
+   Placement: preferred below the anchor, flipped above when there is no room
+   below, and clamped inside the viewport on both axes. Called on open and again
+   on every scroll/resize while the float stays open (the strip can scroll under
+   it). The harness has no layout engine, so a rect without numbers simply leaves
+   the float unpositioned. */
+function positionChatRefFloat(anchor, float) {
+  if (!anchor || !float || typeof anchor.getBoundingClientRect !== "function") return;
+  const rect = anchor.getBoundingClientRect();
+  if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.bottom)) return;
+  const vw = window.innerWidth || (document.documentElement && document.documentElement.clientWidth) || 0;
+  const vh = window.innerHeight || (document.documentElement && document.documentElement.clientHeight) || 0;
+  const gap = 6, margin = 8;
+  // Measure at the viewport origin first: a float measured with its left already
+  // clamped would wrap its text against a narrower box.
+  float.style.left = "0px";
+  float.style.top = "0px";
+  const width = float.offsetWidth || 0;
+  const height = float.offsetHeight || 0;
+  let left = rect.left;
+  if (vw && width && left + width > vw - margin) left = vw - margin - width;
+  left = Math.max(margin, left);
+  let top = rect.bottom + gap;
+  const below = vh ? top + height : 0;
+  if (vh && height && below > vh - margin && rect.top - gap - height > margin) {
+    top = rect.top - gap - height;   // 下面放不下就翻到锚点上方
+  }
+  if (vh && height) top = Math.max(margin, Math.min(top, vh - margin - height));
+  float.style.left = left + "px";
+  float.style.top = top + "px";
+}
+
+/* The add-link editor is a float anchored to `+ 链接` (same box and the same
+   positionChatRefFloat() as the chip popover): the header itself only ever holds
+   the title row, the chips and the button group. */
+let activeChatRefEditor = null;
+
+/* Close the editor float and give focus back to `+ 链接`.
+   `clearDraft` distinguishes 取消 (throw the draft away) from Esc / clicking
+   outside (keep what the owner typed, so reopening resumes the edit). */
+function closeChatRefEditor(clearDraft) {
+  const active = activeChatRefEditor;
+  activeChatRefEditor = null;
+  if (active && active.root) active.root.hidden = true;
+  const st = state.sessionRefs;
+  if (!st) return;
+  st.editorOpen = false;
+  st.error = "";
+  if (clearDraft) st.draft = "";
+  renderChatRefs();
+  const btn = els.chatRefs && els.chatRefs.querySelector(".chat-ref-add");
+  if (btn && btn.focus) btn.focus();
+}
+
+function makeChatRefEditorFloat(st) {
+  const float = el("span", "chat-ref-float chat-ref-float-editor");
+  float.setAttribute("role", "dialog");
+  float.setAttribute("aria-modal", "false");   // 非模态：头部仍可用
+  float.setAttribute("aria-label", "添加链接");
+  float.append(buildChatRefEditor(st));
+  // Esc：关闭并把焦点还给按钮（keydown 从输入框冒泡到这里）。
+  float.addEventListener("keydown", (ev) => {
+    if (!ev || ev.key !== "Escape") return;
+    if (ev.preventDefault) ev.preventDefault();
+    if (ev.stopPropagation) ev.stopPropagation();
+    closeChatRefEditor(false);
+  });
+  return float;
+}
+
+/* Keyboard reachability: when a chip is only partly visible, Chromium/Firefox
+   may leave it clipped until it is entirely outside the scroller (measured), so
+   Tab can land on a chip the owner cannot see. Scroll the chip fully into the
+   strip explicitly — only the strip's own scrollLeft moves, never the page. */
+function revealChatRefChip(chip) {
+  const strip = chip && chip.closest ? chip.closest(".chat-ref-scroll") : null;
+  if (!strip || typeof strip.getBoundingClientRect !== "function") return;
+  const box = strip.getBoundingClientRect();
+  const rect = chip.getBoundingClientRect();
+  if (!Number.isFinite(box.left) || !Number.isFinite(rect.left)) return;
+  const pad = 2;
+  if (rect.left < box.left + pad) strip.scrollLeft -= box.left + pad - rect.left;
+  else if (rect.right > box.right - pad) strip.scrollLeft += rect.right - (box.right - pad);
+}
+
+/* Show the "there is more to the right/left" edge fades, and only then. */
+function syncChatRefScrollHint() {
+  const host = els.chatRefs;
+  const wrap = host && host.querySelector(".chat-ref-scroll-wrap");
+  const strip = wrap && wrap.querySelector(".chat-ref-scroll");
+  if (!wrap || !strip) return;
+  const left = strip.scrollLeft;
+  const width = strip.clientWidth;
+  const total = strip.scrollWidth;
+  if (!Number.isFinite(left) || !Number.isFinite(width) || !Number.isFinite(total)) return;
+  wrap.classList.toggle("more-left", left > 1);
+  wrap.classList.toggle("more-right", total - width - left > 1);
+}
+
+/* The strip scrolls its chips sideways and both floats are fixed to the
+   viewport, so their anchors and the edge fades must follow any scroll (the
+   strip's own scroll included — capture phase, because element scroll events do
+   not bubble) and any resize. Registered once. */
+let chatRefWindowBound = false;
+function bindChatRefWindowListeners() {
+  if (chatRefWindowBound) return;
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  chatRefWindowBound = true;
+  const followFloats = () => {
+    const popover = activeChatRefPopover;
+    if (popover && popover.chip && !popover.root.hidden) {
+      positionChatRefFloat(popover.chip, popover.root);
+    }
+    const editor = activeChatRefEditor;
+    if (editor && editor.anchor && !editor.root.hidden) {
+      positionChatRefFloat(editor.anchor, editor.root);
+    }
+  };
+  window.addEventListener("scroll", (ev) => {
+    followFloats();
+    // 只有滚动区自己的横向滚动会改变渐隐状态：会话消息滚动时不必重算布局。
+    const target = ev && ev.target;
+    if (target && target.classList && target.classList.contains("chat-ref-scroll")) {
+      syncChatRefScrollHint();
+    }
+  }, true);
+  window.addEventListener("resize", () => {
+    followFloats();
+    syncChatRefScrollHint();
+  });
+  // 点击浮层/按钮组之外关闭编辑器。用 pointerdown 而不是 click：滚轮、
+  // 键盘、触控板滚动根本不产生 pointerdown，所以「滚着看 chips」不会顺手把
+  // 浮层关掉；滚动期间浮层跟着锚点走（上面的 scroll 监听）。而 chips 滚动区
+  // 和按钮组内部的按下不算「外面」，这样在条带里拖拽/点按钮不会误关。
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("pointerdown", (ev) => {
+      if (!activeChatRefEditor) return;
+      const target = ev && ev.target;
+      if (!target || typeof target.closest !== "function") return;
+      if (activeChatRefEditor.root.contains(target)) return;
+      if (target.closest(".chat-ref-actions")) return;
+      if (target.closest(".chat-ref-scroll-wrap")) return;
+      closeChatRefEditor(false);
+    }, true);
+  }
 }
 
 /* Only GitHub PR/issue URLs may derive extra pages. Anything else is
@@ -1221,6 +1377,11 @@ function appendChatRefPopoverContent(popover, ref, status, st) {
     if (unresolved) {
       popover.append(el("span", "chat-ref-popover-state", "未解决评论 " + unresolved));
     }
+    // 逐行详情（整串 detail）曾内联在头部的详情表里；头部现在只有标题行 +
+    // chips + 按钮，所以每条链接的完整详情落在它自己的浮层里。
+    if (status.detail && status.detail !== line) {
+      popover.append(el("span", "chat-ref-popover-detail", status.detail));
+    }
   }
   const links = el("span", "chat-ref-popover-links");
   links.append(...chatRefPopoverAnchors(ref, status));
@@ -1249,6 +1410,7 @@ function makeChatRefPopover(chip, ref) {
   const popover = el("span", "chat-ref-popover");
   popover.hidden = true;
   popover.setAttribute("role", "dialog");
+  popover.setAttribute("aria-modal", "false");
   popover.setAttribute("aria-label", "链接详情 " + (ref.label || ref.url));
   let timer = null;
   const hide = () => {
@@ -1260,7 +1422,9 @@ function makeChatRefPopover(chip, ref) {
     if (activeChatRefPopover && activeChatRefPopover.root !== popover) closeChatRefPopover();
     if (timer) { clearTimeout(timer); timer = null; }
     popover.hidden = false;
-    activeChatRefPopover = { root: popover, timer: null };
+    activeChatRefPopover = { root: popover, timer: null, chip };
+    // 每次打开（含从另一颗 chip 移过来）都重新按当前视口位置锚定。
+    positionChatRefFloat(chip, popover);
   };
   const defer = () => {
     if (timer) clearTimeout(timer);
@@ -1363,57 +1527,90 @@ function renderChatRefs() {
   if (!host) return;
   closeChatRefPopover();
   const st = state.sessionRefs;
+  // A status refresh (or an add/remove) rebuilds the strip; the owner's
+  // horizontal position in it is theirs, so carry it across the rebuild.
+  const prevStrip = host.querySelector(".chat-ref-scroll");
+  const prevLeft = prevStrip && prevStrip.scrollLeft ? prevStrip.scrollLeft : 0;
+  // 浮层会被重建：如果焦点本来在编辑器里（后台状态刷新触发的重建），重建后
+  // 把焦点和光标还给输入框，别把正在打字的人踢出去。
+  const prevInput = host.querySelector(".chat-ref-input");
+  const focusedEl = document.activeElement;
+  const editorHadFocus = !!(prevInput && focusedEl && prevInput === focusedEl);
   host.innerHTML = "";
   if (!st || !state.sessionId || st.id !== state.sessionId || st.supported !== true) {
     host.hidden = true;
     return;
   }
   host.hidden = false;
-  for (const ref of st.refs) host.append(buildChatRefChip(ref, st));
+  // chips 只住在这一条横向滚动区里：一行定高、不换行、不压缩。外层 row 是
+  // 「那一行」——滚动区 + 两个按钮，按钮在滚动区之外，chips 滚走时钉在原处；
+  // wrap 只是边缘渐隐提示的定位锚点。编辑器和详情行不进这一行（也不进滚动
+  // 区），否则会被横向裁切、跟着 chips 一起滚。
+  const row = el("span", "chat-ref-row");
+  const wrap = el("span", "chat-ref-scroll-wrap");
+  const strip = el("span", "chat-ref-scroll");
+  strip.setAttribute("tabindex", "0");   // 键盘可达：Tab 进来后方向键横向滚动
+  strip.setAttribute("role", "group");
+  strip.setAttribute("aria-label", "会话链接");
+  strip.addEventListener("focusin", (ev) => {
+    const target = ev && ev.target;
+    if (!target || !target.closest) return;
+    revealChatRefChip(target.closest(".chat-ref-chip"));
+  });
+  for (const ref of st.refs) strip.append(buildChatRefChip(ref, st));
+  wrap.append(strip);
+  row.append(wrap);
+  host.append(row);
+  if (prevLeft) strip.scrollLeft = prevLeft;
+  // `+ 链接` 是开关：打开时文字变「关闭」，编辑器本身是一个锚在这个按钮上的
+  // 浮层（头部里不再插入任何内联元素）。
   const add = el("button", "chat-ref-add", st.editorOpen ? "关闭" : "+ 链接");
   add.type = "button";
   add.title = "添加 PR / issue / 普通链接";
+  add.setAttribute("aria-haspopup", "dialog");
+  add.setAttribute("aria-expanded", st.editorOpen ? "true" : "false");
+  add.setAttribute("aria-label", st.editorOpen ? "关闭添加链接" : "添加 PR / issue / 普通链接");
   add.addEventListener("click", () => {
     st.editorOpen = !st.editorOpen;
     st.error = "";
     renderChatRefs();
-    const input = host.querySelector(".chat-ref-input");
-    if (input) input.focus();
+    if (st.editorOpen) {
+      const input = host.querySelector(".chat-ref-input");
+      if (input) input.focus();
+    }
   });
-  host.append(add);
+  const actions = el("span", "chat-ref-actions");
+  actions.append(add);
+  row.append(actions);
   const refresh = el("button", "chat-ref-refresh", st.refreshing ? "刷新中…" : "↻");
   refresh.type = "button";
   refresh.title = "刷新全部链接状态";
   refresh.setAttribute("aria-label", "刷新全部链接状态");
   refresh.disabled = !!st.refreshing;
   refresh.addEventListener("click", () => refreshAllChatRefStatuses());
-  host.append(refresh);
+  actions.append(refresh);
   if (st.editorOpen) {
-    host.append(buildChatRefEditor(st));
-    const details = buildChatRefDetails(st);
-    if (details) host.append(details);
+    // 浮层挂在按钮组里（DOM 位置不影响布局：它是 fixed），这样 Tab 顺序紧跟
+    // `+ 链接`，Esc/点击外部关闭后焦点也回到它。
+    const float = makeChatRefEditorFloat(st);
+    actions.append(float);
+    activeChatRefEditor = { root: float, anchor: add };
+    positionChatRefFloat(add, float);
+    if (editorHadFocus) {
+      const input = float.querySelector(".chat-ref-input");
+      if (input && input.focus) {
+        input.focus();
+        if (input.setSelectionRange) {
+          const end = String(input.value || "").length;
+          input.setSelectionRange(end, end);
+        }
+      }
+    }
+  } else {
+    activeChatRefEditor = null;
   }
-}
-
-/* 展开（编辑）状态下的详情：每条链接一行 —— 状态、检查、review、head sha
-   和标题都在这一行里，不是一块多行面板。只有真拿到状态才印。 */
-function buildChatRefDetails(st) {
-  const lines = [];
-  for (const ref of st.refs) {
-    const status = st.statuses && st.statuses[ref.url];
-    if (!status || !status.detail) continue;
-    // The expanded detail row is a real link, not a title tooltip: the
-    // owner asked for the detail view's links to be clickable.
-    const line = el("a", "chat-ref-detail", (ref.label || ref.url) + " · " + status.detail);
-    line.setAttribute("href", ref.url);
-    line.setAttribute("target", "_blank");
-    line.setAttribute("rel", "noopener noreferrer");
-    lines.push(line);
-  }
-  if (!lines.length) return null;
-  const box = el("span", "chat-ref-details");
-  box.append(...lines);
-  return box;
+  bindChatRefWindowListeners();
+  syncChatRefScrollHint();
 }
 
 function buildChatRefEditor(st) {
@@ -1457,12 +1654,7 @@ function buildChatRefEditor(st) {
   });
   const cancel = el("button", "chat-ref-cancel", "取消");
   cancel.type = "button";
-  cancel.addEventListener("click", () => {
-    st.editorOpen = false;
-    st.error = "";
-    st.draft = "";
-    renderChatRefs();
-  });
+  cancel.addEventListener("click", () => closeChatRefEditor(true));
   form.append(select, input, submit, cancel);
   if (st.error) form.append(el("span", "chat-ref-error", st.error));
   return form;
@@ -1515,6 +1707,9 @@ async function submitChatRef(kind, raw) {
     live.draft = "";
     live.error = "";
     renderChatRefs();
+    // 浮层关掉后焦点回到开关按钮，键盘用户不会掉到 body 上。
+    const btn = els.chatRefs && els.chatRefs.querySelector(".chat-ref-add");
+    if (btn && btn.focus) btn.focus();
     fetchChatRefStatuses(id);
   } catch (e) {
     if (state.sessionId !== id || state.workspace.id !== wsId) return;
