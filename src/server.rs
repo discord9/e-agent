@@ -7544,6 +7544,70 @@ model = "deepseek-chat"
         );
     }
 
+    /// The chip label of the session's OWN repository survives a MIXED-CASE
+    /// `origin`. Adding PR 27 by number resolves `git@github.com:Acme/Widget.git`
+    /// (`Acme/Widget`, the case the remote was cloned with) and stores the
+    /// canonical lowercase URL (`acme/widget/pull/27`), so the "same
+    /// repository" test compares `Acme/Widget` with `acme/widget` and must
+    /// still shorten — GitHub's `owner/repo` is case-insensitive. A genuinely
+    /// different repository keeps its `owner/repo#27` prefix.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn ref_chips_shorten_a_mixed_case_origin() {
+        use serde_json::json;
+        let temp = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["remote", "add", "origin", "git@github.com:Acme/Widget.git"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(temp.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        for arguments in [
+            json!({"kind": "pr", "number": 27}),
+            json!({"kind": "pr", "url": "https://github.com/acme/other/pull/27"}),
+        ] {
+            crate::tools::link_ref::execute(
+                "link_ref",
+                &store,
+                temp.path(),
+                Some(temp.path()),
+                "mixed",
+                &arguments,
+            )
+            .await
+            .expect("add");
+        }
+        let refs = store.list_refs(temp.path(), "mixed").await.unwrap();
+        assert_eq!(
+            refs.iter()
+                .map(|link| link.label.as_str())
+                .collect::<Vec<_>>(),
+            ["acme/widget#27", "acme/other#27"],
+            "the number form stored the mixed-case origin's repo canonically"
+        );
+        let chips = ref_chips(Some(temp.path()), refs).await;
+        assert_eq!(
+            chips[0].short.as_deref(),
+            Some("#27"),
+            "the session's own repository is shortened whatever the origin's case"
+        );
+        assert_eq!(chips[0].label, "acme/widget#27", "the full identity stays");
+        assert_eq!(
+            chips[1].short, None,
+            "a genuinely different repository keeps the prefix"
+        );
+        assert_eq!(chips[1].label, "acme/other#27");
+    }
+
     /// JSONL keeps no links at all, so there is nothing to ask GitHub about:
     /// the status endpoint reports the unsupported backend instead of
     /// pretending every link is `unknown`.

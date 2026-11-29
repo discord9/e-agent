@@ -4370,7 +4370,8 @@ impl SessionStore {
     /// Insert one link and return the session's list in stored order. The URL
     /// is stored in its CANONICAL form ([`canonical_ref_url`]), so adding any
     /// spelling of an already-linked object is an idempotent no-op: the row,
-    /// its label and its position stay the existing ones.
+    /// its `kind`, its label and its position stay the existing ones and
+    /// nothing is written.
     ///
     /// The add-time baseline of a row this call CREATES is reserved BEFORE the
     /// row becomes visible (see `link_status::reserve`): a watcher that scans
@@ -4389,16 +4390,16 @@ impl SessionStore {
         }
         validate_ref_kind(kind).map_err(anyhow::Error::msg)?;
         let url = canonical_ref_url(url).map_err(anyhow::Error::msg)?;
-        let created = !self
-            .list_refs(root, session)
-            .await?
-            .iter()
-            .any(|link| link.url == url);
-        let reservation = if created {
-            crate::link_status::reserve(session, kind, &url)
-        } else {
-            None
-        };
+        // An alias add is an idempotent no-op that RETURNS the existing link:
+        // it stops here, BEFORE either backend write. Writing it anyway let a
+        // second statement of the same object restate its `kind` — a linked
+        // PR pasted again as a plain `link` stopped being watched, because the
+        // watcher's target set excludes plain links.
+        let existing = self.list_refs(root, session).await?;
+        if existing.iter().any(|link| link.url == url) {
+            return Ok(existing);
+        }
+        let reservation = crate::link_status::reserve(session, kind, &url);
         match self {
             SessionStore::Jsonl => unreachable!("checked above"),
             #[cfg(feature = "greptime")]

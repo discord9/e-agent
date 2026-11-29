@@ -227,9 +227,16 @@ pub(crate) fn target(kind: &str, raw: &str) -> Option<Target> {
 /// origin), `None` otherwise: another repo or host keeps the qualified label,
 /// and without a resolvable origin nothing is shortened — "same repository"
 /// is a claim that needs evidence.
+///
+/// The comparison is ASCII-case-insensitive because a GitHub `owner/repo` is:
+/// the stored link is canonicalized to lowercase, while the origin remote keeps
+/// the case the human typed (`git@github.com:Acme/Widget.git` → `Acme/Widget`),
+/// and an exact compare would keep the prefix on the session's OWN repository.
 pub(crate) fn same_repo_short(kind: &str, url: &str, own_repo: Option<&str>) -> Option<String> {
     let target = target(kind, url)?;
-    (Some(target.repo.as_str()) == own_repo).then(|| format!("#{}", target.number))
+    own_repo
+        .is_some_and(|own| own.eq_ignore_ascii_case(&target.repo))
+        .then(|| format!("#{}", target.number))
 }
 
 /// Ask `gh` about one link.

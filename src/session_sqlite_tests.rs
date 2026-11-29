@@ -6841,6 +6841,67 @@ async fn adding_an_alias_of_a_linked_object_is_one_idempotent_row() {
     drop(root);
 }
 
+/// An alias add of an ALREADY-LINKED object writes NOTHING: it used to skip
+/// only the add-time reservation and still go through the backend write, and
+/// both backends re-state the row's `kind` on a re-add. So pasting a linked PR
+/// again as a plain `link` turned the watched row into a plain link, and the
+/// next poll dropped it — the watcher's target set excludes plain links.
+/// The reverse (a stored `link` re-added as `pr`) must not gain a watch either.
+#[tokio::test]
+async fn re_adding_a_linked_object_under_another_kind_keeps_its_kind() {
+    use crate::session_store::{SessionRef, SessionStore};
+
+    let (dir, session, sid) = fresh_session().await;
+    let root = dir.path().to_path_buf();
+    let store = SessionStore::Sqlite {
+        session: std::sync::Arc::new(tokio::sync::Mutex::new(session)),
+        path: root.join("sessions.db").to_string_lossy().into_owned(),
+    };
+    let pr = "https://github.com/acme/widget/pull/27";
+    store.add_ref(&root, &sid, "pr", pr).await.expect("add");
+    let refs = store
+        .add_ref(
+            &root,
+            &sid,
+            "link",
+            "https://github.com/Acme/Widget/pulls/27#discussion_r1",
+        )
+        .await
+        .expect("alias add");
+    assert_eq!(
+        refs,
+        vec![SessionRef {
+            kind: "pr".into(),
+            url: pr.into(),
+            label: "acme/widget#27".into(),
+        }],
+        "an alias add returns the existing link — kind included"
+    );
+    assert_eq!(
+        store.list_refs(&root, &sid).await.unwrap().len(),
+        1,
+        "one object, one row"
+    );
+
+    // The reverse: a plain `link` re-stated as a `pr` stays a `link`.
+    store.remove_ref(&root, &sid, pr).await.expect("remove");
+    store
+        .add_ref(&root, &sid, "link", pr)
+        .await
+        .expect("add as link");
+    let refs = store
+        .add_ref(&root, &sid, "pr", "https://github.com/Acme/Widget/pull/27")
+        .await
+        .expect("alias add");
+    assert_eq!(refs.len(), 1);
+    assert_eq!(
+        refs[0].kind, "link",
+        "the first stated kind survives a re-add"
+    );
+    assert_eq!(refs[0].url, pr);
+    drop(root);
+}
+
 /// Item B: the add-time baseline slot is announced BEFORE the row becomes
 /// visible. A watcher that scans in between must find the reservation — a
 /// missing one makes it baseline on its own later read, and a close that

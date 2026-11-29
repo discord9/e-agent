@@ -211,6 +211,104 @@ fn session_ref_time_us(url: &str) -> i64 {
     SESSION_REF_EPOCH_US + (offset % 1_000_000_000) as i64
 }
 
+/// One stored link row: (session, url, kind, created_at_us).
+type StoredLinkRow = (String, String, String, i64);
+
+/// One step of the connect-time link normalization, in execution order.
+/// `created_us` is the row identity's time index, so a delete names exactly
+/// one stored row and can never take out the survivor an insert just wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RefRewrite {
+    Insert {
+        session: String,
+        url: String,
+        kind: String,
+        created_us: i64,
+    },
+    Delete {
+        session: String,
+        url: String,
+        created_us: i64,
+    },
+}
+
+/// The steps that collapse `stored` onto one row per (session, canonical url):
+/// the rule SQLite applies on connect
+/// ([`crate::session_sqlite`]'s `normalize_session_ref_urls`).
+///
+/// A row written before URLs became the link identity can spell the object
+/// non-canonically (`…/pull/27#discussion`, `…/Acme/Widget/pull/27`). The
+/// unlink is an EXACT url match, so such a row could not be removed from its
+/// chip, and re-adding the object left a second row for it.
+///
+/// Three properties this order is built around:
+/// - INSERT before DELETE within one object, so an interrupted run leaves the
+///   link readable under its old spelling (the next connect collapses it) and
+///   no link can ever be lost.
+/// - The survivor keeps the EARLIEST `created_at_us` row's `kind` — the chip
+///   keeps the kind the human first linked it as — and is written at the time
+///   index derived from its canonical URL, which is exactly the row identity a
+///   later add or unlink of that object computes. That also re-pins a row whose
+///   legacy wall-clock index is not derived yet: the index is part of the row
+///   identity, so a stale one would make the next add of that link a second row.
+/// - A row already at its canonical URL AND at its derived time index produces
+///   no step at all: a connect on a normalized table only reads.
+fn session_ref_rewrite(stored: &[StoredLinkRow]) -> Vec<RefRewrite> {
+    // Keyed by the stored ROW identity (canonical url, created_at_us) so merge
+    // lag that leaves physical duplicates collapses here; the key order
+    // (session, canonical url, created_at_us, stored url) puts each object's
+    // earliest row first, which is the survivor.
+    let mut rows: std::collections::BTreeMap<(String, String, i64, String), String> =
+        std::collections::BTreeMap::new();
+    for (session, url, kind, created) in stored {
+        let canonical =
+            crate::session_store::canonical_ref_url(url).unwrap_or_else(|_| url.clone());
+        rows.insert(
+            (session.clone(), canonical, *created, url.clone()),
+            kind.clone(),
+        );
+    }
+    let entries: Vec<_> = rows.into_iter().collect();
+    let mut steps = Vec::new();
+    let mut index = 0;
+    while index < entries.len() {
+        let session = entries[index].0.0.clone();
+        let canonical = entries[index].0.1.clone();
+        let survivor_kind = entries[index].1.clone();
+        let created_us = session_ref_time_us(&canonical);
+        let mut replaced = Vec::new();
+        while index < entries.len()
+            && entries[index].0.0 == session
+            && entries[index].0.1 == canonical
+        {
+            let (_, _, created, url) = &entries[index].0;
+            if url != &canonical || *created != created_us {
+                replaced.push((url.clone(), *created));
+            }
+            index += 1;
+        }
+        if replaced.is_empty() {
+            continue;
+        }
+        steps.push(RefRewrite::Insert {
+            session: session.clone(),
+            url: canonical,
+            kind: survivor_kind,
+            created_us,
+        });
+        steps.extend(
+            replaced
+                .into_iter()
+                .map(|(url, created_us)| RefRewrite::Delete {
+                    session: session.clone(),
+                    url,
+                    created_us,
+                }),
+        );
+    }
+    steps
+}
+
 pub struct GreptimeSession {
     client: tokio_postgres::Client,
     /// Next sequence number for appends within this session.
@@ -558,6 +656,9 @@ impl GreptimeSession {
         session.advance_next_seq(max_seq.checked_add(1).context(format!(
             "max_seq overflow in connect for session '{session_id}'"
         ))?);
+        // Collapse link rows written before URLs became the link identity —
+        // the repair SQLite already does on connect.
+        session.normalize_session_refs().await;
         Ok(session)
     }
 
@@ -3009,6 +3110,89 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
         Ok(())
     }
 
+    /// Rewrite every non-canonical link row of this WORKSPACE as the object it
+    /// denotes, once per connect ([`session_ref_rewrite`] decides the steps and
+    /// their order). Workspace-scoped rather than session-scoped because the
+    /// table is one table: a meta store (`META_STORE_SENTINEL`) serves the
+    /// workspace's historical sessions, and the chips of any of them read the
+    /// same rows.
+    ///
+    /// Best effort, like the ALTER migrations in `connect`: a repair must never
+    /// make a session unopenable, and an un-normalized row only degrades that
+    /// one link's chip (it stays readable; it cannot be unlinked by URL).
+    async fn normalize_session_refs(&self) {
+        let rows = match self
+            .client
+            .query(
+                "SELECT session_id, url, kind, created_at_us FROM session_refs \
+                 WHERE workspace_id = $1",
+                &[&self.workspace_id],
+            )
+            .await
+        {
+            Ok(rows) => rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.get::<_, String>("session_id"),
+                        row.get::<_, String>("url"),
+                        row.get::<_, String>("kind"),
+                        datetime_to_us(row.get::<_, chrono::NaiveDateTime>("created_at_us")),
+                    )
+                })
+                .collect::<Vec<StoredLinkRow>>(),
+            Err(error) => {
+                tracing::warn!(
+                    "e-agent: cannot read session links for normalization \
+                     (non-canonical link spellings stay): {error:#}"
+                );
+                return;
+            }
+        };
+        for step in session_ref_rewrite(&rows) {
+            let outcome = match &step {
+                RefRewrite::Insert {
+                    session,
+                    url,
+                    kind,
+                    created_us,
+                } => {
+                    let created_at = us_to_datetime(*created_us);
+                    self.client
+                        .execute(
+                            "INSERT INTO session_refs \
+                             (workspace_id, session_id, url, kind, created_at_us) \
+                             VALUES ($1, $2, $3, $4, $5)",
+                            &[&self.workspace_id, session, url, kind, &created_at],
+                        )
+                        .await
+                }
+                RefRewrite::Delete {
+                    session,
+                    url,
+                    created_us,
+                } => {
+                    let created_at = us_to_datetime(*created_us);
+                    self.client
+                        .execute(
+                            "DELETE FROM session_refs \
+                             WHERE workspace_id = $1 AND session_id = $2 AND url = $3 \
+                               AND created_at_us = $4",
+                            &[&self.workspace_id, session, url, &created_at],
+                        )
+                        .await
+                }
+            };
+            if let Err(error) = outcome {
+                tracing::warn!(
+                    "e-agent: cannot normalize session link {step:?} \
+                     (non-canonical link spellings stay): {error:#}"
+                );
+                return;
+            }
+        }
+    }
+
     /// Look up one surviving row's full command by task id (the `/api/tasks`
     /// fallback when the live registry lacks it). `None` when the row is
     /// gone (consumed/completed) or its `full_command` is NULL (delegate
@@ -3350,6 +3534,168 @@ mod tests {
         ] {
             assert_ne!(first, session_ref_time_us(url), "{url}");
         }
+    }
+
+    /// A fake `session_refs` table for tests without a server: it applies the
+    /// SAME row effects the connect-time rewrite's INSERT and DELETE issue
+    /// (both keyed by the exact row identity url + time index), so the plan can
+    /// be replayed — and interrupted at every step — without a live database.
+    #[derive(Default)]
+    struct FakeRefTable {
+        /// (url, kind, created_at_us)
+        rows: Vec<(String, String, i64)>,
+    }
+
+    impl FakeRefTable {
+        fn apply(&mut self, step: &RefRewrite) {
+            match step {
+                RefRewrite::Insert {
+                    url,
+                    kind,
+                    created_us,
+                    ..
+                } => {
+                    self.rows
+                        .retain(|(stored, _, created)| !(stored == url && created == created_us));
+                    self.rows.push((url.clone(), kind.clone(), *created_us));
+                }
+                RefRewrite::Delete {
+                    url, created_us, ..
+                } => self
+                    .rows
+                    .retain(|(stored, _, created)| !(stored == url && created == created_us)),
+            }
+        }
+
+        /// The kinds a chip list would show for one object: every row whose
+        /// stored spelling can be canonicalized to it. Empty = the link is
+        /// GONE; more than one = the same object shown twice.
+        fn object_kinds(&self, canonical: &str) -> Vec<String> {
+            self.rows
+                .iter()
+                .filter(|(url, _, _)| {
+                    crate::session_store::canonical_ref_url(url).is_ok_and(|url| url == canonical)
+                })
+                .map(|(_, kind, _)| kind.clone())
+                .collect()
+        }
+    }
+
+    /// Connect-time normalization of pre-canonicalization link rows. A stored
+    /// spelling that is not the object (`#discussion…`, `pulls`, the owner's
+    /// casing) is collapsed onto the canonical URL; in a GreptimeDB where the
+    /// unlink is an EXACT url match, such a row could not be removed from its
+    /// chip and re-adding the object left a second row for it.
+    ///
+    /// Replayed against [`FakeRefTable`] because there is no server here: the
+    /// survivor is written BEFORE its old spellings are dropped, so a crash
+    /// between the two statements leaves the link readable (the next connect
+    /// collapses it again) instead of losing it.
+    #[test]
+    fn link_rewrite_collapses_legacy_spellings_without_losing_the_link() {
+        let canonical = "https://github.com/acme/widget/pull/27";
+        let fragment = "https://github.com/Acme/Widget/pull/27#discussion_r1729";
+        let pulls = "https://github.com/acme/widget/pulls/27";
+        let derived = session_ref_time_us(canonical);
+        // Two spellings of ONE object, the earliest one a `pr`: the survivor
+        // keeps that kind, not the `link` stated last.
+        let stored: Vec<StoredLinkRow> = vec![
+            ("s".into(), fragment.into(), "pr".into(), 100),
+            ("s".into(), pulls.into(), "link".into(), 200),
+        ];
+
+        let steps = session_ref_rewrite(&stored);
+        assert_eq!(
+            steps,
+            vec![
+                RefRewrite::Insert {
+                    session: "s".into(),
+                    url: canonical.into(),
+                    kind: "pr".into(),
+                    created_us: derived,
+                },
+                RefRewrite::Delete {
+                    session: "s".into(),
+                    url: fragment.into(),
+                    created_us: 100,
+                },
+                RefRewrite::Delete {
+                    session: "s".into(),
+                    url: pulls.into(),
+                    created_us: 200,
+                },
+            ],
+            "the survivor is inserted first, at the time index a later add of \
+             the object computes; then the rows it replaces are deleted"
+        );
+
+        let mut table = FakeRefTable {
+            rows: stored
+                .iter()
+                .map(|(_, url, kind, created)| (url.clone(), kind.clone(), *created))
+                .collect(),
+        };
+        assert_eq!(
+            table.object_kinds(canonical),
+            ["pr", "link"],
+            "the legacy table shows one object twice"
+        );
+        for (index, step) in steps.iter().enumerate() {
+            table.apply(step);
+            assert!(
+                !table.object_kinds(canonical).is_empty(),
+                "interrupted after step {index} ({step:?}): the link is gone"
+            );
+        }
+        assert_eq!(
+            table.rows,
+            vec![(canonical.to_string(), "pr".to_string(), derived)],
+            "one row, one chip: the exact row a later add or unlink of the \
+             object names"
+        );
+
+        // A second connect only reads: the repair is idempotent.
+        let normalized: Vec<StoredLinkRow> = table
+            .rows
+            .iter()
+            .map(|(url, kind, created)| ("s".to_string(), url.clone(), kind.clone(), *created))
+            .collect();
+        assert!(session_ref_rewrite(&normalized).is_empty());
+        // A link with no canonical spelling to change (`example.org`) still
+        // needs its LEGACY time index re-pinned to the derived one — it is part
+        // of the row identity, so a wall-clock index would make the next add of
+        // that link a second row. Nothing else is touched: another session's
+        // normalized row yields no step.
+        let plain = "https://example.org/docs/x";
+        let stale: Vec<StoredLinkRow> = vec![
+            ("s".into(), plain.into(), "link".into(), 7),
+            ("t".into(), canonical.into(), "pr".into(), derived),
+        ];
+        assert_eq!(
+            session_ref_rewrite(&stale),
+            vec![
+                RefRewrite::Insert {
+                    session: "s".into(),
+                    url: plain.into(),
+                    kind: "link".into(),
+                    created_us: session_ref_time_us(plain),
+                },
+                RefRewrite::Delete {
+                    session: "s".into(),
+                    url: plain.into(),
+                    created_us: 7,
+                },
+            ]
+        );
+        // Already-normalized rows (canonical url at the derived index) are
+        // only read, whatever their kind or session.
+        let normalized_plain: Vec<StoredLinkRow> = vec![(
+            "s".into(),
+            plain.into(),
+            "link".into(),
+            session_ref_time_us(plain),
+        )];
+        assert!(session_ref_rewrite(&normalized_plain).is_empty());
     }
 
     /// Against a live database: the same URL added once as `link` and once
