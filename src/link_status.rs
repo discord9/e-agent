@@ -191,6 +191,27 @@ impl LinkStatus {
             watch: None,
         }
     }
+
+    /// A link this process STOPPED watching because its reads can never be
+    /// whole (a list past the caps, a record that cannot be parsed).
+    ///
+    /// It keeps the `unknown` token — no dot is painted for a state nobody
+    /// could observe — but the ONE line behind it says what actually happened.
+    /// A bare `UNKNOWN` would claim the link was merely never looked at, which
+    /// is exactly the silent capability loss this must not become.
+    pub(crate) fn unreadable(detail: &str) -> Self {
+        Self {
+            state: UNKNOWN,
+            detail: detail.to_owned(),
+            state_line: detail.to_owned(),
+            title: None,
+            head: None,
+            failing: Vec::new(),
+            unresolved: None,
+            unresolved_capped: false,
+            watch: None,
+        }
+    }
 }
 
 /// One GitHub pull request or issue a stored link points at.
@@ -1101,6 +1122,13 @@ pub(crate) fn forget(session: &str, kind: &str, url: &str) {
 /// fan-out storm. Concurrent callers for the same link wait for that one
 /// call instead of starting their own.
 pub(crate) async fn status(cache: &StatusCache, target: &Target, now: Instant) -> LinkStatus {
+    // A watch that gave up on this link knows its reads can never be whole.
+    // The chip has to say so: the `UNKNOWN` of a failed read would claim the
+    // link was merely never observed, and asking GitHub again could only
+    // repeat a read that cannot succeed.
+    if let Some(detail) = crate::ref_watch::unreadable(target.key()) {
+        return LinkStatus::unreadable(detail);
+    }
     status_with(cache, target, now, || gh_status(target)).await
 }
 
@@ -1109,6 +1137,12 @@ pub(crate) async fn status(cache: &StatusCache, target: &Target, now: Instant) -
 /// waited for another fetch returns that just-stored answer instead of
 /// issuing a second `gh` call.
 pub(crate) async fn refresh(cache: &StatusCache, target: &Target, now: Instant) -> LinkStatus {
+    // A manual refresh is the ONE retry a stopped link gets. It leaves the
+    // request where that session's watcher picks it up on its next poll: the
+    // watch clears its stopped state, reads the link again, and a still
+    // incomplete answer resumes the count at one instead of firing a second
+    // notice. There is no wake channel — the retry rides the normal cadence.
+    crate::ref_watch::resume(target.key());
     status_force(cache, target, now, || gh_status(target)).await
 }
 
@@ -1561,6 +1595,18 @@ mod tests {
         assert_eq!(LinkStatus::unknown().state_line, "UNKNOWN");
         assert_eq!(LinkStatus::unknown().title, None);
         assert_eq!(LinkStatus::unknown().head, None);
+        // A link whose watch gave up is a THIRD thing: the dot stays the muted
+        // `unknown` one (nothing could be observed), but the ONE line states
+        // why — never the bare `UNKNOWN` of a link nobody looked at.
+        let stopped = LinkStatus::unreadable("无法完整读取：列表超过可读取上限（已停止监视）");
+        assert_eq!(stopped.state, UNKNOWN);
+        assert_eq!(
+            stopped.detail,
+            "无法完整读取：列表超过可读取上限（已停止监视）"
+        );
+        assert_eq!(stopped.state_line, stopped.detail);
+        assert_ne!(stopped.detail, LinkStatus::unknown().detail);
+        assert!(stopped.watch.is_none());
         // An absent rollup is not the same as an empty one.
         assert!(checks(None).is_none());
         assert!(checks(Some(&Value::Null)).is_none());

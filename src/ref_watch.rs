@@ -47,6 +47,11 @@
 //!   all: the whole burst is skipped and the next poll retries. GitHub's list
 //!   endpoints are ascending and ignore `sort`/`direction`, so a list is only
 //!   ever read to its end (bounded), never assumed newest-first.
+//! - That retry must not be forever SILENT. A link whose reads can never be
+//!   whole (a list past the caps, a payload this cannot parse) is
+//!   deterministically unreadable, so three consecutive such reads emit ONE
+//!   notice that names the real reason and stop watching that link — the chip
+//!   keeps printing why, and a manual refresh is the one retry it gets.
 //!
 //! Everything here is process-local. There is no webhook, no persisted
 //! watcher row, and no second scheduler: the loop is one ordinary detached
@@ -87,6 +92,19 @@ const DEFAULT_BACKOFF: Duration = Duration::from_secs(60);
 /// partial list cannot tell new activity from old.
 const MAX_PAGES: usize = 50;
 const MAX_ITEMS: usize = 5000;
+
+/// How many CONSECUTIVE reads that can never be whole a watch tolerates before
+/// it stops polling the link.
+///
+/// A list past [`MAX_PAGES`]/[`MAX_ITEMS`], or a record this cannot parse,
+/// answers the same way on every poll: retrying it forever would leave the
+/// link silently blind for the life of the process, which is a capability loss
+/// nobody was told about. So the third consecutive one emits exactly ONE
+/// notice that states the real reason and drops the link from polling. A
+/// successful observation of any kind resets the count, and a failed read
+/// (`5xx`, timeout, `429`) never adds to it: only deterministic
+/// incompleteness counts.
+const INCOMPLETE_LIMIT: u32 = 3;
 
 /// The exact prefix every automatic message carries. The transcript entry is
 /// a `Notice`; this line makes the same fact explicit to the model.
@@ -132,6 +150,121 @@ fn label(link: &Target) -> String {
         link.repo,
         link.number
     )
+}
+
+/// Why a read SUCCEEDED but can never be whole. Both cases are deterministic
+/// — the same link answers the same way on every poll — which is exactly what
+/// separates them from a `Failed`/`RateLimited` read that the next poll may
+/// well get.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unwhole {
+    /// A list walked past [`MAX_PAGES`]/[`MAX_ITEMS`]: it cannot be read to its
+    /// end, so no poll can ever be sure it saw the newest item.
+    Cap,
+    /// A record — or a whole document — this cannot parse: a missing or
+    /// non-integer id, a timestamp that is not one, a field of the wrong type.
+    Malformed,
+}
+
+impl Unwhole {
+    /// The reason, as the notice and the chip both print it.
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Cap => "列表超过可读取上限",
+            Self::Malformed => "返回的记录无法解析",
+        }
+    }
+
+    /// The chip's ONE detail line for a stopped link. The state word belongs
+    /// to the dot, so this line has to carry both the reason and what it means
+    /// for the link — never the bare `UNKNOWN` of a read that merely failed.
+    fn detail(self) -> &'static str {
+        match self {
+            Self::Cap => "无法完整读取：列表超过可读取上限（已停止监视）",
+            Self::Malformed => "无法完整读取：返回的记录无法解析（已停止监视）",
+        }
+    }
+}
+
+/// One stopped link: why it stopped, and the ONE retry a manual refresh asks
+/// for.
+#[derive(Default)]
+struct Stop {
+    /// `None` while a manual retry is in flight (nothing to report until its
+    /// answer arrives).
+    reason: Option<Unwhole>,
+    /// Set by a manual refresh; consumed by the next poll of that link.
+    resume: bool,
+}
+
+/// Links a watch STOPPED polling because their reads can never be whole.
+///
+/// Process-local, keyed by the stored URL — the link's identity, the same key
+/// the chip cache uses — because "this list is past the cap" is a fact about
+/// the LINK, not about one session's row. The chip reads [`unreadable`] so a
+/// stopped link never looks merely unobserved, and [`resume`] is what the
+/// per-link retry leaves behind for the watching session to pick up. Nothing
+/// is persisted: a restart re-reads reality.
+fn stops() -> &'static std::sync::Mutex<HashMap<String, Stop>> {
+    static STOPS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Stop>>> =
+        std::sync::OnceLock::new();
+    STOPS.get_or_init(Default::default)
+}
+
+fn locks() -> std::sync::MutexGuard<'static, HashMap<String, Stop>> {
+    stops().lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Record one stopped watch: the link is no longer polled, and the chip
+/// reports the reason until a manual refresh asks for a retry.
+fn stop(key: &str, reason: Unwhole) {
+    locks().insert(
+        key.to_owned(),
+        Stop {
+            reason: Some(reason),
+            resume: false,
+        },
+    );
+}
+
+/// Ask for the ONE retry a stopped link gets: a manual refresh (the per-link
+/// retry endpoint) calls this, and the next poll of that link re-reads it. A
+/// link that is not stopped has nothing to retry, so this is a no-op for it.
+pub(crate) fn resume(key: &str) {
+    if let Some(stop) = locks().get_mut(key) {
+        // The human asked for the retry, so the chip stops claiming the link is
+        // unwatched NOW; the retry's own answer decides what it claims next.
+        stop.reason = None;
+        stop.resume = true;
+    }
+}
+
+/// Consume one manual-refresh request. The watch clears its stopped state and
+/// its count, and the chip stops printing the reason (the retry's own answer
+/// decides what it prints next).
+fn take_resume(key: &str) -> bool {
+    let mut stopped = locks();
+    if stopped.get(key).is_some_and(|stop| stop.resume) {
+        stopped.remove(key);
+        return true;
+    }
+    false
+}
+
+/// The chip's detail line for a link whose watch gave up, or `None` when it is
+/// not stopped. Reuses the existing `state`/`detail` shape: nothing new on the
+/// wire.
+pub(crate) fn unreadable(key: &str) -> Option<&'static str> {
+    locks()
+        .get(key)
+        .and_then(|stop| stop.reason)
+        .map(Unwhole::detail)
+}
+
+/// Forget a stop: the link was unlinked and re-added (a new lifetime starts
+/// with its own count), or a retry was consumed.
+fn forget_stop(key: &str) {
+    locks().remove(key);
 }
 
 /// The terminal states the watcher stops on.
@@ -207,7 +340,13 @@ impl<'a> Reads<'a> {
         .await;
         match reply.status {
             200 => {
-                let doc = serde_json::from_slice::<Value>(&reply.body).map_err(|_| Step::Failed)?;
+                // A body that is not JSON at all is a DETERMINISTIC answer to
+                // this path (a proxy interstitial, a broken fixture): reading
+                // it as a transient failure would keep the link silent on
+                // every future poll instead of reporting that it cannot be
+                // read.
+                let doc = serde_json::from_slice::<Value>(&reply.body)
+                    .map_err(|_| Step::Incomplete(Unwhole::Malformed))?;
                 let next = next_page(reply.link.as_deref());
                 self.fresh.insert(
                     path,
@@ -276,26 +415,32 @@ impl<'a> Reads<'a> {
             }
             _ => return Err(Step::Failed),
         }
-        let doc = serde_json::from_slice::<Value>(&reply.body).map_err(|_| Step::Failed)?;
-        // A `200` can still be a failure: GraphQL reports it in `errors`.
+        let doc = serde_json::from_slice::<Value>(&reply.body)
+            .map_err(|_| Step::Incomplete(Unwhole::Malformed))?;
+        // A `200` can still be a failure: GraphQL reports it in `errors`. That
+        // is a FAILED read, not an unreadable document — the same query may
+        // well answer next time.
         if doc.get("errors").is_some() {
             return Err(Step::Failed);
         }
         let pr = doc
             .pointer("/data/repository/pullRequest")
-            .ok_or(Step::Failed)?;
+            .ok_or(Step::Incomplete(Unwhole::Malformed))?;
         // `null` and `REVIEW_REQUIRED` are GitHub's own "no decision yet"; the
         // two transition values are decisions. Any OTHER token is a document
         // this cannot read — failing the read keeps it out of the baseline,
         // which is what stops an unreadable answer from making the next real
         // approval look like a second one.
-        match pr.get("reviewDecision").ok_or(Step::Failed)? {
+        match pr
+            .get("reviewDecision")
+            .ok_or(Step::Incomplete(Unwhole::Malformed))?
+        {
             Value::Null => Ok(None),
             Value::String(token) if ReviewDecision::is_no_decision(token) => Ok(None),
             Value::String(token) => ReviewDecision::from_token(token)
                 .map(Some)
-                .ok_or(Step::Failed),
-            _ => Err(Step::Failed),
+                .ok_or(Step::Incomplete(Unwhole::Malformed)),
+            _ => Err(Step::Incomplete(Unwhole::Malformed)),
         }
     }
 
@@ -304,21 +449,25 @@ impl<'a> Reads<'a> {
     /// "the newest item is on page six" is the normal case for a busy PR and
     /// stopping early would simply lose it.
     ///
-    /// `items` says where one page's items live. `None` means the walk hit
-    /// [`MAX_PAGES`] or [`MAX_ITEMS`]: the read is INCOMPLETE, and every
-    /// caller treats it as a failed observation — no commit, no cursor, no
+    /// `items` says where one page's items live. `Err(Step::Incomplete(..))`
+    /// means the walk hit [`MAX_PAGES`] or [`MAX_ITEMS`], or a page that is
+    /// not a list: the read is INCOMPLETE — no commit, no cursor, no
     /// transition, retry on the next poll. The caps are checked INCLUSIVELY,
     /// so a list that exactly fills one cannot be told apart from a list with
     /// one more item behind it: "at the cap" always means nothing committed
     /// and nothing fired. Returning a truncated list as if it were whole is
     /// the one thing this must never do.
-    async fn walk(&mut self, path: String, items: Items) -> Result<Option<Vec<Value>>, Step> {
+    ///
+    /// Incompleteness is DETERMINISTIC, so it is reported as such instead of
+    /// as a failure: a link that can never be read whole must end in one
+    /// stated notice, not in a poll that silently changes nothing forever.
+    async fn walk(&mut self, path: String, items: Items) -> Result<Vec<Value>, Step> {
         let mut collected = Vec::new();
         let mut next = Some(path);
         let mut pages = 0;
         while let Some(path) = next {
             if pages >= MAX_PAGES {
-                return Ok(None);
+                return Err(Step::Incomplete(Unwhole::Cap));
             }
             pages += 1;
             let page = self.read(path).await?;
@@ -327,18 +476,18 @@ impl<'a> Reads<'a> {
                 Items::Under(key) => page.doc.get(key).and_then(Value::as_array).cloned(),
             };
             let Some(array) = array else {
-                return Err(Step::Failed);
+                return Err(Step::Incomplete(Unwhole::Malformed));
             };
             collected.extend(array);
             if collected.len() >= MAX_ITEMS {
-                return Ok(None);
+                return Err(Step::Incomplete(Unwhole::Cap));
             }
             next = page.next;
         }
         if pages >= MAX_PAGES {
-            return Ok(None);
+            return Err(Step::Incomplete(Unwhole::Cap));
         }
-        Ok(Some(collected))
+        Ok(collected)
     }
 }
 
@@ -391,6 +540,18 @@ struct LinkWatch {
     /// second, and the timestamp is what lets the set be pruned back to the
     /// live boundary.
     seen: HashMap<(NoteKind, i64), DateTime<Utc>>,
+    /// CONSECUTIVE reads that could not be whole. A successful observation of
+    /// any kind resets it, so a one-off cap hit followed by a good read never
+    /// fires; a failed or rate-limited read neither adds to it nor clears it.
+    incomplete: u32,
+    /// Set once this watch stopped polling the link (see [`INCOMPLETE_LIMIT`]).
+    /// Kept here, not only in the process-wide stop map, because this is what
+    /// keeps the link out of every later poll of THIS session.
+    stopped: bool,
+    /// Set while the ONE retry a manual refresh asked for is in flight, so an
+    /// answer that is still incomplete re-stops the watch without a second
+    /// notice and with the count back at one.
+    resumed: bool,
 }
 
 impl LinkWatch {
@@ -405,6 +566,9 @@ impl LinkWatch {
             review_since: floor_second(wall),
             boundary: None,
             seen: HashMap::new(),
+            incomplete: 0,
+            stopped: false,
+            resumed: false,
         }
     }
 
@@ -467,7 +631,9 @@ impl LinkWatch {
             Err(step) => return step,
         };
         let Some(observed) = self.observe(&main.doc) else {
-            return Step::Failed;
+            // A document whose state is not a token GitHub reports cannot be
+            // read on any poll, so it is incompleteness, not a failure.
+            return Step::Incomplete(Unwhole::Malformed);
         };
         // A terminal link is never polled again. During a baseline it is
         // simply dropped; after a baseline it emits exactly one line.
@@ -494,7 +660,7 @@ impl LinkWatch {
         let mut reviewed: Vec<String> = Vec::new();
         if self.link.pr {
             let Some(sha) = main.doc.pointer("/head/sha").and_then(Value::as_str) else {
-                return Step::Failed;
+                return Step::Incomplete(Unwhole::Malformed);
             };
             let sha = sha.to_owned();
             // GitHub's own aggregate decision, read through GraphQL and
@@ -517,8 +683,7 @@ impl LinkWatch {
                 )
                 .await
             {
-                Ok(Some(items)) => items,
-                Ok(None) => return Step::Failed,
+                Ok(items) => items,
                 Err(step) => return step,
             };
             let statuses = match reads
@@ -528,13 +693,14 @@ impl LinkWatch {
                 )
                 .await
             {
-                Ok(Some(items)) => items,
-                Ok(None) => return Step::Failed,
+                Ok(items) => items,
                 Err(step) => return step,
             };
             observed.failing = match failing_checks(&check_runs, &statuses) {
                 Some(failing) => failing,
-                None => return Step::Failed,
+                // A check record that is present but unreadable is not "not
+                // failing": it cannot be read on any poll either.
+                None => return Step::Incomplete(Unwhole::Malformed),
             };
             // The reviews endpoint has no `since=` cursor and ignores
             // `sort`/`direction`, so the list is read to its end and history
@@ -550,8 +716,7 @@ impl LinkWatch {
                 )
                 .await
             {
-                Ok(Some(items)) => items,
-                Ok(None) => return Step::Failed,
+                Ok(items) => items,
                 Err(step) => return step,
             };
             let review_notes = match parse_notes(&Value::Array(reviews)) {
@@ -593,8 +758,7 @@ impl LinkWatch {
                 since(last)
             );
             let items = match reads.walk(path, Items::Whole).await {
-                Ok(Some(items)) => items,
-                Ok(None) => return Step::Failed,
+                Ok(items) => items,
                 Err(step) => return step,
             };
             let notes = match parse_notes(&Value::Array(items)) {
@@ -615,8 +779,7 @@ impl LinkWatch {
                 since(last)
             );
             let items = match reads.walk(path, Items::Whole).await {
-                Ok(Some(items)) => items,
-                Ok(None) => return Step::Failed,
+                Ok(items) => items,
                 Err(step) => return step,
             };
             let notes = match parse_notes(&Value::Array(items)) {
@@ -746,8 +909,15 @@ enum Step {
     Emit(Vec<String>),
     EmitStop(Vec<String>),
     Stop,
-    RateLimited { reset_at: Option<i64> },
+    RateLimited {
+        reset_at: Option<i64>,
+    },
     Failed,
+    /// The read SUCCEEDED but cannot be whole: a list past the caps, or a
+    /// record that cannot be parsed. Deterministic, so it is counted on its
+    /// own — never mixed with a failure the next poll may not hit — and a link
+    /// that keeps answering this way is stopped with one stated notice.
+    Incomplete(Unwhole),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -815,6 +985,18 @@ impl Watcher {
         if self.paused_until.is_some_and(|until| now < until) {
             return None;
         }
+        // A manual refresh is the ONE retry a stopped link gets: it clears the
+        // stop (and the chip's reason with it) so this poll reads the link
+        // again, with its count back at zero. An answer that is STILL
+        // incomplete re-stops it at one, so the retry never fires a second
+        // notice.
+        for watch in &mut self.links {
+            if watch.stopped && take_resume(watch.link.key()) {
+                watch.stopped = false;
+                watch.resumed = true;
+                watch.incomplete = 0;
+            }
+        }
         let mut lines = Vec::new();
         let mut stopped = Vec::new();
         let mut rate_limited = None;
@@ -824,10 +1006,10 @@ impl Watcher {
         for watch in self
             .links
             .iter_mut()
-            .filter(|watch| watch.pending.is_none())
+            .filter(|watch| watch.pending.is_none() && !watch.stopped)
         {
             let step = watch.poll(fetch, wall).await;
-            if let Some(reset_at) = record(step, &watch.link, &mut lines, &mut stopped) {
+            if let Some(reset_at) = record(step, watch, &mut lines, &mut stopped) {
                 rate_limited = Some(reset_at);
                 break;
             }
@@ -836,7 +1018,7 @@ impl Watcher {
             for watch in self
                 .links
                 .iter_mut()
-                .filter(|watch| watch.pending.is_some())
+                .filter(|watch| watch.pending.is_some() && !watch.stopped)
             {
                 // Only THIS link waits, and only for what is left of its own
                 // deadline: a stalled add falls back to the watcher's own
@@ -853,7 +1035,7 @@ impl Watcher {
                     }
                 }
                 let step = watch.poll(fetch, wall).await;
-                if let Some(reset_at) = record(step, &watch.link, &mut lines, &mut stopped) {
+                if let Some(reset_at) = record(step, watch, &mut lines, &mut stopped) {
                     rate_limited = Some(reset_at);
                     break;
                 }
@@ -917,10 +1099,18 @@ impl Watcher {
                 // rather than compared (unlink → close → re-add must not
                 // report a close that never happened while linked).
                 Some(watch) if !link_status::unlinked(&self.session, key) => watch,
-                _ => {
+                replaced => {
                     // The new watch consumes the lifetime token: from here on
-                    // its baseline describes the link that is linked NOW.
+                    // its baseline describes the link that is linked NOW. A
+                    // stop belongs to the lifetime it described, so a REBUILT
+                    // watch (unlink → re-add) takes that lifetime's reason with
+                    // it: the new one gets its own count. A brand-new watch
+                    // clears nothing, because a stop another session left is
+                    // that session's to consume.
                     link_status::consume_unlink(&self.session, key);
+                    if replaced.is_some() {
+                        forget_stop(key);
+                    }
                     let pending = (!initial)
                         .then(|| link_status::claim_add(&self.session, link))
                         .flatten();
@@ -935,27 +1125,59 @@ impl Watcher {
 /// Fold one watch's step into the poll's outputs: the lines to render, the
 /// keys whose watch just finished, and — as `Some(reset_at)` — the rate limit
 /// that pauses the whole watcher.
+///
+/// It also owns the one counter that has to survive a failed poll: consecutive
+/// DETERMINISTIC incompleteness. A successful observation of any kind resets
+/// it; a `Failed`/`RateLimited` read neither adds to it nor clears it.
 fn record(
     step: Step,
-    link: &Target,
+    watch: &mut LinkWatch,
     lines: &mut Vec<String>,
     stopped: &mut Vec<String>,
 ) -> Option<Option<i64>> {
+    // Whatever this step is, it spends the retry a manual refresh asked for.
+    let retry = std::mem::take(&mut watch.resumed);
     match step {
-        Step::Idle | Step::Failed => None,
+        Step::Incomplete(reason) => {
+            watch.incomplete += 1;
+            if !retry && watch.incomplete < INCOMPLETE_LIMIT {
+                return None;
+            }
+            // One notice, then the link is never polled again: a read that can
+            // never be whole must not leave the link permanently blind and
+            // silently healthy.
+            watch.stopped = true;
+            stop(watch.link.key(), reason);
+            if !retry {
+                lines.push(format!(
+                    "无法完整读取 {}（{}），已停止监视该链接。",
+                    label(&watch.link),
+                    reason.reason()
+                ));
+            }
+            None
+        }
+        Step::Idle => {
+            watch.incomplete = 0;
+            None
+        }
         Step::Emit(mut emitted) => {
+            watch.incomplete = 0;
             lines.append(&mut emitted);
             None
         }
         Step::EmitStop(mut emitted) => {
+            watch.incomplete = 0;
             lines.append(&mut emitted);
-            stopped.push(link.key().to_owned());
+            stopped.push(watch.link.key().to_owned());
             None
         }
         Step::Stop => {
-            stopped.push(link.key().to_owned());
+            watch.incomplete = 0;
+            stopped.push(watch.link.key().to_owned());
             None
         }
+        Step::Failed => None,
         Step::RateLimited { reset_at } => Some(reset_at),
     }
 }
@@ -1194,26 +1416,34 @@ fn field(item: &Value, name: &str) -> Option<String> {
 /// behind a cursor that can never re-read it, and an id of `0` would bypass
 /// dedupe and be announced forever. Such a page fails the whole staged read
 /// instead — the same path as an incomplete page — and the next poll retries.
+///
+/// Every one of those is DETERMINISTIC: the same payload answers the same way
+/// on every poll, so it is reported as incompleteness (and eventually stops
+/// the watch with a stated reason) rather than as a failure that would retry
+/// silently forever.
 fn parse_notes(value: &Value) -> Result<Vec<Note>, Step> {
     let mut notes = Vec::new();
-    for item in value.as_array().ok_or(Step::Failed)? {
+    for item in value
+        .as_array()
+        .ok_or(Step::Incomplete(Unwhole::Malformed))?
+    {
         let id = item
             .get("id")
             .and_then(Value::as_i64)
             .filter(|id| *id > 0)
-            .ok_or(Step::Failed)?;
+            .ok_or(Step::Incomplete(Unwhole::Malformed))?;
         let raw = item
             .get("created_at")
             .or_else(|| item.get("submitted_at"))
             .and_then(Value::as_str)
-            .ok_or(Step::Failed)?;
+            .ok_or(Step::Incomplete(Unwhole::Malformed))?;
         let at = DateTime::parse_from_rfc3339(raw)
-            .map_err(|_| Step::Failed)?
+            .map_err(|_| Step::Incomplete(Unwhole::Malformed))?
             .with_timezone(&Utc);
         let body = match item.get("body") {
             None => String::new(),
             Some(Value::String(body)) => body.clone(),
-            Some(_) => return Err(Step::Failed),
+            Some(_) => return Err(Step::Incomplete(Unwhole::Malformed)),
         };
         notes.push(Note {
             id,
@@ -4016,6 +4246,411 @@ mod tests {
                 .await,
             None,
             "the failure is not reported twice"
+        );
+    }
+
+    /// A `rel="next"` that points at ITSELF: this list can never be walked to
+    /// its end, so every poll hits [`MAX_PAGES`] and no observation can ever
+    /// be whole — the permanent version of an incomplete read.
+    fn never_ends(fake: &FakeGh, base: &str) {
+        fake.link(base, base);
+    }
+
+    /// The defect: a list that can never be read completely used to make every
+    /// poll "incomplete" — nothing committed, nothing fired, forever. The link
+    /// looked healthy and was permanently blind. Three consecutive
+    /// deterministic incompleteness observations now emit exactly ONE notice
+    /// that names the link, the REAL reason and the stop, and the link is never
+    /// asked of `gh` again.
+    #[tokio::test]
+    async fn a_link_that_can_never_be_read_whole_stops_with_one_notice() {
+        let fake = FakeGh::default();
+        seed_pr(&fake, "acme/capped", 7, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("capped");
+        let link = link_in("acme/capped", true, 7);
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None,
+            "the baseline is silent"
+        );
+
+        // Every page of the reviews list advertises ITSELF as the next one.
+        let list = "repos/acme/capped/pulls/7/reviews?per_page=100";
+        fake.set(list, "reviews-v2", reviews(&[]));
+        never_ends(&fake, list);
+
+        // Two incomplete reads are still silent re-reads, not news.
+        for tick in 1..=2 {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        Instant::now(),
+                        at(tick)
+                    )
+                    .await,
+                None,
+                "incomplete read {tick} commits and fires nothing"
+            );
+        }
+        assert!(
+            crate::ref_watch::unreadable(&link.url).is_none(),
+            "two incomplete reads are not a stop yet"
+        );
+
+        // The THIRD is exactly one notice: header, link, reason, and stop.
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(3))
+            .await
+            .expect("three consecutive incomplete reads are one notice");
+        assert!(message.starts_with(HEADER), "{message}");
+        assert_eq!(message.matches(HEADER).count(), 1, "{message}");
+        assert!(
+            message.starts_with(&format!(
+                "{HEADER} 无法完整读取 PR acme/capped#7（列表超过可读取上限），已停止监视该链接。"
+            )),
+            "{message}"
+        );
+        assert!(message.contains("已停止监视该链接"), "{message}");
+        assert!(message.ends_with(DISCLAIMER), "{message}");
+
+        // And the link is NEVER polled again: not one more `gh` request.
+        let after_notice = fake.requests().len();
+        for tick in 4..=8 {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        Instant::now(),
+                        at(tick)
+                    )
+                    .await,
+                None,
+                "a stopped link never fires again"
+            );
+        }
+        assert_eq!(
+            fake.requests().len(),
+            after_notice,
+            "a stopped link is never asked of `gh` again this process"
+        );
+
+        // The chip has to say WHY. `unknown` alone would look merely
+        // unobserved, which is the silent capability loss this fixes.
+        assert_eq!(
+            crate::ref_watch::unreadable(&link.url),
+            Some("无法完整读取：列表超过可读取上限（已停止监视）")
+        );
+        let status = crate::link_status::status(
+            crate::link_status::cache(),
+            &link,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert_eq!(status.state, crate::link_status::UNKNOWN);
+        assert_eq!(
+            status.detail,
+            "无法完整读取：列表超过可读取上限（已停止监视）"
+        );
+        assert_ne!(status.detail, "UNKNOWN", "not the merely-unobserved word");
+    }
+
+    /// A successful observation of ANY kind resets the count: a one-off cap hit
+    /// followed by a good read must never fire.
+    #[tokio::test]
+    async fn a_good_read_resets_the_incomplete_count() {
+        let fake = FakeGh::default();
+        seed_pr(&fake, "acme/reset", 5, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("reset");
+        let link = link_in("acme/reset", true, 5);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        let list = "repos/acme/reset/pulls/5/reviews?per_page=100";
+        fake.set(list, "reviews-v2", reviews(&[]));
+        never_ends(&fake, list);
+        for tick in 1..=2 {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        Instant::now(),
+                        at(tick)
+                    )
+                    .await,
+                None
+            );
+        }
+
+        // The list is walkable again: a good read of any kind resets the count.
+        fake.links.lock().unwrap().clear();
+        fake.set(list, "reviews-v3", reviews(&[]));
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(3))
+                .await,
+            None,
+            "a good read is silent"
+        );
+        assert_eq!(watcher.links[0].incomplete, 0, "the count started over");
+
+        // Two MORE incomplete reads must stay below the threshold: had the
+        // count survived the good read, the second one would be the third.
+        never_ends(&fake, list);
+        for tick in 4..=5 {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        Instant::now(),
+                        at(tick)
+                    )
+                    .await,
+                None,
+                "poll {tick} is below the threshold"
+            );
+        }
+        assert!(
+            crate::ref_watch::unreadable(&link.url).is_none(),
+            "no stop, and no notice, after a good read"
+        );
+    }
+
+    /// A `5xx` (and by the same rule a timeout or a `429`) is NOT
+    /// deterministic incompleteness: it must never count toward the stop, so a
+    /// link that fails three times and then answers is still watched.
+    #[tokio::test]
+    async fn failed_reads_never_count_toward_the_stop() {
+        let fake = FakeGh::default();
+        seed_pr(&fake, "acme/flaky", 9, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("flaky");
+        let link = link_in("acme/flaky", true, 9);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        *fake.broken.lock().unwrap() = Some("repos/acme/flaky/pulls/9".into());
+        let before = fake.requests().len();
+        for tick in 1..=3 {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        Instant::now(),
+                        at(tick)
+                    )
+                    .await,
+                None,
+                "a 5xx is not a notice"
+            );
+        }
+        assert!(
+            fake.requests().len() > before,
+            "the link was really retried"
+        );
+        assert_eq!(watcher.links[0].incomplete, 0, "failures are not counted");
+        assert!(
+            crate::ref_watch::unreadable(&link.url).is_none(),
+            "a failing link is still watched"
+        );
+
+        // Still polled: the next read answers, and its transition is news.
+        *fake.broken.lock().unwrap() = None;
+        fake.set(
+            "repos/acme/flaky/commits/abc123/check-runs",
+            "checks-red",
+            checks(&[("build", "FAILURE"), ("test", "SUCCESS")]),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(4))
+            .await
+            .expect("three 5xx do not stop a watched link");
+        assert!(
+            message.contains("PR acme/flaky#9 检查失败：build（1 项）"),
+            "{message}"
+        );
+    }
+
+    /// A record that cannot be PARSED is deterministic too: it reaches the same
+    /// single notice, stating the malformed reason instead of the cap.
+    #[tokio::test]
+    async fn a_malformed_record_stops_with_the_same_single_notice() {
+        let fake = FakeGh::default();
+        seed_pr(&fake, "acme/malformed", 3, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("malformed");
+        let link = link_in("acme/malformed", true, 3);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        // A review whose id is not a number: the page can never be read, and
+        // the payload is the same on every poll.
+        fake.set(
+            "repos/acme/malformed/pulls/3/reviews",
+            "reviews-bad",
+            json!([{
+                "id": "not-a-number",
+                "user": {"login": "alice"},
+                "state": "APPROVED",
+                "submitted_at": "2023-11-14T22:13:21Z",
+                "body": "",
+            }]),
+        );
+        for tick in 1..=2 {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        Instant::now(),
+                        at(tick)
+                    )
+                    .await,
+                None
+            );
+        }
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(3))
+            .await
+            .expect("a permanently malformed payload is one notice");
+        assert!(
+            message.contains(
+                "无法完整读取 PR acme/malformed#3（返回的记录无法解析），已停止监视该链接。"
+            ),
+            "{message}"
+        );
+        assert!(message.ends_with(DISCLAIMER), "{message}");
+
+        let after_notice = fake.requests().len();
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(4))
+                .await,
+            None
+        );
+        assert_eq!(fake.requests().len(), after_notice, "stopped for good");
+    }
+
+    /// A manual refresh is the ONE retry a stopped link gets: it clears the
+    /// stop and the chip's reason, re-reads the link once, and a still
+    /// incomplete answer puts it back into the stopped state with the count at
+    /// one — never a second notice.
+    #[tokio::test]
+    async fn a_manual_refresh_retries_a_stopped_link_exactly_once() {
+        let fake = FakeGh::default();
+        seed_pr(&fake, "acme/retry", 11, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("retry");
+        let link = link_in("acme/retry", true, 11);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        let list = "repos/acme/retry/pulls/11/reviews?per_page=100";
+        fake.set(list, "reviews-v2", reviews(&[]));
+        never_ends(&fake, list);
+        for tick in 1..=3 {
+            let _ = watcher
+                .poll(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    Instant::now(),
+                    at(tick),
+                )
+                .await;
+        }
+        assert!(
+            crate::ref_watch::unreadable(&link.url).is_some(),
+            "the link is stopped"
+        );
+        let stopped_at = fake.requests().len();
+
+        // The per-link retry. `link_status::refresh` leaves exactly this
+        // request for the watching session.
+        crate::ref_watch::resume(link.key());
+        assert_eq!(
+            crate::ref_watch::unreadable(&link.url),
+            None,
+            "the retry clears the chip's reason"
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(4))
+                .await,
+            None,
+            "the retry is one more read, not a notice"
+        );
+        assert!(
+            fake.requests().len() > stopped_at,
+            "the retry really re-read the link"
+        );
+        assert_eq!(
+            watcher.links[0].incomplete, 1,
+            "still incomplete: the count resumes at one, it does not fire"
+        );
+        assert!(
+            crate::ref_watch::unreadable(&link.url).is_some(),
+            "still incomplete: the link is stopped again"
+        );
+
+        // Stopped again means no further requests, and no second notice.
+        let after_retry = fake.requests().len();
+        for tick in 5..=7 {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        Instant::now(),
+                        at(tick)
+                    )
+                    .await,
+                None
+            );
+        }
+        assert_eq!(
+            fake.requests().len(),
+            after_retry,
+            "a retry that failed does not restart normal polling"
+        );
+
+        // A second retry is allowed and is equally silent: the count is never
+        // allowed to accumulate into a notice the user did not ask for.
+        crate::ref_watch::resume(link.key());
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(8))
+                .await,
+            None,
+            "a second retry never fires a second notice"
         );
     }
 }
