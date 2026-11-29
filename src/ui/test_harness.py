@@ -947,16 +947,18 @@ async function main(){
       const anchors=[...pop.querySelectorAll("a")];
       const anchorFor=(href)=>anchors.find(a=>a.getAttribute("href")===href);
       const prAnchor=anchorFor(prUrl);
-      focusedChk("popover contains PR anchor", !!prAnchor);
-      focusedChk("PR anchor opens a new tab",
-        prAnchor && prAnchor.getAttribute("target")==="_blank"
-        && String(prAnchor.getAttribute("rel")||"").includes("noopener"));
-      focusedChk("checks/actions anchor",
-        !!anchorFor("https://github.com/acme/widget/actions"));
-      focusedChk("head commit anchor",
-        !!anchorFor("https://github.com/acme/widget/commit/255e5c0deadbeefcafe"));
-      focusedChk("review anchor",
-        !!anchorFor(prUrl+"/files"));
+      // 浮层底部只留一个链接：就是这条链接本身（checks/commit/review 已删）。
+      focusedChk("the popover offers exactly one link — the link itself",
+        anchors.length===1 && !!prAnchor, "n="+anchors.length);
+      focusedChk("that link reads 打开 #<num> and opens a new tab",
+        prAnchor && prAnchor.textContent==="打开 #27"
+        && prAnchor.getAttribute("target")==="_blank"
+        && String(prAnchor.getAttribute("rel")||"").includes("noopener"),
+        prAnchor && prAnchor.textContent);
+      focusedChk("no derived checks/commit/review destinations",
+        !anchorFor("https://github.com/acme/widget/actions")
+        && !anchorFor("https://github.com/acme/widget/commit/255e5c0deadbeefcafe")
+        && !anchorFor(prUrl+"/files"));
       focusedChk("title + state line are plain text",
         pop.textContent.includes("One identity for a link")
         && pop.textContent.includes("READY · merge clean · review approved · checks 2✓ · head 255e5c0"));
@@ -975,7 +977,8 @@ async function main(){
       focusedChk("unknown opens popover", unknownPop.hidden===false);
       focusedChk("unknown shows just the link",
         unknownPop.querySelectorAll("a").length===1
-        && unknownPop.querySelectorAll("a")[0].getAttribute("href")===unknownUrl);
+        && unknownPop.querySelectorAll("a")[0].getAttribute("href")===unknownUrl
+        && unknownPop.querySelectorAll("a")[0].textContent==="打开 #28");
       let retry=unknownPop.querySelector(".chat-ref-popover-action");
       focusedChk("unknown offers 重试", !!retry && retry.textContent==="重试");
 
@@ -992,6 +995,7 @@ async function main(){
       focusedChk("plain link popover is just the link",
         plainPop.querySelectorAll("a").length===1
         && plainPop.querySelectorAll("a")[0].getAttribute("href")===plainUrl
+        && plainPop.querySelectorAll("a")[0].textContent==="打开链接"
         && !plainPop.querySelector(".chat-ref-popover-action"));
       // 未解决评论只在真读到且 > 0 时出现：查过失败的、从未查过的、普通链接
       // 都不画徽章（0 也不画），读不到绝不冒充 0。
@@ -1069,21 +1073,32 @@ async function main(){
             chipFor(neverUrl).querySelector(".chat-ref-dot").className==="chat-ref-dot unknown");
           globalThis.fetch=originalFetch;
           try {
-            // 内联详情表已删除：每条链接的整串 detail 落在它自己的 chip 浮层里，
-            // 头部不再插入任何逐行详情。
+            // 内联详情表已删除；浮层里的各行互不重叠 —— `detail` 是
+            // `state_line + " · " + title` 拼出来的展示文本，绝不能把它再整串
+            // 印一遍（那会让状态行和标题各出现两次）。
             state.sessionRefs.editorOpen=false;
             renderChatRefs();
-            const dChip=chipFor(prUrl);
-            const dPop=dChip.querySelector(".chat-ref-popover");
-            const dRow=dPop.querySelector(".chat-ref-popover-detail");
+            const dPop=chipFor(prUrl).querySelector(".chat-ref-popover");
+            const countOf=(hay,needle)=>hay.split(needle).length-1;
+            const dText=dPop.textContent;
             focusedChk("no inline detail table in the header",
               !host.querySelector(".chat-ref-details") && !host.querySelector(".chat-ref-detail"));
-            focusedChk("the full per-link detail moved into the chip popover",
-              !!dRow && dRow.textContent===ready.detail
-              && dRow.classList.contains("chat-ref-popover-detail"));
+            focusedChk("the status line appears exactly once in the popover",
+              countOf(dText, ready.state_line)===1, "n="+countOf(dText, ready.state_line));
+            focusedChk("the title appears exactly once in the popover",
+              countOf(dText, ready.title)===1, "n="+countOf(dText, ready.title));
+            // 没有 state_line 时回退到 detail：仍只有一行状态。
+            const fallbackUrl="https://github.com/acme/widget/pull/77";
+            const fallback={state:"ready", detail:"FALLBACK · only the detail string", title:"Fallback title"};
+            const fbChip=buildChatRefChip(
+              {kind:"pr", url:fallbackUrl, label:"acme/widget#77", short:"#77"},
+              {statuses:{[fallbackUrl]:fallback}, retrying:""});
+            const fbText=fbChip.querySelector(".chat-ref-popover").textContent;
+            focusedChk("a status without state_line still prints one status row",
+              countOf(fbText, fallback.detail)===1 && countOf(fbText, fallback.title)===1,
+              "detail="+countOf(fbText, fallback.detail)+" title="+countOf(fbText, fallback.title));
           } catch (e) {
-            focusedChk("the full per-link detail moved into the chip popover", false,
-              String(e && e.stack || e));
+            focusedChk("the popover prints each row once", false, String(e && e.stack || e));
           }
           try {
             /* ---- 一行定高、横向滚动的 chips 条 ----------------------------
@@ -1102,16 +1117,16 @@ async function main(){
               && stripAfter.querySelectorAll(".chat-ref-chip").length === 4
               && wrapAfter.querySelectorAll(".chat-ref-chip").length === 4
               && host.querySelectorAll(".chat-ref-scroll").length === 1);
-            const rowAfter = host.querySelector(".chat-ref-row");
             const actionsAfter = host.querySelector(".chat-ref-actions");
-            focusedChk("the actions are pinned outside the scroll strip, in the same row",
-              !!rowAfter && !!actionsAfter
+            focusedChk("the actions are pinned on their own row, outside the scroll strip",
+              !!actionsAfter
               && !stripAfter.querySelector(".chat-ref-add")
               && !stripAfter.querySelector(".chat-ref-refresh")
               && host.querySelector(".chat-ref-add").parentNode === actionsAfter
               && host.querySelector(".chat-ref-refresh").parentNode === actionsAfter
-              && actionsAfter.parentNode === rowAfter
-              && rowAfter.children.length === 2);
+              && actionsAfter.parentNode === host
+              && host.children.length === 2
+              && host.children[0]._classes.has("chat-ref-scroll-wrap"));
             focusedChk("the strip is a keyboard-reachable, named scroll region",
               stripAfter.getAttribute("tabindex") === "0"
               && stripAfter.getAttribute("role") === "group"
@@ -1137,11 +1152,11 @@ async function main(){
               host.querySelectorAll(".chat-ref-scroll").length === 1
               && strip16.children.length === 16
               && host.querySelectorAll(".chat-ref-chip").length === 16);
-            focusedChk("16 links add no per-link element to the header row",
-              host.children.length === 1
-              && host.children[0]._classes.has("chat-ref-row")
-              && host.querySelector(".chat-ref-row").children.length === 2
-              && host.querySelectorAll(".chat-ref-row").length === 1);
+            focusedChk("16 links add no per-link element to the two-row block",
+              host.children.length === 2
+              && host.children[0]._classes.has("chat-ref-scroll-wrap")
+              && host.children[1]._classes.has("chat-ref-actions")
+              && host.querySelector(".chat-ref-actions").children.length === 2);
 
             // 编辑器是浮层（fixed），不再往头部插内联元素。
             state.sessionRefs.refs = keepRefs;
@@ -10421,9 +10436,14 @@ _refs_pop_css = _rule('.chat-ref-popover')
 _refs_float_css = _rule('.chat-ref-popover, .chat-ref-float')
 _refs_pop_css = _rule('.chat-ref-popover')
 _refs_strip_css_ok = bool(
-    # 三层各自单一职责：列宿主 / 那一行（滚动区 + 按钮，永不换行）/ 滚动区。
+    # 固定两行（任何宽度都不分叉）：宿主列 = 滚动区满宽 + 按钮组右对齐。
     _refs_host and 'flex-direction: column' in _refs_host
-    and 'flex-wrap' not in _rule('.chat-ref-row')           # 这一行绝不换行
+    and 'flex: 0 0 100%' in _refs_host                      # 整行宽度，与 chips 数量无关
+    and 'max-width: 46vw' not in _refs_host                 # 旧的单行上限已删除
+    and 'align-items: stretch' in _refs_host
+    and '.chat-ref-row' not in _usage_css                   # 旧的「一行」包装已删除
+    and '.chat-head { gap: 6px; }' in _usage_css            # 移动端覆盖已删（不再分叉）
+    and 'flex-wrap: wrap' in _rule('.chat-head')            # 链接块永远独占整行
     and _refs_strip and 'flex-wrap: nowrap' in _refs_strip  # chips 永不换行
     and 'height: 22px' in _refs_strip                       # 定高：不随链接数变化
     and 'overflow-x: auto' in _refs_strip
@@ -10443,13 +10463,24 @@ _refs_strip_css_ok = bool(
     and 'chat-ref-scroll-wrap' in js
     # 控件组固定在滚动区之外、永不收缩，组内图标按钮统一 22px 正方形
     and 'flex: none' in _rule('.chat-ref-actions')
+    and 'align-self: flex-end' in _rule('.chat-ref-actions')   # 第二行右对齐
     and 'flex: none' in _rule('.chat-ref-actions > button')
     and 'height: 20px' in _rule('.chat-ref-actions > button')   # 组内按钮同高
     and 'width: 22px' in _rule('.chat-ref-actions > button:not(.chat-ref-add)')
-    # 窄屏头部会换行：链接条占一个与链接数无关的槽位（46vw 起步 + 余量）。
-    and '.chat-refs { flex: 1 1 46vw; max-width: 100%; }' in _usage_css)
+    )
+# 链接块必须排在头部最后：它自带两行（chips 满宽 + 按钮组），放在中间会把
+# 它之后的状态/用量/压缩挤成第三行（实测头部多 33px）。
+_head_block = re.search(r'<div class="chat-head">(.*?)\n  </div>', _html, re.S)
+_head_block_html = _head_block.group(1) if _head_block else ''
+_refs_last_ok = bool(
+    _head_block_html and 'id="chatRefs"' in _head_block_html
+    and _head_block_html.rindex('id="chatRefs"') > max(
+        _head_block_html.rindex('id="compactBtn"'), _head_block_html.rindex('id="usageInfo"'),
+        _head_block_html.rindex('id="chatStatus"'), _head_block_html.rindex('id="chatSessionId"')))
+print(("PASS" if _refs_last_ok else "FAIL") + " refs block is the last child of .chat-head")
+_refs_strip_css_ok = _refs_strip_css_ok and _refs_last_ok
 print(("PASS" if _refs_strip_css_ok else "FAIL")
-      + " refs strip: one nowrap fixed-height scroll row, pinned actions, fixed popover")
+      + " refs strip: full-width scroller row + pinned action row, fixed floats")
 if not (_usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok
         and _refs_strip_css_ok):
     sys.exit(1)

@@ -1292,6 +1292,14 @@ function bindChatRefWindowListeners() {
   // 和按钮组内部的按下不算「外面」，这样在条带里拖拽/点按钮不会误关。
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
     document.addEventListener("pointerdown", (ev) => {
+      // 触屏没有 hover/focusout：点到浮层和它那颗 chip 之外就收起详情浮层。
+      const openPop = activeChatRefPopover;
+      const popTarget = ev && ev.target;
+      if (openPop && popTarget && typeof popTarget.closest === "function"
+        && !openPop.root.contains(popTarget)
+        && !(openPop.chip && openPop.chip.contains(popTarget))) {
+        closeChatRefPopover();
+      }
       if (!activeChatRefEditor) return;
       const target = ev && ev.target;
       if (!target || typeof target.closest !== "function") return;
@@ -1305,57 +1313,11 @@ function bindChatRefWindowListeners() {
 
 /* Only GitHub PR/issue URLs may derive extra pages. Anything else is
    returned as null, and the popover stays "just the link". */
-function chatRefGithub(url) {
-  // A regexp (not `new URL`) keeps this usable in the gjs harness too; the
-  // stored identity is already a normalised absolute GitHub URL.
-  const match = /^https?:\/\/(?:www\.)?github\.com\/([^/?#]+)\/([^/?#]+)\/(pulls?|issues?)\/(\d+)(?:[/?#].*)?$/i
-    .exec(String(url || ""));
-  if (!match) return null;
-  const owner = match[1];
-  const repo = match[2];
-  const action = match[3].toLowerCase();
-  const number = match[4];
-  const pr = action === "pull" || action === "pulls";
-  return { owner, repo, number, pr, base: "https://github.com/" + owner + "/" + repo };
-}
-
-function chatRefShortSha(sha) {
-  const text = String(sha || "").trim();
-  return text ? text.slice(0, 7) : "";
-}
-
-/* The clickable destinations.
-   - known PR: PR, checks/actions, head commit (when the SHA is known),
-     review (files changed);
-   - known issue: just the issue;
-   - unknown / never observed: just the link;
-   - plain link: just the link. */
-function chatRefPopoverAnchors(ref, status) {
-  const anchors = [];
-  const push = (href, text) => {
-    const a = el("a", "chat-ref-popover-link", text);
-    a.setAttribute("href", href);
-    a.setAttribute("target", "_blank");
-    a.setAttribute("rel", "noopener noreferrer");
-    anchors.push(a);
-  };
-  const known = !!(status && status.state && status.state !== "unknown");
-  if (known) {
-    push(ref.url, ref.kind === "issue" ? "打开 Issue" : (ref.kind === "pr" ? "打开 PR" : "打开链接"));
-    if (ref.kind === "pr") {
-      const gh = chatRefGithub(ref.url);
-      if (gh) {
-        push(gh.base + "/actions", "Checks");
-        if (status.head) {
-          push(gh.base + "/commit/" + encodeURIComponent(status.head), "Head " + chatRefShortSha(status.head));
-        }
-        push(String(ref.url).replace(/\/+$/, "") + "/files", "Review");
-      }
-    }
-  } else {
-    push(ref.url, ref.label || ref.url);
-  }
-  return anchors;
+/* The ONE destination the popover offers: the link itself. 检查 / commit /
+   review 那三个派生页面按主子的要求删掉了（太多），要跳转就跳这条链接本身。 */
+function chatRefOpenText(ref) {
+  if (ref.kind === "link") return "打开链接";
+  return "打开 " + (ref.short || ref.label || ref.url);
 }
 
 function appendChatRefPopoverContent(popover, ref, status, st) {
@@ -1377,14 +1339,13 @@ function appendChatRefPopoverContent(popover, ref, status, st) {
     if (unresolved) {
       popover.append(el("span", "chat-ref-popover-state", "未解决评论 " + unresolved));
     }
-    // 逐行详情（整串 detail）曾内联在头部的详情表里；头部现在只有标题行 +
-    // chips + 按钮，所以每条链接的完整详情落在它自己的浮层里。
-    if (status.detail && status.detail !== line) {
-      popover.append(el("span", "chat-ref-popover-detail", status.detail));
-    }
   }
   const links = el("span", "chat-ref-popover-links");
-  links.append(...chatRefPopoverAnchors(ref, status));
+  const open = el("a", "chat-ref-popover-link", chatRefOpenText(ref));
+  open.setAttribute("href", ref.url);
+  open.setAttribute("target", "_blank");
+  open.setAttribute("rel", "noopener noreferrer");
+  links.append(open);
   // Manual observation is offered only for a PR/issue link: a plain link has
   // no status to query. "重试" means a failed lookup; "查询状态" means this
   // process never looked at it.
@@ -1404,6 +1365,19 @@ function appendChatRefPopoverContent(popover, ref, status, st) {
     }
   }
   popover.append(links);
+}
+
+/* 触屏没有 hover：手机上点 chip 的**任何位置**（数字徽章、标签、边框内空白）
+   都只打开详情浮层，不导航 —— 打开 PR 只能走浮层里的那个链接，或者长按/右键
+   菜单。桌面保持原样：点标签直接打开，hover 出浮层。
+   opener 按 chip 元素记在 WeakMap 里（随元素回收，不额外持有 DOM）。 */
+const chatRefPopoverOpeners = new WeakMap();
+
+function chatRefIsTouch(ev) {
+  if (ev && typeof ev.pointerType === "string" && ev.pointerType === "touch") return true;
+  if (ev && typeof ev.pointerType === "string" && ev.pointerType !== "") return false;
+  return typeof window !== "undefined" && typeof window.matchMedia === "function"
+    && window.matchMedia("(pointer: coarse)").matches;
 }
 
 function makeChatRefPopover(chip, ref) {
@@ -1426,6 +1400,7 @@ function makeChatRefPopover(chip, ref) {
     // 每次打开（含从另一颗 chip 移过来）都重新按当前视口位置锚定。
     positionChatRefFloat(chip, popover);
   };
+  chatRefPopoverOpeners.set(chip, show);
   const defer = () => {
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
@@ -1439,7 +1414,12 @@ function makeChatRefPopover(chip, ref) {
     }
   };
   chip.addEventListener("mouseenter", show);
-  chip.addEventListener("mouseleave", defer);
+  // 触屏上 Chromium 会在 tap 结束后补发合成的 mouseleave —— 那会把刚打开的
+  // 浮层在 200ms 后关掉。粗指针设备上浮层只由「点到别处」或 Esc 关闭。
+  chip.addEventListener("mouseleave", (ev) => {
+    if (chatRefIsTouch(ev)) return;
+    defer();
+  });
   // The popover is a descendant, so the chip's own mouseleave does not fire
   // when the pointer travels into it; this cancels the grace if it does.
   popover.addEventListener("mouseenter", show);
@@ -1509,6 +1489,18 @@ function buildChatRefChip(ref, st) {
   const popover = makeChatRefPopover(chip, ref);
   appendChatRefPopoverContent(popover, ref, status, st);
   chip.append(popover);
+  // 触屏：点 chip 的任何位置都只开详情浮层（不再直接导航）。`×` 自己
+  // stopPropagation，仍是显式的「移除」。
+  chip.addEventListener("click", (ev) => {
+    if (!chatRefIsTouch(ev)) return;
+    // 浮层里的链接（`打开 #27`）是显式导航：不拦，也不能重新打开浮层。
+    const target = ev && ev.target;
+    if (target && typeof target.closest === "function" && target.closest(".chat-ref-popover")) return;
+    if (ev.preventDefault) ev.preventDefault();
+    if (ev.stopPropagation) ev.stopPropagation();
+    const open = chatRefPopoverOpeners.get(chip);
+    if (open) open();
+  });
   const remove = el("button", "chat-ref-remove", "×");
   remove.type = "button";
   remove.title = "移除链接 " + (ref.label || ref.url);
@@ -1542,11 +1534,11 @@ function renderChatRefs() {
     return;
   }
   host.hidden = false;
-  // chips 只住在这一条横向滚动区里：一行定高、不换行、不压缩。外层 row 是
-  // 「那一行」——滚动区 + 两个按钮，按钮在滚动区之外，chips 滚走时钉在原处；
-  // wrap 只是边缘渐隐提示的定位锚点。编辑器和详情行不进这一行（也不进滚动
-  // 区），否则会被横向裁切、跟着 chips 一起滚。
-  const row = el("span", "chat-ref-row");
+  // 固定两行，宽度再窄也不会把按钮塞到 chips 那一行：
+  //   行 1 = `.chat-ref-scroll-wrap > .chat-ref-scroll`（只装 chips，满宽、横向滚动）
+  //   行 2 = `.chat-ref-actions`（`+ 链接` / `↻`，右对齐，不随 chips 滚动）
+  // wrap 同时是边缘渐隐提示的定位锚点（渐隐只属于滚动区那一行）。编辑器和
+  // 详情浮层都不在这两行里，否则会被横向裁切、跟着 chips 一起滚。
   const wrap = el("span", "chat-ref-scroll-wrap");
   const strip = el("span", "chat-ref-scroll");
   strip.setAttribute("tabindex", "0");   // 键盘可达：Tab 进来后方向键横向滚动
@@ -1559,8 +1551,7 @@ function renderChatRefs() {
   });
   for (const ref of st.refs) strip.append(buildChatRefChip(ref, st));
   wrap.append(strip);
-  row.append(wrap);
-  host.append(row);
+  host.append(wrap);
   if (prevLeft) strip.scrollLeft = prevLeft;
   // `+ 链接` 是开关：打开时文字变「关闭」，编辑器本身是一个锚在这个按钮上的
   // 浮层（头部里不再插入任何内联元素）。
@@ -1581,7 +1572,7 @@ function renderChatRefs() {
   });
   const actions = el("span", "chat-ref-actions");
   actions.append(add);
-  row.append(actions);
+  host.append(actions);
   const refresh = el("button", "chat-ref-refresh", st.refreshing ? "刷新中…" : "↻");
   refresh.type = "button";
   refresh.title = "刷新全部链接状态";
