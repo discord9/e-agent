@@ -82,14 +82,21 @@ CREATE TABLE IF NOT EXISTS running_tasks (
 /// makes a repeated add a rewrite and a removal exact. This is a separate row
 /// table on purpose: links are not session metadata, so writes never touch
 /// the `sessions` snapshot log.
+///
+/// The column is `ref_url`, NOT `url`: `url` is a reserved keyword in
+/// GreptimeDB 1.2 and the SQL parser rejects an unquoted `url` identifier
+/// BEFORE `IF NOT EXISTS` is evaluated, so a `url` column made every connect
+/// fail (`cannot create session_refs table`). Renaming removes the landmine;
+/// quoting it would only hide it. Only the SQL column name changed — the Rust
+/// API still returns `(kind, url)`.
 const CREATE_TABLE_SESSION_REFS: &str = r#"
 CREATE TABLE IF NOT EXISTS session_refs (
     workspace_id STRING NOT NULL,
     session_id STRING NOT NULL,
-    url STRING NOT NULL,
+    ref_url STRING NOT NULL,
     kind STRING NOT NULL,
     created_at_us TIMESTAMP(9) NOT NULL TIME INDEX,
-    PRIMARY KEY (workspace_id, session_id, url)
+    PRIMARY KEY (workspace_id, session_id, ref_url)
 ) WITH (
     sst_format = 'flat',
 )
@@ -3065,10 +3072,10 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
         let rows = self
             .client
             .query(
-                "SELECT kind, url FROM session_refs \
+                "SELECT kind, ref_url FROM session_refs \
                  WHERE workspace_id = $1 AND session_id = $2 \
-                 GROUP BY kind, url \
-                 ORDER BY url",
+                 GROUP BY kind, ref_url \
+                 ORDER BY ref_url",
                 &[&self.workspace_id, &session_id],
             )
             .await
@@ -3087,7 +3094,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
         self.client
             .execute(
                 "INSERT INTO session_refs \
-                 (workspace_id, session_id, url, kind, created_at_us) \
+                 (workspace_id, session_id, ref_url, kind, created_at_us) \
                  VALUES ($1, $2, $3, $4, $5)",
                 &[&self.workspace_id, &session_id, &url, &kind, &created_at],
             )
@@ -3102,7 +3109,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
         self.client
             .execute(
                 "DELETE FROM session_refs \
-                 WHERE workspace_id = $1 AND session_id = $2 AND url = $3",
+                 WHERE workspace_id = $1 AND session_id = $2 AND ref_url = $3",
                 &[&self.workspace_id, &session_id, &url],
             )
             .await
@@ -3124,7 +3131,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
         let rows = match self
             .client
             .query(
-                "SELECT session_id, url, kind, created_at_us FROM session_refs \
+                "SELECT session_id, ref_url, kind, created_at_us FROM session_refs \
                  WHERE workspace_id = $1",
                 &[&self.workspace_id],
             )
@@ -3135,7 +3142,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
                 .map(|row| {
                     (
                         row.get::<_, String>("session_id"),
-                        row.get::<_, String>("url"),
+                        row.get::<_, String>("ref_url"),
                         row.get::<_, String>("kind"),
                         datetime_to_us(row.get::<_, chrono::NaiveDateTime>("created_at_us")),
                     )
@@ -3161,7 +3168,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
                     self.client
                         .execute(
                             "INSERT INTO session_refs \
-                             (workspace_id, session_id, url, kind, created_at_us) \
+                             (workspace_id, session_id, ref_url, kind, created_at_us) \
                              VALUES ($1, $2, $3, $4, $5)",
                             &[&self.workspace_id, session, url, kind, &created_at],
                         )
@@ -3176,7 +3183,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
                     self.client
                         .execute(
                             "DELETE FROM session_refs \
-                             WHERE workspace_id = $1 AND session_id = $2 AND url = $3 \
+                             WHERE workspace_id = $1 AND session_id = $2 AND ref_url = $3 \
                                AND created_at_us = $4",
                             &[&self.workspace_id, session, url, &created_at],
                         )
@@ -3536,6 +3543,102 @@ mod tests {
         }
     }
 
+    /// Every `"`-delimited string literal in `source`. Escapes are skipped so
+    /// a `\"` cannot end a literal early; a raw string's body is returned
+    /// from its opening quote (the SQL here has no `"` inside except the
+    /// pre-existing `"role"` quoting, which merely splits one literal in two).
+    fn string_literals(source: &str) -> Vec<&str> {
+        let bytes = source.as_bytes();
+        let mut out = Vec::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] != b'"' {
+                index += 1;
+                continue;
+            }
+            let start = index + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'"' {
+                if bytes[end] == b'\\' {
+                    end += 1;
+                }
+                end += 1;
+            }
+            if let Some(literal) = source.get(start..end) {
+                out.push(literal);
+            }
+            index = end + 1;
+        }
+        out
+    }
+
+    /// `url` is a reserved keyword in GreptimeDB 1.2: an unquoted `url`
+    /// column name fails the SQL PARSER, which runs before `IF NOT EXISTS`, so
+    /// one bad identifier made every `connect` fail on an otherwise empty
+    /// database. The link table's column is `ref_url`.
+    ///
+    /// This inspects statement TEXT, not a live parser (no server needed): no
+    /// SQL literal in this file may carry a bare `url` identifier, and every
+    /// statement against `session_refs` must name `ref_url`.
+    #[test]
+    fn link_sql_never_uses_the_reserved_url_keyword_as_a_column() {
+        fn tokens(literal: &str) -> Vec<&str> {
+            literal
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|token| !token.is_empty())
+                .collect()
+        }
+        fn is_sql(literal: &str) -> bool {
+            let text = literal.trim_start();
+            [
+                "CREATE TABLE",
+                "ALTER TABLE",
+                "SELECT ",
+                "INSERT INTO",
+                "DELETE FROM",
+                "UPDATE ",
+            ]
+            .iter()
+            .any(|verb| text.starts_with(verb))
+        }
+
+        let source = include_str!("session_greptime.rs");
+        let sql: Vec<&str> = string_literals(source)
+            .into_iter()
+            .filter(|literal| is_sql(literal))
+            .collect();
+        let refs: Vec<&str> = sql
+            .iter()
+            .copied()
+            .filter(|literal| tokens(literal).contains(&"session_refs"))
+            .collect();
+
+        for statement in &sql {
+            assert!(
+                !tokens(statement).contains(&"url"),
+                "unquoted `url` identifier (reserved in GreptimeDB) in: {statement}"
+            );
+        }
+        // The DDL plus the read, add, remove and two normalize statements, plus
+        // the live test's read-back: fewer means the scan missed a statement.
+        assert!(
+            refs.len() >= 7,
+            "expected every session_refs statement to be scanned, got {}",
+            refs.len()
+        );
+        for statement in &refs {
+            assert!(
+                tokens(statement).contains(&"ref_url"),
+                "session_refs statement must use the ref_url column: {statement}"
+            );
+        }
+        assert!(tokens(CREATE_TABLE_SESSION_REFS).contains(&"ref_url"));
+        assert!(
+            sql.iter()
+                .any(|statement| statement.contains("session_refs"))
+        );
+    }
+
     /// A fake `session_refs` table for tests without a server: it applies the
     /// SAME row effects the connect-time rewrite's INSERT and DELETE issue
     /// (both keyed by the exact row identity url + time index), so the plan can
@@ -3722,7 +3825,7 @@ mod tests {
         let rows = session
             .client
             .query(
-                "SELECT kind, url FROM session_refs \
+                "SELECT kind, ref_url FROM session_refs \
                  WHERE workspace_id = $1 AND session_id = $2",
                 &[&wid, &sid],
             )
