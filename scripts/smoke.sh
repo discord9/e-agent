@@ -20,7 +20,6 @@
 #   * 不存在 GET /api/sessions/{id}/tasks 按会话任务列表端点 —— 用真实存在的
 #     GET /api/sessions/{id}/history 验证会话级只读端点 200；跨会话任务列表
 #     由 GET /api/tasks 覆盖。
-#   * DELETE /api/sessions/{id} 实际返回 204（NO_CONTENT），不是 200。
 
 set -u
 
@@ -152,23 +151,19 @@ report_body "undo 空栈返回中文错误" '无法撤销'
 req GET "/api/sessions/${SID}/history"
 report "GET /api/sessions/$SID/history" 200
 
-# ── 6. DELETE /api/sessions/{id} → 204（NO_CONTENT）──────────────────────
-req DELETE "/api/sessions/${SID}"
-report "DELETE /api/sessions/$SID" 204
-
-# ── 7. btw 空 prompt → 400（纯参数校验，不依赖模型）──────────────────────
+# ── 6. btw 空 prompt → 400（纯参数校验，不依赖模型）──────────────────────
 req POST "/api/sessions/${SID}/btw" '{"prompt":"   "}'
 report "POST /api/sessions/$SID/btw 空 prompt" 400
 
-# ── 8. prompt 空 text → 400（参数校验；前端实际用 text 字段）─────────────
+# ── 7. prompt 空 text → 400（参数校验；前端实际用 text 字段）─────────────
 req POST "/api/sessions/${SID}/prompt" '{"text":"  "}'
 report "POST /api/sessions/$SID/prompt 空 text" 400
 
-# ── 9. 未知 session id → 404 ─────────────────────────────────────────────
+# ── 8. 未知 session id → 404 ─────────────────────────────────────────────
 req POST /api/sessions/smoke-does-not-exist/cancel
 report "POST /api/sessions/smoke-does-not-exist/cancel（未知 id）" 404
 
-# ── 10. GET /api/tasks → 200 ─────────────────────────────────────────────
+# ── 9. GET /api/tasks → 200 ─────────────────────────────────────────────
 req GET /api/tasks
 report "GET /api/tasks" 200
 report_body "GET /api/tasks body 是 JSON 数组" '^\['

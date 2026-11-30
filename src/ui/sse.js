@@ -667,10 +667,17 @@ function applyLiveEvent(name, payload) {
       let content = p.content;
       if (content && typeof content === "object") content = JSON.stringify(content);
       else content = pickText(p, ["content", "text", "result", "error"]);
+      const pendingCard = acc && p.call_id ? acc.pendingByCall.get(p.call_id) : null;
+      const toolName = pendingCard ? cardToolName(pendingCard) : "";
       // delegate 启动回执的任务 id / 子代理会话 id 是事件里的结构化字段
       // （started_task_id / subagent_session_id）；其余工具没有，渲染层照旧。
       appendToolResult(isErr, content, acc, p.call_id, p.images,
         p.started_task_id, p.subagent_session_id);
+      // 链接增删成功后立即刷新顶部 chips（不必等下一次打开会话）。只换
+      // chips：正在编辑/提交的编辑器状态不能被这次刷新替换掉。
+      if (!isErr && (toolName === "link_ref" || toolName === "unlink_ref")) {
+        void refreshChatRefs(state.sessionId);
+      }
       break;
     }
     case "Display":
@@ -778,6 +785,7 @@ els.sidebarOverlay.addEventListener("click", closeSidebar);   // 点遮罩关闭
 els.sidebarFilter.addEventListener("input", () => {
   state.sidebar.filter = els.sidebarFilter.value.trim().toLowerCase();
   state.sidebar.showAllWs = new Set();   // 清空筛选后回到默认条数限制（每 workspace 独立）
+  refreshSidebarFilterRefs();            // 纯数字时补上「链接了该 PR/issue」的会话（防抖后查询）
   renderSidebarTree(true);
 });
 /* composer 任务折叠条：点击展开 / 收起面板（有任务时才可见） */

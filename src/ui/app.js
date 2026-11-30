@@ -64,6 +64,12 @@ const state = {
   webHeadEntries: [],        // 当前 Web bootstrap head；用于填补重连时的物理 gap
   webGapCursor: null,        // 新 head 与已加载旧页之间尚未读取的物理区间
   webGapAnchor: null,        // 当前已加载 gap 中最早页的第一个物理位置
+  sessionRefs: null,         // {id, supported, refs, editorOpen, kind, draft, error, busy} 当前会话 PR/issue 链接；
+                             // supported=false（JSONL）时整个编辑区隐藏，而不是显示空列表
+  chatRefStatusByUrl: {},    // 圆点的「上一次观测」记忆：键 = workspace.id + "\n" + url（上限 256 条，
+                             // 按写入顺序淘汰）。切换/重开会话时先用它把 chips 的圆点画上，再让后台那一次
+                             // 请求校正（服务端 60 秒缓存省掉的是 GitHub 调用，不是这一次往返）。按 workspace
+                             // 分键：同一个 URL 在不同 workspace 的 server 上可以有不同观测，不能互相播种
   sessionUsage: null,        // 当前会话持久化累计用量 {input_tokens, output_tokens}（含子会话，重启不清零）；
                              // 打开会话时拉 /usage 填充，切换/关闭时置 null；null → 用量行回退 live 进程计数
   lastUsage: null,           // 最近一次 live Usage 事件（applyUsage 记录）：context_input/context_window 来源；
@@ -95,6 +101,10 @@ const state = {
     open: false,             // 是否打开
     expanded: new Set(),     // 已展开的主会话 id（会话树；重绘时保留）
     filter: "",              // 筛选关键词（已小写化）；空 = 默认显示
+    filterRefs: new Map(),  // wsId → Set(会话 id)：该 workspace 里「链接了这个 PR/issue 的会话」（title/id 匹配之外的并集项）
+    filterRefGen: 0,        // 数字筛选的请求代次：输入变化/切 workspace 都 +1，迟到的旧响应据此丢弃
+    filterRefTimer: null,    // 数字筛选的防抖定时器（不为每个按键查一次）
+    filterRefFailed: false,  // 链接号查询真的失败了（HTTP/网络）：筛选框下挂一行状态，别装作「没有命中」
     showAllWs: new Set(),   // 每 workspace 独立：已展开全部主会话的 wsId 集合（超出 15 条限制时）
     draggingPin: false,      // 置顶拖拽进行中：轮询期间跳过树重绘，防被 capture 的行节点被重建打断（同 renameActive）
   },
@@ -128,7 +138,7 @@ const els = {
   banner: $("banner"), bannerText: $("bannerText"), bannerClose: $("bannerClose"),
   tokenInput: $("tokenInput"), tokenToggle: $("tokenToggle"),
   chatView: $("chatView"), chatEmpty: $("chatEmpty"),
-  chatBusy: $("chatBusy"), chatSessionId: $("chatSessionId"),
+  chatBusy: $("chatBusy"), chatSessionId: $("chatSessionId"), chatRefs: $("chatRefs"),
   chatStatus: $("chatStatus"), usageInfo: $("usageInfo"),
   messages: $("messages"), promptInput: $("promptInput"), queueBar: $("queueBar"),
   goalBar: $("goalBar"),
@@ -143,6 +153,7 @@ const els = {
   sidebarBtn: $("sidebarBtn"), sidebarOverlay: $("sidebarOverlay"),
   sidebar: $("sidebar"), sidebarCloseBtn: $("sidebarCloseBtn"),
   sidebarFilter: $("sidebarFilter"),
+  sidebarFilterHint: $("sidebarFilterHint"),
   sidebarTree: $("sidebarTree"),
   tasksToggleBar: $("tasksToggleBar"), composerTasks: $("composerTasks"),
   workspaceSelect: $("workspaceSelect"), workspaceAddBtn: $("workspaceAddBtn"),
@@ -480,6 +491,16 @@ async function switchWorkspace(id, epoch) {
   lastTasksSig = "";              // 任务面板签名跟随 workspace 重置（DOM 已清空）
   lastTasksRenderedSig = "";
   state.sidebar.filter = "";
+  // 链接号并集按 workspace 存，切换后一并作废：旧服务器回来的响应属于旧
+  // 视图，代次 +1 让在途请求整批失效（筛选用的是各 workspace 自己的 API）。
+  state.sidebar.filterRefs = new Map();
+  state.sidebar.filterRefFailed = false;
+  renderSidebarFilterHint();
+  state.sidebar.filterRefGen += 1;
+  if (state.sidebar.filterRefTimer) {
+    clearTimeout(state.sidebar.filterRefTimer);
+    state.sidebar.filterRefTimer = null;
+  }
   state.sidebar.showAllWs = new Set();
   // ---- 切换激活 workspace；state.token 派生跟随（全局 token 独立不变） ----
   state.workspace = ws;
