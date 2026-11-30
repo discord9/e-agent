@@ -3667,8 +3667,11 @@ async fn session_usage(
 /// changed; a live main session runs in the factory workspace.
 ///
 /// The live/known distinction is kept: a registry miss is a historical
-/// transcript, and a historical *child* has no recorded worktree, so it is
-/// `unavailable` — never another workspace's changes. A session whose own
+/// transcript, and only a metadata row with `parent_session_id: None` proves
+/// it ran in the factory workspace. A historical *child* has no recorded
+/// worktree, and a transcript with no metadata row at all (session deletion
+/// removes metadata but keeps the transcript) has no recorded identity — both
+/// are `unavailable`, never another workspace's changes. A session whose own
 /// worktree is gone is `unavailable` for the same reason.
 ///
 /// See [`crate::diff::workspace_diff`] for the inspection contract: status,
@@ -3700,26 +3703,38 @@ async fn session_diff(
             cwd
         }
         Ok(SessionRef::Live(_)) => state.factory.workspace().root().to_path_buf(),
-        // A historical transcript: a main session ran in the factory
-        // workspace, but a finished child ran in a worktree that is not
-        // recorded anywhere once its delegate is gone. Reporting the factory
-        // root for it would show another workspace's changes under the
-        // child's name, so it is reported as unavailable instead.
+        // A historical transcript is served only when its identity is known.
+        // A main session ran in the factory workspace, but a finished child
+        // ran in a worktree that is not recorded anywhere once its delegate
+        // is gone, and a deleted session keeps its transcript after its
+        // metadata row is removed. Reporting the factory root for either
+        // would show another workspace's changes under that session's name,
+        // so both are unavailable. Absence of evidence is not proof of a main
+        // session.
         Err(_) if historical => {
             let metas = store
                 .list_meta(state.factory.root())
                 .await
                 .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-            let child = metas
-                .iter()
-                .any(|meta| meta.session_id == id && meta.parent_session_id.is_some());
-            if child {
-                return Ok(Json(crate::diff::unavailable(
-                    std::path::Path::new(""),
-                    format!(
-                        "session worktree is unavailable: finished child session {id} has no recorded workspace (no diff to show)"
-                    ),
-                )));
+            let meta = metas.iter().find(|meta| meta.session_id == id);
+            match meta {
+                Some(meta) if meta.parent_session_id.is_none() => {}
+                Some(_) => {
+                    return Ok(Json(crate::diff::unavailable(
+                        std::path::Path::new(""),
+                        format!(
+                            "session worktree is unavailable: finished child session {id} has no recorded workspace (no diff to show)"
+                        ),
+                    )));
+                }
+                None => {
+                    return Ok(Json(crate::diff::unavailable(
+                        std::path::Path::new(""),
+                        format!(
+                            "session worktree is unavailable: session {id} has no recorded metadata, so its workspace cannot be identified (no diff to show)"
+                        ),
+                    )));
+                }
             }
             state.factory.workspace().root().to_path_buf()
         }
@@ -9397,6 +9412,12 @@ model = "deepseek-chat"
         let (state, root) = fork_test_state("diff-endpoint");
         let id = "web-diff-src";
         Session::append(&root, id, &[user_message("hello")]).unwrap();
+        // A historical transcript is served only with a metadata row proving
+        // it was a main session.
+        crate::session_store::SessionStore::Jsonl
+            .create_meta(&root, id, Some("test-model"), None, None, None, None)
+            .await
+            .unwrap();
         let app = router(state);
 
         let response = app
@@ -9566,6 +9587,98 @@ model = "deepseek-chat"
             "a finished child must not be reported as another workspace"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A deleted session keeps its transcript after the metadata row is
+    /// removed. That transcript must not be served as the factory root's diff:
+    /// with no metadata row there is no evidence it was a main session, so the
+    /// diff is unavailable.
+    #[tokio::test]
+    async fn session_diff_deleted_child_transcript_without_metadata_is_unavailable() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        use crate::session::Session;
+
+        let (state, root) = fork_test_state("diff-deleted-child");
+        let child = "web-deleted-child";
+        Session::append(&root, child, &[user_message("hello")]).unwrap();
+        crate::session_store::SessionStore::Jsonl
+            .create_meta(
+                &root,
+                child,
+                Some("sub-model"),
+                None,
+                Some("web-parent"),
+                Some(7),
+                None,
+            )
+            .await
+            .unwrap();
+        crate::session_store::SessionStore::Jsonl
+            .delete_meta(&root, child)
+            .await
+            .unwrap();
+        assert_eq!(
+            Session::load(&root, child).unwrap().entries.len(),
+            1,
+            "the counterexample needs the transcript to survive metadata deletion"
+        );
+        let factory_root = state.factory.workspace().root().to_path_buf();
+        let app = router(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/sessions/{child}/diff"))
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["repository"], serde_json::json!(false));
+        assert!(
+            value["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("no recorded metadata"),
+            "{value}"
+        );
+        assert_eq!(value["files"], serde_json::json!([]));
+        assert_ne!(
+            value["workspace"],
+            serde_json::json!(factory_root.display().to_string()),
+            "a deleted child transcript must not be reported as another workspace"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The diff panel's file count is the API's path count. A symlink
+    /// replacement is two patch sections but one path, so deriving the
+    /// summary from `files.length` would show two files; the summary must
+    /// read `total_files` and label sections separately.
+    #[test]
+    fn diff_summary_counts_paths_not_patch_sections() {
+        let js = include_str!("ui/sessions.js");
+        assert!(
+            js.contains("Number.isFinite(Number(data.total_files))"),
+            "the summary must read the API path count"
+        );
+        assert!(
+            js.contains("totalLabel + \" 个文件"),
+            "the summary's file count must be the path count"
+        );
+        assert!(
+            !js.contains("files.length + \" 个文件\""),
+            "patch sections must never be reported as files"
+        );
     }
 
     /// M5: `session_history` for an unknown session id returns 404 — the

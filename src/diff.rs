@@ -19,6 +19,12 @@
 //!   inspection would read to `git check-attr`, so root and nested
 //!   `.gitattributes`, `$GIT_DIR/info/attributes` and `core.attributesFile`
 //!   are exactly the inputs git itself uses.
+//! * Submodule worktrees are never inspected: status, patch and count pass
+//!   `--ignore-submodules=all`, so a submodule's own config, attributes and
+//!   filters stay outside this inspection. Because that also hides a changed
+//!   gitlink, a repository with a submodule at or below the workspace is
+//!   refused instead; the index and `HEAD` objects are enough to detect it,
+//!   and reading them never enters a submodule worktree.
 //! * `-C <workspace>` does not scope anything: a session rooted at
 //!   `repo/subdir` still discovers `repo`. Status, patch and counts are all
 //!   limited to the `.` pathspec, so nothing outside the workspace can appear.
@@ -27,13 +33,15 @@
 //! falling back to `refs/heads/main`, then `refs/heads/master`. Candidates are
 //! looked up as exact refs (`show-ref --verify`, not revision resolution, so a
 //! tag cannot stand in for a branch) and a candidate is skipped only when it is
-//! absent: a base that exists but shares no history with `HEAD`, or a lookup
-//! that fails, is reported rather than silently replaced by a weaker
-//! candidate. With no base the report contains only uncommitted changes
-//! (`uncommitted_only`), compared with `HEAD` — or, for an unborn `HEAD`, with
-//! the empty tree, so a staged file can never look clean; a staged path whose
-//! working copy was deleted (`AD`) exists only in the index, so the index is
-//! diffed for it as well.
+//! truly absent: a base that exists but shares no history with `HEAD`, a ref
+//! that is present but broken (an unreadable loose file, a dangling symref, a
+//! missing object), and a lookup that fails are all reported rather than
+//! silently replaced by a weaker candidate. With no base the report contains
+//! only uncommitted changes (`uncommitted_only`), compared with `HEAD` — or,
+//! for an unborn `HEAD`, with the empty tree, so a staged file can never look
+//! clean; a staged path whose working copy was deleted (`AD`) exists only in
+//! the index, so the index is diffed for it as well, and those paths are
+//! identified by NUL-delimited records rather than rendered patch labels.
 //!
 //! Untracked files come from `git status --porcelain -z` and are reported as
 //! paths only — no content is invented for them. Both streams of every git
@@ -45,6 +53,7 @@
 //! stream whether or not the patch was cut: a file replaced by a symlink is two
 //! patch sections for one path.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::Stdio;
 
@@ -78,9 +87,18 @@ const MAX_ATTR_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ATTR_ANSWER_BYTES: usize = 16 * 1024 * 1024;
 
 /// Fixed diff flags: no colour, no external diff, no textconv, rename
-/// detection. (`--no-ext-diff` / `--no-textconv` keep a repository's helpers
-/// out of the argv; clean filters are the attribute guard's job.)
-const DIFF_FLAGS: [&str; 5] = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M"];
+/// detection, and no submodule worktree inspection. (`--no-ext-diff` /
+/// `--no-textconv` keep a repository's helpers out of the argv; clean filters
+/// are the attribute guard's job, and submodules are refused before this
+/// runs.)
+const DIFF_FLAGS: [&str; 6] = [
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--ignore-submodules=all",
+    "-M",
+];
 
 /// Every path this inspection would read: the index plus the untracked,
 /// non-ignored worktree entries, scoped to the workspace by the `.` pathspec —
@@ -165,13 +183,16 @@ pub struct DiffReport {
     /// [`MAX_PATCH_BYTES`]; an unborn `HEAD` reads the worktree and the index).
     pub patch_bytes: usize,
     /// Tracked changed files known to git, including files omitted from
-    /// `files` by the response bound. A lower bound when `total_files_exact`
-    /// is false.
+    /// `files` by the response bound. This counts PATHS (`--name-only`
+    /// records), not patch sections: a path replaced by a symlink is two
+    /// sections but one file. A lower bound when `total_files_exact` is false.
     pub total_files: usize,
     /// `total_files` is a complete count. When false the count is a lower
     /// bound (`message` says so) and later files may be missing from it.
     pub total_files_exact: bool,
-    /// `total_files - files.len()`: files omitted by the response bound.
+    /// `total_files` minus the distinct paths represented in `files`: paths
+    /// omitted by the response bound. Patch sections are display units only,
+    /// so two sections for one path do not inflate this count.
     pub omitted_files: usize,
     /// Non-fatal explanation (non-repo workspace, refused repository, git
     /// failure, base note, lower-bound count, …).
@@ -302,6 +323,24 @@ pub async fn workspace_diff(root: &Path) -> DiffReport {
                 .to_owned(),
         );
     }
+    // 3a. A submodule is never inspected. `--ignore-submodules=all` below
+    //     keeps status/diff out of its worktree, but it would also hide a
+    //     changed gitlink, so a repository that has one is refused: the index
+    //     and HEAD objects answer this without entering any submodule.
+    match submodule_path(root, head.as_deref()).await {
+        Ok(None) => {}
+        Ok(Some(path)) => {
+            return refuse(
+                report,
+                format!(
+                    "cannot inspect safely: submodule {path:?} is present and its worktree is not inspected"
+                ),
+            );
+        }
+        Err(error) => {
+            return refuse(report, format!("cannot check for submodules: {error}"));
+        }
+    }
     let base = match &head {
         Some(head) => resolve_base(root, head, &mut notes).await,
         None => None,
@@ -319,8 +358,9 @@ pub async fn workspace_diff(root: &Path) -> DiffReport {
     // an unborn HEAD has no revision to name, so the empty tree stands in —
     // plain `git diff` would compare index and working tree and hide a staged
     // file behind a clean-looking panel. `base` stays null and the UI says
-    // "uncommitted only". `unborn_tree` is the one case where the index has
-    // to be consulted as well.
+    // "uncommitted only". A staged path deleted from the worktree (`AD`) is
+    // in neither revision nor worktree, so `index_base` (HEAD, or the empty
+    // tree when HEAD is unborn) is diffed against the index as well.
     let (diff_rev, unborn_tree) = match (&base, &head) {
         (Some((_, merge)), _) => (Some(merge.clone()), None),
         (None, Some(head)) => (Some(head.clone()), None),
@@ -334,6 +374,9 @@ pub async fn workspace_diff(root: &Path) -> DiffReport {
             }
         },
     };
+    // The revision whose tree is compared with the index for `AD` paths:
+    // `HEAD` when there is one, the empty tree for an unborn `HEAD`.
+    let index_base = head.clone().or_else(|| unborn_tree.clone());
 
     // 4. Uncommitted entries (paths only — never content), scoped to the
     //    workspace subtree so a session rooted at `repo/subdir` cannot report
@@ -341,10 +384,12 @@ pub async fn workspace_diff(root: &Path) -> DiffReport {
     let mut untracked: Vec<String> = Vec::new();
     let mut untracked_total = 0usize;
     let mut rename_source = false;
-    // Unborn HEAD only: staged paths whose working copy is gone (`AD`). They
-    // exist in neither the empty tree nor the worktree, so the workspace
-    // patch below cannot show them and the index has to be diffed as well.
-    let mut staged_gone: Vec<String> = Vec::new();
+    // Staged paths whose working copy is gone (`AD`). They exist in neither
+    // the diff revision nor the worktree, so the workspace patch below cannot
+    // show them and the index has to be diffed as well. The path bytes stay
+    // undecoded: they are this set's identity.
+    let mut staged_gone: Vec<Vec<u8>> = Vec::new();
+    let mut staged_gone_total = 0usize;
     let listed = git_nul_records(
         root,
         &[
@@ -352,6 +397,7 @@ pub async fn workspace_diff(root: &Path) -> DiffReport {
             "--porcelain",
             "-z",
             "--untracked-files=all",
+            "--ignore-submodules=all",
             "--",
             ".",
         ],
@@ -366,8 +412,11 @@ pub async fn workspace_diff(root: &Path) -> DiffReport {
             if record.len() < 3 {
                 return;
             }
-            if unborn_tree.is_some() && record[0] == b'A' && record[1] == b'D' {
-                staged_gone.push(String::from_utf8_lossy(&record[3..]).into_owned());
+            if record[0] == b'A' && record[1] == b'D' {
+                staged_gone_total += 1;
+                if staged_gone.len() < MAX_FILES {
+                    staged_gone.push(record[3..].to_vec());
+                }
             }
             if matches!(record[0], b'R' | b'C') || matches!(record[1], b'R' | b'C') {
                 rename_source = true;
@@ -414,53 +463,46 @@ pub async fn workspace_diff(root: &Path) -> DiffReport {
     }
 
     let mut files = parse_patch(&patch, patch_cut);
-    let mut staged_paths = 0usize;
-    let mut staged_exact = true;
-    if let Some(tree) = &unborn_tree
+    if let Some(tree) = &index_base
         && !staged_gone.is_empty()
     {
-        // `empty tree → index`: the only place a staged path whose working
-        // copy was deleted (`AD`) still exists. Only those paths are kept, so
-        // the worktree content above stays authoritative for everything else.
-        let mut staged_args = DIFF_FLAGS.to_vec();
-        staged_args.extend(["--cached", tree, "--", "."]);
-        match git_run(root, &staged_args, MAX_PATCH_BYTES).await {
-            Ok(run) if run.ok() => {
-                report.patch_bytes += run.stdout.len();
-                staged_exact = !run.stdout_cut;
-                for file in parse_patch(&run.stdout, run.stdout_cut) {
-                    if staged_gone.iter().any(|path| path == &file.path) {
-                        staged_paths += 1;
-                        if files.len() < MAX_FILES {
-                            files.push(file);
-                        }
+        // `revision → index`: the only place a staged path whose working copy
+        // was deleted (`AD`) still exists. The patch is restricted to exactly
+        // those paths and its sections take their identity from a
+        // NUL-delimited `--name-only` stream, never from a rendered label.
+        match staged_added_files(root, tree, &staged_gone).await {
+            Ok((staged, bytes)) => {
+                report.patch_bytes += bytes;
+                for file in staged {
+                    if files.len() < MAX_FILES {
+                        files.push(file);
                     }
                 }
             }
-            other => {
-                staged_exact = false;
-                let detail = match other {
-                    Ok(run) => run.stderr_text(),
-                    Err(error) => error,
-                };
-                notes.push(format!(
-                    "cannot show staged paths deleted from the working tree: {detail}"
-                ));
-            }
+            Err(detail) => notes.push(format!(
+                "cannot show staged paths deleted from the working tree: {detail}"
+            )),
         }
     }
     report.files = files;
 
     // Count by streaming `--name-only` records, so `total_files` counts PATHS
     // whether or not the patch was cut: a typechange (a file replaced by a
-    // symlink) is two patch sections for one path. A failed count leaves the
-    // parsed sections as a lower bound.
-    let mut total = report.files.len();
+    // symlink) is two patch sections for one path. The `AD` paths are counted
+    // from the status stream even when their patch could not be shown. A
+    // failed count leaves the distinct shown paths as a lower bound.
+    let shown_paths = report
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect::<HashSet<_>>()
+        .len();
+    let mut total = shown_paths;
     let mut total_exact = false;
     match count_changed_files(root, diff_rev.as_deref()).await {
         Ok(count) => {
-            total = count + staged_paths;
-            total_exact = staged_exact;
+            total = count + staged_gone_total;
+            total_exact = true;
         }
         Err(error) => notes.push(format!("cannot count changed files: {error}")),
     }
@@ -469,7 +511,7 @@ pub async fn workspace_diff(root: &Path) -> DiffReport {
     }
     report.total_files = total;
     report.total_files_exact = total_exact;
-    report.omitted_files = total.saturating_sub(report.files.len());
+    report.omitted_files = total.saturating_sub(shown_paths);
     if report.files.len() >= MAX_FILES && report.omitted_files > 0 {
         reasons.push(format!("file limit {MAX_FILES}"));
     }
@@ -751,7 +793,11 @@ async fn git_nul_records(
 /// revision *resolution*, which also accepts a tag named
 /// `refs/remotes/origin/main`, so a tag could stand in for the base ref.
 /// `Ok(None)` means the ref is absent; an `Err` means the lookup itself failed
-/// and is reported instead of being read as absence.
+/// and is reported instead of being read as absence. A ref that exists but
+/// cannot be read — a malformed loose file, a dangling symref, or a missing
+/// object — is an error, not an absence: `show-ref --verify --quiet` answers
+/// 1 for both absent and unreadable refs, and `symbolic-ref` is the probe
+/// that tells them apart.
 async fn ref_commit(root: &Path, name: &str) -> Result<Option<String>, String> {
     let exists = git_run(
         root,
@@ -761,10 +807,33 @@ async fn ref_commit(root: &Path, name: &str) -> Result<Option<String>, String> {
     .await?;
     match exists.code {
         Some(0) => {}
-        Some(1) => return Ok(None),
-        _ => {
-            return Err(format!("cannot look up {name}: {}", exists.stderr_text()));
+        Some(1) => {
+            let probe = git_run(root, &["symbolic-ref", "-q", name], MAX_SMALL_OUTPUT).await?;
+            return match probe.code {
+                // Not a symref and not a readable ref: truly absent.
+                Some(1) => Ok(None),
+                Some(0) => {
+                    let target = probe.text();
+                    // `HEAD` pointing at a branch that has no commit yet is
+                    // an unborn HEAD, not a broken symref. Any other dangling
+                    // symref (or a target that is present but unreadable) is
+                    // broken and must stop the search.
+                    if name == "HEAD"
+                        && target.starts_with("refs/heads/")
+                        && ref_is_absent(root, &target).await?
+                    {
+                        return Ok(None);
+                    }
+                    Err(format!(
+                        "{name} is a broken symbolic ref pointing at {target}"
+                    ))
+                }
+                Some(128) => Err(format!("{name} is broken: {}", probe.stderr_text())),
+                _ => Err(format!("cannot look up {name}: {}", probe.stderr_text())),
+            };
         }
+        Some(128) => return Err(format!("{name} is broken: {}", exists.stderr_text())),
+        _ => return Err(format!("cannot look up {name}: {}", exists.stderr_text())),
     }
     let run = git_run(
         root,
@@ -779,6 +848,28 @@ async fn ref_commit(root: &Path, name: &str) -> Result<Option<String>, String> {
         Some(sha) => Ok(Some(sha.to_owned())),
         None => Err(format!("{name} is not an object name")),
     }
+}
+
+/// Whether `name` is an absent direct ref — not a present-but-broken one.
+/// `HEAD` pointing at such a branch is an unborn `HEAD`, not a broken symref.
+async fn ref_is_absent(root: &Path, name: &str) -> Result<bool, String> {
+    if git_run(
+        root,
+        &["show-ref", "--verify", "--quiet", name],
+        MAX_SMALL_OUTPUT,
+    )
+    .await?
+    .code
+        != Some(1)
+    {
+        return Ok(false);
+    }
+    Ok(
+        git_run(root, &["symbolic-ref", "-q", name], MAX_SMALL_OUTPUT)
+            .await?
+            .code
+            == Some(1),
+    )
 }
 
 /// The diff base: the merge-base of `HEAD` with the first candidate ref that
@@ -857,7 +948,7 @@ async fn empty_tree_oid(root: &Path) -> Option<String> {
 /// counter is kept, so a huge list neither grows memory nor inflates the count
 /// with half a path.
 async fn count_changed_files(root: &Path, rev: Option<&str>) -> Result<usize, String> {
-    let mut args = vec!["diff", "--name-only", "-z", "-M"];
+    let mut args = vec!["diff", "--name-only", "-z", "--ignore-submodules=all", "-M"];
     if let Some(rev) = rev {
         args.push(rev);
     }
@@ -870,6 +961,139 @@ async fn count_changed_files(root: &Path, rev: Option<&str>) -> Result<usize, St
     })
     .await?;
     Ok(count)
+}
+
+/// The first submodule (gitlink) path at or below the workspace, read from
+/// the index and the `HEAD` tree. Neither source enters a submodule worktree:
+/// both name the gitlink only. A repository that has one is refused because
+/// `--ignore-submodules=all` would otherwise hide its changes silently.
+async fn submodule_path(root: &Path, head: Option<&str>) -> Result<Option<String>, String> {
+    let mut found: Option<Vec<u8>> = None;
+    git_nul_records(root, &["ls-files", "--stage", "-z", "--", "."], |record| {
+        if found.is_none()
+            && let Some(rest) = record.strip_prefix(b"160000 ")
+            && let Some(tab) = rest.iter().position(|byte| *byte == b'\t')
+        {
+            found = Some(rest[tab + 1..].to_vec());
+        }
+    })
+    .await?;
+    if found.is_some() {
+        return Ok(found.map(|path| String::from_utf8_lossy(&path).into_owned()));
+    }
+    let Some(head) = head else {
+        return Ok(None);
+    };
+    // A gitlink that is only in HEAD (its index entry was staged away) is
+    // hidden by `--ignore-submodules=all` just the same.
+    git_nul_records(root, &["ls-tree", "-r", "-z", head, "--", "."], |record| {
+        if found.is_none()
+            && record.starts_with(b"160000 commit ")
+            && let Some(tab) = record.iter().position(|byte| *byte == b'\t')
+        {
+            found = Some(record[tab + 1..].to_vec());
+        }
+    })
+    .await?;
+    Ok(found.map(|path| String::from_utf8_lossy(&path).into_owned()))
+}
+
+/// The staged (`revision → index`) sections for the `AD` paths, identified
+/// by a NUL-delimited `--name-only` stream from the same revision and
+/// options. A path with a space renders as `+++ b/two words` plus a trailing
+/// tab; pairing sections with the NUL records keeps identity independent of
+/// those labels. `--no-renames --diff-filter=A` guarantees one section per
+/// added path, so the two streams line up path by path.
+async fn staged_added_files(
+    root: &Path,
+    tree: &str,
+    ad_paths: &[Vec<u8>],
+) -> Result<(Vec<DiffFile>, usize), String> {
+    let wanted: HashSet<&[u8]> = ad_paths.iter().map(Vec::as_slice).collect();
+    let names = git_run(
+        root,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--ignore-submodules=all",
+            "--no-renames",
+            "--diff-filter=A",
+            "--cached",
+            tree,
+            "--",
+            ".",
+        ],
+        MAX_ATTR_INPUT_BYTES,
+    )
+    .await?;
+    if names.stdout_cut {
+        return Err(format!(
+            "the staged path list exceeds {} MiB",
+            MAX_ATTR_INPUT_BYTES / (1024 * 1024)
+        ));
+    }
+    if !names.ok() {
+        return Err(format!("cannot list staged paths: {}", names.stderr_text()));
+    }
+    if names.stdout.last() != Some(&0) {
+        return Err("git diff --name-only ended in the middle of a record".to_owned());
+    }
+    let names: Vec<Vec<u8>> = names
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+        .map(|record| record.to_vec())
+        .collect();
+    // A patch section is larger than a name, so the section bound is the one
+    // that can cut the list; both streams are prefixes of the same order.
+    let patch = git_run(
+        root,
+        &[
+            "diff",
+            "--patch",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=all",
+            "--no-renames",
+            "--diff-filter=A",
+            "--cached",
+            tree,
+            "--",
+            ".",
+        ],
+        MAX_PATCH_BYTES,
+    )
+    .await?;
+    if !patch.ok() && !patch.stdout_cut {
+        return Err(format!("git diff --cached failed: {}", patch.stderr_text()));
+    }
+    let files = parse_patch(&patch.stdout, patch.stdout_cut);
+    if files.len() > names.len() {
+        return Err(format!(
+            "staged patch has {} sections for {} paths",
+            files.len(),
+            names.len()
+        ));
+    }
+    let expected = names.len().min(MAX_FILES);
+    if !patch.stdout_cut && files.len() < expected {
+        return Err(format!(
+            "staged patch covered {} of {} paths",
+            files.len(),
+            expected
+        ));
+    }
+    let mut staged = Vec::new();
+    for (mut file, path) in files.into_iter().zip(&names) {
+        if wanted.contains(path.as_slice()) {
+            file.path = String::from_utf8_lossy(path).into_owned();
+            file.old_path = None;
+            staged.push(file);
+        }
+    }
+    Ok((staged, patch.stdout.len()))
 }
 
 /// Why this repository cannot be inspected without possibly running a
@@ -1626,6 +1850,52 @@ mod tests {
         assert!(root.join("nonutf8-filter-ran.txt").exists());
     }
 
+    /// Finding 1 (this round): an initialized submodule with a modified
+    /// tracked file is a worktree the path gate never checked, and status
+    /// would inspect it (including its clean filters). Status, patch and
+    /// count now ignore submodule worktrees; because that would hide a
+    /// changed gitlink, a repository with a submodule is refused instead.
+    #[tokio::test]
+    async fn workspace_diff_refuses_a_submodule_without_inspecting_it() {
+        let inner_temp = tempfile::tempdir().unwrap();
+        let inner = inner_temp.path().join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        init_repo(&inner);
+        std::fs::write(inner.join("tracked.txt"), "one\n").unwrap();
+        commit_all(&inner, "inner");
+
+        let (_temp, root) = repo("submodule");
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        commit_all(&root, "base");
+        git(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                inner.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        commit_all(&root, "add submodule");
+        std::fs::write(root.join("sub/tracked.txt"), "one\ntwo\n").unwrap();
+        // Counterexample: status does enter the submodule worktree.
+        assert!(
+            git(&root, &["status", "--porcelain"]).contains("sub"),
+            "the submodule really is dirty"
+        );
+
+        let report = workspace_diff(&root).await;
+        assert!(!report.repository, "{report:#?}");
+        let message = report.message.clone().unwrap_or_default();
+        assert!(message.contains("submodule"), "{message}");
+        assert!(message.contains("sub"), "{message}");
+        assert!(report.files.is_empty(), "{report:#?}");
+        assert!(report.untracked.is_empty(), "{report:#?}");
+    }
+
     /// The attribute check follows git's own inputs: `$GIT_DIR/info/
     /// attributes`, a nested `.gitattributes`, and an attribute file above a
     /// subdirectory workspace all apply to the paths that workspace reads.
@@ -1816,6 +2086,57 @@ mod tests {
         assert_eq!(paths, vec!["base.txt"], "{report:#?}");
     }
 
+    /// Finding 3 (this round): `show-ref --verify --quiet` exits 1 for a
+    /// missing ref *and* for a malformed loose ref. With a valid local `main`
+    /// the old code read the malformed `origin/main` as absent and stepped
+    /// down to the weaker candidate. A broken ref now stops the search.
+    #[tokio::test]
+    async fn workspace_diff_stops_on_a_broken_base_ref() {
+        let (_temp, root) = repo("broken-base");
+        std::fs::write(root.join("tracked.txt"), "one\n").unwrap();
+        commit_all(&root, "base");
+        std::fs::create_dir_all(root.join(".git/refs/remotes/origin")).unwrap();
+        std::fs::write(
+            root.join(".git/refs/remotes/origin/main"),
+            "this is not a ref\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("tracked.txt"), "one\ntwo\n").unwrap();
+
+        // Counterexample: both a missing ref and the malformed one answer 1
+        // quietly, while `main` exists.
+        assert!(!git_succeeds(
+            &root,
+            &["show-ref", "--verify", "--quiet", "refs/heads/missing"]
+        ));
+        assert!(!git_succeeds(
+            &root,
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/remotes/origin/main"
+            ]
+        ));
+        assert!(git_succeeds(
+            &root,
+            &["show-ref", "--verify", "--quiet", "refs/heads/main"]
+        ));
+
+        let report = workspace_diff(&root).await;
+        assert!(report.repository, "{report:#?}");
+        assert!(
+            report.base.is_none(),
+            "a broken ref must not silently become a weaker base: {report:#?}"
+        );
+        assert!(report.uncommitted_only);
+        let message = report.message.clone().unwrap_or_default();
+        assert!(message.contains("origin/main"), "{message}");
+        assert!(message.contains("broken"), "{message}");
+        let paths: Vec<&str> = report.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, vec!["tracked.txt"], "{report:#?}");
+    }
+
     /// Finding 5: with an unborn `HEAD` a plain `git diff` compares index and
     /// worktree, so a staged file is invisible and the panel claims a clean
     /// tree. The empty tree stands in for the missing revision.
@@ -1860,6 +2181,53 @@ mod tests {
         assert_eq!(report.files.len(), 1, "{report:#?}");
         let file = &report.files[0];
         assert_eq!(file.path, "staged.txt");
+        assert_eq!(file.status, "added");
+        assert!(
+            file.hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .any(|line| line == "+staged"),
+            "the staged content is surfaced: {report:#?}"
+        );
+        assert_eq!(report.total_files, 1);
+        assert!(report.total_files_exact, "{report:#?}");
+        assert_eq!(report.omitted_files, 0);
+        assert!(!report.truncated);
+    }
+
+    /// Finding 4 (this round): a staged file whose name contains a space,
+    /// then deleted from the working tree. Git renders its cached label as
+    /// `+++ b/two words<TAB>`; matching that label dropped the path and the
+    /// report claimed zero files, exact. Identity now comes from the
+    /// NUL-delimited `--name-only` stream.
+    #[tokio::test]
+    async fn workspace_diff_matches_an_ad_path_with_a_space_by_nul_identity() {
+        let (_temp, root) = repo("ad-space");
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        commit_all(&root, "base");
+        std::fs::write(root.join("two words"), "staged\n").unwrap();
+        git(&root, &["add", "two words"]);
+        std::fs::remove_file(root.join("two words")).unwrap();
+        let status = git(&root, &["status", "--porcelain"]);
+        assert!(
+            status.starts_with("AD ") && status.contains("two words"),
+            "{status}"
+        );
+        let head = git(&root, &["rev-parse", "HEAD"]);
+        let patch = git(&root, &["diff", "--cached", "--no-color", &head]);
+        assert!(
+            patch.contains("+++ b/two words\t"),
+            "the counterexample really carries a tab in the rendered label: {patch:?}"
+        );
+
+        let report = workspace_diff(&root).await;
+        assert!(report.repository, "{report:#?}");
+        assert_eq!(report.files.len(), 1, "{report:#?}");
+        let file = &report.files[0];
+        assert_eq!(
+            file.path, "two words",
+            "identity is the NUL record, not the rendered label: {report:#?}"
+        );
         assert_eq!(file.status, "added");
         assert!(
             file.hunks
@@ -1929,6 +2297,9 @@ mod tests {
             report.files.iter().any(|file| file.path == "link.txt"),
             "{report:#?}"
         );
+        // The UI summary must show `total_files` (1), not `files.length`:
+        // these two sections are display units for one path.
+        assert_eq!(report.files.len(), 2, "{report:#?}");
     }
 
     /// Finding 7a: a hunk line that starts with `+++ ` is content. Parsing it

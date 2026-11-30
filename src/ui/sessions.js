@@ -1940,6 +1940,11 @@ function renderDiffPanel(data) {
   }
   const files = Array.isArray(data.files) ? data.files : [];
   const untracked = Array.isArray(data.untracked) ? data.untracked : [];
+  // 文件数是路径数，来自 API 的 --name-only 计数；files 里的一段一段只是
+  // 显示单位（一个文件被 symlink 替换会有两个 patch 段），不能拿来报文件数。
+  const totalFiles = Number.isFinite(Number(data.total_files))
+    ? Number(data.total_files) : files.length;
+  const totalLabel = (data.total_files_exact === false ? "≥ " : "") + totalFiles;
   let additions = 0;
   let deletions = 0;
   for (const file of files) {
@@ -1951,9 +1956,9 @@ function renderDiffPanel(data) {
     ? "base: uncommitted only"
     : "base: " + data.base + (data.base_commit
       ? " @ " + String(data.base_commit).slice(0, 10) : "");
-  els.diffPanelSummary.textContent = files.length + " 个文件  +" + additions + " −" + deletions
+  els.diffPanelSummary.textContent = totalLabel + " 个文件  +" + additions + " −" + deletions
     + (untracked.length ? " · " + untracked.length + " 未跟踪" : "")
-    + (data.total_files > files.length ? " · 共 " + data.total_files + " 个" : "");
+    + (files.length !== totalFiles ? " · 补丁 " + files.length + " 段" : "");
   const notes = [];
   if (data.message) notes.push(data.message);
   if (data.truncated) {
@@ -1961,11 +1966,12 @@ function renderDiffPanel(data) {
       + (data.omitted_files ? "；已省略 " + data.omitted_files + " 个文件" : ""));
   }
   if (untracked.length) notes.push("未跟踪文件只列路径，不生成补丁内容。");
-  if (!files.length && !untracked.length) {
+  if (!totalFiles && !files.length && !untracked.length) {
     notes.push("工作区没有未提交的变更。");
     els.diffPanelStatus.textContent = notes.join(" ");
     return;
   }
+  if (totalFiles && !files.length) notes.push("补丁没有可显示的文件段。");
   els.diffPanelStatus.textContent = notes.join(" ");
   for (const file of files) els.diffPanelBody.appendChild(renderDiffFileCard(file));
   if (untracked.length) {
