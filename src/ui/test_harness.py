@@ -1089,13 +1089,138 @@ async function main(){
       state.lastList = [sbRow("sid-tip", "同一链接", [sigTipRef])];
       rememberChatRefStatus(sbWs.id, sigTipRef.url,
         { state: "ready", state_line: "READY · merge clean" });
+      renderSidebarTree(true);   // 先画出来，拿到这一行的节点
+      const sigTipItem = (() => {
+        const row = sbRowFor("同一链接");
+        return row ? row.querySelector(".tree-ref") : null;
+      })();
+      const sigTipTitleA = sigTipItem ? sigTipItem.title : null;
       const sigTipA = sidebarTreeSig();
       rememberChatRefStatus(sbWs.id, sigTipRef.url,
         { state: "ready", state_line: "MERGED · shipped" });
       const sigTipB = sidebarTreeSig();
-      focusedChk("the tree signature carries the final tooltip text, not only its inputs",
-        sigTipA !== sigTipB && sidebarRefTip(sbWs.id, sigTipRef) === "#48 MERGED",
-        "tip=" + JSON.stringify(sidebarRefTip(sbWs.id, sigTipRef)));
+      // 年龄/文案刻意**不在**签名里：进签名就会每分钟重建整棵树。文案由
+      // refreshSidebarRefTitles 就地改写（同一节点，不重建）。
+      focusedChk("the tree signature ignores tooltip text (no rebuild per minute)",
+        sigTipA === sigTipB,
+        "sigA=" + JSON.stringify(sigTipA) + " sigB=" + JSON.stringify(sigTipB));
+      refreshSidebarRefTitles();
+      // ---- 观测时刻的身份是「这一行」 -------------------------------------
+      // 同一个 URL 出现在别的会话、别的 workspace 是**另一条行**：各有自己的
+      // 观测时刻。只有这一行自己被重新返回才刷新它——否则同 URL 的另一行会
+      // 把它的年龄顶掉（回到响应里的静态秒数）。
+      const obsUrl = "https://github.com/acme/widget/pull/77";
+      const obsRef = (age) => ({ kind: "pr", url: obsUrl, label: "acme/widget#77",
+        short: "#77", state: "ready", state_age_secs: age });
+      const clock = { t: 1000 };
+      window.__eagentRefClock = () => clock.t;
+      noteSidebarRefObservations("obs-ws-a", [{ id: "obs-s1", refs: [obsRef(5)] }]);
+      noteSidebarRefObservations("obs-ws-a", [{ id: "obs-s2", refs: [obsRef(5)] }]);
+      noteSidebarRefObservations("obs-ws-b", [{ id: "obs-s1", refs: [obsRef(5)] }]);
+      clock.t = 1120;
+      // 只重新返回 obs-ws-a/obs-s1（年龄变老），其它两行不再出现。
+      noteSidebarRefObservations("obs-ws-a", [{ id: "obs-s1", refs: [obsRef(70)] }]);
+      focusedChk("a re-returned row refreshes only its own observation clock",
+        sidebarRefAge("obs-ws-a", "obs-s1", obsRef(70)) === 70,
+        "age=" + sidebarRefAge("obs-ws-a", "obs-s1", obsRef(70)));
+      focusedChk("the same URL in another SESSION keeps aging on its own clock",
+        sidebarRefAge("obs-ws-a", "obs-s2", obsRef(5)) === 125,
+        "age=" + sidebarRefAge("obs-ws-a", "obs-s2", obsRef(5)));
+      focusedChk("the same URL in another WORKSPACE keeps aging on its own clock",
+        sidebarRefAge("obs-ws-b", "obs-s1", obsRef(5)) === 125,
+        "age=" + sidebarRefAge("obs-ws-b", "obs-s1", obsRef(5)));
+      // 清理只认「会话不见了」，绝不按年龄：一条 25 小时前的观测仍在列表里，
+      // 就必须继续按它自己的时刻变老（退回静态秒数会把它冻在 1500 分钟）。
+      noteSidebarRefObservations("obs-old", [{ id: "old-s1", refs: [obsRef(90000)] }]);
+      clock.t += 120;
+      noteSidebarRefObservations("obs-old", [{ id: "other", refs: [] }]);
+      focusedChk("an observation older than 24h keeps its clock (no age-based prune)",
+        sidebarRefAge("obs-old", "old-s1", obsRef(90000)) === 90120,
+        "age=" + sidebarRefAge("obs-old", "old-s1", obsRef(90000)));
+      // ---- 紧凑窗口的行必须写回全量底本 --------------------------------
+      // READY/400s 的全量 → 紧凑返回 NEEDS/5s → 下一轮紧凑省略该行：
+      // 结果必须是 NEEDS（带上它自己的 5s 观测时刻），而不是底本里的 READY。
+      const foldUrl = "https://github.com/acme/widget/pull/88";
+      const foldRef = (st, age) => ({ kind: "pr", url: foldUrl, label: "acme/widget#88",
+        short: "#88", state: st, state_age_secs: age });
+      const foldRow = (st, age) => ({ id: "fold-sid", title: "改状态", model: "kimi",
+        status: "Idle", busy: false, active: true,
+        created_at: "2024-01-01T00:00:00Z", last_active_at: "2024-01-01T00:00:00Z",
+        entry_count: 3, refs: [foldRef(st, age)] });
+      const foldTotals = { roots: 1, archived: 0, historical_children: 0, all: 1 };
+      // 真实轮询路径：权威全量（裸数组）→ 紧凑（NEEDS/5s）→ 紧凑（该行省略）。
+      const foldResponses = [
+        [foldRow("ready", 400)],
+        { partial: true, totals: foldTotals, child_counts: {}, summaries: {},
+          sessions: [foldRow("needs", 5)] },
+        { partial: true, totals: foldTotals, child_counts: {}, summaries: {},
+          sessions: [] },
+      ];
+      const foldWs = { id: "fold-ws", name: "Fold", url: "", token: "" };
+      const foldSaved = { workspaces: state.workspaces, workspace: state.workspace,
+        token: state.token, lastList: state.lastList, errors: state.workspaceErrors };
+      state.workspaces = [foldWs]; state.workspace = foldWs; state.token = "";
+      state.workspaceErrors = {};
+      const beforeFoldFetch = globalThis.fetch;
+      let foldAt = 0;
+      globalThis.fetch = (url, opts = {}) => {
+        if (String(url).startsWith("/api/sessions")) {
+          return resp(200, foldResponses[Math.min(foldAt, foldResponses.length - 1)]);
+        }
+        return beforeFoldFetch(url, opts);
+      };
+      const foldIdentity = { url: foldWs.url, token: workspaceToken(foldWs) };
+      clock.t = 3000;
+      await pollWorkspaceSessionsNow(foldWs, foldIdentity); foldAt = 1;
+      clock.t = 3002;
+      await pollWorkspaceSessionsNow(foldWs, foldIdentity); foldAt = 2;   // NEEDS/5s
+      clock.t = 3007;
+      await pollWorkspaceSessionsNow(foldWs, foldIdentity);               // 该行退出窗口
+      globalThis.fetch = beforeFoldFetch;
+      const folded = (state.workspaceLists[foldWs.id] || []).find((s) => s.id === "fold-sid");
+      const foldedRef = folded && folded.refs && folded.refs[0];
+      focusedChk("a compact row is folded into the full baseline (state survives leaving the window)",
+        !!foldedRef && foldedRef.state === "needs",
+        "state=" + (foldedRef && foldedRef.state));
+      // NEEDS 那次观测在 t=3002（age=5 → 观测时刻 2997），现在 t=3007：10 秒。
+      focusedChk("…with its own observation clock and stale decision intact",
+        !!foldedRef && sidebarRefAge("fold-ws", "fold-sid", foldedRef) === 10
+        && sidebarRefStale("fold-ws", "fold-sid", foldedRef) === false,
+        "age=" + (foldedRef ? sidebarRefAge("fold-ws", "fold-sid", foldedRef) : null)
+        + " stale=" + (foldedRef ? sidebarRefStale("fold-ws", "fold-sid", foldedRef) : null));
+      state.workspaces = foldSaved.workspaces; state.workspace = foldSaved.workspace;
+      state.token = foldSaved.token; state.lastList = foldSaved.lastList;
+      state.workspaceErrors = foldSaved.errors;
+      // ---- 删掉的链接不能把键越积越多 ------------------------------------
+      // 同一会话连续把链接换成 100 个不同 URL：键数必须回到当前 refs 数（1）。
+      for (let i = 0; i < 100; i += 1) {
+        noteSidebarRefObservations("churn-ws", [{ id: "churn-sid", refs: [
+          { kind: "pr", url: "https://github.com/acme/widget/pull/" + (900 + i),
+            label: "acme/widget#" + (900 + i), short: "#" + (900 + i),
+            state: "ready", state_age_secs: 5 }] }]);
+      }
+      const churnKeys = [...sidebarRefObservedAt.keys()]
+        .filter((k) => k.startsWith("churn-ws\u0000churn-sid\u0000"));
+      focusedChk("replacing a link drops the old URL's clock (keys == live refs)",
+        churnKeys.length === 1, "keys=" + churnKeys.length);
+      // 紧凑响应没返回的行：键不能被当成「链接被删了」清掉。
+      clock.t = 1120;
+      focusedChk("a row absent from a compact response keeps its clock",
+        sidebarRefAge("obs-ws-a", "obs-s2", obsRef(5)) === 125,
+        "age=" + sidebarRefAge("obs-ws-a", "obs-s2", obsRef(5)));
+      pruneSidebarRefObservations("obs-old", [{ id: "other" }]);
+      focusedChk("a full list without the session drops its clock (falls back to the response age)",
+        sidebarRefAge("obs-old", "old-s1", obsRef(90000)) === 90000,
+        "age=" + sidebarRefAge("obs-old", "old-s1", obsRef(90000)));
+      delete window.__eagentRefClock;
+      focusedChk("the clock seam is optional (gjs has no performance)",
+        Number.isFinite(sidebarRefNow()) && sidebarRefNow() > 0,
+        "now=" + sidebarRefNow());
+      focusedChk("refreshSidebarRefTitles rewrites the SAME node's tooltip (#48 MERGED)",
+        !!sigTipItem && sigTipItem.isConnected
+        && sigTipTitleA === "#48 READY" && sigTipItem.title === "#48 MERGED",
+        "before=" + JSON.stringify(sigTipTitleA)
+        + " after=" + JSON.stringify(sigTipItem && sigTipItem.title));
       state.lastList = sbLastList;
       renderSidebarTree(true);
       state.lastList = [sbRow("sid-parent", "父会话", [sbRef(21)]),
