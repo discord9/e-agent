@@ -19,11 +19,11 @@ does not yet follow semantic versioning strictly.
   READ as positive and is zero now is `PR owner/repo#27 未解决评论已清零`, while
   an unknown count that reads zero is the neutral
   `PR owner/repo#27 当前无未解决评论` — nobody measured a clearing, so none is
-  claimed. `👁` answers with a display value this link has never stated —
-  `当前无未解决评论` included — instead of waiting out that period, and never
-  states a value it already has, not even after the period has run out; an
-  unreadable read in between therefore cannot make a stated count look new, and
-  pressing the button twice cannot repeat itself. A count past the
+  claimed. `👁` answers with a display value that differs from the last
+  value this link announced — `当前无未解决评论` included — instead of waiting
+  out that period, and never restates that last announced value, not even after
+  the period has run out; an unreadable read in between therefore cannot make a
+  stated count look new, and pressing the button twice cannot repeat itself. A count past the
   first page prints as `3+`, and `3+` / `3` are different values, each stated
   once; a count that cannot be read stays `None` — never `0`, so a failed read
   cannot report a pull request as clean. A link added while its threads were
