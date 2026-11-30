@@ -971,6 +971,58 @@ function syncDocumentTitle() {
  * 会话 PR/issue/普通链接（顶部 chip + 内联编辑器）
  * ===================================================================*/
 
+/* 圆点的「上一次观测」记忆：服务端的 60 秒缓存省掉的是 GitHub 调用，不是
+   这一次往返，所以切换会话时先用上一次看到的状态把圆点画上，后台请求到达后
+   照旧整体替换（晚到的真相校正先画上的记忆）。请求本身失败时保留先画上的值
+   —— 它是上一次的真观测，不是猜。「从没见过的 URL」保持没有圆点，绝不凭空
+   造一个。
+   键 = workspace + URL：同一个 URL 由两个 workspace 各自的 server（各自的
+   gh 凭据）观测时，答案可以合法地不同（看得见 / 只能 unknown），所以绝不能拿
+   A 的观测去给 B 播种，也不能让 B 读失败时把 A 的状态留在屏幕上。种子只查
+   当前 workspace 的条目。 */
+const CHAT_REF_STATUS_MEMO_CAP = 256;
+
+/* workspace id 与 URL 都不可能含换行，拼起来是单射的复合键。 */
+function chatRefStatusMemoKey(wsId, url) {
+  return String(wsId || "") + "\n" + url;
+}
+
+function memoChatRefStatus(wsId, url) {
+  const memo = state.chatRefStatusByUrl;
+  const key = chatRefStatusMemoKey(wsId, url);
+  return memo && Object.prototype.hasOwnProperty.call(memo, key) ? memo[key] : undefined;
+}
+
+/* 记一条：先删再写使插入顺序 = 最近写入顺序，超过上限时从头丢最旧的（上限
+   覆盖复合键整体，不按 workspace 分账）。没有定时器，只在写入时整理，所以
+   记忆是有界且随使用自然过期的。 */
+function rememberChatRefStatus(wsId, url, status) {
+  const memo = state.chatRefStatusByUrl;
+  if (!memo || typeof url !== "string" || !url) return;
+  const key = chatRefStatusMemoKey(wsId, url);
+  delete memo[key];
+  memo[key] = status;
+  const keys = Object.keys(memo);
+  for (let i = 0; i < keys.length - CHAT_REF_STATUS_MEMO_CAP; i++) delete memo[keys[i]];
+}
+
+function rememberChatRefStatuses(wsId, statuses) {
+  if (!statuses || typeof statuses !== "object") return;
+  for (const url of Object.keys(statuses)) rememberChatRefStatus(wsId, url, statuses[url]);
+}
+
+/* 只用记忆填这些链接的初始状态，且只查 wsId 这个 workspace 的条目：没有记忆
+   的 URL 不出现在结果里（= 没有圆点）。 */
+function seedChatRefStatuses(refs, wsId) {
+  const statuses = {};
+  for (const ref of refs || []) {
+    if (!ref || typeof ref.url !== "string") continue;
+    const known = memoChatRefStatus(wsId, ref.url);
+    if (known !== undefined) statuses[ref.url] = known;
+  }
+  return statuses;
+}
+
 /* 打开会话时拉取；supported=false（JSONL）时整个编辑区隐藏。 */
 async function fetchChatRefs(id) {
   const wsId = state.workspace.id;
@@ -986,11 +1038,13 @@ async function fetchChatRefs(id) {
     if (!res.ok) throw new Error(text || ("HTTP " + res.status));
     const data = text ? JSON.parse(text) : {};
     if (state.sessionId !== id || state.workspace.id !== wsId || epoch !== sessionOpenEpoch) return;
+    const refs = Array.isArray(data.refs) ? data.refs : [];
     state.sessionRefs = {
       id,
       supported: data.supported !== false,
-      refs: Array.isArray(data.refs) ? data.refs : [],
-      statuses: {},
+      refs,
+      // 第一帧就有圆点：先用记忆里这些 URL 的上一次观测填上，不等 /refs/status。
+      statuses: seedChatRefStatuses(refs, wsId),
       editorOpen: false, kind: "", draft: "", error: "", busy: false,
       retrying: "", refreshing: false, checking: false,
     };
@@ -1037,11 +1091,13 @@ async function fetchChatRefStatuses(id, opts) {
       // full chip rebuild (focus stays inside the popover) and no notice.
       if (Object.prototype.hasOwnProperty.call(next, opts.url)) {
         st.statuses[opts.url] = next[opts.url];
+        rememberChatRefStatus(wsId, opts.url, next[opts.url]);
         applyChatRefStatus(st, opts.url);
       }
       return;
     }
     st.statuses = next;
+    rememberChatRefStatuses(wsId, next);
     renderChatRefs();
   } catch (_e) {
     // 状态是附加信息：读不到就没有小圆点，链接本身照常可用。
@@ -1169,6 +1225,9 @@ async function refreshChatRefs(id) {
     if (state.sessionRefs !== st) return;
     if (state.sessionId !== id || state.workspace.id !== wsId) return;
     st.refs = Array.isArray(data.refs) ? data.refs : [];
+    // 新出现的链接若在别的会话里已有答案，先用它画点（只补缺失的 URL，
+    // 已经在显示的状态不被覆盖）；随后照旧问一次状态。
+    st.statuses = Object.assign(seedChatRefStatuses(st.refs, wsId), st.statuses);
     renderChatRefs();
     fetchChatRefStatuses(id);
   } catch (_e) {
