@@ -128,11 +128,18 @@ function parseHtml(html){
   return roots;
 }
 function matchSel(el, sel){
+  // 逗号选择器（真实 closest()/querySelector 的并集语义）：任一分支命中即命中。
+  // 页面只在 .chat-refs 的滚轮排除表里用它，必须先于空格切分处理（否则
+  // ".a, .b" 会被当成后代组合器）。
+  const raw = String(sel);
+  if (raw.indexOf(",") >= 0) {
+    return raw.split(",").some((one) => one.trim() && matchSel(el, one.trim()));
+  }
   // 支持后代组合器（"a b"）：末段须命中 el，前面各段按从近到远依次命中
   // el 的祖先链（真实 DOM querySelector 语义）。无空格时行为与旧版一致
   // （.a.b 多类 / tag.class 单段）。fake DOM 只被这两个 .orbit-badge text
   // 断言用到后代选择器，其余选择器均为单段，互不影响。
-  const sels = String(sel).trim().split(/\s+/);
+  const sels = raw.trim().split(/\s+/);
   if (sels.length > 1) {
     const last = sels[sels.length - 1];
     if (!matchSel(el, last)) return false;
@@ -1398,6 +1405,79 @@ async function main(){
             state.sessionRefs.refs = keepRefs;
             state.sessionRefs.editorOpen = false;
             renderChatRefs();
+
+            /* ---- 滚轮：deltaMode 换算 + 监听挂在整块上 --------------------
+               两个真实成因（真实浏览器已验证「监听在、像素模式能滚」）：
+               (1) deltaY 被当成像素吃下去，而 Firefox /「按行滚动」的鼠标发
+                   deltaMode=1、deltaY=±3 —— 一格只走 3px，观感就是滚不动，
+                   还被 preventDefault 把页面滚动一并吃掉；
+               (2) 监听只挂在 22px 的滚动行上，指针落在下半行（按钮行）或那道
+                   4px 缝隙里时，滚轮什么都不滚。
+               假 DOM 没有布局引擎（也没有 scrollLeft 的自动夹紧），所以这里
+               只断言：换算函数、绑定目标（整块一次、滚动行零次）、以及哪些
+               事件归属被劫持。 */
+            focusedChk("wheel deltas are converted by deltaMode, never used as pixels",
+              chatRefWheelStep(120, 0, 500) === 120
+              && chatRefWheelStep(3, 1, 500) === 48
+              && chatRefWheelStep(1, 2, 500) === 500
+              && chatRefWheelStep(-3, 1, 500) === -48,
+              [chatRefWheelStep(120, 0, 500), chatRefWheelStep(3, 1, 500),
+               chatRefWheelStep(1, 2, 500), chatRefWheelStep(-3, 1, 500)].join(" / "));
+
+            // 绑定：`.chat-refs` 上有且只有一个 wheel 监听（重建两次也不叠），
+            // 滚动行自己没有（否则指针在缝隙里就没反应）。
+            renderChatRefs();
+            renderChatRefs();
+            const wheelStrip = () => host.querySelector(".chat-ref-scroll");
+            const hostWheel = host._listeners["wheel"] || [];
+            focusedChk("the wheel is bound to the whole .chat-refs block, exactly once",
+              hostWheel.length === 1
+              && (wheelStrip()._listeners["wheel"] || []).length === 0,
+              "host=" + hostWheel.length + " strip="
+              + ((wheelStrip()._listeners["wheel"] || []).length));
+
+            // 事件路径：溢出时纵向滚轮才被劫持，且按 deltaMode 换算后滚 strip。
+            const fireWheel = (target, deltaY, deltaX, deltaMode) => {
+              let prevented = false;
+              const ev = { type: "wheel", target, deltaY, deltaX, deltaMode,
+                preventDefault() { prevented = true; } };
+              for (const fn of hostWheel) fn(ev);
+              return prevented;
+            };
+            const armStrip = (width, total) => {
+              const s = wheelStrip();
+              s.scrollLeft = 0; s.clientWidth = width; s.scrollWidth = total;
+              return s;
+            };
+            let wheelCase = armStrip(200, 900);
+            const lowerHalfPrevented = fireWheel(host, 3, 0, 1);
+            focusedChk("a wheel over the block's lower half scrolls the strip (line mode)",
+              wheelCase.scrollLeft === 48 && lowerHalfPrevented === true,
+              "scrollLeft=" + wheelCase.scrollLeft + " prevented=" + lowerHalfPrevented);
+            wheelCase = armStrip(200, 900);
+            const wrapPrevented = fireWheel(host.querySelector(".chat-ref-scroll-wrap"), 120, 0, 0);
+            focusedChk("a wheel over the chip row scrolls it by pixels",
+              wheelCase.scrollLeft === 120 && wrapPrevented === true,
+              "scrollLeft=" + wheelCase.scrollLeft + " prevented=" + wrapPrevented);
+            wheelCase = armStrip(200, 900);
+            const actionsPrevented = fireWheel(host.querySelector(".chat-ref-actions"), 3, 0, 1);
+            const addPrevented = fireWheel(host.querySelector(".chat-ref-add"), 3, 0, 1);
+            const popPrevented = fireWheel(chipFor(prUrl).querySelector(".chat-ref-popover"), 3, 0, 1);
+            focusedChk("the button row and the floats keep their own wheel",
+              wheelCase.scrollLeft === 0 && actionsPrevented === false
+              && addPrevented === false && popPrevented === false,
+              "scrollLeft=" + wheelCase.scrollLeft + " actions=" + actionsPrevented
+              + " button=" + addPrevented + " popover=" + popPrevented);
+            wheelCase = armStrip(200, 900);
+            const trackpadPrevented = fireWheel(host, 6, 40, 0);
+            focusedChk("a trackpad horizontal pan over the block is not hijacked",
+              wheelCase.scrollLeft === 0 && trackpadPrevented === false,
+              "scrollLeft=" + wheelCase.scrollLeft + " prevented=" + trackpadPrevented);
+            wheelCase = armStrip(900, 900);
+            const fitsPrevented = fireWheel(host, 3, 0, 1);
+            focusedChk("a strip that does not overflow leaves the page scrolling alone",
+              wheelCase.scrollLeft === 0 && fitsPrevented === false,
+              "scrollLeft=" + wheelCase.scrollLeft + " prevented=" + fitsPrevented);
 
             // Edge fades: only the side that still has hidden content.
             const stripHint = host.querySelector(".chat-ref-scroll");
