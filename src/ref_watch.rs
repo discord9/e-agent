@@ -678,11 +678,12 @@ impl LinkWatch {
             },
             failing: baseline.failing.clone(),
             review: baseline.review,
-            // The add-time observation already counted the open threads: the
-            // first poll compares against it instead of reporting them as a
-            // `0 → N` change that happened before the link existed.
+            // The add-time observation already read this very page: the first
+            // poll compares against it instead of reporting the open threads as
+            // a `0 → N` change that happened before the link existed. It is the
+            // FIRST page plus its floor flag, never the chip's total.
             unresolved: baseline.unresolved,
-            capped: false,
+            capped: baseline.unresolved_capped,
         });
         // Everything before the add observation is history; only later
         // comments/reviews are news. Whole seconds, because that is the
@@ -841,13 +842,6 @@ impl LinkWatch {
             return Step::Idle;
         }
 
-        let previous = self.prev.clone().unwrap_or_default();
-        let mut reminder = Reminder {
-            tick,
-            last: &mut self.last_unresolved_notice_at,
-            announced: &mut self.announced_unresolved,
-        };
-        let mut lines = transitions(&self.link, &previous, &observed, &mut reminder);
         let mut comments = Vec::new();
 
         // New issue/conversation comments. The endpoint's own `since=` filter
@@ -899,6 +893,17 @@ impl LinkWatch {
         // Only mention a comment burst when no transition already names the
         // link; the sample shape stays one transition line + one comment.
         comments.extend(reviewed);
+        // The transitions are computed HERE, after the last read that can
+        // still fail: a poll that returns early above emits nothing, so it must
+        // also consume nothing — a reminder whose clock was spent by a read the
+        // human never saw would be silently lost.
+        let previous = self.prev.clone().unwrap_or_default();
+        let mut reminder = Reminder {
+            tick,
+            last: &mut self.last_unresolved_notice_at,
+            announced: &mut self.announced_unresolved,
+        };
+        let mut lines = transitions(&self.link, &previous, &observed, &mut reminder);
         if lines.is_empty() && !comments.is_empty() {
             lines.push(format!("{} 收到新评论", label(&self.link)));
         }
@@ -1521,19 +1526,18 @@ struct ThreadPage {
 }
 
 /// The count as this watcher COMPARES and PRINTS it: `None` is "not read"
-/// (never `0`), and a count past the first page is a floor. The floor is
-/// clamped to the page size so a chip count that walked further (an add-time
-/// baseline of, say, 500 open threads in five pages) compares equal to the
-/// `100+` this one-page read sees, instead of looking like a change.
+/// (never `0`), and a page that advertised another one is a floor. Both halves
+/// are ONE PAGE — the page this watcher reads and the page an add-time
+/// observation stores — so the two numbers are commensurable by construction
+/// and no total is ever guessed back into a page.
 fn unresolved_value(observed: &Observed) -> Option<(u32, bool)> {
     let count = observed.unresolved?;
-    let capped = observed.capped || count > THREAD_PAGE;
-    if capped && count == 0 {
-        // "At least zero" is not a clean pull request: page two may hold every
-        // open thread. Unknown, then — never `Some(0)`.
+    if observed.capped && count == 0 {
+        // "At least zero" is not a clean pull request: the open threads may all
+        // sit behind page one. Unknown, then — never `Some(0)`.
         return None;
     }
-    Some((count.min(THREAD_PAGE), capped))
+    Some((count, observed.capped))
 }
 
 /// A wall-clock instant cut back to a WHOLE SECOND — the resolution GitHub
@@ -1614,27 +1618,46 @@ fn transitions(
     // included — and, while it stays above zero, once every
     // `UNRESOLVED_REMINDER`. A count that could not be read is `None` and says
     // nothing at all: never a count, never a clearing.
+    //
+    // The value is the DISPLAYED pair `(count, floor)`, so `100+` and `100` are
+    // two different values: establishing a floor and lifting one are each said
+    // once. The same value is never said twice in a row by a `👁` press, even
+    // when the period has run out — a press answers, it does not repeat.
     let before = unresolved_value(previous);
     let after = unresolved_value(now);
     if let Some(count) = after {
         let changed = before != after;
-        // "Clean" is a state, not a nag: only a count that was READ as zero can
-        // be a clearing, and only a count above zero is ever reminded.
-        let cleared = matches!(before, Some((known, _)) if known > 0) && count.0 == 0;
-        let due = count.0 > 0
-            && (reminder.last.is_some_and(|at| {
+        // "已清零" claims a count was CLEARED, so it needs a count that was
+        // read as a positive number before. An unknown count that reads zero is
+        // simply the first count — the neutral wording, no claim about a past.
+        let cleared = matches!(before, Some((known, _)) if known > 0);
+        let due = if reminder.tick.woken {
+            // A press answers a value this link has not stated yet.
+            *reminder.announced != Some(count)
+        } else {
+            // A timer tick repeats the value on its own period.
+            reminder.last.is_some_and(|at| {
                 reminder.tick.now.saturating_duration_since(at) >= UNRESOLVED_REMINDER
-            }) || (reminder.tick.woken && *reminder.announced != Some(count)));
-        if cleared || (count.0 > 0 && (changed || due)) {
-            let floor = if count.1 { "+" } else { "" };
-            let count = count.0;
-            lines.push(if count == 0 {
-                format!("{} 未解决评论已清零", label(link))
-            } else {
-                format!("{} 有 {count}{floor} 条未解决评论", label(link))
-            });
+            })
+        };
+        let said = if count.0 > 0 {
+            (changed || due).then(|| {
+                let floor = if count.1 { "+" } else { "" };
+                format!("{} 有 {}{floor} 条未解决评论", label(link), count.0)
+            })
+        } else {
+            changed.then(|| {
+                if cleared {
+                    format!("{} 未解决评论已清零", label(link))
+                } else {
+                    format!("{} 当前无未解决评论", label(link))
+                }
+            })
+        };
+        if let Some(line) = said {
+            lines.push(line);
             *reminder.last = Some(reminder.tick.now);
-            *reminder.announced = after;
+            *reminder.announced = Some(count);
         }
     }
     lines
@@ -2414,13 +2437,15 @@ mod tests {
         );
 
         // Add #77 while the watcher is live: the status prewarm observed it
-        // as OPEN with no failures. The watcher's built-in poll (now) sees
+        // as OPEN with no failures and no open threads (the add-time read
+        // covers every dimension the watcher compares, so an unchanged first
+        // poll has nothing to say). The watcher's built-in poll (now) sees
         // that as its baseline, so the add itself emits nothing.
         seed_baseline_for_test(
             "add-77",
             "pr",
             &added.url,
-            status_for_test(OPEN, None, Vec::new(), None),
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(0, false),
         );
         assert_eq!(
             watcher
@@ -2519,7 +2544,7 @@ mod tests {
             "add-78",
             "pr",
             &stable.url,
-            status_for_test(NEEDS, None, vec!["build".into()], None),
+            status_for_test(NEEDS, None, vec!["build".into()], None).with_unresolved_page(0, false),
         );
         let fetch2 = fake2.fetch();
         let mut watcher2 = Watcher::for_session("add-78");
@@ -2676,6 +2701,29 @@ mod tests {
         start + Duration::from_secs(minutes * 60)
     }
 
+    /// How many lines of `message` are EXACTLY this one. A notice is a set of
+    /// whole lines, so `contains` can neither tell a line from a fragment of
+    /// another line nor one notice from two. Line one carries the header
+    /// prefix, which `render` adds to the first event line.
+    fn lines_equal(message: &str, line: &str) -> usize {
+        message
+            .lines()
+            .filter(|candidate| {
+                *candidate == line
+                    || candidate.strip_prefix(HEADER).map(str::trim_start) == Some(line)
+            })
+            .count()
+    }
+
+    /// One poll's GraphQL reads: the ONE request that answers both the review
+    /// decision and the review-thread page.
+    fn graphql_reads(fake: &FakeGh) -> Vec<Request> {
+        fake.requests()
+            .into_iter()
+            .filter(|request| request.path == "graphql")
+            .collect()
+    }
+
     /// Unresolved review comments are the one number that can sit still for
     /// days, so they are the one notice that REPEATS: a change is news once,
     /// and while the count stays above zero the link says it again every
@@ -2699,6 +2747,7 @@ mod tests {
 
         // 0 → 3 is a change, in the established wording.
         fake.threads(None, 3, false);
+        let reads_before = graphql_reads(&fake).len();
         let message = watcher
             .poll(
                 std::slice::from_ref(&link),
@@ -2708,9 +2757,25 @@ mod tests {
             )
             .await
             .expect("new unresolved comments are one turn");
-        assert!(
-            message.contains("PR acme/widget#27 有 3 条未解决评论"),
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
+            1,
             "{message}"
+        );
+        // One request answers both halves: the count is never a second call.
+        let reads = graphql_reads(&fake);
+        assert_eq!(
+            reads.len(),
+            reads_before + 1,
+            "one poll, one GraphQL read: {reads:?}"
+        );
+        let query = reads
+            .last()
+            .and_then(|read| read.query.as_deref())
+            .unwrap_or_default();
+        assert!(
+            query.contains("reviewThreads(first: 100)"),
+            "the thread page rides the decision request: {query}"
         );
         assert!(message.starts_with(HEADER), "{message}");
         assert!(message.ends_with(DISCLAIMER), "{message}");
@@ -2740,8 +2805,9 @@ mod tests {
             )
             .await
             .expect("a count that never settles is reminded, not dropped");
-        assert!(
-            message.contains("PR acme/widget#27 有 3 条未解决评论"),
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
+            1,
             "{message}"
         );
     }
@@ -2775,8 +2841,9 @@ mod tests {
             )
             .await
             .expect("a cleared count is one turn");
-        assert!(
-            message.contains("PR acme/widget#27 未解决评论已清零"),
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 未解决评论已清零"),
+            1,
             "{message}"
         );
     }
@@ -2838,7 +2905,7 @@ mod tests {
             "unresolved-79",
             "pr",
             &added.url,
-            status_for_test(OPEN, None, Vec::new(), None).with_unresolved(3),
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(3, false),
         );
         // The add-time observation already knew about the three threads.
         assert_eq!(
@@ -2855,8 +2922,9 @@ mod tests {
             .poll(std::slice::from_ref(&added), &*fetch, Instant::now(), at(2))
             .await
             .expect("a thread added after the add is one turn");
-        assert!(
-            message.contains("PR acme/widget#79 有 4 条未解决评论"),
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#79 有 4 条未解决评论"),
+            1,
             "{message}"
         );
     }
@@ -2865,6 +2933,7 @@ mod tests {
     /// hold back — the human asked, so it must not be told to wait — and never
     /// twice for the same count, so pressing it twice cannot repeat itself.
     #[tokio::test]
+
     async fn a_check_now_answers_a_count_the_cooldown_would_hold_back() {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
@@ -2881,7 +2950,8 @@ mod tests {
             None
         );
 
-        // Inside the reminder period an ordinary poll is silent...
+        // Inside the reminder period an ordinary poll is silent; a check-now
+        // answers with the current count.
         let woken = watcher
             .poll_woken(
                 std::slice::from_ref(&link),
@@ -2891,12 +2961,13 @@ mod tests {
             )
             .await
             .expect("a check-now answers with the current count");
-        assert!(
-            woken.contains("PR acme/widget#27 有 3 条未解决评论"),
+        assert_eq!(
+            lines_equal(&woken, "PR acme/widget#27 有 3 条未解决评论"),
+            1,
             "{woken}"
         );
 
-        // ...and a second press on the same count is not a new answer.
+        // A second press on the same value is not a second answer.
         assert_eq!(
             watcher
                 .poll_woken(
@@ -2909,11 +2980,44 @@ mod tests {
             None,
             "pressing check-now twice on one count is not a second notice"
         );
+
+        // The wake's "never the same display value twice" rule outranks the
+        // period: a value already stated is not stated again by a press,
+        // however long ago it was stated.
+        assert_eq!(
+            watcher
+                .poll_woken(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 40),
+                    at(2400)
+                )
+                .await,
+            None,
+            "a press repeats nothing, not even after the reminder period"
+        );
+
+        // The ordinary tick at that same point in time is what repeats it.
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 45),
+                at(2700),
+            )
+            .await
+            .expect("an unchanged count still comes back on its own period");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
+            1,
+            "{message}"
+        );
     }
 
     /// A thread list that cannot be read is UNKNOWN: never `0`, so it neither
     /// announces a clearing nobody saw nor invents a count.
     #[tokio::test]
+
     async fn an_unreadable_thread_list_is_unknown_and_never_zero() {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
@@ -2938,21 +3042,27 @@ mod tests {
             None
         );
 
-        // ...and the list reads EMPTY afterwards: an unknown count becoming
-        // zero is not "the comments were cleared", because nobody ever read a
-        // count to clear.
+        // ...and the list reads EMPTY afterwards. An unknown count becoming
+        // zero was never CLEARED by anything anybody measured, so the wording
+        // stays neutral: it is a first count, not the opposite of `0 → 3`.
         fake.threads(None, 0, false);
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 5),
+                at(300),
+            )
+            .await
+            .expect("a first count of zero is stated neutrally");
         assert_eq!(
-            watcher
-                .poll(
-                    std::slice::from_ref(&link),
-                    &*fetch,
-                    later(start, 5),
-                    at(300)
-                )
-                .await,
-            None,
-            "an unread count is not a count of zero"
+            lines_equal(&message, "PR acme/widget#27 当前无未解决评论"),
+            1,
+            "{message}"
+        );
+        assert!(
+            !message.contains("已清零"),
+            "nobody saw a count to clear: {message}"
         );
 
         // A failed read is a failure, not a quiet "clean" either.
@@ -2969,7 +3079,7 @@ mod tests {
             None
         );
 
-        // The first REAL count is announced as such: nothing was lost.
+        // The next REAL count is announced as such: nothing was lost.
         *fake.broken.lock().unwrap() = None;
         fake.threads(None, 3, false);
         let message = watcher
@@ -2981,8 +3091,9 @@ mod tests {
             )
             .await
             .expect("a count that finally reads is news");
-        assert!(
-            message.contains("PR acme/widget#27 有 3 条未解决评论"),
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
+            1,
             "{message}"
         );
     }
@@ -3007,6 +3118,7 @@ mod tests {
         );
 
         fake.threads(None, THREAD_PAGE as usize, true);
+        let reads_before = graphql_reads(&fake).len();
         let message = watcher
             .poll(
                 std::slice::from_ref(&link),
@@ -3016,9 +3128,206 @@ mod tests {
             )
             .await
             .expect("a floor is still a count worth one turn");
-        assert!(
-            message.contains("PR acme/widget#27 有 100+ 条未解决评论"),
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 100+ 条未解决评论"),
+            1,
             "{message}"
+        );
+        // The floor rides the decision request: one read, never two.
+        assert_eq!(
+            graphql_reads(&fake).len(),
+            reads_before + 1,
+            "one poll, one GraphQL read"
+        );
+    }
+
+    /// A poll whose LATER read fails must not spend a reminder it never sent:
+    /// the count was still unannounced, so the retry has to state it exactly
+    /// once — the failed tick leaves no trace in the reminder's own memory.
+    #[tokio::test]
+    async fn a_failed_comment_read_does_not_consume_the_reminder() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        fake.threads(None, 3, false);
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let start = Instant::now();
+        // The baseline saw three open threads and said nothing.
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, start, at(0))
+                .await,
+            None
+        );
+
+        // This wake reads the thread page fine and then fails on the comment
+        // list, which is AFTER the count was observed: a failed poll emits
+        // nothing, commits nothing, and must consume nothing.
+        *fake.broken.lock().unwrap() = Some(format!(
+            "repos/acme/widget/issues/27/comments?since={}&per_page=100",
+            since(at(0))
+        ));
+        assert_eq!(
+            watcher
+                .poll_woken(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 5),
+                    at(300)
+                )
+                .await,
+            None,
+            "a failed read emits nothing"
+        );
+
+        // The retry answers the count the failed poll must not have consumed.
+        *fake.broken.lock().unwrap() = None;
+        let message = watcher
+            .poll_woken(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 6),
+                at(360),
+            )
+            .await
+            .expect("the unannounced count is answered once, by the retry");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
+            1,
+            "{message}"
+        );
+
+        // ...and only once: a third press has nothing new to say.
+        assert_eq!(
+            watcher
+                .poll_woken(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 7),
+                    at(420)
+                )
+                .await,
+            None
+        );
+    }
+
+    /// The add-time baseline is the FIRST thread page — the one page the
+    /// watcher itself reads — not the total the chip's badge counts. A pull
+    /// request whose other open threads sit behind page one must not look like
+    /// a change on the add's first poll.
+    #[tokio::test]
+    async fn an_add_baselines_the_first_thread_page_the_watcher_reads() {
+        use crate::link_status::{OPEN, seed_baseline_for_test, status_for_test};
+
+        let added = crate::link_status::target("pr", "https://github.com/acme/widget/pull/81")
+            .expect("a GitHub PR target");
+        let fake = FakeGh::default();
+        seed_pr(&fake, "acme/widget", 81, "abc123");
+        // Page one: three threads, one of them open, another page advertised.
+        // Page two: the two other open threads the chip's badge counts, which
+        // makes the badge `3` while this page is `1+`.
+        fake.threads(None, 1, true);
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("unresolved-81");
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+
+        seed_baseline_for_test(
+            "unresolved-81",
+            "pr",
+            &added.url,
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(1, true),
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&added), &*fetch, Instant::now(), at(1))
+                .await,
+            None,
+            "the add-time first page is the page this poll reads"
+        );
+
+        // The seeded page is a real count, not a blindfold: a change is news.
+        fake.threads(None, 4, false);
+        let message = watcher
+            .poll(std::slice::from_ref(&added), &*fetch, Instant::now(), at(2))
+            .await
+            .expect("a changed count after the add is one turn");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#81 有 4 条未解决评论"),
+            1,
+            "{message}"
+        );
+    }
+
+    /// `100+` and `100` are different display VALUES: a floor being
+    /// established, and a floor being lifted, are each a change, and each is
+    /// stated exactly once.
+    #[tokio::test]
+    async fn a_floor_and_an_exact_hundred_are_different_values() {
+        use crate::link_status::THREAD_PAGE;
+
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let start = Instant::now();
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, start, at(0))
+                .await,
+            None
+        );
+
+        // 0 → 100+ (the page advertised another one): a floor.
+        fake.threads(None, THREAD_PAGE as usize, true);
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 5),
+                at(300),
+            )
+            .await
+            .expect("a floor is a value worth one turn");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 100+ 条未解决评论"),
+            1,
+            "{message}"
+        );
+
+        // 100+ → 100 (the page says there is none more): the floor lifted is
+        // a change of its own, said once.
+        fake.threads(None, THREAD_PAGE as usize, false);
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 10),
+                at(600),
+            )
+            .await
+            .expect("the floor lifting is one turn");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 100 条未解决评论"),
+            1,
+            "{message}"
+        );
+
+        // The same value again is silent (inside the reminder period).
+        assert_eq!(
+            watcher
+                .poll(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 15),
+                    at(900)
+                )
+                .await,
+            None
         );
     }
 
@@ -4051,7 +4360,7 @@ mod tests {
             "unlink-close-readd",
             "pr",
             &link.url,
-            status_for_test(OPEN, None, Vec::new(), None),
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(0, false),
         );
         assert_eq!(
             watcher
@@ -4130,7 +4439,7 @@ mod tests {
             "terminal-readd",
             "pr",
             &link.url,
-            status_for_test(OPEN, None, Vec::new(), None),
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(0, false),
         );
         assert_eq!(
             watcher
@@ -4183,7 +4492,7 @@ mod tests {
                 session,
                 "pr",
                 &link.url,
-                status_for_test(READY, None, Vec::new(), None),
+                status_for_test(READY, None, Vec::new(), None).with_unresolved_page(0, false),
             );
         }
         for watcher in [&mut unlinked, &mut kept] {
@@ -4495,7 +4804,7 @@ mod tests {
             "pr",
             &link.url,
             at_sub(0, 800_000_000),
-            status_for_test(OPEN, None, Vec::new(), None),
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(0, false),
         );
         // A comment that was already there when the link was added.
         fake.set(
@@ -4746,7 +5055,7 @@ mod tests {
         let open = gate.clone();
         let prewarm = prewarm_for_test("poll-first", "pr", &fresh.url, move || async move {
             open.notified().await;
-            status_for_test(OPEN, None, Vec::new(), None)
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(0, false)
         })
         .expect("a pending add");
 
@@ -4823,7 +5132,7 @@ mod tests {
                 if merged {
                     status_for_test(MERGED, Some("merged"), Vec::new(), None)
                 } else {
-                    status_for_test(OPEN, None, Vec::new(), None)
+                    status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(0, false)
                 },
             );
             assert_eq!(

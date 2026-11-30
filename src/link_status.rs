@@ -114,10 +114,15 @@ pub(crate) struct WatchBaseline {
     pub failing: Vec<String>,
     /// The normalized review decision, if one exists.
     pub review: Option<ReviewDecision>,
-    /// Unresolved review threads, when they were read. `None` is "not read,
-    /// or the read failed" — NEVER `Some(0)`, which would make a link added
-    /// with open threads report them as a `0 → 3` change five minutes later.
+    /// Unresolved review threads on the FIRST page of `reviewThreads`, when it
+    /// was read — the same one page the watcher itself reads, never the total
+    /// across pages (that number would look like a change on the first poll).
+    /// `None` is "not read, or the read failed" — NEVER `Some(0)`, which would
+    /// make a link added with open threads report them as a `0 → 3` change.
     pub unresolved: Option<u32>,
+    /// GitHub advertised another thread page, so `unresolved` is a FLOOR
+    /// (`3+`) — the exact shape the watcher's own read has.
+    pub unresolved_capped: bool,
 }
 
 /// One link's status: the state token the chip's dot paints, the single
@@ -422,11 +427,16 @@ async fn gh_status_with(program: &str, target: &Target) -> LinkStatus {
         let threads = unresolved_threads(program, target).await;
         status.unresolved = threads.unresolved;
         status.unresolved_capped = threads.capped;
-        // The watcher baselines the SAME observation: a link added while three
-        // threads were already open must not report them as a `0 → 3` change
-        // on its first poll.
+        // The watcher baselines the SAME read — but only the part it will
+        // compare against: the FIRST page, with its own floor flag. The badge's
+        // total is a different number (it sums every page), so a link added
+        // with three open threads would otherwise look like a change on its
+        // first poll.
         if let Some(watch) = &mut status.watch {
-            watch.unresolved = threads.unresolved;
+            (watch.unresolved, watch.unresolved_capped) = match threads.first {
+                Some((unresolved, more)) => (Some(unresolved), more),
+                None => (None, false),
+            };
         }
         status
     } else {
@@ -440,10 +450,16 @@ async fn gh_status_with(program: &str, target: &Target) -> LinkStatus {
 /// read, or the read failed" — the chip paints nothing rather than `0`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Threads {
+    /// Every page the walk reached: what the chip's badge counts.
     unresolved: Option<u32>,
-    /// The read hit [`MAX_THREAD_PAGES`] with another page advertised, so
+    /// The walk hit [`MAX_THREAD_PAGES`] with another page advertised, so
     /// `unresolved` is a floor.
     capped: bool,
+    /// The FIRST page exactly as the watcher reads it — its own unresolved
+    /// count and whether it advertised another page. The watcher compares one
+    /// page, so its baseline must be that page: the total above would look
+    /// like a change on the link's first poll.
+    first: Option<(u32, bool)>,
 }
 
 /// One page of `reviewThreads`: how many threads in it are unresolved, and
@@ -487,10 +503,14 @@ fn thread_page(doc: &Value) -> Option<ThreadPage> {
 /// last page; a walk that stops at the cap reports a FLOOR.
 async fn unresolved_threads(program: &str, target: &Target) -> Threads {
     let mut total = 0u32;
+    let mut first: Option<(u32, bool)> = None;
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_THREAD_PAGES {
         let Some(query) = threads_query(target, cursor.as_deref()) else {
-            return Threads::default();
+            return Threads {
+                first,
+                ..Threads::default()
+            };
         };
         // The exact same `gh api graphql` plumbing (and the same HTTP-status
         // reading) the watcher's aggregate-review read uses: one command line,
@@ -508,21 +528,31 @@ async fn unresolved_threads(program: &str, target: &Target) -> Threads {
         // cache stores the `unknown` answer and the next explicit ask is a TTL
         // away, so a rate-limited repository cannot become a retry storm.
         if reply.status != 200 {
-            return Threads::default();
+            return Threads {
+                first,
+                ..Threads::default()
+            };
         }
         let Some(page) = serde_json::from_slice::<Value>(&reply.body)
             .ok()
             .as_ref()
             .and_then(thread_page)
         else {
-            return Threads::default();
+            return Threads {
+                first,
+                ..Threads::default()
+            };
         };
+        if first.is_none() {
+            first = Some((page.unresolved, page.next.is_some()));
+        }
         total = total.saturating_add(page.unresolved);
         match page.next {
             None => {
                 return Threads {
                     unresolved: Some(total),
                     capped: false,
+                    first,
                 };
             }
             Some(next) => cursor = Some(next),
@@ -532,6 +562,7 @@ async fn unresolved_threads(program: &str, target: &Target) -> Threads {
     Threads {
         unresolved: Some(total),
         capped: true,
+        first,
     }
 }
 
@@ -698,6 +729,7 @@ fn pr_status(json: &Value) -> LinkStatus {
         // The threads are a SECOND, staged read this mapping never sees: the
         // caller that makes it fills the baseline's half in with the count.
         unresolved: None,
+        unresolved_capped: false,
     });
     status
 }
@@ -723,6 +755,7 @@ fn issue_status(json: &Value) -> LinkStatus {
         review: None,
         // An issue has no review threads: nothing to read, nothing claimed.
         unresolved: None,
+        unresolved_capped: false,
     });
     status
 }
@@ -1513,20 +1546,24 @@ pub(crate) fn status_for_test(
         failing,
         review: review.and_then(ReviewDecision::from_token),
         unresolved: None,
+        unresolved_capped: false,
     });
     status
 }
 
 #[cfg(test)]
 impl LinkStatus {
-    /// The same observation with a thread count, for the watcher tests that
-    /// need an add-time baseline which already saw unresolved comments. The
-    /// count is written to BOTH halves — the chip's badge and the watcher's
-    /// baseline are one observation, never two numbers.
-    pub(crate) fn with_unresolved(mut self, unresolved: u32) -> Self {
+    /// The same observation with the FIRST `reviewThreads` page, for the
+    /// watcher tests that need an add-time baseline which already saw
+    /// unresolved comments. `more` is the floor flag the page advertised. Both
+    /// halves are written: the chip's badge and the watcher's baseline are one
+    /// observation, never two numbers.
+    pub(crate) fn with_unresolved_page(mut self, unresolved: u32, more: bool) -> Self {
         self.unresolved = Some(unresolved);
+        self.unresolved_capped = more;
         if let Some(watch) = &mut self.watch {
             watch.unresolved = Some(unresolved);
+            watch.unresolved_capped = more;
         }
         self
     }
@@ -2390,12 +2427,19 @@ mod tests {
             !status.unresolved_capped,
             "the last page said there is none more"
         );
-        // The add-time baseline carries the SAME count, so a link added with
-        // open threads has nothing to report on its first poll.
+        // The badge counts EVERY page, but the watcher reads only the first
+        // one — so the baseline must be that page (`1`, with more advertised),
+        // never the `3` the badge shows: a total would look like a change on
+        // the add's first poll.
+        let watch = status.watch.as_ref().expect("a PR has a baseline");
         assert_eq!(
-            status.watch.as_ref().and_then(|watch| watch.unresolved),
-            Some(3),
-            "the watcher baselines the count the chip shows"
+            watch.unresolved,
+            Some(1),
+            "the watcher baselines the FIRST thread page, not the badge total"
+        );
+        assert!(
+            watch.unresolved_capped,
+            "page one advertised another page, so that count is a floor"
         );
         // The rest of the observation is untouched by the second read.
         assert_eq!(status.state, READY);
@@ -2879,6 +2923,7 @@ mod tests {
                 failing: Vec::new(),
                 review: Some(ReviewDecision::Approved),
                 unresolved: None,
+                unresolved_capped: false,
             }
         );
         // Without `mergedAt` the state alone still says merged.

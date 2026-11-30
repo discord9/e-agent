@@ -484,8 +484,10 @@ force the wake issues no request and reports the reset instead.
 
 Only transitions become a turn: checks going from all-passing (or pending) to
 failing, a review decision becoming changes-requested or approved, a merge, a
-close, and new comments/reviews. Several changes found in one poll coalesce
-into one message. Merged and closed links are dropped and never polled again.
+close, and new comments/reviews. An unchanged state produces nothing — the
+unresolved-count reminder below is the one deliberate exception, and even that
+never states the same display value twice in a row: it repeats on its period,
+not on every read. Several changes found in one poll coalesce into one message. Merged and closed links are dropped and never polled again.
 The first observation of a link (including every restart) is a silent
 baseline: the watcher records current state and the comment watermark, so it
 never reports the past. Adding a link while the session is live uses the same
@@ -497,19 +499,26 @@ The unresolved review-thread count is the ONE thing that is also repeated,
 because it is a number that can sit still for days: a change — `0 → N`, `N → M`,
 `N → 0` — is one notice, and while the count stays above zero the link states it
 again every thirty minutes, each link on its own clock, so the human is not
-their own reminder. Two shapes say it:
+their own reminder. Three shapes say it:
 
 ```text
 PR owner/repo#27 有 3 条未解决评论
+PR owner/repo#27 当前无未解决评论
 PR owner/repo#27 未解决评论已清零
 ```
 
-A count that ran past the first page of `reviewThreads` is a floor and prints
-`3+` (it is read once per poll, never paged: the notice does not cost a second
-request). A count that could not be read is never stated at all — "not read" is
-not `0`, so a failing read cannot report a pull request as clean. `👁` answers
-with the current count instead of waiting out that half hour, but never states
-the same count twice, so pressing it cannot repeat itself.
+The third claims a clearing, so it is used only when a count was READ as a
+positive number before; an unknown count that reads zero is the neutral first
+count instead. A count that ran past the first page of `reviewThreads` is a
+floor and prints `3+` (the threads are read once per poll, never paged: the
+notice does not cost a second request), and `3+` and `3` are two different
+display values, so each is stated once. A count that could not be read is never
+stated at all — "not read" is not `0`, so a failing read cannot report a pull
+request as clean. The add-time baseline of a link is that same FIRST page, never
+the chip's total across pages: the two answer different questions and comparing
+them would invent a change. `👁` answers with the current count instead of
+waiting out that half hour, but never states the same value twice — not even
+after the period has run out, so pressing it cannot repeat itself.
 
 The message is delivered through the existing durable `Notice` projection, so
 the transcript renders a dim notice rather than a user bubble, while the model
