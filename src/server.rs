@@ -703,6 +703,32 @@ pub struct SessionMeta {
     /// this session; the frontend falls back to the session id. Filled by
     /// `list_sessions` after the merge; `None` everywhere else.
     pub label: Option<String>,
+    /// This session's PR/issue links, in stored order, for the sidebar's
+    /// one-line refs row. Filled by `list_sessions` from ONE workspace-wide
+    /// batched read; every other endpoint (and every JSONL backend) answers
+    /// `[]`.
+    #[serde(default)]
+    pub refs: Vec<SessionRefRow>,
+}
+
+/// One stored PR/issue link as `GET /api/sessions` shows it: enough for the
+/// sidebar to print `#21 #20` without a per-session request.
+///
+/// `short` is the compact form the sidebar prints (the object number for a
+/// GitHub pull request or issue, the full label for any other link — a bare
+/// number there would name nothing). `state` is the chip's state token and
+/// comes ONLY from the in-memory status cache: the list endpoint never asks
+/// `gh`, or a 2 s sidebar poll would become a GitHub fan-out. A link nobody
+/// has observed recently has no `state` at all; the sidebar still draws a dot
+/// (the muted `unknown` ring) so numbers never run together.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct SessionRefRow {
+    pub url: String,
+    pub label: String,
+    pub short: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 async fn session_meta(id: &str, session: &LiveSession, root: &std::path::Path) -> SessionMeta {
@@ -744,6 +770,9 @@ async fn session_meta(id: &str, session: &LiveSession, root: &std::path::Path) -
         // The label lives in running_tasks; `list_sessions` fills it for
         // subagent items after the merge.
         label: None,
+        // Links live in the `session_refs` row table; `list_sessions` fills
+        // this from one batched read after the merge.
+        refs: Vec::new(),
     }
 }
 
@@ -893,6 +922,8 @@ fn merge_session_metas(
                     archived: meta.archived,
                     // Label lives in running_tasks; `list_sessions` fills it.
                     label: None,
+                    // Links are filled by `list_sessions` from the batched read.
+                    refs: Vec::new(),
                 });
             }
         }
@@ -943,6 +974,7 @@ struct ListSessionsTiming {
     list_meta_ms: u128,
     labels_ms: u128,
     child_scan_ms: u128,
+    refs_ms: u128,
     merge_ms: u128,
     connect_ms: u128,
     total_ms: u128,
@@ -1160,6 +1192,24 @@ fn take_list_meta_backend_calls() -> usize {
     LIST_META_BACKEND_CALLS.with(std::cell::Cell::take)
 }
 
+// Test-only tripwire: counts whole-workspace link reads on the CURRENT test
+// thread, so the batched-read test can prove ONE read served every row (a
+// per-session query would bump it once per session).
+#[cfg(test)]
+thread_local! {
+    static LIST_REFS_BACKEND_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_list_refs_backend_call() {
+    LIST_REFS_BACKEND_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(test)]
+fn take_list_refs_backend_calls() -> usize {
+    LIST_REFS_BACKEND_CALLS.with(std::cell::Cell::take)
+}
+
 /// Whether the request should emit a structured warning. Pure so the
 /// threshold/degraded predicate is unit-testable.
 const LIST_SESSIONS_OVERSIZED_BYTES: u128 = 131_072;
@@ -1375,6 +1425,44 @@ fn apply_list_sessions_exclude(merged: &mut Vec<SessionMeta>, exclude: Option<&s
     }
 }
 
+/// The sidebar's compact form of one link: `#21` for a GitHub pull request or
+/// issue — the number is the identity a human reads in a branch name — and the
+/// derived label (`host/path`, `host/owner/repo#21`) for anything else, because
+/// a bare number there would name no object.
+fn session_ref_short(link: &crate::session_store::SessionRef) -> String {
+    crate::link_status::target(&link.kind, &link.url)
+        .map(|target| format!("#{}", target.number))
+        .unwrap_or_else(|| link.label.clone())
+}
+
+/// Attach each session's links to its list row, in stored order, ALL of them:
+/// a session links a handful (each one is a deliberate "link this PR" action),
+/// so the row is never truncated. `links` is the ONE workspace-wide batched
+/// read ([`SessionStore::all_refs`]): every `state` token comes from the
+/// in-memory chip cache only — nothing here asks `gh`, so a list poll can never
+/// become a GitHub fan-out. A link with no fresh cached observation has no
+/// `state`, and the sidebar paints the muted ring instead of inventing one.
+fn apply_session_refs(
+    merged: &mut [SessionMeta],
+    links: HashMap<String, Vec<crate::session_store::SessionRef>>,
+) {
+    for meta in merged {
+        let Some(rows) = links.get(&meta.id) else {
+            continue;
+        };
+        meta.refs = rows
+            .iter()
+            .map(|link| SessionRefRow {
+                url: link.url.clone(),
+                label: link.label.clone(),
+                short: session_ref_short(link),
+                kind: link.kind.clone(),
+                state: crate::link_status::cached_state(&link.kind, &link.url).map(str::to_owned),
+            })
+            .collect();
+    }
+}
+
 async fn list_sessions(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ListSessionsQuery>,
@@ -1587,7 +1675,7 @@ async fn list_sessions(
         }
     }
     timing.child_scan_ms = phase_start.elapsed().as_millis();
-    let phase_start = std::time::Instant::now();
+    let merge_start = std::time::Instant::now();
     for meta in &mut merged {
         if meta.parent_session_id.is_none() {
             continue;
@@ -1612,6 +1700,47 @@ async fn list_sessions(
             apply_subagent_label(meta, label.clone());
         }
     }
+    timing.merge_ms = merge_start.elapsed().as_millis();
+    let phase_start = std::time::Instant::now();
+    // The sidebar row's PR/issue line: ONE batched read for the whole
+    // workspace (never one query per session), cache-only for its state
+    // tokens. A failed read costs the rows their refs line and marks the
+    // request degraded — it never fails the session list itself, which is
+    // the navigation the user needs most.
+    let refs_result = {
+        #[cfg(test)]
+        count_list_refs_backend_call();
+        #[cfg(feature = "greptime")]
+        if let Some(store) = request_read_store.as_ref() {
+            store.all_refs(root).await
+        } else if request_read_failed {
+            Err(anyhow!(
+                "ephemeral Greptime sessions read connection unavailable"
+            ))
+        } else {
+            async {
+                let store = meta_store(&state).await?;
+                store.all_refs(root).await
+            }
+            .await
+        }
+        #[cfg(not(feature = "greptime"))]
+        {
+            async {
+                let store = meta_store(&state).await?;
+                store.all_refs(root).await
+            }
+            .await
+        }
+    };
+    match refs_result {
+        Ok(links) => apply_session_refs(&mut merged, links),
+        Err(error) => {
+            tracing::warn!("e-agent: cannot list session links: {error:#}");
+            degraded = true;
+        }
+    }
+    timing.refs_ms = phase_start.elapsed().as_millis();
     // `?exclude=archived_children` (the 2s sidebar poll) runs AFTER the
     // handle backfill above: a live child looks inactive until its real
     // status is merged in, and must survive the filter. The backend already
@@ -1623,7 +1752,6 @@ async fn list_sessions(
     if !sidebar {
         apply_list_sessions_exclude(&mut merged, query.exclude.as_deref());
     }
-    timing.merge_ms = phase_start.elapsed().as_millis();
     let serialization_start = std::time::Instant::now();
     let body = if sidebar {
         // Read the summary cache BEFORE `compact_sidebar` consumes the merged
@@ -1696,6 +1824,7 @@ fn list_sessions_slow_event(
         list_meta_ms = timing.list_meta_ms,
         labels_ms = timing.labels_ms,
         child_scan_ms = timing.child_scan_ms,
+        refs_ms = timing.refs_ms,
         merge_ms = timing.merge_ms,
         live_count,
         historical_count,
@@ -4835,6 +4964,7 @@ mod tests {
             pinned: Some(pinned),
             archived: Some(archived),
             label: None,
+            refs: Vec::new(),
         }
     }
 
@@ -9704,6 +9834,7 @@ model = "deepseek-chat"
             pinned: None,
             archived: None,
             label: None,
+            refs: Vec::new(),
         };
         let history = |id: &str, created: i64, count: i64, title: Option<&str>| HistoryMeta {
             session_id: id.to_owned(),
@@ -9830,6 +9961,7 @@ model = "deepseek-chat"
             pinned: None,
             archived: None,
             label: None,
+            refs: Vec::new(),
         };
         let history = |id: &str, created: i64, count: i64, archived: Option<bool>| HistoryMeta {
             session_id: id.to_owned(),
@@ -9919,6 +10051,7 @@ model = "deepseek-chat"
             pinned: None,
             archived: None,
             label: None,
+            refs: Vec::new(),
         };
         let mut live = meta(false);
         apply_subagent_label(&mut live, Some("delegate task".into()));
@@ -10231,6 +10364,7 @@ model = "deepseek-chat"
             pinned,
             archived,
             label: None,
+            refs: Vec::new(),
         };
         // Archived unpinned (main or child) → excluded.
         assert!(sidebar_excluded(&meta(Some(true), None, None, true)));
@@ -10339,6 +10473,217 @@ model = "deepseek-chat"
             4,
             "unknown exclude values keep the full list"
         );
+    }
+
+    /// A `ready` observation as the chip cache holds it — enough for the list
+    /// row's `state` token, with no fetch anywhere near it.
+    fn cached_ready_status() -> crate::link_status::LinkStatus {
+        crate::link_status::LinkStatus {
+            state: crate::link_status::READY,
+            detail: "READY".to_owned(),
+            state_line: "READY".to_owned(),
+            title: None,
+            head: None,
+            additions: None,
+            deletions: None,
+            changed_files: None,
+            failing: Vec::new(),
+            unresolved: None,
+            unresolved_capped: false,
+            watch: None,
+        }
+    }
+
+    /// `GET /api/sessions` carries every session's links for the sidebar's
+    /// one-line refs row: stored order, one entry per link with its `short`
+    /// form, `[]` for a session with none, and `state` ONLY where the chip
+    /// cache holds a fresh observation (a link nobody looked at prints its
+    /// number alone). The whole list costs ONE workspace-wide batched read —
+    /// proved by the tripwire, not by the rows looking right.
+    #[tokio::test]
+    #[cfg(feature = "sqlite")]
+    async fn list_sessions_carries_refs_from_one_batched_read() {
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let backend = crate::config::SessionBackend::Sqlite { path: None };
+        let state = rooted_state(
+            crate::session_factory::SessionFactory::test_factory_with_backend(
+                root.clone(),
+                backend.clone(),
+            ),
+        );
+        let store = SessionStore::connect_meta(&backend, &root).await.unwrap();
+        for id in ["links-two", "links-none"] {
+            store
+                .create_meta(&root, id, Some("test-model"), None, None, None, None)
+                .await
+                .unwrap();
+        }
+        let observed = "https://github.com/sidebar-refs-test/widget/pull/21";
+        store
+            .add_ref(&root, "links-two", "pr", observed)
+            .await
+            .unwrap();
+        store
+            .add_ref(
+                &root,
+                "links-two",
+                "issue",
+                "https://github.com/sidebar-refs-test/widget/issues/20",
+            )
+            .await
+            .unwrap();
+        // A cached observation feeds the dot; the issue has none.
+        crate::link_status::seed_for_test("pr", observed, cached_ready_status());
+
+        let app = router(state);
+        let get = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .header(header::AUTHORIZATION, "Bearer sekrit")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Vec<serde_json::Value>>(&body).unwrap()
+            }
+        };
+
+        let _ = take_list_refs_backend_calls();
+        let rows = get("/api/sessions").await;
+        let row = |id: &str| -> serde_json::Value {
+            rows.iter()
+                .find(|row| row.get("id").and_then(|value| value.as_str()) == Some(id))
+                .and_then(|row| row.get("refs"))
+                .cloned()
+                .unwrap_or_else(|| panic!("{id} is listed with refs"))
+        };
+
+        let two = row("links-two");
+        let refs = two.as_array().expect("refs is an array");
+        assert_eq!(refs.len(), 2, "two links, two entries: {two}");
+        assert_eq!(refs[0]["short"], "#21");
+        assert_eq!(refs[0]["label"], "sidebar-refs-test/widget#21");
+        assert_eq!(refs[0]["kind"], "pr");
+        assert_eq!(refs[0]["url"], observed);
+        assert_eq!(
+            refs[0]["state"], "ready",
+            "the cached observation is the dot"
+        );
+        assert_eq!(refs[1]["short"], "#20", "stored order is kept");
+        assert_eq!(refs[1]["kind"], "issue");
+        assert!(
+            refs[1].get("state").is_none(),
+            "no cached observation omits `state` instead of inventing one: {two}"
+        );
+        assert_eq!(
+            row("links-none").as_array().map(Vec::len),
+            Some(0),
+            "a session with no link answers []"
+        );
+        assert_eq!(
+            take_list_refs_backend_calls(),
+            1,
+            "one batched read serves the whole list, not one query per session"
+        );
+
+        // No visible cap and no overflow count on the wire: the row carries
+        // EVERY link, because the sidebar lists them all (wrapping when they
+        // do not fit). A cap here would silently hide links.
+        for n in 60..72 {
+            store
+                .add_ref(
+                    &root,
+                    "links-many",
+                    "pr",
+                    &format!("https://github.com/sidebar-refs-test/widget/pull/{n}"),
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .create_meta(
+                &root,
+                "links-many",
+                Some("test-model"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let rows = get("/api/sessions").await;
+        let many = rows
+            .iter()
+            .find(|row| row.get("id").and_then(|value| value.as_str()) == Some("links-many"))
+            .and_then(|row| row.get("refs"))
+            .and_then(|value| value.as_array())
+            .map(Vec::len);
+        assert_eq!(many, Some(12), "every link is listed, none is capped");
+        assert_eq!(
+            take_list_refs_backend_calls(),
+            1,
+            "the next poll is still ONE read for all three sessions"
+        );
+    }
+
+    /// The JSONL backend has no ref table, so the list answers `refs: []` for
+    /// every row — the honest answer, not an error that would cost the user
+    /// their session list.
+    #[tokio::test]
+    async fn list_sessions_jsonl_answers_empty_refs() {
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let store = SessionStore::Jsonl;
+        for id in ["jsonl-a", "jsonl-b"] {
+            store
+                .create_meta(&root, id, Some("test-model"), None, None, None, None)
+                .await
+                .unwrap();
+        }
+        let _ = take_list_refs_backend_calls();
+        let response = router(rooted_state(
+            crate::session_factory::SessionFactory::test_factory(root),
+        ))
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions")
+                .header(header::AUTHORIZATION, "Bearer sekrit")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(
+                row["refs"].as_array().map(Vec::len),
+                Some(0),
+                "JSONL answers [] per row, not an error: {row}"
+            );
+        }
+        assert_eq!(take_list_refs_backend_calls(), 1);
     }
 
     #[tokio::test]

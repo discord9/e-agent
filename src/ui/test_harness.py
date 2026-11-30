@@ -908,6 +908,140 @@ async function main(){
         if(!ok) focusedFail++;
         console.log((ok?"PASS":"FAIL")+" "+name+(extra?"  "+extra:""));
       };
+      /* ---- 侧边栏会话行的 PR/issue 行 ------------------------------------
+         `GET /api/sessions` 的每行带 refs（服务端一次批量读取；`state` 只来自
+         内存缓存）。渲染层：每个链接 = 状态点 + 编号（`●47●23`），点紧贴编号、
+         条目之间没有分隔符、没有 `#`、没有 `+N`、不截断（装不下就换行）；
+         编号按顺序压缩共同前缀（第一个写全，之后和紧邻的上一个比，共同前缀
+         ≥2 位才写成 `…<剩余数字>`）；没观测过的链接用空心灰环（unknown）；
+         普通链接不进这一行；没有链接的行不加行；子会话行保持紧凑。 */
+      const sbWs = { id: "refs-sidebar-ws", name: "Refs", url: "", token: "" };
+      const sbSaved = { workspaces: state.workspaces, workspace: state.workspace,
+        token: state.token, lastList: state.lastList, errors: state.workspaceErrors };
+      const sbRow = (id, title, refs) => ({
+        id, title, model: "kimi", status: "Idle", busy: false, active: true,
+        created_at: "2024-01-01T00:00:00Z", last_active_at: "2024-01-01T00:00:00Z",
+        entry_count: 3, refs,
+      });
+      const sbRef = (n, state) => Object.assign({
+        kind: "pr", url: "https://github.com/acme/widget/pull/" + n,
+        label: "acme/widget#" + n, short: "#" + n,
+      }, state ? { state } : {});
+      // 普通 URL 链接：有短形（服务端给的是 path），但它不进气泡行。
+      const sbPlain = { kind: "link", url: "https://example.org/docs/x",
+        label: "example.org/docs/x", short: "example.org/docs/x" };
+      state.workspaces = [sbWs];
+      state.workspace = sbWs;
+      state.token = "";
+      state.workspaceErrors = {};
+      // 一条已观测（含未解决评论）：tooltip 用胶囊那套文案。
+      rememberChatRefStatus(sbWs.id, "https://github.com/acme/widget/pull/21",
+        { state: "ready", state_line: "READY · merge clean", unresolved: 3 });
+      state.lastList = [
+        sbRow("sid-refs", "带链接的会话",
+          [sbRef(21, "ready"), sbRef(20), sbRef(12, "draft"), sbRef(19), sbPlain]),
+        sbRow("sid-pair", "两个相邻编号", [sbRef(10723), sbRef(10724)]),
+        sbRow("sid-chain", "链式压缩", [sbRef(10723), sbRef(10724), sbRef(10725), sbRef(10726)]),
+        sbRow("sid-noprefix", "没有共同前缀", [sbRef(47), sbRef(23)]),
+        sbRow("sid-dup", "重复编号只画一次", [sbRef(10723), sbRef(10723), sbRef(10724)]),
+        // 不同仓库的同一编号是两条链接：都要画出来，且不能被压成 `●…`。
+        sbRow("sid-dup-repo", "跨仓库同号", [sbRef(47),
+          { kind: "pr", url: "https://github.com/acme/other/pull/47", label: "acme/other#47", short: "#47" }]),
+        sbRow("sid-plain", "没有链接的会话", []),
+        sbRow("sid-no-title", null, [sbRef(31)]),
+      ];
+      renderSidebarTree(true);
+      const sbRowFor = (needle) => elsById["sidebarTree"].querySelectorAll(".tree-row")
+        .filter((row) => {
+          const id = row.querySelector(".tree-id");
+          return !!id && String(id.textContent).includes(needle);
+        })[0] || null;
+      // 画出来的形状：每一格的「点 + 编号文本」，点用 ● 记（真浏览器里是 6px 圆）。
+      const sbDrawn = (row) => {
+        const line = row ? row.querySelector(".tree-refs") : null;
+        if (!line) return null;
+        return line.querySelectorAll(".tree-ref")
+          .map((item) => (item.querySelector(".chat-ref-dot") ? "●" : "")
+            + String(item.textContent).trim())
+          .join("");
+      };
+      const refsRow = sbRowFor("带链接的会话");
+      const refsLine = refsRow ? refsRow.querySelector(".tree-refs") : null;
+      const refItems = refsLine ? refsLine.querySelectorAll(".tree-ref") : [];
+      focusedChk("a session row draws dot+number per link, nothing between them",
+        sbDrawn(refsRow) === "●21●20●12●19",
+        "drawn=" + JSON.stringify(sbDrawn(refsRow)));
+      focusedChk("no `#` and no `+N` in the row text",
+        !!refsLine && refsLine.textContent === "21201219"
+        && !/[#+]/.test(refsLine.textContent),
+        "text=" + JSON.stringify(refsLine && refsLine.textContent));
+      focusedChk("every link has its dot: cached state, else the muted ring",
+        refItems.length === 4
+        && refItems.map((item) => (item.querySelector(".chat-ref-dot") || {}).className).join("|")
+          === "tree-ref-dot chat-ref-dot ready|tree-ref-dot chat-ref-dot unknown|"
+            + "tree-ref-dot chat-ref-dot draft|tree-ref-dot chat-ref-dot unknown",
+        "dots=" + refItems.map((item) => (item.querySelector(".chat-ref-dot") || {}).className).join("|"));
+      focusedChk("the refs line sits under the title, inside the title column",
+        !!refsLine && refsRow.querySelector(".tree-main").children[0]._classes.has("tree-id")
+        && refsRow.querySelector(".tree-main").children[1] === refsLine);
+      focusedChk("a plain URL link never enters the row",
+        !!refsLine && !String(refsLine.textContent).includes("example.org")
+        && refItems.length === 4);
+      focusedChk("the tooltip carries the full number and the existing state wording",
+        !!refItems[0] && refItems[0].title === "#21 READY · 未解决评论 3"
+        && !!refsLine && String(refsLine.title).includes("#20")
+        && refItems[1].title === "#20",
+        "item0=" + JSON.stringify(refItems[0] && refItems[0].title)
+        + " line=" + JSON.stringify(refsLine && refsLine.title));
+      // 共同前缀压缩：第一个写全，之后和紧邻的上一个比，≥2 位才省。
+      focusedChk("[10723, 10724] renders ●10723●…4 (single U+2026)",
+        sbDrawn(sbRowFor("两个相邻编号")) === "●10723●\u20264",
+        "drawn=" + JSON.stringify(sbDrawn(sbRowFor("两个相邻编号"))));
+      focusedChk("[47, 23] has no usable shared prefix, so both stay full",
+        sbDrawn(sbRowFor("没有共同前缀")) === "●47●23",
+        "drawn=" + JSON.stringify(sbDrawn(sbRowFor("没有共同前缀"))));
+      focusedChk("the chain [10723, 10724, 10725, 10726] is ●10723●…4●…5●…6",
+        sbDrawn(sbRowFor("链式压缩")) === "●10723●\u20264●\u20265●\u20266",
+        "drawn=" + JSON.stringify(sbDrawn(sbRowFor("链式压缩"))));
+      focusedChk("an identical number is drawn once",
+        sbDrawn(sbRowFor("重复编号只画一次")) === "●10723●\u20264",
+        "drawn=" + JSON.stringify(sbDrawn(sbRowFor("重复编号只画一次"))));
+      focusedChk("the same number in two repos is two links, both drawn",
+        sbDrawn(sbRowFor("跨仓库同号")) === "●47●47",
+        "drawn=" + JSON.stringify(sbDrawn(sbRowFor("跨仓库同号"))));
+      focusedChk("a compressed item's tooltip still names the whole #number",
+        (() => {
+          const line = (sbRowFor("两个相邻编号") || { querySelector: () => null }).querySelector(".tree-refs");
+          const items = line ? line.querySelectorAll(".tree-ref") : [];
+          return items.length === 2 && items[0].title === "#10723" && items[1].title === "#10724"
+            && String(line.title) === "#10723 · #10724";
+        })());
+      const plainRow = sbRowFor("没有链接的会话");
+      focusedChk("a session with no links adds no extra line",
+        !!plainRow && plainRow.querySelector(".tree-refs") === null
+        && plainRow.querySelector(".tree-main").children.length === 1);
+      const noTitleRow = sbRowFor("sid-no-title");
+      focusedChk("a row that shows no title keeps its single id line",
+        !!noTitleRow && noTitleRow.querySelector(".tree-refs") === null);
+      state.lastList = [sbRow("sid-parent", "父会话", [sbRef(21)]),
+        sbRow("sub-child", "子会话任务", [sbRef(22)])];
+      state.lastList[1].parent_session_id = "sid-parent";
+      state.sidebar.expanded.add(sbWs.id + ":sid-parent");
+      renderSidebarTree(true);
+      const childRow = sbRowFor("子会话任务");
+      focusedChk("a subagent child row stays compact (no refs line)",
+        !!childRow && childRow._classes.has("tree-row-child")
+        && childRow.querySelector(".tree-refs") === null);
+      state.sidebar.expanded.delete(sbWs.id + ":sid-parent");
+      delete state.chatRefStatusByUrl[chatRefStatusMemoKey(sbWs.id,
+        "https://github.com/acme/widget/pull/21")];
+      state.workspaces = sbSaved.workspaces;
+      state.workspace = sbSaved.workspace;
+      state.token = sbSaved.token;
+      state.lastList = sbSaved.lastList;
+      state.workspaceErrors = sbSaved.errors;
+      renderSidebarTree(true);
+
       const prUrl="https://github.com/acme/widget/pull/27";
       const unknownUrl="https://github.com/acme/widget/pull/28";
       const neverUrl="https://github.com/acme/widget/pull/29";
@@ -11477,6 +11611,27 @@ _refs_anchor_ok = bool(
 print(("PASS" if _refs_anchor_ok else "FAIL")
       + " popover identity rows are links (label muted / title bold, hover blue)")
 _refs_strip_css_ok = _refs_strip_css_ok and _refs_anchor_ok
+# 侧边栏行里的 PR/issue 行：gjs 没有布局引擎，所以「不截断、装不下就换行」
+# 只能静态断言 style.css 的声明；真实换行由浏览器截图确认。
+_refs_sidebar = _rule('.tree-refs')
+_refs_sidebar_item = _rule('.tree-refs .tree-ref')
+_refs_sidebar_dot = _rule('.tree-refs .tree-ref-dot')
+_refs_sidebar_ok = bool(
+    _refs_sidebar
+    # 不截断：没有 nowrap / 没有 overflow 裁剪 / 没有省略号。
+    and 'white-space: normal' in _refs_sidebar
+    and 'nowrap' not in _refs_sidebar
+    and 'text-overflow' not in _refs_sidebar
+    and 'overflow: hidden' not in _refs_sidebar
+    # 换行：条目之间没有分隔字符，断行点只能由 flex wrap 提供。
+    and 'flex-wrap: wrap' in _refs_sidebar
+    and 'max-width: 100%' in _refs_sidebar
+    # 一条链接（点 + 数字）不被拆开；点仍是 chips 的同一颗 6px 点。
+    and _refs_sidebar_item and 'inline-flex' in _refs_sidebar_item
+    and _refs_sidebar_dot and 'inline-block' in _refs_sidebar_dot)
+print(("PASS" if _refs_sidebar_ok else "FAIL")
+      + " sidebar refs line: dot+number items, wrapping (no nowrap/ellipsis/clip)")
+_refs_strip_css_ok = _refs_strip_css_ok and _refs_sidebar_ok
 # diff 统计行的颜色：新增用已有的状态绿、删除用已有的状态红，都印在 popover 的
 # --base3 底色上；11px 的小字号必须过 WCAG AA（>=4.5:1）。
 _refs_diff_ok = bool('var(--status-green)' in _rule('.chat-ref-popover-add')

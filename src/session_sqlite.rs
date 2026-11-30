@@ -3358,6 +3358,37 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
         Ok(candidates)
     }
 
+    /// Every link of the WORKSPACE as `(session_id, url, kind)`, each
+    /// session's links in their stable stored order — ONE statement for the
+    /// whole session list ([`crate::session_store::SessionStore::all_refs`]),
+    /// never one query per session.
+    pub async fn all_session_refs(&self) -> Result<Vec<(String, String, String)>, String> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT session_id, url, kind FROM session_refs \
+                 WHERE workspace_id = ?1 \
+                 ORDER BY session_id, created_at_us, url",
+                (self.workspace_id.as_str(),),
+            )
+            .await
+            .map_err(|e| format!("cannot load session links: {e}"))?;
+        let mut links = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|e| format!("cannot load session links: {e}"))?
+        {
+            let text = |index: usize| -> Result<String, String> {
+                row.get_value(index)
+                    .map_err(|e| format!("cannot load session links: {e}"))
+                    .map(|value| value.as_text().cloned().unwrap_or_default())
+            };
+            links.push((text(0)?, text(1)?, text(2)?));
+        }
+        Ok(links)
+    }
+
     /// Insert one link. The URL is the identity: re-adding it keeps the same
     /// row and its original `created_at_us` (hence its position) and only
     /// re-states its `kind` attribute.

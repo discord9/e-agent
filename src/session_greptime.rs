@@ -3067,6 +3067,35 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
             .collect())
     }
 
+    /// Every link of the WORKSPACE as `(session_id, kind, ref_url)` in
+    /// per-session URL order — ONE statement for the whole session list
+    /// ([`crate::session_store::SessionStore::all_refs`]), never one query
+    /// per session. `GROUP BY` collapses same-url rows merge lag may leave
+    /// visible, the same way the per-session read does.
+    pub async fn all_session_refs(&self) -> Result<Vec<(String, String, String)>> {
+        let rows = self
+            .client
+            .query(
+                "SELECT session_id, kind, ref_url FROM session_refs \
+                 WHERE workspace_id = $1 \
+                 GROUP BY session_id, kind, ref_url \
+                 ORDER BY session_id, ref_url",
+                &[&self.workspace_id],
+            )
+            .await
+            .context("cannot load session links")?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get::<_, String>(0),
+                    row.get::<_, String>(1),
+                    row.get::<_, String>(2),
+                )
+            })
+            .collect())
+    }
+
     /// Candidate `(session, url)` links for one GitHub object number: the cheap
     /// `LIKE` half of the search only
     /// ([`crate::session_store::ref_url_number_suffix`]). It never decides —

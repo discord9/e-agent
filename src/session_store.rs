@@ -4441,6 +4441,38 @@ impl SessionStore {
             .collect())
     }
 
+    /// Every link of the whole WORKSPACE, grouped by session id, in each
+    /// session's stable link order — ONE batched read for `GET /api/sessions`,
+    /// never a per-session query (a 2 s sidebar poll must not fan out into one
+    /// statement per row). Sessions with no link are absent from the map.
+    ///
+    /// JSONL has no ref table and answers an empty map instead of the
+    /// unsupported error: the list endpoint's `refs` are simply empty there,
+    /// which is the truth about that backend, not a failed read.
+    pub async fn all_refs(&self, _root: &Path) -> Result<HashMap<String, Vec<SessionRef>>> {
+        let rows = match self {
+            SessionStore::Jsonl => return Ok(HashMap::new()),
+            #[cfg(feature = "greptime")]
+            SessionStore::Greptime { session: db, .. } => db.all_session_refs().await?,
+            #[cfg(feature = "sqlite")]
+            SessionStore::Sqlite { session: db, .. } => db
+                .lock()
+                .await
+                .all_session_refs()
+                .await
+                .map_err(anyhow::Error::msg)?,
+        };
+        let mut links: HashMap<String, Vec<SessionRef>> = HashMap::new();
+        for (session, url, kind) in rows {
+            links.entry(session).or_default().push(SessionRef {
+                label: session_ref_label_for_kind(&kind, &url),
+                kind,
+                url,
+            });
+        }
+        Ok(links)
+    }
+
     /// The ids of the sessions of this workspace whose stored link IS one
     /// GitHub object: a pull request (`…/pull/<number>`) or an issue
     /// (`…/issues/<number>`). The backends only NARROW candidate rows with the

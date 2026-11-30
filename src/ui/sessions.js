@@ -3472,6 +3472,8 @@ function sidebarTreeSig() {
         s.id, s.title || "", s.label || "", s.status, s.busy ? 1 : 0, s.active === false ? 0 : 1,
         s.entry_count ?? null, s.parent_session_id || "", s.pinned === true ? 1 : 0,
         s.archived === true ? 1 : 0, s.model || "",
+        // PR/issue 行：编号或状态变了就重绘（否则挂上链接后侧边栏不更新）。
+        Array.isArray(s.refs) ? s.refs.map((r) => [r && (r.short || r.label || ""), r && (r.state || "")]) : [],
       ])));
   }
   return state.sessionId + "|" + JSON.stringify(readPinOrder()) + "|" + parts.join("|")
@@ -3919,6 +3921,68 @@ function renderSessionBusyDot(target, s, kids, wsId) {
   return runningKidCount;
 }
 
+/* 相邻两个编号的共同前缀长度（逐字符）。只有 ≥2 位才值得压缩：`4` 与 `47`
+   共享 1 位，压成 `…7` 只会让人误读，所以不压。 */
+function sidebarRefPrefixLen(prev, next) {
+  let i = 0;
+  while (i < prev.length && i < next.length && prev[i] === next[i]) i += 1;
+  return i;
+}
+
+/* 侧边栏行里要不要画的编号：只收 GitHub PR/issue（普通 URL 链接不进这一行），
+   数字从 `short` 去掉前导 `#`；完全相同的编号只出现一次。 */
+function sidebarRefEntries(refs) {
+  const out = [];
+  for (const ref of Array.isArray(refs) ? refs : []) {
+    if (!ref || typeof ref !== "object") continue;
+    if (ref.kind !== "pr" && ref.kind !== "issue") continue;
+    const number = String(ref.short || "").replace(/^#/, "").trim();
+    // URL 才是链接的身份：不同仓库的 #47 是两条链接，不能按编号去重（那会藏掉一条）。
+    if (!number || out.some((entry) => entry.ref.url === ref.url)) continue;
+    out.push({ ref, number });
+  }
+  return out;
+}
+
+/* 侧边栏行的 PR/issue 行：每个链接 = 状态点 + 编号，点紧贴编号，条目之间没有
+   分隔符（`●47●23`）。编号按顺序压缩共同前缀：第一个永远写全，之后每个和紧邻
+   的上一个比较，共同前缀 ≥2 位才写成 `…<剩余数字>`（`●10723●…4`；单个 U+2026），
+   否则照写全（`●47●23`）。点永远在：有缓存状态就用胶囊那颗点（实心/状态色），
+   没有缓存状态就用空心灰环（与胶囊 `unknown` 同义）。没有可见上限、不截断：
+   装不下就换行（见 style.css 的 .tree-refs）。 */
+function buildSidebarRefs(s, wsId) {
+  const entries = sidebarRefEntries(s.refs);
+  if (!entries.length) return null;
+  const line = el("div", "tree-refs");
+  const tips = [];
+  let prev = "";
+  for (const { ref, number } of entries) {
+    // 第一个写全；之后的共同前缀够长才省略（对比紧邻的上一个「编号」本身）。
+    const shared = prev ? sidebarRefPrefixLen(prev, number) : 0;
+    // 共同前缀吃掉整个编号（跨仓库同号）时不省：`●…` 会读不出数字。
+    const drawn = shared >= 2 && number.length > shared ? "\u2026" + number.slice(shared) : number;
+    prev = number;
+    const item = el("span", "tree-ref");
+    // 没观测过也有一颗空心灰环：编号从不单独出现，也不冒充某种状态。
+    const dot = el("span", "tree-ref-dot chat-ref-dot " + (ref.state || "unknown"));
+    dot.setAttribute("aria-hidden", "true");
+    item.append(dot, el("span", "tree-ref-n", drawn));
+    // tooltip 永远是完整编号：胶囊已经有的那套状态文案（status_line 的第一段
+    // 是状态词）加上同一个「未解决评论 N」。没有观测就只剩编号。
+    const known = memoChatRefStatus(wsId, ref.url);
+    const known_line = known && (known.state_line || known.detail);
+    const word = known_line ? String(known_line).split(" · ")[0].trim() : "";
+    let tip = "#" + number + (word ? " " + word : "");
+    const unresolved = chatRefUnresolvedText(known);
+    if (unresolved) tip += " · 未解决评论 " + unresolved;
+    item.title = tip;
+    tips.push(tip);
+    line.append(item);
+  }
+  line.title = tips.join(" · ");
+  return line;
+}
+
 function buildTreeRoot(s, kids, wsId) {
   const node = el("div", "tree-node");
   const row = el("div", "tree-row"
@@ -3997,6 +4061,13 @@ function buildTreeRoot(s, kids, wsId) {
     const activity = el("div", "tree-activity", activityShort);
     activity.title = String(summary.full || activityShort);   // 完整 30 字摘要留给 hover
     main.append(activity);
+  }
+  // PR/issue 行：只给「已经有标题」的行加（hasTitle === !!s.title）。
+  // 无标题行只有一行 id——再添一行就把它变成两行，等于给会话换了排版；
+  // subagent 子行由 renderSubagentRows 渲染，保持既有紧凑外观，不加。
+  if (hasTitle) {
+    const refsLine = buildSidebarRefs(s, wsId);
+    if (refsLine) main.append(refsLine);
   }
   row.append(toggle, dot, main);
   if (statusBadge) row.append(statusBadge);
