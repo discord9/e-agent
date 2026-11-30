@@ -50,13 +50,16 @@ pub(crate) const CLOSED: &str = "closed";
 pub(crate) const UNKNOWN: &str = "unknown";
 
 /// The word the detail line prints for a token: the chip only has room for a
-/// dot, so the word has to explain the colour.
+/// dot, so the word has to explain the colour. `needs` prints NO word at all —
+/// the orange dot already says "needs you", and the reasons that follow ARE
+/// the content — so it answers the empty string and [`LinkStatus::new`] drops
+/// it instead of printing a dangling separator.
 fn word(state: &str) -> &'static str {
     match state {
         READY => "READY",
         APPROVED => "APPROVED",
         OPEN => "OPEN",
-        NEEDS => "NEEDS YOU",
+        NEEDS => "",
         DRAFT => "DRAFT",
         MERGED => "MERGED",
         CLOSED => "CLOSED",
@@ -119,8 +122,9 @@ pub(crate) struct WatchBaseline {
 pub(crate) struct LinkStatus {
     pub state: &'static str,
     /// `state · merge · review · checks · head · title` (the historical
-    /// one-line tooltip/expanded-row text). For a `NEEDS` state a reason
-    /// (`合并冲突` / `检查失败` / `评审要求修改`) directly follows the word.
+    /// one-line tooltip/expanded-row text). A `NEEDS` line opens with its
+    /// reasons (`合并冲突` / `检查失败` / `评审要求修改`), never with the state
+    /// word: the dot already says that much.
     pub detail: String,
     /// The same line WITHOUT the title. The popover shows the title as its
     /// own plain-text row and this as the state line.
@@ -154,11 +158,16 @@ pub(crate) struct LinkStatus {
 }
 
 impl LinkStatus {
-    /// The state word first, then only the dimensions that were actually
-    /// obtained — never a placeholder for a field `gh` did not answer.
+    /// The state word first — except for `needs`, whose word is empty — then
+    /// only the dimensions that were actually obtained, never a placeholder
+    /// for a field `gh` did not answer.
     fn new(state: &'static str, parts: Vec<String>, title: Option<String>) -> Self {
         let mut line = vec![word(state).to_owned()];
         line.extend(parts);
+        // An empty state word is no dimension: a `needs` line leads with its
+        // reasons, and dropping the empty piece keeps `join` from opening the
+        // line with a separator.
+        line.retain(|part| !part.is_empty());
         let state_line = line.join(" · ");
         let detail = match &title {
             Some(title) => format!("{state_line} · {title}"),
@@ -526,7 +535,7 @@ fn threads_query(target: &Target, cursor: Option<&str>) -> Option<String> {
 /// Map one `gh pr view --json …` document.
 ///
 /// Blockers win, in the owner's precedence: a merge conflict (`DIRTY`), any
-/// failing check, or a `CHANGES_REQUESTED` review is NEEDS YOU; then DRAFT;
+/// failing check, or a `CHANGES_REQUESTED` review is NEEDS; then DRAFT;
 /// then the terminal MERGED/CLOSED; then green READY — OPEN, merge CLEAN, no
 /// failing or pending check (or no checks at all), and no changes requested —
 /// and only then blue APPROVED for a review that is approved while the PR is
@@ -535,7 +544,8 @@ fn threads_query(target: &Target, cursor: Option<&str>) -> Option<String> {
 /// `unknown` rather than an interpretation.
 ///
 /// A `NEEDS` line names its blocker(s) in the UI's language, ahead of the raw
-/// tokens, so the one word `NEEDS YOU` never hides which of the three it is.
+/// tokens, so the chip never hides which of the three it is — and no state
+/// word precedes them, because the orange dot already says "needs you".
 fn pr_status(json: &Value) -> LinkStatus {
     let text = |name: &str| json.get(name).and_then(Value::as_str);
     let draft = json
@@ -580,7 +590,7 @@ fn pr_status(json: &Value) -> LinkStatus {
         OPEN
     };
     let mut parts = Vec::new();
-    // `NEEDS YOU` alone never said WHAT is needed, and `merge dirty` is GitHub
+    // A bare state word never said WHAT is needed, and `merge dirty` is GitHub
     // jargon three different blockers had to share. The line leads with the
     // reason in the UI's language: conflict first (it blocks the merge
     // outright), then a failing check, then a review asking for changes.
@@ -1535,7 +1545,7 @@ mod tests {
     /// a re-run superseded one `Semantic PR title` run (CANCELLED) while three
     /// other runs of the SAME name succeeded, every other check is green or
     /// skipped, and `BLOCKED` comes only from the missing review. The chip
-    /// called this `NEEDS YOU · 检查失败 · checks 49✓/1✗`.
+    /// called this `检查失败 · checks 49✓/1✗`.
     fn real_cancelled_pr() -> Value {
         let mut rollup = vec![completed("Semantic PR title", "CANCELLED")];
         rollup.extend((0..3).map(|_| completed("Semantic PR title", "SUCCESS")));
@@ -1643,7 +1653,7 @@ mod tests {
                 mixed_checks()
             ))
             .detail,
-            "NEEDS YOU · 检查失败 · merge clean · review approved · \
+            "检查失败 · merge clean · review approved · \
              checks 3✓/1✗/1 pending · head 255e5c0 · One identity for a link"
         );
         // Only what was obtained: an issue has no merge, review, checks, or head.
@@ -1661,7 +1671,7 @@ mod tests {
         ));
         assert_eq!(
             pr.state_line,
-            "NEEDS YOU · 检查失败 · merge clean · review approved · \
+            "检查失败 · merge clean · review approved · \
              checks 3✓/1✗/1 pending · head 255e5c0"
         );
         assert_eq!(pr.title.as_deref(), Some("One identity for a link"));
@@ -1691,9 +1701,10 @@ mod tests {
         assert_eq!(checks(Some(&only_green)).unwrap().label(), "checks 1✓");
     }
 
-    /// The `NEEDS YOU` line must say WHAT is needed: the owner's chip was red
-    /// while the line read `merge dirty` — GitHub jargon that never named the
-    /// blocker, and one word shared by three different blockers.
+    /// A `needs` line must say WHAT is needed: the owner's chip was red while
+    /// the line read `merge dirty` — GitHub jargon that never named the
+    /// blocker, and one word shared by three different blockers. The reasons
+    /// lead; the state word is not printed at all (the dot says it).
     #[test]
     fn a_needs_line_leads_with_its_reason() {
         let needs = |review: Option<&str>, merge: Option<&str>, checks: Value| {
@@ -1712,7 +1723,7 @@ mod tests {
         let conflict = needs(None, Some("DIRTY"), green_checks());
         assert!(conflict.contains("合并冲突"), "{conflict}");
         assert!(!conflict.contains("merge dirty"), "{conflict}");
-        assert_eq!(conflict, "NEEDS YOU · 合并冲突 · checks 3✓ · head 255e5c0");
+        assert_eq!(conflict, "合并冲突 · checks 3✓ · head 255e5c0");
         // A failing check is the reason; its NAMES stay in the `failing` field
         // (the popover's own `检查失败 …` row), not in this line.
         let failed = pr_status(&pr_fixture(
@@ -1725,7 +1736,7 @@ mod tests {
         ));
         assert_eq!(
             failed.state_line,
-            "NEEDS YOU · 检查失败 · merge clean · checks 1✓/2✗ · head 255e5c0"
+            "检查失败 · merge clean · checks 1✓/2✗ · head 255e5c0"
         );
         assert_eq!(failed.failing, ["build", "test"]);
         assert!(
@@ -1737,14 +1748,14 @@ mod tests {
         let changes = needs(Some("CHANGES_REQUESTED"), Some("CLEAN"), green_checks());
         assert_eq!(
             changes,
-            "NEEDS YOU · 评审要求修改 · merge clean · checks 3✓ · head 255e5c0"
+            "评审要求修改 · merge clean · checks 3✓ · head 255e5c0"
         );
         assert!(!changes.contains("review changes requested"), "{changes}");
         // `merge behind` is not a restatement of any reason, so it stays.
         let behind = needs(None, Some("BEHIND"), named_failing_checks());
         assert_eq!(
             behind,
-            "NEEDS YOU · 检查失败 · merge behind · checks 1✓/2✗ · head 255e5c0"
+            "检查失败 · merge behind · checks 1✓/2✗ · head 255e5c0"
         );
         // All three: conflict first (it blocks the merge outright), then the
         // failing check, then the review.
@@ -1755,12 +1766,87 @@ mod tests {
         );
         assert_eq!(
             all,
-            "NEEDS YOU · 合并冲突 · 检查失败 · 评审要求修改 · \
+            "合并冲突 · 检查失败 · 评审要求修改 · \
              checks 1✓/2✗ · head 255e5c0"
         );
         let at = |reason: &str| all.find(reason).unwrap_or_else(|| panic!("{reason}"));
         assert!(at("合并冲突") < at("检查失败"));
         assert!(at("检查失败") < at("评审要求修改"));
+    }
+
+    /// The orange dot is the ONLY "needs you" the chip says: no state's line
+    /// repeats those words, in any of the shapes a status can take.
+    #[test]
+    fn no_state_line_prints_the_words_needs_you() {
+        let statuses = [
+            pr_status(&pr_fixture(
+                "OPEN",
+                false,
+                None,
+                None,
+                Some("CLEAN"),
+                green_checks(),
+            )),
+            pr_status(&pr_fixture(
+                "OPEN",
+                false,
+                None,
+                Some("APPROVED"),
+                Some("CLEAN"),
+                pending_checks(),
+            )),
+            pr_status(&pr_fixture(
+                "OPEN",
+                false,
+                None,
+                None,
+                Some("BLOCKED"),
+                green_checks(),
+            )),
+            pr_status(&pr_fixture(
+                "OPEN",
+                false,
+                None,
+                Some("CHANGES_REQUESTED"),
+                Some("DIRTY"),
+                mixed_checks(),
+            )),
+            pr_status(&pr_fixture(
+                "OPEN",
+                true,
+                None,
+                None,
+                Some("CLEAN"),
+                green_checks(),
+            )),
+            pr_status(&pr_fixture(
+                "CLOSED",
+                false,
+                Some("2026-01-02T03:04:05Z"),
+                None,
+                None,
+                json!([]),
+            )),
+            pr_status(&pr_fixture("CLOSED", false, None, None, None, json!([]))),
+            LinkStatus::unknown(),
+        ];
+        // Every state the palette can paint, so the assertion below really is
+        // "for any state" and not for the one shape that was convenient.
+        assert_eq!(
+            statuses
+                .iter()
+                .map(|status| status.state)
+                .collect::<Vec<_>>(),
+            [READY, APPROVED, OPEN, NEEDS, DRAFT, MERGED, CLOSED, UNKNOWN]
+        );
+        for status in &statuses {
+            assert!(
+                !status.state_line.contains("NEEDS YOU") && !status.detail.contains("NEEDS YOU"),
+                "{}: {}",
+                status.state,
+                status.detail
+            );
+        }
     }
 
     /// A CANCELLED (or STALE) run did not finish — usually superseded by a
@@ -1849,7 +1935,7 @@ mod tests {
         assert_eq!(status.state, NEEDS);
         assert_eq!(
             status.state_line,
-            "NEEDS YOU · 检查失败 · merge blocked · review review required · \
+            "检查失败 · merge blocked · review review required · \
              checks 4✓/1✗ · head 255e5c0"
         );
         assert_eq!(status.failing, ["build"]);
