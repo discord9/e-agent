@@ -3337,6 +3337,40 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
         Ok(links)
     }
 
+    /// Every session of this workspace whose stored link IS one GitHub object
+    /// (`…/pull/<n>` or `…/issues/<n>`, see
+    /// [`crate::session_store::ref_url_suffixes`]). `DISTINCT` because two
+    /// links of the same session may both name that number (a PR and an issue)
+    /// and the caller wants session ids.
+    pub async fn sessions_linking(&self, number: u64) -> Result<Vec<String>, String> {
+        let [pull, issue] = crate::session_store::ref_url_suffixes(number);
+        let conn = self.conn.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT DISTINCT session_id FROM session_refs \
+                 WHERE workspace_id = ?1 AND (url LIKE ?2 OR url LIKE ?3) \
+                 ORDER BY session_id",
+                (self.workspace_id.as_str(), pull.as_str(), issue.as_str()),
+            )
+            .await
+            .map_err(|e| format!("cannot search session links: {e}"))?;
+        let mut sessions = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|e| format!("cannot search session links: {e}"))?
+        {
+            sessions.push(
+                row.get_value(0)
+                    .map_err(|e| format!("cannot search session links: {e}"))?
+                    .as_text()
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+        }
+        Ok(sessions)
+    }
+
     /// Insert one link. The URL is the identity: re-adding it keeps the same
     /// row and its original `created_at_us` (hence its position) and only
     /// re-states its `kind` attribute.

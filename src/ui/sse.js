@@ -781,6 +781,7 @@ els.sidebarOverlay.addEventListener("click", closeSidebar);   // 点遮罩关闭
 els.sidebarFilter.addEventListener("input", () => {
   state.sidebar.filter = els.sidebarFilter.value.trim().toLowerCase();
   state.sidebar.showAllWs = new Set();   // 清空筛选后回到默认条数限制（每 workspace 独立）
+  refreshSidebarFilterRefs();            // 纯数字时补上「链接了该 PR/issue」的会话（防抖后查询）
   renderSidebarTree(true);
 });
 /* composer 任务折叠条：点击展开 / 收起面板（有任务时才可见） */

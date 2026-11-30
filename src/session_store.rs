@@ -957,6 +957,17 @@ pub(crate) fn canonical_ref_url(raw: &str) -> Result<String, String> {
     ))
 }
 
+/// The two url suffixes a CANONICAL link for one GitHub object number ends
+/// with: a pull request is `…/pull/<n>`, an issue is `…/issues/<n>`.
+///
+/// `%`-prefixed because both backends match them with `LIKE`, and anchored at
+/// the END of the stored url on purpose: a plain substring match on the number
+/// would also find `129`, `290` or `pull/2`, and the sidebar filter asks "which
+/// sessions link THIS object", not "which sessions mention 29 somewhere".
+pub(crate) fn ref_url_suffixes(number: u64) -> [String; 2] {
+    [format!("%/pull/{number}"), format!("%/issues/{number}")]
+}
+
 /// Path segments of a URL, empty segments dropped.
 fn url_segments(parsed: &url::Url) -> Vec<&str> {
     parsed
@@ -4365,6 +4376,30 @@ impl SessionStore {
                 url,
             })
             .collect())
+    }
+
+    /// The ids of the sessions of this workspace whose stored link IS one
+    /// GitHub object: a pull request (`…/pull/<number>`) or an issue
+    /// (`…/issues/<number>`), matched on the canonical url's trailing segment
+    /// so `29` never finds `129` or `290`. Sorted and deduplicated; a session
+    /// linking both a PR and an issue of that number is listed once.
+    ///
+    /// Read-only and workspace-wide (the sidebar filter's number union), and
+    /// JSONL reports the unsupported error like every other ref read — never an
+    /// empty list pretending the query ran.
+    pub async fn sessions_linking(&self, _root: &Path, number: u64) -> Result<Vec<String>> {
+        match self {
+            SessionStore::Jsonl => anyhow::bail!(SESSION_REFS_UNSUPPORTED),
+            #[cfg(feature = "greptime")]
+            SessionStore::Greptime { session: db, .. } => db.sessions_linking(number).await,
+            #[cfg(feature = "sqlite")]
+            SessionStore::Sqlite { session: db, .. } => db
+                .lock()
+                .await
+                .sessions_linking(number)
+                .await
+                .map_err(anyhow::Error::msg),
+        }
     }
 
     /// Insert one link and return the session's list in stored order. The URL

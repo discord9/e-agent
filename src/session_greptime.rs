@@ -3086,6 +3086,27 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
             .collect())
     }
 
+    /// Every session of this workspace whose stored link IS one GitHub object
+    /// (`…/pull/<n>` or `…/issues/<n>`, see
+    /// [`crate::session_store::ref_url_suffixes`]). `GROUP BY` (not
+    /// `DISTINCT`) does the dedup for the same reason the per-session read
+    /// uses it: merge lag can leave same-url rows visible for a while.
+    pub async fn sessions_linking(&self, number: u64) -> Result<Vec<String>> {
+        let [pull, issue] = crate::session_store::ref_url_suffixes(number);
+        let rows = self
+            .client
+            .query(
+                "SELECT session_id FROM session_refs \
+                 WHERE workspace_id = $1 AND (ref_url LIKE $2 OR ref_url LIKE $3) \
+                 GROUP BY session_id \
+                 ORDER BY session_id",
+                &[&self.workspace_id, &pull, &issue],
+            )
+            .await
+            .context("cannot search session links")?;
+        Ok(rows.iter().map(|row| row.get::<_, String>(0)).collect())
+    }
+
     /// Insert one link. The time index is derived from the URL, so re-adding
     /// the same URL (under any `kind`) writes the SAME row: one link survives
     /// and its `kind` attribute is the one last stated.
@@ -3637,6 +3658,104 @@ mod tests {
             sql.iter()
                 .any(|statement| statement.contains("session_refs"))
         );
+    }
+
+    /// The sidebar filter's number query, as TEXT (runs without a server): the
+    /// `LIKE` patterns END at the object number, so `29` can never also find
+    /// `129` or `290`, and the read dedups per session because merge lag may
+    /// leave same-url rows visible.
+    #[test]
+    fn the_number_search_sql_matches_the_object_segment_only() {
+        let [pull, issue] = crate::session_store::ref_url_suffixes(29);
+        assert_eq!(pull, "%/pull/29");
+        assert_eq!(issue, "%/issues/29");
+        for pattern in [&pull, &issue] {
+            assert!(
+                !pattern.ends_with('%'),
+                "a trailing % would match 290: {pattern}"
+            );
+            assert!(
+                !pattern.contains("29%"),
+                "the number must end the pattern: {pattern}"
+            );
+        }
+
+        let source = include_str!("session_greptime.rs");
+        let query = source
+            .split("pub async fn sessions_linking")
+            .nth(1)
+            .and_then(|rest| rest.split("pub async fn add_session_ref").next())
+            .expect("the number query must be in this file");
+        assert!(query.contains("ref_url LIKE $2"), "{query}");
+        assert!(query.contains("ref_url LIKE $3"), "{query}");
+        assert!(
+            query.contains("GROUP BY session_id"),
+            "duplicate url rows must collapse to one session id: {query}"
+        );
+        assert!(
+            !query.contains("LIKE '%29"),
+            "the number is never baked into the literal SQL: {query}"
+        );
+    }
+
+    /// Against a live database (skipped without `GREPTIME_PG`): `29` answers
+    /// exactly the session that links `…/pull/29` — not the one linking
+    /// `…/pull/129` and not the session with no link at all. A fresh workspace
+    /// id keeps the answer independent of rows left in the shared database.
+    #[tokio::test]
+    async fn sessions_linking_finds_only_the_exact_object_number() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let wid = derive_workspace_id(Path::new(&format!(
+            "/tmp/e-agent-test-refsearch-{}",
+            crate::session::new_id()
+        )));
+        let sid = format!("test-gt-refsearch-{}", crate::session::new_id());
+        let session = GreptimeSession::connect(&conn, &wid, &sid).await.unwrap();
+        let (exact, neighbour, none) = ("gt-ref-29", "gt-ref-129", "gt-ref-none");
+        session
+            .add_session_ref(exact, "pr", "https://github.com/acme/widget/pull/29")
+            .await
+            .unwrap();
+        // Both object forms of the number count, and one session is one id.
+        session
+            .add_session_ref(exact, "issue", "https://github.com/acme/widget/issues/29")
+            .await
+            .unwrap();
+        session
+            .add_session_ref(neighbour, "pr", "https://github.com/acme/widget/pull/129")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            session.sessions_linking(29).await.unwrap(),
+            vec![exact.to_string()],
+            "…/pull/129 must not answer 29"
+        );
+        assert_eq!(
+            session.sessions_linking(129).await.unwrap(),
+            vec![neighbour.to_string()]
+        );
+        assert!(
+            session.sessions_linking(29).await.unwrap().len() == 1
+                && !session
+                    .sessions_linking(29)
+                    .await
+                    .unwrap()
+                    .contains(&none.to_string()),
+            "the session with no link is never a hit"
+        );
+        assert!(session.sessions_linking(291).await.unwrap().is_empty());
+        for (target, url) in [
+            (exact, "https://github.com/acme/widget/pull/29"),
+            (exact, "https://github.com/acme/widget/issues/29"),
+            (neighbour, "https://github.com/acme/widget/pull/129"),
+        ] {
+            session.remove_session_ref(target, url).await.unwrap();
+        }
     }
 
     /// A fake `session_refs` table for tests without a server: it applies the

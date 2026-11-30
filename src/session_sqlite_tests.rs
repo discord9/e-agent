@@ -6620,6 +6620,99 @@ async fn session_refs_key_on_the_url_so_one_url_is_one_link() {
     assert!(session.session_refs(&sid).await.unwrap().is_empty());
 }
 
+/// The sidebar filter's number query asks "which sessions of this workspace
+/// LINK this object". Three sessions: one links `#29`, one links `#129`, one
+/// links nothing — `29` must answer the first id and only it. The match is the
+/// canonical url's trailing object segment (`…/pull/29`, `…/issues/29`), so a
+/// substring match on the number (which would also hit `129` and `290`) is a
+/// bug, not a near miss.
+#[tokio::test]
+async fn sessions_linking_matches_the_object_number_not_a_substring() {
+    use crate::session_store::SessionStore;
+
+    let (dir, session, sid) = fresh_session().await;
+    let root = dir.path().to_path_buf();
+    let store = SessionStore::Sqlite {
+        session: std::sync::Arc::new(tokio::sync::Mutex::new(session)),
+        path: root.join("sessions.db").to_string_lossy().into_owned(),
+    };
+    let empty = sid; // 第三个会话：什么都没链接
+    store
+        .add_ref(
+            &root,
+            "links-29",
+            "pr",
+            "https://github.com/acme/widget/pull/29",
+        )
+        .await
+        .expect("link #29");
+    store
+        .add_ref(
+            &root,
+            "links-129",
+            "pr",
+            "https://github.com/acme/widget/pull/129",
+        )
+        .await
+        .expect("link #129");
+
+    assert_eq!(
+        store.sessions_linking(&root, 29).await.unwrap(),
+        vec!["links-29".to_string()],
+        "only the session linking PR 29 — not #129, not the session with no link"
+    );
+    assert!(
+        !store
+            .sessions_linking(&root, 29)
+            .await
+            .unwrap()
+            .contains(&empty)
+    );
+
+    // The issue form of the same number counts too, and a session that links
+    // BOTH the PR and the issue of that number is listed once.
+    store
+        .add_ref(
+            &root,
+            "links-29",
+            "issue",
+            "https://github.com/acme/widget/issues/29",
+        )
+        .await
+        .expect("link issue #29");
+    assert_eq!(
+        store.sessions_linking(&root, 29).await.unwrap(),
+        vec!["links-29".to_string()],
+        "one session is one id however many of its links name that number"
+    );
+
+    // The neighbours stay separate in both directions.
+    assert_eq!(
+        store.sessions_linking(&root, 129).await.unwrap(),
+        vec!["links-129".to_string()]
+    );
+    store
+        .add_ref(
+            &root,
+            "links-290",
+            "pr",
+            "https://github.com/acme/widget/pull/290",
+        )
+        .await
+        .expect("link #290");
+    assert_eq!(
+        store.sessions_linking(&root, 29).await.unwrap(),
+        vec!["links-29".to_string()],
+        "…/pull/290 is not …/pull/29"
+    );
+    assert_eq!(
+        store.sessions_linking(&root, 290).await.unwrap(),
+        vec!["links-290".to_string()]
+    );
+    assert!(store.sessions_linking(&root, 291).await.unwrap().is_empty());
+    drop(root);
+}
+
 #[tokio::test]
 async fn jsonl_session_refs_report_unsupported() {
     let store = crate::session_store::SessionStore::Jsonl;
@@ -6627,6 +6720,11 @@ async fn jsonl_session_refs_report_unsupported() {
     assert!(!store.supports_session_refs());
     for error in [
         store.list_refs(root, "s").await.unwrap_err().to_string(),
+        store
+            .sessions_linking(root, 29)
+            .await
+            .unwrap_err()
+            .to_string(),
         store
             .add_ref(root, "s", "pr", "https://github.com/a/b/pull/1")
             .await

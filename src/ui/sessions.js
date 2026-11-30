@@ -3258,11 +3258,74 @@ function enablePinnedPointerDrag(row, node, wsId, sid) {
 }
 
 /* 侧边栏筛选匹配：置顶分组与 workspace 内普通根共用同一规则——title
-   与完整 id 都参与匹配；子串匹配、大小写不敏感。filter 为空 → 全部匹配。 */
+   与完整 id 都参与匹配；子串匹配、大小写不敏感。filter 为空 → 全部匹配。
+   筛选词是纯数字时是并集而非替换：title/id 命中的照旧显示，另外加上
+   链接了该 PR/issue 的会话（state.sidebar.filterRefs，见下方查询）。 */
 function treeSessionMatches(s, filter) {
   if (!filter) return true;
   const q = String(filter).toLowerCase();
+  if (state.sidebar.filterRefs.has(s.id)) return true;
   return [s.title, s.id].some((value) => String(value || "").toLowerCase().includes(q));
+}
+
+/* 筛选词 → PR/issue 号：宽容接受 `29` / `#29` / `pr29` / `PR #29` /
+   `pull 29` / `issue29`（可选 pr|pull|issue 词 + 可选 `#` + 纯数字）。只剩
+   数字才算号；别的词返回 "" ——那正是「保持今天行为」的那条路径。 */
+const SIDEBAR_REF_DEBOUNCE_MS = 250;
+function filterRefNumber(filter) {
+  const rest = String(filter || "")
+    .replace(/^\s*(?:pr|pull|issue)\s*/i, "")
+    .replace(/^\s*#/, "")
+    .trim();
+  return /^\d+$/.test(rest) ? rest : "";
+}
+
+/* 筛选词变化时（已小写化）重算链接号并集。不是纯数字 → 立刻清空集合、
+   不查后端（今天的过滤行为完全不变）；是纯数字 → 约 250ms 后才发一次
+   请求（不为每个按键查一次）。每个请求都带着它所属的筛选词：回来时词
+   已经变了就丢弃，慢响应/乱序响应不会把旧结果画到新的筛选上。
+   只由 input handler 调用，重绘由它紧跟着的那次 renderSidebarTree 负责。 */
+let filterRefsText = "";   // state.sidebar.filterRefs 是为哪个筛选词取的
+function refreshSidebarFilterRefs() {
+  const filter = state.sidebar.filter;
+  if (state.sidebar.filterRefTimer) {
+    clearTimeout(state.sidebar.filterRefTimer);
+    state.sidebar.filterRefTimer = null;
+  }
+  if (filterRefsText !== filter) {   // 换了筛选词：旧并集不属于这个词
+    filterRefsText = filter;
+    state.sidebar.filterRefs = new Set();
+  }
+  const number = filterRefNumber(filter);
+  if (!number) return;               // 不是纯数字：保持今天的过滤行为
+  state.sidebar.filterRefTimer = setTimeout(() => {
+    state.sidebar.filterRefTimer = null;
+    loadSidebarFilterRefs(number, filter);
+  }, SIDEBAR_REF_DEBOUNCE_MS);
+}
+
+async function loadSidebarFilterRefs(number, filter) {
+  let ids = [];
+  try {
+    const res = await api("/api/refs/search?number=" + encodeURIComponent(number));
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const data = await res.json();
+    // supported:false（JSONL 后端）与任何失败都只是「没有并集项」：侧边栏
+    // 筛选是便利功能，不能因为它报错或弹提示。
+    if (data && data.supported === true && Array.isArray(data.sessions)) {
+      ids = data.sessions.map((id) => String(id));
+    }
+  } catch (e) {
+    ids = [];
+  }
+  if (state.sidebar.filter !== filter) return;   // 迟到的旧请求：筛选词已变
+  filterRefsText = filter;
+  const next = new Set(ids);
+  const same = next.size === state.sidebar.filterRefs.size
+    && [...next].every((id) => state.sidebar.filterRefs.has(id));
+  if (same) return;                              // 结果没变：不重绘、不打断滚动
+  state.sidebar.filterRefs = next;
+  renderSidebarTree(true);
 }
 
 /* 聚合树签名：所有 workspace 的列表（激活 = lastList，背景 = 各自缓存）+
