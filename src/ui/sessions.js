@@ -1720,8 +1720,8 @@ function buildChatRefEditor(st) {
   const form = el("span", "chat-ref-editor");
   const select = document.createElement("select");
   select.className = "chat-ref-kind";
-  // "自动"（空值）由 URL 路径推断 pr/issue；显式选中的类型一律照办——绝不
-  // 因为 URL 长得像另一类就改掉用户的选择。
+  // "自动"（空值）：数字由服务端问 GitHub 判定 PR / Issue，URL 由路径推断
+  // pr/issue；显式选中的类型一律照办——绝不因为 URL 长得像另一类就改掉用户的选择。
   for (const [value, label] of [["", "自动"], ["pr", "PR"], ["issue", "Issue"], ["link", "链接"]]) {
     const option = document.createElement("option");
     option.value = value;
@@ -1736,7 +1736,7 @@ function buildChatRefEditor(st) {
     input.placeholder = select.value === "link"
       ? "https://example.com/docs/x（仅接受 URL）"
       : (select.value === ""
-        ? "https://github.com/owner/repo/pull/25（编号请先选 PR / Issue）"
+        ? "29 / #29 或完整 URL（数字默认当作 PR）"
         : "25 或 https://github.com/owner/repo/pull/25");
   };
   select.addEventListener("change", () => {
@@ -1763,9 +1763,11 @@ function buildChatRefEditor(st) {
   return form;
 }
 
-/* 输入 `25`（类型必须由选择器指定）或完整 URL。选择器选中具体类型时一律
-   照办（选 Issue + 非标准 issue URL 也记录成 issue）；只有「自动」才由 URL
-   路径推断 pr/issue。被拒绝的输入保留在输入框并就地显示原因。 */
+/* 输入 `25`、`#25` 或完整 URL。编号在「自动」下也成立：没有 kind 的数字由
+   服务端问 GitHub 它是 PR 还是 Issue（问不到时才按 PR 添加并在编辑器里说明）。
+   选择器选中具体类型时一律照办（选 Issue + 非标准 issue URL 也记录成 issue）；
+   只有「自动」才由 URL 路径推断 pr/issue。被拒绝的输入保留在输入框并就地显示
+   原因。 */
 async function submitChatRef(kind, raw) {
   const st = state.sessionRefs;
   if (!st || st.busy) return;
@@ -1775,7 +1777,9 @@ async function submitChatRef(kind, raw) {
   st.kind = kind;
   st.draft = raw == null ? "" : String(raw);
   if (!text) {
-    st.error = kind === "link" ? "请输入完整链接 URL" : "请输入 PR/issue 编号或完整 URL";
+    st.error = kind === "link"
+      ? "请输入完整链接 URL"
+      : (kind ? "请输入 PR/issue 编号或完整 URL" : "请输入编号（默认当作 PR）或完整 URL");
     st.editorOpen = true;
     renderChatRefs();
     return;
@@ -1785,9 +1789,12 @@ async function submitChatRef(kind, raw) {
   st.busy = true;
   st.error = "";
   renderChatRefs();
+  // 编号：去掉前导 `#` 后全是数字。选中类型时带上它；「自动」下只发
+  // `number`（不凭空造 kind），由服务端判定它是 PR 还是 Issue。
   // URL 输入也带上选择器里的类型：「自动」才交给后端按 URL 路径推断。
-  const body = /^\d+$/.test(text)
-    ? { kind, number: Number(text) }
+  const digits = text.replace(/^#/, "").trim();
+  const body = /^\d+$/.test(digits)
+    ? (kind ? { kind, number: Number(digits) } : { number: Number(digits) })
     : (kind ? { kind, url: text } : { url: text });
   // POST 期间 agent 侧可能新增/移除链接（refreshChatRefs 只换 chips，不换编辑
   // 器状态），所以回来的结果写回当前的 state.sessionRefs，而不是闭包里可能
@@ -1806,13 +1813,15 @@ async function submitChatRef(kind, raw) {
     if (!live) return;
     live.refs = Array.isArray(data.refs) ? data.refs : [];
     live.busy = false;
-    live.editorOpen = false;
-    live.draft = "";
-    live.error = "";
+    // `note` 只在服务端不得不「猜」类型时出现（GitHub 问不到）：链接已经加好，
+    // 所以 chips 照常更新，把原因留在编辑器的提示位并把输入留给用户纠正。
+    live.editorOpen = !!data.note;
+    live.error = data.note ? String(data.note) : "";
+    if (!data.note) live.draft = "";
     renderChatRefs();
     // 浮层关掉后焦点回到开关按钮，键盘用户不会掉到 body 上。
     const btn = els.chatRefs && els.chatRefs.querySelector(".chat-ref-add");
-    if (btn && btn.focus) btn.focus();
+    if (!live.editorOpen && btn && btn.focus) btn.focus();
     fetchChatRefStatuses(id);
   } catch (e) {
     if (state.sessionId !== id || state.workspace.id !== wsId) return;

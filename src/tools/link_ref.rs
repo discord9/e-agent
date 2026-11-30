@@ -172,9 +172,11 @@ enum Selector {
     },
 }
 
-struct Resolved {
-    kind: &'static str,
-    url: String,
+/// One resolved number selector: the kind GitHub (or the caller) settled on,
+/// and the canonical URL that kind implies.
+pub(crate) struct Resolved {
+    pub(crate) kind: &'static str,
+    pub(crate) url: String,
 }
 
 /// Execute one of the three tools with the runner-bound session context.
@@ -463,8 +465,16 @@ pub(crate) async fn resolve_number(
             "unknown link kind {kind:?}; expected \"pr\" or \"issue\""
         ));
     }
-    let path = match repo {
-        Some(repo) => parse_repo_selector(repo)?,
+    let path = repo_path(workspace, repo).await?;
+    let action = if kind == "pr" { "pull" } else { "issues" };
+    canonical_ref_url(&format!("https://{GITHUB_HOST}/{path}/{action}/{number}"))
+}
+
+/// The `owner/repo` a number is resolved against: an explicit `repo`, else the
+/// workspace's `origin` remote — the one place both number forms read it from.
+async fn repo_path(workspace: Option<&Path>, repo: Option<&str>) -> Result<String, String> {
+    match repo {
+        Some(repo) => parse_repo_selector(repo),
         None => {
             let Some(workspace) = workspace else {
                 return Err(WORKSPACE_UNKNOWN.into());
@@ -474,11 +484,131 @@ pub(crate) async fn resolve_number(
                 format!(
                     "cannot map 'origin' ({remote}) to a GitHub web URL ({why}) — pass a full URL instead"
                 )
-            })?
+            })
         }
+    }
+}
+
+/// What GitHub says a bare number is.
+enum Asked {
+    /// A pull request or an issue: the number EXISTS in that repository.
+    Kind(&'static str),
+    /// `404`: the repository has neither an issue nor a pull request `number`.
+    Missing,
+    /// The lookup could not run at all (no `gh`, no auth, no network, an
+    /// unusable answer): nothing is known, and nothing may be invented.
+    Unavailable(String),
+}
+
+/// Resolve a number whose `kind` was NOT given: a repository shares one number
+/// space between issues and pull requests, so GitHub — not a guess — decides.
+///
+/// `<repo>/issues/N` serves BOTH kinds, and only a pull request carries a
+/// `pull_request` object, so its presence (not a guessed URL path) is the
+/// answer. The URL is then built by [`resolve_number`], the same canonical
+/// path an explicit kind takes.
+///
+/// Fails when the number does not exist (a 400 the caller can act on). When
+/// the lookup merely cannot RUN, the answer is still a link — PR, exactly like
+/// the old assumption — plus a note saying the kind was assumed, so a guess is
+/// never silent.
+pub(crate) async fn resolve_bare_number(
+    workspace: Option<&Path>,
+    number: u64,
+) -> Result<(Resolved, Option<String>), String> {
+    let path = repo_path(workspace, None).await?;
+    // The message names the repository the way the stored row does: the
+    // canonical lowercase identity, not whatever case the remote was cloned
+    // with (`Acme/Widget` and `acme/widget` are one GitHub repository).
+    let named = path.to_ascii_lowercase();
+    let (kind, note) = match ask_github(gh_program().as_str(), &path, number).await {
+        Asked::Kind(kind) => (kind, None),
+        Asked::Missing => {
+            return Err(format!(
+                "no issue or pull request {number} in {named} — GitHub answered 404, so that number does not exist"
+            ));
+        }
+        Asked::Unavailable(why) => (
+            "pr",
+            Some(format!(
+                "kind assumed to be PR: GitHub could not be asked what {named}#{number} is ({why}) — \
+                 pass `kind` or a full URL to be explicit"
+            )),
+        ),
     };
-    let action = if kind == "pr" { "pull" } else { "issues" };
-    canonical_ref_url(&format!("https://{GITHUB_HOST}/{path}/{action}/{number}"))
+    let url = resolve_number(workspace, kind, number, Some(&path)).await?;
+    Ok((Resolved { kind, url }, note))
+}
+
+/// The `gh` program the lookup runs: `gh`, or the fixture a test armed.
+fn gh_program() -> String {
+    #[cfg(test)]
+    if let Some(program) = LOOKUP_PROGRAM.with(|program| program.borrow().clone()) {
+        return program;
+    }
+    "gh".to_owned()
+}
+
+// Test seam: the kind lookup is the one place a read of the WEB happens on the
+// add path, so a fixture script (or a path that cannot run, standing in for a
+// machine without `gh`) is what the tests point at. Thread-local, like the
+// cache-only tripwire, because one test per thread runs at a time.
+#[cfg(test)]
+thread_local! {
+    static LOOKUP_PROGRAM: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Arms [`LOOKUP_PROGRAM`] for the current thread and disarms it on drop.
+#[cfg(test)]
+pub(crate) struct LookupProgramGuard;
+
+#[cfg(test)]
+impl LookupProgramGuard {
+    pub(crate) fn arm(program: &str) -> Self {
+        LOOKUP_PROGRAM.with(|slot| *slot.borrow_mut() = Some(program.to_owned()));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for LookupProgramGuard {
+    fn drop(&mut self) {
+        LOOKUP_PROGRAM.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// One `gh api` read of `<repo>/issues/<number>`, through the watcher's own
+/// invocation helper (`gh api -i --hostname github.com …`), so the lookup adds
+/// no second way to call `gh`.
+async fn ask_github(program: &str, repo: &str, number: u64) -> Asked {
+    let request = crate::ref_watch::Request {
+        path: format!("repos/{repo}/issues/{number}"),
+        etag: None,
+        query: None,
+    };
+    let reply = crate::ref_watch::gh_get(program, request).await;
+    match reply.status {
+        200 => match serde_json::from_slice::<Value>(&reply.body) {
+            // A pull request is served by this endpoint too; it is the only
+            // shape that carries `pull_request`, so that field is the answer.
+            Ok(json)
+                if json
+                    .get("pull_request")
+                    .is_some_and(|value| !value.is_null()) =>
+            {
+                Asked::Kind("pr")
+            }
+            Ok(json) if json.get("number").is_some() => Asked::Kind("issue"),
+            Ok(_) => Asked::Unavailable("the `gh api` answer is not an issue document".into()),
+            Err(error) => Asked::Unavailable(format!("the `gh api` answer is not JSON: {error}")),
+        },
+        404 => Asked::Missing,
+        0 => Asked::Unavailable(
+            "`gh` did not run (is it installed, and is it authenticated?)".into(),
+        ),
+        status => Asked::Unavailable(format!("`gh api` answered HTTP {status}")),
+    }
 }
 
 fn is_github_host(host: &str) -> bool {
