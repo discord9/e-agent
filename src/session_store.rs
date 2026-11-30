@@ -87,9 +87,9 @@ fn counted_write<T>(result: Result<T>) -> Result<T> {
 
 /// Sentinel session id for a workspace-scoped metadata store: only the
 /// `workspace_id` bound at connect time is used by `list_meta` /
-/// `backfill_sessions`; `delete_meta` takes its target explicitly, so the
-/// sentinel is never matched. Only meaningful on the Greptime and SQLite
-/// backends.
+/// `backfill_sessions`; operations that name a session (`set_title`,
+/// `set_pinned`, …) take their target explicitly, so the sentinel is never
+/// matched. Only meaningful on the Greptime and SQLite backends.
 #[allow(dead_code)]
 const META_STORE_SENTINEL: &str = "_meta";
 
@@ -1430,7 +1430,7 @@ impl SessionStore {
     }
 
     /// Connect a workspace-scoped store for sessions-metadata operations
-    /// (`list_meta` / `backfill_sessions` / `delete_meta`). The session id
+    /// (`list_meta` / `backfill_sessions`). The session id
     /// is a sentinel: Greptime/SQLite operations are keyed by the
     /// `workspace_id` bound at connect time. JSONL: stateless — every
     /// operation takes `root` explicitly.
@@ -3551,8 +3551,8 @@ impl SessionStore {
     // create/touch/rename/pin/archive exactly like a DB audit row. The
     // file tail is the latest snapshot. No flock: appends are
     // last-writer-wins (unlike the DB's PK-conflict detection, a
-    // deliberate trade-off of the file format), and a delete racing an
-    // append simply rebuilds the file from the next snapshot.
+    // deliberate trade-off of the file format), and a sidecar removed
+    // out-of-band simply rebuilds itself from the next snapshot.
 
     /// Fire-and-forget activity touch on the sessions metadata
     /// (Greptime/SQLite: appends one full snapshot row with a fresh
@@ -3821,31 +3821,6 @@ impl SessionStore {
                 Ok((rows, diagnostic))
             }
         }
-    }
-
-    /// Hide a session from the sessions list by deleting ALL of its
-    /// metadata rows (Greptime/SQLite) or the whole sidecar file (JSONL).
-    /// The transcript is untouched, so resume still works.
-    #[allow(unused_variables)]
-    pub async fn delete_meta(&self, root: &Path, session: &str) -> Result<()> {
-        counted_write(match self {
-            SessionStore::Jsonl => jsonl_delete_meta(root, session),
-            #[cfg(feature = "greptime")]
-            SessionStore::Greptime {
-                session: greptime_session,
-                ..
-            } => greptime_session.delete_meta(session).await,
-            #[cfg(feature = "sqlite")]
-            SessionStore::Sqlite {
-                session: sqlite_session,
-                ..
-            } => sqlite_session
-                .lock()
-                .await
-                .delete_meta(session)
-                .await
-                .map_err(anyhow::Error::msg),
-        })
     }
 
     /// Rename a session in the sessions metadata table (Greptime/SQLite)
@@ -4886,21 +4861,6 @@ fn jsonl_list_meta_diagnostic(
     diagnostic.logical_rows = out.len();
     diagnostic.filesystem_parse_ms = started.elapsed().as_millis();
     Ok((out, diagnostic))
-}
-
-/// `delete_meta` for the JSONL backend: remove the session's sidecar file.
-/// The transcript stays, so resume still works. A missing sidecar is `Ok`
-/// (idempotent, matching the DB's zero-row DELETE). Known limitation
-/// (mirroring the audit-log design without tombstones): the next
-/// `backfill_sessions` bootstrap run re-creates the file from the
-/// transcript, so hiding is scoped to the current server lifetime.
-fn jsonl_delete_meta(root: &Path, session: &str) -> anyhow::Result<()> {
-    let path = jsonl_meta_sidecar_path(root, session)?;
-    match std::fs::remove_file(&path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
 }
 
 /// `backfill_sessions` for the JSONL backend: for every transcript without
@@ -6423,33 +6383,6 @@ mod tests {
             assert_eq!(meta_a.title.as_deref(), Some("my title"));
             assert_eq!(meta_a.pinned, Some(true));
             assert_eq!(meta_a.archived, Some(true));
-
-            // delete_meta hides only session A; B stays.
-            meta_store
-                .delete_meta(&root, &session_a)
-                .await
-                .expect("delete_meta through store");
-            let list = meta_store
-                .list_meta(&root)
-                .await
-                .expect("list_meta after delete");
-            assert_eq!(list.len(), 1);
-            assert_eq!(list[0].session_id, session_b);
-
-            // delete_meta never touches the transcript: A is still loadable
-            // through a fresh per-session store on the same file.
-            let store_a2 = SessionStore::connect(&backend(&path), &root, &session_a)
-                .await
-                .expect("reconnect sqlite store A");
-            let loaded = store_a2
-                .load(&root, &session_a)
-                .await
-                .expect("load A after delete");
-            assert_eq!(
-                loaded.entries.len(),
-                entries.len(),
-                "transcript survives delete_meta"
-            );
         }
 
         #[tokio::test]

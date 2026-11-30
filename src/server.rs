@@ -32,7 +32,6 @@
 //! | GET    | `/api/sessions/{id}/refs/status`  | chip states + detail lines, `gh`-backed, 60 s cache |
 //! | POST   | `/api/sessions/{id}/refs/watch`   | "check now": wake the PR watcher for one ordinary poll |
 //! | GET    | `/api/refs/search`                | sessions of this workspace linking PR/issue `number` (sidebar filter) |
-//! | DELETE | `/api/sessions/{id}`              | cancel + remove from the registry  |
 //! | GET    | `/api/tasks`                        | running background tasks, all sessions |
 //! | DELETE | `/api/sessions/{id}/tasks/{task_id}` | cancel one background task          |
 //! | GET    | `/api/sessions/{id}/tasks/{task_id}/output` | full output of a running bash task |
@@ -306,7 +305,6 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/refs/search", get(refs_search))
         .route("/api/sessions/{id}/pin", put(session_pin))
         .route("/api/sessions/{id}/archive", put(session_archive))
-        .route("/api/sessions/{id}", delete(delete_session))
         .route("/api/tasks", get(list_tasks))
         .route("/api/tasks/finished", get(finished_tasks))
         .route("/api/sessions/{id}/tasks/{task_id}", delete(cancel_task))
@@ -509,7 +507,7 @@ pub struct LiveSession {
     pub handle: SessionHandle,
     pub local_permit: Option<crate::session_factory::LocalSessionPermit>,
     /// `runner.start(None)` task; dropped (aborting the runner) when the
-    /// session is deleted or the process exits.
+    /// process exits.
     pub task: SessionTask,
     pub store: SessionStore,
     pub background: BackgroundTasks,
@@ -590,15 +588,8 @@ pub enum SessionRef {
     Live(Arc<LiveSession>),
     /// A subagent registered in a parent's `Sessions` registry
     /// (key = background-task id, `entry.session_id` is the address).
-    /// The parent and task id are kept so `DELETE /api/sessions/{id}` can
-    /// truly terminate the subagent through the parent's
-    /// `BackgroundTasks::cancel_with_source(task_id, …)` — a plain `handle().cancel()`
-    /// only interrupts the current turn and must not be relied on to end a
-    /// delegate.
     Subagent {
         entry: Arc<crate::delegate::SessionEntry>,
-        parent: Arc<LiveSession>,
-        task_id: u64,
     },
 }
 
@@ -1782,8 +1773,8 @@ async fn create_session(
     });
     state.registry.insert(id.clone(), session.clone());
     // 桌宠总结：每个 turn（Busy→Idle）结束时后台生成一句话中文总结并缓存。
-    // 监听任务订阅 runner 的 status watch（不改 runner.rs）；会话删除/运行器
-    // 退出（watch sender drop）时自动结束。
+    // 监听任务订阅 runner 的 status watch（不改 runner.rs）；运行器退出
+    // （watch sender drop）时自动结束。
     spawn_summary_listener(state.clone(), id.clone(), session.clone());
     Ok((
         StatusCode::CREATED,
@@ -1836,13 +1827,9 @@ fn live(state: &AppState, id: &str) -> Result<SessionRef, (StatusCode, String)> 
         return Ok(SessionRef::Live(session));
     }
     for (_session_id, session) in state.registry.list() {
-        for (task_id, entry) in session.sessions.list() {
+        for (_task_id, entry) in session.sessions.list() {
             if entry.session_id == id {
-                return Ok(SessionRef::Subagent {
-                    entry,
-                    parent: session,
-                    task_id,
-                });
+                return Ok(SessionRef::Subagent { entry });
             }
         }
     }
@@ -2682,7 +2669,7 @@ struct LinkQuery {
     url: String,
 }
 
-/// `DELETE /api/sessions/{id}/refs?url=…` — remove one exact link. The URL is
+/// DELETE on `/api/sessions/{id}/refs?url=…` — remove one exact link. The URL is
 /// the stored identity, so the kind is read off the URL's own path for the
 /// status cache, never taken from the caller.
 async fn remove_session_link(
@@ -2938,66 +2925,6 @@ async fn session_archive(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn delete_session(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    // Known limitation (pre-existing, unrelated to the steering rework):
-    // for a WaitForInput web session this can leave an idle runner behind.
-    // `handle().cancel()` is a *release* that parks a WaitForInput session
-    // at Idle, and any other holder of the `Arc<LiveSession>` (e.g. an
-    // in-flight request) keeps the registry entry's `SessionTask` alive
-    // past `registry.remove` — an unaddressable idle runner that only ends
-    // when the last Arc drops or the process exits. Fixing this is tracked
-    // separately; the transcript stays and a later resume still works.
-    //
-    // Live session: cancel + remove from the registry. Dropping the
-    // registry entry (and with it the SessionTask) aborts the runner;
-    // in-flight SSE streams notice the closed event/status channels and
-    // end themselves.
-    //
-    // A live subagent is truly terminated through its parent's
-    // `BackgroundTasks::cancel_with_source(task_id, …)` instead of a plain
-    // `handle().cancel()`: the latter is a *release* — it preempts the
-    // in-flight operation and (for a FinishWhenIdle subagent with nothing
-    // queued) finalizes the runner as Cancelled, but it does not remove the
-    // `Sessions` registry entry / running_tasks row or abort a runner that
-    // is parked at an idle select. The abort drops the delegate wrapper,
-    // whose captured cleanup removes the `Sessions` entry and the
-    // running_tasks row, and dropping the wrapper's runner handle aborts
-    // the subagent runner (SessionTask::drop). This is the same path
-    // the task-panel cancel (`DELETE /api/sessions/{parent}/tasks/{id}`)
-    // uses. The transcript stays in its session file either way.
-    if let Ok(session) = live(&state, &id) {
-        match session {
-            SessionRef::Live(session) => {
-                session.handle.cancel();
-                state.registry.remove(&id);
-            }
-            SessionRef::Subagent {
-                parent, task_id, ..
-            } => {
-                // An authenticated DELETE is a user request, exactly like the
-                // task-panel cancel above — never a system teardown.
-                parent
-                    .background
-                    .cancel_with_source(task_id, CancellationSource::User);
-            }
-        }
-    }
-    // Hide from the sessions list: delete the session's metadata rows
-    // (Greptime/SQLite audit table; JSONL sidecar file). The transcript
-    // stays, so a later resume still works.
-    let root = state.factory.root();
-    meta_store(&state)
-        .await
-        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
-        .delete_meta(root, &id)
-        .await
-        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 // Background tasks
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -3051,7 +2978,7 @@ async fn finished_tasks(State(state): State<Arc<AppState>>) -> Json<Vec<Finished
         }
     }
 }
-/// `DELETE /api/sessions/{id}/tasks/{task_id}` — cancel one running
+/// DELETE on `/api/sessions/{id}/tasks/{task_id}` — cancel one running
 /// background task. 204 when cancelled; 404 for an unknown session or an
 /// unknown task id in that session.
 async fn cancel_task(
@@ -3833,11 +3760,11 @@ async fn generate_summary(state: &AppState, id: &str, digest: &str) {
 ///
 /// The task deliberately holds only the watch/broadcast *receivers*, not a
 /// `SessionHandle`: a handle clone would keep the runner's shared state
-/// (event log, command channel) alive after session deletion, so the status
+/// (event log, command channel) alive after the runner exits, so the status
 /// sender would never drop and the task would leak. Receivers die with the
-/// senders, so the task exits on its own when the session is deleted or the
-/// runner exits. On a broadcast lag it resyncs through the registry exactly
-/// like `forward_events` does.
+/// senders, so the task exits on its own when the runner exits. On a
+/// broadcast lag it resyncs through the registry exactly like
+/// `forward_events` does.
 fn spawn_summary_listener(state: Arc<AppState>, id: String, session: Arc<LiveSession>) {
     tokio::spawn(async move {
         let (snapshot, mut events, mut status) = session.handle.attach();
@@ -4485,7 +4412,7 @@ async fn forward_events(
                         return;
                     }
                 }
-                // Status sender dropped: the session was deleted. End the stream.
+                // Status sender dropped: the runner exited. End the stream.
                 Err(_) => return,
             },
             event = events.recv() => match event {
@@ -4502,8 +4429,8 @@ async fn forward_events(
                     // SNAPSHOT_MAX; it only needs to cover the broadcast gap
                     // with margin). The session is re-resolved through the
                     // unified lookup so a subagent stream resyncs exactly
-                    // like a registry stream; a deleted session (registry
-                    // entry or subagent `Sessions` entry gone) ends the
+                    // like a registry stream; a session whose runner has
+                    // exited (subagent `Sessions` entry gone) ends the
                     // stream.
                     if web {
                         let _ = send(Ok(Event::default().event("bootstrap-required")));
@@ -4522,7 +4449,7 @@ async fn forward_events(
                     events = new_events;
                     status = new_status;
                 }
-                // Broadcast sender dropped: the session was deleted.
+                // Broadcast sender dropped: the runner exited.
                 Err(RecvError::Closed) => return,
             },
             _ = tick.tick() => {
@@ -10839,18 +10766,9 @@ model = "deepseek-chat"
         ));
         // Subagent ids resolve through the parent's Sessions registry.
         match live(&state, "sub-abc").unwrap() {
-            SessionRef::Subagent {
-                entry,
-                parent: found_parent,
-                task_id,
-            } => {
+            SessionRef::Subagent { entry } => {
                 assert_eq!(entry.session_id, "sub-abc");
                 assert_eq!(entry.model, "sub-model");
-                assert_eq!(task_id, 7, "the subagent's task id in the parent registry");
-                assert!(
-                    Arc::ptr_eq(&found_parent, &parent),
-                    "parent must be the owning live session"
-                );
             }
             _ => panic!("expected a Subagent ref, got a registry session"),
         }
@@ -10860,288 +10778,6 @@ model = "deepseek-chat"
         // is no longer resolvable live.
         parent.sessions.remove(7);
         assert!(live(&state, "sub-abc").is_err());
-    }
-
-    /// Delete is idempotent for unknown/historical ids: it removes the
-    /// registry entry when present and hides the metadata rows (no-op on
-    /// the Jsonl test store), returning 204 either way.
-    #[tokio::test]
-    async fn delete_session_hides_unknown_and_known() {
-        use axum::body::Body;
-        use axum::http::Request;
-        use tower::util::ServiceExt;
-
-        let state = test_app_state("sekrit");
-        let app = router(state.clone());
-        let unknown = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/sessions/some-historical-id")
-                    .method("DELETE")
-                    .header(header::AUTHORIZATION, "Bearer sekrit")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            unknown.status(),
-            StatusCode::NO_CONTENT,
-            "deleting an unknown session hides it idempotently"
-        );
-        // A live registry session also deletes cleanly — and the
-        // main-session teardown must not fabricate a background completion
-        // (only a *subagent* DELETE routes through `cancel_with_source`).
-        // A pending background task makes the no-completion assertion
-        // non-vacuous: DELETE drops the registry entry, it does not complete
-        // the task.
-        let (id, session, mut completions) = live_session_with_background_sender("web-del");
-        session
-            .background
-            .spawn_with_id(
-                "main teardown probe".into(),
-                None,
-                None,
-                None,
-                crate::tools::new_exit_slot(),
-                |_| {},
-                || async {
-                    std::future::pending::<()>().await;
-                    String::new()
-                },
-            )
-            .expect("probe background task starts");
-        state.registry.insert(id.clone(), session);
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/api/sessions/{id}"))
-                    .method("DELETE")
-                    .header(header::AUTHORIZATION, "Bearer sekrit")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert!(state.registry.get(&id).is_none(), "registry entry removed");
-        tokio::task::yield_now().await;
-        assert!(
-            completions.try_recv().is_err(),
-            "main-session teardown must not deliver a completion"
-        );
-    }
-
-    /// Regression (interrupt-no-longer-kills-delegate): `DELETE
-    /// /api/sessions/{id}` on a live delegate subagent must TRULY terminate
-    /// it. A plain `handle().cancel()` is a *release* — it preempts the
-    /// in-flight operation and (for a FinishWhenIdle subagent with nothing
-    /// queued) finalizes the runner as Cancelled, but it does not remove
-    /// the `Sessions` registry entry / running_tasks row or abort a runner
-    /// parked at an idle select — so the endpoint routes through the
-    /// parent's `BackgroundTasks::cancel_with_source(task_id, …)` instead: the delegate
-    /// wrapper is aborted, its captured cleanup removes the `Sessions`
-    /// entry, and dropping the wrapper's runner handle aborts the subagent
-    /// runner. The delivered completion carries the User cancellation
-    /// source (the authenticated request), and the main-session teardown
-    /// path stays completion-free.
-    #[tokio::test]
-    async fn delete_subagent_session_aborts_delegate_runner_and_cleans_up() {
-        use async_trait::async_trait;
-        use axum::body::Body;
-        use axum::http::Request;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::sync::Notify;
-        use tower::util::ServiceExt;
-
-        use crate::agent::{Agent, AssistantMessage, ModelDeltaKind, ToolSpec, Usage};
-        use crate::runner::{SessionResult, SessionRunner};
-
-        // A subagent model that blocks inside complete() until the runner is
-        // aborted: the subagent is Busy and can never finish on its own.
-        struct BlockingModel {
-            entered: Arc<Notify>,
-            dropped: Arc<Notify>,
-            side_effects: Arc<AtomicUsize>,
-        }
-        struct DropProbe(Arc<Notify>);
-        impl Drop for DropProbe {
-            fn drop(&mut self) {
-                self.0.notify_one();
-            }
-        }
-        #[async_trait]
-        impl Model for BlockingModel {
-            async fn complete(
-                &mut self,
-                _: &[Message],
-                _: &[ToolSpec],
-                _: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
-            ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
-                let _probe = DropProbe(self.dropped.clone());
-                self.entered.notify_one();
-                std::future::pending::<()>().await;
-                self.side_effects.fetch_add(1, Ordering::SeqCst);
-                Ok((
-                    AssistantMessage {
-                        content: Some("too late".into()),
-                        tool_calls: Vec::new(),
-                        reasoning: None,
-                    },
-                    None,
-                ))
-            }
-        }
-
-        let state = test_app_state("sekrit");
-        let (parent_id, parent, mut completions) =
-            live_session_with_background_sender("web-parent-del");
-        let temp = tempfile::tempdir().unwrap();
-
-        // The delegate subagent runner (FinishWhenIdle), blocked in the model.
-        let entered = Arc::new(Notify::new());
-        let dropped = Arc::new(Notify::new());
-        let side_effects = Arc::new(AtomicUsize::new(0));
-        let agent = Agent::new(
-            Box::new(BlockingModel {
-                entered: entered.clone(),
-                dropped: dropped.clone(),
-                side_effects: side_effects.clone(),
-            }),
-            vec![],
-        );
-        let (runner, handle) = SessionRunner::new(
-            agent,
-            SessionStore::Jsonl,
-            temp.path().into(),
-            "sub-del".into(),
-            IdlePolicy::FinishWhenIdle,
-        );
-        let runner_task = runner.start(Some("delegated task".into()));
-
-        // Register the delegate in the parent's task panel the way
-        // Delegate::execute does: spawn_with_id + Sessions entry in the
-        // on_id hook; the work future mirrors the wrapper's runner_result
-        // await, and `TestCleanup` mirrors DelegateCleanup — removed on the
-        // normal-completion path AND on abort (Drop runs when the wrapper
-        // future is dropped).
-        struct TestCleanup {
-            sessions: Sessions,
-            slot: Arc<Mutex<Option<u64>>>,
-        }
-        impl Drop for TestCleanup {
-            fn drop(&mut self) {
-                if let Some(id) = self.slot.lock().unwrap().take() {
-                    self.sessions.remove(id);
-                }
-            }
-        }
-        let sessions = parent.sessions.clone();
-        let slot = Arc::new(Mutex::new(None::<u64>));
-        let entry = Arc::new(crate::delegate::SessionEntry {
-            handle: handle.clone(),
-            model: "sub-model".into(),
-            role: None,
-            cwd: "/tmp".into(),
-            session_id: "sub-del".into(),
-            context_window: None,
-            store: SessionStore::Jsonl,
-            local_permit: None,
-        });
-        let hook_sessions = sessions.clone();
-        let hook_slot = slot.clone();
-        let hook_entry = entry.clone();
-        // Construct the guard BEFORE the spawn and capture it into the
-        // wrapper, mirroring DelegateCleanup in delegate.rs: `entered`
-        // only proves the subagent runner reached its model call, not that
-        // the wrapper's work factory was invoked. If the DELETE abort lands
-        // before the wrapper's first poll, the closure is dropped
-        // un-invoked, and only a guard already captured in it can still
-        // remove the Sessions entry.
-        let cleanup = TestCleanup {
-            sessions: sessions.clone(),
-            slot: slot.clone(),
-        };
-        parent
-            .background
-            .spawn_with_id(
-                "sub-del task".into(),
-                None,
-                None,
-                None,
-                crate::tools::new_exit_slot(),
-                move |id| {
-                    *hook_slot.lock().unwrap() = Some(id);
-                    hook_sessions.insert(id, hook_entry);
-                },
-                move || {
-                    let cleanup = cleanup;
-                    async move {
-                        // Inline of Delegate::runner_result (private).
-                        let result = if let Err(error) = runner_task.join().await {
-                            SessionResult::Failed(error.to_string())
-                        } else {
-                            match handle.status().borrow().clone() {
-                                SessionStatus::Finished(result) => result,
-                                _ => SessionResult::Closed,
-                            }
-                        };
-                        drop(cleanup); // normal completion: remove the entry
-                        match result {
-                            SessionResult::Completed(answer) => answer.unwrap_or_default(),
-                            SessionResult::Failed(error) => format!("subagent failed: {error}"),
-                            SessionResult::Cancelled => "subagent cancelled".into(),
-                            SessionResult::Closed => "subagent closed".into(),
-                        }
-                    }
-                },
-            )
-            .unwrap();
-        // The subagent must be inside its model call before the DELETE, so
-        // the only way it can end is the abort.
-        entered.notified().await;
-        state.registry.insert(parent_id, parent.clone());
-        assert_eq!(parent.background.running().len(), 1);
-        assert_eq!(parent.sessions.list().len(), 1);
-
-        let app = router(state.clone());
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/sessions/sub-del")
-                    .method("DELETE")
-                    .header(header::AUTHORIZATION, "Bearer sekrit")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-
-        // The runner was truly aborted: its model future was dropped before
-        // any side effect ran.
-        dropped.notified().await;
-        tokio::task::yield_now().await;
-        assert_eq!(side_effects.load(Ordering::SeqCst), 0);
-        // The task-panel registration and the Sessions entry are gone.
-        assert!(parent.background.running().is_empty());
-        assert!(parent.sessions.list().is_empty());
-        // The parent saw the same "background task cancelled" completion a
-        // task-panel cancel produces — attributed to the authenticated
-        // DELETE (User), not to a system teardown.
-        assert!(matches!(
-            completions.try_recv(),
-            Ok(AgentEvent::BackgroundCompleted {
-                output,
-                cancellation_source: Some(CancellationSource::User),
-                ..
-            }) if output == "background task cancelled"
-        ));
-        assert!(
-            completions.try_recv().is_err(),
-            "the DELETE delivers exactly one completion"
-        );
     }
 
     /// `POST /api/sessions/{id}/cancel` on a REAL runner — the endpoint was
@@ -12747,7 +12383,7 @@ model = "deepseek-chat"
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    /// `DELETE /api/sessions/{id}/tasks/{task_id}` returns 404 for an
+    /// DELETE on `/api/sessions/{id}/tasks/{task_id}` returns 404 for an
     /// unknown session and for a known session with no such task.
     #[tokio::test]
     async fn cancel_task_404_for_unknown_session_and_unknown_task() {
@@ -13440,7 +13076,7 @@ model = "deepseek-chat"
 
     /// `GET /api/tasks` lists running bash and delegate tasks across
     /// sessions with the wire fields (sorted by `(session_id, id)`), and
-    /// `DELETE /api/sessions/{id}/tasks/{task_id}` cancels one (204, then
+    /// DELETE on `/api/sessions/{id}/tasks/{task_id}` cancels one (204, then
     /// the task is gone; a second cancel 404s).
     #[tokio::test]
     async fn list_tasks_and_cancel_running_tasks() {

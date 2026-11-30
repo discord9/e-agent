@@ -2819,7 +2819,7 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
     /// (`build` → `create_meta`); the no-op guard only protects callers
     /// against racing a session that was never created.
     ///
-    /// `session_id` is explicit (like [`Self::delete_meta`]) so a
+    /// `session_id` is explicit (like [`Self::set_pinned`]) so a
     /// workspace-scoped meta store can rename historical sessions it is
     /// not bound to; for the bound session the cached snapshot is used
     /// (and refreshed) so the rename is immediately visible to later
@@ -3027,26 +3027,6 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
             out.push(row_to_meta(&row, session_id)?);
         }
         Ok(out)
-    }
-
-    /// Hide a session from the sessions list: delete ALL of its metadata
-    /// rows (the complete audit trail). Resume still works because
-    /// `session_entries` is untouched. Known limitation (documented, per
-    /// the audit-log design without tombstones): a later
-    /// [`Self::backfill_sessions`] bootstrap run re-creates the row from
-    /// the transcript, so hiding is scoped to the current server lifetime.
-    pub async fn delete_meta(&self, session_id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().await;
-        conn.execute(
-            "DELETE FROM sessions WHERE workspace_id = ?1 AND session_id = ?2",
-            (self.workspace_id.as_str(), session_id),
-        )
-        .await
-        .map_err(|e| format!("cannot delete session metadata: {e}"))?;
-        if session_id == self.session_id {
-            *self.cached_meta.lock().unwrap() = None;
-        }
-        Ok(())
     }
 
     /// The ACP session id this session last used, or `None` when it never

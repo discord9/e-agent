@@ -3860,7 +3860,7 @@ async fn running_tasks_all_subagent_labels_returns_latest_per_subagent() {
 // ----------------------------------------------------------------------
 
 #[tokio::test]
-async fn sessions_meta_create_list_touch_audit_delete() {
+async fn sessions_meta_create_list_touch_audit() {
     let (_dir, session, sid) = fresh_session().await;
 
     // create → the list sees it immediately (synchronous create).
@@ -3920,32 +3920,17 @@ async fn sessions_meta_create_list_touch_audit_delete() {
         "touch advances last_active_at"
     );
 
-    // delete hides the session entirely (all audit rows gone).
-    session.delete_meta(&sid).await.unwrap();
-    assert!(session.audit_meta(&sid).await.unwrap().is_empty());
-    assert!(
-        !session
-            .list_meta()
-            .await
-            .unwrap()
-            .iter()
-            .any(|m| m.session_id == sid),
-        "deleted session must not be listed"
-    );
-
-    // ...and create_meta works again afterwards (delete → create cycle).
-    session
-        .create_meta(&sid, Some("model-x"), Some("main"), None, None, None)
-        .await
-        .unwrap();
-    assert_eq!(session.audit_meta(&sid).await.unwrap().len(), 1);
+    // The audit log is append-only: the two touches above are the only
+    // rows, and the session stays listed.
+    assert_eq!(session.audit_meta(&sid).await.unwrap().len(), 3);
     assert!(
         session
             .list_meta()
             .await
             .unwrap()
             .iter()
-            .any(|m| m.session_id == sid)
+            .any(|m| m.session_id == sid),
+        "touched session stays listed"
     );
 }
 
