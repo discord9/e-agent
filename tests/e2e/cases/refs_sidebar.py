@@ -52,19 +52,23 @@ MARKS = [REF(47, "ready", 185), REF(23, "needs", 5), REF(31, "approved", 400),
           "label": "gitlab.example.com/acme/widget#9", "short": "acme/widget#9",
           "kind": "link", "state": "open", "state_age_secs": 400}]
 
-# 计时用：两条链接都在全量响应里 age=5。紧凑轮询**不返回** #32（它的观测时刻
-# 必须保留、继续变老），而 #33 会带着 age=70 回来（跨过一分钟桶）。
+# 计时用：全量响应里这三条链接都是 age=5。紧凑轮询**不返回**「计时的会话」
+# （它的观测时刻必须保留、继续变老），而「翻分钟的会话」和「同链接的会话」会
+# 带着 age=70 回来（前者跨过一分钟桶，后者和「计时的会话」**同一个 URL**：
+# 观测时刻属于「这一行」，不能按裸 URL 共享）。
 TIMED = [REF(32, "open", 5)]
 CROSSING = [REF(33, "ready", 5)]
+SAMEDUP = [REF(32, "open", 5)]   # 和 TIMED 完全同 URL，另一条行
 
 SESSIONS = [
     S("refs-marks", "带链接的会话", refs=MARKS),
     S("refs-none", "没有链接的会话"),
     S("refs-timed", "计时的会话", refs=TIMED),
     S("refs-crossing", "翻分钟的会话", refs=CROSSING),
+    S("refs-sameurl", "同链接的会话", refs=SAMEDUP),
 ]
 
-TOTALS = {"roots": 4, "archived": 0, "historical_children": 0, "all": 4}
+TOTALS = {"roots": 5, "archived": 0, "historical_children": 0, "all": 5}
 
 
 async def run_refs_sidebar(c):
@@ -72,13 +76,16 @@ async def run_refs_sidebar(c):
     # totals/child_counts/summaries，所以只有让「行集合」变化而摘要不变，才能
     # 证明后面的节点替换与否只跟年龄有关。
     #   阶段一：响应带回全部行，每条链接都带着自己的 state_age_secs。
-    #   阶段二：响应只带回「翻分钟的会话」，且它的年龄已经变老；
-    #          「计时的会话」不再被返回（它的观测时刻必须保留、继续变老）。
+    #   阶段二：响应带回「翻分钟的会话」和「同链接的会话」（两者年龄都变老）；
+    #          「计时的会话」不再被返回（它的观测时刻必须保留、继续变老），哪怕
+    #          「同链接的会话」返回的是**同一个 URL**——共用 URL 做键就会把它
+    #          的年龄顶成 70 秒。
     phase = {"value": "full"}
 
     def sessions_payload():
         rows = SESSIONS if phase["value"] == "full" else [
-            S("refs-crossing", "翻分钟的会话", refs=[REF(33, "ready", 70)])]
+            S("refs-crossing", "翻分钟的会话", refs=[REF(33, "ready", 70)]),
+            S("refs-sameurl", "同链接的会话", refs=[REF(32, "open", 70)])]
         return {"partial": True, "totals": TOTALS, "child_counts": {}, "summaries": {},
                 "sessions": rows}
 
@@ -162,21 +169,27 @@ async def run_refs_sidebar(c):
             await c.ev("Array.isArray(window.__kept) && window.__kept.length === 2"),
             str(await c.ev("window.__kept && window.__kept.length")))
 
-    # 时钟推进 120 秒 + 切到紧凑轮询（#32 不再被返回、#33 的 age 5→70）。
+    # 时钟推进 120 秒 + 切到紧凑轮询：「计时的会话」不再被返回，
+    # 「翻分钟的会话」age 5→70，「同链接的会话」（同一个 #32 URL）也被返回成 70。
     await c.page.evaluate("window.__eagentT = 1120; true")
     phase["value"] = "partial"
 
     # #32 的观测时刻还是 995：现在应显示「2 分钟前」——它根本没被重新返回过。
+    # 而同一个 URL 的另一行（同链接的会话）被重新返回成 70 秒：两条行各有自己的
+    # 观测时刻，不能互相顶掉。
+    same_ref = tree.locator(".tree-row", has_text="同链接的会话").first.locator(".tree-ref").first
+    await same_ref.wait_for(state="attached", timeout=5000)
     await c.page.wait_for_function("""() => {
       const rows = [...document.querySelectorAll('#sidebarTree .tree-row')];
       const ref = (label) => {
         const row = rows.find((r) => r.textContent.includes(label));
         return row && row.querySelector('.tree-ref');
       };
-      const timed = ref('计时的会话'), crossing = ref('翻分钟的会话');
-      return !!timed && !!crossing
+      const timed = ref('计时的会话'), crossing = ref('翻分钟的会话'), same = ref('同链接的会话');
+      return !!timed && !!crossing && !!same
         && (timed.title || '').includes('2 分钟前')
-        && (crossing.title || '').includes('1 分钟前');
+        && (crossing.title || '').includes('1 分钟前')
+        && (same.title || '').includes('1 分钟前');
     }""", timeout=15000)
     c.check("紧凑轮询没返回的链接：年龄自己长大（2 分钟前），不是冻结的 5 秒",
             "2 分钟前" in (await timed_ref.get_attribute("title") or ""),
@@ -184,6 +197,11 @@ async def run_refs_sidebar(c):
     c.check("被重新返回的链接用新年龄（age 70 → 1 分钟前）",
             "1 分钟前" in (await crossing_ref.get_attribute("title") or ""),
             await crossing_ref.get_attribute("title") or "")
+    c.check("同一 URL 的另一行有自己的观测时刻（它被返回成 70 秒，不顶替 125 秒那一行）",
+            "1 分钟前" in (await same_ref.get_attribute("title") or "")
+            and "2 分钟前" in (await timed_ref.get_attribute("title") or ""),
+            "same=" + str(await same_ref.get_attribute("title"))
+            + " timed=" + str(await timed_ref.get_attribute("title")))
     c.check("年龄变化不重建树：两个 .tree-ref 节点仍是原来的 DOM 节点",
             await c.ev("window.__kept.every((n) => n && n.isConnected)"),
             str(await c.ev("window.__kept.map((n) => !!(n && n.isConnected))")))

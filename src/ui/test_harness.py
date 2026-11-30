@@ -1089,13 +1089,67 @@ async function main(){
       state.lastList = [sbRow("sid-tip", "同一链接", [sigTipRef])];
       rememberChatRefStatus(sbWs.id, sigTipRef.url,
         { state: "ready", state_line: "READY · merge clean" });
+      renderSidebarTree(true);   // 先画出来，拿到这一行的节点
+      const sigTipItem = (() => {
+        const row = sbRowFor("同一链接");
+        return row ? row.querySelector(".tree-ref") : null;
+      })();
+      const sigTipTitleA = sigTipItem ? sigTipItem.title : null;
       const sigTipA = sidebarTreeSig();
       rememberChatRefStatus(sbWs.id, sigTipRef.url,
         { state: "ready", state_line: "MERGED · shipped" });
       const sigTipB = sidebarTreeSig();
-      focusedChk("the tree signature carries the final tooltip text, not only its inputs",
-        sigTipA !== sigTipB && sidebarRefTip(sbWs.id, sigTipRef) === "#48 MERGED",
-        "tip=" + JSON.stringify(sidebarRefTip(sbWs.id, sigTipRef)));
+      // 年龄/文案刻意**不在**签名里：进签名就会每分钟重建整棵树。文案由
+      // refreshSidebarRefTitles 就地改写（同一节点，不重建）。
+      focusedChk("the tree signature ignores tooltip text (no rebuild per minute)",
+        sigTipA === sigTipB,
+        "sigA=" + JSON.stringify(sigTipA) + " sigB=" + JSON.stringify(sigTipB));
+      refreshSidebarRefTitles();
+      // ---- 观测时刻的身份是「这一行」 -------------------------------------
+      // 同一个 URL 出现在别的会话、别的 workspace 是**另一条行**：各有自己的
+      // 观测时刻。只有这一行自己被重新返回才刷新它——否则同 URL 的另一行会
+      // 把它的年龄顶掉（回到响应里的静态秒数）。
+      const obsUrl = "https://github.com/acme/widget/pull/77";
+      const obsRef = (age) => ({ kind: "pr", url: obsUrl, label: "acme/widget#77",
+        short: "#77", state: "ready", state_age_secs: age });
+      const clock = { t: 1000 };
+      window.__eagentRefClock = () => clock.t;
+      noteSidebarRefObservations("obs-ws-a", [{ id: "obs-s1", refs: [obsRef(5)] }]);
+      noteSidebarRefObservations("obs-ws-a", [{ id: "obs-s2", refs: [obsRef(5)] }]);
+      noteSidebarRefObservations("obs-ws-b", [{ id: "obs-s1", refs: [obsRef(5)] }]);
+      clock.t = 1120;
+      // 只重新返回 obs-ws-a/obs-s1（年龄变老），其它两行不再出现。
+      noteSidebarRefObservations("obs-ws-a", [{ id: "obs-s1", refs: [obsRef(70)] }]);
+      focusedChk("a re-returned row refreshes only its own observation clock",
+        sidebarRefAge("obs-ws-a", "obs-s1", obsRef(70)) === 70,
+        "age=" + sidebarRefAge("obs-ws-a", "obs-s1", obsRef(70)));
+      focusedChk("the same URL in another SESSION keeps aging on its own clock",
+        sidebarRefAge("obs-ws-a", "obs-s2", obsRef(5)) === 125,
+        "age=" + sidebarRefAge("obs-ws-a", "obs-s2", obsRef(5)));
+      focusedChk("the same URL in another WORKSPACE keeps aging on its own clock",
+        sidebarRefAge("obs-ws-b", "obs-s1", obsRef(5)) === 125,
+        "age=" + sidebarRefAge("obs-ws-b", "obs-s1", obsRef(5)));
+      // 清理只认「会话不见了」，绝不按年龄：一条 25 小时前的观测仍在列表里，
+      // 就必须继续按它自己的时刻变老（退回静态秒数会把它冻在 1500 分钟）。
+      noteSidebarRefObservations("obs-old", [{ id: "old-s1", refs: [obsRef(90000)] }]);
+      clock.t += 120;
+      noteSidebarRefObservations("obs-old", [{ id: "other", refs: [] }]);
+      focusedChk("an observation older than 24h keeps its clock (no age-based prune)",
+        sidebarRefAge("obs-old", "old-s1", obsRef(90000)) === 90120,
+        "age=" + sidebarRefAge("obs-old", "old-s1", obsRef(90000)));
+      pruneSidebarRefObservations("obs-old", [{ id: "other" }]);
+      focusedChk("a full list without the session drops its clock (falls back to the response age)",
+        sidebarRefAge("obs-old", "old-s1", obsRef(90000)) === 90000,
+        "age=" + sidebarRefAge("obs-old", "old-s1", obsRef(90000)));
+      delete window.__eagentRefClock;
+      focusedChk("the clock seam is optional (gjs has no performance)",
+        Number.isFinite(sidebarRefNow()) && sidebarRefNow() > 0,
+        "now=" + sidebarRefNow());
+      focusedChk("refreshSidebarRefTitles rewrites the SAME node's tooltip (#48 MERGED)",
+        !!sigTipItem && sigTipItem.isConnected
+        && sigTipTitleA === "#48 READY" && sigTipItem.title === "#48 MERGED",
+        "before=" + JSON.stringify(sigTipTitleA)
+        + " after=" + JSON.stringify(sigTipItem && sigTipItem.title));
       state.lastList = sbLastList;
       renderSidebarTree(true);
       state.lastList = [sbRow("sid-parent", "父会话", [sbRef(21)]),
