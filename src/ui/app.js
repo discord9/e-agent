@@ -66,6 +66,10 @@ const state = {
   webGapAnchor: null,        // 当前已加载 gap 中最早页的第一个物理位置
   sessionRefs: null,         // {id, supported, refs, editorOpen, kind, draft, error, busy} 当前会话 PR/issue 链接；
                              // supported=false（JSONL）时整个编辑区隐藏，而不是显示空列表
+  chatRefStatusByUrl: {},    // 圆点的「上一次观测」记忆：键 = workspace.id + "\n" + url（上限 256 条，
+                             // 按写入顺序淘汰）。切换/重开会话时先用它把 chips 的圆点画上，再让后台那一次
+                             // 请求校正（服务端 60 秒缓存省掉的是 GitHub 调用，不是这一次往返）。按 workspace
+                             // 分键：同一个 URL 在不同 workspace 的 server 上可以有不同观测，不能互相播种
   sessionUsage: null,        // 当前会话持久化累计用量 {input_tokens, output_tokens}（含子会话，重启不清零）；
                              // 打开会话时拉 /usage 填充，切换/关闭时置 null；null → 用量行回退 live 进程计数
   lastUsage: null,           // 最近一次 live Usage 事件（applyUsage 记录）：context_input/context_window 来源；

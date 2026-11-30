@@ -1777,6 +1777,185 @@ async function main(){
           } catch (e) {
             focusedChk("sidebar filter ref lookup assertions", false, String(e && e.stack || e));
           }
+          try {
+            /* ---- 切换会话不闪：圆点先由「上一次观测」画上，后台请求再校正 ---
+               切换会话时 fetchChatRefs 先取 /refs（列表，决定 chips 何时出现），
+               再问 /refs/status（一次往返）。在这一段里圆点必须是上一次看到的
+               状态而不是消失；晚到的答案再把它改正。 */
+            const memo = state.chatRefStatusByUrl;
+            for (const key of Object.keys(memo)) delete memo[key];
+            // 记忆的键是 workspace + URL：读取一律走产品自己的查表函数。
+            const memoAt = (url) => memoChatRefStatus(state.workspace.id, url);
+            const memoHost = elsById["chatRefs"];
+            const dotOf = (url) => {
+              const chip = [...memoHost.querySelectorAll(".chat-ref-chip")]
+                .find((c) => c.getAttribute("data-ref-url") === url);
+              const dot = chip ? chip.querySelector(".chat-ref-dot") : null;
+              return dot ? String(dot.className) : null;
+            };
+            const readyA = { state: "ready", detail: "READY · merge clean", state_line: "READY · merge clean", title: "A", head: "aaa1111" };
+            const mergedB = { state: "merged", detail: "MERGED", state_line: "MERGED", title: "B", head: "bbb2222" };
+            const sharedUrl = "https://github.com/acme/widget/pull/101";
+            const unseenUrl = "https://github.com/acme/widget/pull/102";
+            const refOf = (url, n) => ({ kind: "pr", url, label: "acme/widget#" + n, short: "#" + n });
+            const refsBody = (refs) => JSON.stringify({ supported: true, refs });
+            const statusBody = (statuses) => JSON.stringify({ supported: true, statuses });
+            const refsBySession = {};
+            const statusesBySession = {};
+            const hold = {};     // 会话 id -> true：状态请求挂起（等待释放）
+            const fail = {};     // 会话 id -> true：状态请求 500
+            const savedFetch = globalThis.fetch;
+            globalThis.fetch = (url, opts = {}) => {
+              const text = String(url);
+              const signal = opts && opts.signal;
+              const id = Object.keys(refsBySession)
+                .find((k) => text.includes("/api/sessions/" + k + "/"));
+              if (id && text.includes("/refs/status")) {
+                const body = () => statusBody(statusesBySession[id] || {});
+                if (hold[id]) return new Promise((resolve) => {
+                  hold[id] = () => resolve(resp(200, body(), signal));
+                });
+                if (fail[id]) return resp(500, "boom", signal);
+                return resp(200, body(), signal);
+              }
+              if (id && text.includes("/refs")) return resp(200, refsBody(refsBySession[id]), signal);
+              return savedFetch(url, opts);
+            };
+            refsBySession["refs-memo-a"] = [refOf(sharedUrl, 101)];
+            statusesBySession["refs-memo-a"] = { [sharedUrl]: readyA };
+            refsBySession["refs-memo-b"] = [refOf(sharedUrl, 101), refOf(unseenUrl, 102)];
+            statusesBySession["refs-memo-b"] = { [sharedUrl]: mergedB, [unseenUrl]: readyA };
+
+            state.sessionId = "refs-memo-a";
+            await fetchChatRefs("refs-memo-a");
+            await flush();
+            focusedChk("a known link paints its dot on open",
+              dotOf(sharedUrl) === "chat-ref-dot ready", "dot=" + dotOf(sharedUrl));
+            focusedChk("the observation is remembered for the next session",
+              !!memoAt(sharedUrl) && memoAt(sharedUrl).state === "ready");
+
+            // 切到 B（共享同一个 URL），状态请求故意挂起：圆点必须已经在。
+            hold["refs-memo-b"] = true;
+            state.sessionId = "refs-memo-b";
+            await fetchChatRefs("refs-memo-b");
+            await flush();
+            focusedChk("the shared URL paints from memory before the status fetch resolves",
+              dotOf(sharedUrl) === "chat-ref-dot ready", "dot=" + dotOf(sharedUrl));
+            focusedChk("a URL with no memory keeps no dot until it is answered",
+              dotOf(unseenUrl) === null, "dot=" + dotOf(unseenUrl));
+            focusedChk("the memo never invents a dot for an unseen URL",
+              memoAt(unseenUrl) === undefined);
+            const releaseB = hold["refs-memo-b"];
+            delete hold["refs-memo-b"];
+            releaseB();
+            await flush();
+            focusedChk("the answer corrects the memo-painted dot",
+              dotOf(sharedUrl) === "chat-ref-dot merged", "dot=" + dotOf(sharedUrl));
+            focusedChk("the first answer paints the previously unseen dot",
+              dotOf(unseenUrl) === "chat-ref-dot ready", "dot=" + dotOf(unseenUrl));
+            focusedChk("both answers join the memory",
+              memoAt(sharedUrl).state === "merged" && memoAt(unseenUrl).state === "ready");
+
+            // 请求失败不抹掉先画上的值：它是上一次的真观测，不是猜。
+            fail["refs-memo-b"] = true;
+            state.sessionId = "refs-memo-b";
+            await fetchChatRefs("refs-memo-b");
+            await flush();
+            focusedChk("a failed fetch keeps the seeded dot (last-known, not a guess)",
+              dotOf(sharedUrl) === "chat-ref-dot merged" && dotOf(unseenUrl) === "chat-ref-dot ready",
+              "dot=" + dotOf(sharedUrl) + " unseen=" + dotOf(unseenUrl));
+            focusedChk("a failed fetch leaves the memory untouched",
+              memoAt(sharedUrl).state === "merged" && memoAt(unseenUrl).state === "ready");
+            delete fail["refs-memo-b"];
+
+            // 记忆有界：超过上限写最旧的出去（写入顺序 = 最近观测顺序）。
+            const manyUrls = [];
+            for (let i = 0; i < CHAT_REF_STATUS_MEMO_CAP + 4; i++) {
+              manyUrls.push("https://github.com/acme/widget/issues/" + (900 + i));
+            }
+            refsBySession["refs-memo-many"] = manyUrls.map((url, i) => refOf(url, 900 + i));
+            const manyStatuses = {};
+            for (const url of manyUrls) manyStatuses[url] = readyA;
+            statusesBySession["refs-memo-many"] = manyStatuses;
+            state.sessionId = "refs-memo-many";
+            await fetchChatRefs("refs-memo-many");
+            await flush();
+            focusedChk("the memory stays bounded at its cap",
+              Object.keys(memo).length === CHAT_REF_STATUS_MEMO_CAP,
+              "size=" + Object.keys(memo).length);
+            focusedChk("the oldest observations are the ones evicted",
+              memoAt(sharedUrl) === undefined
+              && memoAt(manyUrls[0]) === undefined
+              && memoAt(manyUrls[3]) === undefined
+              && !!memoAt(manyUrls[manyUrls.length - 1]),
+              "shared=" + !!memoAt(sharedUrl) + " first=" + !!memoAt(manyUrls[0])
+              + " last=" + !!memoAt(manyUrls[manyUrls.length - 1]));
+
+            // 被淘汰的条目不再播种：同一个会话里，仍在记忆中的那条照旧先画上。
+            const evictedUrl = manyUrls[0];
+            const retainedUrl = manyUrls[manyUrls.length - 1];
+            refsBySession["refs-memo-evicted"] = [refOf(evictedUrl, 900), refOf(retainedUrl, 999)];
+            statusesBySession["refs-memo-evicted"] = { [evictedUrl]: readyA, [retainedUrl]: readyA };
+            hold["refs-memo-evicted"] = true;
+            state.sessionId = "refs-memo-evicted";
+            await fetchChatRefs("refs-memo-evicted");
+            await flush();
+            focusedChk("an evicted entry no longer seeds a dot",
+              dotOf(evictedUrl) === null, "dot=" + dotOf(evictedUrl));
+            focusedChk("a retained entry still seeds",
+              dotOf(retainedUrl) === "chat-ref-dot ready", "dot=" + dotOf(retainedUrl));
+            const releaseEvicted = hold["refs-memo-evicted"];
+            delete hold["refs-memo-evicted"];
+            releaseEvicted();
+            await flush();
+            focusedChk("the rejected URL gets its dot only once the fetch answers",
+              dotOf(evictedUrl) === "chat-ref-dot ready", "dot=" + dotOf(evictedUrl));
+
+            /* ---- 记忆按 workspace 分键 -------------------------------------
+               同一个 URL 可以由两个 workspace 各自的 server（各自的 gh 凭据）
+               观测，答案可以 legitimately 不同：A 看得到、B 只能 unknown。所以
+               A 的观测绝不能给 B 的同一 URL 播种 —— 否则 B 读失败时屏幕上会留着
+               另一个 server 的状态。 */
+            const wsA = state.workspace;
+            refsBySession["refs-memo-ws-a"] = [refOf(sharedUrl, 101)];
+            statusesBySession["refs-memo-ws-a"] = { [sharedUrl]: readyA };
+            state.sessionId = "refs-memo-ws-a";
+            await fetchChatRefs("refs-memo-ws-a");
+            await flush();
+            focusedChk("workspace A observes and remembers the shared URL",
+              dotOf(sharedUrl) === "chat-ref-dot ready"
+              && (memoChatRefStatus(wsA.id, sharedUrl) || {}).state === "ready",
+              "dot=" + dotOf(sharedUrl));
+
+            const wsB = { id: "refs-ws-b", name: "Refs B", url: "", token: "" };
+            state.workspace = wsB;
+            refsBySession["refs-memo-ws-b"] = [refOf(sharedUrl, 101)];
+            statusesBySession["refs-memo-ws-b"] = { [sharedUrl]: mergedB };
+            hold["refs-memo-ws-b"] = true;
+            state.sessionId = "refs-memo-ws-b";
+            await fetchChatRefs("refs-memo-ws-b");
+            await flush();
+            focusedChk("a status remembered in workspace A does not seed workspace B",
+              dotOf(sharedUrl) === null, "dot=" + dotOf(sharedUrl));
+            focusedChk("workspace A's entry survives (the absence is the key, not a wipe)",
+              (memoChatRefStatus(wsA.id, sharedUrl) || {}).state === "ready"
+              && memoChatRefStatus(wsB.id, sharedUrl) === undefined);
+            const releaseWsB = hold["refs-memo-ws-b"];
+            delete hold["refs-memo-ws-b"];
+            releaseWsB();
+            await flush();
+            focusedChk("workspace B paints its own observation, not A's",
+              dotOf(sharedUrl) === "chat-ref-dot merged", "dot=" + dotOf(sharedUrl));
+            focusedChk("both workspaces keep their own key for the same URL",
+              (memoChatRefStatus(wsA.id, sharedUrl) || {}).state === "ready"
+              && (memoChatRefStatus(wsB.id, sharedUrl) || {}).state === "merged"
+              && Object.keys(memo).length <= CHAT_REF_STATUS_MEMO_CAP);
+            state.workspace = wsA;
+            state.token = "";
+            globalThis.fetch = savedFetch;
+          } catch (e) {
+            focusedChk("session-switch dot memo assertions", false, String(e && e.stack || e));
+          }
           console.log(focusedFail===0 ? "ALL PASS" : focusedFail+" FAILURES");
           imports.system.exit(0);
         });
