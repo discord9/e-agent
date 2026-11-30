@@ -416,7 +416,15 @@ fn canonical_refs(stored: &[StoredRef]) -> Vec<StoredRef> {
 /// Rewrite stored links as their canonical object URL, once. A database that
 /// already says what it means is only READ: the repair takes the write lock
 /// (and rewrites the table in ONE transaction) only when a row needs it.
+///
+/// The first `stored_refs` is a scan of the WHOLE `session_refs` table — it
+/// has no workspace predicate, because a canonical form is a property of the
+/// URL, not of the workspace — so every `connect` pays it. That is why the
+/// session LIST request reads through the server's one already-opened store
+/// (`crate::server`'s `list_store`) instead of connecting per read phase.
 async fn normalize_session_ref_urls(conn: &mut turso::Connection) -> Result<(), String> {
+    #[cfg(test)]
+    crate::session_store::note_connect_ref_scan();
     let stored = stored_refs(conn).await?;
     if canonical_refs(&stored) == stored {
         return Ok(());
@@ -3356,6 +3364,37 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
             candidates.push((session, url));
         }
         Ok(candidates)
+    }
+
+    /// Every link of the WORKSPACE as `(session_id, url, kind)`, each
+    /// session's links in their stable stored order — ONE statement for the
+    /// whole session list ([`crate::session_store::SessionStore::all_refs`]),
+    /// never one query per session.
+    pub async fn all_session_refs(&self) -> Result<Vec<(String, String, String)>, String> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT session_id, url, kind FROM session_refs \
+                 WHERE workspace_id = ?1 \
+                 ORDER BY session_id, created_at_us, url",
+                (self.workspace_id.as_str(),),
+            )
+            .await
+            .map_err(|e| format!("cannot load session links: {e}"))?;
+        let mut links = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|e| format!("cannot load session links: {e}"))?
+        {
+            let text = |index: usize| -> Result<String, String> {
+                row.get_value(index)
+                    .map_err(|e| format!("cannot load session links: {e}"))
+                    .map(|value| value.as_text().cloned().unwrap_or_default())
+            };
+            links.push((text(0)?, text(1)?, text(2)?));
+        }
+        Ok(links)
     }
 
     /// Insert one link. The URL is the identity: re-adding it keeps the same

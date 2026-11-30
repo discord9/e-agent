@@ -6717,6 +6717,59 @@ async fn sessions_linking_matches_the_object_number_not_a_substring() {
     drop(root);
 }
 
+/// The list endpoint's read is ONE batched statement for the whole
+/// workspace: links of two sessions come back together, each session's in its
+/// stored order, so a sidebar poll never fans out into a query per session.
+#[tokio::test]
+async fn all_session_refs_reads_the_whole_workspace_at_once() {
+    let (_dir, session, sid) = fresh_session().await;
+    let other = format!("test-sql-refs-batch-{}", crate::session::new_id());
+    session
+        .add_session_ref(&sid, "pr", "https://github.com/acme/widget/pull/31")
+        .await
+        .unwrap();
+    session
+        .add_session_ref(&sid, "issue", "https://github.com/acme/widget/issues/30")
+        .await
+        .unwrap();
+    session
+        .add_session_ref(&other, "link", "https://example.com/docs/y")
+        .await
+        .unwrap();
+
+    let rows = session.all_session_refs().await.unwrap();
+    let mine: Vec<(String, String)> = rows
+        .iter()
+        .filter(|(owner, _, _)| *owner == sid)
+        .map(|(_, url, kind)| (kind.clone(), url.clone()))
+        .collect();
+    let theirs: Vec<(String, String)> = rows
+        .iter()
+        .filter(|(owner, _, _)| *owner == other)
+        .map(|(_, url, kind)| (kind.clone(), url.clone()))
+        .collect();
+    assert_eq!(
+        mine,
+        vec![
+            (
+                "pr".to_string(),
+                "https://github.com/acme/widget/pull/31".to_string()
+            ),
+            (
+                "issue".to_string(),
+                "https://github.com/acme/widget/issues/30".to_string()
+            ),
+        ],
+        "one read, this session's links in stored order"
+    );
+    assert_eq!(
+        theirs,
+        vec![("link".to_string(), "https://example.com/docs/y".to_string())],
+        "…and the other session's links in the same read"
+    );
+    assert_eq!(rows.len(), 3);
+}
+
 #[tokio::test]
 async fn jsonl_session_refs_report_unsupported() {
     let store = crate::session_store::SessionStore::Jsonl;
@@ -6742,6 +6795,10 @@ async fn jsonl_session_refs_report_unsupported() {
     ] {
         assert_eq!(error, crate::session_store::SESSION_REFS_UNSUPPORTED);
     }
+    // The ONE exception is the list endpoint's batched read: with no table
+    // there are no links, and that is an empty list, not a failure — the
+    // sidebar still lists every session.
+    assert!(store.all_refs(root).await.unwrap().is_empty());
 }
 
 /// A database created before URLs became the link identity keys

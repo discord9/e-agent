@@ -1361,6 +1361,70 @@ pub(crate) fn take_remove_ref_calls_for_test() -> usize {
     REMOVE_REF_CALLS.with(|calls| calls.replace(0))
 }
 
+/// Test-only tripwire for the sidebar's link reads, counted on the CURRENT
+/// test thread. Three separate counters, because "one read" alone proved
+/// nothing: the count used to be taken BEFORE a backend was chosen, so a
+/// failed connect and a JSONL answer (which reads nothing) both looked like
+/// one read, and a per-request `connect` stayed invisible while it re-ran
+/// SQLite's whole-table URL normalization of EVERY workspace.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RefReadCounts {
+    /// Whole-workspace batched reads that reached a real backend
+    /// ([`SessionStore::all_refs`]).
+    pub(crate) workspace: usize,
+    /// Single-session reads that reached a real backend
+    /// ([`SessionStore::list_refs`]).
+    pub(crate) session: usize,
+    /// Connect-time normalization scans of the whole `session_refs` table
+    /// (SQLite: no workspace predicate — it folds the stored spellings of
+    /// every workspace onto their canonical URL).
+    pub(crate) connect_scan: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static REF_READ_COUNTS: std::cell::Cell<RefReadCounts> =
+        const { std::cell::Cell::new(RefReadCounts {
+            workspace: 0,
+            session: 0,
+            connect_scan: 0,
+        }) };
+}
+
+#[cfg(test)]
+pub(crate) fn note_workspace_ref_read() {
+    REF_READ_COUNTS.with(|counts| {
+        let mut value = counts.get();
+        value.workspace += 1;
+        counts.set(value);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn note_session_ref_read() {
+    REF_READ_COUNTS.with(|counts| {
+        let mut value = counts.get();
+        value.session += 1;
+        counts.set(value);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn note_connect_ref_scan() {
+    REF_READ_COUNTS.with(|counts| {
+        let mut value = counts.get();
+        value.connect_scan += 1;
+        counts.set(value);
+    });
+}
+
+/// Take (and thereby clear) this thread's link-read counts. Tests clear it
+/// after seeding fixtures so only the request under test is measured.
+#[cfg(test)]
+pub(crate) fn take_ref_read_counts() -> RefReadCounts {
+    REF_READ_COUNTS.with(std::cell::Cell::take)
+}
 impl SessionStore {
     pub fn is_jsonl(&self) -> bool {
         matches!(self, SessionStore::Jsonl)
@@ -4422,14 +4486,21 @@ impl SessionStore {
         let rows = match self {
             SessionStore::Jsonl => anyhow::bail!(SESSION_REFS_UNSUPPORTED),
             #[cfg(feature = "greptime")]
-            SessionStore::Greptime { session: db, .. } => db.session_refs(session).await?,
+            SessionStore::Greptime { session: db, .. } => {
+                #[cfg(test)]
+                note_session_ref_read();
+                db.session_refs(session).await?
+            }
             #[cfg(feature = "sqlite")]
-            SessionStore::Sqlite { session: db, .. } => db
-                .lock()
-                .await
-                .session_refs(session)
-                .await
-                .map_err(anyhow::Error::msg)?,
+            SessionStore::Sqlite { session: db, .. } => {
+                #[cfg(test)]
+                note_session_ref_read();
+                db.lock()
+                    .await
+                    .session_refs(session)
+                    .await
+                    .map_err(anyhow::Error::msg)?
+            }
         };
         Ok(rows
             .into_iter()
@@ -4439,6 +4510,50 @@ impl SessionStore {
                 url,
             })
             .collect())
+    }
+
+    /// Every link of the whole WORKSPACE, grouped by session id, in each
+    /// session's stable link order — ONE batched read for `GET /api/sessions`,
+    /// never a per-session query (a 2 s sidebar poll must not fan out into one
+    /// statement per row). Sessions with no link are absent from the map.
+    ///
+    /// Both backends answer the SAME row shape, `(session_id, url, kind)` —
+    /// url before kind, the order destructured below. A backend that answered
+    /// `(session_id, kind, url)` labelled every link with its kind and its URL
+    /// ("pr", "https://…") and the sidebar showed neither.
+    ///
+    /// JSONL has no ref table and answers an empty map instead of the
+    /// unsupported error: the list endpoint's `refs` are simply empty there,
+    /// which is the truth about that backend, not a failed read.
+    pub async fn all_refs(&self, _root: &Path) -> Result<HashMap<String, Vec<SessionRef>>> {
+        let rows = match self {
+            SessionStore::Jsonl => return Ok(HashMap::new()),
+            #[cfg(feature = "greptime")]
+            SessionStore::Greptime { session: db, .. } => {
+                #[cfg(test)]
+                note_workspace_ref_read();
+                db.all_session_refs().await?
+            }
+            #[cfg(feature = "sqlite")]
+            SessionStore::Sqlite { session: db, .. } => {
+                #[cfg(test)]
+                note_workspace_ref_read();
+                db.lock()
+                    .await
+                    .all_session_refs()
+                    .await
+                    .map_err(anyhow::Error::msg)?
+            }
+        };
+        let mut links: HashMap<String, Vec<SessionRef>> = HashMap::new();
+        for (session, url, kind) in rows {
+            links.entry(session).or_default().push(SessionRef {
+                label: session_ref_label_for_kind(&kind, &url),
+                kind,
+                url,
+            });
+        }
+        Ok(links)
     }
 
     /// The ids of the sessions of this workspace whose stored link IS one
