@@ -2331,7 +2331,11 @@ async fn session_link_statuses(
     }))
 }
 
+/// One link, named one way: `number` or `url`. `deny_unknown_fields` because
+/// an old client posting `{"kind":"link","url":…}` would otherwise have its
+/// `kind` silently dropped — and be added as something else entirely.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LinkBody {
     #[serde(default)]
     number: Option<u64>,
@@ -2363,8 +2367,19 @@ fn session_git_workspace(state: &AppState, live: Option<&SessionRef>) -> Option<
 async fn add_session_link(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Json(body): Json<LinkBody>,
+    body: Result<Json<LinkBody>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<SessionLinksView>, (StatusCode, String)> {
+    // A body this handler cannot read is a 400 that names the shape, not a
+    // 422 from the extractor: the shapes are exactly `{number}` or `{url}`.
+    let Json(body) = body.map_err(|rejection| {
+        error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "send one link: {{\"number\": 27}} or {{\"url\": \"https://…\"}} — {}",
+                rejection.body_text()
+            ),
+        )
+    })?;
     let store = session_links_store(&state, &id).await?;
     // Backend support comes first: on JSONL a number form must report the
     // unsupported backend, never a git-resolution failure.
@@ -2399,11 +2414,11 @@ async fn add_session_link(
             note = resolved_note;
             (resolved.kind.to_owned(), resolved.url)
         }
-        // A URL: its own path says what it is. A GitHub pull/issue URL is
-        // that object; every other URL is a plain link, which is what the
-        // editor's "link" choice used to record.
+        // A URL: ONE classifier decides both its kind and its stored form,
+        // the same call the tool makes, so the two paths cannot disagree.
         (None, Some(url)) => {
-            let kind = crate::session_store::ref_kind_from_url(&url).unwrap_or("link");
+            let (kind, url) = crate::session_store::canonical_ref_object(&url)
+                .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
             (kind.to_owned(), url)
         }
         _ => {
@@ -2441,12 +2456,16 @@ async fn remove_session_link(
     Query(query): Query<LinkQuery>,
 ) -> Result<Json<SessionLinksView>, (StatusCode, String)> {
     let store = session_links_store(&state, &id).await?;
-    let refs = store
+    // Only a row that was ACTUALLY removed may drop a cached status, and it
+    // drops it under the kind and canonical URL the STORE held: another
+    // session's DELETE of a URL it does not own must not evict anything.
+    let (removed, refs) = store
         .remove_ref(state.factory.root(), &id, &query.url)
         .await
         .map_err(|e| error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    let kind = crate::session_store::ref_kind_from_url(&query.url).unwrap_or("link");
-    crate::link_status::forget(&id, kind, &query.url);
+    if let Some(removed) = &removed {
+        crate::link_status::forget(&id, &removed.kind, &removed.url);
+    }
     let workspace = session_git_workspace(&state, live(&state, &id).ok().as_ref());
     Ok(Json(SessionLinksView {
         supported: true,
@@ -7851,6 +7870,20 @@ model = "deepseek-chat"
                 "link",
                 "https://example.org/docs/x",
             ),
+            // `+27` IS 27: the stored object wins on this path exactly as it
+            // does in the tool, instead of being filed as a plain link.
+            (
+                r#"{"url":"https://github.com/acme/widget/pull/+27"}"#,
+                "pr",
+                "https://github.com/acme/widget/pull/27",
+            ),
+            // Another forge's `/issues/7` is NOT a GitHub object: a plain
+            // link, stored as given (the watcher could never read it).
+            (
+                r#"{"url":"https://example.org/a/b/issues/7"}"#,
+                "link",
+                "https://example.org/a/b/issues/7",
+            ),
         ] {
             let response = post(body).await;
             assert_eq!(response.status(), StatusCode::OK, "{body}");
@@ -7882,19 +7915,144 @@ model = "deepseek-chat"
                 ("pr", "https://github.com/acme/widget/pull/9"),
                 ("issue", "https://github.com/acme/widget/issues/8"),
                 ("link", "https://example.org/docs/x"),
+                ("pr", "https://github.com/acme/widget/pull/27"),
+                ("link", "https://example.org/a/b/issues/7"),
             ],
             "the stored rows carry the kinds their paths named"
         );
 
-        // Neither a number nor a URL: refused, naming both forms.
-        let response = post(r#"{}"#).await;
+        // An OLD client body — `kind` plus `url` — must not be silently
+        // re-read as something else: the unknown field is a 400 naming the
+        // accepted shapes.
+        let response = post(r#"{"kind":"link","url":"https://example.org/docs/y"}"#).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await
             .unwrap();
+        let message = String::from_utf8_lossy(&bytes);
+        assert!(
+            message.contains("{\"number\": 27}")
+                && message.contains("{\"url\"")
+                && message.contains("unknown field `kind`"),
+            "a stale body is refused, naming the accepted shapes: {message}"
+        );
+        assert!(
+            !store
+                .list_refs(state.factory.root(), "editor")
+                .await
+                .unwrap()
+                .iter()
+                .any(|link| link.url == "https://example.org/docs/y"),
+            "the refused stale body adds nothing"
+        );
+    }
+
+    /// Link status is display-only and must never take the links down with it:
+    /// a PR/issue GitHub cannot be asked about (another forge here, so the test
+    /// makes no network call) is `unknown`, a plain link has no status at all,
+    /// and both keep their rows and labels.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn refs_status_is_unknown_for_a_link_github_cannot_be_asked_about() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        store
+            .create_meta(
+                state.factory.root(),
+                "status",
+                Some("m"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        // A PR row on another forge: the URL add path would file this as a
+        // plain link (no watcher could read it), so it is seeded straight into
+        // the store — the shape a legacy row can still have.
+        store
+            .add_ref(
+                state.factory.root(),
+                "status",
+                "pr",
+                "https://gitlab.com/acme/widget/pull/3",
+            )
+            .await
+            .unwrap();
+        let app = router(state);
+        let call = |method: &'static str, path: &'static str, body: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let request = Request::builder()
+                    .uri(path)
+                    .method(method)
+                    .header(header::AUTHORIZATION, "Bearer sekrit");
+                let request = match body {
+                    Some(body) => request
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body)),
+                    None => request.body(Body::empty()),
+                }
+                .unwrap();
+                app.oneshot(request).await.unwrap()
+            }
+        };
+        let response = call(
+            "POST",
+            "/api/sessions/status/refs",
+            Some(r#"{"url":"https://example.org/docs/x"}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = call("GET", "/api/sessions/status/refs/status", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(view["supported"], true);
         assert_eq!(
-            String::from_utf8_lossy(&bytes),
-            "provide `number` (27) or `url`"
+            view["statuses"]["https://gitlab.com/acme/widget/pull/3"]["state"], "unknown",
+            "a PR GitHub cannot be asked about is unknown, never a guess"
+        );
+        assert!(
+            view["statuses"]["https://example.org/docs/x"].is_null(),
+            "a plain link has no status entry at all"
+        );
+        assert!(
+            view["statuses"].as_object().unwrap().len() == 1,
+            "exactly the unreadable PR carries a state: {view}"
+        );
+        // Both rows — and their labels — survive an unreadable status.
+        let response = call("GET", "/api/sessions/status/refs", None).await;
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let links: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            links["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|chip| (
+                    chip["kind"].as_str().unwrap_or_default().to_owned(),
+                    chip["url"].as_str().unwrap_or_default().to_owned(),
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "pr".to_owned(),
+                    "https://gitlab.com/acme/widget/pull/3".to_owned()
+                ),
+                ("link".to_owned(), "https://example.org/docs/x".to_owned()),
+            ],
+            "status never takes the links down with it"
         );
     }
 
@@ -7922,6 +8080,16 @@ model = "deepseek-chat"
         let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
             .await
             .unwrap();
+        insert_live_session(&state, id).await;
+        let app = router(state.clone());
+        (state, store, app)
+    }
+
+    /// Register one LIVE session bound to its own SQLite store: the handler
+    /// writes through the live session's store, and only a live handle has a
+    /// workspace.
+    #[cfg(feature = "sqlite")]
+    async fn insert_live_session(state: &Arc<AppState>, id: &str) {
         let live_store = SessionStore::connect(state.factory.backend(), state.factory.root(), id)
             .await
             .unwrap();
@@ -7943,8 +8111,6 @@ model = "deepseek-chat"
                 local_permit: None,
             }),
         );
-        let app = router(state.clone());
-        (state, store, app)
     }
 
     /// A `gh` stand-in for [`refs_live_state`]: `gh api -i` answered from a
@@ -7970,6 +8136,80 @@ model = "deepseek-chat"
         std::fs::write(&script, text).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         (script.display().to_string(), log)
+    }
+
+    /// A DELETE may evict only the status entry of a row it ACTUALLY removed.
+    /// Two sessions can hold the same URL, so a DELETE from a session that
+    /// owns nothing used to wipe the owner's cached status — the handler
+    /// forgot by the REQUEST's inferred kind instead of the removed row.
+    #[cfg(all(feature = "sqlite", unix))]
+    #[tokio::test]
+    async fn refs_delete_forgets_only_a_row_it_actually_removed() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let (state, store, app) = refs_live_state(temp.path(), "owner").await;
+        insert_live_session(&state, "other").await;
+        let url = "https://github.com/acme/widget/pull/41";
+        let (status, body) = post_ref(&app, "owner", &format!(r#"{{"url":"{url}"}}"#)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        crate::link_status::seed_for_test(
+            "pr",
+            url,
+            crate::link_status::status_for_test(crate::link_status::READY, None, Vec::new(), None),
+        );
+        assert_eq!(
+            crate::link_status::cached_state("pr", url),
+            Some(crate::link_status::READY),
+            "the status to protect is cached before the DELETE"
+        );
+
+        let delete = |id: &'static str, app: Router| async move {
+            app.oneshot(
+                Request::builder()
+                    .uri(format!("/api/sessions/{id}/refs?url={url}"))
+                    .method("DELETE")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+        // A session that does not own the URL removes NOTHING — so it must
+        // forget nothing either.
+        let response = delete("other", app.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(view["refs"], serde_json::json!([]), "nothing to remove");
+        assert_eq!(
+            crate::link_status::cached_state("pr", url),
+            Some(crate::link_status::READY),
+            "a no-op DELETE must not evict another session's cached status"
+        );
+        assert_eq!(
+            store.list_refs(temp.path(), "owner").await.unwrap().len(),
+            1,
+            "the owner's row is untouched"
+        );
+
+        // The owner's own DELETE removes the row AND its status.
+        let response = delete("owner", app.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            crate::link_status::cached_state("pr", url),
+            None,
+            "an actual removal evicts the row's cached status"
+        );
+        assert!(
+            store
+                .list_refs(temp.path(), "owner")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// POST one `/refs` body and hand back the status and the raw body text.
@@ -8088,8 +8328,8 @@ model = "deepseek-chat"
         let (status, body) = post_ref(&app, "auto-kind", r#"{"number":77}"#).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(
-            body.contains("no issue or pull request 77 in acme/widget") && body.contains("404"),
-            "a missing number names the repo and the number: {body}"
+            body == "GitHub answered 404 for acme/widget#77: not found, or not visible to this token.",
+            "a missing number says WHAT GitHub answered, and that it may be a              visibility problem rather than an absent link: {body}"
         );
         assert!(
             store
@@ -8126,8 +8366,10 @@ model = "deepseek-chat"
         assert!(
             note.contains("assumed to be PR")
                 && note.contains("acme/widget#31")
-                && note.contains("did not run"),
-            "the note says WHAT was assumed and WHY: {note}"
+                && note.contains("did not run")
+                && note.contains("pass the full URL")
+                && !note.contains("`kind`"),
+            "the note says WHAT was assumed and WHY, and recommends only the              full URL (`kind` is not an input any more): {note}"
         );
 
         // Only a NUMBER asks: a URL carries its own kind, so the fixture a
@@ -8202,6 +8444,79 @@ model = "deepseek-chat"
         assert!(
             !log.exists(),
             "neither refusal needed GitHub, so it must not have been asked"
+        );
+    }
+
+    /// A chip is shortened to `#27` only when the link lives in the session's
+    /// OWN repository — the same host AND the same owner/repo. Anywhere else
+    /// the prefix stays: another repository, another host, and a plain link
+    /// (which is never shortened at all). With no evidence — an unknown
+    /// workspace, or one whose `origin` is not a GitHub remote — nothing is
+    /// shortened.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn ref_chips_shorten_only_the_sessions_own_repository() {
+        let temp = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["remote", "add", "origin", "git@github.com:acme/widget.git"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(temp.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let link = |kind: &str, url: &str, label: &str| crate::session_store::SessionRef {
+            kind: kind.into(),
+            url: url.into(),
+            label: label.into(),
+        };
+        let refs = vec![
+            link(
+                "pr",
+                "https://github.com/acme/widget/pull/27",
+                "acme/widget#27",
+            ),
+            link(
+                "issue",
+                "https://github.com/acme/widget/issues/22",
+                "acme/widget#22",
+            ),
+            link(
+                "pr",
+                "https://github.com/acme/other/pull/27",
+                "acme/other#27",
+            ),
+            link(
+                "pr",
+                "https://gitlab.com/acme/widget/pull/27",
+                "gitlab.com/acme/widget#27",
+            ),
+            link("link", "https://example.org/docs/x", "example.org/docs/x"),
+        ];
+        let chips = ref_chips(Some(temp.path()), refs.clone()).await;
+        assert_eq!(chips[0].short.as_deref(), Some("#27"));
+        assert_eq!(chips[1].short.as_deref(), Some("#22"));
+        assert_eq!(chips[2].short, None, "another repository keeps the prefix");
+        assert_eq!(chips[3].short, None, "another host keeps the prefix");
+        assert_eq!(chips[4].short, None, "a plain link is never shortened");
+        assert_eq!(chips[0].label, "acme/widget#27", "the full identity stays");
+        assert!(
+            ref_chips(None, refs.clone())
+                .await
+                .iter()
+                .all(|chip| chip.short.is_none()),
+            "an unknown workspace shortens nothing"
+        );
+        let bare = tempfile::tempdir().unwrap();
+        assert!(
+            ref_chips(Some(bare.path()), refs)
+                .await
+                .iter()
+                .all(|chip| chip.short.is_none()),
+            "a workspace without a GitHub origin shortens nothing"
         );
     }
 

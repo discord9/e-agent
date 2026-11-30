@@ -919,42 +919,68 @@ pub(crate) fn parse_ref_url(raw: &str) -> Result<url::Url, String> {
     Ok(parsed)
 }
 
+/// The GitHub pull request or issue one URL denotes — the ONE place that
+/// decision is made, for BOTH the stored URL and its kind.
+///
+/// Only `github.com` (or `www.github.com`), without a port, with exactly
+/// `owner/repo/action/N` names an object: the action must match
+/// CASE-SENSITIVELY (`/Pull/27` is a page, not a pull request) and the number
+/// must parse as one (`+27` is 27). Such an object is canonicalized —
+/// `/pulls/N` → `/pull/N`, `owner/repo` lowercased, `?q`/`#fragment` dropped,
+/// because the URL is its identity. Anything else — another forge's
+/// `issues/7` (which no watcher could ever read), a GitHub page that is not
+/// an object (`/pull/27/files`) — is NOT an object.
+fn github_object(parsed: &url::Url) -> Option<(&'static str, String)> {
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host.strip_prefix("www.").unwrap_or(&host) != "github.com" || parsed.port().is_some() {
+        return None;
+    }
+    let segments = url_segments(parsed);
+    let [owner, repo, action, number] = segments.as_slice() else {
+        return None;
+    };
+    let (kind, action) = match *action {
+        "pull" | "pulls" => ("pr", "pull"),
+        "issues" | "issue" => ("issue", "issues"),
+        _ => return None,
+    };
+    let number = number.parse::<u64>().ok()?;
+    Some((
+        kind,
+        format!(
+            "https://github.com/{}/{}/{action}/{number}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        ),
+    ))
+}
+
 /// The canonical URL for one stored link: a GitHub pull request or issue is
 /// stored as the OBJECT it denotes, so one PR is one row however the caller
 /// spelled it — `https://github.com/Owner/Repo/pull/27#discussion` and
 /// `https://github.com/owner/repo/pulls/27/` both become
 /// `https://github.com/owner/repo/pull/27` (`/issues/N` stays an issue).
 ///
-/// The object's KIND comes from the URL's own action, never from what the
-/// caller claimed: the path is the evidence, so the same URL can never
-/// canonicalize two ways. Every other URL — another forge, or a GitHub page
-/// that is not an object (`/pull/27/files`, a compare page) — is stored
-/// exactly as parsed, so nothing is rewritten on a guess.
+/// Every other URL — another forge, or a GitHub page that is not an object
+/// (`/pull/27/files`, a compare page) — is stored exactly as parsed, so
+/// nothing is rewritten on a guess.
 pub(crate) fn canonical_ref_url(raw: &str) -> Result<String, String> {
     let parsed = parse_ref_url(raw)?;
-    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-    let unchanged = parsed.to_string();
-    let object_host = host.strip_prefix("www.").unwrap_or(&host) == "github.com";
-    if !object_host || parsed.port().is_some() {
-        return Ok(unchanged);
-    }
-    let segments = url_segments(&parsed);
-    let [owner, repo, action, number] = segments.as_slice() else {
-        return Ok(unchanged);
-    };
-    let action = match *action {
-        "pull" | "pulls" => "pull",
-        "issues" | "issue" => "issues",
-        _ => return Ok(unchanged),
-    };
-    let Ok(number) = number.parse::<u64>() else {
-        return Ok(unchanged);
-    };
-    Ok(format!(
-        "https://github.com/{}/{}/{action}/{number}",
-        owner.to_ascii_lowercase(),
-        repo.to_ascii_lowercase()
-    ))
+    Ok(match github_object(&parsed) {
+        Some((_kind, url)) => url,
+        None => parsed.to_string(),
+    })
+}
+
+/// The kind AND canonical URL of one link, from ONE reading of the URL —
+/// the add paths' only classifier, so HTTP and the tool can never disagree
+/// about what a URL is.
+///
+/// A GitHub object is `pr`/`issue` with its canonical URL; everything else is
+/// a plain `link` stored exactly as parsed (query and fragment kept).
+pub(crate) fn canonical_ref_object(raw: &str) -> Result<(&'static str, String), String> {
+    let parsed = parse_ref_url(raw)?;
+    Ok(github_object(&parsed).unwrap_or(("link", parsed.to_string())))
 }
 
 /// The cheap `LIKE` pattern that narrows candidate links for one GitHub object
@@ -1095,37 +1121,6 @@ fn pr_issue_label(parsed: &url::Url) -> String {
         }
     }
     plain_link_label(parsed)
-}
-
-/// Infer the kind of a full-URL link from its path — but only for a
-/// COMPLETE recognised shape: `owner/repo/pull/N`, `…/pulls/N`,
-/// `…/pull-requests/N`, `…/merge_requests/N`, `…/issues/N`, `…/issue/N`
-/// (GitLab puts a `-` before the action, which does not change the marker).
-/// The number must be the URL's LAST segment and an owner/repo must precede
-/// the action, so `example.org/pull/7/manual` is a page ABOUT pull 7, not
-/// pull 7.
-///
-/// `None` means the URL is neither a pull request nor an issue: a plain docs
-/// URL is NOT a pull request, so the caller requires an explicit `kind`
-/// (`link` for plain) instead of filing it as a PR by default.
-pub(crate) fn ref_kind_from_url(raw: &str) -> Option<&'static str> {
-    let parsed = parse_ref_url(raw).ok()?;
-    let segments = url_segments(&parsed);
-    let (number, before_number) = segments.split_last()?;
-    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let (action, owner_repo) = before_number.split_last()?;
-    // GitLab inserts a literal `-` before the action segment.
-    let owner_repo = owner_repo.strip_suffix(&["-"]).unwrap_or(owner_repo);
-    if owner_repo.len() < 2 {
-        return None;
-    }
-    Some(match *action {
-        "issues" | "issue" => "issue",
-        "pull" | "pulls" | "pull-requests" | "merge_requests" => "pr",
-        _ => return None,
-    })
 }
 
 #[derive(Clone)]
@@ -4507,21 +4502,30 @@ impl SessionStore {
         self.list_refs(root, session).await
     }
 
-    /// Remove one link by its URL and return the remaining list. The URL
-    /// alone is the identity — `kind` is an attribute, never part of the key —
-    /// and it is canonicalized the same way an add is, so removing any
-    /// spelling of the object removes its one row. Removing an absent link is
-    /// a no-op.
+    /// Remove one link by its URL: the row that was ACTUALLY removed (`None`
+    /// when nothing was) and the remaining list. The URL alone is the
+    /// identity — `kind` is an attribute, never part of the key — and it is
+    /// canonicalized the same way an add is, so removing any spelling of the
+    /// object removes its one row. Removing an absent link is a no-op.
+    ///
+    /// The removed row is returned so a caller clears a cache entry by what
+    /// the STORE held (its kind and canonical URL), never by inferring from
+    /// the request that asked for the removal.
     pub async fn remove_ref(
         &self,
         root: &Path,
         session: &str,
         url: &str,
-    ) -> Result<Vec<SessionRef>> {
+    ) -> Result<(Option<SessionRef>, Vec<SessionRef>)> {
         if !self.supports_session_refs() {
             anyhow::bail!(SESSION_REFS_UNSUPPORTED);
         }
         let url = canonical_ref_url(url).map_err(anyhow::Error::msg)?;
+        let removed = self
+            .list_refs(root, session)
+            .await?
+            .into_iter()
+            .find(|link| link.url == url);
         match self {
             SessionStore::Jsonl => unreachable!("checked above"),
             #[cfg(feature = "greptime")]
@@ -4536,7 +4540,7 @@ impl SessionStore {
                 .await
                 .map_err(anyhow::Error::msg)?,
         }
-        self.list_refs(root, session).await
+        Ok((removed, self.list_refs(root, session).await?))
     }
 }
 
@@ -5718,49 +5722,65 @@ mod tests {
         }
     }
 
+    /// ONE classifier answers both "what is this" and "what is its stored
+    /// URL", so a raw URL add and a canonicalized one cannot disagree.
     #[test]
-    fn ref_kind_comes_from_a_recognised_url_path() {
-        assert_eq!(
-            ref_kind_from_url("https://github.com/a/b/pull/1"),
-            Some("pr")
-        );
-        assert_eq!(
-            ref_kind_from_url("https://github.com/a/b/issues/2"),
-            Some("issue")
-        );
-        assert_eq!(
-            ref_kind_from_url("https://gitlab.com/a/b/-/issues/2"),
-            Some("issue")
-        );
-        assert_eq!(
-            ref_kind_from_url("https://gitlab.com/a/b/-/merge_requests/2"),
-            Some("pr")
-        );
-        // Not a PR/issue shape: no kind is invented, the caller must ask for
-        // one (a docs URL is not a pull request).
-        for unknown in [
-            "https://example.com/docs/x",
-            "https://github.com/a/b/compare/main...dev",
-            "https://example.com/docs/issues",
-            "https://example.com/docs/pull/not-a-number",
-            // The number must be the URL's LAST segment, under an
-            // owner/repo path: this page is ABOUT pull 7, it is not pull 7.
-            "https://example.org/pull/7/manual",
-            "https://example.org/pull/7",
-            "https://github.com/pull/7",
-            "https://example.org/a/b/pull/7/files",
-            "not a url",
+    fn one_url_has_one_kind_and_one_canonical_form() {
+        for (raw, kind, url) in [
+            (
+                "HTTPS://WWW.GITHUB.COM/Acme/R/pull/27?q=x#discussion",
+                "pr",
+                "https://github.com/acme/r/pull/27",
+            ),
+            (
+                "https://github.com/Acme/R/issues/27",
+                "issue",
+                "https://github.com/acme/r/issues/27",
+            ),
+            (
+                "https://github.com/acme/r/pulls/27/",
+                "pr",
+                "https://github.com/acme/r/pull/27",
+            ),
+            // A number is a number: `+27` is 27, on BOTH this path and the
+            // one that used to classify before canonicalizing.
+            (
+                "https://github.com/acme/r/pull/+27",
+                "pr",
+                "https://github.com/acme/r/pull/27",
+            ),
         ] {
-            assert_eq!(ref_kind_from_url(unknown), None, "{unknown}");
+            assert_eq!(
+                canonical_ref_object(raw).unwrap(),
+                (kind, url.to_owned()),
+                "{raw}"
+            );
+            assert_eq!(canonical_ref_url(raw).unwrap(), url, "{raw}");
         }
-        // A trailing slash or a query is not a different shape.
+        // No object: a PLAIN LINK, stored exactly as parsed — query and
+        // fragment included, and never the `issue`/`pr` kind a forge we
+        // cannot read would tempt us into.
+        for raw in [
+            "https://example.org/a/b/issues/7",
+            "https://gitlab.com/a/b/-/merge_requests/2",
+            "https://github.com/a/b/pull/27/files",
+            "https://github.com/a/b/compare/main...dev",
+            "https://github.com/a/b/Pull/27",
+            "https://example.org/pull/7",
+            "https://example.org/pull/7/manual",
+            "https://github.com/pull/7",
+            "https://example.com/docs/x?q=1#top",
+        ] {
+            assert_eq!(
+                canonical_ref_object(raw).unwrap(),
+                ("link", raw.to_owned()),
+                "{raw}"
+            );
+            assert_eq!(canonical_ref_url(raw).unwrap(), raw, "{raw}");
+        }
         assert_eq!(
-            ref_kind_from_url("https://github.com/a/b/pull/7/"),
-            Some("pr")
-        );
-        assert_eq!(
-            ref_kind_from_url("https://github.com/a/b/pull/7#discussion_r1"),
-            Some("pr")
+            canonical_ref_object("not a url").unwrap_err(),
+            "must be an absolute http(s) URL"
         );
     }
 

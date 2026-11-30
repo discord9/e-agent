@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use crate::agent::{Tool, ToolOutput, ToolSpec};
-use crate::session_store::{SessionRef, SessionStore, canonical_ref_url, ref_kind_from_url};
+use crate::session_store::{SessionRef, SessionStore, canonical_ref_object, canonical_ref_url};
 
 /// The three registered tools. Zero state: the runner intercepts execution
 /// by name and binds the session's store/root/session.
@@ -187,26 +187,37 @@ pub(crate) async fn execute(
     if tool == "unlink_ref" {
         // The URL ALONE is the stored identity, so the STORED row's kind —
         // not a guess from this input — is what the cache is cleared by. A
-        // number resolves to up to two canonical URLs (one repository shares
-        // its number space, so at most one of them is a row).
+        // number names up to two canonical URLs (one repository shares its
+        // number space), and a store can hold BOTH — one added while `gh`
+        // was unavailable and defaulted to PR. Deleting the first one found
+        // would delete the assumed one, so two matches refuse and ask for
+        // the exact URL; exactly one match is the one to remove.
         let removal = resolve_removal(workspace, selector).await?;
         let refs = store
             .list_refs(root, session)
             .await
             .map_err(|e| format!("{e:#}"))?;
-        let Some(found) = removal
+        let matching: Vec<&SessionRef> = removal
             .candidates
             .iter()
-            .find_map(|url| refs.iter().position(|link| &link.url == url))
-        else {
-            return Err(format!("no such link: {}", removal.display));
+            .filter_map(|url| refs.iter().find(|link| &link.url == url))
+            .collect();
+        let stored = match matching.as_slice() {
+            [] => return Err(format!("no such link: {}", removal.display)),
+            [only] => (*only).clone(),
+            [first, second, ..] => {
+                return Err(format!(
+                    "{} names more than one stored link — pass the exact URL of the one to remove: {} or {}",
+                    removal.display, first.url, second.url
+                ));
+            }
         };
-        let (kind, url) = (refs[found].kind.clone(), refs[found].url.clone());
-        let refs = store
-            .remove_ref(root, session, &url)
+        let (removed, refs) = store
+            .remove_ref(root, session, &stored.url)
             .await
             .map_err(|e| format!("{e:#}"))?;
-        crate::link_status::forget(session, &kind, &url);
+        let removed = removed.unwrap_or(stored);
+        crate::link_status::forget(session, &removed.kind, &removed.url);
         return Ok(render(refs, None));
     }
     let (resolved, note) = resolve_selector(workspace, selector).await?;
@@ -285,12 +296,10 @@ async fn resolve_selector(
 ) -> Result<(Resolved, Option<String>), String> {
     match selector {
         Selector::Url { url } => {
-            // One PR is one row whatever the caller typed: the stored URL is
-            // the canonical object URL, so the label and the copy action name
-            // it the same way every time. The kind comes from THAT form's own
-            // path (`/pulls/N` → `/pull/N`), never from a separate guess.
-            let url = canonical_ref_url(&url)?;
-            let kind = ref_kind_from_url(&url).unwrap_or("link");
+            // ONE classifier, the same one the HTTP add uses: it decides the
+            // kind and the canonical (object) form together, so a raw URL and
+            // a canonicalized one can never answer differently.
+            let (kind, url) = canonical_ref_object(&url)?;
             Ok((Resolved { kind, url }, None))
         }
         Selector::Number { number, repo } => {
@@ -472,14 +481,14 @@ pub(crate) async fn resolve_bare_number(
         Asked::Kind(kind) => (kind, None),
         Asked::Missing => {
             return Err(format!(
-                "no issue or pull request {number} in {named} — GitHub answered 404, so that number does not exist"
+                "GitHub answered 404 for {named}#{number}: not found, or not visible to this token."
             ));
         }
         Asked::Unavailable(why) => (
             "pr",
             Some(format!(
                 "kind assumed to be PR: GitHub could not be asked what {named}#{number} is ({why}) — \
-                 pass `kind` or a full URL to be explicit"
+                 pass the full URL to be explicit"
             )),
         ),
     };
@@ -1211,12 +1220,39 @@ mod tool_tests {
             linked["issues"][0]["url"],
             "https://github.com/acme/widget/issues/9"
         );
-        // No recognised PR/issue shape in the path: a plain link, stored
-        // exactly as given. (A GitLab `/-/merge_requests/N` IS recognised —
-        // the shared inference covers it, as it always did for a URL.)
+        // `+27` IS 27, exactly as on the HTTP path: the stored object is what
+        // decides, never a looser second classifier.
+        let linked: Value = serde_json::from_str(
+            &execute(
+                "link_ref",
+                &store,
+                root,
+                None,
+                "s",
+                &json!({ "ref": "https://github.com/acme/widget/pull/+27" }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            linked["prs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["url"] == "https://github.com/acme/widget/pull/27")
+                .count(),
+            1,
+            "`+27` is pull 27 on this path exactly as on the HTTP one"
+        );
+        // No GitHub object in the path — another forge's `issues/7`, a GitHub
+        // page, a case-sensitive action — a plain link, stored as given.
         for url in [
             "https://example.org/tracker/7",
+            "https://example.org/a/b/issues/7",
+            "https://gitlab.com/a/b/-/merge_requests/2",
             "https://github.com/acme/widget",
+            "https://github.com/acme/widget/Pull/6",
         ] {
             let linked: Value = serde_json::from_str(
                 &execute("link_ref", &store, root, None, "s", &json!({ "ref": url }))
@@ -1338,6 +1374,63 @@ mod tool_tests {
             ],
             "the detected kind is what the row carries"
         );
+    }
+
+    /// A store can hold BOTH canonical rows for one number — one added while
+    /// `gh` was unavailable and defaulted to PR. An unlink by number must
+    /// then delete NOTHING and name both URLs: picking the first would
+    /// silently delete the assumed one.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn unlink_by_number_refuses_when_both_canonical_rows_exist() {
+        let store = in_memory_store().await;
+        let temp = git_workspace(Some("git@github.com:acme/widget.git"));
+        let root = temp.path();
+        let workspace = Some(root);
+        for (kind, url) in [
+            ("pr", "https://github.com/acme/widget/pull/27"),
+            ("issue", "https://github.com/acme/widget/issues/27"),
+        ] {
+            store.add_ref(root, "s", kind, url).await.unwrap();
+        }
+        let error = execute(
+            "unlink_ref",
+            &store,
+            root,
+            workspace,
+            "s",
+            &json!({ "ref": "27" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.contains("more than one stored link")
+                && error.contains("https://github.com/acme/widget/pull/27")
+                && error.contains("https://github.com/acme/widget/issues/27")
+                && error.contains("pass the exact URL"),
+            "both URLs are named and nothing is deleted: {error}"
+        );
+        assert_eq!(
+            store.list_refs(root, "s").await.unwrap().len(),
+            2,
+            "the refusal deletes nothing"
+        );
+        // The exact URL still removes exactly that row.
+        let left: Value = serde_json::from_str(
+            &execute(
+                "unlink_ref",
+                &store,
+                root,
+                workspace,
+                "s",
+                &json!({ "ref": "https://github.com/acme/widget/issues/27" }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(left["issues"].as_array().unwrap().len(), 0);
+        assert_eq!(left["prs"].as_array().unwrap().len(), 1);
     }
 
     /// An unlink by NUMBER cannot say which canonical form exists, so both are
