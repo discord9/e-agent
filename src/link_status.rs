@@ -12,6 +12,12 @@
 //! age ([`last_known_state`]) — a colour does not disappear because the
 //! observation got old, it only gets older, and the age is what says so.
 //!
+//! "Not holding an observation" is a weaker claim than "never observed": an
+//! entry is process-local, so it also goes away when [`MAX_KNOWN`] evicts it,
+//! when the process restarts, or when another session removes the same URL
+//! ([`forget`] clears one entry per link, shared by every session). Both
+//! readers answer `None` in exactly those cases.
+//!
 //! Every failure (no `gh`, no network, a rate limit, a non-GitHub URL, an
 //! unparseable answer) maps to `unknown`. Nothing here guesses: an `unknown`
 //! link keeps its row, its label, and its place in the list.
@@ -880,7 +886,10 @@ impl StatusCache {
         entries.insert(key.to_owned(), (now, status));
         // An expired window still has a READER (the sidebar's last known
         // state), so it is NOT dropped on time any more. What bounds the map
-        // is a capacity: past `MAX_KNOWN` the oldest observation goes.
+        // is a capacity: past `MAX_KNOWN` the oldest observation goes. That
+        // (and `forget`, and a restart) is the whole list of ways an
+        // observation disappears — `None` from `last_known` never means
+        // "nobody ever looked".
         while entries.len() > MAX_KNOWN {
             let oldest = entries
                 .iter()
@@ -898,8 +907,14 @@ impl StatusCache {
     /// The LAST KNOWN observation of one link, however old, with how long ago
     /// it was taken. This is explicitly NOT a freshness check: the answer may
     /// be hours old, so every caller must carry the age to the reader (the
-    /// sidebar prints "· 3 分钟前"). A caller that needs "may I answer from
-    /// cache?" uses [`Self::fresh`] instead.
+    /// sidebar prints "· 3 分钟前", or "上次观测 · N 分钟前" past five
+    /// minutes). A caller that needs "may I answer from cache?" uses
+    /// [`Self::fresh`] instead.
+    ///
+    /// `None` is "this map holds no entry right now" — evicted by
+    /// [`MAX_KNOWN`], dropped by [`Self::forget`] (possibly from another
+    /// session's removal of the same URL), or never seen by this process
+    /// since it started. It is not a statement about the link itself.
     fn last_known(&self, key: &str, now: Instant) -> Option<(&'static str, u64)> {
         let entries = self
             .entries
@@ -1170,8 +1185,10 @@ pub(crate) fn cached(target: &Target) -> Option<LinkStatus> {
     cache().fresh(target.key(), Instant::now())
 }
 
-/// The state token for one stored link, only when a fresh observation exists.
+/// The state token for one stored link, only when a FRESH observation exists.
 /// Plain links (and non-GitHub URLs) have no target and therefore no status.
+/// A list that paints the last known colour wants [`last_known_state`]; this
+/// one is the chip's "may I answer without asking `gh`?" question.
 pub(crate) fn cached_state(kind: &str, url: &str) -> Option<&'static str> {
     let target = target(kind, url)?;
     cached(&target).map(|status| status.state)
@@ -1185,8 +1202,15 @@ pub(crate) fn cached_state(kind: &str, url: &str) -> Option<&'static str> {
 /// 60 s after the link was last checked. The age is therefore not optional
 /// decoration — every caller MUST carry it to the reader (the sidebar prints
 /// "· 3 分钟前" past a minute), and a surface that cannot show an age must
-/// use [`cached`]/[`cached_state`] instead. `None` still means "never
-/// observed", which is the empty ring — never "observed but old".
+/// use [`cached`]/[`cached_state`] instead.
+///
+/// `None` means "this process is not holding an observation for this link
+/// right now", which is NOT the same claim as "nobody ever looked": a link
+/// this process DID observe answers `None` after the entry was evicted by
+/// [`MAX_KNOWN`], after a restart, or after another session's
+/// [`forget`] dropped the same URL (the cache is one entry per link, shared
+/// by every session). The sidebar paints its empty ring for `None`; that ring
+/// has always meant "no state to show", never "this link is unknown upstream".
 pub(crate) fn last_known_state(kind: &str, url: &str) -> Option<(&'static str, u64)> {
     let target = target(kind, url)?;
     cache().last_known(target.key(), Instant::now())

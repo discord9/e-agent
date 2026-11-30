@@ -764,9 +764,12 @@ pub struct SessionMeta {
 /// `gh`, or a 2 s sidebar poll would become a GitHub fan-out. It is the LAST
 /// KNOWN observation, not a fresh one — a link checked minutes ago keeps the
 /// colour it was last seen to have — and `state_age_secs` is how old that
-/// observation is, which the sidebar prints in the tooltip. A link nobody has
-/// observed has no `state` at all; the sidebar still draws a dot (the muted
-/// `unknown` ring) so numbers never run together.
+/// observation was when the answer was built — the frontend converts it to a
+/// local instant and keeps counting (see `sessions.js` sidebarRefAge), because
+/// a relative number that only arrives with the next poll would freeze on
+/// screen. A link with no observation on hand has no `state` at all; the
+/// sidebar still draws a dot (the muted `unknown` ring) so numbers never run
+/// together.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct SessionRefRow {
     pub url: String,
@@ -775,9 +778,11 @@ pub struct SessionRefRow {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
-    /// Seconds since `state` was observed. Never `None` while `state` is
-    /// `Some`: the age is what tells the reader the colour is the last known
-    /// state and not a live one (`· 3 分钟前`).
+    /// Seconds since `state` was observed, measured when THIS response was
+    /// built. It is not a string to display as-is: the frontend turns it into
+    /// a local observation instant and recomputes the age while rendering, so
+    /// a relative value that only arrives with every other poll cannot freeze
+    /// on screen. Never `None` while `state` is `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_age_secs: Option<u64>,
 }
@@ -1476,10 +1481,12 @@ fn session_ref_short(link: &crate::session_store::SessionRef) -> String {
 /// become a GitHub fan-out. The token is the LAST KNOWN observation, not a
 /// fresh one: the sidebar keeps the colour a link was last seen to have
 /// instead of dropping it once the 60 s chip window closes, and
-/// `state_age_secs` carries how old that observation is so the reader is
-/// never told a stale colour is a live one. A link with no observation at all
-/// has no `state`, and the sidebar paints the muted ring instead of inventing
-/// one.
+/// `state_age_secs` carries how old that observation was when this answer was
+/// built, so the reader is never told a stale colour is a live one: the
+/// frontend keeps the instant and redraws the age itself ("· 3 分钟前", and
+/// "上次观测 · N 分钟前" past five minutes). A link this process holds no
+/// observation for has no `state`, and the sidebar paints the muted ring
+/// instead of inventing one.
 fn apply_session_refs(
     merged: &mut [SessionMeta],
     links: HashMap<String, Vec<crate::session_store::SessionRef>>,

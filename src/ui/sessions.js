@@ -183,6 +183,9 @@ function afterPollRound() {
       }
     }
     if (!els.sidebar.hidden) renderSidebarTree();
+    // 年龄/`上次观测` 只是标题和一个小 class：无论这一轮有没有重建树，都在
+    // 现有的 `.tree-ref` 上就地重算。这样 59→60 秒、5→6 分钟都不会重建树。
+    refreshSidebarRefTitles();
   });
 }
 
@@ -266,6 +269,10 @@ async function pollWorkspaceSessionsNow(ws, identity) {
         totals: data.totals || null, child_counts: data.child_counts || {},
         summaries: data.summaries || {},
       };
+      // 观测时刻只按**响应真正返回的行**记录：紧凑轮询没带回来的行继续从
+      // 上一次观测算年龄（不重置、不变年轻）——这份快照之后会被合并进更大
+      // 的列表，所以必须在这里、在合并之前记。
+      noteSidebarRefObservations(snapshot.sessions);
       // 摘要变化 → 标记已加载的完整列表过期（保留 loaded）。只打标记、不发
       // 请求：自动渲染见到 stale 只显示刷新控件，重拉必须由用户显式触发。
       // 错误标记保持粘性（真正失败仍需用户显式重试，不被轮询自动清除）。
@@ -431,6 +438,7 @@ async function fetchAllSessionsNow(ws, identity) {
   }
   if (!workspaceRequestCurrent(ws, identity)) return null;
   const full = response.json;
+  noteSidebarRefObservations(full);   // 全量行：每条的观测时刻都是新的
   workspaceDetailErrors.delete(key);
   workspaceDetailsStale.delete(key);   // 刚拉到的权威全量：不再过期
   workspaceDetailLists.set(key, full);
@@ -3514,14 +3522,14 @@ function sidebarTreeSig() {
         s.entry_count ?? null, s.parent_session_id || "", s.pinned === true ? 1 : 0,
         s.archived === true ? 1 : 0, s.model || "",
         // PR/issue 行：url 是链接的身份（仓库 A 的 #47 换成仓库 B 的 #47 必须
-        // 重绘，编号相同不等于同一条），kind 决定画不画，最后放**最终 tooltip
-        // 文本**——记忆里的状态文案也参与渲染，只比 state 会漏掉它。
+        // 重绘，编号相同不等于同一条），kind 决定画不画。
+        // 年龄和 tooltip **不进签名**：年龄是每一轮都在变的（观测时刻 + 现算），
+        // 放进签名就会每分钟整棵树重建一次（滚动位置、展开状态、拖拽都会被无谓
+        // 打断）。它们由 refreshSidebarRefTitles 就地改写 title/class（见
+        // afterPollRound）——59→60 秒只改一行 title。
         Array.isArray(s.refs) ? s.refs.map((r) => [
           r && (r.url || ""), r && (r.kind || ""), r && (r.short || r.label || ""),
           r && (r.state || ""),
-          // 观测年龄的分钟桶：跨分钟重绘（tooltip 的「N 分钟前」跟着变），
-          // 同一分钟内不抖（2 秒轮询不重建 DOM）。
-          sidebarRefAgeBucket(r), sidebarRefTip(ws.id, r),
         ]) : [],
       ])));
   }
@@ -4005,15 +4013,68 @@ function sidebarRefEntries(refs) {
   return out;
 }
 
+/* 每条链接的观测时刻（本地单调时钟，秒），key = 链接 URL。
+   `state_age_secs` 只是响应那一刻的相对秒数：把它一直显示下去会冻结在收到响应
+   的那一刻（一个 5 秒前查过的链接，一分钟后仍然写「5 秒前」）。所以收到响应时
+   把它换算成本地时刻存这里，渲染时用 `now - observed_at` 现算年龄。 */
+const sidebarRefObservedAt = new Map();
+
+/* 单调时钟（秒）的测试缝：浏览器里用 performance.now()，用例可覆盖
+   `window.__eagentRefClock` 注入可控时钟（见 tests/e2e/cases/refs_sidebar.py：
+   年龄必须在两次渲染之间长大，等 60 秒既慢又不稳）。 */
+function sidebarRefNow() {
+  const seam = typeof window !== "undefined" ? window.__eagentRefClock : undefined;
+  if (typeof seam === "function") return Number(seam());
+  return performance.now() / 1000;
+}
+
+/* 一条链接**此刻**的观测年龄（秒）：有观测时刻就现算；没有（本页第一次渲染这
+   条链接、旧 server 没有 `state_age_secs`）才退回响应里的相对秒数。 */
+function sidebarRefAge(ref) {
+  if (!ref) return NaN;
+  const observed = sidebarRefObservedAt.get(ref.url);
+  if (Number.isFinite(observed)) return Math.max(0, sidebarRefNow() - observed);
+  const age = Number(ref.state_age_secs);
+  return Number.isFinite(age) ? age : NaN;
+}
+
+/* 年龄 > 5 分钟：点加 `stale`（只降低一点不透明度，颜色保留）。颜色仍然是
+   「最后一次看到的结论」，`stale` 只说明它有年头了——绝不退回 unknown 的空心
+   灰环，那是在说另一件事。 */
+function sidebarRefStale(ref) {
+  if (!ref || !ref.state) return false;
+  return sidebarRefAge(ref) > 300;
+}
+
+/* 记录一份响应里每条链接的观测时刻——**只记录响应真正返回的行**。紧凑轮询只带
+   窗口内的行，没被返回的行不在这里，于是保留原来的观测时刻继续变老，既不会被
+   重置成刚查过，也不会凭空变年轻。没有 `state`/`state_age_secs` 的行不记
+   （旧 server、从未观测的链接）。 */
+function noteSidebarRefObservations(sessions) {
+  const now = sidebarRefNow();
+  for (const s of Array.isArray(sessions) ? sessions : []) {
+    for (const ref of Array.isArray(s && s.refs) ? s.refs : []) {
+      if (!ref || !ref.url || !ref.state) continue;
+      const age = Number(ref.state_age_secs);
+      if (!Number.isFinite(age)) continue;
+      sidebarRefObservedAt.set(ref.url, now - Math.max(0, age));
+    }
+  }
+  // 链接消失/会话删掉后不要让这张表随进程无限长大：超过一天的观测不再有用
+  // （点什么状态都早就不是「最后一次」了），顺手丢掉。
+  for (const [url, observed] of sidebarRefObservedAt) {
+    if (now - observed > 24 * 3600) sidebarRefObservedAt.delete(url);
+  }
+}
+
 /* 一条链接的 tooltip：完整编号，加上——只有当服务端这次给的 `state` 与
    memo 里那次观测的 `state` 一致时——胶囊那套状态文案和「未解决评论 N」。
    点用 `ref.state` 画，tooltip 不能讲另一个答案：memo 没有 TTL，陈旧的一次
    `READY` 配着空心灰环是两处互相矛盾的真相。没有新鲜状态、或记忆是另一次
-   观测，就只剩编号。buildSidebarRefs 与 sidebarTreeSig 共用这一个函数，所以
-   签名里放得进最终文本本身。
-   `state` 是「最后一次观测」：`state_age_secs` 超过一分钟就把年龄写出来
-   （`· 3 分钟前`），读者才知道这颗点不是刚查到的。60 秒以内不写——列表每 2
-   秒轮询一次，每次多一个字只是噪音。 */
+   观测，就只剩编号。
+   `state` 是「最后一次观测」，年龄按**现在**算（见 sidebarRefAge）：超过一分钟
+   写「· N 分钟前」，超过五分钟写成「· 上次观测 · N 分钟前」（配合点的 stale
+   类）。60 秒以内不写——列表每 2 秒轮询一次，每次多一个字只是噪音。 */
 function sidebarRefTip(wsId, ref) {
   const number = sidebarRefNumber(ref);
   if (!number) return "";
@@ -4024,19 +4085,33 @@ function sidebarRefTip(wsId, ref) {
   let tip = "#" + number + (word ? " " + word : "");
   const unresolved = chatRefUnresolvedText(known);
   if (unresolved) tip += " · 未解决评论 " + unresolved;
-  // 颜色不因过期而降级，年龄只写进 tooltip（见 sidebarRefAgeBucket）。
-  const age = Number(ref.state_age_secs);
-  if (ref.state && Number.isFinite(age) && age > 60) {
+  // 颜色不因过期而降级，年龄只写进 tooltip。
+  const age = sidebarRefAge(ref);
+  if (ref.state && Number.isFinite(age) && age > 300) {
+    tip += " · 上次观测 · " + Math.floor(age / 60) + " 分钟前";
+  } else if (ref.state && Number.isFinite(age) && age > 60) {
     tip += " · " + Math.floor(age / 60) + " 分钟前";
   }
   return tip;
 }
 
-/* `state_age_secs` 的「分钟桶」：签名里用它，所以跨分钟会重绘、同一分钟内
-   不抖（2 秒轮询不重建 DOM）。缺字段（旧 server / 从未观测）返回空串。 */
-function sidebarRefAgeBucket(ref) {
-  const age = Number(ref && ref.state_age_secs);
-  return Number.isFinite(age) ? Math.floor(age / 60) : "";
+/* 每轮轮询后就地刷新链接行的 title 和 stale 类（无论这一轮是否重建了树）。
+   年龄只是标题和小 class，所以在签名里看不见它：跨过一分钟、跨过五分钟都只
+   改写现有节点，树不重建（滚动/展开/拖拽都不被打断）。 */
+function refreshSidebarRefTitles() {
+  const tree = els.sidebarTree;
+  if (!tree || typeof tree.querySelectorAll !== "function") return;
+  for (const item of tree.querySelectorAll(".tree-ref")) {
+    const ref = item.__ref;
+    if (!ref) continue;
+    item.title = sidebarRefTip(item.__wsId, ref);
+    if (item.__dot) item.__dot.classList.toggle("stale", sidebarRefStale(ref));
+  }
+  for (const line of tree.querySelectorAll(".tree-refs")) {
+    const tips = [];
+    for (const item of line.querySelectorAll(".tree-ref")) if (item.title) tips.push(item.title);
+    line.title = tips.join(" · ");
+  }
 }
 
 /* 侧边栏行的 PR/issue 行：每个链接 = 状态点 + 编号，点紧贴编号，条目之间没有
@@ -4061,11 +4136,17 @@ function buildSidebarRefs(s, wsId) {
     // 没观测过也有一颗空心灰环：编号从不单独出现，也不冒充某种状态。
     const dot = el("span", "tree-ref-dot chat-ref-dot " + (ref.state || "unknown"));
     dot.setAttribute("aria-hidden", "true");
+    if (sidebarRefStale(ref)) dot.classList.add("stale");
     item.append(dot, el("span", "tree-ref-n", drawn));
     // tooltip：完整编号 + 与本次 `state` 一致的那次观测的状态文案（见
     // sidebarRefTip —— 陈旧记忆不会配着灰环冒充 READY）。
     const tip = sidebarRefTip(wsId, ref);
     item.title = tip;
+    // 就地刷新的抓手：refreshSidebarRefTitles 用它们重算 title/stale，
+    // 不需要为了年龄重建树。
+    item.__ref = ref;
+    item.__wsId = wsId;
+    item.__dot = dot;
     tips.push(tip);
     line.append(item);
   }
