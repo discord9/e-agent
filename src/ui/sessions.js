@@ -1687,6 +1687,19 @@ function renderChatRefs() {
   wrap.append(strip);
   host.append(wrap);
   if (prevLeft) strip.scrollLeft = prevLeft;
+  // 鼠标只有垂直滚轮：在胶囊条上把它映射成横向滚动，否则窄屏时右边的胶囊
+  // 永远够不着（触控板/Shift+滚轮本来就能横向滚）。
+  strip.addEventListener(
+    "wheel",
+    (ev) => {
+      if (strip.scrollWidth <= strip.clientWidth) return;
+      if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
+      ev.preventDefault();
+      strip.scrollLeft += ev.deltaY;
+      syncChatRefScrollHint();
+    },
+    { passive: false },
+  );
   // `+ 链接` 是开关：打开时文字变「关闭」，编辑器本身是一个锚在这个按钮上的
   // 浮层（头部里不再插入任何内联元素）。
   const add = el("button", "chat-ref-add", st.editorOpen ? "关闭" : "+ 链接");
