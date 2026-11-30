@@ -5240,6 +5240,7 @@ mod tests {
                 id: "confirm".into(),
                 prompt: "Continue?".into(),
                 options: Vec::new(),
+                free_text: false,
             }],
         };
         assert_eq!(
@@ -5272,6 +5273,7 @@ mod tests {
                     description: None,
                 },
             ],
+            free_text: false,
         };
         let request = UserInputRequest {
             call_id: "call-perm".into(),
@@ -5306,6 +5308,7 @@ mod tests {
                         id: "name".into(),
                         prompt: "Your name?".into(),
                         options: Vec::new(),
+                        free_text: false,
                     }],
                 }]
             ),
@@ -5328,6 +5331,7 @@ mod tests {
                 id: "name".into(),
                 prompt: "Your name?".into(),
                 options: Vec::new(),
+                free_text: false,
             }],
         };
         assert!(handle.pending_questions().is_empty());
@@ -5372,6 +5376,7 @@ mod tests {
                 id: "q".into(),
                 prompt: "?".into(),
                 options: Vec::new(),
+                free_text: false,
             }],
         }));
         state.registry.insert(
@@ -5446,6 +5451,95 @@ mod tests {
                 .unwrap()
                 .status(),
             StatusCode::ACCEPTED
+        );
+    }
+
+    /// `free_text` is opt-in per question: the same POST is 202 for a question
+    /// that offers its options as suggestions and stays 400 (with the allowed
+    /// ids) for a strict one — an ACP permission question must never have a
+    /// non-option approval accepted.
+    #[tokio::test]
+    async fn prompt_endpoint_takes_free_text_only_where_the_question_allows_it() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+        let state = test_app_state("sekrit");
+        let (handle, emitter, _receiver) = crate::runner::session_test_channel();
+        emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+            call_id: "http-suggest".into(),
+            questions: vec![crate::runner::UserQuestion {
+                id: "region".into(),
+                prompt: "部署区域？".into(),
+                options: vec![crate::runner::UserOption {
+                    id: "cn-east".into(),
+                    label: "华东".into(),
+                    description: None,
+                }],
+                free_text: true,
+            }],
+        }));
+        state.registry.insert(
+            "http-suggest".into(),
+            live_session_with_handle(handle.clone()),
+        );
+        let strict_state = test_app_state("sekrit");
+        let (strict, strict_emitter, _strict_receiver) = crate::runner::session_test_channel();
+        strict_emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+            call_id: "http-strict".into(),
+            questions: vec![crate::runner::UserQuestion {
+                id: "permission".into(),
+                prompt: "Allow?".into(),
+                options: vec![crate::runner::UserOption {
+                    id: "allow-once".into(),
+                    label: "允许一次".into(),
+                    description: None,
+                }],
+                free_text: false,
+            }],
+        }));
+        strict_state.registry.insert(
+            "http-strict".into(),
+            live_session_with_handle(strict.clone()),
+        );
+        let request = |session: &str, text: &str, call_id: &str| {
+            Request::builder()
+                .uri(format!("/api/sessions/{session}/prompt"))
+                .method("POST")
+                .header(header::AUTHORIZATION, "Bearer sekrit")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"text":"{text}","call_id":"{call_id}"}}"#
+                )))
+                .unwrap()
+        };
+        let suggest_app = router(state);
+        assert_eq!(
+            suggest_app
+                .clone()
+                .oneshot(request("http-suggest", "就用华南", "http-suggest"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        let strict_app = router(strict_state);
+        let rejected = strict_app
+            .clone()
+            .oneshot(request("http-strict", "sure go ahead", "http-strict"))
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let body = String::from_utf8(
+            axum::body::to_bytes(rejected.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            body.contains("not an option of this question")
+                && body.contains("allowed ids: allow-once"),
+            "{body}"
         );
     }
 

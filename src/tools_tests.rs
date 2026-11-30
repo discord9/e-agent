@@ -144,12 +144,12 @@ fn request_user_input_options_schema_and_validation_are_strict() {
         options["items"]["properties"]["description"]["type"],
         "string"
     );
-    // The description must state the pick-one / free-text contract.
+    // The description must state the suggestion / typed-answer contract.
     let described = options["description"].as_str().unwrap();
     assert!(
-        described.contains("picks one")
+        described.contains("Suggested choices")
             && described.contains("`id`")
-            && described.contains("free text"),
+            && described.contains("their own words"),
         "options description: {described}"
     );
 

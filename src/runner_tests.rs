@@ -620,6 +620,7 @@ impl Tool for AskTool {
                         description: Some("reject_once".into()),
                     },
                 ],
+                free_text: false,
             }],
         };
         // No frontend must mean `Err` (the tool then applies its own policy),
@@ -820,6 +821,7 @@ impl Tool for DoubleAskTool {
                     label: "Allow".into(),
                     description: None,
                 }],
+                free_text: false,
             }],
         };
         let first = handle.ask_user(request("tool-ask-1"));
@@ -971,6 +973,7 @@ fn a_closed_handle_refuses_as_closed_before_it_calls_itself_frontendless() {
                 label: "Allow".into(),
                 description: None,
             }],
+            free_text: false,
         }],
     }) {
         Ok(_) => panic!("a dead handle must refuse the ask"),
@@ -979,9 +982,11 @@ fn a_closed_handle_refuses_as_closed_before_it_calls_itself_frontendless() {
     assert_eq!(refusal, AskRefusal::Closed);
 }
 
-/// End-to-end blocking path with fixed options: an invalid id is rejected
-/// while the turn stays parked, and the accepted option reaches the model as
-/// `Selected option: {id} ({label})` inside the tool result.
+/// End-to-end blocking path with options: a blank answer is rejected while the
+/// turn stays parked, and the accepted option reaches the model as
+/// `Selected option: {id} ({label})` inside the tool result. (`request_user_input`
+/// options are suggestions, so any other non-empty text is a text answer — the
+/// strict, id-only question is the tool-ask one covered separately.)
 #[tokio::test]
 async fn blocking_option_question_answer_reaches_the_model_with_id_and_label() {
     let temp = tempfile::tempdir().unwrap();
@@ -1031,12 +1036,12 @@ async fn blocking_option_question_answer_reaches_the_model_with_id_and_label() {
         other => panic!("expected WaitingInput, got {other:?}"),
     }
     assert!(matches!(
-        handle.submit_prompt_with_call_id(Some("call-opt".into()), "allow".into()),
+        handle.submit_prompt_with_call_id(Some("call-opt".into()), "  ".into()),
         PromptSubmission::Invalid(error) if error.contains("allow-once") && error.contains("deny")
     ));
     assert!(
         matches!(&*status.borrow(), SessionStatus::WaitingInput(request) if request.call_id == "call-opt"),
-        "a rejected id leaves the turn parked: {:?}",
+        "a rejected answer leaves the turn parked: {:?}",
         *status.borrow()
     );
     assert_eq!(
@@ -1070,9 +1075,99 @@ async fn blocking_option_question_answer_reaches_the_model_with_id_and_label() {
     drop(task);
 }
 
-/// A question may carry fixed options. Only an exact option id is accepted,
-/// the rejection names the allowed ids, and the model-facing answer carries
-/// both the id and its label so no mapping has to be remembered.
+/// End-to-end free-text answer past a `request_user_input` question's options:
+/// the human's own words reach the parked tool call as the answer value with NO
+/// option id, which is exactly what the tool would have received if the question
+/// had offered no options at all.
+#[tokio::test]
+async fn free_text_answer_to_an_option_question_reaches_the_tool_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent = Agent::new(
+        Box::new(ScriptedAssistantModel {
+            replies: VecDeque::from(vec![
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "call-suggest".into(),
+                        name: "request_user_input".into(),
+                        arguments: r#"{"questions":[{"id":"region","prompt":"部署区域？","options":[{"id":"cn-east","label":"华东"},{"id":"cn-north","label":"华北"}]}]}"#.into(),
+                    }],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("deployed".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                },
+            ]),
+        }),
+        vec![
+            Box::new(crate::tools::user_input::RequestUserInput),
+            Box::new(KeepAliveTool { sender: None }),
+        ],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "free-text-input".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner = runner.with_user_input_allowed();
+    let (_, _events, mut status) = handle.attach();
+    let task = runner.start(Some("start".into()));
+    let waiting = wait_for_status(&mut status, |status| {
+        matches!(status, SessionStatus::WaitingInput(_))
+    })
+    .await;
+    match waiting {
+        SessionStatus::WaitingInput(request) => {
+            assert_eq!(request.call_id, "call-suggest");
+            assert_eq!(request.questions[0].options.len(), 2);
+            assert!(
+                request.questions[0].free_text,
+                "request_user_input options are suggestions, so the panel may take text"
+            );
+        }
+        other => panic!("expected WaitingInput, got {other:?}"),
+    }
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some("call-suggest".into()), " 就用华南 ".into()),
+        PromptSubmission::Answered
+    );
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::AssistantText(text) if text == "deployed"),
+    )
+    .await;
+    wait_for_status(&mut status, |status| matches!(status, SessionStatus::Idle)).await;
+    let entries = SessionStore::Jsonl
+        .load(temp.path(), "free-text-input")
+        .await
+        .unwrap()
+        .entries;
+    match tool_entries(&entries)[0] {
+        Message::Tool {
+            call_id, content, ..
+        } => {
+            assert_eq!(call_id, "call-suggest");
+            assert!(
+                content.contains("\"value\":\"就用华南\""),
+                "the trimmed text is the answer: {content}"
+            );
+            assert!(
+                !content.contains("Selected option"),
+                "no option was picked: {content}"
+            );
+        }
+        other => panic!("expected the tool result, got {other:?}"),
+    }
+    drop(task);
+}
+
+/// A strict question may carry fixed options. Only an exact option id is
+/// accepted, the rejection names the allowed ids, and the model-facing answer
+/// carries both the id and its label so no mapping has to be remembered.
 #[test]
 fn option_answer_accepts_only_listed_ids_and_keeps_id_and_label() {
     let (handle, emitter, mut commands) = crate::runner::session_test_channel();
@@ -1182,6 +1277,7 @@ fn free_text_answer_still_accepts_any_non_empty_text() {
             id: "answer".into(),
             prompt: "Your name?".into(),
             options: Vec::new(),
+            free_text: false,
         }],
     }));
     assert!(matches!(
@@ -1207,6 +1303,100 @@ fn free_text_answer_still_accepts_any_non_empty_text() {
     }
 }
 
+/// `free_text` is the producer's opt-in, never inferred from `options`: a
+/// `request_user_input` question keeps its option ids as fast paths AND accepts
+/// the human's own words, while a strict (ACP-shaped) question rejects anything
+/// but an offered id with today's exact error.
+#[test]
+fn free_text_option_question_accepts_text_but_a_strict_one_does_not() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+        call_id: "call-suggest".into(),
+        questions: vec![UserQuestion {
+            free_text: true,
+            ..option_question()
+        }],
+    }));
+    // Free text is accepted as the trimmed plain text and names no option, so
+    // the asking tool never receives a fabricated id.
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some("call-suggest".into()), " 我要自定义方案 ".into()),
+        PromptSubmission::Answered
+    );
+    match commands.try_recv().unwrap() {
+        SessionCommand::Answer {
+            call_id,
+            answers,
+            option,
+        } => {
+            assert_eq!(call_id, "call-suggest");
+            assert_eq!(option, None, "a typed answer names no option");
+            assert_eq!(
+                answers,
+                vec![("perm".to_owned(), "我要自定义方案".to_owned())]
+            );
+        }
+        _ => panic!("expected the structured answer command"),
+    }
+
+    // An exact option id still answers as an option, flag or not.
+    emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+        call_id: "call-suggest-2".into(),
+        questions: vec![UserQuestion {
+            free_text: true,
+            ..option_question()
+        }],
+    }));
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some("call-suggest-2".into()), "deny".into()),
+        PromptSubmission::Answered
+    );
+    match commands.try_recv().unwrap() {
+        SessionCommand::Answer {
+            option, answers, ..
+        } => {
+            assert_eq!(option.as_deref(), Some("deny"));
+            assert_eq!(
+                answers,
+                vec![("perm".to_owned(), "Selected option: deny (拒绝)".to_owned())]
+            );
+        }
+        _ => panic!("expected the structured answer command"),
+    }
+
+    // A strict question is unchanged: not an option, not an answer — the very
+    // same rejection (wording included) an options-only question gives today.
+    emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+        call_id: "call-perm-strict".into(),
+        questions: vec![option_question()],
+    }));
+    match handle.submit_prompt_with_call_id(Some("call-perm-strict".into()), "custom plan".into()) {
+        PromptSubmission::Invalid(error) => assert_eq!(
+            error,
+            "answer \"custom plan\" is not an option of this question; \
+             allowed ids: allow-once, deny"
+        ),
+        other => panic!("a strict question accepted free text: {other:?}"),
+    }
+    assert!(
+        commands.try_recv().is_err(),
+        "the strict question stays open"
+    );
+    // Nor does a blank answer become one: it keeps the allowed-ids rejection.
+    emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+        call_id: "call-suggest-3".into(),
+        questions: vec![UserQuestion {
+            free_text: true,
+            ..option_question()
+        }],
+    }));
+    assert!(matches!(
+        handle.submit_prompt_with_call_id(Some("call-suggest-3".into()), "  ".into()),
+        PromptSubmission::Invalid(error) if error.contains("allowed ids: allow-once, deny")
+    ));
+    assert!(commands.try_recv().is_err());
+}
+
 /// A question with options serializes them; one without serializes exactly as
 /// before (no empty `options` key), which is what the frontends and the
 /// status payload rely on.
@@ -1227,6 +1417,7 @@ fn user_question_serde_omits_empty_options() {
                 description: None,
             },
         ],
+        free_text: false,
     };
     assert_eq!(
         serde_json::to_value(&with_options).unwrap(),
@@ -1243,10 +1434,29 @@ fn user_question_serde_omits_empty_options() {
         id: "name".into(),
         prompt: "Your name?".into(),
         options: Vec::new(),
+        free_text: false,
     };
     assert_eq!(
         serde_json::to_value(&plain).unwrap(),
         serde_json::json!({"id": "name", "prompt": "Your name?"})
+    );
+    // The flag itself is the only byte difference in a question that opts in,
+    // so an old frontend that ignores it still sees the same options.
+    let suggest = UserQuestion {
+        free_text: true,
+        ..option_question()
+    };
+    assert_eq!(
+        serde_json::to_value(&suggest).unwrap(),
+        serde_json::json!({
+            "id": "perm",
+            "prompt": "Allow?",
+            "options": [
+                {"id": "allow-once", "label": "允许一次", "description": "仅此一次"},
+                {"id": "deny", "label": "拒绝"}
+            ],
+            "free_text": true
+        })
     );
 }
 
@@ -1266,6 +1476,7 @@ fn option_question() -> UserQuestion {
                 description: None,
             },
         ],
+        free_text: false,
     }
 }
 
@@ -1965,6 +2176,9 @@ async fn async_request_user_input_receipts_and_keeps_the_turn_going() {
                 id: "name".into(),
                 prompt: "Your name?".into(),
                 options: Vec::new(),
+                // `request_user_input` always lets the human answer in their
+                // own words — options or not.
+                free_text: true,
             }],
         }]
     );

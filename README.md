@@ -351,7 +351,8 @@ The `/api` surface (JSON except for the SSE endpoint):
 | GET | `/api/sessions/{id}/events` | SSE: snapshot, then live events |
 | GET | `/api/sessions/{id}/history` | segmented history (head or older) |
 | GET | `/api/sessions/{id}/summary` | per-turn summary cache (desktop pet) |
-| POST | `/api/sessions/{id}/prompt` | queue a prompt |
+| POST | `/api/sessions/{id}/prompt` | queue a prompt; with `call_id`, answer the waiting question |
+
 | POST | `/api/sessions/{id}/btw` | fork into a persistent subagent |
 | GET | `/api/sessions/{id}/fork-candidates` | turn boundaries to fork at |
 | POST | `/api/sessions/{id}/fork` | fork at a turn boundary into a `fork-…` session |
@@ -374,6 +375,10 @@ The `/api` surface (JSON except for the SSE endpoint):
 | GET | `/api/sessions/{id}/refs/status` | per-link chip state + one-line detail, `gh`-backed, 60-second memory cache |
 | POST | `/api/sessions/{id}/refs/watch` | "check now": wake the live session's PR watcher for one ordinary poll (202 `woken` / `nothing` / `rate-limited`, 409 when there is no watcher) |
 | GET | `/api/refs/search?number=29` | ids of this workspace's sessions whose stored link IS PR/issue 29 (`…/pull/29` or `…/issues/29`); `supported: false` on JSONL — the sidebar filter's number union |
+
+Answering a waiting question posts `{"text", "call_id"}`. `request_user_input`
+options are suggestions — the human may always answer in their own words — while an
+ACP permission answer must be exactly one of the offered ids.
 
 ### Session links
 
