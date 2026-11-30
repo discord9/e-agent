@@ -43,6 +43,15 @@ pub struct UserQuestion {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<UserOption>,
+    /// Whether `options` are suggestions the human may answer past in their own
+    /// words. Decided by the question's PRODUCER, never inferred from the shape
+    /// of `options`: `request_user_input` accepts free text (options are hints),
+    /// while an ACP permission question rejects anything but an offered id
+    /// because a non-option answer is a protocol error there. `false` is the
+    /// strict, options-only question and serializes exactly as before (no
+    /// `free_text` key at all).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub free_text: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -164,42 +173,55 @@ struct ResolvedAnswer {
 ///
 /// * A free-text question (no options) accepts any non-empty answer and keeps
 ///   its trimmed text: there is no identity to protect, only layout to drop.
-/// * A question with options accepts exactly one of those option ids and
-///   yields the model-facing `Selected option: {id} ({label})`, so the model
-///   never has to remember the id → label mapping. The id is compared byte for
-///   byte — no trimming, case folding, or other normalisation: an id is an
-///   identity the asking tool sends back verbatim, so `" x "` and `"x"` are two
-///   different options and a trimmed match would answer the wrong one.
+/// * A question with options accepts one of those option ids and yields the
+///   model-facing `Selected option: {id} ({label})`, so the model never has to
+///   remember the id → label mapping. The id is compared byte for byte — no
+///   trimming, case folding, or other normalisation: an id is an identity the
+///   asking tool sends back verbatim, so `" x "` and `"x"` are two different
+///   options and a trimmed match would answer the wrong one.
+/// * Only a `free_text` question accepts a non-option answer past its options:
+///   its `options` are suggestions, so any other non-empty text is a text answer
+///   (`option: None`). Without the flag the list is exhaustive and the
+///   submission is rejected — an ACP permission question must never have an
+///   approval invented out of arbitrary text.
 fn resolve_answer(question: &UserQuestion, submitted: &str) -> Result<ResolvedAnswer, String> {
-    if question.options.is_empty() {
-        let answer = submitted.trim();
-        if answer.is_empty() {
-            return Err("answer must not be empty".into());
-        }
-        return Ok(ResolvedAnswer {
-            value: answer.to_owned(),
-            option: None,
-        });
-    }
-    let Some(option) = question
+    // An exact option id wins whatever the question allows: it is an identity
+    // the asking tool sent verbatim, so `free_text` only widens what a question
+    // accepts — it never turns a listed id into prose.
+    if let Some(option) = question
         .options
         .iter()
         .find(|option| option.id == submitted)
-    else {
-        let allowed: Vec<&str> = question
-            .options
-            .iter()
-            .map(|option| option.id.as_str())
-            .collect();
-        return Err(format!(
-            "answer {submitted:?} is not an option of this question; allowed ids: {}",
-            allowed.join(", ")
-        ));
-    };
-    Ok(ResolvedAnswer {
-        value: format!("Selected option: {} ({})", option.id, option.label),
-        option: Some(option.id.clone()),
-    })
+    {
+        return Ok(ResolvedAnswer {
+            value: format!("Selected option: {} ({})", option.id, option.label),
+            option: Some(option.id.clone()),
+        });
+    }
+    // Not a listed id: a free-text question (no options at all, or `free_text`
+    // ones offered as suggestions) keeps its trimmed text — there is no
+    // identity to protect, only layout to drop.
+    if question.options.is_empty() || question.free_text {
+        let answer = submitted.trim();
+        if !answer.is_empty() {
+            return Ok(ResolvedAnswer {
+                value: answer.to_owned(),
+                option: None,
+            });
+        }
+        if question.options.is_empty() {
+            return Err("answer must not be empty".into());
+        }
+    }
+    let allowed: Vec<&str> = question
+        .options
+        .iter()
+        .map(|option| option.id.as_str())
+        .collect();
+    Err(format!(
+        "answer {submitted:?} is not an option of this question; allowed ids: {}",
+        allowed.join(", ")
+    ))
 }
 
 const EVENT_CAPACITY: usize = 256;

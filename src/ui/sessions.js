@@ -2374,18 +2374,18 @@ async function submitWaitingAnswer(optionId) {
   const waiting = state.waitingInput;
   if (!waiting || !waiting.valid || !state.sessionId || state.waitingSubmit) return;
   const options = questionOptions(waiting.questions[0]);
-  const fixed = options.length > 0;
-  if (fixed) {
-    // 固定选项只能由选项按钮提交，且必须原样是本次提供的 id：绝不 trim、
-    // 也绝不把问题文本当选项 id（" x " 与 "x" 可能是两个不同的选项）。
-    if (typeof optionId !== "string" || !options.some((option) => option.id === optionId)) return;
-  } else if (optionId !== undefined) {
-    return;
-  }
-  const text = fixed ? optionId : els.promptInput.value.trim();
+  // 严格问题（free_text 为假，例如 ACP 权限请求）只能由选项按钮提交；可自由
+  // 作答的问题两条路都行：点选提交原样的 id，文本框提交 trim 后的文本。
+  const strict = options.length > 0 && !waiting.questions[0].free_text;
+  if (strict && typeof optionId !== "string") return;
+  const clicked = typeof optionId === "string";
+  // 点选必须是本次提供的 id 之一：绝不 trim、也绝不把问题文本当选项 id
+  //（" x " 与 "x" 可能是两个不同的选项）。
+  if (clicked && !options.some((option) => option.id === optionId)) return;
+  const text = clicked ? optionId : els.promptInput.value.trim();
   if (!text) return;
   const captured = {
-    callId: waiting.callId, text, optionId: fixed ? optionId : null, sid: state.sessionId,
+    callId: waiting.callId, text, optionId: clicked ? optionId : null, sid: state.sessionId,
     wid: state.workspace.id, epoch: sessionOpenEpoch,
   };
   state.waitingSubmit = captured;
@@ -2415,18 +2415,18 @@ async function submitWaitingAnswer(optionId) {
   } finally {
     if (!captured.accepted && state.waitingSubmit === captured) state.waitingSubmit = null;
     if (stillDisplayed()) {
-      if (!captured.accepted && fixed) {
-        // 固定选项提交失败后问题仍然有效：重新启用按钮，composer 继续
-        // 保持不可回答（固定选项只能走按钮，且 id 必须原样）。
+      if (!captured.accepted && options.length) {
+        // 提交失败后问题仍然有效：重新启用按钮（严格问题的 composer 继续
+        // 保持不可回答，选项只能走按钮且 id 必须原样）。
         for (const button of els.waitingInputQuestions.querySelectorAll("button")) {
           button.disabled = false;
           button.classList.remove("chosen");
         }
       }
-      els.promptInput.disabled = fixed || !!captured.accepted;
-      els.sendBtn.disabled = fixed || !!captured.accepted;
+      els.promptInput.disabled = strict || !!captured.accepted;
+      els.sendBtn.disabled = strict || !!captured.accepted;
       els.sendBtn.textContent = captured.accepted
-        ? "已回答" : fixed ? "请选择选项" : "回答";
+        ? "已回答" : strict ? "请选择选项" : "回答";
     }
   }
 }

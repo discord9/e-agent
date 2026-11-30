@@ -15,8 +15,10 @@ impl Tool for RequestUserInput {
                           until the user answers. With `async: true` the call returns immediately \
                           with a receipt so you can continue; the user's answer arrives later as a \
                           user message that quotes the original question. A question may carry \
-                          `options`: when present the user picks one and the answer is that \
-                          option's `id`; when absent the user types free text."
+                          `options`: they are SUGGESTIONS the user picks from as one click, and \
+                          an option answer is that option's `id`; the human may always answer in \
+                          their own words instead, and such an answer is its plain text. Without \
+                          `options` the user types free text."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -30,7 +32,7 @@ impl Tool for RequestUserInput {
                                 "prompt": {"type": "string"},
                                 "options": {
                                     "type": "array",
-                                    "description": "Fixed choices. When present the user picks one and the answer is that option's `id`; when absent the user types free text.",
+                                    "description": "Suggested choices, not a closed list: clicking one answers with that option's `id`, and the user may always answer in their own words instead. Absent means the user types free text.",
                                     "items": {
                                         "type": "object",
                                         "properties": {
@@ -124,6 +126,9 @@ pub(crate) fn parse_questions(arguments: &str) -> Result<ParsedQuestion, String>
             id: id.into(),
             prompt: prompt.into(),
             options,
+            // A human asked this question may answer in their own words even
+            // when options are offered: they are suggestions, not a closed list.
+            free_text: true,
         },
         is_async,
     })

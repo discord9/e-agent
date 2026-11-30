@@ -1727,6 +1727,82 @@ async function main(){
           "error=" + elsById["waitingInputError"].textContent);
       promptPostStatus = 202;
 
+      // 可自由作答的问题（request_user_input 声明 free_text）：选项按钮仍是
+      // 主路径，文本框同时可用——「不是选项也可以」。严格问题（上面那组）
+      // 的 composer 继续锁定，两者不能混为一谈。
+      const waitingSuggest = {status:"WaitingInput", call_id:"call-suggest",
+        questions:[{id:"region", prompt:"部署区域？", free_text:true, options:[
+          {id:"cn-east", label:"华东"}, {id:"cn-north", label:"华北"}]}]};
+      applyStatus(waitingSuggest);
+      const suggestButtons = elsById["waitingInputQuestions"].querySelectorAll("button");
+      chk("a free_text option question keeps its buttons and unlocks the composer",
+          suggestButtons.length === 2 && !pin.disabled && !elsById["sendBtn"].disabled
+          && elsById["sendBtn"].textContent === "回答"
+          && elsById["promptLabel"].textContent === "回答当前问题");
+      chk("a free_text option question invites a typed answer",
+          pin.placeholder === "或直接输入回答（不是选项也可以）",
+          "placeholder=" + pin.placeholder);
+      const beforeSuggest = posts().length;
+      suggestButtons[1]._listeners["click"][0]();
+      await flush();
+      chk("clicking an offered option still posts that exact id",
+          posts().length === beforeSuggest + 1
+          && posts()[beforeSuggest].body === JSON.stringify({text:"cn-north", call_id:"call-suggest"}),
+          "posts=" + JSON.stringify(posts().slice(beforeSuggest)));
+      applyStatus({status:"Busy"});
+      applyStatus(waitingSuggest);
+      pin.value = "  就用华南  ";
+      await sendPrompt(); await flush();
+      chk("a typed answer posts the text, never an option id",
+          posts().length === beforeSuggest + 2
+          && posts()[beforeSuggest + 1].body === JSON.stringify({text:"就用华南", call_id:"call-suggest"}),
+          "posts=" + JSON.stringify(posts().slice(beforeSuggest)));
+      applyStatus({status:"Idle"});
+
+      // 异步卡片（pending_questions）与阻塞面板同一规则：free_text 的选项问题
+      // 保留按钮为主路径，同时多一个文本框；严格问题（ACP）只有选项按钮。
+      const pqList = elsById["pendingQuestionsList"];
+      const pqCards = () => pqList.querySelectorAll(".pending-question-card");
+      const pqField = (i) => pqCards()[i].querySelector(".pending-question-input");
+      const pqSend = (i) => pqCards()[i].querySelector(".pending-question-submit");
+      const asyncFrame = (callId, question) => ({status:"Idle",
+        pending_questions:[{call_id: callId, questions:[question]}]});
+      const asyncSuggest = {id:"region", prompt:"异步部署区域？", free_text:true,
+        options:[{id:"cn-east", label:"华东"}, {id:"cn-north", label:"华北"}]};
+      applyStatus(asyncFrame("async-suggest", asyncSuggest));
+      chk("async free_text card keeps its option buttons and adds a text box",
+          pqCards().length === 1
+          && pqCards()[0].querySelectorAll(".pending-question-option").length === 2
+          && !!pqField(0) && !!pqSend(0) && !pqField(0).disabled
+          && pqSend(0).textContent === "回答"
+          && pqField(0).placeholder === "或直接输入回答（不是选项也可以）",
+          "input=" + !!pqField(0) + " placeholder=" + (pqField(0) && pqField(0).placeholder));
+      const beforeAsync = posts().length;
+      for (const fn of pqCards()[0].querySelectorAll(".pending-question-option")[1]._listeners.click || []) fn();
+      await flush();
+      chk("async free_text card still submits a clicked option id",
+          posts().length === beforeAsync + 1
+          && posts()[beforeAsync].body === JSON.stringify({text:"cn-north", call_id:"async-suggest"}),
+          "posts=" + JSON.stringify(posts().slice(beforeAsync)));
+      applyStatus(asyncFrame("async-suggest-2", asyncSuggest));
+      pqField(0).value = "  就用华南  ";
+      for (const fn of pqSend(0)._listeners.click || []) fn();
+      await flush();
+      chk("async free_text card posts the typed answer as trimmed text",
+          posts().length === beforeAsync + 2
+          && posts()[beforeAsync + 1].body === JSON.stringify({text:"就用华南", call_id:"async-suggest-2"})
+          && pqCards()[0].classList.contains("submitted")
+          && pqCards()[0].querySelector(".pending-question-status").textContent === "已提交",
+          "posts=" + JSON.stringify(posts().slice(beforeAsync)));
+      applyStatus(asyncFrame("async-strict", {id:"permission", prompt:"允许执行？",
+        options:[{id:"allow-once", label:"允许一次"}, {id:"deny", label:"拒绝"}]}));
+      chk("async strict option card stays options-only",
+          pqCards().length === 1
+          && pqCards()[0].querySelectorAll(".pending-question-option").length === 2
+          && pqField(0) === null && pqSend(0) === null,
+          "input=" + !!pqField(0) + " submit=" + !!pqSend(0));
+      applyStatus({status:"Idle"});
+
       sessionsData = [{id:"s1",status:"WaitingInput",entry_count:1,active:true,busy:false}];
       state.lastList = sessionsData; state.workspaceLists[state.workspace.id] = sessionsData;
       renderSidebarTree(true);

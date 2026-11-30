@@ -987,6 +987,10 @@ impl Shared {
                 id: PERMISSION_QUESTION.to_owned(),
                 prompt: permission_prompt(tool_call),
                 options: options.clone(),
+                // A permission question is NOT a suggestion list: ACP expects
+                // one of the offered decisions back, so anything else must stay
+                // rejected instead of becoming prose we would have to reinterpret.
+                free_text: false,
             }],
         };
         // Claim the slot BEFORE asking, and only when it is free: a request

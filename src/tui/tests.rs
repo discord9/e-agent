@@ -37,6 +37,7 @@ async fn main_waiting_submission_is_call_id_bound_and_preserves_conflicts() {
             id: "q".into(),
             prompt: "?".into(),
             options: Vec::new(),
+            free_text: false,
         }],
     };
     emitter.set_status(SessionStatus::WaitingInput(request));
@@ -84,6 +85,7 @@ async fn main_waiting_submission_routes_matching_answer_through_key_handler() {
                 id: "q".into(),
                 prompt: "?".into(),
                 options: Vec::new(),
+                free_text: false,
             }],
         },
     ));
@@ -338,6 +340,7 @@ fn option_request() -> crate::runner::UserInputRequest {
                     description: Some("仅此一次".into()),
                 },
             ],
+            free_text: false,
         }],
     }
 }
@@ -378,6 +381,7 @@ async fn attached_waiting_submission_routes_and_restores_unicode_cursor_on_confl
                 id: "q".into(),
                 prompt: "?".into(),
                 options: Vec::new(),
+                free_text: false,
             }],
         },
     ));
