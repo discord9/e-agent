@@ -516,9 +516,11 @@ display values, so each is stated once. A count that could not be read is never
 stated at all — "not read" is not `0`, so a failing read cannot report a pull
 request as clean. The add-time baseline of a link is that same FIRST page, never
 the chip's total across pages: the two answer different questions and comparing
-them would invent a change. `👁` answers with the current count instead of
-waiting out that half hour, but never states the same value twice — not even
-after the period has run out, so pressing it cannot repeat itself.
+them would invent a change. `👁` answers with a value this link has never
+stated — `当前无未解决评论` included — instead of waiting out that half hour,
+and never states a value it already has, not even after the period has run out:
+a press answers, it does not repeat, so an unreadable read in between cannot
+make an already stated count look new.
 
 The message is delivered through the existing durable `Notice` projection, so
 the transcript renders a dim notice rather than a user bubble, while the model

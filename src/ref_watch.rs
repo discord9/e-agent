@@ -1627,33 +1627,39 @@ fn transitions(
     let after = unresolved_value(now);
     if let Some(count) = after {
         let changed = before != after;
-        // "已清零" claims a count was CLEARED, so it needs a count that was
-        // read as a positive number before. An unknown count that reads zero is
-        // simply the first count — the neutral wording, no claim about a past.
-        let cleared = matches!(before, Some((known, _)) if known > 0);
-        let due = if reminder.tick.woken {
-            // A press answers a value this link has not stated yet.
+        // Whether this poll says anything, which depends on WHO asked:
+        //
+        // - A timer tick reports a change, or a value that has now been true for
+        //   a whole reminder period.
+        // - A `👁` press reports a value this link has never ANNOUNCED — not one
+        //   it merely has not just seen. An unreadable page in between sets the
+        //   last observation to `unknown` without stating anything, so the press
+        //   must not treat the count it already stated as news again; and a
+        //   value never stated is answered even though the period has not run
+        //   out. Zero is a value like any other: `当前无未解决评论` is an answer.
+        let send = if reminder.tick.woken {
             *reminder.announced != Some(count)
         } else {
-            // A timer tick repeats the value on its own period.
-            reminder.last.is_some_and(|at| {
-                reminder.tick.now.saturating_duration_since(at) >= UNRESOLVED_REMINDER
-            })
+            changed
+                || (count.0 > 0
+                    && reminder.last.is_some_and(|at| {
+                        reminder.tick.now.saturating_duration_since(at) >= UNRESOLVED_REMINDER
+                    }))
         };
-        let said = if count.0 > 0 {
-            (changed || due).then(|| {
+        // The WORDING is about what was measured, never about which tick asked:
+        // "已清零" needs a count that was read as a positive number before, so
+        // an unknown count that reads zero is simply the first count — stated
+        // neutrally, with no claim about a past.
+        let said = send.then(|| {
+            if count.0 > 0 {
                 let floor = if count.1 { "+" } else { "" };
                 format!("{} 有 {}{floor} 条未解决评论", label(link), count.0)
-            })
-        } else {
-            changed.then(|| {
-                if cleared {
-                    format!("{} 未解决评论已清零", label(link))
-                } else {
-                    format!("{} 当前无未解决评论", label(link))
-                }
-            })
-        };
+            } else if matches!(before, Some((known, _)) if known > 0) {
+                format!("{} 未解决评论已清零", label(link))
+            } else {
+                format!("{} 当前无未解决评论", label(link))
+            }
+        });
         if let Some(line) = said {
             lines.push(line);
             *reminder.last = Some(reminder.tick.now);
@@ -3328,6 +3334,173 @@ mod tests {
                 )
                 .await,
             None
+        );
+    }
+
+    /// `👁` answers a VALUE, not an observation: a count it has already stated
+    /// stays stated even when an unreadable page in between made the last
+    /// observation "unknown".
+    #[tokio::test]
+    async fn a_press_does_not_restate_a_count_it_already_announced() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let start = Instant::now();
+        // Baseline zero, then a change to three that IS announced.
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, start, at(0))
+                .await,
+            None
+        );
+        fake.threads(None, 3, false);
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 5),
+                at(300),
+            )
+            .await
+            .expect("0 → 3 is one turn");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
+            1,
+            "{message}"
+        );
+
+        // A successful poll whose thread page is UNREADABLE commits "unknown"
+        // and announces nothing...
+        fake.set(
+            "graphql",
+            "graphql-v1",
+            json!({"data": {"repository": {"pullRequest": {
+                "reviewDecision": null,
+                "reviewThreads": null,
+            }}}}),
+        );
+        assert_eq!(
+            watcher
+                .poll(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 10),
+                    at(600)
+                )
+                .await,
+            None
+        );
+
+        // ...so the press reads three again. That value is already on the
+        // record: a press adds what this link has not stated, and this is not
+        // it. (An unread page does not make a stated count new.)
+        fake.threads(None, 3, false);
+        let press = watcher
+            .poll_woken(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 11),
+                at(660),
+            )
+            .await;
+        assert_eq!(
+            press, None,
+            "3 was already announced; an unreadable read in between does not \
+             make it news again"
+        );
+    }
+
+    /// ...and the other side of the same rule: a ZERO that was never stated is
+    /// an answer a press owes, because "nothing is open" is a value.
+    #[tokio::test]
+    async fn a_press_answers_a_zero_it_never_stated() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let start = Instant::now();
+        // The baseline read zero and said nothing: a silent baseline is not an
+        // announcement.
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, start, at(0))
+                .await,
+            None
+        );
+        let message = watcher
+            .poll_woken(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 5),
+                at(300),
+            )
+            .await
+            .expect("a press states the zero nobody has stated");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 当前无未解决评论"),
+            1,
+            "{message}"
+        );
+        assert!(
+            !message.contains("已清零"),
+            "nothing was ever cleared: {message}"
+        );
+
+        // Stated once, it is not repeated by another press.
+        assert_eq!(
+            watcher
+                .poll_woken(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 6),
+                    at(360)
+                )
+                .await,
+            None,
+            "the zero is on the record now"
+        );
+    }
+
+    /// An add whose thread read FAILED baselines no count at all, so its first
+    /// readable one is stated — neutrally, because nobody measured a clearing
+    /// and "not read" is not "clean".
+    #[tokio::test]
+    async fn an_add_without_a_thread_count_states_its_first_zero_neutrally() {
+        use crate::link_status::{OPEN, seed_baseline_for_test, status_for_test};
+
+        let added = crate::link_status::target("pr", "https://github.com/acme/widget/pull/83")
+            .expect("a GitHub PR target");
+        let fake = FakeGh::default();
+        seed_pr(&fake, "acme/widget", 83, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("unresolved-83");
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+        // No `.with_unresolved_page(...)`: the add-time thread read failed, so
+        // the baseline carries no count (and never a zero it did not read).
+        seed_baseline_for_test(
+            "unresolved-83",
+            "pr",
+            &added.url,
+            status_for_test(OPEN, None, Vec::new(), None),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&added), &*fetch, Instant::now(), at(1))
+            .await
+            .expect("the first readable count is stated");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#83 当前无未解决评论"),
+            1,
+            "{message}"
+        );
+        assert!(
+            !message.contains("已清零"),
+            "an unread count is not a cleared one: {message}"
         );
     }
 
