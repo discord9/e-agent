@@ -761,9 +761,12 @@ pub struct SessionMeta {
 /// GitHub pull request or issue, the full label for any other link — a bare
 /// number there would name nothing). `state` is the chip's state token and
 /// comes ONLY from the in-memory status cache: the list endpoint never asks
-/// `gh`, or a 2 s sidebar poll would become a GitHub fan-out. A link nobody
-/// has observed recently has no `state` at all; the sidebar still draws a dot
-/// (the muted `unknown` ring) so numbers never run together.
+/// `gh`, or a 2 s sidebar poll would become a GitHub fan-out. It is the LAST
+/// KNOWN observation, not a fresh one — a link checked minutes ago keeps the
+/// colour it was last seen to have — and `state_age_secs` is how old that
+/// observation is, which the sidebar prints in the tooltip. A link nobody has
+/// observed has no `state` at all; the sidebar still draws a dot (the muted
+/// `unknown` ring) so numbers never run together.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct SessionRefRow {
     pub url: String,
@@ -772,6 +775,11 @@ pub struct SessionRefRow {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// Seconds since `state` was observed. Never `None` while `state` is
+    /// `Some`: the age is what tells the reader the colour is the last known
+    /// state and not a live one (`· 3 分钟前`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_age_secs: Option<u64>,
 }
 
 async fn session_meta(id: &str, session: &LiveSession, root: &std::path::Path) -> SessionMeta {
@@ -1465,8 +1473,13 @@ fn session_ref_short(link: &crate::session_store::SessionRef) -> String {
 /// so the row is never truncated. `links` is the ONE workspace-wide batched
 /// read ([`SessionStore::all_refs`]): every `state` token comes from the
 /// in-memory chip cache only — nothing here asks `gh`, so a list poll can never
-/// become a GitHub fan-out. A link with no fresh cached observation has no
-/// `state`, and the sidebar paints the muted ring instead of inventing one.
+/// become a GitHub fan-out. The token is the LAST KNOWN observation, not a
+/// fresh one: the sidebar keeps the colour a link was last seen to have
+/// instead of dropping it once the 60 s chip window closes, and
+/// `state_age_secs` carries how old that observation is so the reader is
+/// never told a stale colour is a live one. A link with no observation at all
+/// has no `state`, and the sidebar paints the muted ring instead of inventing
+/// one.
 fn apply_session_refs(
     merged: &mut [SessionMeta],
     links: HashMap<String, Vec<crate::session_store::SessionRef>>,
@@ -1477,12 +1490,18 @@ fn apply_session_refs(
         };
         meta.refs = rows
             .iter()
-            .map(|link| SessionRefRow {
-                url: link.url.clone(),
-                label: link.label.clone(),
-                short: session_ref_short(link),
-                kind: link.kind.clone(),
-                state: crate::link_status::cached_state(&link.kind, &link.url).map(str::to_owned),
+            .map(|link| {
+                let known = crate::link_status::last_known_state(&link.kind, &link.url);
+                SessionRefRow {
+                    url: link.url.clone(),
+                    label: link.label.clone(),
+                    short: session_ref_short(link),
+                    kind: link.kind.clone(),
+                    state: known.map(|(state, _)| state.to_owned()),
+                    // Never an age without a state: both come from the same
+                    // observation (and a `None` state is the empty ring).
+                    state_age_secs: known.map(|(_, age_secs)| age_secs),
+                }
             })
             .collect();
     }
@@ -10723,6 +10742,10 @@ model = "deepseek-chat"
             refs[0]["state"], "ready",
             "the cached observation is the dot"
         );
+        assert!(
+            refs[0]["state_age_secs"].as_u64().is_some(),
+            "the age of that observation goes out with it: {two}"
+        );
         assert_eq!(refs[1]["short"], "#20", "stored order is kept");
         assert_eq!(refs[1]["kind"], "issue");
         assert!(
@@ -10791,6 +10814,119 @@ model = "deepseek-chat"
                 connect_scan: 0,
             },
             "the next poll is still ONE read for all three sessions and no connect"
+        );
+    }
+
+    /// The sidebar regression: a link keeps the colour it was last seen to
+    /// have. The list endpoint used to read the chip's fresh-only cache, so
+    /// every dot in the sidebar went grey 60 s after the session was opened —
+    /// while the chip on top kept its colour (it holds its own response) — and
+    /// the row came back with NO `state` at all even though nothing had
+    /// actually happened to the link. An observation past `CACHE_TTL` must
+    /// still reach the list, WITH its age, and a link nobody observed must
+    /// still answer no state at all.
+    #[tokio::test]
+    async fn list_sessions_keeps_an_expired_state_with_its_age() {
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let backend = crate::config::SessionBackend::Sqlite { path: None };
+        let state = rooted_state(
+            crate::session_factory::SessionFactory::test_factory_with_backend(
+                root.clone(),
+                backend.clone(),
+            ),
+        );
+        let store = SessionStore::connect_meta(&backend, &root).await.unwrap();
+        store
+            .create_meta(
+                &root,
+                "ttl-refs",
+                Some("test-model"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let observed = "https://github.com/ttl-refs-test/widget/pull/61";
+        let never_observed = "https://github.com/ttl-refs-test/widget/pull/62";
+        store
+            .add_ref(&root, "ttl-refs", "pr", observed)
+            .await
+            .unwrap();
+        store
+            .add_ref(&root, "ttl-refs", "pr", never_observed)
+            .await
+            .unwrap();
+        // 185 s ago: three chip windows past, and exactly the shape the
+        // sidebar used to drop ("· 3 分钟前" once the frontend reads the age).
+        let stored_at = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(185))
+            .expect("this machine has been up for more than 185 s");
+        crate::link_status::seed_at_for_test("pr", observed, stored_at, cached_ready_status());
+        assert_eq!(
+            crate::link_status::cached_state("pr", observed),
+            None,
+            "the chip path has expired: this is what made the sidebar go grey"
+        );
+
+        let app = router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let rows = serde_json::from_slice::<Vec<serde_json::Value>>(&body).unwrap();
+        let refs = rows
+            .iter()
+            .find(|row| row.get("id").and_then(|v| v.as_str()) == Some("ttl-refs"))
+            .and_then(|row| row.get("refs"))
+            .and_then(|value| value.as_array())
+            .cloned()
+            .unwrap_or_else(|| panic!("ttl-refs is listed with its two refs: {body:?}"));
+
+        assert_eq!(refs.len(), 2, "both links are listed: {refs:?}");
+        let old = refs
+            .iter()
+            .find(|row| row.get("url").and_then(|v| v.as_str()) == Some(observed))
+            .expect("the observed link is listed");
+        assert_eq!(
+            old["state"], "ready",
+            "an expired observation still paints the dot: {old}"
+        );
+        let age = old["state_age_secs"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("the age travels with the state: {old}"));
+        assert!(
+            age >= 60,
+            "the reader is told the state is older than the chip window: {age}"
+        );
+        assert!(age < 300, "the age is a real age, not a sentinel: {age}");
+
+        let cold = refs
+            .iter()
+            .find(|row| row.get("url").and_then(|v| v.as_str()) == Some(never_observed))
+            .expect("the never-observed link is listed");
+        assert!(
+            cold.get("state").is_none(),
+            "a link nobody observed has no state (the empty grey ring): {cold}"
+        );
+        assert!(
+            cold.get("state_age_secs").is_none(),
+            "and therefore no age either: {cold}"
         );
     }
 

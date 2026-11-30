@@ -3518,7 +3518,10 @@ function sidebarTreeSig() {
         // 文本**——记忆里的状态文案也参与渲染，只比 state 会漏掉它。
         Array.isArray(s.refs) ? s.refs.map((r) => [
           r && (r.url || ""), r && (r.kind || ""), r && (r.short || r.label || ""),
-          r && (r.state || ""), sidebarRefTip(ws.id, r),
+          r && (r.state || ""),
+          // 观测年龄的分钟桶：跨分钟重绘（tooltip 的「N 分钟前」跟着变），
+          // 同一分钟内不抖（2 秒轮询不重建 DOM）。
+          sidebarRefAgeBucket(r), sidebarRefTip(ws.id, r),
         ]) : [],
       ])));
   }
@@ -4007,7 +4010,10 @@ function sidebarRefEntries(refs) {
    点用 `ref.state` 画，tooltip 不能讲另一个答案：memo 没有 TTL，陈旧的一次
    `READY` 配着空心灰环是两处互相矛盾的真相。没有新鲜状态、或记忆是另一次
    观测，就只剩编号。buildSidebarRefs 与 sidebarTreeSig 共用这一个函数，所以
-   签名里放得进最终文本本身。 */
+   签名里放得进最终文本本身。
+   `state` 是「最后一次观测」：`state_age_secs` 超过一分钟就把年龄写出来
+   （`· 3 分钟前`），读者才知道这颗点不是刚查到的。60 秒以内不写——列表每 2
+   秒轮询一次，每次多一个字只是噪音。 */
 function sidebarRefTip(wsId, ref) {
   const number = sidebarRefNumber(ref);
   if (!number) return "";
@@ -4018,7 +4024,19 @@ function sidebarRefTip(wsId, ref) {
   let tip = "#" + number + (word ? " " + word : "");
   const unresolved = chatRefUnresolvedText(known);
   if (unresolved) tip += " · 未解决评论 " + unresolved;
+  // 颜色不因过期而降级，年龄只写进 tooltip（见 sidebarRefAgeBucket）。
+  const age = Number(ref.state_age_secs);
+  if (ref.state && Number.isFinite(age) && age > 60) {
+    tip += " · " + Math.floor(age / 60) + " 分钟前";
+  }
   return tip;
+}
+
+/* `state_age_secs` 的「分钟桶」：签名里用它，所以跨分钟会重绘、同一分钟内
+   不抖（2 秒轮询不重建 DOM）。缺字段（旧 server / 从未观测）返回空串。 */
+function sidebarRefAgeBucket(ref) {
+  const age = Number(ref && ref.state_age_secs);
+  return Number.isFinite(age) ? Math.floor(age / 60) : "";
 }
 
 /* 侧边栏行的 PR/issue 行：每个链接 = 状态点 + 编号，点紧贴编号，条目之间没有
