@@ -3513,8 +3513,13 @@ function sidebarTreeSig() {
         s.id, s.title || "", s.label || "", s.status, s.busy ? 1 : 0, s.active === false ? 0 : 1,
         s.entry_count ?? null, s.parent_session_id || "", s.pinned === true ? 1 : 0,
         s.archived === true ? 1 : 0, s.model || "",
-        // PR/issue 行：编号或状态变了就重绘（否则挂上链接后侧边栏不更新）。
-        Array.isArray(s.refs) ? s.refs.map((r) => [r && (r.short || r.label || ""), r && (r.state || "")]) : [],
+        // PR/issue 行：url 是链接的身份（仓库 A 的 #47 换成仓库 B 的 #47 必须
+        // 重绘，编号相同不等于同一条），kind 决定画不画，最后放**最终 tooltip
+        // 文本**——记忆里的状态文案也参与渲染，只比 state 会漏掉它。
+        Array.isArray(s.refs) ? s.refs.map((r) => [
+          r && (r.url || ""), r && (r.kind || ""), r && (r.short || r.label || ""),
+          r && (r.state || ""), sidebarRefTip(ws.id, r),
+        ]) : [],
       ])));
   }
   return state.sessionId + "|" + JSON.stringify(readPinOrder()) + "|" + parts.join("|")
@@ -3970,19 +3975,50 @@ function sidebarRefPrefixLen(prev, next) {
   return i;
 }
 
+/* `short` 只有在整串就是编号时才是编号：`#47` / `47` → `47`。没有 GitHub
+   target 的 PR（GitLab 等）投影不出数字，服务端给的 `short` 是完整 label
+   （`gitlab.example.com/acme/widget#14`）——把尾巴上的 `14` 当编号画成 `●14`
+   就是在说一个不存在的对象，所以这一条跳过，不是「退化成数字」。 */
+const SIDEBAR_REF_NUMBER = /^#?(\d+)$/;
+
+/* 一条链接的编号；不是编号就返回空串。 */
+function sidebarRefNumber(ref) {
+  const match = SIDEBAR_REF_NUMBER.exec(String((ref && ref.short) || "").trim());
+  return match ? match[1] : "";
+}
+
 /* 侧边栏行里要不要画的编号：只收 GitHub PR/issue（普通 URL 链接不进这一行），
-   数字从 `short` 去掉前导 `#`；完全相同的编号只出现一次。 */
+   且 `short` 必须整串是编号；完全相同的编号只出现一次。 */
 function sidebarRefEntries(refs) {
   const out = [];
   for (const ref of Array.isArray(refs) ? refs : []) {
     if (!ref || typeof ref !== "object") continue;
     if (ref.kind !== "pr" && ref.kind !== "issue") continue;
-    const number = String(ref.short || "").replace(/^#/, "").trim();
+    const number = sidebarRefNumber(ref);
     // URL 才是链接的身份：不同仓库的 #47 是两条链接，不能按编号去重（那会藏掉一条）。
     if (!number || out.some((entry) => entry.ref.url === ref.url)) continue;
     out.push({ ref, number });
   }
   return out;
+}
+
+/* 一条链接的 tooltip：完整编号，加上——只有当服务端这次给的 `state` 与
+   memo 里那次观测的 `state` 一致时——胶囊那套状态文案和「未解决评论 N」。
+   点用 `ref.state` 画，tooltip 不能讲另一个答案：memo 没有 TTL，陈旧的一次
+   `READY` 配着空心灰环是两处互相矛盾的真相。没有新鲜状态、或记忆是另一次
+   观测，就只剩编号。buildSidebarRefs 与 sidebarTreeSig 共用这一个函数，所以
+   签名里放得进最终文本本身。 */
+function sidebarRefTip(wsId, ref) {
+  const number = sidebarRefNumber(ref);
+  if (!number) return "";
+  const memo = ref.state ? memoChatRefStatus(wsId, ref.url) : undefined;
+  const known = memo && memo.state === ref.state ? memo : undefined;
+  const knownLine = known && (known.state_line || known.detail);
+  const word = knownLine ? String(knownLine).split(" · ")[0].trim() : "";
+  let tip = "#" + number + (word ? " " + word : "");
+  const unresolved = chatRefUnresolvedText(known);
+  if (unresolved) tip += " · 未解决评论 " + unresolved;
+  return tip;
 }
 
 /* 侧边栏行的 PR/issue 行：每个链接 = 状态点 + 编号，点紧贴编号，条目之间没有
@@ -4008,14 +4044,9 @@ function buildSidebarRefs(s, wsId) {
     const dot = el("span", "tree-ref-dot chat-ref-dot " + (ref.state || "unknown"));
     dot.setAttribute("aria-hidden", "true");
     item.append(dot, el("span", "tree-ref-n", drawn));
-    // tooltip 永远是完整编号：胶囊已经有的那套状态文案（status_line 的第一段
-    // 是状态词）加上同一个「未解决评论 N」。没有观测就只剩编号。
-    const known = memoChatRefStatus(wsId, ref.url);
-    const known_line = known && (known.state_line || known.detail);
-    const word = known_line ? String(known_line).split(" · ")[0].trim() : "";
-    let tip = "#" + number + (word ? " " + word : "");
-    const unresolved = chatRefUnresolvedText(known);
-    if (unresolved) tip += " · 未解决评论 " + unresolved;
+    // tooltip：完整编号 + 与本次 `state` 一致的那次观测的状态文案（见
+    // sidebarRefTip —— 陈旧记忆不会配着灰环冒充 READY）。
+    const tip = sidebarRefTip(wsId, ref);
     item.title = tip;
     tips.push(tip);
     line.append(item);
@@ -4046,7 +4077,8 @@ function buildTreeRoot(s, kids, wsId) {
   const dot = el("span", "busy-dot-wrap");
   const runningKidCount = renderSessionBusyDot(dot, s, kids, wsId);
   const hasRunningKids = runningKidCount > 0;
-  // 有标题：两行（title 行 + 完整 id 行）；无标题：一行完整 id。
+  // 有标题：两行（title 行 + 完整 id 行）；无标题：只有完整 id——title 是可空的
+  // 手工字段，不是「有/没有链接行」的标志（链接行见下，与 title 无关）。
   // 单行 ellipsis 截断的长 id 无法区分会话，双行让 title/id 都可见。
   const hasTitle = !!s.title;
   const titleEl = el("span", "tree-id" + (hasTitle ? " has-title" : ""),
@@ -4103,13 +4135,12 @@ function buildTreeRoot(s, kids, wsId) {
     activity.title = String(summary.full || activityShort);   // 完整 30 字摘要留给 hover
     main.append(activity);
   }
-  // PR/issue 行：只给「已经有标题」的行加（hasTitle === !!s.title）。
-  // 无标题行只有一行 id——再添一行就把它变成两行，等于给会话换了排版；
-  // subagent 子行由 renderSubagentRows 渲染，保持既有紧凑外观，不加。
-  if (hasTitle) {
-    const refsLine = buildSidebarRefs(s, wsId);
-    if (refsLine) main.append(refsLine);
-  }
+  // PR/issue 行：主行无条件带上，有链接才 append。title 是可为空的手工字段，
+  // 不是「这是主会话」的标志——无标题行的 id 行照旧，链接行接在它下面
+  // （有链接就多一行，这是数据，不是排版）。subagent 子行由
+  // renderSubagentRows 渲染，保持既有紧凑外观，不加。
+  const refsLine = buildSidebarRefs(s, wsId);
+  if (refsLine) main.append(refsLine);
   row.append(toggle, dot, main);
   if (statusBadge) row.append(statusBadge);
   row.append(pin, archive);

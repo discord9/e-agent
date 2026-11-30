@@ -416,7 +416,15 @@ fn canonical_refs(stored: &[StoredRef]) -> Vec<StoredRef> {
 /// Rewrite stored links as their canonical object URL, once. A database that
 /// already says what it means is only READ: the repair takes the write lock
 /// (and rewrites the table in ONE transaction) only when a row needs it.
+///
+/// The first `stored_refs` is a scan of the WHOLE `session_refs` table — it
+/// has no workspace predicate, because a canonical form is a property of the
+/// URL, not of the workspace — so every `connect` pays it. That is why the
+/// session LIST request reads through the server's one already-opened store
+/// (`crate::server`'s `list_store`) instead of connecting per read phase.
 async fn normalize_session_ref_urls(conn: &mut turso::Connection) -> Result<(), String> {
+    #[cfg(test)]
+    crate::session_store::note_connect_ref_scan();
     let stored = stored_refs(conn).await?;
     if canonical_refs(&stored) == stored {
         return Ok(());

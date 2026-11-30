@@ -156,6 +156,8 @@ pub async fn run(factory: SessionFactory, host: &str, port: u16) -> anyhow::Resu
         meta_store: SessionStore::Jsonl,
         summaries: Arc::new(Mutex::new(HashMap::new())),
         summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+        #[cfg(feature = "sqlite")]
+        list_read_store: tokio::sync::OnceCell::new(),
         shutdown: watch::channel(()).0,
     });
     eprintln!(
@@ -245,7 +247,8 @@ pub struct AppState {
     pub registry: Arc<SessionRegistry>,
     pub token: String,
     /// Test-only compatibility field for direct router unit fixtures. Production
-    /// handlers always obtain the configured backend through `meta_store()`.
+    /// handlers always obtain the configured backend through `meta_store()` (and
+    /// the list request's read phases through `list_store()`).
     #[cfg(test)]
     pub meta_store: SessionStore,
     /// session_id -> (总结文本, 生成时间戳): written at the end of every
@@ -256,6 +259,16 @@ pub struct AppState {
     /// session_id -> in-flight on-demand generation (desktop pet click on a
     /// cold cache): prevents duplicate generation calls.
     pub summary_pending: Arc<SummaryPending>,
+    /// The store `GET /api/sessions` reads through, opened on the first list
+    /// poll and reused for the rest of the server's life. SQLite's `connect`
+    /// is not a cheap handle — it runs the DDL/migrations and folds every
+    /// stored link URL of the WHOLE database (no workspace predicate) onto its
+    /// canonical form — so the 2 s sidebar poll must not pay it for each of its
+    /// three read phases (historical list, subagent labels, links). ONLY the
+    /// list request's read phase uses this; every other handler keeps
+    /// [`meta_store`]'s per-request connect.
+    #[cfg(feature = "sqlite")]
+    pub list_read_store: tokio::sync::OnceCell<SessionStore>,
     /// 服务器 shutdown 信号（方案 B）：Ctrl-C 时 `send(())`，SSE 流
     /// (`forward_events`) 收到后立即自关闭，连接随之关闭，graceful drain
     /// 毫秒级完成——`SHUTDOWN_DRAIN_TIMEOUT` 硬截止线因此只是兜底。
@@ -263,10 +276,40 @@ pub struct AppState {
     pub shutdown: watch::Sender<()>,
 }
 
+/// The store the configured backend is reached through, opened fresh for every
+/// call that asks for it. Callers that must not pay that open per read (the
+/// session LIST's read phases) go through [`list_store`] instead.
 async fn meta_store(state: &AppState) -> anyhow::Result<SessionStore> {
     match state.factory.backend() {
         crate::config::SessionBackend::Jsonl => Ok(SessionStore::Jsonl),
         _ => SessionStore::connect_meta(state.factory.backend(), state.factory.root()).await,
+    }
+}
+
+/// The store a session LIST request reads through: the server's ONE lazily
+/// opened, workspace-bound store for backends whose `connect` is expensive.
+///
+/// SQLite's `connect` runs the DDL/migrations and folds every stored link URL
+/// of the WHOLE database (no workspace predicate) onto its canonical form, so
+/// a 2 s sidebar poll that connected per read phase (historical list, subagent
+/// labels, links) put a whole-database `session_refs` scan on the hot path.
+/// The list request opens it once and reuses it.
+///
+/// JSONL is a stateless marker and Greptime keeps its per-request ephemeral
+/// client (a shared one reintroduces the head-of-line queue `list_sessions`
+/// deliberately avoids), so both answer exactly what `meta_store` answers.
+async fn list_store(state: &AppState) -> anyhow::Result<SessionStore> {
+    match state.factory.backend() {
+        crate::config::SessionBackend::Jsonl => Ok(SessionStore::Jsonl),
+        #[cfg(feature = "sqlite")]
+        crate::config::SessionBackend::Sqlite { .. } => Ok(state
+            .list_read_store
+            .get_or_try_init(|| async {
+                SessionStore::connect_meta(state.factory.backend(), state.factory.root()).await
+            })
+            .await?
+            .clone()),
+        _ => meta_store(state).await,
     }
 }
 
@@ -1192,24 +1235,6 @@ fn take_list_meta_backend_calls() -> usize {
     LIST_META_BACKEND_CALLS.with(std::cell::Cell::take)
 }
 
-// Test-only tripwire: counts whole-workspace link reads on the CURRENT test
-// thread, so the batched-read test can prove ONE read served every row (a
-// per-session query would bump it once per session).
-#[cfg(test)]
-thread_local! {
-    static LIST_REFS_BACKEND_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-fn count_list_refs_backend_call() {
-    LIST_REFS_BACKEND_CALLS.with(|calls| calls.set(calls.get() + 1));
-}
-
-#[cfg(test)]
-fn take_list_refs_backend_calls() -> usize {
-    LIST_REFS_BACKEND_CALLS.with(std::cell::Cell::take)
-}
-
 /// Whether the request should emit a structured warning. Pure so the
 /// threshold/degraded predicate is unit-testable.
 const LIST_SESSIONS_OVERSIZED_BYTES: u128 = 131_072;
@@ -1556,13 +1581,13 @@ async fn list_sessions(
                         "ephemeral Greptime sessions read connection unavailable"
                     ))
                 } else {
-                    let store = meta_store(&state).await?;
+                    let store = list_store(&state).await?;
                     store.list_meta_with_diagnostics(root, sidebar_filter).await
                 }
             }
             #[cfg(not(feature = "greptime"))]
             {
-                let store = meta_store(&state).await?;
+                let store = list_store(&state).await?;
                 store.list_meta_with_diagnostics(root, sidebar_filter).await
             }
         },
@@ -1602,7 +1627,7 @@ async fn list_sessions(
             ))
         } else {
             async {
-                let store = meta_store(&state).await?;
+                let store = list_store(&state).await?;
                 store.all_subagent_labels(root).await
             }
             .await
@@ -1610,7 +1635,7 @@ async fn list_sessions(
         #[cfg(not(feature = "greptime"))]
         {
             async {
-                let store = meta_store(&state).await?;
+                let store = list_store(&state).await?;
                 store.all_subagent_labels(root).await
             }
             .await
@@ -1622,7 +1647,7 @@ async fn list_sessions(
             for meta in &merged {
                 if meta.parent_session_id.is_some() {
                     match async {
-                        let store = meta_store(&state).await?;
+                        let store = list_store(&state).await?;
                         store.label_for_subagent(root, &meta.id).await
                     }
                     .await
@@ -1704,12 +1729,11 @@ async fn list_sessions(
     let phase_start = std::time::Instant::now();
     // The sidebar row's PR/issue line: ONE batched read for the whole
     // workspace (never one query per session), cache-only for its state
-    // tokens. A failed read costs the rows their refs line and marks the
-    // request degraded — it never fails the session list itself, which is
-    // the navigation the user needs most.
+    // tokens. It reads through the request's already-open store — the read
+    // makes no `connect` of its own. A failed read costs the rows their refs
+    // line and marks the request degraded — it never fails the session list
+    // itself, which is the navigation the user needs most.
     let refs_result = {
-        #[cfg(test)]
-        count_list_refs_backend_call();
         #[cfg(feature = "greptime")]
         if let Some(store) = request_read_store.as_ref() {
             store.all_refs(root).await
@@ -1719,7 +1743,7 @@ async fn list_sessions(
             ))
         } else {
             async {
-                let store = meta_store(&state).await?;
+                let store = list_store(&state).await?;
                 store.all_refs(root).await
             }
             .await
@@ -1727,7 +1751,7 @@ async fn list_sessions(
         #[cfg(not(feature = "greptime"))]
         {
             async {
-                let store = meta_store(&state).await?;
+                let store = list_store(&state).await?;
                 store.all_refs(root).await
             }
             .await
@@ -4933,6 +4957,7 @@ mod tests {
     use super::*;
     use crate::agent::Tool;
     use crate::config::SandboxPolicy;
+    use crate::session_store::{RefReadCounts, take_ref_read_counts};
     use crate::tools::TaskDisplayMeta;
 
     fn test_state_dir() -> PathBuf {
@@ -5388,6 +5413,8 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         }));
         // Preflight: answered without auth, 204 + CORS headers.
@@ -5451,6 +5478,8 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         }));
         // 未认证也带 no-store：401 同样不该被浏览器缓存复用。
@@ -6293,6 +6322,8 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -6387,6 +6418,8 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state.clone());
@@ -6470,6 +6503,8 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         })
     }
@@ -6635,6 +6670,8 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -6768,6 +6805,8 @@ subagent = "deepseek/high"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -6807,6 +6846,8 @@ subagent = "deepseek/high"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         }));
         let empty = no_config_app
@@ -6884,6 +6925,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -7790,6 +7833,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         }));
         let response = app
@@ -7849,6 +7894,8 @@ model = "deepseek-chat"
             meta_store,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         })
     }
@@ -7868,6 +7915,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let (id, session) = live_session("jsonl-refs");
@@ -7987,6 +8036,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -9105,6 +9156,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -9199,6 +9252,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         })
     }
@@ -9331,6 +9386,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -10228,6 +10285,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         state.registry.insert(parent_id, parent);
@@ -10437,6 +10496,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -10494,12 +10555,88 @@ model = "deepseek-chat"
         }
     }
 
+    /// The list path shares ONE store; every other path still opens its own.
+    /// Renaming a historical session goes through `meta_store`, which connects
+    /// twice (existence check + the store that writes) and therefore re-runs
+    /// SQLite's whole-database link-URL normalization each time — proof that
+    /// the list store is not a process-wide cache in disguise. Two `meta_store`
+    /// calls also answer two DIFFERENT session handles.
+    #[tokio::test]
+    #[cfg(feature = "sqlite")]
+    async fn non_list_paths_still_open_their_own_connection() {
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let backend = crate::config::SessionBackend::Sqlite { path: None };
+        let state = rooted_state(
+            crate::session_factory::SessionFactory::test_factory_with_backend(
+                root.clone(),
+                backend.clone(),
+            ),
+        );
+        SessionStore::connect_meta(&backend, &root)
+            .await
+            .unwrap()
+            .create_meta(
+                &root,
+                "rename-me",
+                Some("test-model"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let _ = take_ref_read_counts();
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/rename-me/title")
+                    .method("PUT")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"title":"renamed"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            take_ref_read_counts().connect_scan,
+            2,
+            "the rename's two metadata lookups connect on their own: a \
+             non-list path must not be served by the list's store"
+        );
+
+        let first = meta_store(&state).await.unwrap();
+        let second = meta_store(&state).await.unwrap();
+        let (SessionStore::Sqlite { session: a, .. }, SessionStore::Sqlite { session: b, .. }) =
+            (&first, &second)
+        else {
+            panic!("a SQLite backend answers SQLite stores");
+        };
+        assert!(
+            !std::sync::Arc::ptr_eq(a, b),
+            "two meta_store calls must not share one connection"
+        );
+    }
+
     /// `GET /api/sessions` carries every session's links for the sidebar's
     /// one-line refs row: stored order, one entry per link with its `short`
     /// form, `[]` for a session with none, and `state` ONLY where the chip
     /// cache holds a fresh observation (a link nobody looked at prints its
-    /// number alone). The whole list costs ONE workspace-wide batched read —
-    /// proved by the tripwire, not by the rows looking right.
+    /// number alone).
+    ///
+    /// The cost is measured, not inferred from rows that look right: ONE
+    /// whole-workspace link read, NO single-session read, and — the point of
+    /// [`list_store`] reusing the server's one list store — no `connect`, hence
+    /// no whole-database link-URL normalization scan. The first request pays
+    /// that one-time open (documented: "metadata storage is opened lazily by
+    /// request handlers"), so the measurement starts after it.
     #[tokio::test]
     #[cfg(feature = "sqlite")]
     async fn list_sessions_carries_refs_from_one_batched_read() {
@@ -10561,7 +10698,11 @@ model = "deepseek-chat"
             }
         };
 
-        let _ = take_list_refs_backend_calls();
+        // Open the (memoized) store and warm the short-TTL list cache: the
+        // first poll is the documented one-time connect. Everything the poll
+        // below pays is what every later 2 s tick pays.
+        let _ = get("/api/sessions").await;
+        let _ = take_ref_read_counts();
         let rows = get("/api/sessions").await;
         let row = |id: &str| -> serde_json::Value {
             rows.iter()
@@ -10594,9 +10735,14 @@ model = "deepseek-chat"
             "a session with no link answers []"
         );
         assert_eq!(
-            take_list_refs_backend_calls(),
-            1,
-            "one batched read serves the whole list, not one query per session"
+            take_ref_read_counts(),
+            RefReadCounts {
+                workspace: 1,
+                session: 0,
+                connect_scan: 0,
+            },
+            "one workspace read / no per-session read / no connect-time \
+             normalization scan: a session list must not re-open the database"
         );
 
         // No visible cap and no overflow count on the wire: the row carries
@@ -10625,6 +10771,10 @@ model = "deepseek-chat"
             )
             .await
             .unwrap();
+        // Fixture counts cleared again: `add_ref` reads the session's list
+        // twice (existence check + the list it returns), and none of that is
+        // the poll.
+        let _ = take_ref_read_counts();
         let rows = get("/api/sessions").await;
         let many = rows
             .iter()
@@ -10634,9 +10784,13 @@ model = "deepseek-chat"
             .map(Vec::len);
         assert_eq!(many, Some(12), "every link is listed, none is capped");
         assert_eq!(
-            take_list_refs_backend_calls(),
-            1,
-            "the next poll is still ONE read for all three sessions"
+            take_ref_read_counts(),
+            RefReadCounts {
+                workspace: 1,
+                session: 0,
+                connect_scan: 0,
+            },
+            "the next poll is still ONE read for all three sessions and no connect"
         );
     }
 
@@ -10657,7 +10811,10 @@ model = "deepseek-chat"
                 .await
                 .unwrap();
         }
-        let _ = take_list_refs_backend_calls();
+        // No refs table at all: the list must not count as a link read in
+        // any shape — not a batch read, not a single-session read, and
+        // certainly no connect-time scan.
+        let _ = take_ref_read_counts();
         let response = router(rooted_state(
             crate::session_factory::SessionFactory::test_factory(root),
         ))
@@ -10683,7 +10840,11 @@ model = "deepseek-chat"
                 "JSONL answers [] per row, not an error: {row}"
             );
         }
-        assert_eq!(take_list_refs_backend_calls(), 1);
+        assert_eq!(
+            take_ref_read_counts(),
+            RefReadCounts::default(),
+            "JSONL has no ref table: the honest empty answer reads nothing"
+        );
     }
 
     #[tokio::test]
@@ -10734,6 +10895,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let response = router(state)
@@ -10822,6 +10985,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         summary_put(
@@ -10929,6 +11094,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         // More live main roots than the compact window keeps.
@@ -11104,6 +11271,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -11581,6 +11750,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -11675,6 +11846,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         (state, root)
@@ -13815,6 +13988,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         })
     }

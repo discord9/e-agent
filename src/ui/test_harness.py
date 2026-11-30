@@ -937,6 +937,13 @@ async function main(){
       // 普通 URL 链接：有短形（服务端给的是 path），但它不进气泡行。
       const sbPlain = { kind: "link", url: "https://example.org/docs/x",
         label: "example.org/docs/x", short: "example.org/docs/x" };
+      // 合法、但没有 GitHub target 的 PR（GitLab MR）：服务端投影不出数字，
+      // 给的 `short` 就是完整 label。它不是编号，这一条不画——绝不能把尾巴
+      // 上的 14 当编号，也不能把域名当编号塞进行里。
+      const sbNonGithub = { kind: "pr",
+        url: "https://gitlab.example.com/acme/widget/-/merge_requests/14",
+        label: "gitlab.example.com/acme/widget#14",
+        short: "gitlab.example.com/acme/widget#14" };
       state.workspaces = [sbWs];
       state.workspace = sbWs;
       state.token = "";
@@ -944,7 +951,13 @@ async function main(){
       // 一条已观测（含未解决评论）：tooltip 用胶囊那套文案。
       rememberChatRefStatus(sbWs.id, "https://github.com/acme/widget/pull/21",
         { state: "ready", state_line: "READY · merge clean", unresolved: 3 });
-      state.lastList = [
+      // 陈旧记忆：memo 里是 READY，但本次响应里 #19 没有状态（空心灰环）、
+      // #12 是 draft——两处都不能出现 READY，点与 tooltip 必须讲同一个答案。
+      rememberChatRefStatus(sbWs.id, "https://github.com/acme/widget/pull/19",
+        { state: "ready", state_line: "READY · merge clean", unresolved: 2 });
+      rememberChatRefStatus(sbWs.id, "https://github.com/acme/widget/pull/12",
+        { state: "ready", state_line: "READY · merge clean", unresolved: 1 });
+      const sbLastList = [
         sbRow("sid-refs", "带链接的会话",
           [sbRef(21, "ready"), sbRef(20), sbRef(12, "draft"), sbRef(19), sbPlain]),
         sbRow("sid-pair", "两个相邻编号", [sbRef(10723), sbRef(10724)]),
@@ -954,9 +967,16 @@ async function main(){
         // 不同仓库的同一编号是两条链接：都要画出来，且不能被压成 `●…`。
         sbRow("sid-dup-repo", "跨仓库同号", [sbRef(47),
           { kind: "pr", url: "https://github.com/acme/other/pull/47", label: "acme/other#47", short: "#47" }]),
+        // 非 GitHub 的那一条跳过，同行的 GitHub 链接照画。
+        sbRow("sid-nongithub", "非 GitHub 的 PR", [sbNonGithub, sbRef(33)]),
         sbRow("sid-plain", "没有链接的会话", []),
+        // title 是可空的手工字段：无标题不代表「不是主会话」。
         sbRow("sid-no-title", null, [sbRef(31)]),
       ];
+      state.lastList = sbLastList;
+      // 9 个根会话超过默认的 8 行窗口：先「显示全部」，否则最后一个 fixture
+      // 根本不会渲染（这一步与被测行为无关，只让每个 fixture 都可见）。
+      state.sidebar.showAllWs.add(sbWs.id);
       renderSidebarTree(true);
       const sbRowFor = (needle) => elsById["sidebarTree"].querySelectorAll(".tree-row")
         .filter((row) => {
@@ -1000,6 +1020,15 @@ async function main(){
         && refItems[1].title === "#20",
         "item0=" + JSON.stringify(refItems[0] && refItems[0].title)
         + " line=" + JSON.stringify(refsLine && refsLine.title));
+      // tooltip 与圆点必须讲同一个答案：memo 没有 TTL，#19 的记忆是一次
+      // READY，而本次响应里它没有状态（空心灰环）——只剩编号。
+      focusedChk("a stale READY memo never lands on the muted ring's tooltip",
+        !!refItems[3] && refItems[3].title === "#19",
+        "item3=" + JSON.stringify(refItems[3] && refItems[3].title));
+      // 同一链接、记忆是另一次观测（ready）而这次是 draft：也不能采用。
+      focusedChk("a memo observed in another state is not used either",
+        !!refItems[2] && refItems[2].title === "#12",
+        "item2=" + JSON.stringify(refItems[2] && refItems[2].title));
       // 共同前缀压缩：第一个写全，之后和紧邻的上一个比，≥2 位才省。
       focusedChk("[10723, 10724] renders ●10723●…4 (single U+2026)",
         sbDrawn(sbRowFor("两个相邻编号")) === "●10723●\u20264",
@@ -1027,9 +1056,48 @@ async function main(){
       focusedChk("a session with no links adds no extra line",
         !!plainRow && plainRow.querySelector(".tree-refs") === null
         && plainRow.querySelector(".tree-main").children.length === 1);
+      // 合法但没有 GitHub target 的 PR：short 是完整 label，不是编号 →
+      // 这一条跳过（同行的 #33 照画），域名/尾巴都不许变成数字。
+      const nonGithubRow = sbRowFor("非 GitHub 的 PR");
+      const nonGithubLine = nonGithubRow ? nonGithubRow.querySelector(".tree-refs") : null;
+      focusedChk("a link whose short is not a number is skipped, never mined for digits",
+        !!nonGithubRow && sbDrawn(nonGithubRow) === "●33"
+        && !!nonGithubLine
+        && !String(nonGithubLine.textContent).includes("gitlab")
+        && !String(nonGithubLine.textContent).includes("14")
+        && !String(nonGithubLine.title || "").includes("gitlab"),
+        "drawn=" + JSON.stringify(sbDrawn(nonGithubRow))
+        + " text=" + JSON.stringify(nonGithubLine && nonGithubLine.textContent));
+      // title 可为空：id 行照旧，链接行就在它下面。
       const noTitleRow = sbRowFor("sid-no-title");
-      focusedChk("a row that shows no title keeps its single id line",
-        !!noTitleRow && noTitleRow.querySelector(".tree-refs") === null);
+      const noTitleRefs = noTitleRow ? noTitleRow.querySelector(".tree-refs") : null;
+      focusedChk("a row with no title keeps its id line and still draws its links",
+        !!noTitleRow && String(noTitleRow.querySelector(".tree-id").textContent) === "sid-no-title"
+        && !!noTitleRefs && sbDrawn(noTitleRow) === "●31"
+        && noTitleRow.querySelector(".tree-main").children[1] === noTitleRefs,
+        "drawn=" + JSON.stringify(sbDrawn(noTitleRow)));
+      // 签名要认得「同号不同链接」和「tooltip 文本变了」：否则侧边栏停在旧画面上。
+      const sigSwapLeft = sbRow("sid-swap", "换仓库", [Object.assign({}, sbRef(47))]);
+      state.lastList = [sigSwapLeft];
+      const sigRepoA = sidebarTreeSig();
+      sigSwapLeft.refs = [Object.assign({}, sbRef(47),
+        { url: "https://github.com/acme/other/pull/47" })];
+      const sigRepoB = sidebarTreeSig();
+      focusedChk("the tree signature covers url, so repo A's #47 → repo B's #47 redraws",
+        sigRepoA !== sigRepoB);
+      const sigTipRef = Object.assign({}, sbRef(48, "ready"));
+      state.lastList = [sbRow("sid-tip", "同一链接", [sigTipRef])];
+      rememberChatRefStatus(sbWs.id, sigTipRef.url,
+        { state: "ready", state_line: "READY · merge clean" });
+      const sigTipA = sidebarTreeSig();
+      rememberChatRefStatus(sbWs.id, sigTipRef.url,
+        { state: "ready", state_line: "MERGED · shipped" });
+      const sigTipB = sidebarTreeSig();
+      focusedChk("the tree signature carries the final tooltip text, not only its inputs",
+        sigTipA !== sigTipB && sidebarRefTip(sbWs.id, sigTipRef) === "#48 MERGED",
+        "tip=" + JSON.stringify(sidebarRefTip(sbWs.id, sigTipRef)));
+      state.lastList = sbLastList;
+      renderSidebarTree(true);
       state.lastList = [sbRow("sid-parent", "父会话", [sbRef(21)]),
         sbRow("sub-child", "子会话任务", [sbRef(22)])];
       state.lastList[1].parent_session_id = "sid-parent";
@@ -1040,6 +1108,7 @@ async function main(){
         !!childRow && childRow._classes.has("tree-row-child")
         && childRow.querySelector(".tree-refs") === null);
       state.sidebar.expanded.delete(sbWs.id + ":sid-parent");
+      state.sidebar.showAllWs.delete(sbWs.id);
       delete state.chatRefStatusByUrl[chatRefStatusMemoKey(sbWs.id,
         "https://github.com/acme/widget/pull/21")];
       state.workspaces = sbSaved.workspaces;
