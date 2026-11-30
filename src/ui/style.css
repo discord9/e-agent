@@ -656,7 +656,7 @@
     line-height: 1;
   }
   .chat-ref-remove:hover { color: var(--red); }
-  .chat-ref-add, .chat-ref-refresh, .chat-ref-editor button {
+  .chat-ref-add, .chat-ref-refresh, .chat-ref-watch, .chat-ref-editor button {
     border: 1px dashed var(--base1);
     background: transparent;
     color: var(--base01);
@@ -692,6 +692,7 @@
     text-align: center;
   }
   .chat-ref-add:hover, .chat-ref-refresh:hover:not(:disabled),
+  .chat-ref-watch:hover:not(:disabled),
   .chat-ref-editor button:hover { color: var(--blue); border-color: var(--blue); }
   .chat-ref-editor {
     display: inline-flex;

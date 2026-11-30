@@ -52,6 +52,12 @@
 //!   deterministically unreadable, so three consecutive such reads emit ONE
 //!   notice that names the real reason and stop watching that link — the chip
 //!   keeps printing why, and a manual refresh is the one retry it gets.
+//! - Five minutes is a default cadence, not a rule: a frontend "check now"
+//!   wake runs the same tick immediately — same staging, same baselines, same
+//!   notice rules, same cursor advancement. It arrives through the session's
+//!   existing command channel. It is never a way around a rate limit: while a
+//!   `403`/`429` window is in force the watcher issues nothing and reports
+//!   that state (and its reset) instead.
 //!
 //! Everything here is process-local. There is no webhook, no persisted
 //! watcher row, and no second scheduler: the loop is one ordinary detached
@@ -64,6 +70,7 @@ use std::time::Duration;
 use chrono::{DateTime, SecondsFormat, SubsecRound, Utc};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::link_status::{self, ReviewDecision, Target};
@@ -139,6 +146,25 @@ pub(crate) struct Reply {
 
 /// The fetch seam: production runs `gh`, tests answer from a fixture.
 pub(crate) type Fetch = dyn Fn(Request) -> BoxFuture<'static, Reply> + Send + Sync;
+
+/// What one explicit "check now" wake did. It is the wake's own answer, not a
+/// new kind of poll: a woken watcher runs the same tick the timer would.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+    /// The watcher polled its links (whatever that poll then found).
+    Polled,
+    /// Nothing to check: this session has no PR/issue link to watch.
+    Nothing,
+    /// A `403`/`429` window is still in force, so nothing was requested.
+    /// `until` is the epoch second it ends at (GitHub's `X-RateLimit-Reset`,
+    /// or this process's own backoff deadline).
+    RateLimited { until: Option<i64> },
+}
+
+/// The answer channel of one wake. `None` means this session has no watcher to
+/// wake (never started, or already ended), which is not the same as "nothing
+/// to check".
+pub type WakeReply = oneshot::Sender<Option<Wake>>;
 
 /// `PR acme/widget#27` / `Issue acme/widget#12`: the message names the
 /// REPOSITORY as well as the number, so two repositories' `#27` can never be
@@ -946,6 +972,10 @@ pub(crate) struct Watcher {
     /// GitHub object, so one row is one watch.
     links: Vec<LinkWatch>,
     paused_until: Option<Instant>,
+    /// The wall-clock second `paused_until` ends at (GitHub's
+    /// `X-RateLimit-Reset`, or the local backoff's own deadline), so a manual
+    /// wake can name the instant it may not poll before.
+    paused_reset_at: Option<i64>,
     /// Terminal links that are still linked, by stored URL: a merged ref that
     /// stays on the list cannot restart a watch, while a re-add after an
     /// unlink is a genuinely new link.
@@ -1042,7 +1072,11 @@ impl Watcher {
             }
         }
         if let Some(reset_at) = rate_limited {
-            self.paused_until = Some(now + backoff(reset_at, wall));
+            let wait = backoff(reset_at, wall);
+            self.paused_until = Some(now + wait);
+            // The same deadline on the wall clock, so a manual wake can report
+            // the instant it may not poll before.
+            self.paused_reset_at = Some(wall.timestamp() + wait.as_secs() as i64);
         }
         for key in stopped {
             self.done.insert(key);
@@ -1059,6 +1093,17 @@ impl Watcher {
             Some(until) if until > now => (until - now).max(interval),
             _ => interval,
         }
+    }
+
+    /// What an explicit "check now" may do right now. `Some` is the state to
+    /// report INSTEAD of polling: a `403`/`429` window that is still in force
+    /// is never bypassed, so the answer names the second it ends at.
+    fn wake_block(&self, now: Instant) -> Option<Wake> {
+        self.paused_until
+            .filter(|until| now < *until)
+            .map(|_| Wake::RateLimited {
+                until: self.paused_reset_at,
+            })
     }
 
     /// Keep state for exactly the currently linked links, in store order.
@@ -1184,6 +1229,10 @@ fn record(
 
 /// One whole watcher lifetime. It ends when the session's command endpoint is
 /// gone, and the runner aborts the registry task in every other exit path.
+///
+/// `wake` is the "check now" signal: one wake is ONE ordinary tick of the same
+/// loop, run immediately instead of after `interval`. A wake never runs a
+/// different poll path, and never bypasses a rate limit.
 pub(crate) async fn watch<S>(
     store: SessionStore,
     root: PathBuf,
@@ -1191,35 +1240,62 @@ pub(crate) async fn watch<S>(
     interval: Duration,
     program: String,
     mut send: S,
+    mut wake: mpsc::UnboundedReceiver<WakeReply>,
 ) -> String
 where
     S: FnMut(String) -> bool,
 {
     let fetch: Box<Fetch> = Box::new(gh_fetch(program));
     let mut watcher = Watcher::for_session(&session);
+    // `Some` while one explicit wake is being served. It is answered before
+    // this tick's poll, so a caller learns whether the watcher may poll at all
+    // — never how long `gh` takes.
+    let mut manual: Option<WakeReply> = None;
     loop {
         let wall = Utc::now();
         let now = Instant::now();
-        match store.list_refs(&root, &session).await {
-            Ok(refs) => {
-                let links = refs
-                    .iter()
+        // A pause is decided BEFORE the poll: the poll would return early
+        // anyway, and a wake must report the state rather than pretend to
+        // check.
+        let blocked = watcher.wake_block(now);
+        let links = match store.list_refs(&root, &session).await {
+            Ok(refs) => Some(
+                refs.iter()
                     .filter_map(|reference| link_status::target(&reference.kind, &reference.url))
-                    .collect::<Vec<_>>();
-                if let Some(text) = watcher.poll(&links, &fetch, now, wall).await
-                    && !send(text)
-                {
-                    return "PR watcher stopped: session ended".into();
-                }
+                    .collect::<Vec<_>>(),
+            ),
+            Err(error) => {
+                tracing::warn!("PR watcher cannot read session links: {error:#}");
+                None
             }
-            Err(error) => tracing::warn!("PR watcher cannot read session links: {error:#}"),
+        };
+        if let Some(reply) = manual.take() {
+            let _ = reply.send(Some(match blocked {
+                Some(rate_limited) => rate_limited,
+                None if links.as_ref().is_some_and(Vec::is_empty) => Wake::Nothing,
+                None => Wake::Polled,
+            }));
         }
-        tokio::time::sleep(watcher.next_wait(interval, now)).await;
+        if let Some(links) = &links
+            && let Some(text) = watcher.poll(links, &fetch, now, wall).await
+            && !send(text)
+        {
+            return "PR watcher stopped: session ended".into();
+        }
+        tokio::select! {
+            () = tokio::time::sleep(watcher.next_wait(interval, now)) => {}
+            // An explicit wake shortens the wait to nothing: the loop simply
+            // runs its ordinary tick again.
+            Some(reply) = wake.recv() => manual = Some(reply),
+        }
     }
 }
 
 /// Start one watcher in the session's existing background registry. The task
 /// delivers no completion event: its only output is the automatic turn.
+///
+/// The returned sender is that watcher's "check now" handle. Dropping it (and
+/// every clone) never stops the watcher — it just stops being wakable.
 pub(crate) fn spawn(
     background: &crate::tools::BackgroundTasks,
     store: SessionStore,
@@ -1228,10 +1304,13 @@ pub(crate) fn spawn(
     interval: Duration,
     program: String,
     send: impl FnMut(String) -> bool + Send + 'static,
-) -> Result<u64, String> {
-    background.spawn_silent("PR watch".into(), move || async move {
-        watch(store, root, session, interval, program, send).await
-    })
+) -> Result<(u64, mpsc::UnboundedSender<WakeReply>), String> {
+    let (wake, wakes) = mpsc::unbounded_channel();
+    background
+        .spawn_silent("PR watch".into(), move || async move {
+            watch(store, root, session, interval, program, send, wakes).await
+        })
+        .map(|id| (id, wake))
 }
 
 /// Map one REST pull-request document to the state that matters. The REST

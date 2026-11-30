@@ -8,6 +8,17 @@ does not yet follow semantic versioning strictly.
 
 ### Added
 
+- **"Check now" for session links (`👁`)** — the web UI's link header gains a
+  third icon cell right after `↻`: it wakes the session's PR/issue **watcher**
+  (`POST /api/sessions/{id}/refs/watch`, through the existing steering command
+  channel) so it runs one ordinary poll immediately instead of waiting out the
+  five-minute cadence — same staging, baselines, notice rules and cursors, so a
+  real change is still exactly one notice. `↻` keeps meaning "re-read the chip
+  states". The endpoint answers 202 with what the wake did (`woken`,
+  `nothing`, `rate-limited` + `until`) and 409 when the session is not live or
+  has no watcher; a rate limit is never bypassed (a paused watcher issues no
+  request and reports the reset instead). No new config key, no persisted
+  state, no extra scheduler.
 - **Link chips show failing checks and unresolved comments** — hovering a
   session link now lists the failing check names and the number of unresolved
   review comments; the chip itself carries a small count badge (`3`, or `3+`

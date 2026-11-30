@@ -933,6 +933,114 @@ async function main(){
       const chips=[...host.querySelectorAll(".chat-ref-chip")];
       const chipFor=(url)=>[...host.querySelectorAll(".chat-ref-chip")]
         .find(c=>c.getAttribute("data-ref-url")===url);
+
+      /* `👁` 立即检查：按钮位置/标签/进行中禁用/失败走瞬时提示，以及 `↻` 的
+         含义不变。它不能被当成另一种刷新圆点，也不能给头部加行。 */
+      const checkChatRefWatch = async () => {
+        const actionsRow=host.querySelector(".chat-ref-actions");
+        const rowButtons=actionsRow.children.filter((c)=>c instanceof El && c.tag==="button");
+        const watchBtn=actionsRow.querySelector(".chat-ref-watch");
+        const refreshAt=rowButtons.indexOf(actionsRow.querySelector(".chat-ref-refresh"));
+        focusedChk("👁 lives in .chat-ref-actions, immediately after ↻",
+          !!watchBtn && watchBtn.tag==="button"
+          && refreshAt>=0 && rowButtons.indexOf(watchBtn)===refreshAt+1,
+          "buttons="+rowButtons.map((b)=>b.className).join("|"));
+        focusedChk("👁 is labelled 立即检查 and its title names the monitor",
+          !!watchBtn && watchBtn.getAttribute("aria-label")==="立即检查"
+          && watchBtn.textContent==="👁"
+          && /监视器/.test(String(watchBtn.title||""))
+          && !/刷新全部/.test(String(watchBtn.title||"")));
+        focusedChk("👁 adds no header row: chips row + one 3-button action row",
+          host.children.length===2
+          && host.children[1]===actionsRow
+          && rowButtons.length===3
+          && rowButtons.map((b)=>b.className).join("|")
+             ==="chat-ref-add|chat-ref-refresh|chat-ref-watch");
+
+        const beforeFetch=globalThis.fetch;
+        try {
+          let wakeCalls=[];
+          let chipRefreshes=0;
+          let releaseWake=null;
+          globalThis.fetch=(url, opts={})=>{
+            const text=String(url);
+            if (text.includes("/refs/watch")) {
+              wakeCalls.push({url:text, method:String((opts&&opts.method)||"GET").toUpperCase()});
+              // 手动挂起：进行中的按钮必须禁用且不能重复发一次 POST。
+              return new Promise((resolve)=>{ releaseWake=()=>resolve(
+                resp(202, JSON.stringify({state:"woken"}), opts.signal)); });
+            }
+            if (text.includes("/refs/status")) {
+              if (text.includes("refresh=1")) chipRefreshes++;
+              return resp(200, JSON.stringify({supported:true, statuses:{[prUrl]:ready}}), opts.signal);
+            }
+            return beforeFetch(url, opts);
+          };
+          host.querySelector(".chat-ref-watch")._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
+          focusedChk("👁 disables itself while in flight",
+            (host.querySelector(".chat-ref-watch")||{}).disabled===true);
+          const pending=host.querySelector(".chat-ref-watch");
+          if (pending._listeners["click"] && pending._listeners["click"][0]) {
+            pending._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
+          }
+          await flush();
+          focusedChk("👁 posts exactly one POST /refs/watch (a second click is a no-op)",
+            wakeCalls.length===1 && wakeCalls[0].method==="POST",
+            "calls="+JSON.stringify(wakeCalls));
+          releaseWake();
+          await flush();
+          focusedChk("👁 settles back to idle without touching the chip refresh",
+            (host.querySelector(".chat-ref-watch")||{}).disabled===false
+            && (host.querySelector(".chat-ref-watch")||{}).textContent==="👁"
+            && chipRefreshes===0,
+            "refresh=1 count="+chipRefreshes);
+
+          // 409（没有监视器可叫醒）走瞬时提示条，不弹 alert。
+          globalThis.fetch=(url, opts={})=>{
+            const text=String(url);
+            if (text.includes("/refs/watch")) {
+              return resp(409, JSON.stringify({error:"session refs-test has no ref watcher"}), opts.signal);
+            }
+            if (text.includes("/refs/status")) {
+              return resp(200, JSON.stringify({supported:true, statuses:{[prUrl]:ready}}), opts.signal);
+            }
+            return beforeFetch(url, opts);
+          };
+          elsById["banner"].hidden=true;
+          elsById["bannerText"].textContent="";
+          host.querySelector(".chat-ref-watch")._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
+          await flush();
+          focusedChk("a 409 wake uses the transient banner, never an alert",
+            elsById["banner"].hidden===false
+            && /立即检查失败/.test(elsById["bannerText"].textContent)
+            && /no ref watcher/.test(elsById["bannerText"].textContent)
+            && (host.querySelector(".chat-ref-watch")||{}).disabled===false,
+            "banner="+elsById["bannerText"].textContent);
+
+          // `↻` 的含义不变：仍然是「刷新全部链接状态」，仍然只发一次带
+          // refresh=1 的状态读取，和唤醒监视器没有任何关系。
+          let refreshes=[];
+          globalThis.fetch=(url, opts={})=>{
+            const text=String(url);
+            if (text.includes("/refs/status") && text.includes("refresh=1")) {
+              refreshes.push(text);
+              return resp(200, JSON.stringify({supported:true, statuses:{[prUrl]:ready}}), opts.signal);
+            }
+            return beforeFetch(url, opts);
+          };
+          const refreshAgain=host.querySelector(".chat-ref-refresh");
+          focusedChk("↻ still means the chip refresh",
+            refreshAgain.textContent==="↻"
+            && refreshAgain.getAttribute("aria-label")==="刷新全部链接状态"
+            && refreshAgain.title==="刷新全部链接状态");
+          refreshAgain._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
+          await flush();
+          focusedChk("↻ still issues one refresh=1 status read and no wake",
+            refreshes.length===1, "refresh=1 count="+refreshes.length);
+        } finally {
+          globalThis.fetch=beforeFetch;
+        }
+      };
       focusedChk("one chip per link", chips.length===4, "got "+chips.length);
       const prChip=chipFor(prUrl);
       const prLink=prChip.querySelector(".chat-ref-link");
@@ -1065,13 +1173,14 @@ async function main(){
         refreshBtn._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
         focusedChk("header refresh shows busy state",
           (host.querySelector(".chat-ref-refresh")||{}).textContent==="刷新中…");
-        return flush().then(()=>{
+        return flush().then(async ()=>{
           focusedChk("header refresh is one request (duplicates coalesce)", refreshCalls.length===1);
           focusedChk("header refresh settles to idle",
             (host.querySelector(".chat-ref-refresh")||{}).textContent==="↻");
           focusedChk("header refresh updates every chip",
             chipFor(neverUrl).querySelector(".chat-ref-dot").className==="chat-ref-dot unknown");
           globalThis.fetch=originalFetch;
+          await checkChatRefWatch();
           try {
             // 内联详情表已删除；浮层里的各行互不重叠 —— `detail` 是
             // `state_line + " · " + title` 拼出来的展示文本，绝不能把它再整串
@@ -1156,7 +1265,8 @@ async function main(){
               host.children.length === 2
               && host.children[0]._classes.has("chat-ref-scroll-wrap")
               && host.children[1]._classes.has("chat-ref-actions")
-              && host.querySelector(".chat-ref-actions").children.length === 2);
+              // `+ 链接` / `↻` / `👁`：三个全局控件，每个链接不新增任何元素。
+              && host.querySelector(".chat-ref-actions").children.length === 3);
 
             // 编辑器是浮层（fixed），不再往头部插内联元素。
             state.sessionRefs.refs = keepRefs;
@@ -10468,6 +10578,19 @@ _refs_strip_css_ok = bool(
     and 'height: 20px' in _rule('.chat-ref-actions > button')   # 组内按钮同高
     and 'width: 22px' in _rule('.chat-ref-actions > button:not(.chat-ref-add)')
     )
+# 第三个图标格（`👁` 立即检查）与 `↻` 共用同一条按钮规则和同一个 22px 图标格：
+# gjs 没有布局引擎，头部高度由这两条静态声明保证 —— 组内按钮同高 20px、图标格
+# 同宽 22px，所以多这一格不会让这一行（和头部）变高。
+_refs_watch_css = _rule('.chat-ref-add, .chat-ref-refresh, .chat-ref-watch, .chat-ref-editor button')
+_refs_watch_ok = bool(
+    _refs_watch_css and 'border: 1px dashed' in _refs_watch_css
+    and 'border-radius: 10px' in _refs_watch_css and 'padding: 1px 7px' in _refs_watch_css
+    and 'height: 20px' in _rule('.chat-ref-actions > button')
+    and 'width: 22px' in _rule('.chat-ref-actions > button:not(.chat-ref-add)')
+    and '.chat-ref-watch:hover:not(:disabled)' in _usage_css)
+print(("PASS" if _refs_watch_ok else "FAIL")
+      + " the 👁 cell shares ↻'s fixed 20x22 button box (no header height change)")
+
 # 链接块必须排在头部最后：它自带两行（chips 满宽 + 按钮组），放在中间会把
 # 它之后的状态/用量/压缩挤成第三行（实测头部多 33px）。
 _head_block = re.search(r'<div class="chat-head">(.*?)\n  </div>', _html, re.S)
@@ -10490,4 +10613,4 @@ if MODE == 'connector':
     sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _task_card_indent_ok and _task_connector_ok else 1)
 if MODE == 'header':
     sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _header_busy_ok else 1)
-sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _refs_strip_css_ok and _css_ok and _spin_ok and _status_rules_ok and _status_contrast_ok and _status_scope_ok and _header_busy_ok and _marker_ok and _empty_ok and _diagram_font_ok and _usage_mobile_ok and _chip_ok and _diff_rules_ok and _args_expand_css_ok and _txt_ok and _contrast_ok and _viewport_ok and _zoom_guard_ok and _icon_ok and _usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok else 1)
+sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _refs_watch_ok and _refs_strip_css_ok and _css_ok and _spin_ok and _status_rules_ok and _status_contrast_ok and _status_scope_ok and _header_busy_ok and _marker_ok and _empty_ok and _diagram_font_ok and _usage_mobile_ok and _chip_ok and _diff_rules_ok and _args_expand_css_ok and _txt_ok and _contrast_ok and _viewport_ok and _zoom_guard_ok and _icon_ok and _usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok else 1)

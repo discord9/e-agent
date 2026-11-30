@@ -977,7 +977,7 @@ async function fetchChatRefs(id) {
   const epoch = sessionOpenEpoch;
   state.sessionRefs = {
     id, supported: null, refs: [], statuses: {}, editorOpen: false, kind: "",
-    draft: "", error: "", busy: false, retrying: "", refreshing: false,
+    draft: "", error: "", busy: false, retrying: "", refreshing: false, checking: false,
   };
   renderChatRefs();
   try {
@@ -992,14 +992,14 @@ async function fetchChatRefs(id) {
       refs: Array.isArray(data.refs) ? data.refs : [],
       statuses: {},
       editorOpen: false, kind: "", draft: "", error: "", busy: false,
-      retrying: "", refreshing: false,
+      retrying: "", refreshing: false, checking: false,
     };
   } catch (_e) {
     if (state.sessionId !== id || state.workspace.id !== wsId || epoch !== sessionOpenEpoch) return;
     // 读取失败不冒充「无链接」：隐藏编辑区，会话其余功能不受影响。
     state.sessionRefs = {
       id, supported: null, refs: [], statuses: {}, editorOpen: false, kind: "",
-      draft: "", error: "", busy: false, retrying: "", refreshing: false,
+      draft: "", error: "", busy: false, retrying: "", refreshing: false, checking: false,
     };
   }
   renderChatRefs();
@@ -1110,6 +1110,46 @@ async function refreshAllChatRefStatuses() {
     if (state.sessionRefs === st) {
       st.refreshing = false;
       renderChatRefs();
+    }
+  }
+}
+
+/* 立即检查（`👁`）：叫醒这个会话的监视器跑一轮普通轮询。它不是一个新路径 ——
+   服务端跑的就是 5 分钟一次的那一轮；这里只负责「正在唤醒」的即时反馈、把
+   监视器回答的状态（已唤醒 / 没有可检查的链接 / 限流到某时）如实说一遍，然后
+   照旧重读 chips。真正的变更由监视器自己发 Notice，前端不猜。 */
+async function wakeChatRefWatch() {
+  const st = state.sessionRefs;
+  if (!st || st.supported !== true || st.checking) return;
+  const id = st.id;
+  st.checking = true;
+  renderChatRefs();
+  try {
+    const res = await api("/api/sessions/" + encodeURIComponent(id) + "/refs/watch", {
+      method: "POST",
+    });
+    const text = await res.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch (_e) { data = {}; }
+    if (!res.ok) throw new Error(data.error || text || ("HTTP " + res.status));
+    if (data.state === "rate-limited") {
+      const until = data.until ? new Date(data.until * 1000).toLocaleTimeString() : "";
+      setBanner("监视器已限流" + (until ? "，到 " + until + " 之后才会检查" : "，稍后才会检查"), true);
+    } else if (data.state === "nothing") {
+      setBanner("这个会话没有正在监视的 PR / issue");
+    } else {
+      setBanner("已唤醒监视器");
+    }
+  } catch (e) {
+    // 409 这类「没有监视器可叫醒」走同一条瞬时提示，绝不弹 alert。
+    setBanner("立即检查失败：" + ((e && e.message) || e), true);
+  } finally {
+    if (state.sessionRefs === st) {
+      st.checking = false;
+      renderChatRefs();
+      // 监视器真有了变更会自己发 Notice 并起一轮；这里只把 chips 重新读一遍，
+      // 让这一眼看到的状态和服务端一致。
+      fetchChatRefStatuses(id);
     }
   }
 }
@@ -1580,9 +1620,19 @@ function renderChatRefs() {
   refresh.disabled = !!st.refreshing;
   refresh.addEventListener("click", () => refreshAllChatRefStatuses());
   actions.append(refresh);
+  // `👁` 是「立即检查」：叫醒这个会话的 PR/issue 监视器立刻跑一轮（和 5 分钟一次的
+  // 那一轮完全同一条路径），不是刷新圆点 —— 那个仍然是 `↻`。尺寸由 CSS 的
+  // 22×22 图标格决定，所以这一行和头部都不会因为它长高。
+  const watch = el("button", "chat-ref-watch", st.checking ? "…" : "👁");
+  watch.type = "button";
+  watch.title = "立即检查：唤醒 PR / issue 监视器现在跑一轮检查（不是刷新圆点）";
+  watch.setAttribute("aria-label", "立即检查");
+  watch.disabled = !!st.checking;
+  watch.addEventListener("click", () => wakeChatRefWatch());
+  actions.append(watch);
   if (st.editorOpen) {
-    // 浮层挂在按钮组里（DOM 位置不影响布局：它是 fixed），这样 Tab 顺序紧跟
-    // `+ 链接`，Esc/点击外部关闭后焦点也回到它。
+    // 浮层挂在按钮组里（DOM 位置不影响布局：它是 fixed），Tab 顺序在组内按钮
+    // 之后接上它，Esc/点击外部关闭后焦点也回到 `+ 链接`。
     const float = makeChatRefEditorFloat(st);
     actions.append(float);
     activeChatRefEditor = { root: float, anchor: add };

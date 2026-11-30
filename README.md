@@ -372,6 +372,7 @@ The `/api` surface (JSON except for the SSE endpoint):
 | DELETE | `/api/sessions/{id}/tasks/{task_id}` | cancel one background task |
 | GET | `/api/sessions/{id}/tasks/{task_id}/output` | full output of a running bash task |
 | GET | `/api/sessions/{id}/refs/status` | per-link chip state + one-line detail, `gh`-backed, 60-second memory cache |
+| POST | `/api/sessions/{id}/refs/watch` | "check now": wake the live session's PR watcher for one ordinary poll (202 `woken` / `nothing` / `rate-limited`, 409 when there is no watcher) |
 
 ### Session links
 
@@ -426,6 +427,10 @@ this process never observed has no dot at all. The dot is not a button — the
 chip's click still opens the link. A failed link's popover offers `重试`, a
 never-observed one offers `查询状态`, and the header's `↻` refreshes every link
 of the session, all without starting a model turn. A plain link has no status.
+The `👁` next to `↻` is a different action: it wakes the **watcher** (see
+below) for one ordinary poll now — not a chip refresh. Its feedback is the
+existing transient banner, and a session with no watcher (subagent, closed)
+answers 409 instead of pretending.
 
 The tools (`list_refs`, `link_ref`, `unlink_ref`) report a `status` token only
 when the in-memory cache already holds an observation: a cache miss omits the
@@ -448,6 +453,13 @@ validator to revalidate with. It produces nothing to report: a `304` on a
 resource and an unchanged answer to that one request are both "no change", and
 a change reads the nested resources it needs. A `403`/`429` pauses the whole
 watcher until `X-RateLimit-Reset`.
+
+Five minutes is the default cadence, not a rule: a frontend "check now" (`👁`)
+waking the session — one `POST /api/sessions/{id}/refs/watch` — makes the SAME
+loop run its ordinary tick immediately (same staging, baselines, notice rules
+and cursors), through the session's existing command channel. It is never a way
+around a rate limit: while a `403`/`429` window is in force the wake issues no
+request and reports the reset instead.
 
 Only transitions become a turn: checks going from all-passing (or pending) to
 failing, a review decision becoming changes-requested or approved, a merge, a
