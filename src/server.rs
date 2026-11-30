@@ -13951,12 +13951,18 @@ model = "deepseek-chat"
         assert_eq!(added.pinned, Some(true));
         assert_eq!(added.archived, Some(true), "pin/archive writes invalidate");
 
-        store.delete_meta(&root, "added").await.unwrap();
+        // A later write must invalidate too — archive again (the table has no
+        // delete: removing a row is not a capability this store has).
+        store.set_archived(&root, "existing", true).await.unwrap();
         let fourth = get_sessions(&app, "/api/sessions").await;
+        let rows: Vec<SessionMeta> = serde_json::from_slice(&fourth).unwrap();
         assert_eq!(
-            listed_ids(&fourth),
-            ["existing"],
-            "delete_meta invalidates the cache too"
+            rows.iter()
+                .find(|row| row.id == "existing")
+                .unwrap()
+                .archived,
+            Some(true),
+            "a later metadata write invalidates the cache too"
         );
     }
 
