@@ -10573,7 +10573,7 @@ _refs_strip_css_ok = bool(
     and 'chat-ref-scroll-wrap' in js
     # 控件组固定在滚动区之外、永不收缩，组内图标按钮统一 22px 正方形
     and 'flex: none' in _rule('.chat-ref-actions')
-    and 'align-self: flex-end' in _rule('.chat-ref-actions')   # 第二行右对齐
+    and 'align-self: flex-start' in _rule('.chat-ref-actions')  # 第二行左对齐
     and 'flex: none' in _rule('.chat-ref-actions > button')
     and 'height: 20px' in _rule('.chat-ref-actions > button')   # 组内按钮同高
     and 'width: 22px' in _rule('.chat-ref-actions > button:not(.chat-ref-add)')
