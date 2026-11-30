@@ -21,9 +21,10 @@ pub(crate) struct UnlinkRef;
 pub(crate) struct ListRefs;
 
 /// The closed schema shared by `link_ref` and `unlink_ref`: ONE `ref` — a
-/// number (with optional convenience prefixes) or a full URL — plus an
-/// optional `repo` for a number. There is no kind input: a number's kind is
-/// detected (GitHub decides), and a URL's kind is derived from its path.
+/// number (`27` or `#27`) or a full URL — plus an optional `repo` for a
+/// number. There is no kind input: a number's kind is detected (GitHub
+/// decides), and a URL's kind is derived from its path. `unlink_ref` accepts
+/// only the URL form.
 fn ref_spec(name: &str, description: &str) -> ToolSpec {
     ToolSpec {
         name: name.into(),
@@ -33,7 +34,7 @@ fn ref_spec(name: &str, description: &str) -> ToolSpec {
             "properties": {
                 "ref": {
                     "type": "string",
-                    "description": "a pull request, issue, or plain link: a number (27, #27, pr27, issue27) resolved against this workspace's git origin, or a full http(s) URL"
+                    "description": "a pull request, issue, or plain link: a number (27 or #27) resolved against this workspace's git origin, or a full http(s) URL"
                 },
                 "repo": {
                     "type": "string",
@@ -52,15 +53,14 @@ impl Tool for LinkRef {
         ref_spec(
             "link_ref",
             "Link this session to a pull request, issue, or plain link. `ref` is either a \
-             NUMBER — `27`, `#27`, `pr27`, `issue27`; the prefixes are convenience only, \
-             because one repository shares a number space and GitHub decides which one that \
-             number is (a `pr27` that turns out to be an issue is stored as an issue) — \
-             resolved against this workspace's git `origin` when it is a github.com remote, \
-             or against an explicit `repo` (owner/repo, or github.com/owner/repo), or a full \
-             `url`: a GitHub `/pull/N` or `/issues/N` URL is that pull request or issue, and \
-             every other URL is a plain link. A number that does not exist in the repository \
-             is an error naming it; a number whose kind cannot be looked up is stored as a PR \
-             with a `note` saying the kind was assumed. Returns the session's current links: \
+             NUMBER, `27` or `#27` (no other spelling: GitHub decides whether that number is a \
+             pull request or an issue, because one repository shares a number space), resolved \
+             against this workspace's git `origin` when it is a github.com remote, or against \
+             an explicit `repo` (owner/repo, or github.com/owner/repo), or a full `url`: a \
+             GitHub `/pull/N` or `/issues/N` URL is that pull request or issue, and every \
+             other URL is a plain link. A number GitHub cannot answer for — not found, or the \
+             lookup could not run — is an ERROR and nothing is stored: pass the full URL \
+             instead. Returns the session's current links: \
              {\"prs\": [{\"label\": \"owner/repo#25\", \"url\": \
              \"https://github.com/owner/repo/pull/25\", \"status\": \"ready\"}], \"issues\": \
              [...], \"links\": [...]}. `status` appears only when this process already has a \
@@ -79,13 +79,12 @@ impl Tool for UnlinkRef {
     fn spec(&self) -> ToolSpec {
         ref_spec(
             "unlink_ref",
-            "Remove one pull request, issue, or plain link from this session. Takes the same \
-             `ref` as `link_ref`: a number (`27`, `#27`, `pr27`, `issue27`) or a full URL. The \
-             URL ALONE is the stored identity, so the `url` `list_refs` returned removes \
-             exactly that one link whatever it was added as. A number cannot say which of the \
-             two canonical forms exists, so both are tried — the number space is shared, so at \
-             most one row is there. Removing something that is not linked is an error naming \
-             it. Returns the session's current links: {\"prs\": [{\"label\": \
+            "Remove one pull request, issue, or plain link from this session by its exact \
+             URL: pass the `url` `list_refs` returned, verbatim. The URL ALONE is the stored \
+             identity, so it removes exactly that one link whatever it was added as, and a \
+             NUMBER is refused (a number can name two canonical rows, and this is a delete). \
+             Removing something that is not linked is an error naming it. Returns the \
+             session's current links: {\"prs\": [{\"label\": \
              \"owner/repo#25\", \"url\": \"https://github.com/owner/repo/pull/25\", \
              \"status\": \"ready\"}], \"issues\": [...], \"links\": [...]}. `status` appears \
              only when this process already has a cached observation; a cache miss omits it \
@@ -174,7 +173,6 @@ pub(crate) async fn execute(
                 .list_refs(root, session)
                 .await
                 .map_err(|e| format!("{e:#}"))?,
-            None,
         ));
     }
     if tool != "link_ref" && tool != "unlink_ref" {
@@ -185,42 +183,31 @@ pub(crate) async fn execute(
         .ok_or_else(|| format!("{tool} arguments must be a JSON object"))?;
     let selector = parse_selector(tool, object)?;
     if tool == "unlink_ref" {
-        // The URL ALONE is the stored identity, so the STORED row's kind —
-        // not a guess from this input — is what the cache is cleared by. A
-        // number names up to two canonical URLs (one repository shares its
-        // number space), and a store can hold BOTH — one added while `gh`
-        // was unavailable and defaulted to PR. Deleting the first one found
-        // would delete the assumed one, so two matches refuse and ask for
-        // the exact URL; exactly one match is the one to remove.
-        let removal = resolve_removal(workspace, selector).await?;
-        let refs = store
-            .list_refs(root, session)
-            .await
-            .map_err(|e| format!("{e:#}"))?;
-        let matching: Vec<&SessionRef> = removal
-            .candidates
-            .iter()
-            .filter_map(|url| refs.iter().find(|link| &link.url == url))
-            .collect();
-        let stored = match matching.as_slice() {
-            [] => return Err(format!("no such link: {}", removal.display)),
-            [only] => (*only).clone(),
-            [first, second, ..] => {
-                return Err(format!(
-                    "{} names more than one stored link — pass the exact URL of the one to remove: {} or {}",
-                    removal.display, first.url, second.url
-                ));
-            }
+        // The URL is the stored identity, and `list_refs` hands out exactly
+        // that URL — so an unlink takes one, never a number. (A number could
+        // name two canonical rows, and a delete is no place to guess.)
+        let Selector::Url { url } = selector else {
+            return Err(
+                "unlink_ref removes one link by its exact URL: take the `url` `list_refs` \
+                 returned and pass that (not a number)"
+                    .to_owned(),
+            );
         };
+        let url = canonical_ref_url(&url)?;
         let (removed, refs) = store
-            .remove_ref(root, session, &stored.url)
+            .remove_ref(root, session, &url)
             .await
             .map_err(|e| format!("{e:#}"))?;
-        let removed = removed.unwrap_or(stored);
+        // The store reports what it ACTUALLY removed: nothing when the link
+        // was already gone (a concurrent unlink), and only a removed row may
+        // clear a cache entry — by its own kind and canonical URL.
+        let Some(removed) = removed else {
+            return Err(format!("no such link: {url}"));
+        };
         crate::link_status::forget(session, &removed.kind, &removed.url);
-        return Ok(render(refs, None));
+        return Ok(render(refs));
     }
-    let (resolved, note) = resolve_selector(workspace, selector).await?;
+    let resolved = resolve_selector(workspace, selector).await?;
     // The store canonicalizes the URL, and only a row this add CREATES gets a
     // new add-time baseline: an idempotent re-add of an already-linked object
     // keeps the one that is still running, and the row, label and url it
@@ -229,7 +216,7 @@ pub(crate) async fn execute(
         .add_ref(root, session, resolved.kind, &resolved.url)
         .await
         .map_err(|e| format!("{e:#}"))?;
-    Ok(render(refs, note))
+    Ok(render(refs))
 }
 
 fn parse_selector(tool: &str, object: &Map<String, Value>) -> Result<Selector, String> {
@@ -246,9 +233,7 @@ fn parse_selector(tool: &str, object: &Map<String, Value>) -> Result<Selector, S
     }
     let text = optional_string(object.get("ref"), "ref")?
         .filter(|text| !text.trim().is_empty())
-        .ok_or_else(|| {
-            format!("{tool} needs `ref`: a number (27, #27, pr27, issue27) or a full URL")
-        })?;
+        .ok_or_else(|| format!("{tool} needs `ref`: a number (27 or #27) or a full http(s) URL"))?;
     let repo = optional_string(object.get("repo"), "repo")?;
     if let Some(number) = number_of(&text) {
         return Ok(Selector::Number { number, repo });
@@ -263,18 +248,17 @@ fn parse_selector(tool: &str, object: &Map<String, Value>) -> Result<Selector, S
     })
 }
 
-/// The number a `ref` spells: `27`, `#27`, `pr27` or `issue27`.
+/// The number a `ref` spells: `27` or `#27`, and nothing else.
 ///
-/// The prefixes are CONVENIENCE, never a declaration: one repository shares a
-/// number space, so what `pr27` denotes is still whatever GitHub says 27 is.
+/// ONE syntax for both paths (tool and web editor). `pr27`, `issue27`,
+/// `pull 29` and `#pr27` are NOT numbers — no spelling may claim a kind, and
+/// a number never says which one it is: they fall through to the URL path,
+/// which refuses them with the accepted forms.
 fn number_of(raw: &str) -> Option<u64> {
-    let lowered = raw.trim().to_ascii_lowercase();
-    let digits = lowered
-        .strip_prefix('#')
-        .or_else(|| lowered.strip_prefix("issue"))
-        .or_else(|| lowered.strip_prefix("pr"))
-        .unwrap_or(&lowered)
-        .trim();
+    let text = raw.trim();
+    // One optional `#`, IMMEDIATELY followed by the digits: `# 27` is not a
+    // number (it is a `ref` that falls through to the URL path and fails).
+    let digits = text.strip_prefix('#').unwrap_or(text);
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -293,54 +277,21 @@ fn number_of(raw: &str) -> Option<u64> {
 async fn resolve_selector(
     workspace: Option<&Path>,
     selector: Selector,
-) -> Result<(Resolved, Option<String>), String> {
+) -> Result<Resolved, String> {
     match selector {
         Selector::Url { url } => {
             // ONE classifier, the same one the HTTP add uses: it decides the
             // kind and the canonical (object) form together, so a raw URL and
-            // a canonicalized one can never answer differently.
-            let (kind, url) = canonical_ref_object(&url)?;
-            Ok((Resolved { kind, url }, None))
+            // a canonicalized one can never answer differently. A `ref` that
+            // is neither a number nor a URL is refused HERE, naming the
+            // accepted forms (so `pr27` and `issue27` cannot smuggle a kind).
+            let (kind, url) = canonical_ref_object(&url).map_err(|why| {
+                format!("`ref` must be a number (27 or #27) or a full http(s) URL — {why}")
+            })?;
+            Ok(Resolved { kind, url })
         }
         Selector::Number { number, repo } => {
             resolve_bare_number(workspace, number, repo.as_deref()).await
-        }
-    }
-}
-
-/// One `unlink_ref` target: every canonical URL this selector may denote.
-struct Removal {
-    /// Most likely first. A URL names exactly ONE (its own canonical form); a
-    /// NUMBER names up to two — the PR and the issue form — because the input
-    /// no longer says which, and a shared number space means at most one row.
-    candidates: Vec<String>,
-    /// How an absent link is named in the "no such link" error.
-    display: String,
-}
-
-/// Resolve a removal selector. A URL needs no kind: the stored row already
-/// says what it is, and the URL alone is what an unlink names.
-async fn resolve_removal(workspace: Option<&Path>, selector: Selector) -> Result<Removal, String> {
-    match selector {
-        Selector::Url { url } => {
-            let url = canonical_ref_url(&url)?;
-            Ok(Removal {
-                display: url.clone(),
-                candidates: vec![url],
-            })
-        }
-        Selector::Number { number, repo } => {
-            let path = repo_path(workspace, repo.as_deref()).await?;
-            let mut candidates = Vec::with_capacity(2);
-            for kind in ["pr", "issue"] {
-                candidates.push(resolve_number(workspace, kind, number, Some(&path)).await?);
-            }
-            Ok(Removal {
-                // The repository the way a stored row names it: the canonical
-                // lowercase identity, not the case the remote was cloned with.
-                display: format!("{}#{number}", path.to_ascii_lowercase()),
-                candidates,
-            })
         }
     }
 }
@@ -351,7 +302,7 @@ async fn resolve_removal(workspace: Option<&Path>, selector: Selector) -> Result
 /// The URL is not decoration: labels are lossy (`example.org/search?q=a` and
 /// `?q=b` render identically), so a caller that wants to `unlink_ref` what it
 /// just listed must pass the `url` back, never the label.
-fn render(refs: Vec<SessionRef>, note: Option<String>) -> String {
+fn render(refs: Vec<SessionRef>) -> String {
     let mut prs = Vec::new();
     let mut issues = Vec::new();
     let mut links = Vec::new();
@@ -370,14 +321,7 @@ fn render(refs: Vec<SessionRef>, note: Option<String>) -> String {
             _ => links.push(entry),
         }
     }
-    let mut view = json!({ "prs": prs, "issues": issues, "links": links });
-    // `note` is present only when the add had to ASSUME something (a number's
-    // kind, because GitHub could not be asked) — the same wording the HTTP
-    // reply carries, so no guess is ever silent.
-    if let Some(note) = note {
-        view["note"] = json!(note);
-    }
-    view.to_string()
+    json!({ "prs": prs, "issues": issues, "links": links }).to_string()
 }
 
 fn optional_string(value: Option<&Value>, name: &str) -> Result<Option<String>, String> {
@@ -463,37 +407,35 @@ enum Asked {
 /// answer. The URL is then built by [`resolve_number`], the same canonical
 /// path an explicit kind takes.
 ///
-/// Fails when the number does not exist (a 400 the caller can act on). When
-/// the lookup merely cannot RUN, the answer is still a link — PR, exactly like
-/// the old assumption — plus a note saying the kind was assumed, so a guess is
-/// never silent.
+/// Fails when GitHub cannot answer at all — a 404 (nothing is written) and,
+/// just as firmly, a lookup that cannot RUN: a guessed kind would store a row
+/// (and a chip, and a watch) pointing at the WRONG object, which no note can
+/// repair. The caller passes the full URL instead.
 pub(crate) async fn resolve_bare_number(
     workspace: Option<&Path>,
     number: u64,
     repo: Option<&str>,
-) -> Result<(Resolved, Option<String>), String> {
+) -> Result<Resolved, String> {
     let path = repo_path(workspace, repo).await?;
     // The message names the repository the way the stored row does: the
     // canonical lowercase identity, not whatever case the remote was cloned
     // with (`Acme/Widget` and `acme/widget` are one GitHub repository).
     let named = path.to_ascii_lowercase();
-    let (kind, note) = match ask_github(gh_program().as_str(), &path, number).await {
-        Asked::Kind(kind) => (kind, None),
+    let kind = match ask_github(gh_program().as_str(), &path, number).await {
+        Asked::Kind(kind) => kind,
         Asked::Missing => {
             return Err(format!(
                 "GitHub answered 404 for {named}#{number}: not found, or not visible to this token."
             ));
         }
-        Asked::Unavailable(why) => (
-            "pr",
-            Some(format!(
-                "kind assumed to be PR: GitHub could not be asked what {named}#{number} is ({why}) — \
-                 pass the full URL to be explicit"
-            )),
-        ),
+        Asked::Unavailable(why) => {
+            return Err(format!(
+                "cannot tell what {named}#{number} is: {why} — pass the full URL instead"
+            ));
+        }
     };
     let url = resolve_number(workspace, kind, number, Some(&path)).await?;
-    Ok((Resolved { kind, url }, note))
+    Ok(Resolved { kind, url })
 }
 
 /// The `gh` program the lookup runs: `gh`, or the fixture a test armed.
@@ -928,16 +870,18 @@ mod tests {
             ["https://github.com/acme/widget/pull/25"],
             "the stored identity is the lowercase form"
         );
+        // The unlink names the URL — an alias of the object still hits the
+        // one stored identity.
         let unlinked = execute(
             "unlink_ref",
             &store,
             root,
             workspace,
             "refs-upper",
-            &json!({"ref": "25"}),
+            &json!({"ref": "https://github.com/Acme/Widget/pulls/25/"}),
         )
         .await
-        .expect("the number form must unlink what it just linked");
+        .expect("the URL form must unlink what it just linked");
         assert_eq!(unlinked, r#"{"prs":[],"issues":[],"links":[]}"#);
     }
 }
@@ -975,26 +919,23 @@ mod tool_tests {
 
     #[test]
     fn tool_output_carries_labels_and_urls() {
-        let rendered = render(
-            vec![
-                SessionRef {
-                    kind: "pr".into(),
-                    url: "https://github.com/acme/widget/pull/25".into(),
-                    label: "acme/widget#25".into(),
-                },
-                SessionRef {
-                    kind: "issue".into(),
-                    url: "https://gitlab.com/acme/widget/-/issues/22".into(),
-                    label: "gitlab.com/acme/widget#22".into(),
-                },
-                SessionRef {
-                    kind: "link".into(),
-                    url: "https://example.com/docs/x".into(),
-                    label: "example.com/docs/x".into(),
-                },
-            ],
-            None,
-        );
+        let rendered = render(vec![
+            SessionRef {
+                kind: "pr".into(),
+                url: "https://github.com/acme/widget/pull/25".into(),
+                label: "acme/widget#25".into(),
+            },
+            SessionRef {
+                kind: "issue".into(),
+                url: "https://gitlab.com/acme/widget/-/issues/22".into(),
+                label: "gitlab.com/acme/widget#22".into(),
+            },
+            SessionRef {
+                kind: "link".into(),
+                url: "https://example.com/docs/x".into(),
+                label: "example.com/docs/x".into(),
+            },
+        ]);
         assert_eq!(
             rendered,
             r#"{"prs":[{"label":"acme/widget#25","url":"https://github.com/acme/widget/pull/25"}],"issues":[{"label":"gitlab.com/acme/widget#22","url":"https://gitlab.com/acme/widget/-/issues/22"}],"links":[{"label":"example.com/docs/x","url":"https://example.com/docs/x"}]}"#
@@ -1179,6 +1120,193 @@ mod tool_tests {
     /// A URL's kind comes from its OWN path, and nothing else: a GitHub
     /// `/pull/N` is a pull request, `/issues/N` an issue, and any other URL —
     /// another forge, a GitHub page that is not an object — is a plain link.
+    /// An unlink of something that is not linked names what was asked for —
+    /// the canonical URL, because a URL is what an unlink takes.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn unlink_of_an_unlinked_url_names_it() {
+        let store = in_memory_store().await;
+        let root = std::path::Path::new("/not-a-repo");
+        let error = execute(
+            "unlink_ref",
+            &store,
+            root,
+            None,
+            "s",
+            &json!({ "ref": "https://github.com/Acme/Widget/pulls/25/" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error, "no such link: https://github.com/acme/widget/pull/25",
+            "the refusal names the canonical form of what was asked for"
+        );
+        let error = execute(
+            "unlink_ref",
+            &store,
+            root,
+            None,
+            "s",
+            &json!({ "ref": "https://example.org/docs/x" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "no such link: https://example.org/docs/x");
+    }
+
+    /// A link removed by another caller between this call's listing and its
+    /// delete: the unlink reports "no such link" and clears NOTHING — no row
+    /// (a no-op delete) and, above all, no status cache entry for a row it
+    /// never removed.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn unlink_of_a_link_gone_meanwhile_reports_it_and_keeps_its_cached_status() {
+        let store = in_memory_store().await;
+        let root = std::path::Path::new("/not-a-repo");
+        let url = "https://github.com/race-probe/widget/pull/41";
+        execute("link_ref", &store, root, None, "s", &json!({ "ref": url }))
+            .await
+            .unwrap();
+        crate::link_status::seed_for_test(
+            "pr",
+            url,
+            crate::link_status::status_for_test(crate::link_status::READY, None, Vec::new(), None),
+        );
+        assert_eq!(
+            crate::link_status::cached_state("pr", url),
+            Some(crate::link_status::READY)
+        );
+
+        // The concurrent writer's delete lands first.
+        let (removed, left) = store.remove_ref(root, "s", url).await.unwrap();
+        assert!(removed.is_some() && left.is_empty());
+
+        let error = execute(
+            "unlink_ref",
+            &store,
+            root,
+            None,
+            "s",
+            &json!({ "ref": url }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, format!("no such link: {url}"));
+        assert!(
+            store.list_refs(root, "s").await.unwrap().is_empty(),
+            "nothing was re-created or half-removed"
+        );
+        assert_eq!(
+            crate::link_status::cached_state("pr", url),
+            Some(crate::link_status::READY),
+            "a failed unlink must not evict a cached status"
+        );
+    }
+
+    /// A bare number is DETECTED, not assumed: the same `ref` becomes a PR
+    /// row or an ISSUE row depending on what GitHub answers. `pr27` /
+    /// `issue27` / `#27` are only spelling — the number is what is resolved,
+    /// so a `pr30` that is really an issue is stored as an issue.
+    #[cfg(all(feature = "sqlite", unix))]
+    #[tokio::test]
+    async fn a_number_resolves_to_a_pr_or_an_issue() {
+        let store = in_memory_store().await;
+        let temp = git_workspace(Some("git@github.com:acme/widget.git"));
+        let root = temp.path();
+        let workspace = Some(root);
+
+        let (_gh, guard) = gh_answer("200 OK", PR_DOC);
+        for spelling in ["27", "#27", " 27 ", " #27"] {
+            let linked: Value = serde_json::from_str(
+                &execute(
+                    "link_ref",
+                    &store,
+                    root,
+                    workspace,
+                    "s",
+                    &json!({ "ref": spelling }),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                linked["prs"][0]["url"], "https://github.com/acme/widget/pull/27",
+                "{spelling} is number 27, and 27 is a pull request"
+            );
+            assert_eq!(
+                linked["prs"].as_array().unwrap().len(),
+                1,
+                "{spelling} is the SAME link, not a second row"
+            );
+        }
+        drop(guard);
+
+        // The same input, an ISSUE on GitHub's side: the row says issue.
+        let (_gh, _guard) = gh_answer("200 OK", ISSUE_DOC);
+        let linked: Value = serde_json::from_str(
+            &execute(
+                "link_ref",
+                &store,
+                root,
+                workspace,
+                "s",
+                &json!({ "ref": "30" }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            linked["issues"][0]["url"],
+            "https://github.com/acme/widget/issues/30"
+        );
+        assert_eq!(
+            store
+                .list_refs(root, "s")
+                .await
+                .unwrap()
+                .iter()
+                .map(|link| (link.kind.as_str(), link.url.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("pr", "https://github.com/acme/widget/pull/27"),
+                ("issue", "https://github.com/acme/widget/issues/30"),
+            ],
+            "the detected kind is what the row carries"
+        );
+
+        // ONE number syntax: a prefix may not name a kind, and every
+        // non-number goes down the URL path, which refuses it with the
+        // accepted forms (and stores nothing).
+        let before = store.list_refs(root, "s").await.unwrap().len();
+        for not_a_number in ["pr27", "issue27", "#pr27", "pull 29", "pr #30"] {
+            let error = execute(
+                "link_ref",
+                &store,
+                root,
+                workspace,
+                "s",
+                &json!({ "ref": not_a_number }),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.contains("27 or #27") && error.contains("full http(s) URL"),
+                "{not_a_number:?} is not a number, and the refusal names the accepted \
+                 forms: {error}"
+            );
+        }
+        assert_eq!(
+            store.list_refs(root, "s").await.unwrap().len(),
+            before,
+            "no refused spelling stored a row"
+        );
+    }
+
+    /// A URL's kind comes from its OWN path, and nothing else: a GitHub
+    /// `/pull/N` is a pull request, `/issues/N` an issue, and any other URL —
+    /// another forge, a GitHub page that is not an object — is a plain link.
     /// There is no kind input left to override or to require.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
@@ -1245,8 +1373,9 @@ mod tool_tests {
             1,
             "`+27` is pull 27 on this path exactly as on the HTTP one"
         );
-        // No GitHub object in the path — another forge's `issues/7`, a GitHub
-        // page, a case-sensitive action — a plain link, stored as given.
+        // No GitHub object in the path — another forge's `issues/7`, a GitLab
+        // merge request, a GitHub page, a case-sensitive action — a plain
+        // link, stored as given.
         for url in [
             "https://example.org/tracker/7",
             "https://example.org/a/b/issues/7",
@@ -1271,118 +1400,12 @@ mod tool_tests {
         }
     }
 
+    /// `unlink_ref` removes by EXACT URL only. A number is refused outright and
+    /// NOTHING is deleted: one repository shares a number space, so a number
+    /// can name two canonical rows — and a delete is no place to guess.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
-    async fn unlink_of_an_unlinked_number_names_it() {
-        let store = in_memory_store().await;
-        let temp = git_workspace(Some("git@github.com:discord9/e-agent.git"));
-        let root = temp.path();
-        let workspace = Some(root);
-        let error = execute(
-            "unlink_ref",
-            &store,
-            root,
-            workspace,
-            "s",
-            &json!({"ref": "#25"}),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error, "no such link: discord9/e-agent#25");
-        let error = execute(
-            "unlink_ref",
-            &store,
-            root,
-            workspace,
-            "s",
-            &json!({"ref": "issue22"}),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error, "no such link: discord9/e-agent#22");
-    }
-
-    /// A bare number is DETECTED, not assumed: the same `ref` becomes a PR
-    /// row or an ISSUE row depending on what GitHub answers. `pr27` /
-    /// `issue27` / `#27` are only spelling — the number is what is resolved,
-    /// so a `pr30` that is really an issue is stored as an issue.
-    #[cfg(all(feature = "sqlite", unix))]
-    #[tokio::test]
-    async fn a_number_resolves_to_a_pr_or_an_issue() {
-        let store = in_memory_store().await;
-        let temp = git_workspace(Some("git@github.com:acme/widget.git"));
-        let root = temp.path();
-        let workspace = Some(root);
-
-        let (_gh, guard) = gh_answer("200 OK", PR_DOC);
-        for spelling in ["27", "#27", "pr27"] {
-            let linked: Value = serde_json::from_str(
-                &execute(
-                    "link_ref",
-                    &store,
-                    root,
-                    workspace,
-                    "s",
-                    &json!({ "ref": spelling }),
-                )
-                .await
-                .unwrap(),
-            )
-            .unwrap();
-            assert_eq!(
-                linked["prs"][0]["url"], "https://github.com/acme/widget/pull/27",
-                "{spelling} is number 27, and 27 is a pull request"
-            );
-            assert_eq!(
-                linked["prs"].as_array().unwrap().len(),
-                1,
-                "{spelling} is the SAME link, not a second row"
-            );
-        }
-        drop(guard);
-
-        // The same input, an ISSUE on GitHub's side: the row says issue.
-        let (_gh, _guard) = gh_answer("200 OK", ISSUE_DOC);
-        let linked: Value = serde_json::from_str(
-            &execute(
-                "link_ref",
-                &store,
-                root,
-                workspace,
-                "s",
-                &json!({ "ref": "issue30" }),
-            )
-            .await
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            linked["issues"][0]["url"],
-            "https://github.com/acme/widget/issues/30"
-        );
-        assert_eq!(
-            store
-                .list_refs(root, "s")
-                .await
-                .unwrap()
-                .iter()
-                .map(|link| (link.kind.as_str(), link.url.as_str()))
-                .collect::<Vec<_>>(),
-            [
-                ("pr", "https://github.com/acme/widget/pull/27"),
-                ("issue", "https://github.com/acme/widget/issues/30"),
-            ],
-            "the detected kind is what the row carries"
-        );
-    }
-
-    /// A store can hold BOTH canonical rows for one number — one added while
-    /// `gh` was unavailable and defaulted to PR. An unlink by number must
-    /// then delete NOTHING and name both URLs: picking the first would
-    /// silently delete the assumed one.
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn unlink_by_number_refuses_when_both_canonical_rows_exist() {
+    async fn unlink_ref_refuses_a_number_and_deletes_nothing() {
         let store = in_memory_store().await;
         let temp = git_workspace(Some("git@github.com:acme/widget.git"));
         let root = temp.path();
@@ -1393,105 +1416,65 @@ mod tool_tests {
         ] {
             store.add_ref(root, "s", kind, url).await.unwrap();
         }
-        let error = execute(
-            "unlink_ref",
-            &store,
-            root,
-            workspace,
-            "s",
-            &json!({ "ref": "27" }),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            error.contains("more than one stored link")
-                && error.contains("https://github.com/acme/widget/pull/27")
-                && error.contains("https://github.com/acme/widget/issues/27")
-                && error.contains("pass the exact URL"),
-            "both URLs are named and nothing is deleted: {error}"
-        );
+        for number in ["27", "#27"] {
+            let error = execute(
+                "unlink_ref",
+                &store,
+                root,
+                workspace,
+                "s",
+                &json!({ "ref": number }),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.contains("exact URL") && error.contains("not a number"),
+                "{number} is not a removal selector, and the refusal says what is: {error}"
+            );
+        }
         assert_eq!(
             store.list_refs(root, "s").await.unwrap().len(),
             2,
-            "the refusal deletes nothing"
+            "a refused unlink deletes nothing"
         );
-        // The exact URL still removes exactly that row.
-        let left: Value = serde_json::from_str(
-            &execute(
-                "unlink_ref",
-                &store,
-                root,
-                workspace,
-                "s",
-                &json!({ "ref": "https://github.com/acme/widget/issues/27" }),
-            )
-            .await
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(left["issues"].as_array().unwrap().len(), 0);
-        assert_eq!(left["prs"].as_array().unwrap().len(), 1);
     }
 
-    /// An unlink by NUMBER cannot say which canonical form exists, so both are
-    /// tried: the number space is shared, so at most one row is there. A
-    /// number that names nothing is "no such link", not a silent success.
-    #[cfg(all(feature = "sqlite", unix))]
+    /// A URL removes exactly that link — the PR form and the issue form alike.
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
-    async fn unlink_by_number_removes_whichever_row_exists() {
+    async fn unlink_by_url_removes_each_kind() {
         let store = in_memory_store().await;
-        let temp = git_workspace(Some("git@github.com:acme/widget.git"));
-        let root = temp.path();
-        let workspace = Some(root);
-        let (_gh, guard) = gh_answer("200 OK", PR_DOC);
-        execute(
-            "link_ref",
-            &store,
-            root,
-            workspace,
-            "s",
-            &json!({ "ref": "27" }),
-        )
-        .await
-        .unwrap();
-        drop(guard);
-        let (_gh, _guard) = gh_answer("200 OK", ISSUE_DOC);
-        execute(
-            "link_ref",
-            &store,
-            root,
-            workspace,
-            "s",
-            &json!({ "ref": "30" }),
-        )
-        .await
-        .unwrap();
-
-        // The PR row: only `/pull/27` exists, and the PR candidate is tried.
+        let root = std::path::Path::new("/not-a-repo");
+        let pr = "https://github.com/acme/widget/pull/27";
+        let issue = "https://github.com/acme/widget/issues/30";
+        for url in [pr, issue] {
+            execute("link_ref", &store, root, None, "s", &json!({ "ref": url }))
+                .await
+                .unwrap();
+        }
         let left: Value = serde_json::from_str(
             &execute(
                 "unlink_ref",
                 &store,
                 root,
-                workspace,
+                None,
                 "s",
-                &json!({ "ref": "#27" }),
+                &json!({ "ref": "https://github.com/Acme/Widget/pulls/27/" }),
             )
             .await
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(left["prs"].as_array().unwrap().len(), 0);
+        assert!(left["prs"].as_array().unwrap().is_empty(), "the PR is gone");
         assert_eq!(left["issues"].as_array().unwrap().len(), 1);
-        // The ISSUE row: `/pull/30` is not a row, `/issues/30` is.
         let left: Value = serde_json::from_str(
             &execute(
                 "unlink_ref",
                 &store,
                 root,
-                workspace,
+                None,
                 "s",
-                &json!({ "ref": "issue30" }),
+                &json!({ "ref": issue }),
             )
             .await
             .unwrap(),
@@ -1499,18 +1482,26 @@ mod tool_tests {
         .unwrap();
         assert!(left["issues"].as_array().unwrap().is_empty());
         assert!(store.list_refs(root, "s").await.unwrap().is_empty());
-        // Neither candidate exists.
+        // Linking one and unlinking the OTHER canonical URL of the same number
+        // is "no such link": different objects, different rows.
+        execute("link_ref", &store, root, None, "s", &json!({ "ref": pr }))
+            .await
+            .unwrap();
         let error = execute(
             "unlink_ref",
             &store,
             root,
-            workspace,
+            None,
             "s",
-            &json!({ "ref": "pr31" }),
+            &json!({ "ref": "https://github.com/acme/widget/issues/27" }),
         )
         .await
         .unwrap_err();
-        assert_eq!(error, "no such link: acme/widget#31");
+        assert_eq!(
+            error,
+            "no such link: https://github.com/acme/widget/issues/27"
+        );
+        assert_eq!(store.list_refs(root, "s").await.unwrap().len(), 1);
     }
 
     #[cfg(feature = "sqlite")]
@@ -1624,18 +1615,15 @@ mod tool_tests {
         ] {
             assert!(parse(invalid.clone()).is_err(), "{invalid}");
         }
-        // `#`, `pr` and `issue` are spelling, never a declaration.
-        for (text, number) in [
-            ("27", 27),
-            ("#27", 27),
-            ("pr27", 27),
-            ("issue27", 27),
-            (" PR27 ", 27),
-            ("# 27", 27),
-        ] {
+        // ONE number syntax: digits, optionally behind a single `#`. No prefix
+        // may claim a kind, so `pr27`/`issue27`/`#pr27` are not numbers.
+        for (text, number) in [("27", 27), ("#27", 27), (" 27 ", 27), (" #27 ", 27)] {
             assert_eq!(number_of(text), Some(number), "{text}");
         }
-        for not_a_number in ["", "#", "pr", "issue", "0", "#0", "pr0", "prx", "27.5"] {
+        for not_a_number in [
+            "", "#", "pr", "issue", "0", "#0", "pr0", "prx", "27.5", "pr27", "issue27", "#pr27",
+            "# 27", "pull 29",
+        ] {
             assert_eq!(number_of(not_a_number), None, "{not_a_number}");
         }
     }

@@ -1721,7 +1721,7 @@ function buildChatRefEditor(st) {
   const input = document.createElement("input");
   input.className = "chat-ref-input";
   input.type = "text";
-  input.placeholder = "27、#27、pr27 或完整 URL";
+  input.placeholder = "27、#27 或完整 URL";
   input.value = st.draft || "";
   input.addEventListener("input", () => { st.draft = input.value; });
   const submit = el("button", "chat-ref-submit", st.busy ? "添加中…" : "添加");
@@ -1740,10 +1740,10 @@ function buildChatRefEditor(st) {
   return form;
 }
 
-/* 一个输入框解决：编号（`27`、`#27`、`pr27`、`issue27`）或完整 URL。前缀只是
-   写法上的方便，不是类型声明——数字的类型由服务端问 GitHub 判定（问不到时才按
-   PR 添加并在编辑器里说明），URL 的类型看它自己的路径（GitHub 的 pull/issue 就是
-   那个对象，其余都是普通链接）。被拒绝的输入保留在输入框并就地显示原因。 */
+/* 一个输入框解决：编号（`27` 或 `#27`，没有别的前缀写法）或完整 URL。数字的类型
+   由服务端问 GitHub 判定，问不到就报错、不落库；URL 的类型看它自己的路径（GitHub
+   的 pull/issue 就是那个对象，其余都是普通链接）。被拒绝的输入保留在输入框并就地
+   显示原因。 */
 async function submitChatRef(raw) {
   const st = state.sessionRefs;
   if (!st || st.busy) return;
@@ -1752,7 +1752,7 @@ async function submitChatRef(raw) {
   const text = String(raw == null ? "" : raw).trim();
   st.draft = raw == null ? "" : String(raw);
   if (!text) {
-    st.error = "请输入编号（27、#27、pr27）或完整 URL";
+    st.error = "请输入编号（27、#27）或完整 URL";
     st.editorOpen = true;
     renderChatRefs();
     return;
@@ -1762,9 +1762,10 @@ async function submitChatRef(raw) {
   st.busy = true;
   st.error = "";
   renderChatRefs();
-  // `#` / `pr` / `issue` 只是写法：去掉后全是数字就发 `number`（服务端判定
-  // 它是 PR 还是 Issue），其余按 `url` 原样发（服务端负责规范化）。
-  const digits = text.replace(/^#/, "").replace(/^(issue|pr)/i, "").trim();
+  // 数字只有一种写法：可选一个 `#` 后跟数字（与工具同一条规则）。`pr27` /
+  // `issue27` 不是数字——它们按 `url` 原样发，服务端按同一规则拒绝并说明可接受
+  // 的形式。数字的 PR / Issue 由服务端判定。
+  const digits = text.replace(/^#/, "").trim();
   const body = /^\d+$/.test(digits) ? { number: Number(digits) } : { url: text };
   // POST 期间 agent 侧可能新增/移除链接（refreshChatRefs 只换 chips，不换编辑
   // 器状态），所以回来的结果写回当前的 state.sessionRefs，而不是闭包里可能
@@ -1783,15 +1784,13 @@ async function submitChatRef(raw) {
     if (!live) return;
     live.refs = Array.isArray(data.refs) ? data.refs : [];
     live.busy = false;
-    // `note` 只在服务端不得不「猜」类型时出现（GitHub 问不到）：链接已经加好，
-    // 所以 chips 照常更新，把原因留在编辑器的提示位并把输入留给用户纠正。
-    live.editorOpen = !!data.note;
-    live.error = data.note ? String(data.note) : "";
-    if (!data.note) live.draft = "";
+    live.editorOpen = false;
+    live.draft = "";
+    live.error = "";
     renderChatRefs();
     // 浮层关掉后焦点回到开关按钮，键盘用户不会掉到 body 上。
     const btn = els.chatRefs && els.chatRefs.querySelector(".chat-ref-add");
-    if (!live.editorOpen && btn && btn.focus) btn.focus();
+    if (btn && btn.focus) btn.focus();
     fetchChatRefStatuses(id);
   } catch (e) {
     if (state.sessionId !== id || state.workspace.id !== wsId) return;

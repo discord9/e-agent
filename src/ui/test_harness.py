@@ -1428,10 +1428,9 @@ async function main(){
               "open=" + openedAt + " after=" + livePop.style.left);
             window.innerWidth = prevVW; window.innerHeight = prevVH;
 
-            /* 编辑器只有一个输入框：编号（`27`、`#27`、`pr27`、`issue27`）发
-               `{number}`，URL 发 `{url}`——没有类型选择器，也没有按模式变化的
-               占位符。`note`（服务端不得不猜类型时的说明）留在编辑器提示位，
-               链接照常出现在 chips 里。 */
+            /* 编辑器只有一个输入框：编号（`27` 或 `#27`，没有别的前缀写法）发
+               `{number}`，其余按 `{url}` 原样发——没有类型选择器，也没有按模式
+               变化的占位符。`pr27` 之类不是数字，由服务端按同一规则拒绝。 */
             const beforeRefFetch=globalThis.fetch;
             const refPostBodies=[];
             let refReply={supported:true, refs:[]};
@@ -1477,23 +1476,26 @@ async function main(){
                 && !oneInput.querySelector(".chat-ref-kind")
                 && oneInput.querySelectorAll("input").length===1,
                 "inputs="+oneInput.querySelectorAll("input").length);
-              focusedChk("the placeholder names the number forms and a URL",
-                oneInput.querySelector(".chat-ref-input").placeholder==="27、#27、pr27 或完整 URL",
+              focusedChk("the placeholder names the one number form and a URL",
+                oneInput.querySelector(".chat-ref-input").placeholder==="27、#27 或完整 URL",
                 "placeholder="+oneInput.querySelector(".chat-ref-input").placeholder);
 
               const bare=await submitRef("29");
               focusedChk("a typed number posts {number} and no kind",
                 JSON.stringify(bare.sent)==='{"number":29}',
                 "body="+JSON.stringify(bare.sent));
-              focusedChk("a reply without a note still closes the editor",
+              focusedChk("a successful add closes the editor",
                 !host.querySelector(".chat-ref-float-editor"));
               const hashed=await submitRef("  #29  ");
               focusedChk("a typed #29 posts the same {number}",
                 JSON.stringify(hashed.sent)==='{"number":29}',
                 "body="+JSON.stringify(hashed.sent));
+              // ONE number syntax: `pr29` is not a number, so it goes out as a
+              // URL ref — and the server refuses it with the same rule the
+              // tool applies (no prefix may claim a kind).
               const prefixed=await submitRef("pr29");
-              focusedChk("a typed pr29 posts the same {number}",
-                JSON.stringify(prefixed.sent)==='{"number":29}',
+              focusedChk("a typed pr29 is NOT a number — it goes out as a URL ref",
+                JSON.stringify(prefixed.sent)==='{"url":"pr29"}',
                 "body="+JSON.stringify(prefixed.sent));
               const urlForm=await submitRef("https://github.com/acme/widget/pull/31");
               focusedChk("a typed URL posts {url}",
@@ -1503,27 +1505,11 @@ async function main(){
               focusedChk("a non-GitHub URL is still just a URL",
                 JSON.stringify(plainUrl.sent)==='{"url":"https://example.org/docs/x"}',
                 "body="+JSON.stringify(plainUrl.sent));
-              // 服务端只能猜类型时回一个 note：链接照常加好，说明留在编辑器里。
-              const noteText="kind assumed to be PR: GitHub could not be asked what acme/widget#31 is "
-                + "(no `gh`)";
-              refReply={supported:true, note:noteText, refs:[
-                {kind:"pr", url:"https://github.com/acme/widget/pull/31",
-                  label:"acme/widget#31", short:"#31"}]};
-              const noted=await submitRef("31");
-              const noteShown=String((host.querySelector(".chat-ref-error")||{}).textContent||"");
-              focusedChk("an assumed kind is shown in the editor slot and the link is kept",
-                JSON.stringify(noted.sent)==='{"number":31}'
-                && !!host.querySelector(".chat-ref-float-editor")
-                && noteShown===noteText
-                && state.sessionRefs.draft==="31"
-                && !!chipFor("https://github.com/acme/widget/pull/31"),
-                "note="+noteShown);
-              refReply={supported:true, refs:[]};
               const empty=await submitRef("");
               const emptyShown=String((host.querySelector(".chat-ref-error")||{}).textContent||"");
               focusedChk("empty input shows the one message naming both forms",
                 empty.sent===null
-                && emptyShown==="请输入编号（27、#27、pr27）或完整 URL"
+                && emptyShown==="请输入编号（27、#27）或完整 URL"
                 && String(state.sessionRefs.error)===emptyShown,
                 "error="+emptyShown);
             } catch (e) {
