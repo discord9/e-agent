@@ -6944,17 +6944,20 @@ async fn adding_an_alias_of_a_linked_object_is_one_idempotent_row() {
 
     // An alias also removes the one row: the URL is canonicalized the same
     // way on both sides.
-    assert!(
-        store
-            .remove_ref(
-                &root,
-                &sid,
-                "https://github.com/Acme/Widget/pull/27#discussion_r1729"
-            )
-            .await
-            .unwrap()
-            .is_empty()
+    let (removed, left) = store
+        .remove_ref(
+            &root,
+            &sid,
+            "https://github.com/Acme/Widget/pull/27#discussion_r1729",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        removed.map(|row| row.url),
+        Some("https://github.com/acme/widget/pull/27".to_owned()),
+        "the removed row comes back, canonicalized"
     );
+    assert!(left.is_empty());
     drop(root);
 }
 

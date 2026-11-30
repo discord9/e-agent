@@ -926,7 +926,7 @@ async function main(){
           {kind:"link", url:plainUrl, label:"example.org/docs/x"},
         ],
         statuses:{[prUrl]:ready, [unknownUrl]:unknown},
-        editorOpen:false, kind:"", draft:"", error:"", busy:false, retrying:"", refreshing:false,
+        editorOpen:false, draft:"", error:"", busy:false, retrying:"", refreshing:false,
       };
       renderChatRefs();
       const host=elsById["chatRefs"];
@@ -1305,8 +1305,9 @@ async function main(){
               && floatEdit.getAttribute("role")==="dialog"
               && floatEdit.getAttribute("aria-modal")==="false"
               && floatEdit.getAttribute("aria-label")==="添加链接"
-              && !!floatEdit.querySelector(".chat-ref-kind")
               && !!floatEdit.querySelector(".chat-ref-input")
+              && !floatEdit.querySelector("select")
+              && !floatEdit.querySelector(".chat-ref-kind")
               && !!floatEdit.querySelector(".chat-ref-submit")
               && !!floatEdit.querySelector(".chat-ref-cancel"));
             focusedChk("the editor float is not inside the strip",
@@ -1426,6 +1427,128 @@ async function main(){
               openedAt === "300px" && livePop.style.left === "180px",
               "open=" + openedAt + " after=" + livePop.style.left);
             window.innerWidth = prevVW; window.innerHeight = prevVH;
+
+            /* 编辑器只有一个输入框：编号（`27` 或 `#27`，没有别的前缀写法）发
+               `{number}`，其余按 `{url}` 原样发——没有类型选择器，也没有按模式
+               变化的占位符。`pr27` 之类不是数字，由服务端按同一规则拒绝。 */
+            const beforeRefFetch=globalThis.fetch;
+            const refPostBodies=[];
+            let refReply={supported:true, refs:[]};
+            try {
+              globalThis.fetch=(url, opts={})=>{
+                const text=String(url);
+                const method=String((opts&&opts.method)||"GET").toUpperCase();
+                if (text.includes("/refs/status")) {
+                  return resp(200, JSON.stringify({supported:true, statuses:{}}), opts.signal);
+                }
+                if (text.endsWith("/refs") && method==="POST") {
+                  refPostBodies.push(JSON.parse(String(opts.body||"{}")));
+                  return resp(200, JSON.stringify(refReply), opts.signal);
+                }
+                return beforeRefFetch(url, opts);
+              };
+              const submitRef=async (raw)=>{
+                state.sessionRefs.editorOpen=true;
+                state.sessionRefs.draft="";
+                state.sessionRefs.error="";
+                state.sessionRefs.busy=false;
+                renderChatRefs();
+                const floatRef=host.querySelector(".chat-ref-float-editor");
+                const inputRef=floatRef.querySelector(".chat-ref-input");
+                const placeholder=inputRef.placeholder;
+                inputRef.value=raw;
+                inputRef._listeners["input"][0]();
+                const before=refPostBodies.length;
+                floatRef.querySelector(".chat-ref-submit")._listeners["click"][0](
+                  {preventDefault(){}, stopPropagation(){}});
+                await flush();
+                const sent=refPostBodies.length>before ? refPostBodies[refPostBodies.length-1] : null;
+                return {placeholder, sent};
+              };
+
+              state.sessionRefs.editorOpen=true;
+              renderChatRefs();
+              const oneInput=host.querySelector(".chat-ref-float-editor");
+              focusedChk("the editor is ONE input and no kind selector",
+                !!oneInput
+                && !!oneInput.querySelector(".chat-ref-input")
+                && !oneInput.querySelector("select")
+                && !oneInput.querySelector(".chat-ref-kind")
+                && oneInput.querySelectorAll("input").length===1,
+                "inputs="+oneInput.querySelectorAll("input").length);
+              focusedChk("the placeholder names the one number form and a URL",
+                oneInput.querySelector(".chat-ref-input").placeholder==="27、#27 或完整 URL",
+                "placeholder="+oneInput.querySelector(".chat-ref-input").placeholder);
+
+              const bare=await submitRef("29");
+              focusedChk("a typed number posts {number} and no kind",
+                JSON.stringify(bare.sent)==='{"number":29}',
+                "body="+JSON.stringify(bare.sent));
+              focusedChk("a successful add closes the editor",
+                !host.querySelector(".chat-ref-float-editor"));
+              const hashed=await submitRef("  #29  ");
+              focusedChk("a typed #29 posts the same {number}",
+                JSON.stringify(hashed.sent)==='{"number":29}',
+                "body="+JSON.stringify(hashed.sent));
+              // ONE number syntax: `pr29` is not a number, so it goes out as a
+              // URL ref — and the server refuses it with the same rule the
+              // tool applies (no prefix may claim a kind).
+              const prefixed=await submitRef("pr29");
+              focusedChk("a typed pr29 is NOT a number — it goes out as a URL ref",
+                JSON.stringify(prefixed.sent)==='{"url":"pr29"}',
+                "body="+JSON.stringify(prefixed.sent));
+              const urlForm=await submitRef("https://github.com/acme/widget/pull/31");
+              focusedChk("a typed URL posts {url}",
+                JSON.stringify(urlForm.sent)==='{"url":"https://github.com/acme/widget/pull/31"}',
+                "body="+JSON.stringify(urlForm.sent));
+              const plainUrl=await submitRef("https://example.org/docs/x");
+              focusedChk("a non-GitHub URL is still just a URL",
+                JSON.stringify(plainUrl.sent)==='{"url":"https://example.org/docs/x"}',
+                "body="+JSON.stringify(plainUrl.sent));
+              // ONE number grammar, exactly: ` #27 ` is a number, `# 27` is
+              // not (the space makes it a URL `ref`, which the server refuses
+              // with the accepted forms), and the browser refuses what it
+              // cannot send EXACTLY — `0`, and anything past 2^53, which
+              // JavaScript would silently round to a different number.
+              const spaced=await submitRef(" #27 ");
+              focusedChk("` #27 ` (outer spaces only) is the number 27",
+                JSON.stringify(spaced.sent)==='{"number":27}',
+                "body="+JSON.stringify(spaced.sent));
+              const innerSpace=await submitRef("# 27");
+              focusedChk("`# 27` is NOT a number — it goes out as a URL ref",
+                JSON.stringify(innerSpace.sent)==='{"url":"# 27"}',
+                "body="+JSON.stringify(innerSpace.sent));
+              const beforeBig=refPostBodies.length;
+              const tooBig=await submitRef("9007199254740993");
+              const tooBigShown=String((host.querySelector(".chat-ref-error")||{}).textContent||"");
+              focusedChk("a number beyond 2^53 is refused in the browser, never rounded and sent",
+                refPostBodies.length===beforeBig
+                && /27/.test(tooBigShown) && /# 27|#27/.test(tooBigShown) && /URL/.test(tooBigShown),
+                "posts="+(refPostBodies.length-beforeBig)+" error="+tooBigShown);
+              const beforeZero=refPostBodies.length;
+              await submitRef("0");
+              const zeroShown=String((host.querySelector(".chat-ref-error")||{}).textContent||"");
+              focusedChk("0 is refused in the browser with the same message",
+                refPostBodies.length===beforeZero && /#27/.test(zeroShown) && /URL/.test(zeroShown),
+                "error="+zeroShown);
+              const empty=await submitRef("");
+              const emptyShown=String((host.querySelector(".chat-ref-error")||{}).textContent||"");
+              focusedChk("empty input shows the one message naming both forms",
+                empty.sent===null
+                && emptyShown==="请输入编号（27、#27）或完整 URL"
+                && String(state.sessionRefs.error)===emptyShown,
+                "error="+emptyShown);
+            } catch (e) {
+              focusedChk("ref editor input shape assertions", false, String(e && e.stack || e));
+            } finally {
+              globalThis.fetch=beforeRefFetch;
+              state.sessionRefs.refs=keepRefs;
+              state.sessionRefs.editorOpen=false;
+              state.sessionRefs.draft="";
+              state.sessionRefs.error="";
+              state.sessionRefs.busy=false;
+              renderChatRefs();
+            }
           } catch (e) {
             focusedChk("one-row scroll strip assertions", false, String(e && e.stack || e));
           }

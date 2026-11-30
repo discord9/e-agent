@@ -1028,7 +1028,7 @@ async function fetchChatRefs(id) {
   const wsId = state.workspace.id;
   const epoch = sessionOpenEpoch;
   state.sessionRefs = {
-    id, supported: null, refs: [], statuses: {}, editorOpen: false, kind: "",
+    id, supported: null, refs: [], statuses: {}, editorOpen: false,
     draft: "", error: "", busy: false, retrying: "", refreshing: false, checking: false,
   };
   renderChatRefs();
@@ -1045,14 +1045,14 @@ async function fetchChatRefs(id) {
       refs,
       // 第一帧就有圆点：先用记忆里这些 URL 的上一次观测填上，不等 /refs/status。
       statuses: seedChatRefStatuses(refs, wsId),
-      editorOpen: false, kind: "", draft: "", error: "", busy: false,
+      editorOpen: false, draft: "", error: "", busy: false,
       retrying: "", refreshing: false, checking: false,
     };
   } catch (_e) {
     if (state.sessionId !== id || state.workspace.id !== wsId || epoch !== sessionOpenEpoch) return;
     // 读取失败不冒充「无链接」：隐藏编辑区，会话其余功能不受影响。
     state.sessionRefs = {
-      id, supported: null, refs: [], statuses: {}, editorOpen: false, kind: "",
+      id, supported: null, refs: [], statuses: {}, editorOpen: false,
       draft: "", error: "", busy: false, retrying: "", refreshing: false, checking: false,
     };
   }
@@ -1718,39 +1718,16 @@ function renderChatRefs() {
 
 function buildChatRefEditor(st) {
   const form = el("span", "chat-ref-editor");
-  const select = document.createElement("select");
-  select.className = "chat-ref-kind";
-  // "自动"（空值）由 URL 路径推断 pr/issue；显式选中的类型一律照办——绝不
-  // 因为 URL 长得像另一类就改掉用户的选择。
-  for (const [value, label] of [["", "自动"], ["pr", "PR"], ["issue", "Issue"], ["link", "链接"]]) {
-    const option = document.createElement("option");
-    option.value = value;
-    option.textContent = label;
-    select.append(option);
-  }
-  select.value = ["pr", "issue", "link"].includes(st.kind) ? st.kind : "";
   const input = document.createElement("input");
   input.className = "chat-ref-input";
   input.type = "text";
-  const applyPlaceholder = () => {
-    input.placeholder = select.value === "link"
-      ? "https://example.com/docs/x（仅接受 URL）"
-      : (select.value === ""
-        ? "https://github.com/owner/repo/pull/25（编号请先选 PR / Issue）"
-        : "25 或 https://github.com/owner/repo/pull/25");
-  };
-  select.addEventListener("change", () => {
-    st.kind = select.value;
-    st.error = "";
-    applyPlaceholder();
-  });
-  applyPlaceholder();
+  input.placeholder = "27、#27 或完整 URL";
   input.value = st.draft || "";
   input.addEventListener("input", () => { st.draft = input.value; });
   const submit = el("button", "chat-ref-submit", st.busy ? "添加中…" : "添加");
   submit.type = "button";
   submit.disabled = !!st.busy;
-  const run = () => submitChatRef(select.value, input.value);
+  const run = () => submitChatRef(input.value);
   submit.addEventListener("click", run);
   input.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") { ev.preventDefault(); run(); }
@@ -1758,37 +1735,47 @@ function buildChatRefEditor(st) {
   const cancel = el("button", "chat-ref-cancel", "取消");
   cancel.type = "button";
   cancel.addEventListener("click", () => closeChatRefEditor(true));
-  form.append(select, input, submit, cancel);
+  form.append(input, submit, cancel);
   if (st.error) form.append(el("span", "chat-ref-error", st.error));
   return form;
 }
 
-/* 输入 `25`（类型必须由选择器指定）或完整 URL。选择器选中具体类型时一律
-   照办（选 Issue + 非标准 issue URL 也记录成 issue）；只有「自动」才由 URL
-   路径推断 pr/issue。被拒绝的输入保留在输入框并就地显示原因。 */
-async function submitChatRef(kind, raw) {
+/* 一个输入框解决：编号（`27` 或 `#27`，没有别的前缀写法）或完整 URL。数字的类型
+   由服务端问 GitHub 判定，问不到就报错、不落库；URL 的类型看它自己的路径（GitHub
+   的 pull/issue 就是那个对象，其余都是普通链接）。被拒绝的输入保留在输入框并就地
+   显示原因。 */
+async function submitChatRef(raw) {
   const st = state.sessionRefs;
   if (!st || st.busy) return;
   const id = state.sessionId;
   const wsId = state.workspace.id;
   const text = String(raw == null ? "" : raw).trim();
-  st.kind = kind;
   st.draft = raw == null ? "" : String(raw);
   if (!text) {
-    st.error = kind === "link" ? "请输入完整链接 URL" : "请输入 PR/issue 编号或完整 URL";
+    st.error = "请输入编号（27、#27）或完整 URL";
     st.editorOpen = true;
     renderChatRefs();
     return;
+  }
+  // 数字只有一种写法，与工具逐字节相同：`^#?[0-9]+$` 作用于外层 trim 过的输入
+  // （` #27 ` 是数字，`# 27` 不是）。`0` 与超出 Number.MAX_SAFE_INTEGER 的值都
+  // 不是数字——浏览器发不出一个它无法精确表示的数字，四舍五入等于去查别的对象。
+  let body = { url: text };
+  if (/^#?[0-9]+$/.test(text)) {
+    const number = Number(text.replace(/^#/, ""));
+    if (number === 0 || number > Number.MAX_SAFE_INTEGER) {
+      st.error = "编号需为 1 以上的整数（27 或 #27）或完整 URL；过大的数字请直接用 URL";
+      st.editorOpen = true;
+      renderChatRefs();
+      return;
+    }
+    body = { number };
   }
   // 编号/纯链接的合法性只有服务端一处权威校验（POST 会把原因原样回显到编辑器）：
   // 前端不再重复一份可能漂移的规则。
   st.busy = true;
   st.error = "";
   renderChatRefs();
-  // URL 输入也带上选择器里的类型：「自动」才交给后端按 URL 路径推断。
-  const body = /^\d+$/.test(text)
-    ? { kind, number: Number(text) }
-    : (kind ? { kind, url: text } : { url: text });
   // POST 期间 agent 侧可能新增/移除链接（refreshChatRefs 只换 chips，不换编辑
   // 器状态），所以回来的结果写回当前的 state.sessionRefs，而不是闭包里可能
   // 已经过期的对象。
@@ -1837,7 +1824,7 @@ async function removeChatRef(ref) {
   const wsId = state.workspace.id;
   st.busy = true;
   try {
-    const query = "?kind=" + encodeURIComponent(ref.kind) + "&url=" + encodeURIComponent(ref.url);
+    const query = "?url=" + encodeURIComponent(ref.url);
     const res = await api("/api/sessions/" + encodeURIComponent(id) + "/refs" + query, { method: "DELETE" });
     const text = await res.text();
     if (!res.ok) throw new Error(text || ("HTTP " + res.status));
