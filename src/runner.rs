@@ -2,9 +2,10 @@
 
 use crate::{
     agent::{
-        Agent, AgentEvent, BACKGROUND_REMINDER, CompactionOutput, GoalStatus, ImagePart, Message,
-        Model, POLL_GUARD_TERMINATION_NOTICE, RoundOutput, SessionEntry, ToolCall, ToolOutput,
-        ToolSpec, is_poll_guard_terminate, poll_guard_fired, tool_error_content,
+        Agent, AgentEvent, BACKGROUND_REMINDER, CancellationSource, CompactionOutput, GoalStatus,
+        ImagePart, Message, Model, POLL_GUARD_TERMINATION_NOTICE, RoundOutput, SessionEntry,
+        ToolCall, ToolOutput, ToolSpec, is_poll_guard_terminate, poll_guard_fired,
+        tool_error_content,
     },
     model::{ImageRejection, image_rejection},
     poll_score::PollWatch,
@@ -25,10 +26,34 @@ use tokio::{
     task::JoinHandle,
 };
 
+/// One fixed choice of a `request_user_input` question. The answer the user
+/// submits is the option's `id`; `label` is the human-facing text the model
+/// gets back alongside it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct UserOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// One question. Empty `options` is the original free-text question and
+/// serializes exactly as before (no `options` key at all).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct UserQuestion {
     pub id: String,
     pub prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<UserOption>,
+    /// Whether `options` are suggestions the human may answer past in their own
+    /// words. Decided by the question's PRODUCER, never inferred from the shape
+    /// of `options`: `request_user_input` accepts free text (options are hints),
+    /// while an ACP permission question rejects anything but an offered id
+    /// because a non-option answer is a protocol error there. `false` is the
+    /// strict, options-only question and serializes exactly as before (no
+    /// `free_text` key at all).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub free_text: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -59,12 +84,146 @@ fn pending_questions(shared: &Shared) -> Vec<UserInputRequest> {
     requests
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptSubmission {
     Answered,
     Queued,
     Conflict,
     Closed,
+    /// The submitted text is not a valid answer to the open question (an id
+    /// that is not one of its options, or an empty answer). The plain message
+    /// names the allowed ids; the question stays answerable.
+    Invalid(String),
+}
+
+/// Why a tool's mid-call question ([`SessionHandle::ask_user`]) was refused.
+/// The reason decides the tool's next step, so it is a type: only
+/// [`Self::NoFrontend`] lets a tool apply a policy of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AskRefusal {
+    /// This session has no user-facing frontend (a delegate / btw / fork
+    /// child, or a tool bound outside the runner): nobody could answer, so
+    /// the tool keeps its own policy.
+    NoFrontend,
+    /// Another question is already open. Refuse this request; answering it
+    /// from a fallback policy would grant something no human was asked.
+    Busy,
+    /// The session is no longer live.
+    Closed,
+}
+
+/// The runner-side half of one admitted mid-call ask, carrying the session's
+/// ask-slot reservation for its whole life.
+///
+/// `SessionHandle::ask_user` only ENQUEUES the question — the runner publishes
+/// it later — so the reservation is what makes a second caller refused
+/// deterministically instead of being queued behind the first. It lives
+/// exactly as long as this sender: queued (nothing answered it yet), parked on
+/// a human, or dropped (the runner dismissed it, the caller stopped waiting,
+/// or the command never reached the runner). Dropping it therefore frees the
+/// slot on every path, with no per-call-site release to forget.
+pub struct AskSender {
+    sender: Option<oneshot::Sender<Option<String>>>,
+    shared: Arc<Mutex<Shared>>,
+    /// The `call_id` this reservation belongs to: a later ask may already own
+    /// the slot, and then this drop must not clear it.
+    call_id: String,
+}
+
+impl AskSender {
+    /// Deliver the answer (`None` = cancelled / aborted).
+    pub fn send(&mut self, answer: Option<String>) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(answer);
+        }
+    }
+
+    /// Resolves when the caller stopped waiting (its receiver was dropped):
+    /// the question can then be dismissed instead of parking the turn on it.
+    pub async fn closed(&mut self) {
+        if let Some(sender) = self.sender.as_mut() {
+            sender.closed().await;
+        }
+    }
+}
+
+impl Drop for AskSender {
+    fn drop(&mut self) {
+        let mut shared = self.shared.lock().unwrap();
+        if shared.ask_reserved.as_deref() == Some(self.call_id.as_str()) {
+            shared.ask_reserved = None;
+        }
+    }
+}
+
+/// One accepted answer: what the model reads, plus — for a question with
+/// fixed options — the id of the option it names.
+struct ResolvedAnswer {
+    /// The model-facing text: the submitted answer verbatim for a free-text
+    /// question, `Selected option: {id} ({label})` for a fixed-option one.
+    value: String,
+    /// The chosen option's id. It is carried as a value and never re-derived
+    /// from `value`: display text is not an identity (`" x "` and `"x"` both
+    /// answer to `"x"`, and two options can render to the same sentence), so
+    /// re-parsing it is exactly how a frontend's `"x"` would become a tool's
+    /// `" x "`.
+    option: Option<String>,
+}
+
+/// Resolve one submitted answer against its question — the single acceptance
+/// rule shared by the blocking and asynchronous paths.
+///
+/// * A free-text question (no options) accepts any non-empty answer and keeps
+///   its trimmed text: there is no identity to protect, only layout to drop.
+/// * A question with options accepts one of those option ids and yields the
+///   model-facing `Selected option: {id} ({label})`, so the model never has to
+///   remember the id → label mapping. The id is compared byte for byte — no
+///   trimming, case folding, or other normalisation: an id is an identity the
+///   asking tool sends back verbatim, so `" x "` and `"x"` are two different
+///   options and a trimmed match would answer the wrong one.
+/// * Only a `free_text` question accepts a non-option answer past its options:
+///   its `options` are suggestions, so any other non-empty text is a text answer
+///   (`option: None`). Without the flag the list is exhaustive and the
+///   submission is rejected — an ACP permission question must never have an
+///   approval invented out of arbitrary text.
+fn resolve_answer(question: &UserQuestion, submitted: &str) -> Result<ResolvedAnswer, String> {
+    // An exact option id wins whatever the question allows: it is an identity
+    // the asking tool sent verbatim, so `free_text` only widens what a question
+    // accepts — it never turns a listed id into prose.
+    if let Some(option) = question
+        .options
+        .iter()
+        .find(|option| option.id == submitted)
+    {
+        return Ok(ResolvedAnswer {
+            value: format!("Selected option: {} ({})", option.id, option.label),
+            option: Some(option.id.clone()),
+        });
+    }
+    // Not a listed id: a free-text question (no options at all, or `free_text`
+    // ones offered as suggestions) keeps its trimmed text — there is no
+    // identity to protect, only layout to drop.
+    if question.options.is_empty() || question.free_text {
+        let answer = submitted.trim();
+        if !answer.is_empty() {
+            return Ok(ResolvedAnswer {
+                value: answer.to_owned(),
+                option: None,
+            });
+        }
+        if question.options.is_empty() {
+            return Err("answer must not be empty".into());
+        }
+    }
+    let allowed: Vec<&str> = question
+        .options
+        .iter()
+        .map(|option| option.id.as_str())
+        .collect();
+    Err(format!(
+        "answer {submitted:?} is not an option of this question; allowed ids: {}",
+        allowed.join(", ")
+    ))
 }
 
 const EVENT_CAPACITY: usize = 256;
@@ -236,11 +395,150 @@ where
                 Some(SessionCommand::Cancel) => {
                     return WaitResult { outcome: WaitOutcome::Released, pending };
                 }
+                Some(SessionCommand::AskUser { request, mut reply }) => {
+                    // A tool asked the human mid-call. Surface it as this
+                    // session's blocking question — the same `WaitingInput`
+                    // state and structured answer every frontend already
+                    // renders — while the tool future stays parked on its
+                    // receiver.
+                    let asked = ask_user_while_waiting(
+                        commands,
+                        shared,
+                        request,
+                        &mut reply,
+                        operation,
+                        &mut pending,
+                    )
+                    .await;
+                    match asked {
+                        AskOutcome::Answered(answer) => {
+                            reply.send(answer);
+                        }
+                        AskOutcome::Finished(value) => {
+                            // The tool finished while its question was open
+                            // (it stopped waiting, so the answer could no
+                            // longer be delivered). Take its result and carry
+                            // on with the turn instead of parking on a
+                            // question nobody can receive.
+                            while let Ok(command) = commands.try_recv() {
+                                pending.push(command);
+                            }
+                            return WaitResult { outcome: WaitOutcome::Completed(value), pending };
+                        }
+                        AskOutcome::Abandoned => {}
+                        AskOutcome::Released => {
+                            return WaitResult { outcome: WaitOutcome::Released, pending };
+                        }
+                        AskOutcome::Closed => {
+                            return WaitResult { outcome: WaitOutcome::Closed, pending };
+                        }
+                    }
+                }
                 Some(command) => pending.push(command),
                 None => return WaitResult { outcome: WaitOutcome::Closed, pending },
             }
         }
     }
+}
+
+/// How a running tool's mid-call question ended.
+enum AskOutcome<T> {
+    /// The question closed with (`Some(chosen option id)`) or without
+    /// (`None` = cancelled) an answer; the tool is told either way.
+    Answered(Option<String>),
+    /// The tool that asked is gone: it finished its operation, or it dropped
+    /// the answer receiver (a dead agent, a cancelled child). Nothing can use
+    /// an answer, so the question is dismissed and the turn keeps going.
+    Abandoned,
+    /// The tool operation finished while the question was open; its result is
+    /// the wait's result and the turn continues with it.
+    Finished(T),
+    /// The turn was cancelled while the question was open: the in-flight
+    /// tool future (and its agent child) is released.
+    Released,
+    /// The command channel closed: the session is ending.
+    Closed,
+}
+
+/// Surface one tool's question as this session's blocking request and wait
+/// for the structured answer — the same `WaitingInput` state, first-answer
+/// claim, and option-id validation the `request_user_input` interception
+/// uses, so no frontend needs a second question path. `pending` collects
+/// every other command for the caller, exactly like the outer wait.
+///
+/// The wait is a THREE-way one, because a question is only answerable while
+/// the tool that asked is still there: the operation itself is polled (so its
+/// own timeout can fire), and a dropped answer receiver means the requester
+/// left. Either one dismisses the question instead of parking a turn on it —
+/// the reported bug was stdout EOF failing `session/prompt` while the runner
+/// waited for a human forever.
+async fn ask_user_while_waiting<F, T>(
+    commands: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    shared: &Arc<Mutex<Shared>>,
+    request: UserInputRequest,
+    reply: &mut AskSender,
+    operation: &mut std::pin::Pin<Box<F>>,
+    pending: &mut Vec<SessionCommand>,
+) -> AskOutcome<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let call_id = request.call_id.clone();
+    let question = request.questions.first().cloned();
+    {
+        let mut state = shared.lock().unwrap();
+        // The ask is published now, so the published question IS the slot:
+        // the reservation's job (refusing a second caller before the runner
+        // gets here) is done, and `waiting_input` refuses from now on.
+        state.ask_reserved = None;
+        state.input_claimed = false;
+        state.waiting_input = Some(request.clone());
+        state
+            .status
+            .send_replace(SessionStatus::WaitingInput(request));
+    }
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            // The tool finished: it can no longer use an answer.
+            value = operation.as_mut() => break AskOutcome::Finished(value),
+            // The tool dropped the receiver it asked on: same thing, and the
+            // only signal when only the ask itself ended (a dead agent makes
+            // the ACP tool answer `cancelled` by itself).
+            _ = reply.closed() => break AskOutcome::Abandoned,
+            command = commands.recv() => match command {
+                Some(SessionCommand::Answer {
+                    call_id: answered,
+                    answers,
+                    option,
+                }) if answered == call_id => {
+                    // A question with options answers with the OPTION ID the
+                    // submission named (validated when it was accepted); a
+                    // free-text one answers with its text.
+                    let answer = match question.as_ref() {
+                        Some(question) if !question.options.is_empty() => option,
+                        _ => answers.into_iter().next().map(|(_, value)| value),
+                    };
+                    break AskOutcome::Answered(answer);
+                }
+                Some(SessionCommand::WebAttach(reply)) => {
+                    // WaitingInput is a stable runner boundary: answer the
+                    // attach from the head frozen before this wait.
+                    respond_web_attach_shared(shared, reply)
+                }
+                Some(SessionCommand::Cancel) => break AskOutcome::Released,
+                Some(command) => pending.push(command),
+                None => break AskOutcome::Closed,
+            },
+        }
+    };
+    {
+        let mut state = shared.lock().unwrap();
+        state.waiting_input = None;
+        state.input_claimed = false;
+        state.status.send_replace(SessionStatus::Busy);
+    }
+    outcome
 }
 
 /// Steering commands accepted by a session's command channel. Not
@@ -274,6 +572,11 @@ pub enum SessionCommand {
     Answer {
         call_id: String,
         answers: Vec<(String, String)>,
+        /// The option id the answer names, when the question offered options
+        /// (see [`ResolvedAnswer::option`]). A tool-facing question is
+        /// answered from this id — never by inverting the display text in
+        /// `answers`.
+        option: Option<String>,
     },
     /// Arm the in-memory continuation driver; `None` means indefinite.
     Continue(Option<u64>),
@@ -284,6 +587,21 @@ pub enum SessionCommand {
     AgentMessage {
         source: String,
         body: String,
+    },
+    /// "Check now" for this session's PR/issue watcher. It rides the ordinary
+    /// steering channel; the runner forwards it to the watcher it owns and the
+    /// watcher answers with what the wake did. Dropping `reply` unanswered is
+    /// the answer "this session has no watcher to wake".
+    WatchRefs {
+        reply: crate::ref_watch::WakeReply,
+    },
+    /// A tool asking the human mid-call (`SessionHandle::ask_user`). The
+    /// runner surfaces `request` as this session's blocking question and
+    /// answers `reply` with the chosen option id (`None` = cancelled), so a
+    /// tool never fakes a suspension of its own.
+    AskUser {
+        request: UserInputRequest,
+        reply: AskSender,
     },
 }
 
@@ -379,6 +697,13 @@ struct Shared {
     /// into two winners.
     waiting_input: Option<UserInputRequest>,
     input_claimed: bool,
+    /// The mid-call ask this session has already admitted but not published
+    /// yet: `ask_user` only ENQUEUES the question, so without this reservation
+    /// two callers would both be told `Ok` and the runner would surface them
+    /// one after the other. Holds the request's `call_id`; the runner consumes
+    /// it when it publishes the question (the slot is then `waiting_input`),
+    /// and every path that drops an enqueued ask releases it again.
+    ask_reserved: Option<String>,
     /// Process-local asynchronous questions (`request_user_input` with
     /// `async: true`), keyed by the tool call id. Nothing here is durable: a
     /// restart drops unanswered questions.
@@ -389,6 +714,13 @@ struct Shared {
     latest_usage: Option<AgentEvent>,
     usage_pre_compaction: bool,
     commands_open: bool,
+    /// Whether this session may suspend on a question and wait for a human
+    /// answer. Only the root/main session installs its single
+    /// `WaitingInput` frontend (`with_user_input_allowed`); delegate, btw and
+    /// fork runners keep `false`, so `request_user_input` fails back to their
+    /// model and a tool's mid-call ask (`SessionHandle::ask_user`) refuses
+    /// instead of parking a turn nobody can answer.
+    user_input_allowed: bool,
     /// Latest goal snapshot, mirrored from the runner for UI reads
     /// (REPL `/goal`, TUI GoalBar, web `GET /api/sessions/{id}/goal`).
     goal: Option<crate::agent::GoalSnapshot>,
@@ -643,12 +975,21 @@ impl SessionHandle {
                 if shared.input_claimed {
                     return PromptSubmission::Conflict;
                 }
-                let id = request.questions[0].id.clone();
+                let Some(question) = request.questions.first() else {
+                    return PromptSubmission::Conflict;
+                };
+                let resolved = match resolve_answer(question, &prompt) {
+                    Ok(resolved) => resolved,
+                    Err(error) => return PromptSubmission::Invalid(error),
+                };
+                let answer_call_id = request.call_id.clone();
+                let id = question.id.clone();
                 if self
                     .commands
                     .send(SessionCommand::Answer {
-                        call_id: request.call_id.clone(),
-                        answers: vec![(id, prompt)],
+                        call_id: answer_call_id,
+                        answers: vec![(id, resolved.value)],
+                        option: resolved.option,
                     })
                     .is_err()
                 {
@@ -692,6 +1033,8 @@ impl SessionHandle {
     /// Claim one process-local asynchronous question and send its answer
     /// command. `None` means no such unclaimed question (unknown id, already
     /// answered, or an empty answer that must leave the question answerable).
+    /// An answer that is not one of the question's option ids is rejected
+    /// (`Invalid`) without claiming it, so it stays answerable.
     fn claim_async_answer(
         &self,
         shared: &mut Shared,
@@ -705,13 +1048,17 @@ impl SessionHandle {
             .pending_questions
             .get(call_id)
             .filter(|pending| !pending.claimed)
-            .and_then(|pending| pending.request.questions.first())
-            .map(|question| question.id.clone())?;
+            .and_then(|pending| pending.request.questions.first())?;
+        let resolved = match resolve_answer(question, &prompt) {
+            Ok(resolved) => resolved,
+            Err(error) => return Some(PromptSubmission::Invalid(error)),
+        };
         if self
             .commands
             .send(SessionCommand::Answer {
                 call_id: call_id.to_owned(),
-                answers: vec![(question, prompt)],
+                answers: vec![(question.id.clone(), resolved.value)],
+                option: resolved.option,
             })
             .is_err()
         {
@@ -722,6 +1069,68 @@ impl SessionHandle {
             pending.claimed = true;
         }
         Some(PromptSubmission::Answered)
+    }
+
+    /// Ask the human ONE question from inside a running tool call.
+    ///
+    /// Only the runner may suspend a turn, so this sends the question through
+    /// the session's own command channel and returns the receiver the tool
+    /// awaits: the runner parks the turn exactly like the blocking
+    /// `request_user_input` interception (`WaitingInput` + first-answer claims
+    /// it, and the answer must name one of the question's option ids). The
+    /// reply is the chosen option id; `None` means cancelled — and the
+    /// receiver resolves the same way if the session drops the question (its
+    /// turn was cancelled, or this tool stopped waiting for it).
+    ///
+    /// `Err` means this call must NOT wait, and the reason decides what the
+    /// caller may do next: only [`AskRefusal::NoFrontend`] licenses a fallback
+    /// policy of the tool's own. A refusal because another question is open
+    /// must NEVER be answered by such a policy — that is how an unasked
+    /// approval would be granted — so it is a distinct variant, not a string.
+    ///
+    /// The slot is reserved HERE, not when the runner publishes the question:
+    /// this call only enqueues it, so two callers would otherwise both be told
+    /// `Ok` and be surfaced one after the other. The second caller is refused
+    /// `Busy` deterministically until the first question has been published
+    /// and answered (or dismissed).
+    pub fn ask_user(
+        &self,
+        request: UserInputRequest,
+    ) -> Result<oneshot::Receiver<Option<String>>, AskRefusal> {
+        let mut shared = self.shared.lock().unwrap();
+        // Liveness first: `NoFrontend` licenses a policy fallback of the
+        // caller's own, so it must never be the answer for a handle whose
+        // session is already gone — nothing would apply that policy.
+        if !shared.commands_open || self.commands.is_closed() {
+            return Err(AskRefusal::Closed);
+        }
+        if !shared.user_input_allowed {
+            return Err(AskRefusal::NoFrontend);
+        }
+        if shared.waiting_input.is_some() || shared.ask_reserved.is_some() {
+            return Err(AskRefusal::Busy);
+        }
+        let call_id = request.call_id.clone();
+        let (reply, answer) = oneshot::channel();
+        shared.ask_reserved = Some(call_id.clone());
+        let reply = AskSender {
+            sender: Some(reply),
+            shared: Arc::clone(&self.shared),
+            call_id,
+        };
+        // Never hold this mutex across a value whose `Drop` re-locks it.
+        drop(shared);
+        let closed = self
+            .commands
+            .send(SessionCommand::AskUser { request, reply })
+            .is_err();
+        if closed {
+            // A failed send drops the command, and with it the reservation, so
+            // the second caller of `ask_user` is not blocked by a dead hold.
+            self.shared.lock().unwrap().commands_open = false;
+            return Err(AskRefusal::Closed);
+        }
+        Ok(answer)
     }
 
     /// Queue a prompt with an image attached; the image rides along as a
@@ -766,9 +1175,9 @@ impl SessionHandle {
     /// FinishWhenIdle runner finalizes `Cancelled` right here, and a
     /// WaitForInput runner returns to Idle and stays usable.
     ///
-    /// To hard-terminate a session use `DELETE /api/sessions/{id}` or the
-    /// tasks-panel cancel (which aborts a subagent through its parent's
-    /// background-task registry); `cancel` never ends the session.
+    /// To hard-terminate a subagent use the tasks-panel cancel (which aborts
+    /// it through its parent's background-task registry); `cancel` never
+    /// ends the session itself.
     pub fn cancel(&self) {
         let mut shared = self.shared.lock().unwrap();
         // Claim a waiting request before enqueueing cancel. A concurrent Web
@@ -811,6 +1220,30 @@ impl SessionHandle {
             shared.commands_open = false;
         }
     }
+    /// Wake this session's PR/issue watcher for one ORDINARY poll ("check
+    /// now"). The request rides the existing steering command channel; the
+    /// runner forwards it to the watcher it owns and the watcher answers what
+    /// the wake did (`None` = no watcher to wake). A closed channel is the
+    /// same "no longer live" failure every other steering call reports.
+    pub fn watch_refs_now(
+        &self,
+    ) -> Result<oneshot::Receiver<Option<crate::ref_watch::Wake>>, String> {
+        let mut shared = self.shared.lock().unwrap();
+        if !shared.commands_open || self.commands.is_closed() {
+            return Err("target session is no longer live".into());
+        }
+        let (reply, answer) = oneshot::channel();
+        if self
+            .commands
+            .send(SessionCommand::WatchRefs { reply })
+            .is_err()
+        {
+            shared.commands_open = false;
+            return Err("target session is no longer live".to_owned());
+        }
+        Ok(answer)
+    }
+
     /// Queue a human goal mutation (create / pause / resume / clear). The
     /// runner applies it at the next safe point and persists a
     /// `GoalUpdated` entry; failures surface as `AgentEvent::Error`.
@@ -925,6 +1358,11 @@ impl TestSessionEmitter {
         shared.input_claimed = false;
         shared.status.send_replace(status);
     }
+    /// Test-only: let this ad-hoc handle answer questions exactly like a root
+    /// session (the real gate is installed by `with_user_input_allowed`).
+    pub(crate) fn allow_user_input(&self) {
+        self.shared.lock().unwrap().user_input_allowed = true;
+    }
     /// Test-only: register one process-local asynchronous question exactly as
     /// the runner does, so status/answer tests can exercise the map without
     /// driving a full turn.
@@ -962,8 +1400,10 @@ pub(crate) fn session_test_channel() -> (
         latest_usage: None,
         usage_pre_compaction: false,
         commands_open: true,
+        user_input_allowed: false,
         waiting_input: None,
         input_claimed: false,
+        ask_reserved: None,
         pending_questions: std::collections::HashMap::new(),
         goal: None,
         live_model: None,
@@ -1109,8 +1549,25 @@ pub struct SessionRunner {
     agent: Agent,
     store: SessionStore,
     root: PathBuf,
+    /// The directory Git is read from for session links. It defaults to
+    /// `root` (a main session stores and works in the same workspace), but a
+    /// delegate's transcript/rows live under the parent's persistence root
+    /// while it works in its own workspace — and only THAT workspace's
+    /// `origin` may be resolved for a bare PR/issue number.
+    link_workspace: PathBuf,
     session: String,
     shared: Arc<Mutex<Shared>>,
+    /// The PR watcher's background-registry id. It is aborted when this
+    /// runner goes away, so the watcher never outlives its session.
+    ref_watch: Option<u64>,
+    /// The "check now" signal for that watcher. It is the ONLY handle a
+    /// session has on its watcher (the command channel carries the request),
+    /// so a session without a watcher has nothing to wake.
+    ref_watch_wake: Option<mpsc::UnboundedSender<crate::ref_watch::WakeReply>>,
+    #[cfg(test)]
+    ref_watch_interval: Option<std::time::Duration>,
+    #[cfg(test)]
+    ref_watch_program: Option<String>,
     background: Option<crate::tools::BackgroundTasks>,
     projected_background: Option<Vec<crate::session_store::ProjectedBackgroundTask>>,
     bootstrap_projection_pending: bool,
@@ -1118,12 +1575,6 @@ pub struct SessionRunner {
     pending: VecDeque<PendingCommand>,
     pending_web_attaches: Vec<oneshot::Sender<WebAttach>>,
     policy: IdlePolicy,
-    /// Whether this session may suspend on `request_user_input` and wait for
-    /// a human answer. Only the root/main session has a frontend that can
-    /// answer, so `false` (the default) makes the interception fail that call
-    /// back to the model instead of parking the turn in `WaitingInput` with
-    /// nobody to answer — a delegate, btw or fork child has no such frontend.
-    user_input_allowed: bool,
     last_answer: Option<String>,
     /// Internal trigger for the next turn; Goal is the in-memory driver mount.
     armed_trigger: Option<RunnerTrigger>,
@@ -1166,6 +1617,12 @@ pub struct SessionRunner {
 impl Drop for SessionRunner {
     fn drop(&mut self) {
         self.shared.lock().unwrap().commands_open = false;
+        // The PR watcher is a registry task, and the registry outlives one
+        // session (it is shared by the whole process). Its lifecycle is tied
+        // here: whatever ends the runner also ends the watcher.
+        if let (Some(background), Some(id)) = (self.background.as_ref(), self.ref_watch.take()) {
+            background.cancel_with_source(id, CancellationSource::System);
+        }
     }
 }
 
@@ -1235,6 +1692,14 @@ fn respond_web_attach_locked(shared: &Shared, reply: oneshot::Sender<WebAttach>)
 }
 
 impl SessionRunner {
+    /// Bind the workspace Git is read from for session links (see
+    /// [`Self::link_workspace`]). Only a delegate — whose persistence root is
+    /// not where it works — needs to call this.
+    pub(crate) fn with_link_workspace(mut self, workspace: PathBuf) -> Self {
+        self.link_workspace = workspace;
+        self
+    }
+
     pub(crate) fn with_background_tasks(
         mut self,
         background: crate::tools::BackgroundTasks,
@@ -1244,13 +1709,43 @@ impl SessionRunner {
         self
     }
 
-    /// Let this session suspend on `request_user_input` until a human answers.
-    /// Only the root/main session installs this: it owns the single
+    /// Let this session suspend on `request_user_input` (and on a tool's
+    /// mid-call ask, `SessionHandle::ask_user`) until a human answers. Only the
+    /// root/main session installs this: it owns the single
     /// `WaitingInput`/answer frontend. Delegate, btw and fork runners keep the
     /// `false` default, so the tool fails back to their model instead of
     /// waiting for an answer nobody can give.
-    pub(crate) fn with_user_input_allowed(mut self) -> Self {
-        self.user_input_allowed = true;
+    pub(crate) fn with_user_input_allowed(self) -> Self {
+        self.shared.lock().unwrap().user_input_allowed = true;
+        self
+    }
+
+    /// Test-only cadence/executable seams for the PR watcher: production
+    /// uses five minutes and `gh`.
+    #[cfg(test)]
+    pub(crate) fn with_ref_watch_interval(mut self, interval: std::time::Duration) -> Self {
+        self.ref_watch_interval = Some(interval);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ref_watch_program(mut self, program: String) -> Self {
+        self.ref_watch_program = Some(program);
+        self
+    }
+
+    /// Start the PR/issue watcher for this session. Only the root/main
+    /// session construction calls it, next to the link tools it pairs with:
+    /// a watcher turns an observed change on a linked PR into an automatic
+    /// model turn, which is the main session's job. Delegate, btw and fork
+    /// runners are built by `delegate` and never call this, so a child is
+    /// structurally incapable of subscribing — there is no role check to
+    /// repeat, and no default to turn off.
+    ///
+    /// It starts HERE rather than in [`Self::start`] so the opt-in lives in
+    /// one place: `start` knows nothing about links.
+    pub(crate) fn with_ref_watch(mut self) -> Self {
+        self.start_ref_watch();
         self
     }
 
@@ -1258,7 +1753,7 @@ impl SessionRunner {
     /// session classes may park in `WaitingInput` without driving the tool.
     #[cfg(test)]
     pub(crate) fn user_input_allowed_for_test(&self) -> bool {
-        self.user_input_allowed
+        self.shared.lock().unwrap().user_input_allowed
     }
 
     /// The live goal projection a resumed session built its request from. A
@@ -1387,8 +1882,10 @@ impl SessionRunner {
             latest_usage,
             usage_pre_compaction: false,
             commands_open: true,
+            user_input_allowed: false,
             waiting_input: None,
             input_claimed: false,
+            ask_reserved: None,
             pending_questions: std::collections::HashMap::new(),
             goal,
             live_model: None,
@@ -1408,9 +1905,16 @@ impl SessionRunner {
             Self {
                 agent,
                 store,
+                link_workspace: root.clone(),
                 root,
                 session,
                 shared,
+                ref_watch: None,
+                ref_watch_wake: None,
+                #[cfg(test)]
+                ref_watch_interval: None,
+                #[cfg(test)]
+                ref_watch_program: None,
                 background: None,
                 projected_background: None,
                 bootstrap_projection_pending: true,
@@ -1418,7 +1922,6 @@ impl SessionRunner {
                 pending: VecDeque::new(),
                 pending_web_attaches: Vec::new(),
                 policy,
-                user_input_allowed: false,
                 last_answer: None,
                 armed_trigger: None,
                 turn_just_ended: false,
@@ -1501,6 +2004,49 @@ impl SessionRunner {
             }
         }
         Ok(())
+    }
+
+    /// Tie one PR/issue watcher to this live runner. It is a normal
+    /// background-registry task with no completion event of its own: every
+    /// change it observes becomes one `AgentEvent::Notice` on this session's
+    /// existing background channel. Called from [`Self::with_ref_watch`] only
+    /// — never from a constructor, and never from `start`.
+    fn start_ref_watch(&mut self) {
+        let Some(background) = self.background.clone() else {
+            return;
+        };
+        if !self.store.supports_session_refs() {
+            return;
+        }
+        #[cfg(test)]
+        let interval = self
+            .ref_watch_interval
+            .unwrap_or(crate::ref_watch::POLL_INTERVAL);
+        #[cfg(not(test))]
+        let interval = crate::ref_watch::POLL_INTERVAL;
+        #[cfg(test)]
+        let program = self
+            .ref_watch_program
+            .clone()
+            .unwrap_or_else(|| "gh".to_owned());
+        #[cfg(not(test))]
+        let program = "gh".to_owned();
+        let sender = self.agent.background_sender();
+        match crate::ref_watch::spawn(
+            &background,
+            self.store.clone(),
+            self.root.clone(),
+            self.session.clone(),
+            interval,
+            program,
+            move |text| sender.send(AgentEvent::Notice(text)).is_ok(),
+        ) {
+            Ok((id, wake)) => {
+                self.ref_watch = Some(id);
+                self.ref_watch_wake = Some(wake);
+            }
+            Err(error) => tracing::warn!("cannot start PR watcher: {error}"),
+        }
     }
 
     pub fn start(mut self, initial_prompt: Option<String>) -> SessionTask {
@@ -2173,7 +2719,9 @@ impl SessionRunner {
         let mut pending = Vec::new();
         loop {
             match self.commands.recv().await {
-                Some(SessionCommand::Answer { call_id, answers }) if call_id == call.id => {
+                Some(SessionCommand::Answer {
+                    call_id, answers, ..
+                }) if call_id == call.id => {
                     return WaitResult {
                         outcome: WaitOutcome::Completed(Ok(answers)),
                         pending,
@@ -2432,7 +2980,9 @@ impl SessionRunner {
                 self.invalidate_trigger_for_cancel();
                 self.release_steering()
             }
-            SessionCommand::Answer { call_id, answers } => {
+            SessionCommand::Answer {
+                call_id, answers, ..
+            } => {
                 // A blocking answer never reaches here (`await_input_answer`
                 // consumes the matching command); this is an asynchronous
                 // answer, committed as a durable Notice at the next safe
@@ -2443,6 +2993,26 @@ impl SessionRunner {
             }
             SessionCommand::WebAttach(reply) => {
                 self.pending_web_attaches.push(reply);
+                Steering::None
+            }
+            SessionCommand::WatchRefs { reply } => {
+                // The watcher is a task this runner owns, so the wake is
+                // forwarded straight to it — no second command channel, no
+                // scheduler. Dropping `reply` (no watcher, or a watcher
+                // already gone) IS the answer; the caller sees a closed
+                // reply, never a silent success.
+                if let Some(wake) = self.ref_watch_wake.as_ref() {
+                    let _ = wake.send(reply);
+                }
+                Steering::None
+            }
+            SessionCommand::AskUser { .. } => {
+                // A tool question only ever arrives while the runner waits on
+                // that tool (`wait_for_operation` answers it inline). One that
+                // reaches the queue has no parked tool left: dropping the
+                // command resolves the ask as cancelled instead of waiting
+                // forever — and its sender releases the ask-slot reservation on
+                // the way out, so the next ask is admitted.
                 Steering::None
             }
         }
@@ -3627,7 +4197,7 @@ impl SessionRunner {
                         // fork session has none: suspending there would park the
                         // turn forever, so the call fails back to the model as a
                         // normal tool error and the loop continues.
-                        if !self.user_input_allowed {
+                        if !self.shared.lock().unwrap().user_input_allowed {
                             let result = Err(USER_INPUT_UNAVAILABLE.to_owned());
                             match self.finish_intercepted_tool(&call, result).await {
                                 Ok(Steering::None) => {}
@@ -3877,33 +4447,63 @@ impl SessionRunner {
                         continue;
                     }
                     self.prepare_web_attach();
-                    let waited = if call.name == "history" || call.name == "read_output" {
+                    let waited = if matches!(
+                        call.name.as_str(),
+                        "history" | "read_output" | "link_ref" | "unlink_ref" | "list_refs"
+                    ) {
                         #[cfg(test)]
                         if let Some(hook) = self.before_read_only_tool.take() {
                             hook();
                         }
-                        // These runner-bound, read-only tools still use the
-                        // normal operation wait so attach/cancel remain live.
+                        // These runner-bound tools still use the normal
+                        // operation wait so attach/cancel remain live.
                         // Own the binding in the future to avoid borrowing the
                         // runner while its command receiver is mutably borrowed.
                         let store = self.store.clone();
                         let root = self.root.clone();
+                        let link_workspace = self.link_workspace.clone();
                         let session = self.session.clone();
+                        // These tools are intercepted BY NAME, so the name
+                        // alone would let a provider dispatch one this session
+                        // never registered — a read-only session has no
+                        // `link_ref` schema, but a call naming it must not
+                        // mutate anything either. The registry is the same
+                        // authority `execute_on` uses for every other tool.
+                        let registered = self.agent.tool_names();
                         let call = &call;
                         let mut operation = Box::pin(async move {
+                            if !registered.iter().any(|name| name == &call.name) {
+                                return Err(format!("unknown tool: {}", call.name));
+                            }
                             let arguments: serde_json::Value =
                                 serde_json::from_str(&call.arguments)
                                     .map_err(|error| format!("invalid JSON arguments: {error}"))?;
-                            let text = if call.name == "history" {
-                                crate::tools::history::execute(&store, &root, &session, &arguments)
+                            let text = match call.name.as_str() {
+                                "history" => {
+                                    crate::tools::history::execute(
+                                        &store, &root, &session, &arguments,
+                                    )
                                     .await?
-                            } else {
-                                let (reference, offset, limit) =
-                                    crate::tools::output::parse_arguments(&arguments)?;
-                                crate::tools::output::execute(
-                                    &store, &root, &session, &reference, offset, limit,
-                                )
-                                .await?
+                                }
+                                "link_ref" | "unlink_ref" | "list_refs" => {
+                                    crate::tools::link_ref::execute(
+                                        &call.name,
+                                        &store,
+                                        &root,
+                                        Some(&link_workspace),
+                                        &session,
+                                        &arguments,
+                                    )
+                                    .await?
+                                }
+                                _ => {
+                                    let (reference, offset, limit) =
+                                        crate::tools::output::parse_arguments(&arguments)?;
+                                    crate::tools::output::execute(
+                                        &store, &root, &session, &reference, offset, limit,
+                                    )
+                                    .await?
+                                }
                             };
                             Ok::<ToolOutput, String>(ToolOutput::text(text))
                         });

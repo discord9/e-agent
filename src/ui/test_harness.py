@@ -271,11 +271,11 @@ class El {
 }
 const elsById={};
 for(const id of ["topActions","backParentBtn","connState","banner","bannerText","bannerClose","tokenInput","tokenToggle","chatView","chatEmpty",
-  "chatBusy","chatSessionId","chatStatus",
+  "chatBusy","chatSessionId","chatRefs","chatStatus",
   "usageInfo","messages","promptInput","sendBtn","cancelBtn","compactBtn",
   "queueBar","goalBar","waitingInputPanel","waitingInputQuestions","waitingInputStatus","waitingInputError",
   "pendingQuestionsPanel","pendingQuestionsList","promptLabel","slashMenu","jumpBottomBtn","composerMeta","sidebarBtn","sidebarOverlay","sidebar",
-  "sidebarCloseBtn","sidebarFilter","sidebarTree","tasksToggleBar","composerTasks","forkMenu",
+  "sidebarCloseBtn","sidebarFilter","sidebarFilterHint","sidebarTree","tasksToggleBar","composerTasks","forkMenu",
   "workspaceSelect","workspaceAddBtn","workspaceRemoveBtn","workspaceEditor",
   "wsNameInput","wsUrlInput","wsTokenInput","wsSaveBtn","wsCancelBtn",
   "usageDashboardBtn","usageDashboard","usageTitle","usageScopeNote","usageUpdatedAt",
@@ -902,6 +902,1227 @@ async function main(){
     state.globalToken="test-token";   // 全局回退 token（workspaceToken 的兜底）
     state.token="test-token";         // 激活 workspace 派生 token（兼容既有引用）
     await pollSessions();
+    if (MODE === 'refs') {
+      let focusedFail=0;
+      const focusedChk=(name, ok, extra)=>{
+        if(!ok) focusedFail++;
+        console.log((ok?"PASS":"FAIL")+" "+name+(extra?"  "+extra:""));
+      };
+      const prUrl="https://github.com/acme/widget/pull/27";
+      const unknownUrl="https://github.com/acme/widget/pull/28";
+      const neverUrl="https://github.com/acme/widget/pull/29";
+      const plainUrl="https://example.org/docs/x";
+      state.workspace={id:"refs-ws", name:"Refs", url:"", token:""};
+      state.token="";
+      state.sessionId="refs-test";
+      // `additions/deletions/changed_files` 是 PR 的 diff 统计（服务端读到就有，
+      // 包括真实的 0）；缺这个字段的状态（unknown / issue / 旧后端）不画那一行。
+      const ready={state:"ready", detail:"READY · merge clean · review approved · checks 2✓ · head 255e5c0 · One identity for a link", state_line:"READY · merge clean · review approved · checks 2✓ · head 255e5c0", title:"One identity for a link", head:"255e5c0deadbeefcafe", additions:1234, deletions:567, changed_files:12, failing:["build","test"], unresolved:3};
+      const unknown={state:"unknown", detail:"UNKNOWN", state_line:"UNKNOWN"};
+      state.sessionRefs={
+        id:"refs-test", supported:true,
+        refs:[
+          {kind:"pr", url:prUrl, label:"acme/widget#27", short:"#27"},
+          {kind:"pr", url:unknownUrl, label:"acme/widget#28", short:"#28"},
+          {kind:"pr", url:neverUrl, label:"acme/widget#29", short:"#29"},
+          {kind:"link", url:plainUrl, label:"example.org/docs/x"},
+        ],
+        statuses:{[prUrl]:ready, [unknownUrl]:unknown},
+        editorOpen:false, draft:"", error:"", busy:false, retrying:"", refreshing:false,
+      };
+      renderChatRefs();
+      const host=elsById["chatRefs"];
+      const chips=[...host.querySelectorAll(".chat-ref-chip")];
+      const chipFor=(url)=>[...host.querySelectorAll(".chat-ref-chip")]
+        .find(c=>c.getAttribute("data-ref-url")===url);
+
+      /* `👁` 立即检查：按钮位置/标签/进行中禁用/失败走瞬时提示，以及 `↻` 的
+         含义不变。它不能被当成另一种刷新圆点，也不能给头部加行。 */
+      const checkChatRefWatch = async () => {
+        const actionsRow=host.querySelector(".chat-ref-actions");
+        const rowButtons=actionsRow.children.filter((c)=>c instanceof El && c.tag==="button");
+        const watchBtn=actionsRow.querySelector(".chat-ref-watch");
+        const refreshAt=rowButtons.indexOf(actionsRow.querySelector(".chat-ref-refresh"));
+        focusedChk("👁 lives in .chat-ref-actions, immediately after ↻",
+          !!watchBtn && watchBtn.tag==="button"
+          && refreshAt>=0 && rowButtons.indexOf(watchBtn)===refreshAt+1,
+          "buttons="+rowButtons.map((b)=>b.className).join("|"));
+        focusedChk("👁 is labelled 立即检查 and its title names the monitor",
+          !!watchBtn && watchBtn.getAttribute("aria-label")==="立即检查"
+          && watchBtn.textContent==="👁"
+          && /监视器/.test(String(watchBtn.title||""))
+          && !/刷新全部/.test(String(watchBtn.title||"")));
+        focusedChk("👁 adds no header row: chips row + one 3-button action row",
+          host.children.length===2
+          && host.children[1]===actionsRow
+          && rowButtons.length===3
+          && rowButtons.map((b)=>b.className).join("|")
+             ==="chat-ref-add|chat-ref-refresh|chat-ref-watch");
+
+        const beforeFetch=globalThis.fetch;
+        try {
+          let wakeCalls=[];
+          let chipRefreshes=0;
+          let releaseWake=null;
+          globalThis.fetch=(url, opts={})=>{
+            const text=String(url);
+            if (text.includes("/refs/watch")) {
+              wakeCalls.push({url:text, method:String((opts&&opts.method)||"GET").toUpperCase()});
+              // 手动挂起：进行中的按钮必须禁用且不能重复发一次 POST。
+              return new Promise((resolve)=>{ releaseWake=()=>resolve(
+                resp(202, JSON.stringify({state:"woken"}), opts.signal)); });
+            }
+            if (text.includes("/refs/status")) {
+              if (text.includes("refresh=1")) chipRefreshes++;
+              return resp(200, JSON.stringify({supported:true, statuses:{[prUrl]:ready}}), opts.signal);
+            }
+            return beforeFetch(url, opts);
+          };
+          host.querySelector(".chat-ref-watch")._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
+          focusedChk("👁 disables itself while in flight",
+            (host.querySelector(".chat-ref-watch")||{}).disabled===true);
+          const pending=host.querySelector(".chat-ref-watch");
+          if (pending._listeners["click"] && pending._listeners["click"][0]) {
+            pending._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
+          }
+          await flush();
+          focusedChk("👁 posts exactly one POST /refs/watch (a second click is a no-op)",
+            wakeCalls.length===1 && wakeCalls[0].method==="POST",
+            "calls="+JSON.stringify(wakeCalls));
+          releaseWake();
+          await flush();
+          focusedChk("👁 settles back to idle without touching the chip refresh",
+            (host.querySelector(".chat-ref-watch")||{}).disabled===false
+            && (host.querySelector(".chat-ref-watch")||{}).textContent==="👁"
+            && chipRefreshes===0,
+            "refresh=1 count="+chipRefreshes);
+
+          // 409（没有监视器可叫醒）走瞬时提示条，不弹 alert。
+          globalThis.fetch=(url, opts={})=>{
+            const text=String(url);
+            if (text.includes("/refs/watch")) {
+              return resp(409, JSON.stringify({error:"session refs-test has no ref watcher"}), opts.signal);
+            }
+            if (text.includes("/refs/status")) {
+              return resp(200, JSON.stringify({supported:true, statuses:{[prUrl]:ready}}), opts.signal);
+            }
+            return beforeFetch(url, opts);
+          };
+          elsById["banner"].hidden=true;
+          elsById["bannerText"].textContent="";
+          host.querySelector(".chat-ref-watch")._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
+          await flush();
+          focusedChk("a 409 wake uses the transient banner, never an alert",
+            elsById["banner"].hidden===false
+            && /立即检查失败/.test(elsById["bannerText"].textContent)
+            && /no ref watcher/.test(elsById["bannerText"].textContent)
+            && (host.querySelector(".chat-ref-watch")||{}).disabled===false,
+            "banner="+elsById["bannerText"].textContent);
+
+          // `↻` 的含义不变：仍然是「刷新全部链接状态」，仍然只发一次带
+          // refresh=1 的状态读取，和唤醒监视器没有任何关系。
+          let refreshes=[];
+          globalThis.fetch=(url, opts={})=>{
+            const text=String(url);
+            if (text.includes("/refs/status") && text.includes("refresh=1")) {
+              refreshes.push(text);
+              return resp(200, JSON.stringify({supported:true, statuses:{[prUrl]:ready}}), opts.signal);
+            }
+            return beforeFetch(url, opts);
+          };
+          const refreshAgain=host.querySelector(".chat-ref-refresh");
+          focusedChk("↻ still means the chip refresh",
+            refreshAgain.textContent==="↻"
+            && refreshAgain.getAttribute("aria-label")==="刷新全部链接状态"
+            && refreshAgain.title==="刷新全部链接状态");
+          refreshAgain._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
+          await flush();
+          focusedChk("↻ still issues one refresh=1 status read and no wake",
+            refreshes.length===1, "refresh=1 count="+refreshes.length);
+        } finally {
+          globalThis.fetch=beforeFetch;
+        }
+      };
+      focusedChk("one chip per link", chips.length===4, "got "+chips.length);
+      const prChip=chipFor(prUrl);
+      const prLink=prChip.querySelector(".chat-ref-link");
+      const pop=prChip.querySelector(".chat-ref-popover");
+      const badge=prChip.querySelector(".chat-ref-badge");
+      focusedChk("unresolved comments paint a compact badge",
+        !!badge && badge.textContent==="3" && badge.className==="chat-ref-badge");
+      /* 顺序 = 「状态」在前、「身份」在后：圆点 → 计数 → 标签 → 移除按钮
+         （`.chat-ref-popover` 是挂在 chip 里的浮层，不参与这条视觉顺序）。 */
+      const chipOrder=(chip)=>[...chip.children]
+        .map((c)=>c instanceof El ? c.className : "")
+        .filter((c)=>/chat-ref-(dot|badge|link|remove)/.test(c))
+        .map((c)=>(c.match(/chat-ref-(dot|badge|link|remove)/)||[])[0]);
+      focusedChk("the badge sits between the dot and the label (dot → badge → link → remove)",
+        JSON.stringify(chipOrder(prChip))
+          === JSON.stringify(["chat-ref-dot","chat-ref-badge","chat-ref-link","chat-ref-remove"]),
+        JSON.stringify(chipOrder(prChip)));
+      // 有圆点但没计数（unknown 状态）→ 圆点仍在最前；从未查过 → 没有圆点。
+      focusedChk("a chip with a dot but no badge keeps dot → link → remove",
+        JSON.stringify(chipOrder(chipFor(unknownUrl)))
+          === JSON.stringify(["chat-ref-dot","chat-ref-link","chat-ref-remove"]),
+        JSON.stringify(chipOrder(chipFor(unknownUrl))));
+      focusedChk("a never-observed chip has no dot and no badge",
+        JSON.stringify(chipOrder(chipFor(neverUrl)))
+          === JSON.stringify(["chat-ref-link","chat-ref-remove"]),
+        JSON.stringify(chipOrder(chipFor(neverUrl))));
+      focusedChk("native title tooltip removed", !prLink.getAttribute("title"));
+      focusedChk("popover hidden before focus/hover", pop.hidden===true);
+      for (const fn of prChip._listeners["focusin"]||[]) fn({type:"focusin"});
+      focusedChk("focus opens popover", pop.hidden===false);
+      // 浮层里可以点的是这条链接**本身**：标题行和标签行各自是同一个 href 的
+      // `<a>`，底部那行 `打开 #27` 已经删掉（它和标题重复，是主子点名的那行）。
+      const anchors=[...pop.querySelectorAll("a")];
+      const anchorFor=(href)=>anchors.find(a=>a.getAttribute("href")===href);
+      const prAnchor=anchorFor(prUrl);
+      const labelAnchor=pop.querySelector("a.chat-ref-popover-label");
+      const titleAnchor=pop.querySelector("a.chat-ref-popover-title");
+      focusedChk("the label row links to the PR in a new tab",
+        !!labelAnchor && labelAnchor.getAttribute("href")===prUrl
+        && labelAnchor.textContent==="acme/widget#27"
+        && labelAnchor.getAttribute("target")==="_blank"
+        && String(labelAnchor.getAttribute("rel")||"").includes("noopener")
+        && String(labelAnchor.getAttribute("rel")||"").includes("noreferrer"),
+        labelAnchor && labelAnchor.textContent);
+      focusedChk("the title row is the same link (keeps its class/typography)",
+        !!titleAnchor && titleAnchor.getAttribute("href")===prUrl
+        && titleAnchor.textContent==="One identity for a link"
+        && titleAnchor.className==="chat-ref-popover-title"
+        && titleAnchor.getAttribute("target")==="_blank"
+        && String(titleAnchor.getAttribute("rel")||"").includes("noopener"),
+        titleAnchor && titleAnchor.textContent);
+      focusedChk("no 打开 … row, and exactly those two anchors",
+        anchors.length===2 && !!prAnchor
+        && !pop.textContent.includes("打开")
+        && !pop.querySelector(".chat-ref-popover-link"),
+        "n="+anchors.length);
+      focusedChk("no derived checks/commit/review destinations",
+        !anchorFor("https://github.com/acme/widget/actions")
+        && !anchorFor("https://github.com/acme/widget/commit/255e5c0deadbeefcafe")
+        && !anchorFor(prUrl+"/files"));
+      focusedChk("the state line is plain text",
+        pop.textContent.includes("READY · merge clean · review approved · checks 2✓ · head 255e5c0"));
+      focusedChk("the diff row reads +1,234 / −567 · 12 个文件 at a glance",
+        (pop.querySelector(".chat-ref-popover-diff")||{}).textContent==="+1,234 / −567 · 12 个文件",
+        (pop.querySelector(".chat-ref-popover-diff")||{}).textContent);
+      focusedChk("popover names the failing checks",
+        pop.textContent.includes("检查失败 build, test"));
+      focusedChk("popover counts the unresolved comments",
+        pop.textContent.includes("未解决评论 3"));
+      for (const fn of prChip._listeners["keydown"]||[]) fn({key:"Escape", preventDefault(){}, stopPropagation(){}});
+      focusedChk("Escape closes popover", pop.hidden===true);
+
+      const unknownChip=chipFor(unknownUrl);
+      const unknownPop=unknownChip.querySelector(".chat-ref-popover");
+      focusedChk("unknown observation paints the muted dot",
+        (unknownChip.querySelector(".chat-ref-dot")||{}).className === "chat-ref-dot unknown");
+      for (const fn of unknownChip._listeners["focusin"]||[]) fn({type:"focusin"});
+      focusedChk("unknown opens popover", unknownPop.hidden===false);
+      focusedChk("unknown shows the label as the link, plus 重试",
+        unknownPop.querySelectorAll("a").length===1
+        && unknownPop.querySelectorAll("a")[0].getAttribute("href")===unknownUrl
+        && unknownPop.querySelectorAll("a")[0].className==="chat-ref-popover-label"
+        && unknownPop.querySelectorAll("a")[0].textContent==="acme/widget#28"
+        && !unknownPop.querySelector(".chat-ref-popover-diff"));
+      let retry=unknownPop.querySelector(".chat-ref-popover-action");
+      focusedChk("unknown offers 重试", !!retry && retry.textContent==="重试");
+
+      const neverChip=chipFor(neverUrl);
+      const neverPop=neverChip.querySelector(".chat-ref-popover");
+      focusedChk("never observed paints no dot", !neverChip.querySelector(".chat-ref-dot"));
+      for (const fn of neverChip._listeners["focusin"]||[]) fn({type:"focusin"});
+      focusedChk("never observed offers 查询状态",
+        (neverPop.querySelector(".chat-ref-popover-action")||{}).textContent==="查询状态");
+
+      const plainChip=chipFor(plainUrl);
+      const plainPop=plainChip.querySelector(".chat-ref-popover");
+      for (const fn of plainChip._listeners["focusin"]||[]) fn({type:"focusin"});
+      focusedChk("a plain link's popover is just the link (the label row)",
+        plainPop.querySelectorAll("a").length===1
+        && plainPop.querySelectorAll("a")[0].getAttribute("href")===plainUrl
+        && plainPop.querySelectorAll("a")[0].className==="chat-ref-popover-label"
+        && plainPop.querySelectorAll("a")[0].textContent==="example.org/docs/x"
+        && !plainPop.textContent.includes("打开")
+        && !plainPop.querySelector(".chat-ref-popover-action"));
+      // 未解决评论只在真读到且 > 0 时出现：查过失败的、从未查过的、普通链接
+      // 都不画徽章（0 也不画），读不到绝不冒充 0。
+      focusedChk("no badge when the count was not read",
+        !unknownChip.querySelector(".chat-ref-badge")
+        && !neverChip.querySelector(".chat-ref-badge")
+        && !plainChip.querySelector(".chat-ref-badge"));
+      focusedChk("an unknown count shows no popover row",
+        !unknownPop.textContent.includes("未解决评论")
+        && !neverPop.textContent.includes("未解决评论"));
+      focusedChk("a capped count is a floor, not exact",
+        chatRefUnresolvedText({unresolved:3, unresolved_capped:true})==="3+"
+        && chatRefUnresolvedText({unresolved:120, unresolved_capped:true})==="120+"
+        && chatRefUnresolvedText({unresolved:3, unresolved_capped:false})==="3"
+        && chatRefUnresolvedText({unresolved:120, unresolved_capped:false})==="99+"
+        && chatRefUnresolvedText({unresolved:0})===""
+        && chatRefUnresolvedText({})==="");
+
+      // A retry is ONE uncached status fetch, in place, with no prompt/turn.
+      // Re-open the unknown popover (the later focus tests closed it).
+      for (const fn of unknownChip._listeners["focusin"]||[]) fn({type:"focusin"});
+      const beforeRetryFetches=FETCHES.length;
+      const beforeNotices=elsById["messages"].children.length;
+      let retryCalls=[];
+      const originalFetch=globalThis.fetch;
+      globalThis.fetch=(url, opts={})=>{
+        const text=String(url);
+        if (text.includes("/refs/status") && text.includes("refresh=1") && text.includes("url=")) {
+          retryCalls.push(text);
+          const updated={state:"ready", detail:"READY · merge clean · review approved · checks 1✓ · head abc1234 · Fixed now", state_line:"READY · merge clean · review approved · checks 1✓ · head abc1234", title:"Fixed now", head:"abc1234deadbeefcafe"};
+          return resp(200, JSON.stringify({supported:true, statuses:{[unknownUrl]:updated}}), opts.signal);
+        }
+        return originalFetch(url, opts);
+      };
+      retry._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
+      focusedChk("retry shows a busy label", (unknownPop.querySelector(".chat-ref-popover-action")||{}).textContent==="查询中…");
+      // A second click while the first is in flight is a no-op.
+      if (retry._listeners["click"][0]) retry._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
+      return flush().then(()=>{
+        focusedChk("retry made exactly one uncached fetch",
+          retryCalls.length===1, "calls="+retryCalls.length);
+        focusedChk("successful retry replaces the dot in place",
+          chipFor(unknownUrl).querySelector(".chat-ref-dot").className === "chat-ref-dot ready");
+        // 原地重建：圆点仍排在最前，徽章的 chip 顺序不变。
+        focusedChk("the in-place retry rebuild keeps the dot first and the badge in place",
+          JSON.stringify(chipOrder(chipFor(prUrl)))
+            === JSON.stringify(["chat-ref-dot","chat-ref-badge","chat-ref-link","chat-ref-remove"])
+          && JSON.stringify(chipOrder(chipFor(unknownUrl)))
+            === JSON.stringify(["chat-ref-dot","chat-ref-link","chat-ref-remove"]),
+          JSON.stringify(chipOrder(chipFor(unknownUrl))));
+        focusedChk("successful retry keeps the popover open and updates it",
+          unknownPop.hidden===false
+          && unknownPop.textContent.includes("Fixed now")
+          && !!unknownPop.querySelectorAll("a").length
+          && !unknownPop.querySelector(".chat-ref-popover-action"));
+        focusedChk("retry never starts a turn or notice",
+          elsById["messages"].children.length === beforeNotices
+          && !FETCHES.slice(beforeRetryFetches).some(u=>String(u).includes("/prompt"))
+          && !FETCHES.slice(beforeRetryFetches).some(u=>String(u).includes("/events")));
+        globalThis.fetch=originalFetch;
+
+        // Header refresh: one request for all links (the server dedupes).
+        let refreshCalls=[];
+        globalThis.fetch=(url, opts={})=>{
+          const text=String(url);
+          if (text.includes("/refs/status") && text.includes("refresh=1") && !text.includes("url=")) {
+            refreshCalls.push(text);
+            return resp(200, JSON.stringify({supported:true, statuses:{[prUrl]:ready, [unknownUrl]:ready, [neverUrl]:unknown}}), opts.signal);
+          }
+          return originalFetch(url, opts);
+        };
+        const refreshBtn=host.querySelector(".chat-ref-refresh");
+        focusedChk("header exposes a refresh action", !!refreshBtn);
+        refreshBtn._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
+        focusedChk("header refresh shows busy state",
+          (host.querySelector(".chat-ref-refresh")||{}).textContent==="刷新中…");
+        return flush().then(async ()=>{
+          focusedChk("header refresh is one request (duplicates coalesce)", refreshCalls.length===1);
+          focusedChk("header refresh settles to idle",
+            (host.querySelector(".chat-ref-refresh")||{}).textContent==="↻");
+          focusedChk("header refresh updates every chip",
+            chipFor(neverUrl).querySelector(".chat-ref-dot").className==="chat-ref-dot unknown");
+          globalThis.fetch=originalFetch;
+          await checkChatRefWatch();
+          try {
+            // 内联详情表已删除；浮层里的各行互不重叠 —— `detail` 是
+            // `state_line + " · " + title` 拼出来的展示文本，绝不能把它再整串
+            // 印一遍（那会让状态行和标题各出现两次）。
+            state.sessionRefs.editorOpen=false;
+            renderChatRefs();
+            const dPop=chipFor(prUrl).querySelector(".chat-ref-popover");
+            const countOf=(hay,needle)=>hay.split(needle).length-1;
+            const dText=dPop.textContent;
+            focusedChk("no inline detail table in the header",
+              !host.querySelector(".chat-ref-details") && !host.querySelector(".chat-ref-detail"));
+            focusedChk("the status line appears exactly once in the popover",
+              countOf(dText, ready.state_line)===1, "n="+countOf(dText, ready.state_line));
+            focusedChk("the title appears exactly once in the popover",
+              countOf(dText, ready.title)===1, "n="+countOf(dText, ready.title));
+            // 没有 state_line 时回退到 detail：仍只有一行状态。
+            const fallbackUrl="https://github.com/acme/widget/pull/77";
+            const fallback={state:"ready", detail:"FALLBACK · only the detail string", title:"Fallback title"};
+            const fbChip=buildChatRefChip(
+              {kind:"pr", url:fallbackUrl, label:"acme/widget#77", short:"#77"},
+              {statuses:{[fallbackUrl]:fallback}, retrying:""});
+            const fbPop=fbChip.querySelector(".chat-ref-popover");
+            const fbText=fbPop.textContent;
+            focusedChk("a status without state_line still prints one status row",
+              countOf(fbText, fallback.detail)===1 && countOf(fbText, fallback.title)===1,
+              "detail="+countOf(fbText, fallback.detail)+" title="+countOf(fbText, fallback.title));
+            // 没有 diff 数据就没有这一行：绝不冒充 `+0 / −0`。
+            focusedChk("no diff row when the counts were not read",
+              !fbPop.querySelector(".chat-ref-popover-diff")
+              && !fbText.includes("个文件") && !fbText.includes("+0 / −0"));
+            // 真读到 0 也是数据：`+0 / −0 · 1 个文件` 照样画（文件数不为 0 时才
+            // 真的说明「改了 0 行」）。
+            const zeroUrl="https://github.com/acme/widget/pull/78";
+            const zeroChip=buildChatRefChip(
+              {kind:"pr", url:zeroUrl, label:"acme/widget#78", short:"#78"},
+              {statuses:{[zeroUrl]:{state:"open", state_line:"OPEN",
+                additions:0, deletions:0, changed_files:0}}, retrying:""});
+            const zeroRow=zeroChip.querySelector(".chat-ref-popover-diff");
+            focusedChk("a real 0 is data, not absence",
+              !!zeroRow && zeroRow.textContent==="+0 / −0 · 0 个文件",
+              zeroRow && zeroRow.textContent);
+          } catch (e) {
+            focusedChk("the popover prints each row once", false, String(e && e.stack || e));
+          }
+          try {
+            /* ---- 一行定高、横向滚动的 chips 条 ----------------------------
+               假 DOM 没有布局引擎（scrollWidth/clientWidth/offsetWidth 都不
+               存在），所以「一行、定高、可滚动」由两处证明：
+               (a) 这里断言 DOM 形状（chips 只住在一条 inner 滚动区里，按钮和
+                   编辑器在区外）以及定位/渐隐的 JS 计算；
+               (b) python 侧静态断言 style.css 的声明（nowrap / 定高 /
+                   overflow-x / flex:0 0 auto / position:fixed）。
+               真实像素高度（2 chips == 16 chips）由浏览器测量给出，不在
+               gjs 里伪称。 */
+            const stripAfter = host.querySelector(".chat-ref-scroll");
+            const wrapAfter = host.querySelector(".chat-ref-scroll-wrap");
+            focusedChk("chips live in one inner scroll strip",
+              !!stripAfter && !!wrapAfter
+              && stripAfter.querySelectorAll(".chat-ref-chip").length === 4
+              && wrapAfter.querySelectorAll(".chat-ref-chip").length === 4
+              && host.querySelectorAll(".chat-ref-scroll").length === 1);
+            const actionsAfter = host.querySelector(".chat-ref-actions");
+            focusedChk("the actions are pinned on their own row, outside the scroll strip",
+              !!actionsAfter
+              && !stripAfter.querySelector(".chat-ref-add")
+              && !stripAfter.querySelector(".chat-ref-refresh")
+              && host.querySelector(".chat-ref-add").parentNode === actionsAfter
+              && host.querySelector(".chat-ref-refresh").parentNode === actionsAfter
+              && actionsAfter.parentNode === host
+              && host.children.length === 2
+              && host.children[0]._classes.has("chat-ref-scroll-wrap"));
+            focusedChk("the strip is a keyboard-reachable, named scroll region",
+              stripAfter.getAttribute("tabindex") === "0"
+              && stripAfter.getAttribute("role") === "group"
+              && stripAfter.getAttribute("aria-label") === "会话链接");
+            focusedChk("chip aria-labels are unchanged by the wrapper",
+              chipFor(prUrl).querySelector(".chat-ref-link").getAttribute("aria-label")
+                === "打开 acme/widget#27"
+              && host.querySelector(".chat-ref-refresh").getAttribute("aria-label")
+                === "刷新全部链接状态");
+
+            // 16 links: still ONE strip, and the header gets no extra rows.
+            const many = [];
+            for (let i = 0; i < 16; i++) {
+              many.push({ kind: "pr", url: "https://github.com/acme/widget/pull/" + (100 + i),
+                label: "acme/widget#" + (100 + i), short: "#" + (100 + i) });
+            }
+            const keepRefs = state.sessionRefs.refs;
+            state.sessionRefs.refs = many;
+            state.sessionRefs.editorOpen = false;   // 上一块把它打开了：先回到收起态
+            renderChatRefs();
+            const strip16 = host.querySelector(".chat-ref-scroll");
+            focusedChk("16 links render as one strip of 16 chips",
+              host.querySelectorAll(".chat-ref-scroll").length === 1
+              && strip16.children.length === 16
+              && host.querySelectorAll(".chat-ref-chip").length === 16);
+            focusedChk("16 links add no per-link element to the two-row block",
+              host.children.length === 2
+              && host.children[0]._classes.has("chat-ref-scroll-wrap")
+              && host.children[1]._classes.has("chat-ref-actions")
+              // `+ 链接` / `↻` / `👁`：三个全局控件，每个链接不新增任何元素。
+              && host.querySelector(".chat-ref-actions").children.length === 3);
+
+            // 编辑器是浮层（fixed），不再往头部插内联元素。
+            state.sessionRefs.refs = keepRefs;
+            state.sessionRefs.editorOpen = true;
+            renderChatRefs();
+            const stripEdit = host.querySelector(".chat-ref-scroll");
+            const floatEdit = host.querySelector(".chat-ref-float-editor");
+            focusedChk("+ 链接 opens a dialog float instead of inline header rows",
+              !!floatEdit
+              && floatEdit.getAttribute("role")==="dialog"
+              && floatEdit.getAttribute("aria-modal")==="false"
+              && floatEdit.getAttribute("aria-label")==="添加链接"
+              && !!floatEdit.querySelector(".chat-ref-input")
+              && !floatEdit.querySelector("select")
+              && !floatEdit.querySelector(".chat-ref-kind")
+              && !!floatEdit.querySelector(".chat-ref-submit")
+              && !!floatEdit.querySelector(".chat-ref-cancel"));
+            focusedChk("the editor float is not inside the strip",
+              !!floatEdit && !stripEdit.contains(floatEdit)
+              && !host.querySelector(".chat-ref-details"));
+            const addBtnEdit = host.querySelector(".chat-ref-add");
+            focusedChk("the + 链接 toggle reports its state",
+              addBtnEdit.textContent==="关闭"
+              && addBtnEdit.getAttribute("aria-expanded")==="true"
+              && addBtnEdit.getAttribute("aria-haspopup")==="dialog"
+              && addBtnEdit.getAttribute("aria-label")==="关闭添加链接");
+            // Esc 关闭 + 焦点回到按钮（stub 的 focus() 是 no-op：记下来）。
+            const origFocus = El.prototype.focus;
+            let lastFocused = null;
+            El.prototype.focus = function () { lastFocused = this; };
+            floatEdit._listeners["keydown"] && floatEdit._listeners["keydown"][0]
+              ? floatEdit._listeners["keydown"][0]({key:"Escape", preventDefault(){}, stopPropagation(){}})
+              : null;
+            const addAfterEsc = host.querySelector(".chat-ref-add");
+            focusedChk("Esc closes the editor float and returns focus to + 链接",
+              !host.querySelector(".chat-ref-float")
+              && addAfterEsc.textContent==="+ 链接"
+              && addAfterEsc.getAttribute("aria-expanded")==="false"
+              && lastFocused===addAfterEsc);
+            // 点击外部（pointerdown）关闭；点 chips 滚动区不算「外部」。
+            state.sessionRefs.editorOpen = true;
+            renderChatRefs();
+            const floatAgain = host.querySelector(".chat-ref-float-editor");
+            document.dispatchEvent({type:"pointerdown", target:chipFor(prUrl)});
+            const stillOpenAfterStripPress = !!host.querySelector(".chat-ref-float");
+            document.dispatchEvent({type:"pointerdown",
+              target:host.querySelector(".chat-ref-scroll-wrap")});
+            const stillOpenAfterWrapPress = !!host.querySelector(".chat-ref-float");
+            document.dispatchEvent({type:"pointerdown", target:elsById["messages"]});
+            const closedAfterOutsidePress = !host.querySelector(".chat-ref-float");
+            focusedChk("outside pointerdown closes the float (strip presses do not)",
+              !!floatAgain && stillOpenAfterStripPress && stillOpenAfterWrapPress
+              && closedAfterOutsidePress
+              && (host.querySelector(".chat-ref-add").getAttribute("aria-expanded")==="false"));
+            El.prototype.focus = origFocus;
+
+            // A rebuild (status refresh / add / remove) keeps the owner's
+            // horizontal position instead of snapping back to the left edge.
+            // （重新取一次：上面的浮层开关已经重建过条带。）
+            host.querySelector(".chat-ref-scroll").scrollLeft = 137;
+            renderChatRefs();
+            focusedChk("a chip rebuild keeps the strip's horizontal position",
+              (host.querySelector(".chat-ref-scroll") || {}).scrollLeft === 137);
+            state.sessionRefs.refs = keepRefs;
+            state.sessionRefs.editorOpen = false;
+            renderChatRefs();
+
+            // Edge fades: only the side that still has hidden content.
+            const stripHint = host.querySelector(".chat-ref-scroll");
+            const wrapHint = host.querySelector(".chat-ref-scroll-wrap");
+            stripHint.scrollLeft = 0; stripHint.clientWidth = 200; stripHint.scrollWidth = 900;
+            syncChatRefScrollHint();
+            const hintStart = wrapHint._classes.has("more-right") && !wrapHint._classes.has("more-left");
+            stripHint.scrollLeft = 700;
+            syncChatRefScrollHint();
+            const hintEnd = !wrapHint._classes.has("more-right") && wrapHint._classes.has("more-left");
+            stripHint.scrollLeft = 300;
+            syncChatRefScrollHint();
+            const hintBoth = wrapHint._classes.has("more-right") && wrapHint._classes.has("more-left");
+            stripHint.scrollLeft = 0; stripHint.clientWidth = 900; stripHint.scrollWidth = 900;
+            syncChatRefScrollHint();
+            const hintNone = !wrapHint._classes.has("more-right") && !wrapHint._classes.has("more-left");
+            focusedChk("edge fades appear only where content is hidden",
+              hintStart && hintEnd && hintBoth && hintNone,
+              "start=" + hintStart + " end=" + hintEnd + " both=" + hintBoth + " none=" + hintNone);
+
+            // The popover is viewport-anchored: it clamps inside the viewport,
+            // flips above the chip when there is no room below, and re-anchors
+            // on scroll while it is open.
+            const scrollChip = chipFor(prUrl);
+            const scrollPop = scrollChip.querySelector(".chat-ref-popover");
+            let chipRect = { left: 380, right: 400, top: 24, bottom: 40, width: 20, height: 16 };
+            scrollChip.getBoundingClientRect = () => chipRect;
+            scrollPop.hidden = false;   // 量尺寸前必须已布局（hidden → offsetHeight 0）
+            scrollPop.offsetWidth = 240; scrollPop.offsetHeight = 80;
+            const prevVW = window.innerWidth, prevVH = window.innerHeight;
+            window.innerWidth = 420; window.innerHeight = 600;   // 窄视口：右侧放不下
+            positionChatRefFloat(scrollChip, scrollPop);
+            focusedChk("the popover clamps inside the viewport",
+              scrollPop.style.left === "172px" && scrollPop.style.top === "46px",
+              "left=" + scrollPop.style.left + " top=" + scrollPop.style.top);
+            chipRect = { left: 380, right: 400, top: 500, bottom: 520, width: 20, height: 16 };
+            positionChatRefFloat(scrollChip, scrollPop);
+            focusedChk("the popover flips above the chip when there is no room below",
+              scrollPop.style.top === "414px", "top=" + scrollPop.style.top);
+            // Open it, then simulate the strip scrolling 120px to the left:
+            // the anchor must follow the chip's new viewport rect.
+            const recorded = [];
+            const prevAddListener = window.addEventListener;
+            window.addEventListener = (type, fn, opts) => {
+              recorded.push({ type, fn, capture: opts === true || !!(opts && opts.capture) });
+            };
+            chatRefWindowBound = false;
+            renderChatRefs();
+            const liveChip = chipFor(prUrl);
+            const livePop = liveChip.querySelector(".chat-ref-popover");
+            window.addEventListener = prevAddListener;
+            let liveRect = { left: 300, right: 320, top: 24, bottom: 40, width: 20, height: 16 };
+            window.innerWidth = 900;   // 宽视口：left 不被夹紧，位移可直接比较
+            liveChip.getBoundingClientRect = () => liveRect;
+            livePop.hidden = false;
+            livePop.offsetWidth = 200; livePop.offsetHeight = 60;
+            for (const fn of liveChip._listeners["focusin"]||[]) fn({type:"focusin"});
+            const openedAt = livePop.style.left;
+            liveRect = { left: 180, right: 200, top: 24, bottom: 40, width: 20, height: 16 };
+            const scrollHandler = recorded.find((entry) => entry.type === "scroll");
+            if (scrollHandler) scrollHandler.fn({ type: "scroll" });
+            focusedChk("scroll and resize listeners are registered for the open popover",
+              !!scrollHandler && scrollHandler.capture === true
+              && recorded.some((entry) => entry.type === "resize"));
+            focusedChk("an open popover re-anchors when the strip scrolls under it",
+              openedAt === "300px" && livePop.style.left === "180px",
+              "open=" + openedAt + " after=" + livePop.style.left);
+            window.innerWidth = prevVW; window.innerHeight = prevVH;
+
+            /* 编辑器只有一个输入框：编号（`27` 或 `#27`，没有别的前缀写法）发
+               `{number}`，其余按 `{url}` 原样发——没有类型选择器，也没有按模式
+               变化的占位符。`pr27` 之类不是数字，由服务端按同一规则拒绝。 */
+            const beforeRefFetch=globalThis.fetch;
+            const refPostBodies=[];
+            let refReply={supported:true, refs:[]};
+            try {
+              globalThis.fetch=(url, opts={})=>{
+                const text=String(url);
+                const method=String((opts&&opts.method)||"GET").toUpperCase();
+                if (text.includes("/refs/status")) {
+                  return resp(200, JSON.stringify({supported:true, statuses:{}}), opts.signal);
+                }
+                if (text.endsWith("/refs") && method==="POST") {
+                  refPostBodies.push(JSON.parse(String(opts.body||"{}")));
+                  return resp(200, JSON.stringify(refReply), opts.signal);
+                }
+                return beforeRefFetch(url, opts);
+              };
+              const submitRef=async (raw)=>{
+                state.sessionRefs.editorOpen=true;
+                state.sessionRefs.draft="";
+                state.sessionRefs.error="";
+                state.sessionRefs.busy=false;
+                renderChatRefs();
+                const floatRef=host.querySelector(".chat-ref-float-editor");
+                const inputRef=floatRef.querySelector(".chat-ref-input");
+                const placeholder=inputRef.placeholder;
+                inputRef.value=raw;
+                inputRef._listeners["input"][0]();
+                const before=refPostBodies.length;
+                floatRef.querySelector(".chat-ref-submit")._listeners["click"][0](
+                  {preventDefault(){}, stopPropagation(){}});
+                await flush();
+                const sent=refPostBodies.length>before ? refPostBodies[refPostBodies.length-1] : null;
+                return {placeholder, sent};
+              };
+
+              state.sessionRefs.editorOpen=true;
+              renderChatRefs();
+              const oneInput=host.querySelector(".chat-ref-float-editor");
+              focusedChk("the editor is ONE input and no kind selector",
+                !!oneInput
+                && !!oneInput.querySelector(".chat-ref-input")
+                && !oneInput.querySelector("select")
+                && !oneInput.querySelector(".chat-ref-kind")
+                && oneInput.querySelectorAll("input").length===1,
+                "inputs="+oneInput.querySelectorAll("input").length);
+              focusedChk("the placeholder names the one number form and a URL",
+                oneInput.querySelector(".chat-ref-input").placeholder==="27、#27 或完整 URL",
+                "placeholder="+oneInput.querySelector(".chat-ref-input").placeholder);
+
+              const bare=await submitRef("29");
+              focusedChk("a typed number posts {number} and no kind",
+                JSON.stringify(bare.sent)==='{"number":29}',
+                "body="+JSON.stringify(bare.sent));
+              focusedChk("a successful add closes the editor",
+                !host.querySelector(".chat-ref-float-editor"));
+              const hashed=await submitRef("  #29  ");
+              focusedChk("a typed #29 posts the same {number}",
+                JSON.stringify(hashed.sent)==='{"number":29}',
+                "body="+JSON.stringify(hashed.sent));
+              // ONE number syntax: `pr29` is not a number, so it goes out as a
+              // URL ref — and the server refuses it with the same rule the
+              // tool applies (no prefix may claim a kind).
+              const prefixed=await submitRef("pr29");
+              focusedChk("a typed pr29 is NOT a number — it goes out as a URL ref",
+                JSON.stringify(prefixed.sent)==='{"url":"pr29"}',
+                "body="+JSON.stringify(prefixed.sent));
+              const urlForm=await submitRef("https://github.com/acme/widget/pull/31");
+              focusedChk("a typed URL posts {url}",
+                JSON.stringify(urlForm.sent)==='{"url":"https://github.com/acme/widget/pull/31"}',
+                "body="+JSON.stringify(urlForm.sent));
+              const plainUrl=await submitRef("https://example.org/docs/x");
+              focusedChk("a non-GitHub URL is still just a URL",
+                JSON.stringify(plainUrl.sent)==='{"url":"https://example.org/docs/x"}',
+                "body="+JSON.stringify(plainUrl.sent));
+              // ONE number grammar, exactly: ` #27 ` is a number, `# 27` is
+              // not (the space makes it a URL `ref`, which the server refuses
+              // with the accepted forms), and the browser refuses what it
+              // cannot send EXACTLY — `0`, and anything past 2^53, which
+              // JavaScript would silently round to a different number.
+              const spaced=await submitRef(" #27 ");
+              focusedChk("` #27 ` (outer spaces only) is the number 27",
+                JSON.stringify(spaced.sent)==='{"number":27}',
+                "body="+JSON.stringify(spaced.sent));
+              const innerSpace=await submitRef("# 27");
+              focusedChk("`# 27` is NOT a number — it goes out as a URL ref",
+                JSON.stringify(innerSpace.sent)==='{"url":"# 27"}',
+                "body="+JSON.stringify(innerSpace.sent));
+              const beforeBig=refPostBodies.length;
+              const tooBig=await submitRef("9007199254740993");
+              const tooBigShown=String((host.querySelector(".chat-ref-error")||{}).textContent||"");
+              focusedChk("a number beyond 2^53 is refused in the browser, never rounded and sent",
+                refPostBodies.length===beforeBig
+                && /27/.test(tooBigShown) && /# 27|#27/.test(tooBigShown) && /URL/.test(tooBigShown),
+                "posts="+(refPostBodies.length-beforeBig)+" error="+tooBigShown);
+              const beforeZero=refPostBodies.length;
+              await submitRef("0");
+              const zeroShown=String((host.querySelector(".chat-ref-error")||{}).textContent||"");
+              focusedChk("0 is refused in the browser with the same message",
+                refPostBodies.length===beforeZero && /#27/.test(zeroShown) && /URL/.test(zeroShown),
+                "error="+zeroShown);
+              const empty=await submitRef("");
+              const emptyShown=String((host.querySelector(".chat-ref-error")||{}).textContent||"");
+              focusedChk("empty input shows the one message naming both forms",
+                empty.sent===null
+                && emptyShown==="请输入编号（27、#27）或完整 URL"
+                && String(state.sessionRefs.error)===emptyShown,
+                "error="+emptyShown);
+            } catch (e) {
+              focusedChk("ref editor input shape assertions", false, String(e && e.stack || e));
+            } finally {
+              globalThis.fetch=beforeRefFetch;
+              state.sessionRefs.refs=keepRefs;
+              state.sessionRefs.editorOpen=false;
+              state.sessionRefs.draft="";
+              state.sessionRefs.error="";
+              state.sessionRefs.busy=false;
+              renderChatRefs();
+            }
+          } catch (e) {
+            focusedChk("one-row scroll strip assertions", false, String(e && e.stack || e));
+          }
+
+          /* ---------------------------------------------------------------
+           * 侧边栏筛选的数字并集：`29` / `#29`（空白去掉、一个可选 `#`）就问
+           * 各 workspace 自己的 /api/refs/search，`pr29`/`issue29` 这类带类型
+           * 词的写法**不**是链接号（不查、不并集）；title/id 匹配照旧，后端回
+           * 的 id 只追加。`abc` 永远不查；查询失败在筛选框下挂一行状态；
+           * 并集按 workspace 分开（同一会话 id 在两个服务器上是两个会话）；
+           * 只链接了该号的子会话保留其父节点；迟到的旧响应（含清空重打同一个
+           * 号、切 workspace 后再打）一律丢弃；清空筛选清空并集。
+           * debounce ~250ms：一次按键不查一次。
+           * ------------------------------------------------------------- */
+          try {
+            const filterNode = elsById["sidebarFilter"];
+            const treeNode = elsById["sidebarTree"];
+            const treeText = () => treeNode.textContent;
+            // 并集按 workspace 存（wsId → Set）。旧实现的单个全局 Set 也照读，
+            // 这样回归时每条断言各自红/绿，而不是整块抛异常。
+            const refsOf = (wsId) => (state.sidebar.filterRefs instanceof Map
+              ? (state.sidebar.filterRefs.get(wsId) || new Set())
+              : state.sidebar.filterRefs);
+            const wsSections = () => [...treeNode.querySelectorAll(".tree-ws-section")]
+              .filter((sec) => !sec.classList.contains("pinned"));
+            const pinnedSection = () => treeNode.querySelector(".tree-ws-section.pinned");
+            const filterSave = {
+              workspaces: state.workspaces, workspace: state.workspace, token: state.token,
+              lastList: state.lastList, lists: state.workspaceLists,
+              expanded: state.sidebar.expanded, filter: state.sidebar.filter,
+              refs: state.sidebar.filterRefs, showAll: state.sidebar.showAllWs,
+            };
+
+            const searchCalls = [];     // {ws: "wsA"|"wsB", url}
+            const answers = { wsA: [], wsB: [] };
+            let holdFor = null;         // ws id whose next search response hangs
+            const held = [];            // {ws, resolve}
+            let searchSupported = true;
+            let searchFails = false;
+            const realFetch = globalThis.fetch;
+            globalThis.fetch = (url, opts = {}) => {
+              const text = String(url);
+              if (text.includes("/api/refs/search")) {
+                const ws = text.startsWith("http://b.local") ? "wsB" : "wsA";
+                searchCalls.push({ ws, url: text });
+                if (searchFails) return resp(500, "boom", opts.signal);
+                if (!searchSupported) {
+                  return resp(200, JSON.stringify({ supported: false, sessions: [] }), opts.signal);
+                }
+                if (holdFor === ws) {
+                  holdFor = null;
+                  return new Promise((resolve) => { held.push({ ws, resolve }); });
+                }
+                return resp(200, JSON.stringify({ supported: true, sessions: answers[ws] || [] }), opts.signal);
+              }
+              return realFetch(url, opts);
+            };
+            // 触发 input 事件（真实 handler：小写化 + 重置每 workspace 的
+            // 「显示全部」+ 排防抖 + 立即重绘）。
+            const typeFilter = (text) => {
+              filterNode.value = text;
+              for (const fn of filterNode._listeners["input"] || []) fn();
+            };
+            // gjs 定时器不自动跑：手动触发那个防抖定时器，再冲刷微任务。
+            const runDebounce = async () => {
+              const id = state.sidebar.filterRefTimer;
+              const fn = id ? scheduledTimeouts[id - 1] : null;
+              if (fn) { scheduledTimeouts[id - 1] = null; fn(); }
+              await flush();
+              await flush();
+            };
+            const showWorkspaces = (wsA, listA, wsB, listB) => {
+              state.workspaces = [wsA, wsB].filter(Boolean);
+              state.workspace = state.workspaces[0];
+              state.token = "";
+              state.lastList = listA || [];
+              state.workspaceLists = {};
+              state.workspaceErrors = {};
+              if (wsB) state.workspaceLists[wsB.id] = listB || [];
+              for (const ws of state.workspaces) {
+                // 完整列表已就绪：带筛选词的渲染直接用它们，而不是在
+                // 「正在加载完整会话以搜索…」时另发一轮详情请求。
+                workspaceDetailsLoaded.add(workspaceIdentityKey(ws, workspaceToken(ws)));
+              }
+              state.sidebar.filter = "";
+              state.sidebar.filterRefs = new Map();
+              state.sidebar.showAllWs = new Set();
+              state.sidebar.expanded = new Set();
+              renderSidebarTree(true);
+            };
+
+            // ---- A) 单个 workspace：debounce / 归一化 / 失败降级 -------------
+            showWorkspaces({ id: "wsA", name: "A", url: "", token: "" }, [
+              { id: "title29", status: "Idle", title: "Bump to v29 deps", created_at: "2024-01-02T00:00:00Z", entry_count: 1, active: true },
+              { id: "linked", status: "Idle", title: "Release train", created_at: "2024-01-03T00:00:00Z", entry_count: 1, active: true },
+              { id: "other", status: "Idle", title: "Other object", created_at: "2024-01-04T00:00:00Z", entry_count: 1, active: true },
+            ]);
+            answers.wsA = ["linked"];
+            answers.wsB = [];
+
+            // 解析器只认裸数字和 `#29`（空白去掉、一个可选 `#`）：类型词
+            // pr/issue/pull 不再被剥掉，因为查询同时找 pull 和 issues。
+            focusedChk("the filter parser takes a bare number or #N only",
+              filterRefNumber("29") === "29" && filterRefNumber("#29") === "29"
+              && filterRefNumber("  29  ") === "29"
+              && filterRefNumber("pr29") === "" && filterRefNumber("issue29") === ""
+              && filterRefNumber("pull 29") === "" && filterRefNumber("abc") === "",
+              "pr29=" + JSON.stringify(filterRefNumber("pr29")));
+
+            typeFilter("29");
+            focusedChk("29 schedules one debounced lookup and fetches nothing yet",
+              searchCalls.length === 0 && !!state.sidebar.filterRefTimer,
+              "calls=" + searchCalls.length + " timer=" + String(state.sidebar.filterRefTimer));
+            focusedChk("29 keeps the title match before the lookup returns",
+              treeText().includes("title29") && !treeText().includes("linked"));
+            typeFilter("2");
+            typeFilter("29");
+            await runDebounce();
+            focusedChk("29 fires exactly one lookup for the final text",
+              searchCalls.length === 1 && searchCalls[0].url.includes("number=29"),
+              "calls=" + JSON.stringify(searchCalls.map((c) => c.url)));
+            focusedChk("29 unions the linked session with the title match",
+              treeText().includes("title29") && treeText().includes("linked")
+              && !treeText().includes("other"),
+              "tree=" + treeText().slice(0, 120));
+            focusedChk("29 stores the returned ids per workspace",
+              refsOf("wsA").has("linked") && refsOf("wsA").size === 1
+              && state.sidebar.filterRefs.size === 1);
+
+            // 另一种写法：`#29`（title 不再命中 → 只剩并集项）。
+            const beforeHash = searchCalls.length;
+            typeFilter("#29");
+            await runDebounce();
+            focusedChk("`#29` is the same lookup and unions",
+              searchCalls.length === beforeHash + 1
+              && searchCalls[searchCalls.length - 1].url.includes("number=29")
+              && treeText().includes("linked") && !treeText().includes("title29"),
+              "call=" + searchCalls[searchCalls.length - 1].url + " tree=" + treeText().slice(0, 90));
+            // 前后空白由 input handler 去掉 → 还是同一个号，title 命中也照旧。
+            const beforeSpaces = searchCalls.length;
+            typeFilter("  29  ");
+            await runDebounce();
+            focusedChk("`  29  ` is the same lookup (surrounding whitespace stripped)",
+              searchCalls.length === beforeSpaces + 1 && state.sidebar.filter === "29"
+              && searchCalls[searchCalls.length - 1].url.includes("number=29")
+              && treeText().includes("linked") && treeText().includes("title29"),
+              "filter=" + JSON.stringify(state.sidebar.filter)
+              + " call=" + searchCalls[searchCalls.length - 1].url
+              + " tree=" + treeText().slice(0, 90));
+            // 带类型词的写法不再是链接号：查询同时找 pull 和 issues，`pr29`
+            // 会假装只筛 PR → 不查、不并集（title/id 匹配照旧）。
+            for (const spelling of ["pr29", "issue29", "pull 29", "PR #29"]) {
+              const before = searchCalls.length;
+              typeFilter(spelling);
+              await runDebounce();
+              focusedChk("`" + spelling + "` is not a link number: no lookup, no union",
+                searchCalls.length === before
+                && state.sidebar.filterRefs.size === 0 && !treeText().includes("linked"),
+                "calls=" + (searchCalls.length - before) + " tree=" + treeText().slice(0, 80));
+            }
+
+            // `abc`：不查、并集清空、title/id 匹配照旧。
+            const callsBeforeAbc = searchCalls.length;
+            typeFilter("abc");
+            await runDebounce();
+            focusedChk("a non-numeric filter never calls the endpoint",
+              searchCalls.length === callsBeforeAbc
+              && !searchCalls.some((c) => c.url.includes("number=abc")),
+              "calls=" + JSON.stringify(searchCalls.slice(-2).map((c) => c.url)));
+            focusedChk("a non-numeric filter clears the ref union",
+              state.sidebar.filterRefs.size === 0 && treeText().includes("无匹配会话"),
+              "refs=" + state.sidebar.filterRefs.size + " tree=" + treeText().slice(0, 60));
+            typeFilter("release");
+            focusedChk("title/id matching still works without the union",
+              treeText().includes("linked") && !treeText().includes("title29"));
+
+            // 真的失败（HTTP/网络）：不能装成「没有命中」——筛选框下面挂一行
+            // 状态，title/id 匹配照旧，也不弹 toast。
+            searchFails = true;
+            const noticesBeforeFail = elsById["messages"].children.length;
+            typeFilter("29");
+            await runDebounce();
+            const filterHint = elsById["sidebarFilterHint"];
+            focusedChk("a failed lookup shows an inline state, not a silent empty union",
+              filterHint.hidden === false && filterHint.textContent === "链接查询失败"
+              && elsById["messages"].children.length === noticesBeforeFail,
+              "hidden=" + String(filterHint.hidden) + " text=" + JSON.stringify(filterHint.textContent));
+            focusedChk("a failed lookup keeps title/ID matches rendered",
+              treeText().includes("title29") && !treeText().includes("无匹配会话"),
+              "tree=" + treeText().slice(0, 80));
+            searchFails = false;
+            typeFilter("release");
+            focusedChk("the failure line goes away with the next filter text",
+              elsById["sidebarFilterHint"].hidden === true,
+              "hidden=" + String(elsById["sidebarFilterHint"].hidden));
+
+            // supported:false（JSONL 后端）：不弹错、不挡 title/id 匹配。
+            searchSupported = false;
+            const noticesBefore = elsById["messages"].children.length;
+            typeFilter("29");
+            await runDebounce();
+            focusedChk("supported:false is not an error: no notice, no line, no union",
+              [...state.sidebar.filterRefs.values()].every((ids) => ids.size === 0)
+              && elsById["messages"].children.length === noticesBefore
+              && elsById["sidebarFilterHint"].hidden === true,
+              "refs=" + JSON.stringify([...state.sidebar.filterRefs.values()].map((ids) => ids.size))
+              + " hidden=" + String(elsById["sidebarFilterHint"].hidden));
+            typeFilter("v29");
+            focusedChk("supported:false keeps title matching working",
+              treeText().includes("title29") && !treeText().includes("linked"));
+            searchSupported = true;
+
+            // 清空筛选：并集立刻清空（不等防抖、不再查），全部会话回来。
+            typeFilter("29");
+            await runDebounce();
+            const callsBeforeClear = searchCalls.length;
+            typeFilter("");
+            focusedChk("clearing the filter resets the ref union immediately",
+              state.sidebar.filterRefs.size === 0 && searchCalls.length === callsBeforeClear
+              && treeText().includes("title29") && treeText().includes("linked")
+              && treeText().includes("other"),
+              "refs=" + state.sidebar.filterRefs.size);
+
+            // ---- B) 两个 workspace 里同名会话：命中按 workspace 归属 --------
+            // 同一个 id `dup` 在 A、B 都存在，只有 B 的服务器说它链接了 29：
+            // A 里的 dup 绝不能因此出现，B 里的 dup 必须被自己的查询找到。
+            showWorkspaces(
+              { id: "wsA", name: "A", url: "", token: "" }, [
+                { id: "dup", status: "Idle", title: "Dup in A", created_at: "2024-01-02T00:00:00Z", entry_count: 1, active: true },
+                { id: "title29", status: "Idle", title: "Bump to v29 deps", created_at: "2024-01-03T00:00:00Z", entry_count: 1, active: true },
+              ],
+              { id: "wsB", name: "B", url: "http://b.local", token: "" }, [
+                { id: "dup", status: "Idle", title: "Dup in B", created_at: "2024-02-02T00:00:00Z", entry_count: 1, active: true },
+              ]);
+            answers.wsA = [];
+            answers.wsB = ["dup"];
+            typeFilter("29");
+            await runDebounce();
+            const twoWs = wsSections();
+            focusedChk("every workspace the sidebar shows is queried",
+              searchCalls.slice(-2).some((c) => c.ws === "wsA")
+              && searchCalls.slice(-2).some((c) => c.ws === "wsB")
+              && searchCalls.slice(-1)[0].url.startsWith("http://b.local"),
+              "calls=" + JSON.stringify(searchCalls.slice(-2).map((c) => c.url)));
+            focusedChk("a hit in a non-active workspace is found by its own query",
+              refsOf("wsB").has("dup") && !refsOf("wsA").has("dup"),
+              "A=" + [...refsOf("wsA")].join("|") + " B=" + [...refsOf("wsB")].join("|"));
+            focusedChk("a same-named session in another workspace does not match",
+              twoWs.length === 2
+              && !twoWs[0].textContent.includes("dup")        // A：同名但不是它链接的
+              && twoWs[0].textContent.includes("title29")
+              && twoWs[1].textContent.includes("dup"),        // B：真正的命中
+              "A=" + twoWs[0].textContent.slice(0, 70) + " B=" + (twoWs[1] || {}).textContent);
+
+            // ---- C) 只链接了该号的子会话：父节点必须留下来 -------------------
+            showWorkspaces({ id: "wsA", name: "A", url: "", token: "" }, [
+              { id: "parentp", status: "Idle", title: "Long refactor", created_at: "2024-01-02T00:00:00Z", entry_count: 1, active: true },
+              { id: "kidc", parent_session_id: "parentp", title: "Child work", status: "Idle", entry_count: 1, active: true },
+            ]);
+            answers.wsA = ["kidc"];
+            answers.wsB = [];
+            typeFilter("29");
+            await runDebounce();
+            focusedChk("a parent whose attached child is a ref hit is retained",
+              treeText().includes("parentp") && treeText().includes("kidc")
+              && !treeText().includes("无匹配会话"),
+              "tree=" + treeText().slice(0, 120));
+            // 置顶路径同一规则：父节点被筛掉就没有地方渲染这个子会话。
+            state.lastList = [
+              { id: "parentp", status: "Idle", title: "Long refactor", created_at: "2024-01-02T00:00:00Z", entry_count: 1, active: true, pinned: true },
+              { id: "kidc", parent_session_id: "parentp", title: "Child work", status: "Idle", entry_count: 1, active: true },
+            ];
+            typeFilter("29");
+            await runDebounce();
+            const pinnedSec = pinnedSection();
+            focusedChk("a pinned parent whose attached child is a ref hit is retained",
+              !!pinnedSec && pinnedSec.textContent.includes("parentp")
+              && pinnedSec.textContent.includes("kidc"),
+              "pinned=" + (pinnedSec ? pinnedSec.textContent.slice(0, 90) : "<none>"));
+
+            // ---- D) 同一个筛选词的两份响应倒序到达：新的那份留下 -------------
+            showWorkspaces({ id: "wsA", name: "A", url: "", token: "" }, [
+              { id: "linked", status: "Idle", title: "Release train", created_at: "2024-01-03T00:00:00Z", entry_count: 1, active: true },
+            ]);
+            answers.wsA = ["linked"];
+            answers.wsB = [];
+            typeFilter("29");
+            holdFor = "wsA";
+            await runDebounce();                     // 第一轮：wsA 挂起
+            const heldFirst = held[held.length - 1];
+            typeFilter("");                          // 清空（代次 +1）
+            typeFilter("29");                        // 重打同一个词（代次再 +1）
+            await runDebounce();                     // 第二轮：立刻落地
+            focusedChk("the newer same-text response lands first",
+              heldFirst !== undefined && refsOf("wsA").has("linked")
+              && !refsOf("wsA").has("stale"), "A=" + [...refsOf("wsA")].join("|"));
+            heldFirst.resolve({ ok: true, status: 200,
+              json: async () => ({ supported: true, sessions: ["stale"] }),
+              text: async () => "" });
+            await flush();
+            await flush();
+            focusedChk("a late response for the same filter text is discarded",
+              !refsOf("wsA").has("stale") && refsOf("wsA").has("linked")
+              && !treeText().includes("stale"),
+              "A=" + [...refsOf("wsA")].join("|"));
+
+            // ---- E) 切 workspace 作废在途响应（筛选词之后又变回一样的文本） --
+            showWorkspaces(
+              { id: "wsA", name: "A", url: "", token: "" }, [
+                { id: "linked", status: "Idle", title: "Release train", created_at: "2024-01-03T00:00:00Z", entry_count: 1, active: true },
+              ],
+              { id: "wsB", name: "B", url: "http://b.local", token: "" }, [
+                { id: "bonly", status: "Idle", title: "B only", created_at: "2024-02-03T00:00:00Z", entry_count: 1, active: true },
+              ]);
+            answers.wsA = [];
+            answers.wsB = [];
+            typeFilter("29");
+            holdFor = "wsA";
+            await runDebounce();                     // 在途，wsA 挂起
+            const heldBeforeSwitch = held[held.length - 1];
+            const genBeforeSwitch = state.sidebar.filterRefGen;
+            await switchWorkspace("wsB");            // 真实切换：代次 +1
+            await flush();
+            typeFilter("29");                        // 切过去后再打一模一样的词
+            await runDebounce();
+            heldBeforeSwitch.resolve({ ok: true, status: 200,
+              json: async () => ({ supported: true, sessions: ["stale"] }),
+              text: async () => "" });
+            await flush();
+            await flush();
+            focusedChk("a workspace switch invalidates pending responses",
+              heldBeforeSwitch !== undefined
+              && state.sidebar.filterRefGen > genBeforeSwitch
+              && ![...state.sidebar.filterRefs.values()].some((ids) => ids.has("stale"))
+              && !treeText().includes("stale"),
+              "gen=" + genBeforeSwitch + "→" + state.sidebar.filterRefGen
+              + " refs=" + JSON.stringify([...state.sidebar.filterRefs.values()].map((ids) => [...ids])));
+
+            globalThis.fetch = realFetch;
+            state.workspaces = filterSave.workspaces;
+            state.workspace = filterSave.workspace;
+            state.token = filterSave.token;
+            state.lastList = filterSave.lastList;
+            state.workspaceLists = filterSave.lists;
+            state.sidebar.expanded = filterSave.expanded;
+            state.sidebar.filter = filterSave.filter;
+            state.sidebar.filterRefs = filterSave.refs;
+            state.sidebar.showAllWs = filterSave.showAll;
+          } catch (e) {
+            focusedChk("sidebar filter ref lookup assertions", false, String(e && e.stack || e));
+          }
+          try {
+            /* ---- 切换会话不闪：圆点先由「上一次观测」画上，后台请求再校正 ---
+               切换会话时 fetchChatRefs 先取 /refs（列表，决定 chips 何时出现），
+               再问 /refs/status（一次往返）。在这一段里圆点必须是上一次看到的
+               状态而不是消失；晚到的答案再把它改正。 */
+            const memo = state.chatRefStatusByUrl;
+            for (const key of Object.keys(memo)) delete memo[key];
+            // 记忆的键是 workspace + URL：读取一律走产品自己的查表函数。
+            const memoAt = (url) => memoChatRefStatus(state.workspace.id, url);
+            const memoHost = elsById["chatRefs"];
+            const dotOf = (url) => {
+              const chip = [...memoHost.querySelectorAll(".chat-ref-chip")]
+                .find((c) => c.getAttribute("data-ref-url") === url);
+              const dot = chip ? chip.querySelector(".chat-ref-dot") : null;
+              return dot ? String(dot.className) : null;
+            };
+            const readyA = { state: "ready", detail: "READY · merge clean", state_line: "READY · merge clean", title: "A", head: "aaa1111" };
+            const mergedB = { state: "merged", detail: "MERGED", state_line: "MERGED", title: "B", head: "bbb2222" };
+            const sharedUrl = "https://github.com/acme/widget/pull/101";
+            const unseenUrl = "https://github.com/acme/widget/pull/102";
+            const refOf = (url, n) => ({ kind: "pr", url, label: "acme/widget#" + n, short: "#" + n });
+            const refsBody = (refs) => JSON.stringify({ supported: true, refs });
+            const statusBody = (statuses) => JSON.stringify({ supported: true, statuses });
+            const refsBySession = {};
+            const statusesBySession = {};
+            const hold = {};     // 会话 id -> true：状态请求挂起（等待释放）
+            const fail = {};     // 会话 id -> true：状态请求 500
+            const savedFetch = globalThis.fetch;
+            globalThis.fetch = (url, opts = {}) => {
+              const text = String(url);
+              const signal = opts && opts.signal;
+              const id = Object.keys(refsBySession)
+                .find((k) => text.includes("/api/sessions/" + k + "/"));
+              if (id && text.includes("/refs/status")) {
+                const body = () => statusBody(statusesBySession[id] || {});
+                if (hold[id]) return new Promise((resolve) => {
+                  hold[id] = () => resolve(resp(200, body(), signal));
+                });
+                if (fail[id]) return resp(500, "boom", signal);
+                return resp(200, body(), signal);
+              }
+              if (id && text.includes("/refs")) return resp(200, refsBody(refsBySession[id]), signal);
+              return savedFetch(url, opts);
+            };
+            refsBySession["refs-memo-a"] = [refOf(sharedUrl, 101)];
+            statusesBySession["refs-memo-a"] = { [sharedUrl]: readyA };
+            refsBySession["refs-memo-b"] = [refOf(sharedUrl, 101), refOf(unseenUrl, 102)];
+            statusesBySession["refs-memo-b"] = { [sharedUrl]: mergedB, [unseenUrl]: readyA };
+
+            state.sessionId = "refs-memo-a";
+            await fetchChatRefs("refs-memo-a");
+            await flush();
+            focusedChk("a known link paints its dot on open",
+              dotOf(sharedUrl) === "chat-ref-dot ready", "dot=" + dotOf(sharedUrl));
+            focusedChk("the observation is remembered for the next session",
+              !!memoAt(sharedUrl) && memoAt(sharedUrl).state === "ready");
+
+            // 切到 B（共享同一个 URL），状态请求故意挂起：圆点必须已经在。
+            hold["refs-memo-b"] = true;
+            state.sessionId = "refs-memo-b";
+            await fetchChatRefs("refs-memo-b");
+            await flush();
+            focusedChk("the shared URL paints from memory before the status fetch resolves",
+              dotOf(sharedUrl) === "chat-ref-dot ready", "dot=" + dotOf(sharedUrl));
+            focusedChk("a URL with no memory keeps no dot until it is answered",
+              dotOf(unseenUrl) === null, "dot=" + dotOf(unseenUrl));
+            focusedChk("the memo never invents a dot for an unseen URL",
+              memoAt(unseenUrl) === undefined);
+            const releaseB = hold["refs-memo-b"];
+            delete hold["refs-memo-b"];
+            releaseB();
+            await flush();
+            focusedChk("the answer corrects the memo-painted dot",
+              dotOf(sharedUrl) === "chat-ref-dot merged", "dot=" + dotOf(sharedUrl));
+            focusedChk("the first answer paints the previously unseen dot",
+              dotOf(unseenUrl) === "chat-ref-dot ready", "dot=" + dotOf(unseenUrl));
+            focusedChk("both answers join the memory",
+              memoAt(sharedUrl).state === "merged" && memoAt(unseenUrl).state === "ready");
+
+            // 请求失败不抹掉先画上的值：它是上一次的真观测，不是猜。
+            fail["refs-memo-b"] = true;
+            state.sessionId = "refs-memo-b";
+            await fetchChatRefs("refs-memo-b");
+            await flush();
+            focusedChk("a failed fetch keeps the seeded dot (last-known, not a guess)",
+              dotOf(sharedUrl) === "chat-ref-dot merged" && dotOf(unseenUrl) === "chat-ref-dot ready",
+              "dot=" + dotOf(sharedUrl) + " unseen=" + dotOf(unseenUrl));
+            focusedChk("a failed fetch leaves the memory untouched",
+              memoAt(sharedUrl).state === "merged" && memoAt(unseenUrl).state === "ready");
+            delete fail["refs-memo-b"];
+
+            // 记忆有界：超过上限写最旧的出去（写入顺序 = 最近观测顺序）。
+            const manyUrls = [];
+            for (let i = 0; i < CHAT_REF_STATUS_MEMO_CAP + 4; i++) {
+              manyUrls.push("https://github.com/acme/widget/issues/" + (900 + i));
+            }
+            refsBySession["refs-memo-many"] = manyUrls.map((url, i) => refOf(url, 900 + i));
+            const manyStatuses = {};
+            for (const url of manyUrls) manyStatuses[url] = readyA;
+            statusesBySession["refs-memo-many"] = manyStatuses;
+            state.sessionId = "refs-memo-many";
+            await fetchChatRefs("refs-memo-many");
+            await flush();
+            focusedChk("the memory stays bounded at its cap",
+              Object.keys(memo).length === CHAT_REF_STATUS_MEMO_CAP,
+              "size=" + Object.keys(memo).length);
+            focusedChk("the oldest observations are the ones evicted",
+              memoAt(sharedUrl) === undefined
+              && memoAt(manyUrls[0]) === undefined
+              && memoAt(manyUrls[3]) === undefined
+              && !!memoAt(manyUrls[manyUrls.length - 1]),
+              "shared=" + !!memoAt(sharedUrl) + " first=" + !!memoAt(manyUrls[0])
+              + " last=" + !!memoAt(manyUrls[manyUrls.length - 1]));
+
+            // 被淘汰的条目不再播种：同一个会话里，仍在记忆中的那条照旧先画上。
+            const evictedUrl = manyUrls[0];
+            const retainedUrl = manyUrls[manyUrls.length - 1];
+            refsBySession["refs-memo-evicted"] = [refOf(evictedUrl, 900), refOf(retainedUrl, 999)];
+            statusesBySession["refs-memo-evicted"] = { [evictedUrl]: readyA, [retainedUrl]: readyA };
+            hold["refs-memo-evicted"] = true;
+            state.sessionId = "refs-memo-evicted";
+            await fetchChatRefs("refs-memo-evicted");
+            await flush();
+            focusedChk("an evicted entry no longer seeds a dot",
+              dotOf(evictedUrl) === null, "dot=" + dotOf(evictedUrl));
+            focusedChk("a retained entry still seeds",
+              dotOf(retainedUrl) === "chat-ref-dot ready", "dot=" + dotOf(retainedUrl));
+            const releaseEvicted = hold["refs-memo-evicted"];
+            delete hold["refs-memo-evicted"];
+            releaseEvicted();
+            await flush();
+            focusedChk("the rejected URL gets its dot only once the fetch answers",
+              dotOf(evictedUrl) === "chat-ref-dot ready", "dot=" + dotOf(evictedUrl));
+
+            /* ---- 记忆按 workspace 分键 -------------------------------------
+               同一个 URL 可以由两个 workspace 各自的 server（各自的 gh 凭据）
+               观测，答案可以 legitimately 不同：A 看得到、B 只能 unknown。所以
+               A 的观测绝不能给 B 的同一 URL 播种 —— 否则 B 读失败时屏幕上会留着
+               另一个 server 的状态。 */
+            const wsA = state.workspace;
+            refsBySession["refs-memo-ws-a"] = [refOf(sharedUrl, 101)];
+            statusesBySession["refs-memo-ws-a"] = { [sharedUrl]: readyA };
+            state.sessionId = "refs-memo-ws-a";
+            await fetchChatRefs("refs-memo-ws-a");
+            await flush();
+            focusedChk("workspace A observes and remembers the shared URL",
+              dotOf(sharedUrl) === "chat-ref-dot ready"
+              && (memoChatRefStatus(wsA.id, sharedUrl) || {}).state === "ready",
+              "dot=" + dotOf(sharedUrl));
+
+            const wsB = { id: "refs-ws-b", name: "Refs B", url: "", token: "" };
+            state.workspace = wsB;
+            refsBySession["refs-memo-ws-b"] = [refOf(sharedUrl, 101)];
+            statusesBySession["refs-memo-ws-b"] = { [sharedUrl]: mergedB };
+            hold["refs-memo-ws-b"] = true;
+            state.sessionId = "refs-memo-ws-b";
+            await fetchChatRefs("refs-memo-ws-b");
+            await flush();
+            focusedChk("a status remembered in workspace A does not seed workspace B",
+              dotOf(sharedUrl) === null, "dot=" + dotOf(sharedUrl));
+            focusedChk("workspace A's entry survives (the absence is the key, not a wipe)",
+              (memoChatRefStatus(wsA.id, sharedUrl) || {}).state === "ready"
+              && memoChatRefStatus(wsB.id, sharedUrl) === undefined);
+            const releaseWsB = hold["refs-memo-ws-b"];
+            delete hold["refs-memo-ws-b"];
+            releaseWsB();
+            await flush();
+            focusedChk("workspace B paints its own observation, not A's",
+              dotOf(sharedUrl) === "chat-ref-dot merged", "dot=" + dotOf(sharedUrl));
+            focusedChk("both workspaces keep their own key for the same URL",
+              (memoChatRefStatus(wsA.id, sharedUrl) || {}).state === "ready"
+              && (memoChatRefStatus(wsB.id, sharedUrl) || {}).state === "merged"
+              && Object.keys(memo).length <= CHAT_REF_STATUS_MEMO_CAP);
+            state.workspace = wsA;
+            state.token = "";
+            globalThis.fetch = savedFetch;
+          } catch (e) {
+            focusedChk("session-switch dot memo assertions", false, String(e && e.stack || e));
+          }
+          console.log(focusedFail===0 ? "ALL PASS" : focusedFail+" FAILURES");
+          imports.system.exit(0);
+        });
+      });
+    }
     if (MODE === 'usage-dashboard') {
       let focusedFail=0;
       const focusedChk=(name, ok, extra)=>{
@@ -1178,6 +2399,169 @@ async function main(){
       await sendPrompt(); await flush();
       const ordinary = posts()[posts().length - 1];
       chk("idle prompt body omits call_id", ordinary.body === JSON.stringify({text:"普通消息"}), ordinary.body);
+
+      // 阻塞式固定选项：composer 不是回答路径，选项按钮提交各自的 id。
+      // " x "（Reject）必须原样进入 POST body，绝不能被 trim 成 "x"
+      //（Allow once）——这是本 PR 的核心回归点。
+      const waitingOptions = {status:"WaitingInput", call_id:"call-opt",
+        questions:[{id:"permission", prompt:"允许读取 notes.md？", options:[
+          {id:" x ", label:"Reject"}, {id:"x", label:"Allow once"}]}]};
+      applyStatus(waitingOptions);
+      const optButtons = elsById["waitingInputQuestions"].querySelectorAll("button");
+      chk("blocking fixed-option question renders buttons and locks composer",
+          optButtons.length === 2 && optButtons[0].textContent === "Reject"
+          && optButtons[1].textContent === "Allow once"
+          && pin.disabled && elsById["sendBtn"].disabled
+          && elsById["promptLabel"].textContent === "请选择上方选项");
+      const beforeFixed = posts().length;
+      pin.value = "x";
+      await sendPrompt(); await flush();
+      chk("composer text is not an answer to a fixed-option question",
+          posts().length === beforeFixed,
+          "posts=" + JSON.stringify(posts().slice(beforeFixed)));
+      optButtons[0]._listeners["click"][0]();
+      await flush();
+      chk("blocking Reject posts the padded id byte-for-byte",
+          posts().length === beforeFixed + 1
+          && posts()[beforeFixed].body === JSON.stringify({text:" x ", call_id:"call-opt"}),
+          "posts=" + JSON.stringify(posts().slice(beforeFixed)));
+
+      const retryOptions = {status:"WaitingInput", call_id:"call-opt-fail",
+        questions:[{id:"permission", prompt:"允许读取 notes.md？", options:[
+          {id:" x ", label:"Reject"}, {id:"x", label:"Allow once"}]}]};
+      applyStatus(retryOptions);
+      promptPostStatus = 409;
+      elsById["waitingInputQuestions"].querySelectorAll("button")[1]._listeners["click"][0]();
+      await flush();
+      const retryButtons = elsById["waitingInputQuestions"].querySelectorAll("button");
+      chk("failed fixed-option answer leaves the question retryable",
+          !elsById["waitingInputError"].hidden
+          && elsById["waitingInputError"].textContent.includes("HTTP 409")
+          && pin.disabled && elsById["sendBtn"].disabled
+          && retryButtons.length === 2 && retryButtons.every((button) => !button.disabled),
+          "error=" + elsById["waitingInputError"].textContent);
+      promptPostStatus = 202;
+
+      // 可自由作答的问题（request_user_input 声明 free_text）：选项按钮仍是
+      // 主路径，文本框同时可用——「不是选项也可以」。严格问题（上面那组）
+      // 的 composer 继续锁定，两者不能混为一谈。
+      const waitingSuggest = {status:"WaitingInput", call_id:"call-suggest",
+        questions:[{id:"region", prompt:"部署区域？", free_text:true, options:[
+          {id:"cn-east", label:"华东"}, {id:"cn-north", label:"华北"}]}]};
+      applyStatus(waitingSuggest);
+      const suggestButtons = elsById["waitingInputQuestions"].querySelectorAll("button");
+      chk("a free_text option question keeps its buttons and unlocks the composer",
+          suggestButtons.length === 2 && !pin.disabled && !elsById["sendBtn"].disabled
+          && elsById["sendBtn"].textContent === "回答"
+          && elsById["promptLabel"].textContent === "回答当前问题");
+      chk("a free_text option question invites a typed answer",
+          pin.placeholder === "或直接输入回答（不是选项也可以）",
+          "placeholder=" + pin.placeholder);
+      const beforeSuggest = posts().length;
+      suggestButtons[1]._listeners["click"][0]();
+      await flush();
+      chk("clicking an offered option still posts that exact id",
+          posts().length === beforeSuggest + 1
+          && posts()[beforeSuggest].body === JSON.stringify({text:"cn-north", call_id:"call-suggest"}),
+          "posts=" + JSON.stringify(posts().slice(beforeSuggest)));
+      applyStatus({status:"Busy"});
+      applyStatus(waitingSuggest);
+      pin.value = "  就用华南  ";
+      await sendPrompt(); await flush();
+      chk("a typed answer posts the raw text, never an option id",
+          posts().length === beforeSuggest + 2
+          && posts()[beforeSuggest + 1].body
+            === JSON.stringify({text:"  就用华南  ", call_id:"call-suggest"}),
+          "posts=" + JSON.stringify(posts().slice(beforeSuggest)));
+      applyStatus({status:"Idle"});
+
+      // 异步卡片（pending_questions）与阻塞面板同一规则：free_text 的选项问题
+      // 保留按钮为主路径，同时多一个文本框；严格问题（ACP）只有选项按钮。
+      const pqList = elsById["pendingQuestionsList"];
+      const pqCards = () => pqList.querySelectorAll(".pending-question-card");
+      const pqField = (i) => pqCards()[i].querySelector(".pending-question-input");
+      const pqSend = (i) => pqCards()[i].querySelector(".pending-question-submit");
+      const asyncFrame = (callId, question) => ({status:"Idle",
+        pending_questions:[{call_id: callId, questions:[question]}]});
+      const asyncSuggest = {id:"region", prompt:"异步部署区域？", free_text:true,
+        options:[{id:"cn-east", label:"华东"}, {id:"cn-north", label:"华北"}]};
+      applyStatus(asyncFrame("async-suggest", asyncSuggest));
+      chk("async free_text card keeps its option buttons and adds a text box",
+          pqCards().length === 1
+          && pqCards()[0].querySelectorAll(".pending-question-option").length === 2
+          && !!pqField(0) && !!pqSend(0) && !pqField(0).disabled
+          && pqSend(0).textContent === "回答"
+          && pqField(0).placeholder === "或直接输入回答（不是选项也可以）",
+          "input=" + !!pqField(0) + " placeholder=" + (pqField(0) && pqField(0).placeholder));
+      const beforeAsync = posts().length;
+      for (const fn of pqCards()[0].querySelectorAll(".pending-question-option")[1]._listeners.click || []) fn();
+      await flush();
+      chk("async free_text card still submits a clicked option id",
+          posts().length === beforeAsync + 1
+          && posts()[beforeAsync].body === JSON.stringify({text:"cn-north", call_id:"async-suggest"}),
+          "posts=" + JSON.stringify(posts().slice(beforeAsync)));
+      applyStatus(asyncFrame("async-suggest-2", asyncSuggest));
+      pqField(0).value = "  就用华南  ";
+      for (const fn of pqSend(0)._listeners.click || []) fn();
+      await flush();
+      chk("async free_text card posts the typed answer as raw text",
+          posts().length === beforeAsync + 2
+          && posts()[beforeAsync + 1].body
+            === JSON.stringify({text:"  就用华南  ", call_id:"async-suggest-2"})
+          && pqCards()[0].classList.contains("submitted")
+          && pqCards()[0].querySelector(".pending-question-status").textContent === "已提交",
+          "posts=" + JSON.stringify(posts().slice(beforeAsync)));
+      applyStatus(asyncFrame("async-strict", {id:"permission", prompt:"允许执行？",
+        options:[{id:"allow-once", label:"允许一次"}, {id:"deny", label:"拒绝"}]}));
+      chk("async strict option card stays options-only",
+          pqCards().length === 1
+          && pqCards()[0].querySelectorAll(".pending-question-option").length === 2
+          && pqField(0) === null && pqSend(0) === null,
+          "input=" + !!pqField(0) + " submit=" + !!pqSend(0));
+
+      // 提交原文（只 trim 判空）：问题可以合法地同时提供 " x " 与 "x" 两个不同的
+      // id，输入 " x " 必须原样命中前者，不能被改写成 "x"（另一张卡片/另一个选项）。
+      const paddedSuggest = {id:"region", prompt:"选一个？", free_text:true,
+        options:[{id:" x ", label:"First"}, {id:"x", label:"Second"}]};
+      applyStatus(asyncFrame("async-padded", paddedSuggest));
+      const beforeAsyncPadded = posts().length;
+      pqField(0).value = " x ";
+      for (const fn of pqSend(0)._listeners.click || []) fn();
+      await flush();
+      chk("async card posts a typed padded id byte-for-byte",
+          posts().length === beforeAsyncPadded + 1
+          && posts()[beforeAsyncPadded].body === JSON.stringify({text:" x ", call_id:"async-padded"}),
+          "posts=" + JSON.stringify(posts().slice(beforeAsyncPadded)));
+      applyStatus(asyncFrame("async-blank", paddedSuggest));
+      pqField(0).value = "   ";
+      for (const fn of pqSend(0)._listeners.click || []) fn();
+      await flush();
+      chk("async card treats a whitespace-only answer as empty",
+          posts().length === beforeAsyncPadded + 1
+          && pqCards()[0].querySelector(".pending-question-status").textContent.includes("请输入回答"),
+          "posts=" + JSON.stringify(posts().slice(beforeAsyncPadded)));
+      applyStatus({status:"Idle"});
+
+      // 阻塞面板同一规则：输入原文提交，空白不算填。
+      const waitingPadded = {status:"WaitingInput", call_id:"call-padded",
+        questions:[{id:"region", prompt:"选一个？", free_text:true, options:[
+          {id:" x ", label:"First"}, {id:"x", label:"Second"}]}]};
+      applyStatus(waitingPadded);
+      const beforePadded = posts().length;
+      pin.value = " x ";
+      await sendPrompt(); await flush();
+      chk("blocking panel posts a typed padded id byte-for-byte",
+          posts().length === beforePadded + 1
+          && posts()[beforePadded].body === JSON.stringify({text:" x ", call_id:"call-padded"}),
+          "posts=" + JSON.stringify(posts().slice(beforePadded)));
+      applyStatus({status:"Busy"});
+      applyStatus(waitingPadded);
+      pin.value = "   ";
+      await sendPrompt(); await flush();
+      chk("blocking panel treats a whitespace-only answer as empty",
+          posts().length === beforePadded + 1,
+          "posts=" + JSON.stringify(posts().slice(beforePadded)));
+      applyStatus({status:"Idle"});
 
       sessionsData = [{id:"s1",status:"WaitingInput",entry_count:1,active:true,busy:false}];
       state.lastList = sessionsData; state.workspaceLists[state.workspace.id] = sessionsData;
@@ -1574,6 +2958,72 @@ async function main(){
       pending_questions: [{call_id: "c3", questions: [{id: "q3", prompt: "第三个？"}]}]});
     chk("Finished disables pending question inputs", pqCards().length === 1
         && pqInput(0).disabled === true && pqButton(0).disabled === true);
+
+    // ---- 固定选项（问题带 options）：一张卡片一个选项一个按钮，点选提交该
+    //      选项的 id——与文本框 via submitPendingAnswer → POST /prompt 同一路径。
+    //      没有 options 键的旧 payload 仍走文本框（上面各条已覆盖）。 ----
+    const pqBtns = (i) => pqCards()[i].querySelectorAll(".pending-question-option");
+    applyStatus(pqFrame([{call_id: "c5", questions: [{id: "perm", prompt: "允许执行？", options: [
+      {id: "allow-once", label: "允许一次", description: "仅此一次"},
+      {id: "deny", label: "拒绝"},
+    ]}]}]));
+    chk("option question renders one button per option and no text box",
+        pqCards().length === 1 && pqBtns(0).length === 2
+        && pqBtns(0)[0].textContent === "允许一次" && pqBtns(0)[1].textContent === "拒绝"
+        && pqBtns(0)[0].getAttribute("data-option-id") === "allow-once"
+        && pqBtns(0)[0].title === "仅此一次"
+        && pqCards()[0].querySelector(".pending-question-input") === null
+        && pqCards()[0].querySelector(".pending-question-submit") === null
+        && pqList.textContent.includes("允许执行？"),
+        "btns=" + pqBtns(0).length);
+    const pqOptBefore = pqPosts().length;
+    promptPostDeferred = true;
+    for (const fn of pqBtns(0)[1]._listeners.click || []) fn();
+    await flush();
+    const pqOptPosted = pqPosts().slice(pqOptBefore);
+    chk("chosen option submits its id through the same /prompt path",
+        pqOptPosted.length === 1
+        && pqOptPosted[0].body === JSON.stringify({text: "deny", call_id: "c5"}),
+        "posts=" + JSON.stringify(pqOptPosted.map((x) => x.body)));
+    chk("option card is locked while its answer is in flight",
+        pqBtns(0)[0].disabled === true && pqBtns(0)[1].disabled === true
+        && pqBtns(0)[1].classList.contains("chosen")
+        && pqCards()[0].classList.contains("sending"));
+    promptPostResolve(resp(202, {}));
+    await flush();
+    chk("accepted option answer marks the card submitted",
+        pqCards()[0].classList.contains("submitted")
+        && pqBtns(0)[1].classList.contains("chosen")
+        && pqCards()[0].querySelector(".pending-question-status").textContent === "已提交"
+        && pqBtns(0)[0].disabled === true);
+    promptPostDeferred = false;
+
+    // 后端拒绝该 id（400 + 纯文本允许的 id）：既有 banner + 卡片恢复可点。
+    applyStatus(pqFrame([{call_id: "c6", questions: [{id: "perm", prompt: "再次请求？", options: [
+      {id: "allow-once", label: "允许一次"},
+      {id: "deny", label: "拒绝"},
+    ]}]}]));
+    chk("second option card still renders its options", pqBtns(0).length === 2
+        && pqCards()[0].getAttribute("data-call-id") === "c6");
+    promptPostStatus = 400;
+    for (const fn of pqBtns(0)[0]._listeners.click || []) fn();
+    await flush();
+    chk("rejected option answer keeps the card answerable",
+        pqBtns(0)[0].disabled === false && pqBtns(0)[0].classList.contains("chosen") === false
+        && elsById["bannerText"].textContent.includes("HTTP 400"),
+        "banner=" + elsById["bannerText"].textContent);
+    promptPostStatus = 202;
+    // 选项集合变化（同一 call_id）：重建卡片并保留节点顺序。
+    applyStatus(pqFrame([{call_id: "c6", questions: [{id: "perm", prompt: "再次请求？", options: [
+      {id: "allow-once", label: "允许一次（修改后）"},
+      {id: "deny", label: "拒绝"},
+      {id: "always", label: "总是允许"},
+    ]}]}]));
+    chk("changed options rebuild the card in place", pqBtns(0).length === 3
+        && pqBtns(0)[0].textContent === "允许一次（修改后）"
+        && pqCards().length === 1);
+    applyStatus(pqFrame([]));
+    chk("empty frame still clears the option cards", pqCards().length === 0);
 
     // openSession 清空面板（与 clearWaitingInput 同一会话切换路径）。
     applyStatus(pqFrame([{call_id: "c4", questions: [{id: "q4", prompt: "切走前？"}]}]));
@@ -2581,7 +4031,7 @@ async function main(){
         "hidden=" + elsById["backParentBtn"].hidden);
     // ---- 行尾常显取消按钮（bash/delegate/btw 统一 .task-cancel-inline） ----
     // (a) 行内按钮不展开即存在、非 hidden；(b) 点击 → confirm + cancelTask
-    //     发出 DELETE /api/sessions/{父}/tasks/{id}，且 stopPropagation
+    //     发出 /api/sessions/{父}/tasks/{id} 的 DELETE，且 stopPropagation
     //     不触发行点击的 openSession 跳转；(c) btw（delegate+resume）同样有；
     //     bash 行有同款行尾「取消」按钮（展开区 task-cancel-inside 已移除）。
     state.lastList = [];   // 不依赖 label 匹配：subagent_session_id 直连
@@ -9581,7 +11031,8 @@ main();
    .replace("MODE === 'waiting-input'", 'true' if MODE == 'waiting-input' else 'false') \
    .replace("MODE === 'refresh-deep-link'", 'true' if MODE == 'refresh-deep-link' else 'false') \
    .replace("MODE === 'fragment'", 'true' if MODE == 'fragment' else 'false') \
-   .replace("MODE === 'read-image'", 'true' if MODE == 'read-image' else 'false')
+   .replace("MODE === 'read-image'", 'true' if MODE == 'read-image' else 'false') \
+   .replace("MODE === 'refs'", 'true' if MODE == 'refs' else 'false')
 
 # DEEP_LINK env → location.search 注入（init() 启动时 URL 解析入口）
 HARNESS = HARNESS.replace('globalThis.location={ pathname:', 'globalThis.__fragmentHarness=' + ('true' if MODE == 'fragment' else 'false') + '; globalThis.location={ pathname:')
@@ -9644,6 +11095,16 @@ _pq_css_ok = bool(
     and re.search(r'\.pending-question-submit\s*\{[^}]*flex:\s*0 0 auto', _css)
     and _pq_list_rule and re.search(r'overflow-y:\s*auto', _pq_list_rule.group(1)))
 print(("PASS" if _pq_css_ok else "FAIL") + " pending questions cards cannot overflow at 390px")
+# 固定选项按钮行同样在 390px 下不横向溢出：可换行 + 可收缩 + 长标签折行。
+_pq_options_rule = re.search(r'\.pending-question-options\s*\{([^}]*)\}', _css)
+_pq_option_rule = re.search(r'\.pending-question-option\s*\{([^}]*)\}', _css)
+_pq_options_css_ok = bool(
+    _pq_options_rule and re.search(r'flex-wrap:\s*wrap', _pq_options_rule.group(1))
+    and re.search(r'min-width:\s*0', _pq_options_rule.group(1))
+    and _pq_option_rule and re.search(r'min-width:\s*0', _pq_option_rule.group(1))
+    and re.search(r'white-space:\s*normal', _pq_option_rule.group(1))
+    and re.search(r'overflow-wrap:\s*anywhere', _pq_option_rule.group(1)))
+print(("PASS" if _pq_options_css_ok else "FAIL") + " pending question option buttons wrap at 390px")
 # 状态 spinner（纯 CSS 伪元素）：busy/compacting 前置转圈，动画 + reduced-motion 降级
 _spin_ok = bool(re.search(r'\.composer-status\.busy::before[^{]*\{[^}]*animation:[^;}]*composer-status-spin', _css)
                 and re.search(r'@keyframes\s+composer-status-spin', _css)
@@ -9907,7 +11368,137 @@ _usage_responsive_ok = ('@media (max-width: 720px)' in _usage_css
     and 'color: var(--base01);' in _usage_css
     and '@media (prefers-reduced-motion: reduce)' in _usage_css)
 print(("PASS" if _usage_responsive_ok else "FAIL") + " usage responsive/focus/reduced-motion rules")
-if not (_usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok):
+# 会话链接 chips 条：gjs 没有布局引擎，所以「一行、定高、横向滚动、按钮钉在
+# 区外、popover 不被裁」在这里只能静态断言 style.css / sessions.js 的声明；
+# 真实像素高度（2 chips vs 16 chips）由浏览器测量，不在这里假装。
+def _rule(sel):
+    # 选择器里的空白/逗号按「任意空白」匹配：.a,\n  .b 这类多行写法也能命中。
+    pat = re.escape(sel).replace('\\ ', r'\s+').replace(',', r'\s*,\s*')
+    m = re.search(pat + r'\s*\{([^}]*)\}', _usage_css)
+    return re.sub(r'\s+', ' ', m.group(1)) if m else ''
+_refs_strip = _rule('.chat-ref-scroll')
+_refs_host = _rule('.chat-refs')
+_refs_pop_css = _rule('.chat-ref-popover')
+_refs_float_css = _rule('.chat-ref-popover, .chat-ref-float')
+_refs_pop_css = _rule('.chat-ref-popover')
+_refs_strip_css_ok = bool(
+    # 固定两行（任何宽度都不分叉）：宿主列 = 滚动区满宽 + 按钮组右对齐。
+    _refs_host and 'flex-direction: column' in _refs_host
+    and 'flex: 0 0 100%' in _refs_host                      # 整行宽度，与 chips 数量无关
+    and 'max-width: 46vw' not in _refs_host                 # 旧的单行上限已删除
+    and 'align-items: stretch' in _refs_host
+    and '.chat-ref-row' not in _usage_css                   # 旧的「一行」包装已删除
+    and '.chat-head { gap: 6px; }' in _usage_css            # 移动端覆盖已删（不再分叉）
+    and 'flex-wrap: wrap' in _rule('.chat-head')            # 链接块永远独占整行
+    and _refs_strip and 'flex-wrap: nowrap' in _refs_strip  # chips 永不换行
+    and 'height: 22px' in _refs_strip                       # 定高：不随链接数变化
+    and 'overflow-x: auto' in _refs_strip
+    and 'overflow-y: hidden' in _refs_strip
+    and 'scrollbar-width: none' in _refs_strip              # 原生滚动条会改变行高
+    and 'flex: 0 0 auto' in _rule('.chat-ref-scroll > .chat-ref-chip')
+    and '.chat-ref-scroll:focus-visible' in _usage_css
+    and '.chat-ref-scroll-wrap.more-left::before,' in _usage_css
+    # 两个浮层共用一套 fixed 盒子（视口内、可内部滚动），且没有内联详情表了
+    and 'position: fixed' in _refs_float_css
+    and 'max-height: calc(100vh - 16px)' in _refs_float_css
+    and 'overflow-y: auto' in _refs_float_css
+    and 'position: absolute' not in _refs_pop_css
+    and '.chat-ref-details' not in _usage_css and '.chat-ref-detail ' not in _usage_css
+    # 头部只有链接条让位：其它项目不被挤到换行
+    and '.chat-head > :not(.chat-refs) { flex-shrink: 0; }' in _usage_css
+    and 'chat-ref-scroll-wrap' in js
+    # 控件组固定在滚动区之外、永不收缩，组内图标按钮统一 22px 正方形
+    and 'flex: none' in _rule('.chat-ref-actions')
+    and 'align-self: flex-start' in _rule('.chat-ref-actions')  # 第二行左对齐
+    and 'flex: none' in _rule('.chat-ref-actions > button')
+    and 'height: 20px' in _rule('.chat-ref-actions > button')   # 组内按钮同高
+    and 'width: 22px' in _rule('.chat-ref-actions > button:not(.chat-ref-add)')
+    )
+# 第三个图标格（`👁` 立即检查）与 `↻` 共用同一条按钮规则和同一个 22px 图标格：
+# gjs 没有布局引擎，头部高度由这两条静态声明保证 —— 组内按钮同高 20px、图标格
+# 同宽 22px，所以多这一格不会让这一行（和头部）变高。
+_refs_watch_css = _rule('.chat-ref-add, .chat-ref-refresh, .chat-ref-watch, .chat-ref-editor button')
+_refs_watch_ok = bool(
+    _refs_watch_css and 'border: 1px dashed' in _refs_watch_css
+    and 'border-radius: 10px' in _refs_watch_css and 'padding: 1px 7px' in _refs_watch_css
+    and 'height: 20px' in _rule('.chat-ref-actions > button')
+    and 'width: 22px' in _rule('.chat-ref-actions > button:not(.chat-ref-add)')
+    and '.chat-ref-watch:hover:not(:disabled)' in _usage_css)
+print(("PASS" if _refs_watch_ok else "FAIL")
+      + " the 👁 cell shares ↻'s fixed 20x22 button box (no header height change)")
+
+# 链接块必须排在头部最后：它自带两行（chips 满宽 + 按钮组），放在中间会把
+# 它之后的状态/用量/压缩挤成第三行（实测头部多 33px）。
+_head_block = re.search(r'<div class="chat-head">(.*?)\n  </div>', _html, re.S)
+_head_block_html = _head_block.group(1) if _head_block else ''
+_refs_last_ok = bool(
+    _head_block_html and 'id="chatRefs"' in _head_block_html
+    and _head_block_html.rindex('id="chatRefs"') > max(
+        _head_block_html.rindex('id="compactBtn"'), _head_block_html.rindex('id="usageInfo"'),
+        _head_block_html.rindex('id="chatStatus"'), _head_block_html.rindex('id="chatSessionId"')))
+print(("PASS" if _refs_last_ok else "FAIL") + " refs block is the last child of .chat-head")
+_refs_strip_css_ok = _refs_strip_css_ok and _refs_last_ok
+
+# 圆点语义：approved 实心蓝、open 空心蓝环、unknown 空心灰环。gjs 没有样式引擎
+# （没有 getComputedStyle 的层叠计算），所以这里比对 style.css 里三条规则本身：
+# approved 必须有不透明的背景；open 必须是透明背景 + 蓝色 inset 环；unknown 的
+# 环必须是另一个颜色（--base0），否则「开着」和「查过失败」只能靠环宽区分。
+_refs_dot_open = _rule('.chat-ref-dot.open')
+_refs_dot_ok = (
+    bool(_refs_dot_open)
+    and 'background: transparent' in _refs_dot_open
+    and 'inset' in _refs_dot_open and 'var(--blue)' in _refs_dot_open
+    and 'background: var(--blue)' in _rule('.chat-ref-dot.approved')
+    and 'background: transparent' not in _rule('.chat-ref-dot.approved')
+    and 'var(--base0)' in _rule('.chat-ref-dot.unknown')
+    and 'var(--blue)' not in _rule('.chat-ref-dot.unknown')
+    # 两者的环宽可以不同，但色相必须不同（上面两条已断言），这里只记下数值。
+    and '1.5px' in _refs_dot_open and '0 0 0 1px' in _rule('.chat-ref-dot.unknown'))
+print(("PASS" if _refs_dot_ok else "FAIL")
+      + " dot states differ: approved solid blue / open hollow blue ring / unknown hollow grey ring")
+_refs_strip_css_ok = _refs_strip_css_ok and _refs_dot_ok
+# 浮层的身份行就是链接（标题行 + 标签行，没有独立的 `打开 #27` 行了）：它们是
+# `<a>`，`.chat-ref-chip a` 会给出链接色，所以必须有一条更强的规则保住各自原来的
+# 行色（muted 标签、主文字标题），hover 才变蓝 + 下划线 —— 可点可见但不刷成蓝。
+# gjs 没有 getComputedStyle，只能比对规则本身。
+_refs_anchor_hover = _rule('.chat-ref-chip .chat-ref-popover-label:hover, .chat-ref-chip .chat-ref-popover-title:hover')
+_refs_anchor_ok = bool(
+    'var(--base01)' in _rule('.chat-ref-chip .chat-ref-popover-label')
+    and 'var(--base02)' in _rule('.chat-ref-chip .chat-ref-popover-title')
+    and 'text-decoration: none' in _rule('.chat-ref-chip .chat-ref-popover-label')
+    and 'text-decoration: none' in _rule('.chat-ref-chip .chat-ref-popover-title')
+    and _refs_anchor_hover and 'var(--blue)' in _refs_anchor_hover
+    and 'underline' in _refs_anchor_hover
+    # 那行独立的 `打开 …` 链接连同它的样式一起删掉了（`.chat-ref-popover-links`
+    # 只是剩下那颗 retry 按钮的行，别把它的前缀当成旧规则还在）
+    and '.chat-ref-popover-link {' not in _usage_css
+    and '.chat-ref-popover-link:' not in _usage_css
+    and 'chatRefAnchor' in js and 'chatRefOpenText' not in js)
+print(("PASS" if _refs_anchor_ok else "FAIL")
+      + " popover identity rows are links (label muted / title bold, hover blue)")
+_refs_strip_css_ok = _refs_strip_css_ok and _refs_anchor_ok
+# diff 统计行的颜色：新增用已有的状态绿、删除用已有的状态红，都印在 popover 的
+# --base3 底色上；11px 的小字号必须过 WCAG AA（>=4.5:1）。
+_refs_diff_ok = bool('var(--status-green)' in _rule('.chat-ref-popover-add')
+                     and 'var(--status-red)' in _rule('.chat-ref-popover-del'))
+for _sel, _var in [('.chat-ref-popover-add', 'status-green'),
+                   ('.chat-ref-popover-del', 'status-red')]:
+    _fg, _bg = _var_hex(_var), _var_hex('base3')
+    if not _fg or not _bg:
+        _refs_diff_ok = False
+        print("FAIL diff row colour: %s missing" % _sel)
+        continue
+    _cr = _contrast(_fg, _bg)
+    if _cr < 4.5:
+        _refs_diff_ok = False
+    print(("PASS" if _cr >= 4.5 else "FAIL") + " contrast %.2f:1 %s on the popover" % (_cr, _sel))
+print(("PASS" if _refs_diff_ok else "FAIL")
+      + " diff row: additions green / deletions red, AA on the popover")
+_refs_strip_css_ok = _refs_strip_css_ok and _refs_diff_ok
+print(("PASS" if _refs_strip_css_ok else "FAIL")
+      + " refs strip: full-width scroller row + pinned action row, fixed floats")
+if not (_usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok
+        and _refs_strip_css_ok):
     sys.exit(1)
 
 
@@ -9915,4 +11506,4 @@ if MODE == 'connector':
     sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _task_card_indent_ok and _task_connector_ok else 1)
 if MODE == 'header':
     sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _header_busy_ok else 1)
-sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _css_ok and _spin_ok and _status_rules_ok and _status_contrast_ok and _status_scope_ok and _header_busy_ok and _marker_ok and _empty_ok and _diagram_font_ok and _usage_mobile_ok and _chip_ok and _diff_rules_ok and _args_expand_css_ok and _txt_ok and _contrast_ok and _viewport_ok and _zoom_guard_ok and _icon_ok and _usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok else 1)
+sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _refs_watch_ok and _refs_strip_css_ok and _css_ok and _spin_ok and _status_rules_ok and _status_contrast_ok and _status_scope_ok and _header_busy_ok and _marker_ok and _empty_ok and _diagram_font_ok and _usage_mobile_ok and _chip_ok and _diff_rules_ok and _args_expand_css_ok and _txt_ok and _contrast_ok and _viewport_ok and _zoom_guard_ok and _icon_ok and _usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok else 1)
