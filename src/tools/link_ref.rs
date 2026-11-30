@@ -1,8 +1,10 @@
 //! Session PR/issue/plain links, split by verb: `link_ref` adds,
-//! `unlink_ref` removes, `list_refs` reads. The URL is the identity; a `kind` + `number`
-//! selector is resolved against the session workspace's `origin` remote (or
-//! an explicit `repo`) — only where that mapping is known (github.com) — and
-//! a full URL stays accepted as the escape hatch everywhere else.
+//! `unlink_ref` removes, `list_refs` reads. The URL is the identity. The one
+//! input is `ref` — a number, resolved against the session workspace's
+//! `origin` remote (or an explicit `repo`) and DETECTED as a PR or an issue
+//! through GitHub, only where that mapping is known (github.com), or a full
+//! URL, whose own path says what it is. No input states a kind; `kind` is
+//! stored and derived.
 
 use std::path::Path;
 
@@ -10,9 +12,7 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use crate::agent::{Tool, ToolOutput, ToolSpec};
-use crate::session_store::{
-    SessionRef, SessionStore, canonical_ref_url, ref_kind_from_url, session_ref_label_for_kind,
-};
+use crate::session_store::{SessionRef, SessionStore, canonical_ref_url, ref_kind_from_url};
 
 /// The three registered tools. Zero state: the runner intercepts execution
 /// by name and binds the session's store/root/session.
@@ -20,64 +20,28 @@ pub(crate) struct LinkRef;
 pub(crate) struct UnlinkRef;
 pub(crate) struct ListRefs;
 
-/// The closed schema shared by `link_ref` and `unlink_ref`: exactly one of
-/// `kind` + `number` (with optional `repo`) or `url`.
-fn selector_spec(name: &str, description: &str) -> ToolSpec {
+/// The closed schema shared by `link_ref` and `unlink_ref`: ONE `ref` — a
+/// number (with optional convenience prefixes) or a full URL — plus an
+/// optional `repo` for a number. There is no kind input: a number's kind is
+/// detected (GitHub decides), and a URL's kind is derived from its path.
+fn ref_spec(name: &str, description: &str) -> ToolSpec {
     ToolSpec {
         name: name.into(),
         description: description.into(),
         parameters: json!({
             "type": "object",
-            "oneOf": [
-                {
-                    "type": "object",
-                    "properties": {
-                        "kind": {
-                            "type": "string",
-                            "enum": ["pr", "issue"],
-                            "description": "which list the link belongs to"
-                        },
-                        "number": {
-                            "type": "integer",
-                            "minimum": 1,
-                            "description": "pull-request or issue number"
-                        },
-                        "repo": {
-                            "type": "string",
-                            "description": "optional owner/repo or github.com/owner/repo; defaults to this workspace's git origin (github.com remotes only)"
-                        }
-                    },
-                    "required": ["kind", "number"],
-                    "additionalProperties": false
+            "properties": {
+                "ref": {
+                    "type": "string",
+                    "description": "a pull request, issue, or plain link: a number (27, #27, pr27, issue27) resolved against this workspace's git origin, or a full http(s) URL"
                 },
-                {
-                    "type": "object",
-                    "properties": {
-                        "kind": {
-                            "type": "string",
-                            "enum": ["pr", "issue", "link"],
-                            "description": "explicit kind for a URL; `link` is a plain non-PR/issue link"
-                        },
-                        "url": {
-                            "type": "string",
-                            "description": "absolute http(s) URL; skips repository resolution"
-                        }
-                    },
-                    "required": ["kind", "url"],
-                    "additionalProperties": false
-                },
-                {
-                    "type": "object",
-                    "properties": {
-                        "url": {
-                            "type": "string",
-                            "description": "absolute http(s) URL; skips repository resolution and infers pr/issue from a recognised path (anything else needs `kind`)"
-                        }
-                    },
-                    "required": ["url"],
-                    "additionalProperties": false
+                "repo": {
+                    "type": "string",
+                    "description": "for a number: optional owner/repo or github.com/owner/repo; defaults to this workspace's git origin (github.com remotes only)"
                 }
-            ]
+            },
+            "required": ["ref"],
+            "additionalProperties": false
         }),
     }
 }
@@ -85,17 +49,22 @@ fn selector_spec(name: &str, description: &str) -> ToolSpec {
 #[async_trait]
 impl Tool for LinkRef {
     fn spec(&self) -> ToolSpec {
-        selector_spec(
+        ref_spec(
             "link_ref",
-            "Link this session to a pull request or issue. `kind` + `number` resolve against \
-             this workspace's git `origin` remote when it is a github.com remote, or against an \
-             explicit `repo` (owner/repo, GitHub by default, or github.com/owner/repo); any other \
-             host must pass a full `url`, which replaces `kind` + `number` and skips repository \
-             resolution. `kind: \"link\"` records a plain non-PR/issue URL and requires `url`. \
-             Returns the session's current links: {\"prs\": [{\"label\": \"owner/repo#25\", \
-             \"url\": \"https://github.com/owner/repo/pull/25\", \"status\": \"ready\"}], \
-             \"issues\": [...], \"links\": [...]}. `status` appears only when this process already \
-             has a cached observation; a cache miss omits it (no fetch is made), and a failed \
+            "Link this session to a pull request, issue, or plain link. `ref` is either a \
+             NUMBER — `27`, `#27`, `pr27`, `issue27`; the prefixes are convenience only, \
+             because one repository shares a number space and GitHub decides which one that \
+             number is (a `pr27` that turns out to be an issue is stored as an issue) — \
+             resolved against this workspace's git `origin` when it is a github.com remote, \
+             or against an explicit `repo` (owner/repo, or github.com/owner/repo), or a full \
+             `url`: a GitHub `/pull/N` or `/issues/N` URL is that pull request or issue, and \
+             every other URL is a plain link. A number that does not exist in the repository \
+             is an error naming it; a number whose kind cannot be looked up is stored as a PR \
+             with a `note` saying the kind was assumed. Returns the session's current links: \
+             {\"prs\": [{\"label\": \"owner/repo#25\", \"url\": \
+             \"https://github.com/owner/repo/pull/25\", \"status\": \"ready\"}], \"issues\": \
+             [...], \"links\": [...]}. `status` appears only when this process already has a \
+             cached observation; a cache miss omits it (no fetch is made), and a failed \
              observation is \"unknown\".",
         )
     }
@@ -108,19 +77,19 @@ impl Tool for LinkRef {
 #[async_trait]
 impl Tool for UnlinkRef {
     fn spec(&self) -> ToolSpec {
-        selector_spec(
+        ref_spec(
             "unlink_ref",
-            "Remove one pull-request or issue link from this session. Takes the same selectors \
-             as `link_ref`: `kind` + `number` (resolved against this workspace's git `origin` \
-             when it is a github.com remote, or against `repo`) or a full `url`. The URL ALONE \
-             is the stored identity, so pass the `url` `list_refs` returned and no `kind` is \
-             needed — one URL is one link whatever kind it was added as. Removing something \
-             that is not linked is an error naming it. \
-             Returns the session's current links: {\"prs\": [{\"label\": \"owner/repo#25\", \
-             \"url\": \"https://github.com/owner/repo/pull/25\", \"status\": \"ready\"}], \
-             \"issues\": [...], \"links\": [...]}. `status` appears only when this process already \
-             has a cached observation; a cache miss omits it (no fetch is made), and a failed \
-             observation is \"unknown\".",
+            "Remove one pull request, issue, or plain link from this session. Takes the same \
+             `ref` as `link_ref`: a number (`27`, `#27`, `pr27`, `issue27`) or a full URL. The \
+             URL ALONE is the stored identity, so the `url` `list_refs` returned removes \
+             exactly that one link whatever it was added as. A number cannot say which of the \
+             two canonical forms exists, so both are tried — the number space is shared, so at \
+             most one row is there. Removing something that is not linked is an error naming \
+             it. Returns the session's current links: {\"prs\": [{\"label\": \
+             \"owner/repo#25\", \"url\": \"https://github.com/owner/repo/pull/25\", \
+             \"status\": \"ready\"}], \"issues\": [...], \"links\": [...]}. `status` appears \
+             only when this process already has a cached observation; a cache miss omits it \
+             (no fetch is made), and a failed observation is \"unknown\".",
         )
     }
 
@@ -158,18 +127,11 @@ impl Tool for ListRefs {
     }
 }
 
+/// What `ref` spells. There is no kind variant: a number's kind is DETECTED
+/// and a URL's is derived from its path.
 enum Selector {
-    Url {
-        url: String,
-        /// Explicit `kind` when supplied; `None` infers pr/issue from a
-        /// recognised URL path (and refuses anything else).
-        kind: Option<&'static str>,
-    },
-    Number {
-        kind: &'static str,
-        number: u64,
-        repo: Option<String>,
-    },
+    Number { number: u64, repo: Option<String> },
+    Url { url: String },
 }
 
 /// One resolved number selector: the kind GitHub (or the caller) settled on,
@@ -212,6 +174,7 @@ pub(crate) async fn execute(
                 .list_refs(root, session)
                 .await
                 .map_err(|e| format!("{e:#}"))?,
+            None,
         ));
     }
     if tool != "link_ref" && tool != "unlink_ref" {
@@ -222,30 +185,31 @@ pub(crate) async fn execute(
         .ok_or_else(|| format!("{tool} arguments must be a JSON object"))?;
     let selector = parse_selector(tool, object)?;
     if tool == "unlink_ref" {
-        // The URL ALONE is the stored identity, so an unlink neither infers
-        // nor needs the kind: the stored row carries it, and that stored kind
-        // — not a guess from the path — is what the cache is cleared by.
+        // The URL ALONE is the stored identity, so the STORED row's kind —
+        // not a guess from this input — is what the cache is cleared by. A
+        // number resolves to up to two canonical URLs (one repository shares
+        // its number space, so at most one of them is a row).
         let removal = resolve_removal(workspace, selector).await?;
         let refs = store
             .list_refs(root, session)
             .await
             .map_err(|e| format!("{e:#}"))?;
-        let Some(stored) = refs.iter().find(|link| link.url == removal.url) else {
-            return Err(format!(
-                "{} {} is not linked",
-                kind_word(removal.kind),
-                removal.display
-            ));
+        let Some(found) = removal
+            .candidates
+            .iter()
+            .find_map(|url| refs.iter().position(|link| &link.url == url))
+        else {
+            return Err(format!("no such link: {}", removal.display));
         };
-        let kind = stored.kind.clone();
+        let (kind, url) = (refs[found].kind.clone(), refs[found].url.clone());
         let refs = store
-            .remove_ref(root, session, &removal.url)
+            .remove_ref(root, session, &url)
             .await
             .map_err(|e| format!("{e:#}"))?;
-        crate::link_status::forget(session, &kind, &removal.url);
-        return Ok(render(refs));
+        crate::link_status::forget(session, &kind, &url);
+        return Ok(render(refs, None));
     }
-    let resolved = resolve_selector(workspace, selector).await?;
+    let (resolved, note) = resolve_selector(workspace, selector).await?;
     // The store canonicalizes the URL, and only a row this add CREATES gets a
     // new add-time baseline: an idempotent re-add of an already-linked object
     // keeps the one that is still running, and the row, label and url it
@@ -254,134 +218,121 @@ pub(crate) async fn execute(
         .add_ref(root, session, resolved.kind, &resolved.url)
         .await
         .map_err(|e| format!("{e:#}"))?;
-    Ok(render(refs))
+    Ok(render(refs, note))
 }
 
 fn parse_selector(tool: &str, object: &Map<String, Value>) -> Result<Selector, String> {
-    let url = optional_string(object.get("url"), "url")?;
-    let repo = optional_string(object.get("repo"), "repo")?;
-    let kind = optional_string(object.get("kind"), "kind")?;
-    let number = optional_number(object.get("number"), "number")?;
-    match (url, kind, number) {
-        (Some(url), kind, None) => {
-            if repo.is_some() {
-                return Err(format!(
-                    "{tool} `repo` only applies to `kind` + `number`, not `url`"
-                ));
-            }
-            let kind = kind.as_deref().map(parse_kind).transpose()?;
-            Ok(Selector::Url { url, kind })
+    // `link_ref`/`unlink_ref` take ONE `ref`. A stale caller still passing
+    // `kind`/`number`/`url` is told so instead of being silently re-read: the
+    // number form is `ref`, and a URL is `ref` too.
+    for stale in ["kind", "number", "url"] {
+        if object.contains_key(stale) {
+            return Err(format!(
+                "{tool} takes `ref` (a number such as 27, #27, pr27, issue27, or a full URL), \
+                 not `{stale}`"
+            ));
         }
-        (None, Some(kind), Some(number)) => {
-            let kind = parse_kind(&kind)?;
-            if kind == "link" {
-                return Err(format!(
-                    "{tool} `kind`: \"link\" requires a `url` — a plain link has no number form; pass a full URL instead"
-                ));
-            }
-            Ok(Selector::Number { kind, number, repo })
-        }
-        (Some(_), _, Some(_)) => Err(format!(
-            "{tool} takes either `url` or `kind` + `number`, not both"
-        )),
-        _ => Err(format!(
-            "{tool} needs `kind` + `number` (optional `repo`), `kind` + `url`, or `url`"
-        )),
     }
+    let text = optional_string(object.get("ref"), "ref")?
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| {
+            format!("{tool} needs `ref`: a number (27, #27, pr27, issue27) or a full URL")
+        })?;
+    let repo = optional_string(object.get("repo"), "repo")?;
+    if let Some(number) = number_of(&text) {
+        return Ok(Selector::Number { number, repo });
+    }
+    if repo.is_some() {
+        return Err(format!(
+            "{tool} `repo` only applies to a number, not to a URL"
+        ));
+    }
+    Ok(Selector::Url {
+        url: text.trim().to_owned(),
+    })
 }
 
-fn parse_kind(kind: &str) -> Result<&'static str, String> {
-    match kind {
-        "pr" => Ok("pr"),
-        "issue" => Ok("issue"),
-        "link" => Ok("link"),
-        other => Err(format!(
-            "unknown link kind {other:?}; expected \"pr\", \"issue\", or \"link\""
-        )),
+/// The number a `ref` spells: `27`, `#27`, `pr27` or `issue27`.
+///
+/// The prefixes are CONVENIENCE, never a declaration: one repository shares a
+/// number space, so what `pr27` denotes is still whatever GitHub says 27 is.
+fn number_of(raw: &str) -> Option<u64> {
+    let lowered = raw.trim().to_ascii_lowercase();
+    let digits = lowered
+        .strip_prefix('#')
+        .or_else(|| lowered.strip_prefix("issue"))
+        .or_else(|| lowered.strip_prefix("pr"))
+        .unwrap_or(&lowered)
+        .trim();
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
     }
+    // 0 is not a link: GitHub numbers from 1.
+    digits.parse::<u64>().ok().filter(|number| *number > 0)
 }
 
 /// Resolve one selector into the exact (kind, url) pair that is compared,
-/// inserted and deleted. Both arms produce the NORMALIZED URL (`url` parses
-/// and re-serializes it), so the value used for the `unlink_ref` compare is
-/// byte-identical to the stored row's.
+/// inserted and deleted. Every arm produces the NORMALIZED URL, so the value
+/// used for the `unlink_ref` compare is byte-identical to the stored row's.
+///
+/// The KIND is derived, never taken from the input: a number is detected
+/// through GitHub (one repository shares a number space), and a URL's own
+/// path says what it is — a GitHub `/pull/N` or `/issues/N` is that pull
+/// request or issue, and every other URL is a plain link.
 async fn resolve_selector(
     workspace: Option<&Path>,
     selector: Selector,
-) -> Result<Resolved, String> {
+) -> Result<(Resolved, Option<String>), String> {
     match selector {
-        Selector::Url { url, kind } => {
-            // An explicit kind is honoured verbatim. Without one, only a
-            // recognised PR/issue path may be inferred — a docs URL is not a
-            // pull request, so it is refused instead of filed as one.
-            let kind = match kind {
-                Some(kind) => kind,
-                None => ref_kind_from_url(&url).ok_or_else(|| {
-                    format!(
-                        "{url} is not a pull-request or issue URL — pass `kind`: \"pr\", \"issue\", or \"link\""
-                    )
-                })?,
-            };
+        Selector::Url { url } => {
             // One PR is one row whatever the caller typed: the stored URL is
             // the canonical object URL, so the label and the copy action name
-            // it the same way every time.
-            Ok(Resolved {
-                kind,
-                url: canonical_ref_url(&url)?,
-            })
+            // it the same way every time. The kind comes from THAT form's own
+            // path (`/pulls/N` → `/pull/N`), never from a separate guess.
+            let url = canonical_ref_url(&url)?;
+            let kind = ref_kind_from_url(&url).unwrap_or("link");
+            Ok((Resolved { kind, url }, None))
         }
-        Selector::Number { kind, number, repo } => {
-            let url = resolve_number(workspace, kind, number, repo.as_deref()).await?;
-            Ok(Resolved { kind, url })
+        Selector::Number { number, repo } => {
+            resolve_bare_number(workspace, number, repo.as_deref()).await
         }
     }
 }
 
-/// One `unlink_ref` target: the URL is the whole identity, so the kind here
-/// is only what the selector claimed — used for the "not linked" wording, and
-/// never for the delete or the cache key.
+/// One `unlink_ref` target: every canonical URL this selector may denote.
 struct Removal {
-    url: String,
-    kind: Option<&'static str>,
-    /// How an absent link is named in an `unlink_ref` error.
+    /// Most likely first. A URL names exactly ONE (its own canonical form); a
+    /// NUMBER names up to two — the PR and the issue form — because the input
+    /// no longer says which, and a shared number space means at most one row.
+    candidates: Vec<String>,
+    /// How an absent link is named in the "no such link" error.
     display: String,
 }
 
-/// Resolve a removal selector. Unlike an add, a URL with no `kind` is not
-/// refused when its path is not a recognised PR/issue shape: the stored row
-/// already says what it is, and the URL alone is what an unlink names.
+/// Resolve a removal selector. A URL needs no kind: the stored row already
+/// says what it is, and the URL alone is what an unlink names.
 async fn resolve_removal(workspace: Option<&Path>, selector: Selector) -> Result<Removal, String> {
     match selector {
-        Selector::Url { url, kind } => {
+        Selector::Url { url } => {
             let url = canonical_ref_url(&url)?;
-            let kind = kind.or_else(|| ref_kind_from_url(&url));
             Ok(Removal {
-                display: session_ref_label_for_kind(kind.unwrap_or("link"), &url),
-                kind,
-                url,
+                display: url.clone(),
+                candidates: vec![url],
             })
         }
-        Selector::Number { kind, number, repo } => {
-            let url = resolve_number(workspace, kind, number, repo.as_deref()).await?;
-            let display = match repo {
-                Some(repo) => format!("{repo}#{number}"),
-                None => number.to_string(),
-            };
+        Selector::Number { number, repo } => {
+            let path = repo_path(workspace, repo.as_deref()).await?;
+            let mut candidates = Vec::with_capacity(2);
+            for kind in ["pr", "issue"] {
+                candidates.push(resolve_number(workspace, kind, number, Some(&path)).await?);
+            }
             Ok(Removal {
-                url,
-                kind: Some(kind),
-                display,
+                // The repository the way a stored row names it: the canonical
+                // lowercase identity, not the case the remote was cloned with.
+                display: format!("{}#{number}", path.to_ascii_lowercase()),
+                candidates,
             })
         }
-    }
-}
-
-/// The word an `unlink_ref` error uses for a link kind.
-fn kind_word(kind: Option<&str>) -> &'static str {
-    match kind {
-        Some("pr") => "PR",
-        Some("issue") => "Issue",
-        _ => "Link",
     }
 }
 
@@ -391,7 +342,7 @@ fn kind_word(kind: Option<&str>) -> &'static str {
 /// The URL is not decoration: labels are lossy (`example.org/search?q=a` and
 /// `?q=b` render identically), so a caller that wants to `unlink_ref` what it
 /// just listed must pass the `url` back, never the label.
-fn render(refs: Vec<SessionRef>) -> String {
+fn render(refs: Vec<SessionRef>, note: Option<String>) -> String {
     let mut prs = Vec::new();
     let mut issues = Vec::new();
     let mut links = Vec::new();
@@ -410,21 +361,14 @@ fn render(refs: Vec<SessionRef>) -> String {
             _ => links.push(entry),
         }
     }
-    json!({ "prs": prs, "issues": issues, "links": links }).to_string()
-}
-
-fn optional_number(value: Option<&Value>, name: &str) -> Result<Option<u64>, String> {
-    value
-        .map(|value| {
-            let number = value
-                .as_u64()
-                .ok_or_else(|| format!("`{name}` must be a non-negative integer"))?;
-            if number == 0 {
-                return Err(format!("`{name}` must be at least 1"));
-            }
-            Ok(number)
-        })
-        .transpose()
+    let mut view = json!({ "prs": prs, "issues": issues, "links": links });
+    // `note` is present only when the add had to ASSUME something (a number's
+    // kind, because GitHub could not be asked) — the same wording the HTTP
+    // reply carries, so no guess is ever silent.
+    if let Some(note) = note {
+        view["note"] = json!(note);
+    }
+    view.to_string()
 }
 
 fn optional_string(value: Option<&Value>, name: &str) -> Result<Option<String>, String> {
@@ -446,8 +390,10 @@ const GITHUB_HOST: &str = "github.com";
 /// unknown (a historical session): no directory to read `origin` from.
 const WORKSPACE_UNKNOWN: &str = "this session's workspace is unknown — pass a full URL instead";
 
-/// Resolve `kind` + `number` through an explicit `repo` or the workspace's
-/// `origin` remote.
+/// Resolve a KNOWN `kind` and `number` through an explicit `repo` or the
+/// workspace's `origin` remote. The kind is never user input any more: it is
+/// what detection learned (or "pr"/"issue" while building both candidate URLs
+/// for an unlink).
 ///
 /// The result is NORMALIZED exactly like a user-supplied URL
 /// ([`parse_ref_url`]), so the value `unlink_ref` compares against is the
@@ -515,8 +461,9 @@ enum Asked {
 pub(crate) async fn resolve_bare_number(
     workspace: Option<&Path>,
     number: u64,
+    repo: Option<&str>,
 ) -> Result<(Resolved, Option<String>), String> {
-    let path = repo_path(workspace, None).await?;
+    let path = repo_path(workspace, repo).await?;
     // The message names the repository the way the stored row does: the
     // canonical lowercase identity, not whatever case the remote was cloned
     // with (`Acme/Widget` and `acme/widget` are one GitHub repository).
@@ -761,6 +708,7 @@ fn git_workspace(origin: Option<&str>) -> tempfile::TempDir {
 
 #[cfg(test)]
 mod tests {
+    use super::tool_tests::{PR_DOC, gh_answer};
     use super::*;
 
     #[test]
@@ -944,6 +892,7 @@ mod tests {
     #[tokio::test]
     async fn uppercase_host_origin_add_and_unlink_share_one_identity() {
         let store = tool_tests::in_memory_store().await;
+        let (_gh, _guard) = gh_answer("200 OK", PR_DOC);
         let temp = git_workspace(Some("git@GITHUB.COM:acme/widget.git"));
         let root = temp.path();
         let workspace = Some(temp.path());
@@ -953,7 +902,7 @@ mod tests {
             root,
             workspace,
             "refs-upper",
-            &json!({"kind": "pr", "number": 25}),
+            &json!({"ref": "25"}),
         )
         .await
         .unwrap();
@@ -976,7 +925,7 @@ mod tests {
             root,
             workspace,
             "refs-upper",
-            &json!({"kind": "pr", "number": 25}),
+            &json!({"ref": "25"}),
         )
         .await
         .expect("the number form must unlink what it just linked");
@@ -988,25 +937,55 @@ mod tests {
 mod tool_tests {
     use super::*;
 
+    /// What `repos/{owner}/{repo}/issues/{n}` answers for a PULL REQUEST: the
+    /// endpoint serves both kinds, and only a pull request carries
+    /// `pull_request`, so that field is what detection reads.
+    #[cfg(all(feature = "sqlite", unix))]
+    pub(super) const PR_DOC: &str = r#"{"number":1,"title":"One identity","state":"open","pull_request":{"url":"https://api.github.com/repos/acme/widget/pulls/1"}}"#;
+    /// The same read for an ISSUE: same endpoint, no `pull_request`.
+    #[cfg(all(feature = "sqlite", unix))]
+    pub(super) const ISSUE_DOC: &str = r#"{"number":1,"title":"Chips overlap","state":"open"}"#;
+
+    /// A `gh` stand-in for the DETECTION path: `gh api -i` answered from one
+    /// status line and one body, armed for this test's thread. The temp dir
+    /// keeps the script alive as long as the guard.
+    #[cfg(all(feature = "sqlite", unix))]
+    pub(super) fn gh_answer(status: &str, body: &str) -> (tempfile::TempDir, LookupProgramGuard) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("gh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf 'HTTP/2.0 {status}\\r\\n\\r\\n%s' '{body}'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let guard = LookupProgramGuard::arm(&script.display().to_string());
+        (dir, guard)
+    }
+
     #[test]
     fn tool_output_carries_labels_and_urls() {
-        let rendered = render(vec![
-            SessionRef {
-                kind: "pr".into(),
-                url: "https://github.com/acme/widget/pull/25".into(),
-                label: "acme/widget#25".into(),
-            },
-            SessionRef {
-                kind: "issue".into(),
-                url: "https://gitlab.com/acme/widget/-/issues/22".into(),
-                label: "gitlab.com/acme/widget#22".into(),
-            },
-            SessionRef {
-                kind: "link".into(),
-                url: "https://example.com/docs/x".into(),
-                label: "example.com/docs/x".into(),
-            },
-        ]);
+        let rendered = render(
+            vec![
+                SessionRef {
+                    kind: "pr".into(),
+                    url: "https://github.com/acme/widget/pull/25".into(),
+                    label: "acme/widget#25".into(),
+                },
+                SessionRef {
+                    kind: "issue".into(),
+                    url: "https://gitlab.com/acme/widget/-/issues/22".into(),
+                    label: "gitlab.com/acme/widget#22".into(),
+                },
+                SessionRef {
+                    kind: "link".into(),
+                    url: "https://example.com/docs/x".into(),
+                    label: "example.com/docs/x".into(),
+                },
+            ],
+            None,
+        );
         assert_eq!(
             rendered,
             r#"{"prs":[{"label":"acme/widget#25","url":"https://github.com/acme/widget/pull/25"}],"issues":[{"label":"gitlab.com/acme/widget#22","url":"https://gitlab.com/acme/widget/-/issues/22"}],"links":[{"label":"example.com/docs/x","url":"https://example.com/docs/x"}]}"#
@@ -1017,8 +996,8 @@ mod tool_tests {
     async fn jsonl_reports_unsupported_before_touching_git() {
         let temp = tempfile::tempdir().unwrap();
         for (tool, arguments) in [
-            ("link_ref", json!({"kind": "pr", "number": 25})),
-            ("unlink_ref", json!({"kind": "pr", "number": 25})),
+            ("link_ref", json!({"ref": "25"})),
+            ("unlink_ref", json!({"ref": "25"})),
             ("list_refs", json!({})),
         ] {
             let error = execute(
@@ -1055,6 +1034,7 @@ mod tool_tests {
     #[tokio::test]
     async fn link_then_list_then_unlink_round_trip() {
         let store = in_memory_store().await;
+        let (_gh, _guard) = gh_answer("200 OK", PR_DOC);
         let temp = git_workspace(Some("git@github.com:discord9/e-agent.git"));
         let root = temp.path();
         let workspace = Some(root);
@@ -1064,7 +1044,7 @@ mod tool_tests {
             root,
             workspace,
             "s",
-            &json!({"kind": "pr", "number": 25}),
+            &json!({"ref": "25"}),
         )
         .await
         .unwrap();
@@ -1085,7 +1065,7 @@ mod tool_tests {
             root,
             workspace,
             "s",
-            &json!({ "url": url }),
+            &json!({ "ref": url }),
         )
         .await
         .unwrap();
@@ -1113,7 +1093,7 @@ mod tool_tests {
                 root,
                 None,
                 "s",
-                &json!({ "kind": "pr", "url": alias }),
+                &json!({ "ref": alias }),
             )
             .await
             .unwrap();
@@ -1126,7 +1106,7 @@ mod tool_tests {
             root,
             None,
             "s",
-            &json!({ "url": "https://github.com/Alias-Probe/Widget/pull/27#discussion_r1729" }),
+            &json!({ "ref": "https://github.com/Alias-Probe/Widget/pull/27#discussion_r1729" }),
         )
         .await
         .unwrap();
@@ -1144,16 +1124,9 @@ mod tool_tests {
             "https://example.org/search?q=a",
             "https://example.org/search?q=b",
         ] {
-            execute(
-                "link_ref",
-                &store,
-                root,
-                None,
-                "s",
-                &json!({"kind": "link", "url": url}),
-            )
-            .await
-            .unwrap();
+            execute("link_ref", &store, root, None, "s", &json!({ "ref": url }))
+                .await
+                .unwrap();
         }
         let listed: Value = serde_json::from_str(
             &execute("list_refs", &store, root, None, "s", &json!({}))
@@ -1185,7 +1158,7 @@ mod tool_tests {
             root,
             None,
             "s",
-            &json!({ "kind": "link", "url": urls[1] }),
+            &json!({ "ref": urls[1] }),
         )
         .await
         .unwrap();
@@ -1194,11 +1167,13 @@ mod tool_tests {
         assert_eq!(left["links"][0]["url"], urls[0]);
     }
 
-    /// Item 8: an explicit kind wins over the URL's shape — selecting Issue
-    /// and pasting a URL with no issue marker records an ISSUE.
+    /// A URL's kind comes from its OWN path, and nothing else: a GitHub
+    /// `/pull/N` is a pull request, `/issues/N` an issue, and any other URL —
+    /// another forge, a GitHub page that is not an object — is a plain link.
+    /// There is no kind input left to override or to require.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
-    async fn explicit_url_kind_beats_the_url_path() {
+    async fn a_urls_kind_comes_from_its_own_path() {
         let store = in_memory_store().await;
         let root = std::path::Path::new("/not-a-repo");
         let linked: Value = serde_json::from_str(
@@ -1208,56 +1183,56 @@ mod tool_tests {
                 root,
                 None,
                 "s",
-                &json!({"kind": "issue", "url": "https://example.org/tracker/7"}),
+                &json!({ "ref": "https://github.com/acme/widget/pull/8" }),
             )
             .await
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(linked["prs"].as_array().unwrap().len(), 0);
-        assert_eq!(linked["issues"].as_array().unwrap().len(), 1);
-        assert_eq!(linked["issues"][0]["url"], "https://example.org/tracker/7");
-        // No kind at all still infers a RECOGNISED PR/issue path…
-        let inferred: Value = serde_json::from_str(
+        assert_eq!(linked["prs"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            linked["prs"][0]["url"],
+            "https://github.com/acme/widget/pull/8"
+        );
+        let linked: Value = serde_json::from_str(
             &execute(
                 "link_ref",
                 &store,
                 root,
                 None,
                 "s",
-                &json!({"url": "https://example.org/own/repo/pull/8"}),
+                &json!({ "ref": "https://github.com/acme/widget/issues/9" }),
             )
             .await
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(inferred["prs"].as_array().unwrap().len(), 1);
-        // …but a URL that is neither a PR nor an issue is not silently filed
-        // as one: the caller must say what it is.
-        let error = execute(
-            "link_ref",
-            &store,
-            root,
-            None,
-            "s",
-            &json!({"url": "https://example.org/docs/x"}),
-        )
-        .await
-        .unwrap_err();
         assert_eq!(
-            error,
-            "https://example.org/docs/x is not a pull-request or issue URL — \
-             pass `kind`: \"pr\", \"issue\", or \"link\""
+            linked["issues"][0]["url"],
+            "https://github.com/acme/widget/issues/9"
         );
-        assert!(
-            store
-                .list_refs(root, "s")
-                .await
-                .unwrap()
-                .iter()
-                .all(|link| link.url != "https://example.org/docs/x"),
-            "a refused URL must not be stored"
-        );
+        // No recognised PR/issue shape in the path: a plain link, stored
+        // exactly as given. (A GitLab `/-/merge_requests/N` IS recognised —
+        // the shared inference covers it, as it always did for a URL.)
+        for url in [
+            "https://example.org/tracker/7",
+            "https://github.com/acme/widget",
+        ] {
+            let linked: Value = serde_json::from_str(
+                &execute("link_ref", &store, root, None, "s", &json!({ "ref": url }))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let stored = store.list_refs(root, "s").await.unwrap();
+            assert!(
+                stored
+                    .iter()
+                    .any(|link| link.url == url && link.kind == "link"),
+                "{url} is a plain link"
+            );
+            assert!(!linked["links"].as_array().unwrap().is_empty());
+        }
     }
 
     #[cfg(feature = "sqlite")]
@@ -1273,22 +1248,176 @@ mod tool_tests {
             root,
             workspace,
             "s",
-            &json!({"kind": "pr", "number": 25}),
+            &json!({"ref": "#25"}),
         )
         .await
         .unwrap_err();
-        assert_eq!(error, "PR 25 is not linked");
+        assert_eq!(error, "no such link: discord9/e-agent#25");
         let error = execute(
             "unlink_ref",
             &store,
             root,
             workspace,
             "s",
-            &json!({"kind": "issue", "number": 22}),
+            &json!({"ref": "issue22"}),
         )
         .await
         .unwrap_err();
-        assert_eq!(error, "Issue 22 is not linked");
+        assert_eq!(error, "no such link: discord9/e-agent#22");
+    }
+
+    /// A bare number is DETECTED, not assumed: the same `ref` becomes a PR
+    /// row or an ISSUE row depending on what GitHub answers. `pr27` /
+    /// `issue27` / `#27` are only spelling — the number is what is resolved,
+    /// so a `pr30` that is really an issue is stored as an issue.
+    #[cfg(all(feature = "sqlite", unix))]
+    #[tokio::test]
+    async fn a_number_resolves_to_a_pr_or_an_issue() {
+        let store = in_memory_store().await;
+        let temp = git_workspace(Some("git@github.com:acme/widget.git"));
+        let root = temp.path();
+        let workspace = Some(root);
+
+        let (_gh, guard) = gh_answer("200 OK", PR_DOC);
+        for spelling in ["27", "#27", "pr27"] {
+            let linked: Value = serde_json::from_str(
+                &execute(
+                    "link_ref",
+                    &store,
+                    root,
+                    workspace,
+                    "s",
+                    &json!({ "ref": spelling }),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                linked["prs"][0]["url"], "https://github.com/acme/widget/pull/27",
+                "{spelling} is number 27, and 27 is a pull request"
+            );
+            assert_eq!(
+                linked["prs"].as_array().unwrap().len(),
+                1,
+                "{spelling} is the SAME link, not a second row"
+            );
+        }
+        drop(guard);
+
+        // The same input, an ISSUE on GitHub's side: the row says issue.
+        let (_gh, _guard) = gh_answer("200 OK", ISSUE_DOC);
+        let linked: Value = serde_json::from_str(
+            &execute(
+                "link_ref",
+                &store,
+                root,
+                workspace,
+                "s",
+                &json!({ "ref": "issue30" }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            linked["issues"][0]["url"],
+            "https://github.com/acme/widget/issues/30"
+        );
+        assert_eq!(
+            store
+                .list_refs(root, "s")
+                .await
+                .unwrap()
+                .iter()
+                .map(|link| (link.kind.as_str(), link.url.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("pr", "https://github.com/acme/widget/pull/27"),
+                ("issue", "https://github.com/acme/widget/issues/30"),
+            ],
+            "the detected kind is what the row carries"
+        );
+    }
+
+    /// An unlink by NUMBER cannot say which canonical form exists, so both are
+    /// tried: the number space is shared, so at most one row is there. A
+    /// number that names nothing is "no such link", not a silent success.
+    #[cfg(all(feature = "sqlite", unix))]
+    #[tokio::test]
+    async fn unlink_by_number_removes_whichever_row_exists() {
+        let store = in_memory_store().await;
+        let temp = git_workspace(Some("git@github.com:acme/widget.git"));
+        let root = temp.path();
+        let workspace = Some(root);
+        let (_gh, guard) = gh_answer("200 OK", PR_DOC);
+        execute(
+            "link_ref",
+            &store,
+            root,
+            workspace,
+            "s",
+            &json!({ "ref": "27" }),
+        )
+        .await
+        .unwrap();
+        drop(guard);
+        let (_gh, _guard) = gh_answer("200 OK", ISSUE_DOC);
+        execute(
+            "link_ref",
+            &store,
+            root,
+            workspace,
+            "s",
+            &json!({ "ref": "30" }),
+        )
+        .await
+        .unwrap();
+
+        // The PR row: only `/pull/27` exists, and the PR candidate is tried.
+        let left: Value = serde_json::from_str(
+            &execute(
+                "unlink_ref",
+                &store,
+                root,
+                workspace,
+                "s",
+                &json!({ "ref": "#27" }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(left["prs"].as_array().unwrap().len(), 0);
+        assert_eq!(left["issues"].as_array().unwrap().len(), 1);
+        // The ISSUE row: `/pull/30` is not a row, `/issues/30` is.
+        let left: Value = serde_json::from_str(
+            &execute(
+                "unlink_ref",
+                &store,
+                root,
+                workspace,
+                "s",
+                &json!({ "ref": "issue30" }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(left["issues"].as_array().unwrap().is_empty());
+        assert!(store.list_refs(root, "s").await.unwrap().is_empty());
+        // Neither candidate exists.
+        let error = execute(
+            "unlink_ref",
+            &store,
+            root,
+            workspace,
+            "s",
+            &json!({ "ref": "pr31" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, "no such link: acme/widget#31");
     }
 
     #[cfg(feature = "sqlite")]
@@ -1302,7 +1431,7 @@ mod tool_tests {
             root,
             None,
             "s",
-            &json!({"kind": "link", "url": "https://example.com/docs/x"}),
+            &json!({ "ref": "https://example.com/docs/x" }),
         )
         .await
         .unwrap();
@@ -1320,7 +1449,7 @@ mod tool_tests {
             root,
             None,
             "s",
-            &json!({"kind": "link", "url": "https://example.com/docs/x"}),
+            &json!({ "ref": "https://example.com/docs/x" }),
         )
         .await
         .unwrap();
@@ -1331,11 +1460,11 @@ mod tool_tests {
             root,
             None,
             "s",
-            &json!({"kind": "link", "url": "https://example.com/docs/x"}),
+            &json!({ "ref": "https://example.com/docs/x" }),
         )
         .await
         .unwrap_err();
-        assert_eq!(error, "Link example.com/docs/x is not linked");
+        assert_eq!(error, "no such link: https://example.com/docs/x");
     }
 
     /// Blocker 4 at the tool boundary: the Git a number resolves against is
@@ -1345,6 +1474,7 @@ mod tool_tests {
     #[tokio::test]
     async fn number_resolution_reads_the_execution_workspace_not_the_store_root() {
         let store = in_memory_store().await;
+        let (_gh, _guard) = gh_answer("200 OK", PR_DOC);
         let parent = git_workspace(Some("git@github.com:acme/parent.git"));
         let child = git_workspace(Some("git@github.com:acme/child.git"));
         let linked: Value = serde_json::from_str(
@@ -1354,7 +1484,7 @@ mod tool_tests {
                 parent.path(),
                 Some(child.path()),
                 "s",
-                &json!({"kind": "pr", "number": 7}),
+                &json!({"ref": "7"}),
             )
             .await
             .unwrap(),
@@ -1366,38 +1496,57 @@ mod tool_tests {
         );
     }
 
+    /// ONE `ref` (a number or a URL), plus an optional `repo` for a number.
+    /// A stale caller still naming `kind`/`number`/`url` is told, not guessed.
     #[test]
-    fn selectors_are_exclusive_and_closed() {
+    fn the_selector_is_one_ref_and_is_closed() {
         let parse = |value: Value| {
             let object = value.as_object().unwrap();
             parse_selector("link_ref", object)
         };
         assert!(matches!(
-            parse(json!({"url": "https://github.com/a/b/pull/1"})).unwrap(),
-            Selector::Url { kind: None, .. }
+            parse(json!({"ref": "https://github.com/a/b/pull/1"})).unwrap(),
+            Selector::Url { .. }
         ));
         assert!(matches!(
-            parse(json!({"kind": "link", "url": "https://example.com/docs/x"})).unwrap(),
-            Selector::Url {
-                kind: Some("link"),
-                ..
+            parse(json!({"ref": "27"})).unwrap(),
+            Selector::Number {
+                number: 27,
+                repo: None
             }
         ));
         assert!(matches!(
-            parse(json!({"kind": "pr", "number": 1})).unwrap(),
-            Selector::Number { .. }
+            parse(json!({"ref": "27", "repo": "a/b"})).unwrap(),
+            Selector::Number { repo: Some(_), .. }
         ));
         for invalid in [
-            json!({"kind": "pr", "number": 1, "url": "https://github.com/a/b/pull/1"}),
-            json!({"url": "https://github.com/a/b/pull/1", "repo": "a/b"}),
-            json!({"kind": "pr"}),
+            // A `repo` names a repository for a NUMBER only.
+            json!({"ref": "https://github.com/a/b/pull/1", "repo": "a/b"}),
+            // The old inputs are gone: say so instead of re-reading them.
+            json!({"kind": "pr", "number": 1}),
+            json!({"url": "https://github.com/a/b/pull/1"}),
             json!({"kind": "link", "number": 1}),
-            json!({"kind": "commit", "number": 1}),
             json!({}),
+            json!({"ref": ""}),
         ] {
             assert!(parse(invalid.clone()).is_err(), "{invalid}");
         }
+        // `#`, `pr` and `issue` are spelling, never a declaration.
+        for (text, number) in [
+            ("27", 27),
+            ("#27", 27),
+            ("pr27", 27),
+            ("issue27", 27),
+            (" PR27 ", 27),
+            ("# 27", 27),
+        ] {
+            assert_eq!(number_of(text), Some(number), "{text}");
+        }
+        for not_a_number in ["", "#", "pr", "issue", "0", "#0", "pr0", "prx", "27.5"] {
+            assert_eq!(number_of(not_a_number), None, "{not_a_number}");
+        }
     }
+
     /// The tool's status field is a CACHE READ, never a fetch. A cold cache
     /// omits the field (no gh at all); a cached failure is `unknown`; a warm
     /// token is the token. The shared `render` is used by all three verbs.
@@ -1411,16 +1560,9 @@ mod tool_tests {
         let root = std::path::Path::new("/not-a-repo");
         let url = "https://github.com/prewarm-call/widget/pull/303";
         let before = crate::link_status::take_prewarm_urls_for_test();
-        let listed = execute(
-            "link_ref",
-            &store,
-            root,
-            None,
-            "s",
-            &json!({ "kind": "pr", "url": url }),
-        )
-        .await
-        .unwrap();
+        let listed = execute("link_ref", &store, root, None, "s", &json!({ "ref": url }))
+            .await
+            .unwrap();
         let after = crate::link_status::take_prewarm_urls_for_test();
         let observation = format!("pr {url}");
         assert_eq!(
@@ -1445,7 +1587,7 @@ mod tool_tests {
         let store = in_memory_store().await;
         let root = std::path::Path::new("/not-a-repo");
         let url = "https://github.com/readd-call/widget/pull/304";
-        let arguments = json!({ "kind": "pr", "url": url });
+        let arguments = json!({ "ref": url });
         let _ = crate::link_status::take_prewarm_urls_for_test();
         execute("link_ref", &store, root, None, "s", &arguments)
             .await
@@ -1475,7 +1617,7 @@ mod tool_tests {
             root,
             None,
             "s",
-            &json!({ "url": url }),
+            &json!({ "ref": url }),
         )
         .await
         .unwrap();
@@ -1497,17 +1639,10 @@ mod tool_tests {
         let ready = "https://github.com/status-probe/widget/pull/301";
         let failed = "https://github.com/status-probe/widget/pull/302";
         let plain = "https://example.com/status-probe/docs";
-        for (kind, url) in [("pr", ready), ("pr", failed), ("link", plain)] {
-            execute(
-                "link_ref",
-                &store,
-                root,
-                None,
-                "s",
-                &json!({ "kind": kind, "url": url }),
-            )
-            .await
-            .unwrap();
+        for url in [ready, failed, plain] {
+            execute("link_ref", &store, root, None, "s", &json!({ "ref": url }))
+                .await
+                .unwrap();
         }
         // Cold cache: no `status` key, and the tripwire proves no gh call.
         let cold = {

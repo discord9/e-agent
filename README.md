@@ -385,7 +385,16 @@ ACP permission answer must be exactly one of the offered ids.
 A session can hold pull-request, issue, and plain links (`link_ref`,
 `list_refs`, `unlink_ref`; SQLite/Greptime backends only, and MAIN SESSION ONLY
 — a subagent is offered none of the three and never watches anything, because
-it exists to finish one delegated task and must not start turns of its own). A
+it exists to finish one delegated task and must not start turns of its own).
+A link is named ONE way — `ref`: a number (`27`, `#27`, `pr27`, `issue27`; the
+prefixes are only a spelling, so they never declare the kind) or a full URL. No
+input states a kind: a number is resolved against the session's git
+`origin`/`repo` and GitHub decides whether it is a pull request or an issue
+(one repository shares one number space, and only a pull request carries
+GitHub's `pull_request` field), which also means a number that exists nowhere is
+an error naming it; a URL's path decides (`/pull/N` → pull request, `/issues/N`
+→ issue) and every other URL is a plain link. The web editor's single input
+accepts the same forms. A
 GitHub PR/issue link is stored as the OBJECT it denotes: the URL is
 canonicalized on the way in (`https://github.com/Owner/Repo/pull/27#discussion`
 → `https://github.com/owner/repo/pull/27`, `/pulls/` → `/pull/`, an issue keeps

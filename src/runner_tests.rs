@@ -11118,6 +11118,21 @@ async fn link_ref_runner_reads_the_execution_workspace_not_the_store_root() {
         temp
     }
 
+    // The number's kind is DETECTED through `gh`; this fixture answers "a pull
+    // request" so the run never touches the network.
+    let gh = tempfile::tempdir().unwrap();
+    let script = gh.path().join("gh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' \
+         '{\"number\":7,\"pull_request\":{\"url\":\"https://api.github.com/repos/acme/child/pulls/7\"}}'\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _gh = crate::tools::link_ref::LookupProgramGuard::arm(&script.display().to_string());
     let parent = git_workspace("git@github.com:acme/parent.git");
     let child = git_workspace("git@github.com:acme/child.git");
     let session_id = format!("refs-workspace-{}", crate::session::new_id());
@@ -11136,7 +11151,7 @@ async fn link_ref_runner_reads_the_execution_workspace_not_the_store_root() {
                     tool_calls: vec![ToolCall {
                         id: "refs-link".into(),
                         name: "link_ref".into(),
-                        arguments: serde_json::json!({"kind": "pr", "number": 7}).to_string(),
+                        arguments: serde_json::json!({"ref": "7"}).to_string(),
                     }],
                     reasoning: None,
                 },

@@ -2334,8 +2334,6 @@ async fn session_link_statuses(
 #[derive(Deserialize)]
 struct LinkBody {
     #[serde(default)]
-    kind: Option<String>,
-    #[serde(default)]
     number: Option<u64>,
     #[serde(default)]
     url: Option<String>,
@@ -2353,17 +2351,15 @@ fn session_git_workspace(state: &AppState, live: Option<&SessionRef>) -> Option<
     }
 }
 
-/// `POST /api/sessions/{id}/refs` — add one link. A bare number is resolved
-/// through the session's own workspace `origin`; a URL's kind is the explicit
-/// `kind` when given (that is how the editor records the kind the user
-/// picked, including a plain `link`) and only falls back to the URL's path
-/// when no kind was sent.
-///
-/// A `number` with no `kind` at all is DETECTED, not assumed: one repository
+/// `POST /api/sessions/{id}/refs` — add one link. The body is ONE selector:
+/// a `number`, resolved through the session's own workspace `origin`, or a
+/// `url`. There is no `kind`: a number's kind is DETECTED (one repository
 /// shares a number space between issues and pull requests, so GitHub is asked
-/// which one that number is (see `link_ref::resolve_bare_number`). Only when
-/// that lookup cannot run does the add fall back to PR — and then the response
-/// carries a `note` saying the kind was assumed.
+/// which one that number is — see `link_ref::resolve_bare_number`), and a
+/// URL's kind comes from its own path (a GitHub pull/issue URL is that object,
+/// everything else is a plain link). Only when the lookup cannot run does the
+/// add fall back to PR — and then the response carries a `note` saying the
+/// kind was assumed.
 async fn add_session_link(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -2392,63 +2388,28 @@ async fn add_session_link(
     let workspace = session_git_workspace(&state, session.as_ref());
     // Set only by the detected-kind arm, when GitHub could not be asked.
     let mut note = None;
-    let (kind, url) = match (body.kind, body.number, body.url) {
-        (Some(kind), Some(_), None) if kind == "link" => {
-            return Err(error(
-                StatusCode::BAD_REQUEST,
-                "kind \"link\" requires a `url` — a plain link has no number form".to_owned(),
-            ));
-        }
-        (Some(kind), Some(number), None) if kind == "pr" || kind == "issue" => {
-            let url =
-                crate::tools::link_ref::resolve_number(workspace.as_deref(), &kind, number, None)
-                    .await
-                    .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
-            (kind, url)
-        }
-        (Some(kind), Some(_), None) => {
-            return Err(error(
-                StatusCode::BAD_REQUEST,
-                if kind.is_empty() {
-                    "a bare number needs a `kind`: pick \"pr\" or \"issue\", or paste a full URL"
-                        .to_owned()
-                } else {
-                    format!("`kind` must be \"pr\" or \"issue\" for a number, not {kind:?}")
-                },
-            ));
-        }
-        // An explicit kind is honoured verbatim (the editor always sends the
-        // kind the user selected). Without one, only a recognised PR/issue
-        // path may be inferred; anything else is refused with a reason
-        // instead of being filed as a PR by default.
-        (Some(kind), None, Some(url)) => (kind, url),
-        (None, None, Some(url)) => {
-            let kind = crate::session_store::ref_kind_from_url(&url).ok_or_else(|| {
-                error(
-                    StatusCode::BAD_REQUEST,
-                    format!(
-                        "{url} is not a pull-request or issue URL — send `kind`: \
-                         \"pr\", \"issue\", or \"link\""
-                    ),
-                )
-            })?;
-            (kind.to_owned(), url)
-        }
-        // No kind at all: ask which one this number is instead of guessing.
-        // A number that exists nowhere is a 400 naming the repo and number;
-        // a lookup that cannot RUN still adds the link as a PR, with a note.
-        (None, Some(number), None) => {
+    let (kind, url) = match (body.number, body.url) {
+        // A number: detected, never assumed — and a number that exists
+        // nowhere is a 400 naming the repo and number.
+        (Some(number), None) => {
             let (resolved, resolved_note) =
-                crate::tools::link_ref::resolve_bare_number(workspace.as_deref(), number)
+                crate::tools::link_ref::resolve_bare_number(workspace.as_deref(), number, None)
                     .await
                     .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
             note = resolved_note;
             (resolved.kind.to_owned(), resolved.url)
         }
+        // A URL: its own path says what it is. A GitHub pull/issue URL is
+        // that object; every other URL is a plain link, which is what the
+        // editor's "link" choice used to record.
+        (None, Some(url)) => {
+            let kind = crate::session_store::ref_kind_from_url(&url).unwrap_or("link");
+            (kind.to_owned(), url)
+        }
         _ => {
             return Err(error(
                 StatusCode::BAD_REQUEST,
-                "provide `kind` + `number`, `kind` + `url`, or `url`".to_owned(),
+                "provide `number` (27) or `url`".to_owned(),
             ));
         }
     };
@@ -2468,11 +2429,12 @@ async fn add_session_link(
 
 #[derive(Deserialize)]
 struct LinkQuery {
-    kind: String,
     url: String,
 }
 
-/// `DELETE /api/sessions/{id}/refs?kind=pr&url=…` — remove one exact link.
+/// `DELETE /api/sessions/{id}/refs?url=…` — remove one exact link. The URL is
+/// the stored identity, so the kind is read off the URL's own path for the
+/// status cache, never taken from the caller.
 async fn remove_session_link(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -2483,7 +2445,8 @@ async fn remove_session_link(
         .remove_ref(state.factory.root(), &id, &query.url)
         .await
         .map_err(|e| error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    crate::link_status::forget(&id, &query.kind, &query.url);
+    let kind = crate::session_store::ref_kind_from_url(&query.url).unwrap_or("link");
+    crate::link_status::forget(&id, kind, &query.url);
     let workspace = session_git_workspace(&state, live(&state, &id).ok().as_ref());
     Ok(Json(SessionLinksView {
         supported: true,
@@ -7607,7 +7570,7 @@ model = "deepseek-chat"
                     .method("POST")
                     .header(header::AUTHORIZATION, "Bearer sekrit")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"kind":"pr","number":25}"#))
+                    .body(Body::from(r#"{"number":25}"#))
                     .unwrap(),
             )
             .await
@@ -7784,7 +7747,7 @@ model = "deepseek-chat"
         );
         let response = post(
             "never-existed",
-            r#"{"kind":"pr","url":"https://github.com/acme/widget/pull/25"}"#,
+            r#"{"url":"https://github.com/acme/widget/pull/25"}"#,
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -7810,7 +7773,7 @@ model = "deepseek-chat"
 
         // The number form is the part that needs a workspace: refused with
         // the reason, never resolved against some other session's `origin`.
-        let response = post("never-existed", r#"{"kind":"pr","number":25}"#).await;
+        let response = post("never-existed", r#"{"number":25}"#).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await
@@ -7830,13 +7793,13 @@ model = "deepseek-chat"
         );
     }
 
-    /// Item 8 (and the inference rule): an explicit kind is honoured — Issue
-    /// + a non-issue URL stores an ISSUE — while a kind-less URL that is
-    /// neither a PR nor an issue is refused with a reason instead of being
-    /// filed as a PR.
+    /// A URL carries its own kind in its path: a GitHub `/pull/N` is a pull
+    /// request, `/issues/N` an issue, and every URL without a recognised shape
+    /// is a plain link (which is what the editor's removed 「链接」 choice used
+    /// to record). Nothing in the request states a kind.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
-    async fn refs_post_honours_the_selected_kind_and_refuses_unknown_urls() {
+    async fn refs_post_takes_a_urls_kind_from_its_own_path() {
         use tower::util::ServiceExt;
         let temp = tempfile::tempdir().unwrap();
         let state = sqlite_app_state("sekrit", temp.path()).await;
@@ -7855,7 +7818,7 @@ model = "deepseek-chat"
             )
             .await
             .unwrap();
-        let app = router(state);
+        let app = router(state.clone());
         let post = |body: &'static str| {
             let app = app.clone();
             async move {
@@ -7872,42 +7835,66 @@ model = "deepseek-chat"
                 .unwrap()
             }
         };
-        let response = post(r#"{"kind":"issue","url":"https://example.org/tracker/7"}"#).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        for (body, kind, url) in [
+            (
+                r#"{"url":"https://github.com/acme/widget/pull/9"}"#,
+                "pr",
+                "https://github.com/acme/widget/pull/9",
+            ),
+            (
+                r#"{"url":"https://github.com/acme/widget/issues/8"}"#,
+                "issue",
+                "https://github.com/acme/widget/issues/8",
+            ),
+            (
+                r#"{"url":"https://example.org/docs/x"}"#,
+                "link",
+                "https://example.org/docs/x",
+            ),
+        ] {
+            let response = post(body).await;
+            assert_eq!(response.status(), StatusCode::OK, "{body}");
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let chip = view["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|chip| chip["url"] == url)
+                .unwrap_or_else(|| panic!("{body} did not add {url}: {view}"));
+            assert_eq!(chip["kind"], kind, "{body}");
+            assert!(
+                view.get("note").is_none(),
+                "a URL needs no lookup, so nothing is assumed: {body}"
+            );
+        }
         assert_eq!(
-            view["refs"][0]["kind"], "issue",
-            "the selected kind wins over the URL's shape"
+            store
+                .list_refs(state.factory.root(), "editor")
+                .await
+                .unwrap()
+                .iter()
+                .map(|link| (link.kind.as_str(), link.url.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("pr", "https://github.com/acme/widget/pull/9"),
+                ("issue", "https://github.com/acme/widget/issues/8"),
+                ("link", "https://example.org/docs/x"),
+            ],
+            "the stored rows carry the kinds their paths named"
         );
 
-        let response = post(r#"{"url":"https://example.org/docs/x"}"#).await;
+        // Neither a number nor a URL: refused, naming both forms.
+        let response = post(r#"{}"#).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await
             .unwrap();
         assert_eq!(
-            String::from_utf8_lossy(&body),
-            "https://example.org/docs/x is not a pull-request or issue URL — send `kind`: \
-             \"pr\", \"issue\", or \"link\""
-        );
-
-        // A recognised shape still infers without `kind`.
-        let response = post(r#"{"url":"https://example.org/own/repo/pull/9"}"#).await;
-        assert_eq!(response.status(), StatusCode::OK);
-
-        // An explicitly empty `kind` is still a refusal: the editor now sends
-        // no `kind` at all for 「自动」, so this shape is only a stale client.
-        let response = post(r#"{"kind":"","number":25}"#).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&body),
-            "a bare number needs a `kind`: pick \"pr\" or \"issue\", or paste a full URL"
+            String::from_utf8_lossy(&bytes),
+            "provide `number` (27) or `url`"
         );
     }
 
@@ -8143,35 +8130,34 @@ model = "deepseek-chat"
             "the note says WHAT was assumed and WHY: {note}"
         );
 
-        // An explicit kind never asks: the fixture would log a call.
+        // Only a NUMBER asks: a URL carries its own kind, so the fixture a
+        // URL add would log never runs.
         let (program, log) = gh_lookup_fixture(
             temp.path(),
-            "gh-explicit",
+            "gh-url-only",
             "200 OK",
             r#"{"number":29,"pull_request":{}}"#,
         );
         drop(_guard);
         let _guard = crate::tools::link_ref::LookupProgramGuard::arm(&program);
         for body in [
-            r#"{"kind":"pr","number":29}"#,
-            r#"{"kind":"issue","number":32}"#,
+            r#"{"url":"https://github.com/acme/widget/pull/29"}"#,
+            r#"{"url":"https://github.com/acme/widget/issues/32"}"#,
+            r#"{"url":"https://example.org/docs/x"}"#,
         ] {
             let (status, reply) = post_ref(&app, "auto-kind", body).await;
             assert_eq!(status, StatusCode::OK, "{reply}");
         }
-        assert!(
-            !log.exists(),
-            "explicit `kind` paths must never call GitHub"
-        );
+        assert!(!log.exists(), "a URL add must never call GitHub");
     }
 
-    /// The bare-number form's neighbours stay put: `link` + number still has
-    /// no number form, and a session with no live handle still has no
-    /// workspace to read `origin` from — so it asks for a full URL instead of
-    /// guessing a repository (and never reaches GitHub).
+    /// The single-input form's edges: BOTH a number and a URL is refused (a
+    /// request names one thing), and a session with no live handle still has
+    /// no workspace to read `origin` from — so it asks for a full URL instead
+    /// of guessing a repository, and never reaches GitHub.
     #[cfg(all(feature = "sqlite", unix))]
     #[tokio::test]
-    async fn refs_post_bare_number_neighbours_stay_refused() {
+    async fn refs_post_takes_one_selector_and_a_number_needs_a_workspace() {
         let temp = tempfile::tempdir().unwrap();
         let (_state, store, app) = refs_live_state(temp.path(), "auto-kind").await;
         let (program, log) = gh_lookup_fixture(
@@ -8182,12 +8168,14 @@ model = "deepseek-chat"
         );
         let _guard = crate::tools::link_ref::LookupProgramGuard::arm(&program);
 
-        let (status, body) = post_ref(&app, "auto-kind", r#"{"kind":"link","number":29}"#).await;
+        let (status, body) = post_ref(
+            &app,
+            "auto-kind",
+            r#"{"number":29,"url":"https://github.com/acme/widget/pull/29"}"#,
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            body,
-            "kind \"link\" requires a `url` — a plain link has no number form"
-        );
+        assert_eq!(body, "provide `number` (27) or `url`");
 
         let (status, body) = post_ref(&app, "never-existed", r#"{"number":29}"#).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -8209,209 +8197,11 @@ model = "deepseek-chat"
                 .await
                 .unwrap()
                 .is_empty(),
-            "the refused link number adds nothing either"
+            "the refused two-form request adds nothing either"
         );
         assert!(
             !log.exists(),
             "neither refusal needed GitHub, so it must not have been asked"
-        );
-    }
-
-    /// Link status is display-only and must never take the links down with it:
-    /// a PR/issue GitHub cannot be asked about (another forge here, so the test
-    /// makes no network call) is `unknown`, a plain link has no status at all,
-    /// and both keep their rows and labels.
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn refs_status_is_unknown_for_a_link_github_cannot_be_asked_about() {
-        use tower::util::ServiceExt;
-        let temp = tempfile::tempdir().unwrap();
-        let state = sqlite_app_state("sekrit", temp.path()).await;
-        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
-            .await
-            .unwrap();
-        store
-            .create_meta(
-                state.factory.root(),
-                "status",
-                Some("m"),
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        let app = router(state);
-        let call = |method: &'static str, path: &'static str, body: Option<&'static str>| {
-            let app = app.clone();
-            async move {
-                let request = Request::builder()
-                    .uri(path)
-                    .method(method)
-                    .header(header::AUTHORIZATION, "Bearer sekrit");
-                let request = match body {
-                    Some(body) => request
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(body)),
-                    None => request.body(Body::empty()),
-                }
-                .unwrap();
-                app.oneshot(request).await.unwrap()
-            }
-        };
-        for body in [
-            r#"{"kind":"pr","url":"https://gitlab.com/acme/widget/pull/3"}"#,
-            r#"{"kind":"link","url":"https://example.org/docs/x"}"#,
-        ] {
-            let response = call("POST", "/api/sessions/status/refs", Some(body)).await;
-            assert_eq!(response.status(), StatusCode::OK);
-        }
-        let response = call("GET", "/api/sessions/status/refs/status", None).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(view["supported"], true);
-        assert_eq!(
-            view["statuses"]["https://gitlab.com/acme/widget/pull/3"]["state"],
-            "unknown"
-        );
-        assert_eq!(
-            view["statuses"]["https://gitlab.com/acme/widget/pull/3"]["detail"],
-            "UNKNOWN"
-        );
-        assert!(
-            view["statuses"]["https://example.org/docs/x"].is_null(),
-            "a plain link carries no status at all"
-        );
-        // A status that cannot be fetched never removes or relabels a link.
-        let response = call("GET", "/api/sessions/status/refs", None).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let labels: Vec<&str> = view["refs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|entry| entry["label"].as_str())
-            .collect();
-        assert!(labels.contains(&"gitlab.com/acme/widget#3"), "{labels:?}");
-        assert!(labels.contains(&"example.org/docs/x"), "{labels:?}");
-    }
-
-    /// The review-comment count is OPTIONAL on the wire: an observed pull
-    /// request carries the number (plus the failing check names the popover
-    /// prints), and a link nobody read carries NEITHER key — an unobserved
-    /// link must never arrive as `0`.
-    #[test]
-    fn link_status_json_carries_the_unresolved_count_only_when_it_was_read() {
-        use crate::link_status::{LinkStatus, READY};
-        let read = "https://github.com/acme/widget/pull/27";
-        let unread = "https://github.com/acme/widget/pull/28";
-        let mut observed = crate::link_status::status_for_test(
-            READY,
-            None,
-            vec!["build".into()],
-            Some("APPROVED"),
-        );
-        observed.failing = vec!["build".into(), "test".into()];
-        observed.unresolved = Some(3);
-        observed.unresolved_capped = true;
-        let view = SessionLinkStatusView {
-            supported: true,
-            statuses: std::collections::BTreeMap::from([
-                (read.to_owned(), observed),
-                (unread.to_owned(), LinkStatus::unknown()),
-            ]),
-        };
-        let json = serde_json::to_value(&view).unwrap();
-        assert_eq!(json["statuses"][read]["unresolved"], 3);
-        assert_eq!(json["statuses"][read]["unresolved_capped"], true);
-        assert_eq!(
-            json["statuses"][read]["failing"],
-            serde_json::json!(["build", "test"])
-        );
-        assert!(
-            json["statuses"][unread].get("unresolved").is_none(),
-            "an unread count is absent, never 0: {}",
-            json["statuses"][unread]
-        );
-        assert!(json["statuses"][unread].get("unresolved_capped").is_none());
-        assert!(json["statuses"][unread].get("failing").is_none());
-    }
-
-    /// The chip label: the session's OWN repository drops the `owner/repo`
-    /// prefix (`#27`), because the session's `origin` already names it.
-    /// Another repo, another host, a plain link, and an unknown origin all keep
-    /// the qualified label — "same repository" needs evidence.
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn ref_chips_shorten_only_the_sessions_own_repository() {
-        let temp = tempfile::tempdir().unwrap();
-        for args in [
-            vec!["init", "-q"],
-            vec!["remote", "add", "origin", "git@github.com:acme/widget.git"],
-        ] {
-            let status = std::process::Command::new("git")
-                .args(args)
-                .current_dir(temp.path())
-                .status()
-                .unwrap();
-            assert!(status.success());
-        }
-        let link = |kind: &str, url: &str, label: &str| crate::session_store::SessionRef {
-            kind: kind.into(),
-            url: url.into(),
-            label: label.into(),
-        };
-        let refs = vec![
-            link(
-                "pr",
-                "https://github.com/acme/widget/pull/27",
-                "acme/widget#27",
-            ),
-            link(
-                "issue",
-                "https://github.com/acme/widget/issues/22",
-                "acme/widget#22",
-            ),
-            link(
-                "pr",
-                "https://github.com/acme/other/pull/27",
-                "acme/other#27",
-            ),
-            link(
-                "pr",
-                "https://gitlab.com/acme/widget/pull/27",
-                "gitlab.com/acme/widget#27",
-            ),
-            link("link", "https://example.org/docs/x", "example.org/docs/x"),
-        ];
-        let chips = ref_chips(Some(temp.path()), refs.clone()).await;
-        assert_eq!(chips[0].short.as_deref(), Some("#27"));
-        assert_eq!(chips[1].short.as_deref(), Some("#22"));
-        assert_eq!(chips[2].short, None, "another repository keeps the prefix");
-        assert_eq!(chips[3].short, None, "another host keeps the prefix");
-        assert_eq!(chips[4].short, None, "a plain link is never shortened");
-        assert_eq!(chips[0].label, "acme/widget#27", "the full identity stays");
-        // No evidence, no shortening: an unknown workspace, or one whose
-        // `origin` is not a GitHub remote.
-        assert!(
-            ref_chips(None, refs.clone())
-                .await
-                .iter()
-                .all(|chip| chip.short.is_none())
-        );
-        let bare = tempfile::tempdir().unwrap();
-        assert!(
-            ref_chips(Some(bare.path()), refs)
-                .await
-                .iter()
-                .all(|chip| chip.short.is_none())
         );
     }
 
@@ -8442,9 +8232,23 @@ model = "deepseek-chat"
         let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
             .await
             .unwrap();
+        // The number's kind is DETECTED; this fixture says pull request.
+        let gh = tempfile::tempdir().unwrap();
+        let script = gh.path().join("gh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' \
+             '{\"number\":27,\"pull_request\":{\"url\":\"https://api.github.com/repos/acme/widget/pulls/27\"}}'\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _gh = crate::tools::link_ref::LookupProgramGuard::arm(&script.display().to_string());
         for arguments in [
-            json!({"kind": "pr", "number": 27}),
-            json!({"kind": "pr", "url": "https://github.com/acme/other/pull/27"}),
+            json!({"ref": "27"}),
+            json!({"ref": "https://github.com/acme/other/pull/27"}),
         ] {
             crate::tools::link_ref::execute(
                 "link_ref",

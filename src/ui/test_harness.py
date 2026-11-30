@@ -926,7 +926,7 @@ async function main(){
           {kind:"link", url:plainUrl, label:"example.org/docs/x"},
         ],
         statuses:{[prUrl]:ready, [unknownUrl]:unknown},
-        editorOpen:false, kind:"", draft:"", error:"", busy:false, retrying:"", refreshing:false,
+        editorOpen:false, draft:"", error:"", busy:false, retrying:"", refreshing:false,
       };
       renderChatRefs();
       const host=elsById["chatRefs"];
@@ -1305,8 +1305,9 @@ async function main(){
               && floatEdit.getAttribute("role")==="dialog"
               && floatEdit.getAttribute("aria-modal")==="false"
               && floatEdit.getAttribute("aria-label")==="添加链接"
-              && !!floatEdit.querySelector(".chat-ref-kind")
               && !!floatEdit.querySelector(".chat-ref-input")
+              && !floatEdit.querySelector("select")
+              && !floatEdit.querySelector(".chat-ref-kind")
               && !!floatEdit.querySelector(".chat-ref-submit")
               && !!floatEdit.querySelector(".chat-ref-cancel"));
             focusedChk("the editor float is not inside the strip",
@@ -1427,10 +1428,10 @@ async function main(){
               "open=" + openedAt + " after=" + livePop.style.left);
             window.innerWidth = prevVW; window.innerHeight = prevVH;
 
-            /* 编辑器输入形状：`29` / `#29` 在「自动」下只发 `{number}`（服务端
-               判定它是 PR 还是 Issue），选中具体类型时才带 kind，URL 仍按 URL
-               发；占位符与空输入的错误也说清楚这一点。`note`（服务端不得不猜
-               类型时的说明）留在编辑器提示位，链接照常出现在 chips 里。 */
+            /* 编辑器只有一个输入框：编号（`27`、`#27`、`pr27`、`issue27`）发
+               `{number}`，URL 发 `{url}`——没有类型选择器，也没有按模式变化的
+               占位符。`note`（服务端不得不猜类型时的说明）留在编辑器提示位，
+               链接照常出现在 chips 里。 */
             const beforeRefFetch=globalThis.fetch;
             const refPostBodies=[];
             let refReply={supported:true, refs:[]};
@@ -1447,20 +1448,15 @@ async function main(){
                 }
                 return beforeRefFetch(url, opts);
               };
-              const submitRef=async (kindValue, raw)=>{
+              const submitRef=async (raw)=>{
                 state.sessionRefs.editorOpen=true;
-                state.sessionRefs.kind="";
                 state.sessionRefs.draft="";
                 state.sessionRefs.error="";
                 state.sessionRefs.busy=false;
                 renderChatRefs();
                 const floatRef=host.querySelector(".chat-ref-float-editor");
-                const selRef=floatRef.querySelector(".chat-ref-kind");
                 const inputRef=floatRef.querySelector(".chat-ref-input");
-                const autoPlaceholder=inputRef.placeholder;
-                selRef.value=kindValue;
-                selRef._listeners["change"][0]();
-                const pickedPlaceholder=inputRef.placeholder;
+                const placeholder=inputRef.placeholder;
                 inputRef.value=raw;
                 inputRef._listeners["input"][0]();
                 const before=refPostBodies.length;
@@ -1468,39 +1464,52 @@ async function main(){
                   {preventDefault(){}, stopPropagation(){}});
                 await flush();
                 const sent=refPostBodies.length>before ? refPostBodies[refPostBodies.length-1] : null;
-                return {autoPlaceholder, pickedPlaceholder, sent};
+                return {placeholder, sent};
               };
-              focusedChk("auto-mode placeholder names the number form",
-                (await submitRef("", "")).autoPlaceholder==="29 / #29 或完整 URL（数字默认当作 PR）");
 
-              const bare=await submitRef("", "29");
-              focusedChk("auto + 29 posts {number} and invents no kind",
+              state.sessionRefs.editorOpen=true;
+              renderChatRefs();
+              const oneInput=host.querySelector(".chat-ref-float-editor");
+              focusedChk("the editor is ONE input and no kind selector",
+                !!oneInput
+                && !!oneInput.querySelector(".chat-ref-input")
+                && !oneInput.querySelector("select")
+                && !oneInput.querySelector(".chat-ref-kind")
+                && oneInput.querySelectorAll("input").length===1,
+                "inputs="+oneInput.querySelectorAll("input").length);
+              focusedChk("the placeholder names the number forms and a URL",
+                oneInput.querySelector(".chat-ref-input").placeholder==="27、#27、pr27 或完整 URL",
+                "placeholder="+oneInput.querySelector(".chat-ref-input").placeholder);
+
+              const bare=await submitRef("29");
+              focusedChk("a typed number posts {number} and no kind",
                 JSON.stringify(bare.sent)==='{"number":29}',
                 "body="+JSON.stringify(bare.sent));
               focusedChk("a reply without a note still closes the editor",
                 !host.querySelector(".chat-ref-float-editor"));
-              const hashed=await submitRef("", "  #29  ");
-              focusedChk("auto + #29 posts the same {number}",
+              const hashed=await submitRef("  #29  ");
+              focusedChk("a typed #29 posts the same {number}",
                 JSON.stringify(hashed.sent)==='{"number":29}',
                 "body="+JSON.stringify(hashed.sent));
-              const picked=await submitRef("pr", "29");
-              focusedChk("PR selected + 29 still posts {kind:\"pr\",number}",
-                JSON.stringify(picked.sent)==='{"kind":"pr","number":29}',
-                "body="+JSON.stringify(picked.sent));
-              const urlForm=await submitRef("", "https://github.com/acme/widget/pull/31");
-              focusedChk("auto + a URL still posts {url}",
+              const prefixed=await submitRef("pr29");
+              focusedChk("a typed pr29 posts the same {number}",
+                JSON.stringify(prefixed.sent)==='{"number":29}',
+                "body="+JSON.stringify(prefixed.sent));
+              const urlForm=await submitRef("https://github.com/acme/widget/pull/31");
+              focusedChk("a typed URL posts {url}",
                 JSON.stringify(urlForm.sent)==='{"url":"https://github.com/acme/widget/pull/31"}',
                 "body="+JSON.stringify(urlForm.sent));
-              focusedChk("selecting PR still says a bare number is the number form",
-                picked.pickedPlaceholder==="25 或 https://github.com/owner/repo/pull/25",
-                "placeholder="+picked.pickedPlaceholder);
+              const plainUrl=await submitRef("https://example.org/docs/x");
+              focusedChk("a non-GitHub URL is still just a URL",
+                JSON.stringify(plainUrl.sent)==='{"url":"https://example.org/docs/x"}',
+                "body="+JSON.stringify(plainUrl.sent));
               // 服务端只能猜类型时回一个 note：链接照常加好，说明留在编辑器里。
               const noteText="kind assumed to be PR: GitHub could not be asked what acme/widget#31 is "
-                + "(`gh` did not run) — pass `kind` or a full URL to be explicit";
+                + "(no `gh`)";
               refReply={supported:true, note:noteText, refs:[
                 {kind:"pr", url:"https://github.com/acme/widget/pull/31",
                   label:"acme/widget#31", short:"#31"}]};
-              const noted=await submitRef("", "31");
+              const noted=await submitRef("31");
               const noteShown=String((host.querySelector(".chat-ref-error")||{}).textContent||"");
               focusedChk("an assumed kind is shown in the editor slot and the link is kept",
                 JSON.stringify(noted.sent)==='{"number":31}'
@@ -1510,21 +1519,19 @@ async function main(){
                 && !!chipFor("https://github.com/acme/widget/pull/31"),
                 "note="+noteShown);
               refReply={supported:true, refs:[]};
-              const empty=await submitRef("", "");
-              focusedChk("auto + empty input explains a number is accepted, and posts nothing",
+              const empty=await submitRef("");
+              const emptyShown=String((host.querySelector(".chat-ref-error")||{}).textContent||"");
+              focusedChk("empty input shows the one message naming both forms",
                 empty.sent===null
-                && /编号/.test(String(state.sessionRefs.error))
-                && /PR/.test(String(state.sessionRefs.error))
-                && String((host.querySelector(".chat-ref-error")||{}).textContent||"")
-                   ===String(state.sessionRefs.error),
-                "error="+state.sessionRefs.error);
+                && emptyShown==="请输入编号（27、#27、pr27）或完整 URL"
+                && String(state.sessionRefs.error)===emptyShown,
+                "error="+emptyShown);
             } catch (e) {
               focusedChk("ref editor input shape assertions", false, String(e && e.stack || e));
             } finally {
               globalThis.fetch=beforeRefFetch;
               state.sessionRefs.refs=keepRefs;
               state.sessionRefs.editorOpen=false;
-              state.sessionRefs.kind="";
               state.sessionRefs.draft="";
               state.sessionRefs.error="";
               state.sessionRefs.busy=false;
