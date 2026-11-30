@@ -1410,23 +1410,60 @@ function bindChatRefWindowListeners() {
   }
 }
 
-/* Only GitHub PR/issue URLs may derive extra pages. Anything else is
-   returned as null, and the popover stays "just the link". */
-/* The ONE destination the popover offers: the link itself. 检查 / commit /
-   review 那三个派生页面按主子的要求删掉了（太多），要跳转就跳这条链接本身。 */
-function chatRefOpenText(ref) {
-  if (ref.kind === "link") return "打开链接";
-  return "打开 " + (ref.short || ref.label || ref.url);
+/* 浮层里的链接行：标题和标签**本身就是**链接（同一个 href，新标签页打开）。
+   原来那行独立的 `打开 #21` 删掉了 —— 它和标题说的是同一件事，只是少了标题；
+   有了可点的标题，那一行就是重复。属性集中在 chatRefAnchor 一处，免得浮层里
+   每个 `<a>` 各自记得 target/rel。 */
+function chatRefAnchor(cls, text, href) {
+  const anchor = el("a", cls, text);
+  anchor.setAttribute("href", href);
+  anchor.setAttribute("target", "_blank");
+  anchor.setAttribute("rel", "noopener noreferrer");
+  return anchor;
+}
+
+/* `gh pr view` 的计数：千位分隔（`1,234`）。不缩写、不带单位，数字说什么就是
+   什么 —— `1.2k` 让「多少个文件」变成猜。 */
+function chatRefCount(n) {
+  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+/* PR 的 diff 统计行：`+1,234 / −567 · 12 个文件`。新增绿、删除红（都是已有的
+   状态文字色），文件数跟着这一行的 muted 色。三段各自独立：服务端没读到就没有
+   这个字段，缺的那段不画（绝不印 `+0 / −0`，那会把「没读到」说成「没改动」）；
+   三段都缺就整行不出现。 */
+function appendChatRefDiffRow(popover, status) {
+  const count = (name) => (status && typeof status[name] === "number" ? status[name] : null);
+  const additions = count("additions");
+  const deletions = count("deletions");
+  const files = count("changed_files");
+  const row = el("span", "chat-ref-popover-state chat-ref-popover-diff");
+  if (additions !== null && deletions !== null) {
+    row.append(el("span", "chat-ref-popover-add", "+" + chatRefCount(additions)));
+    row.append(" / ");
+    row.append(el("span", "chat-ref-popover-del", "−" + chatRefCount(deletions)));
+  }
+  if (files !== null) {
+    if (row.textContent) row.append(" · ");
+    row.append(chatRefCount(files) + " 个文件");
+  }
+  if (row.textContent) popover.append(row);
 }
 
 function appendChatRefPopoverContent(popover, ref, status, st) {
   popover.textContent = "";
   const known = !!(status && status.state && status.state !== "unknown");
+  // 身份行永远在，而且它就是链接：普通链接（没有状态、没有标题）的浮层只有这
+  // 一行，点它就走 —— 不再另起一行 `打开链接`。
+  popover.append(chatRefAnchor("chat-ref-popover-label", ref.label || ref.url, ref.url));
+  if (status && status.title) {
+    popover.append(chatRefAnchor("chat-ref-popover-title", status.title, ref.url));
+  }
   if (known) {
-    popover.append(el("span", "chat-ref-popover-label", ref.label || ref.url));
-    if (status.title) popover.append(el("span", "chat-ref-popover-title", status.title));
     const line = status.state_line || status.detail || "";
     if (line) popover.append(el("span", "chat-ref-popover-state", line));
+    // 一次看到的 PR 多大：状态行只说「怎么样了」，这一行说「改了多少」。
+    appendChatRefDiffRow(popover, status);
     // 状态行只印计数；popover 这一行给出失败检查的名字（服务端没读到就没有
     // 这个字段，这里也就没有这一行）。
     const failing = Array.isArray(status.failing) ? status.failing : [];
@@ -1439,18 +1476,13 @@ function appendChatRefPopoverContent(popover, ref, status, st) {
       popover.append(el("span", "chat-ref-popover-state", "未解决评论 " + unresolved));
     }
   }
-  const links = el("span", "chat-ref-popover-links");
-  const open = el("a", "chat-ref-popover-link", chatRefOpenText(ref));
-  open.setAttribute("href", ref.url);
-  open.setAttribute("target", "_blank");
-  open.setAttribute("rel", "noopener noreferrer");
-  links.append(open);
   // Manual observation is offered only for a PR/issue link: a plain link has
   // no status to query. "重试" means a failed lookup; "查询状态" means this
   // process never looked at it.
   if (ref.kind === "pr" || ref.kind === "issue") {
     const label = known ? "" : (status && status.state === "unknown" ? "重试" : "查询状态");
     if (label) {
+      const links = el("span", "chat-ref-popover-links");
       const retrying = !!(st && st.retrying === ref.url);
       const action = el("button", "chat-ref-popover-action", retrying ? "查询中…" : label);
       action.type = "button";
@@ -1461,14 +1493,14 @@ function appendChatRefPopoverContent(popover, ref, status, st) {
         refreshChatRefStatus(ref);
       });
       links.append(action);
+      popover.append(links);
     }
   }
-  popover.append(links);
 }
 
 /* 触屏没有 hover：手机上点 chip 的**任何位置**（数字徽章、标签、边框内空白）
-   都只打开详情浮层，不导航 —— 打开 PR 只能走浮层里的那个链接，或者长按/右键
-   菜单。桌面保持原样：点标签直接打开，hover 出浮层。
+   都只打开详情浮层，不导航 —— 打开 PR 只能走浮层里的标题/标签链接，或者长按/
+   右键菜单。桌面保持原样：点标签直接打开，hover 出浮层。
    opener 按 chip 元素记在 WeakMap 里（随元素回收，不额外持有 DOM）。 */
 const chatRefPopoverOpeners = new WeakMap();
 
@@ -1595,7 +1627,7 @@ function buildChatRefChip(ref, st) {
   // stopPropagation，仍是显式的「移除」。
   chip.addEventListener("click", (ev) => {
     if (!chatRefIsTouch(ev)) return;
-    // 浮层里的链接（`打开 #27`）是显式导航：不拦，也不能重新打开浮层。
+    // 浮层里的链接（标题行 / 标签行）是显式导航：不拦，也不能重新打开浮层。
     const target = ev && ev.target;
     if (target && typeof target.closest === "function" && target.closest(".chat-ref-popover")) return;
     if (ev.preventDefault) ev.preventDefault();

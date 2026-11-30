@@ -126,8 +126,9 @@ pub(crate) struct LinkStatus {
     /// reasons (`合并冲突` / `检查失败` / `评审要求修改`), never with the state
     /// word: the dot already says that much.
     pub detail: String,
-    /// The same line WITHOUT the title. The popover shows the title as its
-    /// own plain-text row and this as the state line.
+    /// The same line WITHOUT the title and without the diff size: the popover
+    /// shows the title as its own (link) row, the PR's `additions`/`deletions`/
+    /// `changed_files` as a separate diff row, and this as the state line.
     pub state_line: String,
     /// The PR/issue title exactly as GitHub returned it (`None` when absent).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,6 +137,18 @@ pub(crate) struct LinkStatus {
     /// the full value is what a commit URL needs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// Lines added, exactly as `gh pr view --json additions` reported them.
+    /// A successful PR read sets it — including `0`, which is a real answer —
+    /// and a document that never answered (`None`) prints no diff row at all,
+    /// because `+0 / −0` would claim a change nobody measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub additions: Option<u64>,
+    /// Lines deleted; same "unread vs zero" rule as [`Self::additions`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deletions: Option<u64>,
+    /// Files touched; same "unread vs zero" rule as [`Self::additions`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<u64>,
     /// Names of the checks failing in this observation, in API order. Empty
     /// means none failed; the field is absent when nothing was read. Shared
     /// with the watcher baseline (same list, one observation).
@@ -179,6 +192,9 @@ impl LinkStatus {
             state_line,
             title,
             head: None,
+            additions: None,
+            deletions: None,
+            changed_files: None,
             failing: Vec::new(),
             unresolved: None,
             unresolved_capped: false,
@@ -195,6 +211,9 @@ impl LinkStatus {
             state_line: word(UNKNOWN).to_owned(),
             title: None,
             head: None,
+            additions: None,
+            deletions: None,
+            changed_files: None,
             failing: Vec::new(),
             unresolved: None,
             unresolved_capped: false,
@@ -216,6 +235,9 @@ impl LinkStatus {
             state_line: detail.to_owned(),
             title: None,
             head: None,
+            additions: None,
+            deletions: None,
+            changed_files: None,
             failing: Vec::new(),
             unresolved: None,
             unresolved_capped: false,
@@ -357,9 +379,13 @@ async fn gh_status_with(program: &str, target: &Target) -> LinkStatus {
             .arg("view")
             .arg(&target.url)
             .arg("--json")
+            // `additions,deletions,changedFiles` are the popover's diff row.
+            // An issue has none of them, which is why the issue field list
+            // below stays `state,title` — `gh` rejects a field the object
+            // does not have.
             .arg(
                 "state,isDraft,mergedAt,title,reviewDecision,statusCheckRollup,headRefOid,\
-             mergeStateStatus",
+             mergeStateStatus,additions,deletions,changedFiles",
             );
     } else {
         command
@@ -635,6 +661,13 @@ fn pr_status(json: &Value) -> LinkStatus {
         .map(str::trim)
         .filter(|head| !head.is_empty())
         .map(str::to_owned);
+    // The diff size is DATA, not another line: `detail`/`state_line` stay what
+    // they were, and the popover draws `+N / −M · K 个文件` from these three.
+    // `0` is a real answer here (`as_u64`), a missing field is not.
+    let count = |name: &str| json.get(name).and_then(Value::as_u64);
+    status.additions = count("additions");
+    status.deletions = count("deletions");
+    status.changed_files = count("changedFiles");
     // The failing names are the popover's `检查失败 …` row AND the watcher's
     // baseline half: one list, so the chip cannot name a check the watcher
     // would not report.
@@ -1701,6 +1734,56 @@ mod tests {
         assert_eq!(checks(Some(&only_green)).unwrap().label(), "checks 1✓");
     }
 
+    /// The popover's diff row is DATA beside the one line, never part of it:
+    /// a PR document that answered `additions`/`deletions`/`changedFiles`
+    /// carries the three numbers (a real `0` included), a document that did
+    /// not answer leaves them `None` (no row, never `+0 / −0`), and an issue
+    /// — whose field list does not even request them — never sets them.
+    #[test]
+    fn the_diff_size_is_data_the_state_line_never_prints() {
+        let green = || pr_fixture("OPEN", false, None, None, Some("CLEAN"), green_checks());
+        let line = "READY · merge clean · checks 3✓ · head 255e5c0";
+        let plain = pr_status(&green());
+        assert_eq!(
+            (plain.additions, plain.deletions, plain.changed_files),
+            (None, None, None),
+            "a document without the fields claims nothing"
+        );
+        assert_eq!(plain.state_line, line);
+
+        let mut sized = green();
+        sized["additions"] = json!(1234);
+        sized["deletions"] = json!(567);
+        sized["changedFiles"] = json!(12);
+        let pr = pr_status(&sized);
+        assert_eq!(
+            (pr.additions, pr.deletions, pr.changed_files),
+            (Some(1234), Some(567), Some(12))
+        );
+        // The one line is the same with and without the diff: the row is
+        // separate data, not a fifth dimension of `detail`.
+        assert_eq!(pr.state_line, plain.state_line);
+        assert_eq!(pr.detail, plain.detail);
+        // `0` is an answer, not an absence: a tiny PR (a README line) still
+        // prints a row, and only an unanswered field stays `None`.
+        let mut tiny = green();
+        tiny["additions"] = json!(1);
+        tiny["deletions"] = json!(0);
+        tiny["changedFiles"] = json!(1);
+        let tiny = pr_status(&tiny);
+        assert_eq!(tiny.deletions, Some(0));
+        assert_eq!(tiny.additions, Some(1));
+        assert_eq!(tiny.changed_files, Some(1));
+
+        // An issue is never asked for them — `gh issue view` has no such
+        // fields — so its status leaves all three unset.
+        let issue = issue_status(&json!({"state": "OPEN", "title": "Crash on start"}));
+        assert_eq!(
+            (issue.additions, issue.deletions, issue.changed_files),
+            (None, None, None)
+        );
+    }
+
     /// A `needs` line must say WHAT is needed: the owner's chip was red while
     /// the line read `merge dirty` — GitHub jargon that never named the
     /// blocker, and one word shared by three different blockers. The reasons
@@ -2087,6 +2170,56 @@ mod tests {
         assert_eq!(gh_status_with(&refused, &target).await.state, UNKNOWN);
         let noisy = script("gh-noisy", "echo 'not json'");
         assert_eq!(gh_status_with(&noisy, &target).await.state, UNKNOWN);
+    }
+
+    /// What `gh` is actually asked: the PR field list carries the diff size
+    /// (the popover's `+N / −M` row), and the ISSUE field list does not — `gh`
+    /// rejects a `--json` field the object does not have, so an issue can
+    /// never be asked for `additions`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pr_is_asked_for_its_diff_size_and_an_issue_is_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("args.log");
+        let path = dir.path().join("gh");
+        let body = format!(
+            "echo \"$@\" >> '{log}'\n\
+             case \"$1\" in\n\
+               pr) cat <<'EOF'\n{pr}\nEOF\n    ;;\n\
+               issue) cat <<'EOF'\n{issue}\nEOF\n    ;;\n\
+               *) echo 'not json' ;;\n\
+             esac",
+            log = log.display(),
+            pr = pr_fixture("OPEN", false, None, None, Some("CLEAN"), green_checks()),
+            issue = json!({"state": "OPEN", "title": "Crash on start"}),
+        );
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program = path.display().to_string();
+        let pr = target_of("pr", "https://github.com/acme/widget/pull/27");
+        assert_eq!(gh_status_with(&program, &pr).await.state, READY);
+        let issue = target_of("issue", "https://github.com/acme/widget/issues/22");
+        assert_eq!(gh_status_with(&program, &issue).await.state, OPEN);
+
+        let args = std::fs::read_to_string(&log).unwrap();
+        let line = |what: &str| {
+            args.lines()
+                .find(|line| line.starts_with(&format!("{what} ")))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let asked_pr = line("pr");
+        assert!(
+            asked_pr.contains("additions,deletions,changedFiles"),
+            "{asked_pr}"
+        );
+        let asked_issue = line("issue");
+        assert!(asked_issue.contains("state,title"), "{asked_issue}");
+        assert!(
+            !asked_issue.contains("additions"),
+            "an issue has no diff size to ask about: {asked_issue}"
+        );
     }
 
     /// A `gh` fixture whose `$1` says which call this is: `pr`/`issue` (the
