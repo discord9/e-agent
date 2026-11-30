@@ -23,6 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(any(feature = "greptime", feature = "sqlite"))]
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "sqlite")]
 use tokio::sync::Mutex;
 
@@ -49,6 +50,39 @@ pub struct ListMetaDiagnostics {
     pub sidecars_seen: usize,
     pub sidecars_opened: usize,
     pub filesystem_parse_ms: u128,
+    /// Whether the caller answered this listing from its own short-TTL
+    /// cache (`"hit"`) or read the backend in THIS request (`"miss"`).
+    /// Backends leave it empty; the server's list cache fills it in so a
+    /// slow-request warning can tell "the backend took that long" from
+    /// "this answer was cached".
+    pub cache: &'static str,
+}
+
+/// Current process metadata write epoch: every completed metadata mutation
+/// through a [`SessionStore`] in this process bumps it once. The server's
+/// `GET /api/sessions` result cache stores the epoch it read at the start of
+/// a read and treats any newer epoch as a miss, so a write made HERE is
+/// visible on the very next poll instead of after the TTL. Other processes
+/// sharing the database are not visible to this counter (the TTL bounds
+/// their staleness).
+static META_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// The current process metadata epoch (see [`META_EPOCH`]).
+pub fn meta_epoch() -> u64 {
+    META_EPOCH.load(Ordering::Acquire)
+}
+
+fn bump_meta_epoch() {
+    META_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+/// A completed write invalidates every cached metadata listing; a failed
+/// write changed nothing and must not.
+fn counted_write<T>(result: Result<T>) -> Result<T> {
+    if result.is_ok() {
+        bump_meta_epoch();
+    }
+    result
 }
 
 /// Sentinel session id for a workspace-scoped metadata store: only the
@@ -3536,6 +3570,8 @@ impl SessionStore {
             SessionStore::Jsonl => {
                 if let Err(error) = jsonl_touch_meta(root, session) {
                     tracing::warn!("e-agent: cannot touch session metadata: {error:#}");
+                } else {
+                    bump_meta_epoch();
                 }
             }
             #[cfg(feature = "greptime")]
@@ -3549,6 +3585,8 @@ impl SessionStore {
                         handle.spawn(async move {
                             if let Err(error) = greptime.touch_meta().await {
                                 tracing::warn!("e-agent: cannot touch session metadata: {error:#}");
+                            } else {
+                                bump_meta_epoch();
                             }
                         });
                     }
@@ -3568,6 +3606,8 @@ impl SessionStore {
                         handle.spawn(async move {
                             if let Err(error) = sqlite.lock().await.touch_meta().await {
                                 tracing::warn!("e-agent: cannot touch session metadata: {error:#}");
+                            } else {
+                                bump_meta_epoch();
                             }
                         });
                     }
@@ -3601,7 +3641,7 @@ impl SessionStore {
         parent_task_id: Option<i64>,
         title: Option<&str>,
     ) -> Result<()> {
-        match self {
+        counted_write(match self {
             SessionStore::Jsonl => jsonl_create_meta(
                 root,
                 session,
@@ -3644,7 +3684,7 @@ impl SessionStore {
                 )
                 .await
                 .map_err(anyhow::Error::msg),
-        }
+        })
     }
 
     /// Whether one session has a metadata row. This is a query, not an
@@ -3788,7 +3828,7 @@ impl SessionStore {
     /// The transcript is untouched, so resume still works.
     #[allow(unused_variables)]
     pub async fn delete_meta(&self, root: &Path, session: &str) -> Result<()> {
-        match self {
+        counted_write(match self {
             SessionStore::Jsonl => jsonl_delete_meta(root, session),
             #[cfg(feature = "greptime")]
             SessionStore::Greptime {
@@ -3805,7 +3845,7 @@ impl SessionStore {
                 .delete_meta(session)
                 .await
                 .map_err(anyhow::Error::msg),
-        }
+        })
     }
 
     /// Rename a session in the sessions metadata table (Greptime/SQLite)
@@ -3815,7 +3855,7 @@ impl SessionStore {
     /// metadata row is a no-op `Ok`, mirroring `touch_meta`.
     #[allow(unused_variables)]
     pub async fn set_title(&self, root: &Path, session: &str, title: Option<&str>) -> Result<()> {
-        match self {
+        counted_write(match self {
             SessionStore::Jsonl => {
                 jsonl_update_meta(root, session, |meta| meta.title = title.map(str::to_owned))
             }
@@ -3834,7 +3874,7 @@ impl SessionStore {
                 .set_title(session, title)
                 .await
                 .map_err(anyhow::Error::msg),
-        }
+        })
     }
 
     /// Pin or unpin a session in the sessions metadata table
@@ -3844,7 +3884,7 @@ impl SessionStore {
     /// mirroring `set_title`.
     #[allow(unused_variables)]
     pub async fn set_pinned(&self, root: &Path, session: &str, pinned: bool) -> Result<()> {
-        match self {
+        counted_write(match self {
             SessionStore::Jsonl => {
                 jsonl_update_meta(root, session, |meta| meta.pinned = Some(pinned))
             }
@@ -3863,7 +3903,7 @@ impl SessionStore {
                 .set_pinned(session, pinned)
                 .await
                 .map_err(anyhow::Error::msg),
-        }
+        })
     }
 
     /// Archive or restore a session in the sessions metadata table
@@ -3873,7 +3913,7 @@ impl SessionStore {
     /// mirroring `set_pinned`.
     #[allow(unused_variables)]
     pub async fn set_archived(&self, root: &Path, session: &str, archived: bool) -> Result<()> {
-        match self {
+        counted_write(match self {
             SessionStore::Jsonl => {
                 jsonl_update_meta(root, session, |meta| meta.archived = Some(archived))
             }
@@ -3892,7 +3932,7 @@ impl SessionStore {
                 .set_archived(session, archived)
                 .await
                 .map_err(anyhow::Error::msg),
-        }
+        })
     }
 
     /// The ACP session id this e-agent session last used, or `None` when it
@@ -3936,7 +3976,7 @@ impl SessionStore {
         session: &str,
         acp_session_id: Option<&str>,
     ) -> Result<()> {
-        match self {
+        counted_write(match self {
             SessionStore::Jsonl => jsonl_update_meta(root, session, |meta| {
                 meta.acp_session_id = acp_session_id.map(str::to_owned)
             }),
@@ -3959,7 +3999,7 @@ impl SessionStore {
                 .set_acp_session_id(session, acp_session_id)
                 .await
                 .map_err(anyhow::Error::msg),
-        }
+        })
     }
 
     /// One-time bootstrap migration: create metadata rows for sessions
@@ -3970,7 +4010,7 @@ impl SessionStore {
     /// on table emptiness (M1). JSONL: writes first-line snapshots for
     /// transcripts that have no `.meta.jsonl` sidecar.
     pub async fn backfill_sessions(&self, root: &Path) -> Result<()> {
-        match self {
+        counted_write(match self {
             SessionStore::Jsonl => jsonl_backfill_sessions(root),
             #[cfg(feature = "greptime")]
             SessionStore::Greptime { session, .. } => session.backfill_sessions().await,
@@ -3981,7 +4021,7 @@ impl SessionStore {
                 .backfill_sessions()
                 .await
                 .map_err(anyhow::Error::msg),
-        }
+        })
     }
 
     /// Make the durable task rows equal exactly `tasks` (the caller's live

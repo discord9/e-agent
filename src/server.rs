@@ -44,6 +44,8 @@
 //! `Authorization: Bearer <token>` or `?token=<token>`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -64,6 +66,7 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::agent::{AgentEvent, CancellationSource, Message, Model, SessionEntry, preview};
+use crate::config::SessionBackend;
 use crate::delegate::Sessions;
 use crate::runner::{
     IdlePolicy, PromptSubmission, SessionHandle, SessionStatus, SessionTask, UserInputRequest,
@@ -961,6 +964,211 @@ struct ListSessionsTiming {
     list_meta_diagnostics: Option<ListMetaDiagnostics>,
 }
 
+/// How long one historical metadata listing may be reused. The sidebar polls
+/// every 2 s; every metadata write made by THIS process bumps
+/// [`crate::session_store::meta_epoch`] and is visible on the very next poll,
+/// so the TTL only bounds cross-process staleness (and the steady-state cost
+/// of a write-free workspace).
+const LIST_META_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Upper bound on cached listings. A client cycling through workspaces (or
+/// between the filtered and unfiltered sidebar shapes) must not grow this
+/// per-process cache without bound; eight entries is far more than one
+/// browser polls. The oldest insertion is evicted first.
+const LIST_META_CACHE_CAP: usize = 8;
+
+const LIST_META_CACHE_HIT: &str = "hit";
+const LIST_META_CACHE_MISS: &str = "miss";
+
+/// Identity of one cached historical listing: the backend/workspace it was
+/// read from, whether the sidebar filter was pushed into the query, and —
+/// when it was — a hash of the SORTED live-id set. The filter's answer
+/// depends on the ids' content, so neither their count nor their pointer
+/// identity may key this cache.
+#[derive(Clone, Debug, PartialEq)]
+struct ListMetaCacheKey {
+    backend: SessionBackend,
+    root: PathBuf,
+    sidebar_filtered: bool,
+    live_ids_hash: u64,
+}
+
+struct CachedListMeta {
+    key: ListMetaCacheKey,
+    stored_at: std::time::Instant,
+    /// When the request that produced this entry STARTED its backend read. A
+    /// slower older read must not replace a newer entry with the same key.
+    fetch_start: std::time::Instant,
+    /// [`crate::session_store::meta_epoch`] read BEFORE the backend fetch; a
+    /// newer epoch means this process wrote metadata after that read, so the
+    /// entry may predate the write and must not be served.
+    epoch: u64,
+    rows: Vec<crate::session_store::SessionMeta>,
+    diagnostics: ListMetaDiagnostics,
+}
+
+/// Short-TTL cache of the historical metadata list
+/// (`list_meta_with_diagnostics`). It caches ONLY the backend listing, never
+/// the merged response: live registry rows (status/busy/last_active) change
+/// on every poll and are merged fresh.
+#[derive(Default)]
+struct ListMetaCache {
+    entries: Mutex<Vec<CachedListMeta>>,
+}
+
+impl ListMetaCache {
+    fn get(
+        &self,
+        key: &ListMetaCacheKey,
+        now: std::time::Instant,
+        epoch: u64,
+    ) -> Option<(Vec<crate::session_store::SessionMeta>, ListMetaDiagnostics)> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let index = entries.iter().position(|entry| entry.key == *key)?;
+        let entry = &entries[index];
+        if entry.epoch != epoch
+            || now.saturating_duration_since(entry.stored_at) >= LIST_META_CACHE_TTL
+        {
+            // Stale by time or by a write that happened after the read: it
+            // can never become fresh again, so drop it instead of keeping it
+            // for the life of the process.
+            entries.remove(index);
+            return None;
+        }
+        // LRU: a hit makes this the most recently used entry, so cycling more
+        // keys than the cap cannot evict the one being polled.
+        let entry = entries.remove(index);
+        let mut diagnostics = entry.diagnostics;
+        diagnostics.cache = LIST_META_CACHE_HIT;
+        // The cached answer did not spend this request's time in the backend;
+        // replaying the miss's timings would mislead the slow-request log.
+        diagnostics.facade_lock_wait_ms = 0;
+        diagnostics.backend_operation_ms = 0;
+        diagnostics.query_ms = 0;
+        diagnostics.row_decode_ms = 0;
+        diagnostics.connection_lock_wait_ms = 0;
+        diagnostics.query_iteration_ms = 0;
+        diagnostics.filesystem_parse_ms = 0;
+        diagnostics.sidecars_seen = 0;
+        diagnostics.sidecars_opened = 0;
+        let rows = entry.rows.clone();
+        entries.push(entry);
+        Some((rows, diagnostics))
+    }
+
+    fn put(
+        &self,
+        key: ListMetaCacheKey,
+        now: std::time::Instant,
+        fetch_start: std::time::Instant,
+        epoch: u64,
+        rows: Vec<crate::session_store::SessionMeta>,
+        diagnostics: ListMetaDiagnostics,
+    ) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(index) = entries.iter().position(|entry| entry.key == key) {
+            let existing = &entries[index];
+            // Two concurrent misses: an entry from an older read (older epoch,
+            // or same epoch and an earlier fetch start) must never replace the
+            // newer one that already landed.
+            if existing.epoch > epoch
+                || (existing.epoch == epoch && existing.fetch_start > fetch_start)
+            {
+                return;
+            }
+            entries.remove(index);
+        }
+        if entries.len() >= LIST_META_CACHE_CAP {
+            entries.remove(0);
+        }
+        entries.push(CachedListMeta {
+            key,
+            stored_at: now,
+            fetch_start,
+            epoch,
+            rows,
+            diagnostics,
+        });
+    }
+}
+
+fn list_meta_cache() -> &'static ListMetaCache {
+    static CACHE: std::sync::OnceLock<ListMetaCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(ListMetaCache::default)
+}
+
+/// Content hash of the sidebar's live-id set: sorted, so `HashSet` iteration
+/// order and pointer identity never leak into the cache key, and covering
+/// every id, so two sets of the same size never collide.
+fn live_ids_hash(live: &HashSet<String>) -> u64 {
+    let mut ids: Vec<&str> = live.iter().map(String::as_str).collect();
+    ids.sort_unstable();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for id in ids {
+        id.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// [`ListMetaCache`] lookup plus the backend read on a miss. `now` and
+/// `epoch` are injected so tests can drive the TTL and invalidation without
+/// sleeping or racing the process-wide writer counter; `fetch` is the
+/// backend seam (tests count how often it runs). Errors are never cached: a
+/// degraded/errored read is retried by the next request.
+async fn list_meta_cached<F, Fut>(
+    cache: &ListMetaCache,
+    key: &ListMetaCacheKey,
+    now: std::time::Instant,
+    epoch: u64,
+    fetch: F,
+) -> anyhow::Result<(Vec<crate::session_store::SessionMeta>, ListMetaDiagnostics)>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<
+        Output = anyhow::Result<(Vec<crate::session_store::SessionMeta>, ListMetaDiagnostics)>,
+    >,
+{
+    if let Some(hit) = cache.get(key, now, epoch) {
+        return Ok(hit);
+    }
+    let fetch_start = now;
+    let (rows, mut diagnostics) = fetch().await?;
+    diagnostics.cache = LIST_META_CACHE_MISS;
+    cache.put(
+        key.clone(),
+        now,
+        fetch_start,
+        epoch,
+        rows.clone(),
+        diagnostics,
+    );
+    Ok((rows, diagnostics))
+}
+
+// Test-only tripwire: counts backend list reads on the CURRENT test thread,
+// so the cache-hit test can prove a repeated poll never reaches the backend.
+// Thread-local so parallel tests never see each other's reads.
+#[cfg(test)]
+thread_local! {
+    static LIST_META_BACKEND_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_list_meta_backend_call() {
+    LIST_META_BACKEND_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(test)]
+fn take_list_meta_backend_calls() -> usize {
+    LIST_META_BACKEND_CALLS.with(std::cell::Cell::take)
+}
+
 /// Whether the request should emit a structured warning. Pure so the
 /// threshold/degraded predicate is unit-testable.
 const LIST_SESSIONS_OVERSIZED_BYTES: u128 = 131_072;
@@ -1241,31 +1449,46 @@ async fn list_sessions(
     };
     let phase_start = std::time::Instant::now();
     // Historical sessions from the metadata table (Greptime/SQLite audit
-    // table; JSONL `.meta.jsonl` sidecars).
-    let historical_result = {
-        #[cfg(feature = "greptime")]
-        if let Some(store) = request_read_store.as_ref() {
-            store.list_meta_with_diagnostics(root, sidebar_filter).await
-        } else if request_read_failed {
-            Err(anyhow!(
-                "ephemeral Greptime sessions read connection unavailable"
-            ))
-        } else {
-            async {
-                let store = meta_store(&state).await?;
-                store.list_meta_with_diagnostics(root, sidebar_filter).await
-            }
-            .await
-        }
-        #[cfg(not(feature = "greptime"))]
-        {
-            async {
-                let store = meta_store(&state).await?;
-                store.list_meta_with_diagnostics(root, sidebar_filter).await
-            }
-            .await
-        }
+    // table; JSONL `.meta.jsonl` sidecars). The short-TTL cache key covers
+    // the backend/workspace, whether the sidebar filter is pushed down, and
+    // the filter's live-id content; any metadata write made by this process
+    // bumps the epoch and forces a re-read on the very next poll.
+    let cache_key = ListMetaCacheKey {
+        backend: state.factory.backend().clone(),
+        root: root.to_path_buf(),
+        sidebar_filtered: sidebar_filter.is_some(),
+        live_ids_hash: sidebar_filter.map(live_ids_hash).unwrap_or(0),
     };
+    let read_epoch = crate::session_store::meta_epoch();
+    let historical_result = list_meta_cached(
+        list_meta_cache(),
+        &cache_key,
+        phase_start,
+        read_epoch,
+        || async {
+            #[cfg(test)]
+            count_list_meta_backend_call();
+            #[cfg(feature = "greptime")]
+            {
+                if let Some(store) = request_read_store.as_ref() {
+                    store.list_meta_with_diagnostics(root, sidebar_filter).await
+                } else if request_read_failed {
+                    Err(anyhow!(
+                        "ephemeral Greptime sessions read connection unavailable"
+                    ))
+                } else {
+                    let store = meta_store(&state).await?;
+                    store.list_meta_with_diagnostics(root, sidebar_filter).await
+                }
+            }
+            #[cfg(not(feature = "greptime"))]
+            {
+                let store = meta_store(&state).await?;
+                store.list_meta_with_diagnostics(root, sidebar_filter).await
+            }
+        },
+    )
+    .await;
     let historical = match historical_result {
         Ok((list, diagnostics)) => {
             timing.list_meta_diagnostics = Some(diagnostics);
@@ -1506,6 +1729,7 @@ fn list_sessions_slow_event(
         sidecars_seen = diagnostics.map(|d| d.sidecars_seen),
         sidecars_opened = diagnostics.map(|d| d.sidecars_opened),
         logical_rows = diagnostics.map(|d| d.logical_rows),
+        cache = diagnostics.map(|d| d.cache),
         "GET /api/sessions completed slowly or in degraded mode"
     );
 }
@@ -13627,6 +13851,574 @@ model = "deepseek-chat"
         assert_eq!(
             view,
             serde_json::json!({ "state": "rate-limited", "until": 1_800_000_000 })
+        );
+    }
+
+    // ---- GET /api/sessions historical-list cache ----
+
+    /// One historical metadata row for the cache tests.
+    fn history_meta(id: &str) -> crate::session_store::SessionMeta {
+        crate::session_store::SessionMeta {
+            session_id: id.to_owned(),
+            created_at: chrono::DateTime::from_timestamp(1_700_000_000, 0)
+                .unwrap()
+                .naive_utc(),
+            last_active_at: chrono::DateTime::from_timestamp(1_700_000_100, 0)
+                .unwrap()
+                .naive_utc(),
+            model: Some("test-model".to_owned()),
+            role: None,
+            entry_count: 1,
+            parent_session_id: None,
+            parent_task_id: None,
+            title: None,
+            pinned: None,
+            archived: None,
+            acp_session_id: None,
+            writer: None,
+            label: None,
+        }
+    }
+
+    fn test_cache_key(root: &str, filtered: bool, live_hash: u64) -> ListMetaCacheKey {
+        ListMetaCacheKey {
+            backend: SessionBackend::Jsonl,
+            root: PathBuf::from(root),
+            sidebar_filtered: filtered,
+            live_ids_hash: live_hash,
+        }
+    }
+
+    /// One authed `GET /api/sessions` on a fresh router clone.
+    async fn get_sessions(app: &Router, uri: &str) -> Vec<u8> {
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    fn listed_ids(body: &[u8]) -> Vec<String> {
+        let mut rows: Vec<SessionMeta> = serde_json::from_slice(body).unwrap();
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        rows.into_iter().map(|row| row.id).collect()
+    }
+
+    #[tokio::test]
+    async fn list_meta_cache_hits_inside_the_ttl_and_refetches_after() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = ListMetaCache::default();
+        let key = test_cache_key("/ws", false, 0);
+        let base = std::time::Instant::now();
+        let calls = AtomicUsize::new(0);
+        let fetch = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok((vec![history_meta("cached")], ListMetaDiagnostics::default())) }
+        };
+
+        let (first, first_diagnostics) = list_meta_cached(&cache, &key, base, 9, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(first_diagnostics.cache, LIST_META_CACHE_MISS);
+        let (second, second_diagnostics) = list_meta_cached(
+            &cache,
+            &key,
+            base + LIST_META_CACHE_TTL - std::time::Duration::from_millis(1),
+            9,
+            &fetch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second_diagnostics.cache, LIST_META_CACHE_HIT);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "two identical reads inside the TTL are one backend query"
+        );
+        assert_eq!(second[0].session_id, first[0].session_id);
+
+        let (_, third_diagnostics) =
+            list_meta_cached(&cache, &key, base + LIST_META_CACHE_TTL, 9, &fetch)
+                .await
+                .unwrap();
+        assert_eq!(third_diagnostics.cache, LIST_META_CACHE_MISS);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "at the TTL boundary the backend is read again"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_meta_cache_treats_a_newer_meta_epoch_as_a_miss() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = ListMetaCache::default();
+        let key = test_cache_key("/ws", false, 0);
+        let now = std::time::Instant::now();
+        let calls = AtomicUsize::new(0);
+        let fetch = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok((vec![history_meta("row")], ListMetaDiagnostics::default())) }
+        };
+        list_meta_cached(&cache, &key, now, 4, &fetch)
+            .await
+            .unwrap();
+        let (_, diagnostics) = list_meta_cached(&cache, &key, now, 5, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(diagnostics.cache, LIST_META_CACHE_MISS);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "a metadata write between two reads invalidates the entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_meta_cache_separates_same_size_live_id_sets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = ListMetaCache::default();
+        let now = std::time::Instant::now();
+        let calls = AtomicUsize::new(0);
+        let fetch = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok((vec![history_meta("row")], ListMetaDiagnostics::default())) }
+        };
+        let a: HashSet<String> = ["alpha", "beta"]
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        let b: HashSet<String> = ["alpha", "gamma"]
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        assert_eq!(a.len(), b.len());
+        let key_a = test_cache_key("/ws", true, live_ids_hash(&a));
+        let key_b = test_cache_key("/ws", true, live_ids_hash(&b));
+        assert_ne!(
+            key_a, key_b,
+            "same-size live-id sets with different content are different keys"
+        );
+        list_meta_cached(&cache, &key_a, now, 0, &fetch)
+            .await
+            .unwrap();
+        list_meta_cached(&cache, &key_b, now, 0, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "a different sidebar filter is a different cache entry"
+        );
+    }
+
+    #[test]
+    fn live_ids_hash_is_content_addressed_and_order_independent() {
+        let a: HashSet<String> = ["alpha", "beta"]
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        let rebuilt: HashSet<String> = ["beta", "alpha"]
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        assert_eq!(
+            live_ids_hash(&a),
+            live_ids_hash(&rebuilt),
+            "insertion/iteration order must not change the key"
+        );
+        let same_size_different: HashSet<String> = ["alpha", "gamma"]
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        assert_ne!(
+            live_ids_hash(&a),
+            live_ids_hash(&same_size_different),
+            "content, not size, is what the filter answer depends on"
+        );
+    }
+
+    #[test]
+    fn list_meta_cache_keeps_the_entry_from_the_newer_read() {
+        let cache = ListMetaCache::default();
+        let key = test_cache_key("/ws", false, 0);
+        let t0 = std::time::Instant::now();
+        let t1 = t0 + std::time::Duration::from_millis(10);
+        // The newer read (started later) lands first.
+        cache.put(
+            key.clone(),
+            t1,
+            t1,
+            0,
+            vec![history_meta("new")],
+            ListMetaDiagnostics::default(),
+        );
+        // The older read, which started before it, must not replace it.
+        cache.put(
+            key.clone(),
+            t1,
+            t0,
+            0,
+            vec![history_meta("old")],
+            ListMetaDiagnostics::default(),
+        );
+        let (rows, _) = cache.get(&key, t1, 0).expect("still cached");
+        assert_eq!(rows[0].session_id, "new");
+    }
+
+    #[test]
+    fn list_meta_cache_evicts_least_recently_used_not_first_in() {
+        let cache = ListMetaCache::default();
+        let now = std::time::Instant::now();
+        let keys: Vec<_> = (0..LIST_META_CACHE_CAP)
+            .map(|i| test_cache_key("/ws", false, i as u64))
+            .collect();
+        for key in &keys {
+            cache.put(
+                key.clone(),
+                now,
+                now,
+                0,
+                vec![history_meta("row")],
+                ListMetaDiagnostics::default(),
+            );
+        }
+        // Touch the first entry so it becomes the most recently used.
+        assert!(cache.get(&keys[0], now, 0).is_some());
+        // One more key must evict entry #1, not the touched #0.
+        cache.put(
+            test_cache_key("/ws", false, 999),
+            now,
+            now,
+            0,
+            vec![history_meta("row")],
+            ListMetaDiagnostics::default(),
+        );
+        assert!(cache.get(&keys[0], now, 0).is_some(), "touched entry stays");
+        assert!(cache.get(&keys[1], now, 0).is_none(), "coldest entry went");
+    }
+
+    #[tokio::test]
+    async fn list_meta_cache_hit_reports_no_backend_work() {
+        let cache = ListMetaCache::default();
+        let key = test_cache_key("/ws", false, 0);
+        let now = std::time::Instant::now();
+        let fetch = || async {
+            let diagnostics = ListMetaDiagnostics {
+                query_ms: 42,
+                sidecars_seen: 7,
+                ..Default::default()
+            };
+            Ok((vec![history_meta("row")], diagnostics))
+        };
+        let (_, miss) = list_meta_cached(&cache, &key, now, 0, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(miss.query_ms, 42);
+        let (_, hit) = list_meta_cached(&cache, &key, now, 0, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(hit.cache, LIST_META_CACHE_HIT);
+        assert_eq!(hit.query_ms, 0, "a hit spent no backend time");
+        assert_eq!(hit.sidecars_seen, 0, "a hit opened no sidecars");
+    }
+
+    #[tokio::test]
+    async fn list_meta_cache_never_caches_a_failed_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = ListMetaCache::default();
+        let key = test_cache_key("/ws", false, 0);
+        let now = std::time::Instant::now();
+        let attempts = AtomicUsize::new(0);
+        let fetch = || {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    Err(anyhow!("backend read failed"))
+                } else {
+                    Ok((
+                        vec![history_meta("recovered")],
+                        ListMetaDiagnostics::default(),
+                    ))
+                }
+            }
+        };
+        let failed = list_meta_cached(&cache, &key, now, 0, &fetch).await;
+        assert!(failed.is_err(), "the failure reaches the caller");
+        let (rows, diagnostics) = list_meta_cached(&cache, &key, now, 0, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(diagnostics.cache, LIST_META_CACHE_MISS);
+        assert_eq!(rows[0].session_id, "recovered");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "an errored read is retried, never served as a cached empty list"
+        );
+    }
+
+    #[test]
+    fn list_meta_cache_evicts_the_oldest_entry_at_the_cap() {
+        let cache = ListMetaCache::default();
+        let now = std::time::Instant::now();
+        for i in 0..=LIST_META_CACHE_CAP {
+            cache.put(
+                test_cache_key("/ws", false, i as u64),
+                now,
+                now,
+                0,
+                vec![history_meta(&format!("row-{i}"))],
+                ListMetaDiagnostics::default(),
+            );
+        }
+        assert_eq!(cache.entries.lock().unwrap().len(), LIST_META_CACHE_CAP);
+        assert!(
+            cache
+                .get(&test_cache_key("/ws", false, 0), now, 0)
+                .is_none(),
+            "the oldest insertion is evicted"
+        );
+        assert!(
+            cache
+                .get(
+                    &test_cache_key("/ws", false, LIST_META_CACHE_CAP as u64),
+                    now,
+                    0
+                )
+                .is_some(),
+            "the newest insertion stays"
+        );
+    }
+
+    /// Two identical polls inside the TTL: one backend read, same bytes.
+    #[tokio::test]
+    async fn list_sessions_repeated_poll_is_one_backend_read_and_identical_rows() {
+        for attempt in 0..8 {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().to_path_buf();
+            let store = SessionStore::Jsonl;
+            for id in ["poll-a", "poll-b"] {
+                store
+                    .create_meta(&root, id, Some("test-model"), None, None, None, None)
+                    .await
+                    .unwrap();
+            }
+            let app = router(rooted_state(
+                crate::session_factory::SessionFactory::test_factory(root),
+            ));
+            let _ = take_list_meta_backend_calls();
+            let epoch = crate::session_store::meta_epoch();
+            let first = get_sessions(&app, "/api/sessions").await;
+            let calls_after_first = take_list_meta_backend_calls();
+            let second = get_sessions(&app, "/api/sessions").await;
+            let calls_after_second = take_list_meta_backend_calls();
+            if crate::session_store::meta_epoch() != epoch {
+                // Another test wrote metadata between the polls; that write
+                // invalidates the process-wide cache BY DESIGN, so this pair
+                // is not a clean observation. Retry with a fresh workspace.
+                assert!(attempt < 7, "parallel writes invalidated every attempt");
+                continue;
+            }
+            assert_eq!(calls_after_first, 1, "the cold poll reads the backend once");
+            assert_eq!(
+                calls_after_second, 0,
+                "a poll inside the TTL must not reach the backend"
+            );
+            assert_eq!(first, second, "the cached answer is byte-identical");
+            assert_eq!(listed_ids(&first), ["poll-a", "poll-b"]);
+            return;
+        }
+    }
+
+    /// A metadata write from THIS process is visible on the very next poll.
+    #[tokio::test]
+    async fn list_sessions_cache_is_invalidated_by_this_processes_metadata_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let store = SessionStore::Jsonl;
+        store
+            .create_meta(
+                &root,
+                "existing",
+                Some("test-model"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let app = router(rooted_state(
+            crate::session_factory::SessionFactory::test_factory(root.clone()),
+        ));
+        let first = get_sessions(&app, "/api/sessions").await;
+        assert_eq!(listed_ids(&first), ["existing"]);
+
+        let epoch_before_create = crate::session_store::meta_epoch();
+        store
+            .create_meta(&root, "added", Some("test-model"), None, None, None, None)
+            .await
+            .unwrap();
+        assert!(
+            crate::session_store::meta_epoch() > epoch_before_create,
+            "create_meta bumps the process metadata epoch"
+        );
+        let epoch_before_title = crate::session_store::meta_epoch();
+        store
+            .set_title(&root, "existing", Some("renamed"))
+            .await
+            .unwrap();
+        assert!(
+            crate::session_store::meta_epoch() > epoch_before_title,
+            "set_title bumps the process metadata epoch"
+        );
+
+        let second = get_sessions(&app, "/api/sessions").await;
+        assert_eq!(
+            listed_ids(&second),
+            ["added", "existing"],
+            "the next poll after a create sees the new row"
+        );
+        let rows: Vec<SessionMeta> = serde_json::from_slice(&second).unwrap();
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.id == "existing")
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("renamed"),
+            "the next poll after a rename sees the title"
+        );
+
+        store.set_pinned(&root, "added", true).await.unwrap();
+        store.set_archived(&root, "added", true).await.unwrap();
+        let third = get_sessions(&app, "/api/sessions").await;
+        let rows: Vec<SessionMeta> = serde_json::from_slice(&third).unwrap();
+        let added = rows.iter().find(|row| row.id == "added").unwrap();
+        assert_eq!(added.pinned, Some(true));
+        assert_eq!(added.archived, Some(true), "pin/archive writes invalidate");
+
+        store.delete_meta(&root, "added").await.unwrap();
+        let fourth = get_sessions(&app, "/api/sessions").await;
+        assert_eq!(
+            listed_ids(&fourth),
+            ["existing"],
+            "delete_meta invalidates the cache too"
+        );
+    }
+
+    /// A degraded read is retried, never cached as an empty list.
+    #[tokio::test]
+    async fn list_sessions_does_not_cache_a_failed_metadata_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let store = SessionStore::Jsonl;
+        store
+            .create_meta(&root, "good", Some("test-model"), None, None, None, None)
+            .await
+            .unwrap();
+        // The derived session id ("bad.name") is not a valid name, so the
+        // sidecar listing read fails and the request degrades to no
+        // historical rows.
+        let bad = root
+            .join(".e-agent")
+            .join("sessions")
+            .join("bad.name.meta.jsonl");
+        std::fs::write(&bad, "{}\n").unwrap();
+        let app = router(rooted_state(
+            crate::session_factory::SessionFactory::test_factory(root),
+        ));
+        let degraded = get_sessions(&app, "/api/sessions").await;
+        assert_eq!(
+            listed_ids(&degraded),
+            Vec::<String>::new(),
+            "the failed read degrades this request to an empty historical list"
+        );
+        std::fs::remove_file(&bad).unwrap();
+        let recovered = get_sessions(&app, "/api/sessions").await;
+        assert_eq!(
+            listed_ids(&recovered),
+            ["good"],
+            "the next request retries the backend and sees the rows"
+        );
+    }
+
+    /// A different live-id set (same size) is a different cache entry.
+    #[tokio::test]
+    async fn list_sessions_cache_separates_different_live_id_sets() {
+        use crate::delegate::SessionEntry;
+        use crate::runner::SessionStatus as Status;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let store = SessionStore::Jsonl;
+        store
+            .create_meta(&root, "parent", Some("test-model"), None, None, None, None)
+            .await
+            .unwrap();
+        for child in ["child-a", "child-b"] {
+            store
+                .create_meta(
+                    &root,
+                    child,
+                    Some("test-model"),
+                    None,
+                    Some("parent"),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let state = rooted_state(crate::session_factory::SessionFactory::test_factory(root));
+        let app = router(state.clone());
+        let (parent_handle, _parent_emitter, _parent_commands) =
+            crate::runner::session_test_channel();
+        let parent = live_session_with_handle(parent_handle);
+        let child_entry = |session_id: &str| {
+            let (handle, emitter, _commands) = crate::runner::session_test_channel();
+            emitter.set_status(Status::Idle);
+            Arc::new(SessionEntry {
+                handle,
+                model: "sub-model".into(),
+                role: None,
+                cwd: "/tmp".into(),
+                session_id: session_id.to_owned(),
+                context_window: None,
+                store: SessionStore::Jsonl,
+                local_permit: None,
+            })
+        };
+        state.registry.insert("parent".to_owned(), parent.clone());
+        parent.sessions.insert(1, child_entry("child-a"));
+
+        let first = get_sessions(&app, "/api/sessions?exclude=archived_children").await;
+        assert_eq!(listed_ids(&first), ["child-a", "parent"]);
+
+        parent.sessions.remove(1);
+        parent.sessions.insert(2, child_entry("child-b"));
+        let second = get_sessions(&app, "/api/sessions?exclude=archived_children").await;
+        assert_eq!(
+            listed_ids(&second),
+            ["child-b", "parent"],
+            "a different live-id set must not reuse the previous cache entry"
         );
     }
 }
