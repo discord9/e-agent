@@ -2375,15 +2375,19 @@ async function submitWaitingAnswer(optionId) {
   if (!waiting || !waiting.valid || !state.sessionId || state.waitingSubmit) return;
   const options = questionOptions(waiting.questions[0]);
   // 严格问题（free_text 为假，例如 ACP 权限请求）只能由选项按钮提交；可自由
-  // 作答的问题两条路都行：点选提交原样的 id，文本框提交 trim 后的文本。
+  // 作答的问题两条路都行：点选提交原样的 id，文本框提交输入的原文。
   const strict = options.length > 0 && !waiting.questions[0].free_text;
   if (strict && typeof optionId !== "string") return;
   const clicked = typeof optionId === "string";
   // 点选必须是本次提供的 id 之一：绝不 trim、也绝不把问题文本当选项 id
   //（" x " 与 "x" 可能是两个不同的选项）。
   if (clicked && !options.some((option) => option.id === optionId)) return;
-  const text = clicked ? optionId : els.promptInput.value.trim();
-  if (!text) return;
+  // 只 trim 用来判断是否空白，提交的是原文：输入 " x " 必须命中 " x " 这个
+  // 选项，不能被改写成 "x"。服务端 resolve_answer 先按原样精确匹配选项 id，
+  // 再在自由文本回退里 trim，所以这里不需要（也不能）替它规范化。
+  const raw = clicked ? optionId : els.promptInput.value;
+  if (!raw.trim()) return;
+  const text = raw;
   const captured = {
     callId: waiting.callId, text, optionId: clicked ? optionId : null, sid: state.sessionId,
     wid: state.workspace.id, epoch: sessionOpenEpoch,

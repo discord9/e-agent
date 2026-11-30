@@ -49,8 +49,9 @@ pub(crate) fn draw<'a, B: ratatui::backend::Backend>(
             attached.input.visual_rows(inner_input_width)
         } else if !state.waiting_options.is_empty() {
             // The selectable list of the pending question needs one row per
-            // option; the free-text box keeps its usual wrapped height.
-            state.waiting_options.len()
+            // option, plus the typed-answer row of a `free_text` question; the
+            // free-text box keeps its usual wrapped height.
+            state.waiting_options.len() + usize::from(state.waiting_free_text)
         } else {
             state.input.visual_rows(inner_input_width)
         };
@@ -546,15 +547,28 @@ pub(crate) fn draw<'a, B: ratatui::backend::Backend>(
         // the input box instead of the (inert) free-text buffer; the highlight
         // decides the scroll row so it can never leave the visible box.
         let show_options = !state.waiting_options.is_empty();
-        let input_scroll = if show_options {
-            state
-                .waiting_selection
-                .saturating_sub(inner_input_height.saturating_sub(1))
-        } else {
-            cursor_row.saturating_sub(inner_input_height.saturating_sub(1))
-        };
+        let input_scroll =
+            if show_options && state.waiting_free_text && !state.waiting_text.is_empty() {
+                // While an answer is being typed, keep ITS row on screen (it is the
+                // last one), so typing is never invisible in a short input box.
+                (state.waiting_options.len() + 1).saturating_sub(inner_input_height)
+            } else if show_options {
+                state
+                    .waiting_selection
+                    .saturating_sub(inner_input_height.saturating_sub(1))
+            } else {
+                cursor_row.saturating_sub(inner_input_height.saturating_sub(1))
+            };
         let input_lines: Vec<Line> = if show_options {
-            waiting_option_lines(&state.waiting_options, state.waiting_selection)
+            waiting_option_lines(
+                &state.waiting_options,
+                state.waiting_selection,
+                // `free_text` questions also show what has been typed, so a
+                // started answer is never invisible.
+                state
+                    .waiting_free_text
+                    .then_some(state.waiting_text.as_str()),
+            )
         } else {
             hard_wrap(&state.input.text, inner_input_width)
                 .into_iter()
@@ -625,11 +639,16 @@ pub(crate) fn draw<'a, B: ratatui::backend::Backend>(
 /// Rows of the pending question's selectable list, drawn inside the existing
 /// input block: `1. label — description`, the highlight on the panel's
 /// selection background (the same vocabulary as the tasks panel rows).
+///
+/// A `Some(text)` additionally draws the typed-answer row of a `free_text`
+/// question under the list (`回答: …`), so typing is never invisible while the
+/// options stay on screen.
 pub(crate) fn waiting_option_lines(
     options: &[crate::runner::UserOption],
     selected: usize,
+    typed: Option<&str>,
 ) -> Vec<Line<'static>> {
-    options
+    let mut lines: Vec<Line<'static>> = options
         .iter()
         .enumerate()
         .map(|(index, option)| {
@@ -651,7 +670,16 @@ pub(crate) fn waiting_option_lines(
             };
             Line::styled(text, style)
         })
-        .collect()
+        .collect();
+    if let Some(text) = typed {
+        lines.push(Line::styled(
+            format!(" 回答: {text}"),
+            Style::default()
+                .fg(SOLARIZED_LIGHT.text)
+                .bg(SOLARIZED_LIGHT.panel),
+        ));
+    }
+    lines
 }
 
 /// Keep wrapping text-only so scroll accounting is unchanged, then add the

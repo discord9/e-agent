@@ -1753,9 +1753,10 @@ async function main(){
       applyStatus(waitingSuggest);
       pin.value = "  就用华南  ";
       await sendPrompt(); await flush();
-      chk("a typed answer posts the text, never an option id",
+      chk("a typed answer posts the raw text, never an option id",
           posts().length === beforeSuggest + 2
-          && posts()[beforeSuggest + 1].body === JSON.stringify({text:"就用华南", call_id:"call-suggest"}),
+          && posts()[beforeSuggest + 1].body
+            === JSON.stringify({text:"  就用华南  ", call_id:"call-suggest"}),
           "posts=" + JSON.stringify(posts().slice(beforeSuggest)));
       applyStatus({status:"Idle"});
 
@@ -1788,9 +1789,10 @@ async function main(){
       pqField(0).value = "  就用华南  ";
       for (const fn of pqSend(0)._listeners.click || []) fn();
       await flush();
-      chk("async free_text card posts the typed answer as trimmed text",
+      chk("async free_text card posts the typed answer as raw text",
           posts().length === beforeAsync + 2
-          && posts()[beforeAsync + 1].body === JSON.stringify({text:"就用华南", call_id:"async-suggest-2"})
+          && posts()[beforeAsync + 1].body
+            === JSON.stringify({text:"  就用华南  ", call_id:"async-suggest-2"})
           && pqCards()[0].classList.contains("submitted")
           && pqCards()[0].querySelector(".pending-question-status").textContent === "已提交",
           "posts=" + JSON.stringify(posts().slice(beforeAsync)));
@@ -1801,6 +1803,49 @@ async function main(){
           && pqCards()[0].querySelectorAll(".pending-question-option").length === 2
           && pqField(0) === null && pqSend(0) === null,
           "input=" + !!pqField(0) + " submit=" + !!pqSend(0));
+
+      // 提交原文（只 trim 判空）：问题可以合法地同时提供 " x " 与 "x" 两个不同的
+      // id，输入 " x " 必须原样命中前者，不能被改写成 "x"（另一张卡片/另一个选项）。
+      const paddedSuggest = {id:"region", prompt:"选一个？", free_text:true,
+        options:[{id:" x ", label:"First"}, {id:"x", label:"Second"}]};
+      applyStatus(asyncFrame("async-padded", paddedSuggest));
+      const beforeAsyncPadded = posts().length;
+      pqField(0).value = " x ";
+      for (const fn of pqSend(0)._listeners.click || []) fn();
+      await flush();
+      chk("async card posts a typed padded id byte-for-byte",
+          posts().length === beforeAsyncPadded + 1
+          && posts()[beforeAsyncPadded].body === JSON.stringify({text:" x ", call_id:"async-padded"}),
+          "posts=" + JSON.stringify(posts().slice(beforeAsyncPadded)));
+      applyStatus(asyncFrame("async-blank", paddedSuggest));
+      pqField(0).value = "   ";
+      for (const fn of pqSend(0)._listeners.click || []) fn();
+      await flush();
+      chk("async card treats a whitespace-only answer as empty",
+          posts().length === beforeAsyncPadded + 1
+          && pqCards()[0].querySelector(".pending-question-status").textContent.includes("请输入回答"),
+          "posts=" + JSON.stringify(posts().slice(beforeAsyncPadded)));
+      applyStatus({status:"Idle"});
+
+      // 阻塞面板同一规则：输入原文提交，空白不算填。
+      const waitingPadded = {status:"WaitingInput", call_id:"call-padded",
+        questions:[{id:"region", prompt:"选一个？", free_text:true, options:[
+          {id:" x ", label:"First"}, {id:"x", label:"Second"}]}]};
+      applyStatus(waitingPadded);
+      const beforePadded = posts().length;
+      pin.value = " x ";
+      await sendPrompt(); await flush();
+      chk("blocking panel posts a typed padded id byte-for-byte",
+          posts().length === beforePadded + 1
+          && posts()[beforePadded].body === JSON.stringify({text:" x ", call_id:"call-padded"}),
+          "posts=" + JSON.stringify(posts().slice(beforePadded)));
+      applyStatus({status:"Busy"});
+      applyStatus(waitingPadded);
+      pin.value = "   ";
+      await sendPrompt(); await flush();
+      chk("blocking panel treats a whitespace-only answer as empty",
+          posts().length === beforePadded + 1,
+          "posts=" + JSON.stringify(posts().slice(beforePadded)));
       applyStatus({status:"Idle"});
 
       sessionsData = [{id:"s1",status:"WaitingInput",entry_count:1,active:true,busy:false}];

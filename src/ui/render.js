@@ -2018,19 +2018,22 @@ function renderPendingQuestions(payload) {
 }
 
 /* 回答一张卡片：POST 现有 /prompt，携带该卡片自己的 call_id。点选选项提交所点
-   选项的 id，文本框提交 trim 后的文本（与阻塞面板同一规则，同一条 POST 路径）；
+   选项的 id，文本框提交输入的原文（与阻塞面板同一规则，同一条 POST 路径）；
    失败时保留状态并显示既有 banner；成功后卡片标记「已提交」，等下一次 status 帧
    移除。 */
 async function submitPendingAnswer(callId, optionId) {
   const entry = state.pendingCards.get(callId);
   if (!entry || entry.pending || entry.submitted || !state.sessionId) return;
   const choice = typeof optionId === "string" ? optionId : "";
-  const text = choice || (entry.input ? entry.input.value.trim() : "");
-  if (!text) {
+  // 只 trim 用来判断是否空白，提交的是原文：输入 " x " 必须命中 " x " 这个
+  // 选项，不能被改写成 "x"（服务端先精确匹配 id，再在自由文本回退里 trim）。
+  const raw = choice || (entry.input ? entry.input.value : "");
+  if (!raw.trim()) {
     entry.status.textContent = "请输入回答后再提交。";
     if (entry.input) entry.input.focus();
     return;
   }
+  const text = raw;
   const captured = {
     sid: state.sessionId,
     wid: state.workspace ? state.workspace.id : "",
