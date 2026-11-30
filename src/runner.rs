@@ -1173,9 +1173,9 @@ impl SessionHandle {
     /// FinishWhenIdle runner finalizes `Cancelled` right here, and a
     /// WaitForInput runner returns to Idle and stays usable.
     ///
-    /// To hard-terminate a session use `DELETE /api/sessions/{id}` or the
-    /// tasks-panel cancel (which aborts a subagent through its parent's
-    /// background-task registry); `cancel` never ends the session.
+    /// To hard-terminate a subagent use the tasks-panel cancel (which aborts
+    /// it through its parent's background-task registry); `cancel` never
+    /// ends the session itself.
     pub fn cancel(&self) {
         let mut shared = self.shared.lock().unwrap();
         // Claim a waiting request before enqueueing cancel. A concurrent Web

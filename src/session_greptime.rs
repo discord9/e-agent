@@ -103,7 +103,8 @@ CREATE TABLE IF NOT EXISTS session_refs (
 "#;
 
 /// DDL for the sessions metadata table. Idempotent. NOT `append_mode`
-/// (unlike `session_entries`) so `delete_meta` can DELETE rows.
+/// (unlike `session_entries`): rows are never deleted, so the engine has no
+/// reason to keep the table append-only.
 ///
 /// Semantics: an append-only lifecycle AUDIT log, not a one-row-per-session
 /// upsert table. Every create/touch appends a COMPLETE snapshot row
@@ -2600,7 +2601,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
     /// (`build` → `create_meta`); the no-op guard only protects callers
     /// against racing a session that was never created.
     ///
-    /// `session_id` is explicit (like [`Self::delete_meta`]) so a
+    /// `session_id` is explicit (like [`Self::set_pinned`]) so a
     /// workspace-scoped meta store can rename historical sessions it is
     /// not bound to; for the bound session the cached snapshot is used
     /// (and refreshed) so the rename is immediately visible to later
@@ -2913,26 +2914,6 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
                 label: None, // label lives in running_tasks, resolved at list time
             })
             .collect())
-    }
-
-    /// Hide a session from the sessions list: delete ALL of its metadata
-    /// rows (the complete audit trail). Resume still works because
-    /// `session_entries` is untouched. Known limitation (documented, per
-    /// the audit-log design without tombstones): a later
-    /// [`Self::backfill_sessions`] bootstrap run re-creates the row from
-    /// the transcript, so hiding is scoped to the current server lifetime.
-    pub async fn delete_meta(&self, session_id: &str) -> Result<()> {
-        self.client
-            .execute(
-                "DELETE FROM sessions WHERE workspace_id = $1 AND session_id = $2",
-                &[&self.workspace_id, &session_id],
-            )
-            .await
-            .context("cannot delete session metadata")?;
-        if session_id == self.session_id {
-            *self.cached_meta.lock().unwrap() = None;
-        }
-        Ok(())
     }
 
     /// One-time bootstrap migration: aggregate `session_entries` per
@@ -7789,7 +7770,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sessions_meta_create_list_touch_audit_delete() {
+    async fn sessions_meta_create_list_touch_audit() {
         let conn = conn_str();
         if conn == "skipped" {
             eprintln!("skipping: GREPTIME_PG not set");
@@ -7872,22 +7853,6 @@ mod tests {
         assert!(
             latest.last_active_at > created.last_active_at,
             "touch must advance last_active_at"
-        );
-
-        // delete hides the session entirely (all audit rows gone).
-        session.delete_meta(&sid).await.unwrap();
-        assert!(
-            session.audit_meta(&sid).await.unwrap().is_empty(),
-            "delete removes the full audit trail"
-        );
-        assert!(
-            !session
-                .list_meta()
-                .await
-                .unwrap()
-                .iter()
-                .any(|m| m.session_id == sid),
-            "deleted session must not be listed"
         );
     }
 
@@ -8033,10 +7998,6 @@ mod tests {
         let mut children = session.child_session_ids(&root).await.unwrap();
         children.sort();
         assert_eq!(children, vec![other_to_root.clone()]);
-
-        for child_id in [&old_root_to_null, &other_to_root, &latest_other] {
-            session.delete_meta(child_id).await.unwrap();
-        }
     }
 
     #[tokio::test]
@@ -8213,9 +8174,6 @@ mod tests {
             1,
             "parent-less create over an existing parent-less row must not append"
         );
-
-        session.delete_meta(&sid).await.unwrap();
-        session2.delete_meta(&sid2).await.unwrap();
     }
 
     /// Missing-model backfill: rows written by `backfill_sessions`
@@ -8298,8 +8256,6 @@ mod tests {
             Some("model-y"),
             "the first recorded model wins"
         );
-
-        session.delete_meta(&sid).await.unwrap();
     }
 
     #[tokio::test]
@@ -8599,8 +8555,5 @@ mod tests {
             1,
             "second backfill appends nothing"
         );
-
-        // Clean up this run's meta row (entries stay — no deletion API).
-        session.delete_meta(&sid).await.unwrap();
     }
 }

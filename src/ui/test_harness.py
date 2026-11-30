@@ -3992,7 +3992,7 @@ async function main(){
         "hidden=" + elsById["backParentBtn"].hidden);
     // ---- 行尾常显取消按钮（bash/delegate/btw 统一 .task-cancel-inline） ----
     // (a) 行内按钮不展开即存在、非 hidden；(b) 点击 → confirm + cancelTask
-    //     发出 DELETE /api/sessions/{父}/tasks/{id}，且 stopPropagation
+    //     发出 /api/sessions/{父}/tasks/{id} 的 DELETE，且 stopPropagation
     //     不触发行点击的 openSession 跳转；(c) btw（delegate+resume）同样有；
     //     bash 行有同款行尾「取消」按钮（展开区 task-cancel-inside 已移除）。
     state.lastList = [];   // 不依赖 label 匹配：subagent_session_id 直连

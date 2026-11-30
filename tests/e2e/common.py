@@ -95,7 +95,7 @@ class Case:
         self.goal_post_delay = None          # 秒；POST /goal 延迟响应（跨会话 stale 测试）
         self.records = {
             "prompt": [], "title": [], "pin": [], "archive": [], "btw": [],
-            "compact": [], "history": [], "create": [], "delete": [], "goal": [],
+            "compact": [], "history": [], "create": [], "goal": [],
             "goal_get": [],
         }
         self.extra_handlers = []             # [(predicate(url, method), async handler(route,url,method))]
@@ -194,9 +194,6 @@ def make_intercept(c):
                 pass
             return await route.fulfill(status=201, content_type="application/json",
                                        body=json.dumps({"id": sid, "status": "Idle", "active": True}))
-        if method == "DELETE" and "/api/sessions/" in url:
-            c.records["delete"].append(url)
-            return await route.fulfill(status=204, content_type="application/json", body="")
         if method == "PUT" and url.endswith("/title"):
             c.records["title"].append((url, route.request.post_data))
             return await route.fulfill(status=c.title_status, content_type="application/json",
