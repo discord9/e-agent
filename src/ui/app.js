@@ -100,6 +100,7 @@ const state = {
     filterRefs: new Map(),  // wsId → Set(会话 id)：该 workspace 里「链接了这个 PR/issue 的会话」（title/id 匹配之外的并集项）
     filterRefGen: 0,        // 数字筛选的请求代次：输入变化/切 workspace 都 +1，迟到的旧响应据此丢弃
     filterRefTimer: null,    // 数字筛选的防抖定时器（不为每个按键查一次）
+    filterRefFailed: false,  // 链接号查询真的失败了（HTTP/网络）：筛选框下挂一行状态，别装作「没有命中」
     showAllWs: new Set(),   // 每 workspace 独立：已展开全部主会话的 wsId 集合（超出 15 条限制时）
     draggingPin: false,      // 置顶拖拽进行中：轮询期间跳过树重绘，防被 capture 的行节点被重建打断（同 renameActive）
   },
@@ -148,6 +149,7 @@ const els = {
   sidebarBtn: $("sidebarBtn"), sidebarOverlay: $("sidebarOverlay"),
   sidebar: $("sidebar"), sidebarCloseBtn: $("sidebarCloseBtn"),
   sidebarFilter: $("sidebarFilter"),
+  sidebarFilterHint: $("sidebarFilterHint"),
   sidebarTree: $("sidebarTree"),
   tasksToggleBar: $("tasksToggleBar"), composerTasks: $("composerTasks"),
   workspaceSelect: $("workspaceSelect"), workspaceAddBtn: $("workspaceAddBtn"),
@@ -488,6 +490,8 @@ async function switchWorkspace(id, epoch) {
   // 链接号并集按 workspace 存，切换后一并作废：旧服务器回来的响应属于旧
   // 视图，代次 +1 让在途请求整批失效（筛选用的是各 workspace 自己的 API）。
   state.sidebar.filterRefs = new Map();
+  state.sidebar.filterRefFailed = false;
+  renderSidebarFilterHint();
   state.sidebar.filterRefGen += 1;
   if (state.sidebar.filterRefTimer) {
     clearTimeout(state.sidebar.filterRefTimer);

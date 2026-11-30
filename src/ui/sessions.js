@@ -3276,16 +3276,25 @@ function treeSessionMatches(s, filter, wsId) {
   return [s.title, s.id].some((value) => String(value || "").toLowerCase().includes(q));
 }
 
-/* 筛选词 → PR/issue 号：宽容接受 `29` / `#29` / `pr29` / `PR #29` /
-   `pull 29` / `issue29`（可选 pr|pull|issue 词 + 可选 `#` + 纯数字）。只剩
-   数字才算号；别的词返回 "" ——那正是「保持今天行为」的那条路径。 */
+/* 筛选词 → 链接号：只有裸数字和 `#29` 两种写法（去掉空白和一个可选的
+   `#`，剩下的必须全是数字）。不带 pr/issue 这类类型词：查询同时找
+   `/pull/N` 和 `/issues/N`，一个 `pr29` 会让用户以为它只筛 PR。别的词返回
+   "" ——那正是「保持今天行为」的那条路径。 */
 const SIDEBAR_REF_DEBOUNCE_MS = 250;
 function filterRefNumber(filter) {
-  const rest = String(filter || "")
-    .replace(/^\s*(?:pr|pull|issue)\s*/i, "")
-    .replace(/^\s*#/, "")
-    .trim();
+  const rest = String(filter || "").trim().replace(/^#/, "");
   return /^\d+$/.test(rest) ? rest : "";
+}
+
+/* 链接号查询失败时的行内状态（筛选框下面一行）：侧边栏筛选是便利功能，
+   失败不弹错、也不打断 title/id 匹配，但绝不能把「查不到」画成「没有
+   命中」。supported:false（JSONL 没有链接表）不是失败，不显示。 */
+function renderSidebarFilterHint() {
+  const hint = els.sidebarFilterHint;
+  if (!hint) return;
+  const failed = !!state.sidebar.filterRefFailed;
+  hint.textContent = failed ? "链接查询失败" : "";
+  hint.hidden = !failed;
 }
 
 /* 筛选词变化时（已小写化）重算链接号并集。不是纯数字 → 立刻清空、不查
@@ -3306,6 +3315,8 @@ function refreshSidebarFilterRefs() {
   if (filterRefsText !== filter) {   // 换了筛选词：旧并集不属于这个词
     filterRefsText = filter;
     state.sidebar.filterRefs = new Map();
+    state.sidebar.filterRefFailed = false;   // 上一轮失败的行内状态跟着作废
+    renderSidebarFilterHint();
   }
   const number = filterRefNumber(filter);
   if (!number) return;               // 不是纯数字：保持今天的过滤行为
@@ -3320,18 +3331,20 @@ async function loadSidebarFilterRefs(number, filter, gen) {
   // 侧边栏显示的每个 workspace 各问自己的服务器：命中按 workspace 归属，
   // 而且只查激活 workspace 会漏掉别的服务器上的同一 PR 链接。
   const hits = new Map();
+  let failed = false;
   await Promise.all(state.workspaces.map(async (ws) => {
     let ids = [];
     try {
       const res = await apiFor(ws, "/api/refs/search?number=" + encodeURIComponent(number));
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
-      // supported:false（JSONL 后端）与任何失败都只是「这个 workspace 没有
-      // 并集项」：侧边栏筛选是便利功能，不能因为它报错或弹提示。
+      // supported:false（JSONL 后端，没有链接表）不是失败：这个 workspace
+      // 只是没有并集项。HTTP/网络/解析失败则要留痕（见下）。
       if (data && data.supported === true && Array.isArray(data.sessions)) {
         ids = data.sessions.map((id) => String(id));
       }
     } catch (e) {
+      failed = true;   // 查不到 ≠ 没有命中：筛选框下挂一行状态
       ids = [];
     }
     hits.set(ws.id, new Set(ids));
@@ -3348,6 +3361,8 @@ async function loadSidebarFilterRefs(number, filter, gen) {
       const current = state.sidebar.filterRefs.get(wsId);
       return !!current && current.size === ids.size && [...ids].every((id) => current.has(id));
     });
+  state.sidebar.filterRefFailed = failed;
+  renderSidebarFilterHint();
   if (same) return;                              // 结果没变：不重绘、不打断滚动
   state.sidebar.filterRefs = hits;
   renderSidebarTree(true);

@@ -275,7 +275,7 @@ for(const id of ["topActions","backParentBtn","connState","banner","bannerText",
   "usageInfo","messages","promptInput","sendBtn","cancelBtn","compactBtn",
   "queueBar","goalBar","waitingInputPanel","waitingInputQuestions","waitingInputStatus","waitingInputError",
   "pendingQuestionsPanel","pendingQuestionsList","promptLabel","slashMenu","jumpBottomBtn","composerMeta","sidebarBtn","sidebarOverlay","sidebar",
-  "sidebarCloseBtn","sidebarFilter","sidebarTree","tasksToggleBar","composerTasks","forkMenu",
+  "sidebarCloseBtn","sidebarFilter","sidebarFilterHint","sidebarTree","tasksToggleBar","composerTasks","forkMenu",
   "workspaceSelect","workspaceAddBtn","workspaceRemoveBtn","workspaceEditor",
   "wsNameInput","wsUrlInput","wsTokenInput","wsSaveBtn","wsCancelBtn",
   "usageDashboardBtn","usageDashboard","usageTitle","usageScopeNote","usageUpdatedAt",
@@ -1405,12 +1405,14 @@ async function main(){
           }
 
           /* ---------------------------------------------------------------
-           * 侧边栏筛选的数字并集：`29` / `#29` / `pr29` / `PR #29` 都归一成
-           * 29 并去问各 workspace 自己的 /api/refs/search；title/id 匹配照旧，
-           * 后端回的 id 只追加。`abc` 永远不查；并集按 workspace 分开（同一
-           * 会话 id 在两个服务器上是两个会话）；只链接了该号的子会话保留其
-           * 父节点；迟到的旧响应（含清空重打同一个号、切 workspace 后再打）
-           * 一律丢弃；清空筛选清空并集。debounce ~250ms：一次按键不查一次。
+           * 侧边栏筛选的数字并集：`29` / `#29`（空白去掉、一个可选 `#`）就问
+           * 各 workspace 自己的 /api/refs/search，`pr29`/`issue29` 这类带类型
+           * 词的写法**不**是链接号（不查、不并集）；title/id 匹配照旧，后端回
+           * 的 id 只追加。`abc` 永远不查；查询失败在筛选框下挂一行状态；
+           * 并集按 workspace 分开（同一会话 id 在两个服务器上是两个会话）；
+           * 只链接了该号的子会话保留其父节点；迟到的旧响应（含清空重打同一个
+           * 号、切 workspace 后再打）一律丢弃；清空筛选清空并集。
+           * debounce ~250ms：一次按键不查一次。
            * ------------------------------------------------------------- */
           try {
             const filterNode = elsById["sidebarFilter"];
@@ -1436,12 +1438,14 @@ async function main(){
             let holdFor = null;         // ws id whose next search response hangs
             const held = [];            // {ws, resolve}
             let searchSupported = true;
+            let searchFails = false;
             const realFetch = globalThis.fetch;
             globalThis.fetch = (url, opts = {}) => {
               const text = String(url);
               if (text.includes("/api/refs/search")) {
                 const ws = text.startsWith("http://b.local") ? "wsB" : "wsA";
                 searchCalls.push({ ws, url: text });
+                if (searchFails) return resp(500, "boom", opts.signal);
                 if (!searchSupported) {
                   return resp(200, JSON.stringify({ supported: false, sessions: [] }), opts.signal);
                 }
@@ -1496,6 +1500,15 @@ async function main(){
             answers.wsA = ["linked"];
             answers.wsB = [];
 
+            // 解析器只认裸数字和 `#29`（空白去掉、一个可选 `#`）：类型词
+            // pr/issue/pull 不再被剥掉，因为查询同时找 pull 和 issues。
+            focusedChk("the filter parser takes a bare number or #N only",
+              filterRefNumber("29") === "29" && filterRefNumber("#29") === "29"
+              && filterRefNumber("  29  ") === "29"
+              && filterRefNumber("pr29") === "" && filterRefNumber("issue29") === ""
+              && filterRefNumber("pull 29") === "" && filterRefNumber("abc") === "",
+              "pr29=" + JSON.stringify(filterRefNumber("pr29")));
+
             typeFilter("29");
             focusedChk("29 schedules one debounced lookup and fetches nothing yet",
               searchCalls.length === 0 && !!state.sidebar.filterRefTimer,
@@ -1516,16 +1529,36 @@ async function main(){
               refsOf("wsA").has("linked") && refsOf("wsA").size === 1
               && state.sidebar.filterRefs.size === 1);
 
-            // 其余拼写都归一成同一个号（title 不再命中 → 只剩并集项）。
-            for (const spelling of ["#29", "pr29", "PR #29", "pull 29", "issue29"]) {
+            // 另一种写法：`#29`（title 不再命中 → 只剩并集项）。
+            const beforeHash = searchCalls.length;
+            typeFilter("#29");
+            await runDebounce();
+            focusedChk("`#29` is the same lookup and unions",
+              searchCalls.length === beforeHash + 1
+              && searchCalls[searchCalls.length - 1].url.includes("number=29")
+              && treeText().includes("linked") && !treeText().includes("title29"),
+              "call=" + searchCalls[searchCalls.length - 1].url + " tree=" + treeText().slice(0, 90));
+            // 前后空白由 input handler 去掉 → 还是同一个号，title 命中也照旧。
+            const beforeSpaces = searchCalls.length;
+            typeFilter("  29  ");
+            await runDebounce();
+            focusedChk("`  29  ` is the same lookup (surrounding whitespace stripped)",
+              searchCalls.length === beforeSpaces + 1 && state.sidebar.filter === "29"
+              && searchCalls[searchCalls.length - 1].url.includes("number=29")
+              && treeText().includes("linked") && treeText().includes("title29"),
+              "filter=" + JSON.stringify(state.sidebar.filter)
+              + " call=" + searchCalls[searchCalls.length - 1].url
+              + " tree=" + treeText().slice(0, 90));
+            // 带类型词的写法不再是链接号：查询同时找 pull 和 issues，`pr29`
+            // 会假装只筛 PR → 不查、不并集（title/id 匹配照旧）。
+            for (const spelling of ["pr29", "issue29", "pull 29", "PR #29"]) {
               const before = searchCalls.length;
               typeFilter(spelling);
               await runDebounce();
-              focusedChk("`" + spelling + "` triggers the same lookup and unions",
-                searchCalls.length === before + 1
-                && searchCalls[searchCalls.length - 1].url.includes("number=29")
-                && treeText().includes("linked") && !treeText().includes("title29"),
-                "call=" + searchCalls[searchCalls.length - 1].url + " tree=" + treeText().slice(0, 90));
+              focusedChk("`" + spelling + "` is not a link number: no lookup, no union",
+                searchCalls.length === before
+                && state.sidebar.filterRefs.size === 0 && !treeText().includes("linked"),
+                "calls=" + (searchCalls.length - before) + " tree=" + treeText().slice(0, 80));
             }
 
             // `abc`：不查、并集清空、title/id 匹配照旧。
@@ -1543,15 +1576,37 @@ async function main(){
             focusedChk("title/id matching still works without the union",
               treeText().includes("linked") && !treeText().includes("title29"));
 
+            // 真的失败（HTTP/网络）：不能装成「没有命中」——筛选框下面挂一行
+            // 状态，title/id 匹配照旧，也不弹 toast。
+            searchFails = true;
+            const noticesBeforeFail = elsById["messages"].children.length;
+            typeFilter("29");
+            await runDebounce();
+            const filterHint = elsById["sidebarFilterHint"];
+            focusedChk("a failed lookup shows an inline state, not a silent empty union",
+              filterHint.hidden === false && filterHint.textContent === "链接查询失败"
+              && elsById["messages"].children.length === noticesBeforeFail,
+              "hidden=" + String(filterHint.hidden) + " text=" + JSON.stringify(filterHint.textContent));
+            focusedChk("a failed lookup keeps title/ID matches rendered",
+              treeText().includes("title29") && !treeText().includes("无匹配会话"),
+              "tree=" + treeText().slice(0, 80));
+            searchFails = false;
+            typeFilter("release");
+            focusedChk("the failure line goes away with the next filter text",
+              elsById["sidebarFilterHint"].hidden === true,
+              "hidden=" + String(elsById["sidebarFilterHint"].hidden));
+
             // supported:false（JSONL 后端）：不弹错、不挡 title/id 匹配。
             searchSupported = false;
             const noticesBefore = elsById["messages"].children.length;
             typeFilter("29");
             await runDebounce();
-            focusedChk("supported:false is not an error: no notice, no union",
+            focusedChk("supported:false is not an error: no notice, no line, no union",
               [...state.sidebar.filterRefs.values()].every((ids) => ids.size === 0)
-              && elsById["messages"].children.length === noticesBefore,
-              "refs=" + JSON.stringify([...state.sidebar.filterRefs.values()].map((ids) => ids.size)));
+              && elsById["messages"].children.length === noticesBefore
+              && elsById["sidebarFilterHint"].hidden === true,
+              "refs=" + JSON.stringify([...state.sidebar.filterRefs.values()].map((ids) => ids.size))
+              + " hidden=" + String(elsById["sidebarFilterHint"].hidden));
             typeFilter("v29");
             focusedChk("supported:false keeps title matching working",
               treeText().includes("title29") && !treeText().includes("linked"));

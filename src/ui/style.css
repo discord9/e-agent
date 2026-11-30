@@ -2065,6 +2065,8 @@
   }
   .sidebar-filter input::placeholder { color: var(--base01); }
   .sidebar-filter input:focus { border-color: var(--blue); }
+  /* 链接号查询失败的一行状态：小字、不进树，title/id 匹配照旧。 */
+  .sidebar-filter-hint { margin-top: 6px; font-size: 12px; color: var(--status-red); }
   .sidebar-tree {
     flex: 1 1 auto;
     min-height: 0;   /* 树长于视口时自身收缩并内部滚动（head/filter 保持固定） */
