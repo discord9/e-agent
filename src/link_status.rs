@@ -747,6 +747,13 @@ fn failing_names(rollup: Option<&Value>) -> Vec<String> {
 /// `statusCheckRollup` mixes `CheckRun` (`status` + `conclusion`) with
 /// `StatusContext` (`state`). Anything unrecognised counts as pending: it is
 /// not a green result, and claiming green is the one thing this must not do.
+///
+/// A `CANCELLED` or `STALE` run is a run that did NOT FINISH — the usual cause
+/// is a later run of the same check superseding it — so it is completed and
+/// not blocking, never `Failed`: a rollup whose only red node is a superseded
+/// run must not paint the chip orange nor enter the watcher's baseline
+/// (`greptimeteam/greptimedb#10721`: one CANCELLED `Semantic PR title` next to
+/// three SUCCESS ones).
 fn bucket(item: &Value) -> Bucket {
     let text = |name: &str| {
         item.get(name)
@@ -765,10 +772,10 @@ fn bucket(item: &Value) -> Bucket {
         return Bucket::Pending;
     }
     match text("conclusion").as_str() {
-        "SUCCESS" | "NEUTRAL" | "SKIPPED" => Bucket::Good,
-        "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "STALE" => {
-            Bucket::Failed
-        }
+        // CANCELLED/STALE are the "did not finish, superseded" conclusions:
+        // completed and not blocking, the same bucket as a green run.
+        "SUCCESS" | "NEUTRAL" | "SKIPPED" | "CANCELLED" | "STALE" => Bucket::Good,
+        "FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" => Bucket::Failed,
         _ => Bucket::Pending,
     }
 }
@@ -1493,6 +1500,16 @@ mod tests {
         ])
     }
 
+    /// One completed `CheckRun` node, the three fields the bucket reads.
+    fn completed(name: &str, conclusion: &str) -> Value {
+        json!({
+            "__typename": "CheckRun",
+            "name": name,
+            "status": "COMPLETED",
+            "conclusion": conclusion,
+        })
+    }
+
     /// A `gh pr view --json …` document shaped like the real one.
     fn pr_fixture(
         state: &str,
@@ -1512,6 +1529,28 @@ mod tests {
             "headRefOid": "255e5c0deadbeefcafe",
             "statusCheckRollup": checks,
         })
+    }
+
+    /// `greptimeteam/greptimedb#10721` as `gh pr view --json …` reported it:
+    /// a re-run superseded one `Semantic PR title` run (CANCELLED) while three
+    /// other runs of the SAME name succeeded, every other check is green or
+    /// skipped, and `BLOCKED` comes only from the missing review. The chip
+    /// called this `NEEDS YOU · 检查失败 · checks 49✓/1✗`.
+    fn real_cancelled_pr() -> Value {
+        let mut rollup = vec![completed("Semantic PR title", "CANCELLED")];
+        rollup.extend((0..3).map(|_| completed("Semantic PR title", "SUCCESS")));
+        // The other 46 checks: green, or skipped on a path this PR skips.
+        rollup.extend((0..44).map(|n| completed(&format!("ci job {n}"), "SUCCESS")));
+        rollup.push(completed("license/cla", "SKIPPED"));
+        rollup.push(completed("docs", "SKIPPED"));
+        pr_fixture(
+            "OPEN",
+            false,
+            None,
+            Some("REVIEW_REQUIRED"),
+            Some("BLOCKED"),
+            json!(rollup),
+        )
     }
 
     fn target_of(kind: &str, url: &str) -> Target {
@@ -1722,6 +1761,177 @@ mod tests {
         let at = |reason: &str| all.find(reason).unwrap_or_else(|| panic!("{reason}"));
         assert!(at("合并冲突") < at("检查失败"));
         assert!(at("检查失败") < at("评审要求修改"));
+    }
+
+    /// A CANCELLED (or STALE) run did not finish — usually superseded by a
+    /// later run of the same name — so it is not a failing check: it paints no
+    /// orange and enters no watcher baseline. Real shape:
+    /// `greptimeteam/greptimedb#10721`.
+    #[test]
+    fn a_cancelled_run_is_not_a_failing_check() {
+        let status = pr_status(&real_cancelled_pr());
+        assert_eq!(status.failing, Vec::<String>::new());
+        assert_eq!(
+            status.watch.expect("a watched PR").failing,
+            Vec::<String>::new()
+        );
+        // Not orange: no `检查失败` reason, no `✗`, and the state is the
+        // in-flight `open` of a PR whose only blocker is its review.
+        assert_ne!(status.state, NEEDS);
+        assert_eq!(status.state, OPEN);
+        assert_eq!(
+            status.state_line,
+            "OPEN · merge blocked · review review required · checks 50✓ · head 255e5c0"
+        );
+        assert!(!status.state_line.contains('✗'), "{}", status.state_line);
+        assert!(
+            !status.state_line.contains("检查失败"),
+            "{}",
+            status.state_line
+        );
+        // The same rollup the chip paints is the watcher's observation: no
+        // false "check started failing" notification either.
+        let rollup = real_cancelled_pr()["statusCheckRollup"].clone();
+        let counts = checks(Some(&rollup)).expect("a rollup");
+        assert_eq!((counts.good, counts.failed, counts.pending), (50, 0, 0));
+        assert_eq!(counts.label(), "checks 50✓");
+    }
+
+    /// The superseded run alone: four runs of one name, one CANCELLED and
+    /// three SUCCESS, is four good checks and a green PR.
+    #[test]
+    fn a_superseded_run_leaves_the_rollup_green() {
+        let rollup = json!([
+            completed("Semantic PR title", "CANCELLED"),
+            completed("Semantic PR title", "SUCCESS"),
+            completed("Semantic PR title", "SUCCESS"),
+            completed("Semantic PR title", "SUCCESS"),
+        ]);
+        let counts = checks(Some(&rollup)).expect("a rollup");
+        assert_eq!((counts.good, counts.failed, counts.pending), (4, 0, 0));
+        assert_eq!(counts.label(), "checks 4✓");
+        assert!(failing_names(Some(&rollup)).is_empty());
+        let status = pr_status(&pr_fixture(
+            "OPEN",
+            false,
+            None,
+            Some("APPROVED"),
+            Some("CLEAN"),
+            rollup,
+        ));
+        assert_ne!(status.state, NEEDS);
+        assert_eq!(status.state, READY);
+        assert!(status.failing.is_empty());
+    }
+
+    /// A real failure next to a cancelled run: exactly the real one is named,
+    /// so the popover and the baseline still point at what broke.
+    #[test]
+    fn a_real_failure_beside_a_cancelled_run_is_the_only_failing_name() {
+        let rollup = json!([
+            completed("Semantic PR title", "CANCELLED"),
+            completed("Semantic PR title", "SUCCESS"),
+            completed("Semantic PR title", "SUCCESS"),
+            completed("Semantic PR title", "SUCCESS"),
+            completed("build", "FAILURE"),
+        ]);
+        assert_eq!(failing_names(Some(&rollup)), ["build"]);
+        let counts = checks(Some(&rollup)).expect("a rollup");
+        assert_eq!((counts.good, counts.failed, counts.pending), (4, 1, 0));
+        let status = pr_status(&pr_fixture(
+            "OPEN",
+            false,
+            None,
+            Some("REVIEW_REQUIRED"),
+            Some("BLOCKED"),
+            rollup,
+        ));
+        assert_eq!(status.state, NEEDS);
+        assert_eq!(
+            status.state_line,
+            "NEEDS YOU · 检查失败 · merge blocked · review review required · \
+             checks 4✓/1✗ · head 255e5c0"
+        );
+        assert_eq!(status.failing, ["build"]);
+        assert_eq!(status.watch.expect("a watched PR").failing, ["build"]);
+    }
+
+    /// A lone CANCELLED or STALE run is completed-and-not-blocking: neither
+    /// failed nor pending, so it does not keep an otherwise green PR from
+    /// being green.
+    #[test]
+    fn a_lone_cancelled_or_stale_run_is_neither_failed_nor_pending() {
+        for conclusion in ["CANCELLED", "STALE"] {
+            let rollup = json!([completed("Semantic PR title", conclusion)]);
+            let counts = checks(Some(&rollup)).expect("a rollup");
+            assert_eq!(
+                (counts.good, counts.failed, counts.pending),
+                (1, 0, 0),
+                "{conclusion}"
+            );
+            assert!(failing_names(Some(&rollup)).is_empty(), "{conclusion}");
+            let status = pr_status(&pr_fixture(
+                "OPEN",
+                false,
+                None,
+                None,
+                Some("CLEAN"),
+                rollup,
+            ));
+            assert_ne!(status.state, NEEDS, "{conclusion}");
+            assert_eq!(status.state, READY, "{conclusion}");
+            assert_eq!(
+                status.state_line, "READY · merge clean · checks 1✓ · head 255e5c0",
+                "{conclusion}"
+            );
+        }
+    }
+
+    /// Only a completed run that genuinely failed is a failing check; the
+    /// baseline list is otherwise unchanged.
+    #[test]
+    fn only_genuine_failures_are_failing_names() {
+        for conclusion in ["FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"] {
+            let rollup = json!([completed("build", conclusion)]);
+            assert_eq!(failing_names(Some(&rollup)), ["build"], "{conclusion}");
+            assert_eq!(checks(Some(&rollup)).expect("a rollup").failed, 1);
+        }
+        // Still running: pending, never failed.
+        for status in ["IN_PROGRESS", "QUEUED", "WAITING", "PENDING", ""] {
+            let rollup = json!([{
+                "__typename": "CheckRun",
+                "name": "build",
+                "status": status,
+                "conclusion": "",
+            }]);
+            assert!(failing_names(Some(&rollup)).is_empty(), "{status}");
+            assert_eq!(checks(Some(&rollup)).expect("a rollup").pending, 1);
+        }
+        // A status context keeps its own vocabulary.
+        for (state, failed) in [
+            ("ERROR", true),
+            ("FAILURE", true),
+            ("PENDING", false),
+            ("EXPECTED", false),
+            ("SUCCESS", false),
+        ] {
+            let rollup = json!([{
+                "__typename": "StatusContext",
+                "context": "cla/google",
+                "state": state,
+            }]);
+            let counts = checks(Some(&rollup)).expect("a rollup");
+            assert_eq!(counts.failed, u32::from(failed), "{state}");
+            assert_eq!(
+                failing_names(Some(&rollup)),
+                if failed {
+                    vec!["cla/google"]
+                } else {
+                    Vec::new()
+                },
+                "{state}"
+            );
+        }
     }
 
     #[test]
