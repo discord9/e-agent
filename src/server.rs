@@ -8531,8 +8531,8 @@ model = "deepseek-chat"
         assert_eq!(seen["changed_files"], 12);
         // The diff is DATA beside the one line: the line keeps its dimensions
         // (`detail`/`state_line` unchanged — no `+1234 / −567` glued on).
-        assert_eq!(seen["detail"], "READY", "the line is unchanged: {seen}");
-        assert_eq!(seen["state_line"], "READY", "the line is unchanged: {seen}");
+        assert_eq!(seen["detail"], "可合", "the line is unchanged: {seen}");
+        assert_eq!(seen["state_line"], "可合", "the line is unchanged: {seen}");
     }
 
     /// A session whose links CAN be added and whose numbers CAN be resolved:

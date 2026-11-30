@@ -1648,6 +1648,46 @@ function buildChatRefChip(ref, st) {
   return chip;
 }
 
+/* 滚轮的 delta 不是像素：deltaMode 说明单位。DOM_DELTA_LINE(1) 的一格是「几
+   行」（Firefox / 「按行滚动」的鼠标发 ±3），DOM_DELTA_PAGE(2) 是「几页」。直接
+   加到 scrollLeft 上的话，按行滚动的鼠标一格只走 3px —— 观感就是滚不动，而
+   它被 preventDefault 吃掉的页面滚动也回不来。换算成像素再滚。 */
+const CHAT_REF_WHEEL_LINE_PX = 16;
+function chatRefWheelStep(deltaY, deltaMode, pageWidth) {
+  const d = Number(deltaY);
+  if (!Number.isFinite(d)) return 0;
+  if (deltaMode === 1) return d * CHAT_REF_WHEEL_LINE_PX;
+  if (deltaMode === 2) {
+    const page = Number(pageWidth);
+    return d * (Number.isFinite(page) && page > 0 ? page : 0);
+  }
+  return d;   // DOM_DELTA_PIXEL（以及未知单位：按像素，最保守）
+}
+
+/* 鼠标只有垂直滚轮：把它映射成胶囊条的横向滚动，否则窄屏时右边的胶囊永远够
+   不着（触控板/Shift+滚轮本来就能横向滚）。监听挂在整块 `.chat-refs`（滚动行
+   22px + 4px 间隙 + 按钮行 20px）上，而不是只挂在 22px 的滚动行上：指针落在
+   按钮行或那道缝隙里时，滚轮以前什么都不滚。按钮行与浮层不劫持（它们有自己的
+   滚轮语义）。host 跨重建不变，所以只绑一次，strip 在事件里现取 —— 重建不会
+   叠出第二个监听、滚两倍。 */
+let chatRefWheelHost = null;
+function bindChatRefWheel(host) {
+  if (!host || host === chatRefWheelHost || typeof host.addEventListener !== "function") return;
+  chatRefWheelHost = host;
+  host.addEventListener("wheel", (ev) => {
+    const target = ev && ev.target;
+    if (target && typeof target.closest === "function"
+      && target.closest(".chat-ref-actions, .chat-ref-popover, .chat-ref-float")) return;
+    const strip = host.querySelector(".chat-ref-scroll");
+    if (!strip || strip.scrollWidth <= strip.clientWidth) return;   // 没溢出：页面自己滚
+    // 触控板横滚（|deltaX| ≥ |deltaY|）本来就能滚这条带子，不劫持。
+    if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
+    ev.preventDefault();
+    strip.scrollLeft += chatRefWheelStep(ev.deltaY, ev.deltaMode, strip.clientWidth);
+    syncChatRefScrollHint();
+  }, { passive: false });
+}
+
 function renderChatRefs() {
   const host = els.chatRefs;
   if (!host) return;
@@ -1687,6 +1727,7 @@ function renderChatRefs() {
   wrap.append(strip);
   host.append(wrap);
   if (prevLeft) strip.scrollLeft = prevLeft;
+  bindChatRefWheel(host);
   // `+ 链接` 是开关：打开时文字变「关闭」，编辑器本身是一个锚在这个按钮上的
   // 浮层（头部里不再插入任何内联元素）。
   const add = el("button", "chat-ref-add", st.editorOpen ? "关闭" : "+ 链接");
