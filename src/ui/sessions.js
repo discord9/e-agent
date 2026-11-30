@@ -3260,11 +3260,19 @@ function enablePinnedPointerDrag(row, node, wsId, sid) {
 /* 侧边栏筛选匹配：置顶分组与 workspace 内普通根共用同一规则——title
    与完整 id 都参与匹配；子串匹配、大小写不敏感。filter 为空 → 全部匹配。
    筛选词是纯数字时是并集而非替换：title/id 命中的照旧显示，另外加上
-   链接了该 PR/issue 的会话（state.sidebar.filterRefs，见下方查询）。 */
-function treeSessionMatches(s, filter) {
+   链接了该 PR/issue 的会话。
+   并集必须带 workspace：侧边栏同屏渲染多个 workspace（还有跨 workspace 的
+   置顶分组），同一个会话 id 在两个服务器上是两个不同会话，裸 id 会让一边
+   的命中点亮另一边。 */
+function filterRefHit(wsId, sessionId) {
+  const refs = state.sidebar.filterRefs.get(wsId);
+  return !!refs && refs.has(sessionId);
+}
+
+function treeSessionMatches(s, filter, wsId) {
   if (!filter) return true;
+  if (filterRefHit(wsId, s.id)) return true;
   const q = String(filter).toLowerCase();
-  if (state.sidebar.filterRefs.has(s.id)) return true;
   return [s.title, s.id].some((value) => String(value || "").toLowerCase().includes(q));
 }
 
@@ -3280,10 +3288,12 @@ function filterRefNumber(filter) {
   return /^\d+$/.test(rest) ? rest : "";
 }
 
-/* 筛选词变化时（已小写化）重算链接号并集。不是纯数字 → 立刻清空集合、
-   不查后端（今天的过滤行为完全不变）；是纯数字 → 约 250ms 后才发一次
-   请求（不为每个按键查一次）。每个请求都带着它所属的筛选词：回来时词
-   已经变了就丢弃，慢响应/乱序响应不会把旧结果画到新的筛选上。
+/* 筛选词变化时（已小写化）重算链接号并集。不是纯数字 → 立刻清空、不查
+   后端（今天的过滤行为完全不变）；是纯数字 → 约 250ms 后才发一次请求
+   （不为每个按键查一次），并且每个 workspace 各查自己的 API。
+   每次输入都让代次 +1：请求带的是发起时的代次 + 筛选词，回来时代次或词
+   已经变了就丢弃——清空后再打同一个 `29`、或切了 workspace 再打同一个
+   `29`，旧响应都不能覆盖新结果（两边的筛选词文本是一样的）。
    只由 input handler 调用，重绘由它紧跟着的那次 renderSidebarTree 负责。 */
 let filterRefsText = "";   // state.sidebar.filterRefs 是为哪个筛选词取的
 function refreshSidebarFilterRefs() {
@@ -3292,39 +3302,54 @@ function refreshSidebarFilterRefs() {
     clearTimeout(state.sidebar.filterRefTimer);
     state.sidebar.filterRefTimer = null;
   }
+  state.sidebar.filterRefGen += 1;   // 任何输入变化都作废在途请求
   if (filterRefsText !== filter) {   // 换了筛选词：旧并集不属于这个词
     filterRefsText = filter;
-    state.sidebar.filterRefs = new Set();
+    state.sidebar.filterRefs = new Map();
   }
   const number = filterRefNumber(filter);
   if (!number) return;               // 不是纯数字：保持今天的过滤行为
+  const gen = state.sidebar.filterRefGen;
   state.sidebar.filterRefTimer = setTimeout(() => {
     state.sidebar.filterRefTimer = null;
-    loadSidebarFilterRefs(number, filter);
+    loadSidebarFilterRefs(number, filter, gen);
   }, SIDEBAR_REF_DEBOUNCE_MS);
 }
 
-async function loadSidebarFilterRefs(number, filter) {
-  let ids = [];
-  try {
-    const res = await api("/api/refs/search?number=" + encodeURIComponent(number));
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    const data = await res.json();
-    // supported:false（JSONL 后端）与任何失败都只是「没有并集项」：侧边栏
-    // 筛选是便利功能，不能因为它报错或弹提示。
-    if (data && data.supported === true && Array.isArray(data.sessions)) {
-      ids = data.sessions.map((id) => String(id));
+async function loadSidebarFilterRefs(number, filter, gen) {
+  // 侧边栏显示的每个 workspace 各问自己的服务器：命中按 workspace 归属，
+  // 而且只查激活 workspace 会漏掉别的服务器上的同一 PR 链接。
+  const hits = new Map();
+  await Promise.all(state.workspaces.map(async (ws) => {
+    let ids = [];
+    try {
+      const res = await apiFor(ws, "/api/refs/search?number=" + encodeURIComponent(number));
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const data = await res.json();
+      // supported:false（JSONL 后端）与任何失败都只是「这个 workspace 没有
+      // 并集项」：侧边栏筛选是便利功能，不能因为它报错或弹提示。
+      if (data && data.supported === true && Array.isArray(data.sessions)) {
+        ids = data.sessions.map((id) => String(id));
+      }
+    } catch (e) {
+      ids = [];
     }
-  } catch (e) {
-    ids = [];
-  }
-  if (state.sidebar.filter !== filter) return;   // 迟到的旧请求：筛选词已变
+    hits.set(ws.id, new Set(ids));
+  }));
+  // 迟到的旧响应：筛选词变了，或者已经发起过更新的一轮（清空/重打同一个
+  // 号/切 workspace 都会 +1）→ 整批丢弃。
+  if (gen !== state.sidebar.filterRefGen || state.sidebar.filter !== filter) return;
   filterRefsText = filter;
-  const next = new Set(ids);
-  const same = next.size === state.sidebar.filterRefs.size
-    && [...next].every((id) => state.sidebar.filterRefs.has(id));
+  // 请求期间被移除的服务器不再提交（workspace 身份在提交时再校验一次）。
+  const live = new Set(state.workspaces.map((ws) => ws.id));
+  for (const key of [...hits.keys()]) if (!live.has(key)) hits.delete(key);
+  const same = hits.size === state.sidebar.filterRefs.size
+    && [...hits].every(([wsId, ids]) => {
+      const current = state.sidebar.filterRefs.get(wsId);
+      return !!current && current.size === ids.size && [...ids].every((id) => current.has(id));
+    });
   if (same) return;                              // 结果没变：不重绘、不打断滚动
-  state.sidebar.filterRefs = next;
+  state.sidebar.filterRefs = hits;
   renderSidebarTree(true);
 }
 
@@ -3342,6 +3367,7 @@ function sidebarTreeSig() {
       + JSON.stringify((workspaceSnapshotFor(ws) || {}).totals || {}) + ":"
       + JSON.stringify((workspaceSnapshotFor(ws) || {}).child_counts || {}) + ":"
       + JSON.stringify((workspaceSnapshotFor(ws) || {}).summaries || {}) + ":"
+      + JSON.stringify([...(state.sidebar.filterRefs.get(ws.id) || [])].sort()) + ":"
       + JSON.stringify(list.map((s) => [
         s.id, s.title || "", s.label || "", s.status, s.busy ? 1 : 0, s.active === false ? 0 : 1,
         s.entry_count ?? null, s.parent_session_id || "", s.pinned === true ? 1 : 0,
@@ -3380,7 +3406,13 @@ function renderSidebarTree(force) {
   const filter = state.sidebar.filter;
   // 先按完整置顶集合排序再筛选；这样筛选不会改变隐藏项的相对位置。
   // （allPinnedSessions 已排除 archived：归档会话只出现在「归档」分组。）
-  const pinned = allPinnedSessions().filter(({ s }) => treeSessionMatches(s, filter));
+  const pinned = allPinnedSessions().filter(({ ws, s }) => {
+    if (treeSessionMatches(s, filter, ws.id)) return true;
+    // 子会话命中 → 置顶根保留：子会话随父进入置顶分组（与 workspace 内的
+    // 规则一致），否则只链接了该 PR/issue 的子会话会连父节点一起消失。
+    return workspaceListFor(ws).some((kid) => kid.parent_session_id === s.id
+      && kid.archived !== true && treeSessionMatches(kid, filter, ws.id));
+  });
   if (pinned.length) {
     const pinnedSec = el("div", "tree-ws-section pinned");
     const pinnedBody = el("div", "tree-ws-body");
@@ -3621,11 +3653,14 @@ function renderTreeForList(container, list, wsId) {
   // 父节点子树和归档分组里，重复渲染）。
   const kidsFor = (s) => (childrenByParent.get(s.id) || []).filter((k) => !inArchive(k));
   if (filter) {
-    // 筛选：主会话匹配 title（无 title 回退 id），大小写不敏感；子会话随父显示
-    const match = (s) => treeSessionMatches(s, filter);
-    const matchedRoots = roots.filter(match);
+    // 筛选：主会话匹配 title（无 title 回退 id），大小写不敏感；子会话随父显示。
+    // 根节点也因「挂着的子会话命中」保留：子会话不是孤儿（父在列表里），
+    // 只链接了该 PR/issue 的子会话若让父节点被筛掉，就再没有地方渲染它。
+    const match = (s) => treeSessionMatches(s, filter, wsId);
+    const rootShown = (s) => match(s) || kidsFor(s).some(match);
+    const matchedRoots = roots.filter(rootShown);
     const matchedOrphans = orphans.filter(match);
-    const matchedArchived = archivedSessions.filter(match);
+    const matchedArchived = archivedSessions.filter(rootShown);
     if (!matchedRoots.length && !matchedOrphans.length && !matchedArchived.length) {
       container.appendChild(el("div", "tree-empty", "无匹配会话"));
     } else {

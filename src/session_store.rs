@@ -957,15 +957,55 @@ pub(crate) fn canonical_ref_url(raw: &str) -> Result<String, String> {
     ))
 }
 
-/// The two url suffixes a CANONICAL link for one GitHub object number ends
-/// with: a pull request is `…/pull/<n>`, an issue is `…/issues/<n>`.
+/// The cheap `LIKE` pattern that narrows candidate links for one GitHub object
+/// number: an object url ENDS with `/<number>`, and `…/pull/129` does not
+/// contain `/29`, so this drops the neighbours without deciding anything.
 ///
-/// `%`-prefixed because both backends match them with `LIKE`, and anchored at
-/// the END of the stored url on purpose: a plain substring match on the number
-/// would also find `129`, `290` or `pull/2`, and the sidebar filter asks "which
-/// sessions link THIS object", not "which sessions mention 29 somewhere".
-pub(crate) fn ref_url_suffixes(number: u64) -> [String; 2] {
-    [format!("%/pull/{number}"), format!("%/issues/{number}")]
+/// It is only a narrowing step on purpose — digits carry no case, so the two
+/// backends cannot disagree on it, and the real answer comes from
+/// [`ref_url_matches_number`], which both backends share.
+pub(crate) fn ref_url_number_suffix(number: u64) -> String {
+    format!("%/{number}")
+}
+
+/// The ONE decision "this stored link IS GitHub object `number`", shared by
+/// every backend so SQLite and GreptimeDB can never drift (their `LIKE` rules
+/// already disagree: SQLite's is ASCII-case-insensitive, GreptimeDB's is
+/// case-sensitive).
+///
+/// The identity is the PATH: host `github.com` (or `www.github.com`), exactly
+/// `owner/repo/pull|issues/<number>`, nothing more. So
+/// `https://example.com/?next=/pull/29` is not PR 29 (a query never carries the
+/// identity), `…/pull/29/files` is not (an extra segment), `…/pull/129` is a
+/// different object, and `/pulls/29` is not the canonical spelling. A query or
+/// fragment anywhere, or a trailing slash after the number, also disqualifies
+/// the row: it is not the canonical object url, and — the practical half —
+/// every url this accepts ends with `/<n>`, so the `LIKE` narrowing each
+/// backend does can never miss a row this accepts.
+/// The action is matched exactly for the same reason: `/PULL/29` is an
+/// un-canonicalized leftover, and letting one backend's case-insensitive
+/// `LIKE` accept it would make the two answer differently.
+pub(crate) fn ref_url_matches_number(raw: &str, number: u64) -> bool {
+    let Ok(parsed) = parse_ref_url(raw) else {
+        return false;
+    };
+    if parsed.port().is_some() || parsed.query().is_some() || parsed.fragment().is_some() {
+        return false;
+    }
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host.strip_prefix("www.").unwrap_or(&host) != "github.com" {
+        return false;
+    }
+    let segments = url_segments(&parsed);
+    let [owner, repo, action, tail] = segments.as_slice() else {
+        return false;
+    };
+    if owner.is_empty() || repo.is_empty() || !matches!(*action, "pull" | "issues") {
+        return false;
+    }
+    // Exact digits, and the number ends the path (`…/pull/29`, not
+    // `…/pull/29/`, `…/pull/029` or `…/pull/+29`).
+    *tail == number.to_string() && parsed.path().ends_with(&format!("/{number}"))
 }
 
 /// Path segments of a URL, empty segments dropped.
@@ -4380,26 +4420,36 @@ impl SessionStore {
 
     /// The ids of the sessions of this workspace whose stored link IS one
     /// GitHub object: a pull request (`…/pull/<number>`) or an issue
-    /// (`…/issues/<number>`), matched on the canonical url's trailing segment
-    /// so `29` never finds `129` or `290`. Sorted and deduplicated; a session
-    /// linking both a PR and an issue of that number is listed once.
+    /// (`…/issues/<number>`). The backends only NARROW candidate rows with the
+    /// cheap [`ref_url_number_suffix`] `LIKE`; the one shared
+    /// [`ref_url_matches_number`] predicate decides, then ids are deduplicated
+    /// and sorted (a session linking both a PR and an issue of that number is
+    /// listed once).
     ///
     /// Read-only and workspace-wide (the sidebar filter's number union), and
     /// JSONL reports the unsupported error like every other ref read — never an
     /// empty list pretending the query ran.
     pub async fn sessions_linking(&self, _root: &Path, number: u64) -> Result<Vec<String>> {
-        match self {
+        let candidates = match self {
             SessionStore::Jsonl => anyhow::bail!(SESSION_REFS_UNSUPPORTED),
             #[cfg(feature = "greptime")]
-            SessionStore::Greptime { session: db, .. } => db.sessions_linking(number).await,
+            SessionStore::Greptime { session: db, .. } => db.session_ref_candidates(number).await?,
             #[cfg(feature = "sqlite")]
             SessionStore::Sqlite { session: db, .. } => db
                 .lock()
                 .await
-                .sessions_linking(number)
+                .session_ref_candidates(number)
                 .await
-                .map_err(anyhow::Error::msg),
-        }
+                .map_err(anyhow::Error::msg)?,
+        };
+        let mut sessions: Vec<String> = candidates
+            .into_iter()
+            .filter(|(_, url)| ref_url_matches_number(url, number))
+            .map(|(session, _)| session)
+            .collect();
+        sessions.sort();
+        sessions.dedup();
+        Ok(sessions)
     }
 
     /// Insert one link and return the session's list in stored order. The URL
@@ -5622,6 +5672,50 @@ mod tests {
     fn link_is_a_valid_kind() {
         assert!(validate_ref_kind("link").is_ok());
         assert!(validate_ref_kind("commit").is_err());
+    }
+
+    /// The number search's ONE decision, shared by both backends (their `LIKE`
+    /// rules already disagree about case, so the SQL only narrows and this
+    /// predicate answers). The stored url must BE the GitHub object: a query, a
+    /// fragment, an extra segment, another host, another number or an
+    /// un-canonicalized action all stay out.
+    #[test]
+    fn ref_number_matching_uses_the_canonical_object_url() {
+        assert_eq!(ref_url_number_suffix(29), "%/29");
+        // Every url this predicate accepts ends with the number it accepted,
+        // so the cheap `LIKE` narrowing cannot miss an accepted row.
+        for url in [
+            "https://github.com/a/b/pull/29",
+            "https://www.github.com/a/b/pull/29",
+            "https://github.com/a/b/issues/29",
+            "https://github.com/A/B/pull/29",
+        ] {
+            assert!(ref_url_matches_number(url, 29), "{url} is PR 29");
+            assert!(
+                url.ends_with("/29"),
+                "the narrowing suffix must reach it: {url}"
+            );
+        }
+        for url in [
+            // A page that MENTIONS pull 29 is not pull 29.
+            "https://example.com/?next=/pull/29",
+            "https://github.com/a/b/pull/29/files",
+            "https://github.com/a/b/pull/29/",
+            "https://github.com/a/b/pull/29#discussion_r1",
+            "https://github.com/a/b/pull/29?tab=files",
+            "https://github.com/a/b/pull/129",
+            "https://github.com/a/b/pull/290",
+            "https://github.com/a/b/pull/029",
+            "https://github.com/a/b/pulls/29",
+            "https://github.com/a/b/PULL/29",
+            "https://github.com:8443/a/b/pull/29",
+            "https://gitlab.com/a/b/pull/29",
+            "https://github.com/a/b",
+            "https://github.com/a/b/pull/",
+            "not a url",
+        ] {
+            assert!(!ref_url_matches_number(url, 29), "{url} is not PR 29");
+        }
     }
 
     #[test]

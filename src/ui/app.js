@@ -97,7 +97,8 @@ const state = {
     open: false,             // 是否打开
     expanded: new Set(),     // 已展开的主会话 id（会话树；重绘时保留）
     filter: "",              // 筛选关键词（已小写化）；空 = 默认显示
-    filterRefs: new Set(),   // 筛选词是纯数字时后端回的「链接了该 PR/issue 的会话 id」并集（title/id 匹配之外）
+    filterRefs: new Map(),  // wsId → Set(会话 id)：该 workspace 里「链接了这个 PR/issue 的会话」（title/id 匹配之外的并集项）
+    filterRefGen: 0,        // 数字筛选的请求代次：输入变化/切 workspace 都 +1，迟到的旧响应据此丢弃
     filterRefTimer: null,    // 数字筛选的防抖定时器（不为每个按键查一次）
     showAllWs: new Set(),   // 每 workspace 独立：已展开全部主会话的 wsId 集合（超出 15 条限制时）
     draggingPin: false,      // 置顶拖拽进行中：轮询期间跳过树重绘，防被 capture 的行节点被重建打断（同 renameActive）
@@ -484,7 +485,14 @@ async function switchWorkspace(id, epoch) {
   lastTasksSig = "";              // 任务面板签名跟随 workspace 重置（DOM 已清空）
   lastTasksRenderedSig = "";
   state.sidebar.filter = "";
-  state.sidebar.filterRefs = new Set();   // 链接号并集随筛选词一起清空（旧 workspace 的 id 不跨用）
+  // 链接号并集按 workspace 存，切换后一并作废：旧服务器回来的响应属于旧
+  // 视图，代次 +1 让在途请求整批失效（筛选用的是各 workspace 自己的 API）。
+  state.sidebar.filterRefs = new Map();
+  state.sidebar.filterRefGen += 1;
+  if (state.sidebar.filterRefTimer) {
+    clearTimeout(state.sidebar.filterRefTimer);
+    state.sidebar.filterRefTimer = null;
+  }
   state.sidebar.showAllWs = new Set();
   // ---- 切换激活 workspace；state.token 派生跟随（全局 token 独立不变） ----
   state.workspace = ws;

@@ -6710,6 +6710,25 @@ async fn sessions_linking_matches_the_object_number_not_a_substring() {
         vec!["links-290".to_string()]
     );
     assert!(store.sessions_linking(&root, 291).await.unwrap().is_empty());
+
+    // The url must BE the object, not merely mention it: a query string, an
+    // extra path segment, and an un-canonicalized action are all other links.
+    for (owner, url) in [
+        ("lookalike", "https://example.com/?next=/pull/29"),
+        ("extra", "https://github.com/acme/widget/pull/29/files"),
+        ("upper", "https://github.com/acme/widget/PULL/29"),
+        ("other-host", "https://gitlab.com/acme/widget/pull/29"),
+    ] {
+        store
+            .add_ref(&root, owner, "link", url)
+            .await
+            .expect("link the look-alike");
+        assert_eq!(
+            store.sessions_linking(&root, 29).await.unwrap(),
+            vec!["links-29".to_string()],
+            "{url} is not PR 29"
+        );
+    }
     drop(root);
 }
 
