@@ -2407,6 +2407,14 @@ async fn add_session_link(
         // what it is (nothing is stored), and a 400 naming repo and number
         // when it does not exist.
         (Some(number), None) => {
+            // `0` is not a link either (GitHub numbers from 1), and the answer
+            // names the accepted forms like every other refusal here.
+            if number == 0 {
+                return Err(error(
+                    StatusCode::BAD_REQUEST,
+                    "send `number` (a positive integer, 27 or #27) or `url`".to_owned(),
+                ));
+            }
             let resolved =
                 crate::tools::link_ref::resolve_bare_number(workspace.as_deref(), number, None)
                     .await
@@ -7985,6 +7993,78 @@ model = "deepseek-chat"
                 .len(),
             5,
             "the refused content type adds nothing"
+        );
+    }
+
+    /// ONE number grammar on the HTTP path too (the same rule the tool and the
+    /// editor apply): `# 27` is not a number — the space makes it a URL `ref`,
+    /// which is refused — and `0` is not a link. Both refusals name the forms.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn refs_post_refuses_a_number_spelling_it_cannot_use() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        store
+            .create_meta(
+                state.factory.root(),
+                "editor",
+                Some("m"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let app = router(state.clone());
+        let post = |body: &'static str| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/sessions/editor/refs")
+                            .method("POST")
+                            .header(header::AUTHORIZATION, "Bearer sekrit")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+        // `# 27` reaches the URL arm (it is not `^#?[0-9]+$`) and is refused
+        // with the accepted forms.
+        let (status, body) = post(r##"{"url":"# 27"}"##).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body.contains("27 or #27") && body.contains("`url`") && body.contains("http(s) URL"),
+            "the refusal names the accepted forms: {body}"
+        );
+        // `0` is not a link.
+        let (status, body) = post(r#"{"number":0}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body.contains("27 or #27") && body.contains("`url`"),
+            "the refusal names the accepted forms: {body}"
+        );
+        assert!(
+            store
+                .list_refs(state.factory.root(), "editor")
+                .await
+                .unwrap()
+                .is_empty(),
+            "neither refusal stores a row"
         );
     }
 

@@ -1757,16 +1757,25 @@ async function submitChatRef(raw) {
     renderChatRefs();
     return;
   }
+  // 数字只有一种写法，与工具逐字节相同：`^#?[0-9]+$` 作用于外层 trim 过的输入
+  // （` #27 ` 是数字，`# 27` 不是）。`0` 与超出 Number.MAX_SAFE_INTEGER 的值都
+  // 不是数字——浏览器发不出一个它无法精确表示的数字，四舍五入等于去查别的对象。
+  let body = { url: text };
+  if (/^#?[0-9]+$/.test(text)) {
+    const number = Number(text.replace(/^#/, ""));
+    if (number === 0 || number > Number.MAX_SAFE_INTEGER) {
+      st.error = "编号需为 1 以上的整数（27 或 #27）或完整 URL；过大的数字请直接用 URL";
+      st.editorOpen = true;
+      renderChatRefs();
+      return;
+    }
+    body = { number };
+  }
   // 编号/纯链接的合法性只有服务端一处权威校验（POST 会把原因原样回显到编辑器）：
   // 前端不再重复一份可能漂移的规则。
   st.busy = true;
   st.error = "";
   renderChatRefs();
-  // 数字只有一种写法：可选一个 `#` 后跟数字（与工具同一条规则）。`pr27` /
-  // `issue27` 不是数字——它们按 `url` 原样发，服务端按同一规则拒绝并说明可接受
-  // 的形式。数字的 PR / Issue 由服务端判定。
-  const digits = text.replace(/^#/, "").trim();
-  const body = /^\d+$/.test(digits) ? { number: Number(digits) } : { url: text };
   // POST 期间 agent 侧可能新增/移除链接（refreshChatRefs 只换 chips，不换编辑
   // 器状态），所以回来的结果写回当前的 state.sessionRefs，而不是闭包里可能
   // 已经过期的对象。

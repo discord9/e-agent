@@ -1505,6 +1505,32 @@ async function main(){
               focusedChk("a non-GitHub URL is still just a URL",
                 JSON.stringify(plainUrl.sent)==='{"url":"https://example.org/docs/x"}',
                 "body="+JSON.stringify(plainUrl.sent));
+              // ONE number grammar, exactly: ` #27 ` is a number, `# 27` is
+              // not (the space makes it a URL `ref`, which the server refuses
+              // with the accepted forms), and the browser refuses what it
+              // cannot send EXACTLY — `0`, and anything past 2^53, which
+              // JavaScript would silently round to a different number.
+              const spaced=await submitRef(" #27 ");
+              focusedChk("` #27 ` (outer spaces only) is the number 27",
+                JSON.stringify(spaced.sent)==='{"number":27}',
+                "body="+JSON.stringify(spaced.sent));
+              const innerSpace=await submitRef("# 27");
+              focusedChk("`# 27` is NOT a number — it goes out as a URL ref",
+                JSON.stringify(innerSpace.sent)==='{"url":"# 27"}',
+                "body="+JSON.stringify(innerSpace.sent));
+              const beforeBig=refPostBodies.length;
+              const tooBig=await submitRef("9007199254740993");
+              const tooBigShown=String((host.querySelector(".chat-ref-error")||{}).textContent||"");
+              focusedChk("a number beyond 2^53 is refused in the browser, never rounded and sent",
+                refPostBodies.length===beforeBig
+                && /27/.test(tooBigShown) && /# 27|#27/.test(tooBigShown) && /URL/.test(tooBigShown),
+                "posts="+(refPostBodies.length-beforeBig)+" error="+tooBigShown);
+              const beforeZero=refPostBodies.length;
+              await submitRef("0");
+              const zeroShown=String((host.querySelector(".chat-ref-error")||{}).textContent||"");
+              focusedChk("0 is refused in the browser with the same message",
+                refPostBodies.length===beforeZero && /#27/.test(zeroShown) && /URL/.test(zeroShown),
+                "error="+zeroShown);
               const empty=await submitRef("");
               const emptyShown=String((host.querySelector(".chat-ref-error")||{}).textContent||"");
               focusedChk("empty input shows the one message naming both forms",

@@ -1314,6 +1314,19 @@ pub(crate) fn decode_history_rows(
     Ok(out)
 }
 
+// Test-only tripwire: how many times the backend delete was actually invoked.
+// An unlink that never SAW the row must not reach it, and "nothing came back"
+// is not evidence — only this count is.
+#[cfg(test)]
+thread_local! {
+    static REMOVE_REF_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_remove_ref_calls_for_test() -> usize {
+    REMOVE_REF_CALLS.with(|calls| calls.replace(0))
+}
+
 impl SessionStore {
     pub fn is_jsonl(&self) -> bool {
         matches!(self, SessionStore::Jsonl)
@@ -4520,6 +4533,8 @@ impl SessionStore {
         if !self.supports_session_refs() {
             anyhow::bail!(SESSION_REFS_UNSUPPORTED);
         }
+        #[cfg(test)]
+        REMOVE_REF_CALLS.with(|calls| calls.set(calls.get() + 1));
         let url = canonical_ref_url(url).map_err(anyhow::Error::msg)?;
         let removed = self
             .list_refs(root, session)

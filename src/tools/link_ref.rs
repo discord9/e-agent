@@ -194,13 +194,24 @@ pub(crate) async fn execute(
             );
         };
         let url = canonical_ref_url(&url)?;
+        // Read FIRST, delete second: a link this call never saw is not this
+        // call's to delete. (Deleting blind let a concurrent add that inserted
+        // the URL in between be destroyed by a caller who then reported "no
+        // such link".)
+        let refs = store
+            .list_refs(root, session)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        if !refs.iter().any(|link| link.url == url) {
+            return Err(format!("no such link: {url}"));
+        }
         let (removed, refs) = store
             .remove_ref(root, session, &url)
             .await
             .map_err(|e| format!("{e:#}"))?;
-        // The store reports what it ACTUALLY removed: nothing when the link
-        // was already gone (a concurrent unlink), and only a removed row may
-        // clear a cache entry — by its own kind and canonical URL.
+        // The store reports what it ACTUALLY removed; a row that vanished
+        // between this read and the delete is "no such link", and only a
+        // REMOVED row clears a cache entry — by its own kind and URL.
         let Some(removed) = removed else {
             return Err(format!("no such link: {url}"));
         };
@@ -248,21 +259,21 @@ fn parse_selector(tool: &str, object: &Map<String, Value>) -> Result<Selector, S
     })
 }
 
-/// The number a `ref` spells: `27` or `#27`, and nothing else.
+/// The number a `ref` spells: exactly `^#?[0-9]+$`, applied to the
+/// OUTER-TRIMMED text — `27`, `#27`, ` #27 ` and `\t27\n` are numbers;
+/// `# 27` (a space inside), `pr27`, `issue27` and `pull 29` are not.
 ///
-/// ONE syntax for both paths (tool and web editor). `pr27`, `issue27`,
-/// `pull 29` and `#pr27` are NOT numbers — no spelling may claim a kind, and
-/// a number never says which one it is: they fall through to the URL path,
-/// which refuses them with the accepted forms.
+/// ONE syntax for both paths (tool and web editor). No spelling may claim a
+/// kind, and a non-number falls through to the URL path, which refuses it with
+/// the accepted forms. `0` is refused: GitHub numbers from 1.
 fn number_of(raw: &str) -> Option<u64> {
     let text = raw.trim();
-    // One optional `#`, IMMEDIATELY followed by the digits: `# 27` is not a
-    // number (it is a `ref` that falls through to the URL path and fails).
     let digits = text.strip_prefix('#').unwrap_or(text);
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    // 0 is not a link: GitHub numbers from 1.
+    // `bytes().all(is_ascii_digit)` above is the whole check: the `#` must be
+    // the FIRST character and digits must follow it directly.
     digits.parse::<u64>().ok().filter(|number| *number > 0)
 }
 
@@ -1398,6 +1409,133 @@ mod tool_tests {
             );
             assert!(!linked["links"].as_array().unwrap().is_empty());
         }
+    }
+
+    /// ONE number grammar, and a delete that only happens for a row this call
+    /// SAW. `# 27` is not a number (a space inside), ` #27 ` is, `0` is not a
+    /// link — and every refusal names the accepted forms.
+    #[cfg(all(feature = "sqlite", unix))]
+    #[tokio::test]
+    async fn a_number_is_exactly_hash_digits_and_refusals_name_the_forms() {
+        let store = in_memory_store().await;
+        let temp = git_workspace(Some("git@github.com:acme/widget.git"));
+        let root = temp.path();
+        let workspace = Some(root);
+        let (_gh, _guard) = gh_answer("200 OK", PR_DOC);
+
+        // ` #27 ` — outer whitespace only — IS 27.
+        let linked: Value = serde_json::from_str(
+            &execute(
+                "link_ref",
+                &store,
+                root,
+                workspace,
+                "s",
+                &json!({ "ref": " #27 " }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            linked["prs"][0]["url"],
+            "https://github.com/acme/widget/pull/27"
+        );
+
+        for refused in ["# 27", "0", "#0"] {
+            let error = execute(
+                "link_ref",
+                &store,
+                root,
+                workspace,
+                "s",
+                &json!({ "ref": refused }),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.contains("27 or #27") && error.contains("full http(s) URL"),
+                "{refused:?} is not a number, and the refusal names the forms: {error}"
+            );
+        }
+        assert_eq!(
+            store.list_refs(root, "s").await.unwrap().len(),
+            1,
+            "no refused spelling stored a row"
+        );
+    }
+
+    /// An unlink whose read finds no row issues NO delete: a concurrent add
+    /// that inserted that URL in between stays, and the caller is told the
+    /// link is not there. A row that IS there is deleted, and its stored kind
+    /// is what clears the status cache.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn unlink_deletes_only_a_row_it_saw() {
+        let store = in_memory_store().await;
+        let root = std::path::Path::new("/not-a-repo");
+        let absent = "https://github.com/absent/widget/pull/7";
+        assert_eq!(
+            crate::session_store::take_remove_ref_calls_for_test(),
+            0,
+            "the tripwire starts at zero"
+        );
+        let error = execute(
+            "unlink_ref",
+            &store,
+            root,
+            None,
+            "s",
+            &json!({ "ref": absent }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error, format!("no such link: {absent}"));
+        assert_eq!(
+            crate::session_store::take_remove_ref_calls_for_test(),
+            0,
+            "an absent link must not reach the backend delete at all"
+        );
+        assert!(store.list_refs(root, "s").await.unwrap().is_empty());
+
+        // The found-row path: delete, then forget the STORED kind.
+        let url = "https://github.com/found/widget/pull/9";
+        execute("link_ref", &store, root, None, "s", &json!({ "ref": url }))
+            .await
+            .unwrap();
+        crate::link_status::seed_for_test(
+            "pr",
+            url,
+            crate::link_status::status_for_test(crate::link_status::READY, None, Vec::new(), None),
+        );
+        assert_eq!(
+            crate::link_status::cached_state("pr", url),
+            Some(crate::link_status::READY)
+        );
+        let left: Value = serde_json::from_str(
+            &execute(
+                "unlink_ref",
+                &store,
+                root,
+                None,
+                "s",
+                &json!({ "ref": url }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(left["prs"].as_array().unwrap().is_empty());
+        assert_eq!(
+            crate::session_store::take_remove_ref_calls_for_test(),
+            1,
+            "exactly one backend delete, for the row that was there"
+        );
+        assert_eq!(
+            crate::link_status::cached_state("pr", url),
+            None,
+            "the removed row's stored kind evicts its cached status"
+        );
     }
 
     /// `unlink_ref` removes by EXACT URL only. A number is refused outright and
