@@ -994,6 +994,9 @@ struct ListMetaCacheKey {
 struct CachedListMeta {
     key: ListMetaCacheKey,
     stored_at: std::time::Instant,
+    /// When the request that produced this entry STARTED its backend read. A
+    /// slower older read must not replace a newer entry with the same key.
+    fetch_start: std::time::Instant,
     /// [`crate::session_store::meta_epoch`] read BEFORE the backend fetch; a
     /// newer epoch means this process wrote metadata after that read, so the
     /// entry may predate the write and must not be served.
@@ -1033,15 +1036,32 @@ impl ListMetaCache {
             entries.remove(index);
             return None;
         }
+        // LRU: a hit makes this the most recently used entry, so cycling more
+        // keys than the cap cannot evict the one being polled.
+        let entry = entries.remove(index);
         let mut diagnostics = entry.diagnostics;
         diagnostics.cache = LIST_META_CACHE_HIT;
-        Some((entry.rows.clone(), diagnostics))
+        // The cached answer did not spend this request's time in the backend;
+        // replaying the miss's timings would mislead the slow-request log.
+        diagnostics.facade_lock_wait_ms = 0;
+        diagnostics.backend_operation_ms = 0;
+        diagnostics.query_ms = 0;
+        diagnostics.row_decode_ms = 0;
+        diagnostics.connection_lock_wait_ms = 0;
+        diagnostics.query_iteration_ms = 0;
+        diagnostics.filesystem_parse_ms = 0;
+        diagnostics.sidecars_seen = 0;
+        diagnostics.sidecars_opened = 0;
+        let rows = entry.rows.clone();
+        entries.push(entry);
+        Some((rows, diagnostics))
     }
 
     fn put(
         &self,
         key: ListMetaCacheKey,
         now: std::time::Instant,
+        fetch_start: std::time::Instant,
         epoch: u64,
         rows: Vec<crate::session_store::SessionMeta>,
         diagnostics: ListMetaDiagnostics,
@@ -1050,13 +1070,25 @@ impl ListMetaCache {
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        entries.retain(|entry| entry.key != key);
+        if let Some(index) = entries.iter().position(|entry| entry.key == key) {
+            let existing = &entries[index];
+            // Two concurrent misses: an entry from an older read (older epoch,
+            // or same epoch and an earlier fetch start) must never replace the
+            // newer one that already landed.
+            if existing.epoch > epoch
+                || (existing.epoch == epoch && existing.fetch_start > fetch_start)
+            {
+                return;
+            }
+            entries.remove(index);
+        }
         if entries.len() >= LIST_META_CACHE_CAP {
             entries.remove(0);
         }
         entries.push(CachedListMeta {
             key,
             stored_at: now,
+            fetch_start,
             epoch,
             rows,
             diagnostics,
@@ -1103,9 +1135,17 @@ where
     if let Some(hit) = cache.get(key, now, epoch) {
         return Ok(hit);
     }
+    let fetch_start = now;
     let (rows, mut diagnostics) = fetch().await?;
     diagnostics.cache = LIST_META_CACHE_MISS;
-    cache.put(key.clone(), now, epoch, rows.clone(), diagnostics);
+    cache.put(
+        key.clone(),
+        now,
+        fetch_start,
+        epoch,
+        rows.clone(),
+        diagnostics,
+    );
     Ok((rows, diagnostics))
 }
 
@@ -13153,6 +13193,91 @@ model = "deepseek-chat"
         );
     }
 
+    #[test]
+    fn list_meta_cache_keeps_the_entry_from_the_newer_read() {
+        let cache = ListMetaCache::default();
+        let key = test_cache_key("/ws", false, 0);
+        let t0 = std::time::Instant::now();
+        let t1 = t0 + std::time::Duration::from_millis(10);
+        // The newer read (started later) lands first.
+        cache.put(
+            key.clone(),
+            t1,
+            t1,
+            0,
+            vec![history_meta("new")],
+            ListMetaDiagnostics::default(),
+        );
+        // The older read, which started before it, must not replace it.
+        cache.put(
+            key.clone(),
+            t1,
+            t0,
+            0,
+            vec![history_meta("old")],
+            ListMetaDiagnostics::default(),
+        );
+        let (rows, _) = cache.get(&key, t1, 0).expect("still cached");
+        assert_eq!(rows[0].session_id, "new");
+    }
+
+    #[test]
+    fn list_meta_cache_evicts_least_recently_used_not_first_in() {
+        let cache = ListMetaCache::default();
+        let now = std::time::Instant::now();
+        let keys: Vec<_> = (0..LIST_META_CACHE_CAP)
+            .map(|i| test_cache_key("/ws", false, i as u64))
+            .collect();
+        for key in &keys {
+            cache.put(
+                key.clone(),
+                now,
+                now,
+                0,
+                vec![history_meta("row")],
+                ListMetaDiagnostics::default(),
+            );
+        }
+        // Touch the first entry so it becomes the most recently used.
+        assert!(cache.get(&keys[0], now, 0).is_some());
+        // One more key must evict entry #1, not the touched #0.
+        cache.put(
+            test_cache_key("/ws", false, 999),
+            now,
+            now,
+            0,
+            vec![history_meta("row")],
+            ListMetaDiagnostics::default(),
+        );
+        assert!(cache.get(&keys[0], now, 0).is_some(), "touched entry stays");
+        assert!(cache.get(&keys[1], now, 0).is_none(), "coldest entry went");
+    }
+
+    #[tokio::test]
+    async fn list_meta_cache_hit_reports_no_backend_work() {
+        let cache = ListMetaCache::default();
+        let key = test_cache_key("/ws", false, 0);
+        let now = std::time::Instant::now();
+        let fetch = || async {
+            let diagnostics = ListMetaDiagnostics {
+                query_ms: 42,
+                sidecars_seen: 7,
+                ..Default::default()
+            };
+            Ok((vec![history_meta("row")], diagnostics))
+        };
+        let (_, miss) = list_meta_cached(&cache, &key, now, 0, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(miss.query_ms, 42);
+        let (_, hit) = list_meta_cached(&cache, &key, now, 0, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(hit.cache, LIST_META_CACHE_HIT);
+        assert_eq!(hit.query_ms, 0, "a hit spent no backend time");
+        assert_eq!(hit.sidecars_seen, 0, "a hit opened no sidecars");
+    }
+
     #[tokio::test]
     async fn list_meta_cache_never_caches_a_failed_read() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13195,6 +13320,7 @@ model = "deepseek-chat"
         for i in 0..=LIST_META_CACHE_CAP {
             cache.put(
                 test_cache_key("/ws", false, i as u64),
+                now,
                 now,
                 0,
                 vec![history_meta(&format!("row-{i}"))],
