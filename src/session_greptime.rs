@@ -73,15 +73,26 @@ CREATE TABLE IF NOT EXISTS running_tasks (
 "#;
 
 /// DDL for the session PR/issue link table. Idempotent. One row per
-/// (workspace, session, normalised url): the URL ALONE is the identity and
-/// `kind` is an attribute of it, so linking one URL as a plain `link` and
-/// again as a `pr` is one link and an unlink by URL needs no kind.
+/// (workspace, session, normalised url) REVISION: the URL ALONE is the link
+/// identity and `kind` is an attribute of it, so linking one URL as a plain
+/// `link` and again as a `pr` is one link and an unlink by URL needs no kind.
+///
 /// `created_at_us` is the TIME INDEX and is therefore part of the row
-/// identity, so it is DERIVED FROM THE URL ([`session_ref_time_us`]) instead
-/// of the wall clock: the same URL always maps to the same row, which is what
-/// makes a repeated add a rewrite and a removal exact. This is a separate row
-/// table on purpose: links are not session metadata, so writes never touch
-/// the `sessions` snapshot log.
+/// identity, and it is the REAL insert time (UTC µs from the store's
+/// monotonic per-process clock, [`next_event_time_us`]). With this
+/// non-append, flat-sst table a different time under the same primary key is a
+/// DIFFERENT visible row, so a re-add appends a revision rather than rewriting
+/// one — while a same-primary-key same-time write is a last-write-wins rewrite
+/// of that one revision, which is why a merely non-decreasing per-process
+/// clock is enough. Reads therefore collapse revisions per URL
+/// ([`GreptimeSession::session_refs`]): `last_value(kind ORDER BY
+/// created_at_us)` is the latest stated kind and `min(created_at_us)` is the
+/// first-link position, so updating a link never moves it. A DELETE on the
+/// three primary-key columns ([`GreptimeSession::remove_session_ref`]) removes
+/// every revision of a link.
+///
+/// This is a separate row table on purpose: links are not session metadata, so
+/// writes never touch the `sessions` snapshot log.
 ///
 /// The column is `ref_url`, NOT `url`: `url` is a reserved keyword in
 /// GreptimeDB 1.2 and the SQL parser rejects an unquoted `url` identifier
@@ -197,27 +208,6 @@ fn advance_cursor(cursor: &AtomicI64, next: i64) {
     cursor.fetch_max(next, Ordering::AcqRel);
 }
 
-/// Epoch of the derived link timestamps: 2020-01-01T00:00:00Z in µs.
-const SESSION_REF_EPOCH_US: i64 = 1_577_836_800_000_000;
-
-/// The stable TIME INDEX of one session link.
-///
-/// A Greptime row is identified by (primary key, time index), so a fresh
-/// wall-clock `created_at_us` per insert made two adds of the same URL two
-/// distinct rows. Deriving the time index from the URL alone pins each
-/// logical link to one row: a repeated add — under any `kind`, which is only
-/// an attribute — rewrites the same row, and an unlink by URL matches it.
-/// Link order is therefore the URL order, not creation order — links have no
-/// meaningful creation order.
-fn session_ref_time_us(url: &str) -> i64 {
-    use sha2::Digest;
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(url.as_bytes());
-    let digest = hasher.finalize();
-    let offset = u64::from_be_bytes(digest[..8].try_into().expect("sha256 digest prefix"));
-    SESSION_REF_EPOCH_US + (offset % 1_000_000_000) as i64
-}
-
 /// One stored link row: (session, url, kind, created_at_us).
 type StoredLinkRow = (String, String, String, i64);
 
@@ -240,76 +230,84 @@ enum RefRewrite {
 }
 
 /// The steps that collapse `stored` onto one row per (session, canonical url):
-/// the rule SQLite applies on connect
-/// ([`crate::session_sqlite`]'s `normalize_session_ref_urls`).
+/// the same object-collapse SQLite applies on connect
+/// ([`crate::session_sqlite`]'s `normalize_session_ref_urls`) — oldest
+/// position, kind stated last, which is also what an upsert there leaves.
 ///
 /// A row written before URLs became the link identity can spell the object
 /// non-canonically (`…/pull/27#discussion`, `…/Acme/Widget/pull/27`). The
 /// unlink is an EXACT url match, so such a row could not be removed from its
 /// chip, and re-adding the object left a second row for it.
 ///
+/// Only that repair is planned. An object whose every stored row already
+/// spells its canonical URL is left EXACTLY as it is, whatever its
+/// timestamps: since the time index became the real insert time, those rows
+/// are the link's revision history, and a re-add under another `kind` is the
+/// newer revision the read collapses to the latest kind. Rewriting them (to an
+/// earliest-kind survivor at a derived time) would silently undo a successful
+/// kind update on the next connect. Rows written before that change keep their
+/// hash-derived timestamps: their original link order is not recoverable from
+/// the URL, so their order is left as stored rather than invented.
+///
 /// Three properties this order is built around:
 /// - INSERT before DELETE within one object, so an interrupted run leaves the
-///   link readable under its old spelling (the next connect collapses it) and
-///   no link can ever be lost.
-/// - The survivor keeps the EARLIEST `created_at_us` row's `kind` — the chip
-///   keeps the kind the human first linked it as — and is written at the time
-///   index derived from its canonical URL, which is exactly the row identity a
-///   later add or unlink of that object computes. That also re-pins a row whose
-///   legacy wall-clock index is not derived yet: the index is part of the row
-///   identity, so a stale one would make the next add of that link a second row.
-/// - A row already at its canonical URL AND at its derived time index produces
-///   no step at all: a connect on a normalized table only reads.
+///   link readable (the next connect collapses it) and no link can ever be
+///   lost.
+/// - The survivor keeps the EARLIEST `created_at_us` (the chip keeps the
+///   position the human first saw it in) and the LATEST stated `kind` (the same
+///   rule [`GreptimeSession::session_refs`] applies to revisions), and is
+///   written at that earliest row identity, so the deletes — which name the
+///   exact row identity `(url, created_at_us)` — can never take it out.
+/// - A row already at its canonical URL produces no step at all: a connect on
+///   a normalized table only reads.
 fn session_ref_rewrite(stored: &[StoredLinkRow]) -> Vec<RefRewrite> {
-    // Keyed by the stored ROW identity (canonical url, created_at_us) so merge
-    // lag that leaves physical duplicates collapses here; the key order
-    // (session, canonical url, created_at_us, stored url) puts each object's
-    // earliest row first, which is the survivor.
-    let mut rows: std::collections::BTreeMap<(String, String, i64, String), String> =
+    // Keyed by the OBJECT a row denotes — (session, canonical url) — then by
+    // the stored ROW identity (url, created_at_us), so merge lag that leaves
+    // physical duplicates collapses here. Distinct objects stay in key order,
+    // which keeps the plan deterministic.
+    type ObjectRows = std::collections::BTreeMap<(String, i64), String>;
+    let mut objects: std::collections::BTreeMap<(String, String), ObjectRows> =
         std::collections::BTreeMap::new();
     for (session, url, kind, created) in stored {
         let canonical =
             crate::session_store::canonical_ref_url(url).unwrap_or_else(|_| url.clone());
-        rows.insert(
-            (session.clone(), canonical, *created, url.clone()),
-            kind.clone(),
-        );
+        objects
+            .entry((session.clone(), canonical))
+            .or_default()
+            .insert((url.clone(), *created), kind.clone());
     }
-    let entries: Vec<_> = rows.into_iter().collect();
     let mut steps = Vec::new();
-    let mut index = 0;
-    while index < entries.len() {
-        let session = entries[index].0.0.clone();
-        let canonical = entries[index].0.1.clone();
-        let survivor_kind = entries[index].1.clone();
-        let created_us = session_ref_time_us(&canonical);
-        let mut replaced = Vec::new();
-        while index < entries.len()
-            && entries[index].0.0 == session
-            && entries[index].0.1 == canonical
-        {
-            let (_, _, created, url) = &entries[index].0;
-            if url != &canonical || *created != created_us {
-                replaced.push((url.clone(), *created));
-            }
-            index += 1;
+    for ((session, canonical), rows) in objects {
+        if rows.keys().all(|(url, _)| url == &canonical) {
+            continue; // real revisions of an already-canonical link
         }
-        if replaced.is_empty() {
-            continue;
-        }
+        let earliest_us = rows
+            .keys()
+            .map(|(_, created)| *created)
+            .min()
+            .expect("an object has at least one row");
+        // The latest stated kind: greatest created_at_us, ties broken by the
+        // stored url so the plan does not depend on read order.
+        let survivor_kind = rows
+            .iter()
+            .max_by(|((a_url, a_created), _), ((b_url, b_created), _)| {
+                (a_created, a_url).cmp(&(b_created, b_url))
+            })
+            .map(|(_, kind)| kind.clone())
+            .expect("an object has at least one row");
         steps.push(RefRewrite::Insert {
             session: session.clone(),
-            url: canonical,
+            url: canonical.clone(),
             kind: survivor_kind,
-            created_us,
+            created_us: earliest_us,
         });
         steps.extend(
-            replaced
-                .into_iter()
+            rows.keys()
+                .filter(|(url, created)| !(url == &canonical && *created == earliest_us))
                 .map(|(url, created_us)| RefRewrite::Delete {
                     session: session.clone(),
-                    url,
-                    created_us,
+                    url: url.clone(),
+                    created_us: *created_us,
                 }),
         );
     }
@@ -3065,17 +3063,25 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
     // Links are keyed by the session id passed explicitly (a workspace-
     // scoped `meta_store` can serve historical sessions the same way).
 
-    /// Every (kind, url) link for one session, in URL order. `GROUP BY` makes
-    /// the read one row per logical link even if merge lag leaves same-URL
-    /// rows in the table for a while.
+    /// Every (kind, url) link for one session, in first-link order.
+    ///
+    /// A link accumulates one REVISION per add — the time index is the real
+    /// insert time, so a re-add is a new visible row — and this read is the
+    /// per-URL aggregate over them: `last_value(kind ORDER BY created_at_us)`
+    /// is the kind stated last, `min(created_at_us)` is the position the human
+    /// first saw the chip in. Updating a link therefore never moves it behind
+    /// a link added later. Ties (two links first added in the same
+    /// microsecond) fall back to the url, like the SQLite backend. `GROUP BY
+    /// ref_url` also keeps merge lag from showing one link twice.
     pub async fn session_refs(&self, session_id: &str) -> Result<Vec<(String, String)>> {
         let rows = self
             .client
             .query(
-                "SELECT kind, ref_url FROM session_refs \
+                "SELECT last_value(kind ORDER BY created_at_us) AS kind, ref_url \
+                 FROM session_refs \
                  WHERE workspace_id = $1 AND session_id = $2 \
-                 GROUP BY kind, ref_url \
-                 ORDER BY ref_url",
+                 GROUP BY ref_url \
+                 ORDER BY min(created_at_us), ref_url",
                 &[&self.workspace_id, &session_id],
             )
             .await
@@ -3110,11 +3116,18 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
             .collect())
     }
 
-    /// Insert one link. The time index is derived from the URL, so re-adding
-    /// the same URL (under any `kind`) writes the SAME row: one link survives
-    /// and its `kind` attribute is the one last stated.
+    /// Insert one link revision at the REAL insert time (UTC µs from the
+    /// store's monotonic per-process microsecond clock, [`next_event_time_us`]).
+    ///
+    /// Re-adding the same URL — under any `kind`, which is only an attribute —
+    /// appends a revision at a new time index, i.e. a new visible row in this
+    /// non-append table; [`Self::session_refs`] collapses those back into one
+    /// link at the latest kind and the first-link position. The clock only
+    /// guarantees strictly increasing values WITHIN this process; another
+    /// process may tie, and a same-primary-key same-time write is a
+    /// last-write-wins rewrite of that one revision — not a lost link.
     pub async fn add_session_ref(&self, session_id: &str, kind: &str, url: &str) -> Result<()> {
-        let created_at = us_to_datetime(session_ref_time_us(url));
+        let created_at = us_to_datetime(next_event_time_us());
         self.client
             .execute(
                 "INSERT INTO session_refs \
@@ -3127,7 +3140,9 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
         Ok(())
     }
 
-    /// Delete one link by URL. `kind` is an attribute, so an unlink neither
+    /// Delete one link by URL: the DELETE names the three primary-key columns
+    /// only, so it takes EVERY revision of that link (the time index is not
+    /// part of the predicate). `kind` is an attribute, so an unlink neither
     /// infers nor needs it. Absent rows are a no-op.
     pub async fn remove_session_ref(&self, session_id: &str, url: &str) -> Result<()> {
         self.client
@@ -3143,10 +3158,12 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
 
     /// Rewrite every non-canonical link row of this WORKSPACE as the object it
     /// denotes, once per connect ([`session_ref_rewrite`] decides the steps and
-    /// their order). Workspace-scoped rather than session-scoped because the
-    /// table is one table: a meta store (`META_STORE_SENTINEL`) serves the
-    /// workspace's historical sessions, and the chips of any of them read the
-    /// same rows.
+    /// their order). A link whose rows already spell its canonical URL is left
+    /// exactly as stored: those rows are its revisions (real insert times), and
+    /// the read keeps the latest kind at the first position. Workspace-scoped
+    /// rather than session-scoped because the table is one table: a meta store
+    /// (`META_STORE_SENTINEL`) serves the workspace's historical sessions, and
+    /// the chips of any of them read the same rows.
     ///
     /// Best effort, like the ALTER migrations in `connect`: a repair must never
     /// make a session unopenable, and an un-normalized row only degrades that
@@ -3544,27 +3561,36 @@ mod tests {
         assert!(source.contains("pub async fn load_older_located"));
     }
 
-    /// The link time index is derived from the URL, so one URL always maps
-    /// to the same (primary key, time index) row — that is what makes a
-    /// repeated add a rewrite instead of a second row, and what lets an
-    /// unlink name only the URL.
+    /// The link read is an aggregate over REVISIONS, and the write stamps the
+    /// REAL insert time — the two facts the user-visible ordering and
+    /// latest-kind behavior rest on. This asserts statement TEXT, so it runs
+    /// without a server.
     #[test]
-    fn session_ref_time_index_is_derived_from_the_url() {
-        let first = session_ref_time_us("https://github.com/acme/widget/pull/25");
-        assert_eq!(
-            first,
-            session_ref_time_us("https://github.com/acme/widget/pull/25"),
-            "the same link must land on the same row"
+    fn link_read_keeps_the_latest_kind_at_the_first_link_position() {
+        let source = include_str!("session_greptime.rs");
+        let read = source
+            .split("pub async fn session_refs")
+            .nth(1)
+            .and_then(|rest| rest.split("pub async fn session_ref_candidates").next())
+            .expect("the per-session link read must be in this file");
+        assert!(
+            read.contains("last_value(kind ORDER BY created_at_us)"),
+            "the chip kind is the one stated last: {read}"
         );
-        assert!(first >= SESSION_REF_EPOCH_US);
-        assert!(first < SESSION_REF_EPOCH_US + 1_000_000_000);
-        // Different URLs stay different timestamps.
-        for url in [
-            "https://github.com/acme/widget/pull/26",
-            "https://example.com/docs/x",
-        ] {
-            assert_ne!(first, session_ref_time_us(url), "{url}");
-        }
+        assert!(
+            read.contains("GROUP BY ref_url") && read.contains("ORDER BY min(created_at_us)"),
+            "one row per link, in first-link order: {read}"
+        );
+        assert!(read.contains(", ref_url"), "ties fall back to url: {read}");
+        let add = source
+            .split("pub async fn add_session_ref")
+            .nth(1)
+            .and_then(|rest| rest.split("pub async fn remove_session_ref").next())
+            .expect("the link add must be in this file");
+        assert!(
+            add.contains("next_event_time_us()"),
+            "the time index is the real insert time, not derived from the URL: {add}"
+        );
     }
 
     /// Every `"`-delimited string literal in `source`. Escapes are skipped so
@@ -3837,9 +3863,9 @@ mod tests {
         let canonical = "https://github.com/acme/widget/pull/27";
         let fragment = "https://github.com/Acme/Widget/pull/27#discussion_r1729";
         let pulls = "https://github.com/acme/widget/pulls/27";
-        let derived = session_ref_time_us(canonical);
-        // Two spellings of ONE object, the earliest one a `pr`: the survivor
-        // keeps that kind, not the `link` stated last.
+        // Two spellings of ONE object, oldest first. The survivor keeps the
+        // EARLIEST position (100) and the LATEST stated kind (`link`), which is
+        // what the read would show for two revisions of one canonical URL.
         let stored: Vec<StoredLinkRow> = vec![
             ("s".into(), fragment.into(), "pr".into(), 100),
             ("s".into(), pulls.into(), "link".into(), 200),
@@ -3852,8 +3878,8 @@ mod tests {
                 RefRewrite::Insert {
                     session: "s".into(),
                     url: canonical.into(),
-                    kind: "pr".into(),
-                    created_us: derived,
+                    kind: "link".into(),
+                    created_us: 100,
                 },
                 RefRewrite::Delete {
                     session: "s".into(),
@@ -3866,8 +3892,8 @@ mod tests {
                     created_us: 200,
                 },
             ],
-            "the survivor is inserted first, at the time index a later add of \
-             the object computes; then the rows it replaces are deleted"
+            "the survivor is inserted first at the earliest position with the \
+             latest kind; then the rows it replaces are deleted by row identity"
         );
 
         let mut table = FakeRefTable {
@@ -3890,9 +3916,8 @@ mod tests {
         }
         assert_eq!(
             table.rows,
-            vec![(canonical.to_string(), "pr".to_string(), derived)],
-            "one row, one chip: the exact row a later add or unlink of the \
-             object names"
+            vec![(canonical.to_string(), "link".to_string(), 100)],
+            "one row, one chip, at the position the chip already had"
         );
 
         // A second connect only reads: the repair is idempotent.
@@ -3902,48 +3927,68 @@ mod tests {
             .map(|(url, kind, created)| ("s".to_string(), url.clone(), kind.clone(), *created))
             .collect();
         assert!(session_ref_rewrite(&normalized).is_empty());
-        // A link with no canonical spelling to change (`example.org`) still
-        // needs its LEGACY time index re-pinned to the derived one — it is part
-        // of the row identity, so a wall-clock index would make the next add of
-        // that link a second row. Nothing else is touched: another session's
-        // normalized row yields no step.
+
+        // An ALREADY-CANONICAL link is never rewritten, whatever its
+        // timestamps: these rows are the revision history the read collapses
+        // (latest kind, earliest position), and re-pinning them at an
+        // earliest-kind survivor would silently revert a successful kind
+        // update on the next connect. Old (pre-real-time) indexes stay as
+        // stored too — their original link order is not recoverable from the
+        // URL, so it is not invented. Another session's rows change nothing.
         let plain = "https://example.org/docs/x";
-        let stale: Vec<StoredLinkRow> = vec![
+        let revisions: Vec<StoredLinkRow> = vec![
             ("s".into(), plain.into(), "link".into(), 7),
-            ("t".into(), canonical.into(), "pr".into(), derived),
+            ("s".into(), plain.into(), "pr".into(), 8),
+            ("t".into(), canonical.into(), "issue".into(), 42),
+            ("t".into(), canonical.into(), "pr".into(), 43),
+        ];
+        assert!(session_ref_rewrite(&revisions).is_empty());
+
+        // Only the non-canonical spelling of an object that ALSO has canonical
+        // revisions is repaired — onto one row with the latest kind at the
+        // earliest position, and the deletes name rows, so the survivor (the
+        // identity the insert just wrote) cannot be one of them.
+        let mixed: Vec<StoredLinkRow> = vec![
+            ("s".into(), fragment.into(), "pr".into(), 100),
+            ("s".into(), canonical.into(), "pr".into(), 200),
+            ("s".into(), canonical.into(), "issue".into(), 300),
         ];
         assert_eq!(
-            session_ref_rewrite(&stale),
+            session_ref_rewrite(&mixed),
             vec![
                 RefRewrite::Insert {
                     session: "s".into(),
-                    url: plain.into(),
-                    kind: "link".into(),
-                    created_us: session_ref_time_us(plain),
+                    url: canonical.into(),
+                    kind: "issue".into(),
+                    created_us: 100,
                 },
                 RefRewrite::Delete {
                     session: "s".into(),
-                    url: plain.into(),
-                    created_us: 7,
+                    url: fragment.into(),
+                    created_us: 100,
+                },
+                RefRewrite::Delete {
+                    session: "s".into(),
+                    url: canonical.into(),
+                    created_us: 200,
+                },
+                RefRewrite::Delete {
+                    session: "s".into(),
+                    url: canonical.into(),
+                    created_us: 300,
                 },
             ]
         );
-        // Already-normalized rows (canonical url at the derived index) are
-        // only read, whatever their kind or session.
-        let normalized_plain: Vec<StoredLinkRow> = vec![(
-            "s".into(),
-            plain.into(),
-            "link".into(),
-            session_ref_time_us(plain),
-        )];
-        assert!(session_ref_rewrite(&normalized_plain).is_empty());
     }
 
-    /// Against a live database: the same URL added once as `link` and once
-    /// as `pr` leaves exactly ONE row (the URL is the identity, `kind` is an
-    /// attribute), and unlink by URL clears it without knowing the kind.
+    /// Against a live database: re-adding the same URL under another `kind`
+    /// appends a REVISION — the time index is the real insert time, so the row
+    /// identity differs and both stay visible — and the per-session read
+    /// collapses them to the kind stated LAST (the URL is the link identity,
+    /// `kind` its attribute). Unlink by URL needs no kind and takes every
+    /// revision at once.
     #[tokio::test]
-    async fn session_ref_double_add_keeps_one_row() {
+    async fn session_ref_double_add_reads_the_latest_kind_and_unlink_drops_all_revisions() {
         let conn = conn_str();
         if conn == "skipped" {
             eprintln!("skipping: GREPTIME_PG not set");
@@ -3958,9 +4003,9 @@ mod tests {
         assert_eq!(
             session.session_refs(&sid).await.unwrap(),
             vec![("pr".to_string(), url.to_string())],
-            "one URL, one row, the last stated kind"
+            "one URL, one link: the kind stated last"
         );
-        let rows = session
+        let revisions = session
             .client
             .query(
                 "SELECT kind, ref_url FROM session_refs \
@@ -3969,9 +4014,107 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(rows.len(), 1, "one logical link = one physical row");
+        assert_eq!(
+            revisions.len(),
+            2,
+            "a re-add is a newer revision (a different row identity), not a \
+             rewrite of the same row"
+        );
         session.remove_session_ref(&sid, url).await.unwrap();
         assert!(session.session_refs(&sid).await.unwrap().is_empty());
+        let revisions = session
+            .client
+            .query(
+                "SELECT kind, ref_url FROM session_refs \
+                 WHERE workspace_id = $1 AND session_id = $2",
+                &[&wid, &sid],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            revisions.len(),
+            0,
+            "the unlink names the three primary-key columns, so every revision \
+             of the link is gone"
+        );
+    }
+
+    /// Against a live database: chips are ordered by FIRST-link time, so
+    /// updating a link that was added before another one must not move it
+    /// behind that other one. A reconnect (which runs the link normalization)
+    /// must not move it either — the canonical revisions are its history.
+    #[tokio::test]
+    async fn session_ref_update_keeps_the_first_link_position() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let wid = workspace_id();
+        let sid = format!("test-gt-refs-order-{}", crate::session::new_id());
+        let session = GreptimeSession::connect(&conn, &wid, &sid).await.unwrap();
+        let first = "https://github.com/acme/widget/pull/25";
+        let second = "https://github.com/acme/widget/issues/22";
+        session.add_session_ref(&sid, "link", first).await.unwrap();
+        session.add_session_ref(&sid, "pr", second).await.unwrap();
+        // Re-state `first` — under another kind, at a later insert time.
+        session.add_session_ref(&sid, "issue", first).await.unwrap();
+        let expected = vec![
+            ("issue".to_string(), first.to_string()),
+            ("pr".to_string(), second.to_string()),
+        ];
+        assert_eq!(
+            session.session_refs(&sid).await.unwrap(),
+            expected,
+            "A was linked first, so it stays first after the update"
+        );
+        drop(session);
+
+        let reconnected = GreptimeSession::connect(&conn, &wid, &sid).await.unwrap();
+        assert_eq!(
+            reconnected.session_refs(&sid).await.unwrap(),
+            expected,
+            "a reconnect neither reorders the chip nor reverts its kind"
+        );
+        reconnected.remove_session_ref(&sid, first).await.unwrap();
+        reconnected.remove_session_ref(&sid, second).await.unwrap();
+        assert!(
+            reconnected.session_refs(&sid).await.unwrap().is_empty(),
+            "cleanup leaves no chip behind"
+        );
+    }
+
+    /// Against a live database, the regression the real-timestamp switch
+    /// fixes: the connect-time normalization used to re-insert canonical rows
+    /// as an EARLIEST-kind survivor, so a reconnect silently reverted a
+    /// successful kind update. Canonical rows are its revision history now and
+    /// must be left alone.
+    #[tokio::test]
+    async fn reconnect_after_a_kind_update_still_reads_the_updated_kind() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let wid = workspace_id();
+        let sid = format!("test-gt-refs-reconnect-{}", crate::session::new_id());
+        let session = GreptimeSession::connect(&conn, &wid, &sid).await.unwrap();
+        let url = "https://github.com/acme/widget/pull/25";
+        session.add_session_ref(&sid, "link", url).await.unwrap();
+        session.add_session_ref(&sid, "pr", url).await.unwrap();
+        drop(session);
+        for attempt in 1..=2 {
+            let reconnected = GreptimeSession::connect(&conn, &wid, &sid).await.unwrap();
+            assert_eq!(
+                reconnected.session_refs(&sid).await.unwrap(),
+                vec![("pr".to_string(), url.to_string())],
+                "reconnect {attempt} keeps the updated kind"
+            );
+            drop(reconnected);
+        }
+        let last = GreptimeSession::connect(&conn, &wid, &sid).await.unwrap();
+        last.remove_session_ref(&sid, url).await.unwrap();
+        assert!(last.session_refs(&sid).await.unwrap().is_empty());
     }
 
     #[test]

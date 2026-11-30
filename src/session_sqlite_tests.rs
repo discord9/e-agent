@@ -6620,6 +6620,59 @@ async fn session_refs_key_on_the_url_so_one_url_is_one_link() {
     assert!(session.session_refs(&sid).await.unwrap().is_empty());
 }
 
+/// Ordering parity with the Greptime backend: the chip order is
+/// `(first-link time, url)`, which is `min(created_at_us), ref_url` there.
+/// Rows are written directly so the order does not depend on the wall clock: a
+/// tie on `created_at_us` falls back to the url, and a later time sorts last
+/// wherever its url sorts.
+#[tokio::test]
+async fn session_refs_order_by_created_at_then_url() {
+    let (dir, path) = temp_db();
+    let p = path.to_str().unwrap();
+    // Connect once so the schema exists, then pin exact times.
+    drop(SqliteSession::connect(p, "w", "s").await.expect("connect"));
+    {
+        let db = turso::Builder::new_local(p).build().await.unwrap();
+        let conn = db.connect().unwrap();
+        for (url, kind, created) in [
+            ("https://github.com/acme/widget/pull/9", "pr", 20_i64),
+            ("https://github.com/acme/widget/issues/3", "issue", 10_i64),
+            ("https://github.com/acme/widget/pull/1", "pr", 20_i64),
+        ] {
+            conn.execute(
+                "INSERT INTO session_refs (workspace_id, session_id, url, kind, created_at_us) \
+                 VALUES ('w', 's', ?1, ?2, ?3)",
+                (url, kind, created),
+            )
+            .await
+            .unwrap();
+        }
+    }
+    let session = SqliteSession::connect(p, "w", "s")
+        .await
+        .expect("reconnect");
+    assert_eq!(
+        session.session_refs("s").await.unwrap(),
+        vec![
+            (
+                "issue".to_owned(),
+                "https://github.com/acme/widget/issues/3".to_owned()
+            ),
+            (
+                "pr".to_owned(),
+                "https://github.com/acme/widget/pull/1".to_owned()
+            ),
+            (
+                "pr".to_owned(),
+                "https://github.com/acme/widget/pull/9".to_owned()
+            ),
+        ],
+        "created_at_us ascending, then url ascending"
+    );
+    drop(session);
+    drop(dir);
+}
+
 /// The sidebar filter's number query asks "which sessions of this workspace
 /// LINK this object". Three sessions: one links `#29`, one links `#129`, one
 /// links nothing — `29` must answer the first id and only it. The match is the
