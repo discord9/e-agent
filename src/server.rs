@@ -26,7 +26,12 @@
 //! | GET    | `/api/sessions/{id}/goal`         | current goal snapshot (or null)     |
 //! | POST   | `/api/sessions/{id}/goal`         | create / pause / resume / clear / continue the goal |
 //! | PUT    | `/api/sessions/{id}/title`        | rename a session                  |
-//! | DELETE | `/api/sessions/{id}`              | cancel + remove from the registry  |
+//! | GET    | `/api/sessions/{id}/refs`         | PR/issue links (`supported: false` on JSONL) |
+//! | POST   | `/api/sessions/{id}/refs`         | add one PR/issue link             |
+//! | DELETE | `/api/sessions/{id}/refs`         | remove one PR/issue link          |
+//! | GET    | `/api/sessions/{id}/refs/status`  | chip states + detail lines, `gh`-backed, 60 s cache |
+//! | POST   | `/api/sessions/{id}/refs/watch`   | "check now": wake the PR watcher for one ordinary poll |
+//! | GET    | `/api/refs/search`                | sessions of this workspace linking PR/issue `number` (sidebar filter) |
 //! | GET    | `/api/tasks`                        | running background tasks, all sessions |
 //! | DELETE | `/api/sessions/{id}/tasks/{task_id}` | cancel one background task          |
 //! | GET    | `/api/sessions/{id}/tasks/{task_id}/output` | full output of a running bash task |
@@ -38,6 +43,8 @@
 //! `Authorization: Bearer <token>` or `?token=<token>`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -58,12 +65,15 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::agent::{AgentEvent, CancellationSource, Message, Model, SessionEntry, preview};
+use crate::config::SessionBackend;
 use crate::delegate::Sessions;
 use crate::runner::{
     IdlePolicy, PromptSubmission, SessionHandle, SessionStatus, SessionTask, UserInputRequest,
     WeakSessionHandle,
 };
-use crate::session_factory::{EffortOverride, SessionBuild, SessionFactory, UnfinishedPolicy};
+use crate::session_factory::{
+    EffortOverride, SessionAlreadyLive, SessionBuild, SessionFactory, UnfinishedPolicy,
+};
 use crate::session_store::{
     FinishedTask, ListMetaDiagnostics, SessionStore, UsageDashboardMetadata, UsageDashboardRow,
 };
@@ -284,9 +294,17 @@ fn router(state: Arc<AppState>) -> Router {
             get(session_goal_get).post(session_goal_post),
         )
         .route("/api/sessions/{id}/title", put(session_title))
+        .route(
+            "/api/sessions/{id}/refs",
+            get(session_links)
+                .post(add_session_link)
+                .delete(remove_session_link),
+        )
+        .route("/api/sessions/{id}/refs/status", get(session_link_statuses))
+        .route("/api/sessions/{id}/refs/watch", post(wake_session_refs))
+        .route("/api/refs/search", get(refs_search))
         .route("/api/sessions/{id}/pin", put(session_pin))
         .route("/api/sessions/{id}/archive", put(session_archive))
-        .route("/api/sessions/{id}", delete(delete_session))
         .route("/api/tasks", get(list_tasks))
         .route("/api/tasks/finished", get(finished_tasks))
         .route("/api/sessions/{id}/tasks/{task_id}", delete(cancel_task))
@@ -489,7 +507,7 @@ pub struct LiveSession {
     pub handle: SessionHandle,
     pub local_permit: Option<crate::session_factory::LocalSessionPermit>,
     /// `runner.start(None)` task; dropped (aborting the runner) when the
-    /// session is deleted or the process exits.
+    /// process exits.
     pub task: SessionTask,
     pub store: SessionStore,
     pub background: BackgroundTasks,
@@ -570,15 +588,8 @@ pub enum SessionRef {
     Live(Arc<LiveSession>),
     /// A subagent registered in a parent's `Sessions` registry
     /// (key = background-task id, `entry.session_id` is the address).
-    /// The parent and task id are kept so `DELETE /api/sessions/{id}` can
-    /// truly terminate the subagent through the parent's
-    /// `BackgroundTasks::cancel_with_source(task_id, …)` — a plain `handle().cancel()`
-    /// only interrupts the current turn and must not be relied on to end a
-    /// delegate.
     Subagent {
         entry: Arc<crate::delegate::SessionEntry>,
-        parent: Arc<LiveSession>,
-        task_id: u64,
     },
 }
 
@@ -944,6 +955,211 @@ struct ListSessionsTiming {
     list_meta_diagnostics: Option<ListMetaDiagnostics>,
 }
 
+/// How long one historical metadata listing may be reused. The sidebar polls
+/// every 2 s; every metadata write made by THIS process bumps
+/// [`crate::session_store::meta_epoch`] and is visible on the very next poll,
+/// so the TTL only bounds cross-process staleness (and the steady-state cost
+/// of a write-free workspace).
+const LIST_META_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Upper bound on cached listings. A client cycling through workspaces (or
+/// between the filtered and unfiltered sidebar shapes) must not grow this
+/// per-process cache without bound; eight entries is far more than one
+/// browser polls. The oldest insertion is evicted first.
+const LIST_META_CACHE_CAP: usize = 8;
+
+const LIST_META_CACHE_HIT: &str = "hit";
+const LIST_META_CACHE_MISS: &str = "miss";
+
+/// Identity of one cached historical listing: the backend/workspace it was
+/// read from, whether the sidebar filter was pushed into the query, and —
+/// when it was — a hash of the SORTED live-id set. The filter's answer
+/// depends on the ids' content, so neither their count nor their pointer
+/// identity may key this cache.
+#[derive(Clone, Debug, PartialEq)]
+struct ListMetaCacheKey {
+    backend: SessionBackend,
+    root: PathBuf,
+    sidebar_filtered: bool,
+    live_ids_hash: u64,
+}
+
+struct CachedListMeta {
+    key: ListMetaCacheKey,
+    stored_at: std::time::Instant,
+    /// When the request that produced this entry STARTED its backend read. A
+    /// slower older read must not replace a newer entry with the same key.
+    fetch_start: std::time::Instant,
+    /// [`crate::session_store::meta_epoch`] read BEFORE the backend fetch; a
+    /// newer epoch means this process wrote metadata after that read, so the
+    /// entry may predate the write and must not be served.
+    epoch: u64,
+    rows: Vec<crate::session_store::SessionMeta>,
+    diagnostics: ListMetaDiagnostics,
+}
+
+/// Short-TTL cache of the historical metadata list
+/// (`list_meta_with_diagnostics`). It caches ONLY the backend listing, never
+/// the merged response: live registry rows (status/busy/last_active) change
+/// on every poll and are merged fresh.
+#[derive(Default)]
+struct ListMetaCache {
+    entries: Mutex<Vec<CachedListMeta>>,
+}
+
+impl ListMetaCache {
+    fn get(
+        &self,
+        key: &ListMetaCacheKey,
+        now: std::time::Instant,
+        epoch: u64,
+    ) -> Option<(Vec<crate::session_store::SessionMeta>, ListMetaDiagnostics)> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let index = entries.iter().position(|entry| entry.key == *key)?;
+        let entry = &entries[index];
+        if entry.epoch != epoch
+            || now.saturating_duration_since(entry.stored_at) >= LIST_META_CACHE_TTL
+        {
+            // Stale by time or by a write that happened after the read: it
+            // can never become fresh again, so drop it instead of keeping it
+            // for the life of the process.
+            entries.remove(index);
+            return None;
+        }
+        // LRU: a hit makes this the most recently used entry, so cycling more
+        // keys than the cap cannot evict the one being polled.
+        let entry = entries.remove(index);
+        let mut diagnostics = entry.diagnostics;
+        diagnostics.cache = LIST_META_CACHE_HIT;
+        // The cached answer did not spend this request's time in the backend;
+        // replaying the miss's timings would mislead the slow-request log.
+        diagnostics.facade_lock_wait_ms = 0;
+        diagnostics.backend_operation_ms = 0;
+        diagnostics.query_ms = 0;
+        diagnostics.row_decode_ms = 0;
+        diagnostics.connection_lock_wait_ms = 0;
+        diagnostics.query_iteration_ms = 0;
+        diagnostics.filesystem_parse_ms = 0;
+        diagnostics.sidecars_seen = 0;
+        diagnostics.sidecars_opened = 0;
+        let rows = entry.rows.clone();
+        entries.push(entry);
+        Some((rows, diagnostics))
+    }
+
+    fn put(
+        &self,
+        key: ListMetaCacheKey,
+        now: std::time::Instant,
+        fetch_start: std::time::Instant,
+        epoch: u64,
+        rows: Vec<crate::session_store::SessionMeta>,
+        diagnostics: ListMetaDiagnostics,
+    ) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(index) = entries.iter().position(|entry| entry.key == key) {
+            let existing = &entries[index];
+            // Two concurrent misses: an entry from an older read (older epoch,
+            // or same epoch and an earlier fetch start) must never replace the
+            // newer one that already landed.
+            if existing.epoch > epoch
+                || (existing.epoch == epoch && existing.fetch_start > fetch_start)
+            {
+                return;
+            }
+            entries.remove(index);
+        }
+        if entries.len() >= LIST_META_CACHE_CAP {
+            entries.remove(0);
+        }
+        entries.push(CachedListMeta {
+            key,
+            stored_at: now,
+            fetch_start,
+            epoch,
+            rows,
+            diagnostics,
+        });
+    }
+}
+
+fn list_meta_cache() -> &'static ListMetaCache {
+    static CACHE: std::sync::OnceLock<ListMetaCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(ListMetaCache::default)
+}
+
+/// Content hash of the sidebar's live-id set: sorted, so `HashSet` iteration
+/// order and pointer identity never leak into the cache key, and covering
+/// every id, so two sets of the same size never collide.
+fn live_ids_hash(live: &HashSet<String>) -> u64 {
+    let mut ids: Vec<&str> = live.iter().map(String::as_str).collect();
+    ids.sort_unstable();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for id in ids {
+        id.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// [`ListMetaCache`] lookup plus the backend read on a miss. `now` and
+/// `epoch` are injected so tests can drive the TTL and invalidation without
+/// sleeping or racing the process-wide writer counter; `fetch` is the
+/// backend seam (tests count how often it runs). Errors are never cached: a
+/// degraded/errored read is retried by the next request.
+async fn list_meta_cached<F, Fut>(
+    cache: &ListMetaCache,
+    key: &ListMetaCacheKey,
+    now: std::time::Instant,
+    epoch: u64,
+    fetch: F,
+) -> anyhow::Result<(Vec<crate::session_store::SessionMeta>, ListMetaDiagnostics)>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<
+        Output = anyhow::Result<(Vec<crate::session_store::SessionMeta>, ListMetaDiagnostics)>,
+    >,
+{
+    if let Some(hit) = cache.get(key, now, epoch) {
+        return Ok(hit);
+    }
+    let fetch_start = now;
+    let (rows, mut diagnostics) = fetch().await?;
+    diagnostics.cache = LIST_META_CACHE_MISS;
+    cache.put(
+        key.clone(),
+        now,
+        fetch_start,
+        epoch,
+        rows.clone(),
+        diagnostics,
+    );
+    Ok((rows, diagnostics))
+}
+
+// Test-only tripwire: counts backend list reads on the CURRENT test thread,
+// so the cache-hit test can prove a repeated poll never reaches the backend.
+// Thread-local so parallel tests never see each other's reads.
+#[cfg(test)]
+thread_local! {
+    static LIST_META_BACKEND_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_list_meta_backend_call() {
+    LIST_META_BACKEND_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(test)]
+fn take_list_meta_backend_calls() -> usize {
+    LIST_META_BACKEND_CALLS.with(std::cell::Cell::take)
+}
+
 /// Whether the request should emit a structured warning. Pure so the
 /// threshold/degraded predicate is unit-testable.
 const LIST_SESSIONS_OVERSIZED_BYTES: u128 = 131_072;
@@ -1224,31 +1440,46 @@ async fn list_sessions(
     };
     let phase_start = std::time::Instant::now();
     // Historical sessions from the metadata table (Greptime/SQLite audit
-    // table; JSONL `.meta.jsonl` sidecars).
-    let historical_result = {
-        #[cfg(feature = "greptime")]
-        if let Some(store) = request_read_store.as_ref() {
-            store.list_meta_with_diagnostics(root, sidebar_filter).await
-        } else if request_read_failed {
-            Err(anyhow!(
-                "ephemeral Greptime sessions read connection unavailable"
-            ))
-        } else {
-            async {
-                let store = meta_store(&state).await?;
-                store.list_meta_with_diagnostics(root, sidebar_filter).await
-            }
-            .await
-        }
-        #[cfg(not(feature = "greptime"))]
-        {
-            async {
-                let store = meta_store(&state).await?;
-                store.list_meta_with_diagnostics(root, sidebar_filter).await
-            }
-            .await
-        }
+    // table; JSONL `.meta.jsonl` sidecars). The short-TTL cache key covers
+    // the backend/workspace, whether the sidebar filter is pushed down, and
+    // the filter's live-id content; any metadata write made by this process
+    // bumps the epoch and forces a re-read on the very next poll.
+    let cache_key = ListMetaCacheKey {
+        backend: state.factory.backend().clone(),
+        root: root.to_path_buf(),
+        sidebar_filtered: sidebar_filter.is_some(),
+        live_ids_hash: sidebar_filter.map(live_ids_hash).unwrap_or(0),
     };
+    let read_epoch = crate::session_store::meta_epoch();
+    let historical_result = list_meta_cached(
+        list_meta_cache(),
+        &cache_key,
+        phase_start,
+        read_epoch,
+        || async {
+            #[cfg(test)]
+            count_list_meta_backend_call();
+            #[cfg(feature = "greptime")]
+            {
+                if let Some(store) = request_read_store.as_ref() {
+                    store.list_meta_with_diagnostics(root, sidebar_filter).await
+                } else if request_read_failed {
+                    Err(anyhow!(
+                        "ephemeral Greptime sessions read connection unavailable"
+                    ))
+                } else {
+                    let store = meta_store(&state).await?;
+                    store.list_meta_with_diagnostics(root, sidebar_filter).await
+                }
+            }
+            #[cfg(not(feature = "greptime"))]
+            {
+                let store = meta_store(&state).await?;
+                store.list_meta_with_diagnostics(root, sidebar_filter).await
+            }
+        },
+    )
+    .await;
     let historical = match historical_result {
         Ok((list, diagnostics)) => {
             timing.list_meta_diagnostics = Some(diagnostics);
@@ -1489,6 +1720,7 @@ fn list_sessions_slow_event(
         sidecars_seen = diagnostics.map(|d| d.sidecars_seen),
         sidecars_opened = diagnostics.map(|d| d.sidecars_opened),
         logical_rows = diagnostics.map(|d| d.logical_rows),
+        cache = diagnostics.map(|d| d.cache),
         "GET /api/sessions completed slowly or in degraded mode"
     );
 }
@@ -1541,8 +1773,8 @@ async fn create_session(
     });
     state.registry.insert(id.clone(), session.clone());
     // 桌宠总结：每个 turn（Busy→Idle）结束时后台生成一句话中文总结并缓存。
-    // 监听任务订阅 runner 的 status watch（不改 runner.rs）；会话删除/运行器
-    // 退出（watch sender drop）时自动结束。
+    // 监听任务订阅 runner 的 status watch（不改 runner.rs）；运行器退出
+    // （watch sender drop）时自动结束。
     spawn_summary_listener(state.clone(), id.clone(), session.clone());
     Ok((
         StatusCode::CREATED,
@@ -1568,14 +1800,21 @@ async fn build_session(
             UnfinishedPolicy::Consume,
         )
         .await
-        .map_err(|e| {
-            let message = format!("{e:#}");
-            if message.contains("already live locally") {
-                error(StatusCode::CONFLICT, message)
-            } else {
-                error(StatusCode::INTERNAL_SERVER_ERROR, message)
-            }
-        })
+        .map_err(|e| error(session_status(&e), format!("{e:#}")))
+}
+
+/// HTTP status for one failed session build/fork: the typed admission
+/// rejection is the only expected conflict, everything else is a genuine
+/// server failure. The rendered message is never inspected, so rewording an
+/// error (or adding one) cannot flip a `409` into a `500` or vice versa.
+fn session_status(e: &anyhow::Error) -> StatusCode {
+    if e.chain()
+        .any(|cause| cause.downcast_ref::<SessionAlreadyLive>().is_some())
+    {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
 }
 
 /// Resolve a session id to something the web can attach to: the main
@@ -1588,13 +1827,9 @@ fn live(state: &AppState, id: &str) -> Result<SessionRef, (StatusCode, String)> 
         return Ok(SessionRef::Live(session));
     }
     for (_session_id, session) in state.registry.list() {
-        for (task_id, entry) in session.sessions.list() {
+        for (_task_id, entry) in session.sessions.list() {
             if entry.session_id == id {
-                return Ok(SessionRef::Subagent {
-                    entry,
-                    parent: session,
-                    task_id,
-                });
+                return Ok(SessionRef::Subagent { entry });
             }
         }
     }
@@ -1642,6 +1877,9 @@ async fn session_prompt(
             StatusCode::CONFLICT,
             format!("session {id} has finished"),
         )),
+        // Plain text naming the allowed option ids: the question stays
+        // answerable, so this is a client-side 400, not a conflict.
+        PromptSubmission::Invalid(detail) => Err(error(StatusCode::BAD_REQUEST, detail)),
     }
 }
 
@@ -2064,6 +2302,465 @@ async fn session_goal_post(
     Ok(StatusCode::ACCEPTED)
 }
 
+// ----------------------------------------------------------------------
+// Session PR/issue links
+// ----------------------------------------------------------------------
+
+/// One chip. `label` is the full identity — the tooltip, `unlink_ref`, and the
+/// model-facing tool all use it; `short` is what the chip prints when the link
+/// lives in the session's OWN repository (`#27`, `#22`), because that
+/// session's `origin` already says which repository it is.
+#[derive(Serialize)]
+struct RefChip {
+    kind: String,
+    url: String,
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    short: Option<String>,
+}
+
+/// One session's link list. `supported: false` is the JSONL answer — never
+/// an empty list pretending the backend worked.
+#[derive(Serialize)]
+struct SessionLinksView {
+    supported: bool,
+    refs: Vec<RefChip>,
+}
+
+/// Chips for one session's rows: shorten exactly the links that point at the
+/// session's own repository. An unresolvable origin shortens nothing — "same
+/// repository" is a claim that needs evidence.
+async fn ref_chips(
+    workspace: Option<&std::path::Path>,
+    refs: Vec<crate::session_store::SessionRef>,
+) -> Vec<RefChip> {
+    let own = crate::tools::link_ref::origin_repo(workspace).await;
+    refs.into_iter()
+        .map(|link| RefChip {
+            short: crate::link_status::same_repo_short(&link.kind, &link.url, own.as_deref()),
+            kind: link.kind,
+            url: link.url,
+            label: link.label,
+        })
+        .collect()
+}
+
+/// The store that owns one session's rows: its live store when the session
+/// is running, otherwise the workspace-scoped meta store (the `session_refs`
+/// methods take the session id explicitly).
+async fn session_links_store(
+    state: &AppState,
+    id: &str,
+) -> Result<SessionStore, (StatusCode, String)> {
+    match live(state, id) {
+        Ok(SessionRef::Live(session)) => Ok(session.store.clone()),
+        Ok(SessionRef::Subagent { entry, .. }) => Ok(entry.store.clone()),
+        Err(_) => meta_store(state)
+            .await
+            .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"))),
+    }
+}
+
+/// `GET /api/sessions/{id}/refs` — the session's chips in the backend's
+/// stable link order (see `SessionStore::list_refs`).
+async fn session_links(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<SessionLinksView>, (StatusCode, String)> {
+    let store = session_links_store(&state, &id).await?;
+    if !store.supports_session_refs() {
+        return Ok(Json(SessionLinksView {
+            supported: false,
+            refs: Vec::new(),
+        }));
+    }
+    let refs = store
+        .list_refs(state.factory.root(), &id)
+        .await
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let workspace = session_git_workspace(&state, live(&state, &id).ok().as_ref());
+    Ok(Json(SessionLinksView {
+        supported: true,
+        refs: ref_chips(workspace.as_deref(), refs).await,
+    }))
+}
+
+/// One workspace's answer: the ids of the sessions whose stored link is that
+/// GitHub object. `supported: false` is the JSONL answer — never an empty list
+/// pretending the query ran.
+#[derive(Serialize)]
+struct RefSearchView {
+    supported: bool,
+    sessions: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RefSearchQuery {
+    #[serde(default)]
+    number: Option<String>,
+}
+
+/// `GET /api/refs/search?number=29` — which sessions of THIS workspace link
+/// pull request or issue 29. Read-only: it is the sidebar filter's number
+/// union, so it never writes, migrates or polls.
+///
+/// The number is validated here rather than by the extractor's type: a junk
+/// value must be a 400 with a reason, and `0` is not a GitHub object.
+async fn refs_search(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<RefSearchQuery>,
+) -> Result<Json<RefSearchView>, (StatusCode, String)> {
+    let raw = query
+        .number
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .ok_or_else(|| {
+            error(
+                StatusCode::BAD_REQUEST,
+                "`number` is required, e.g. /api/refs/search?number=29".to_owned(),
+            )
+        })?;
+    let number = raw
+        .parse::<u64>()
+        .ok()
+        .filter(|number| *number > 0)
+        .ok_or_else(|| {
+            error(
+                StatusCode::BAD_REQUEST,
+                format!("`number` must be a positive integer, not {raw:?}"),
+            )
+        })?;
+    let store = meta_store(&state)
+        .await
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    if !store.supports_session_refs() {
+        return Ok(Json(RefSearchView {
+            supported: false,
+            sessions: Vec::new(),
+        }));
+    }
+    let sessions = store
+        .sessions_linking(state.factory.root(), number)
+        .await
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    Ok(Json(RefSearchView {
+        supported: true,
+        sessions,
+    }))
+}
+
+/// One session's link statuses, keyed by the stored URL (the identity the
+/// frontend already holds). `supported: false` is the JSONL answer.
+#[derive(Serialize)]
+struct SessionLinkStatusView {
+    supported: bool,
+    statuses: std::collections::BTreeMap<String, crate::link_status::LinkStatus>,
+}
+
+/// `GET /api/sessions/{id}/refs/status` — the chip's state dot and the one
+/// line behind it, for every PR/issue link, from the 60-second in-memory
+/// cache. Nothing is persisted and nothing polls: the frontend asks when it
+/// opens a session and when it refreshes the link list.
+///
+/// A link GitHub cannot be asked about (another forge, a plain link, a fetch
+/// that failed) stays listed: a PR/issue reports `unknown`, and a plain link
+/// has no status entry at all.
+#[derive(Deserialize, Default)]
+struct LinkStatusQuery {
+    /// `refresh=1` bypasses the 60-second chip cache; it is only used by the
+    /// explicit per-link retry and the header's refresh-all action.
+    #[serde(default)]
+    refresh: Option<String>,
+    /// Limit a refresh to one stored URL (the popover retry).
+    #[serde(default)]
+    url: Option<String>,
+}
+
+async fn session_link_statuses(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<LinkStatusQuery>,
+) -> Result<Json<SessionLinkStatusView>, (StatusCode, String)> {
+    let store = session_links_store(&state, &id).await?;
+    let mut statuses = std::collections::BTreeMap::new();
+    if !store.supports_session_refs() {
+        return Ok(Json(SessionLinkStatusView {
+            supported: false,
+            statuses,
+        }));
+    }
+    let refs = store
+        .list_refs(state.factory.root(), &id)
+        .await
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    let refresh = query
+        .refresh
+        .as_deref()
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    let now = std::time::Instant::now();
+    // One fetch per distinct stored URL, even if a backend ever returns the
+    // same identity twice. A per-link retry only looks at that URL.
+    let mut seen = std::collections::HashSet::new();
+    for link in &refs {
+        if query.url.as_deref().is_some_and(|url| url != link.url) {
+            continue;
+        }
+        if !seen.insert(link.url.clone()) {
+            continue;
+        }
+        match crate::link_status::target(&link.kind, &link.url) {
+            Some(target) => {
+                // Both answers are DISPLAY observations: they update the chip
+                // and the 60-second window. Neither replaces the watcher's
+                // add-time baseline, so a refresh can never erase the change
+                // the watcher has yet to report.
+                let status = if refresh {
+                    crate::link_status::refresh(crate::link_status::cache(), &target, now).await
+                } else {
+                    crate::link_status::status(crate::link_status::cache(), &target, now).await
+                };
+                statuses.insert(link.url.clone(), status);
+            }
+            // A plain link has no state; a PR/issue we cannot ask GitHub
+            // about is `unknown`, never a guess.
+            None if link.kind != "link" => {
+                statuses.insert(link.url.clone(), crate::link_status::LinkStatus::unknown());
+            }
+            None => {}
+        }
+    }
+    Ok(Json(SessionLinkStatusView {
+        supported: true,
+        statuses,
+    }))
+}
+
+/// One link, named one way: `number` or `url`. `deny_unknown_fields` because
+/// an old client posting `{"kind":"link","url":…}` would otherwise have its
+/// `kind` silently dropped — and be added as something else entirely.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkBody {
+    #[serde(default)]
+    number: Option<u64>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+/// The directory Git is read from for one session's links: a live main
+/// session works in the workspace root, a live subagent in its own `cwd`.
+/// A historical session has no known workspace, so `None` makes the number
+/// form require a full URL instead of resolving someone else's `origin`.
+fn session_git_workspace(state: &AppState, live: Option<&SessionRef>) -> Option<PathBuf> {
+    match live {
+        Some(SessionRef::Live(_)) => Some(state.factory.root().to_path_buf()),
+        Some(SessionRef::Subagent { entry, .. }) => Some(PathBuf::from(entry.cwd.as_str())),
+        None => None,
+    }
+}
+
+/// `POST /api/sessions/{id}/refs` — add one link. The body is ONE selector:
+/// a `number` (`27` or `#27`), resolved through the session's own workspace
+/// `origin`, or a `url`. There is no `kind`: a number's kind is DETECTED (one
+/// repository shares a number space between issues and pull requests, so
+/// GitHub is asked which one that number is — see
+/// `link_ref::resolve_bare_number`), and a URL's kind comes from its own path
+/// (a GitHub pull/issue URL is that object, everything else is a plain link).
+///
+/// A number GitHub cannot answer for — not found, or the lookup could not run
+/// — is an error and NOTHING is stored: a guessed kind would file a row, a
+/// chip and a watch against the wrong object.
+async fn add_session_link(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Result<Json<LinkBody>, JsonRejection>,
+) -> Result<Json<SessionLinksView>, (StatusCode, String)> {
+    let Json(body) = body.map_err(|rejection| match &rejection {
+        // A body that IS JSON but not this shape (an unknown field, e.g. a
+        // stale `kind`), or not JSON at all, becomes the actionable 400 that
+        // names the accepted shapes — never axum's bare 422.
+        JsonRejection::JsonDataError(_) | JsonRejection::JsonSyntaxError(_) => error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "send one link: {{\"number\": 27}} or {{\"url\": \"https://…\"}} — {}",
+                rejection.body_text()
+            ),
+        ),
+        // Every other rejection keeps the extractor's own answer: a missing
+        // or wrong `Content-Type` is a 415 and an oversized body a 413.
+        // Rewriting those to 400 would lose what actually went wrong.
+        other => error(other.status(), other.body_text()),
+    })?;
+    let store = session_links_store(&state, &id).await?;
+    // Backend support comes first: on JSONL a number form must report the
+    // unsupported backend, never a git-resolution failure.
+    if !store.supports_session_refs() {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            crate::session_store::SESSION_REFS_UNSUPPORTED.to_owned(),
+        ));
+    }
+    let root = state.factory.root();
+    let session = live(&state, &id).ok();
+    // No "does this session exist?" precondition: a link is a row keyed by
+    // (workspace, session, url), and the storage primitive needs no metadata
+    // row to hold one. Requiring `sessions` metadata here refused exactly the
+    // sessions that never write it (a session id created by another client, a
+    // session store copied to a new root) while buying nothing — the row can
+    // only be read back by naming the same id. What a session cannot do is
+    // resolve a bare NUMBER without a live handle: there is no known
+    // workspace, so `session_git_workspace` stays `None` and the number form
+    // asks for a full URL instead of guessing a repository.
+    let workspace = session_git_workspace(&state, session.as_ref());
+    let (kind, url) = match (body.number, body.url) {
+        // A number: detected, never assumed — a 400 when GitHub will not say
+        // what it is (nothing is stored), and a 400 naming repo and number
+        // when it does not exist.
+        (Some(number), None) => {
+            // `0` is not a link either (GitHub numbers from 1), and the answer
+            // names the accepted forms like every other refusal here.
+            if number == 0 {
+                return Err(error(
+                    StatusCode::BAD_REQUEST,
+                    "send `number` (a positive integer, 27 or #27) or `url`".to_owned(),
+                ));
+            }
+            let resolved =
+                crate::tools::link_ref::resolve_bare_number(workspace.as_deref(), number, None)
+                    .await
+                    .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
+            (resolved.kind.to_owned(), resolved.url)
+        }
+        // A URL: ONE classifier decides both its kind and its stored form,
+        // the same call the tool makes, so the two paths cannot disagree. Its
+        // refusals name the accepted forms, exactly like the tool's.
+        (None, Some(url)) => {
+            let (kind, url) = crate::session_store::canonical_ref_object(&url).map_err(|why| {
+                error(
+                    StatusCode::BAD_REQUEST,
+                    format!("send `number` (27 or #27) or `url` — {why}"),
+                )
+            })?;
+            (kind.to_owned(), url)
+        }
+        _ => {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "provide `number` (27) or `url`".to_owned(),
+            ));
+        }
+    };
+    // The store canonicalizes the URL (one PR is one row whatever the caller
+    // typed) and starts the add-time observation itself, BEFORE the row is
+    // visible — the same path the tool takes.
+    let refs = store
+        .add_ref(root, &id, &kind, &url)
+        .await
+        .map_err(|e| error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(SessionLinksView {
+        supported: true,
+        refs: ref_chips(workspace.as_deref(), refs).await,
+    }))
+}
+
+#[derive(Deserialize)]
+struct LinkQuery {
+    url: String,
+}
+
+/// DELETE on `/api/sessions/{id}/refs?url=…` — remove one exact link. The URL is
+/// the stored identity, so the kind is read off the URL's own path for the
+/// status cache, never taken from the caller.
+async fn remove_session_link(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<LinkQuery>,
+) -> Result<Json<SessionLinksView>, (StatusCode, String)> {
+    let store = session_links_store(&state, &id).await?;
+    // Only a row that was ACTUALLY removed may drop a cached status, and it
+    // drops it under the kind and canonical URL the STORE held: another
+    // session's DELETE of a URL it does not own must not evict anything.
+    let (removed, refs) = store
+        .remove_ref(state.factory.root(), &id, &query.url)
+        .await
+        .map_err(|e| error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    if let Some(removed) = &removed {
+        crate::link_status::forget(&id, &removed.kind, &removed.url);
+    }
+    let workspace = session_git_workspace(&state, live(&state, &id).ok().as_ref());
+    Ok(Json(SessionLinksView {
+        supported: true,
+        refs: ref_chips(workspace.as_deref(), refs).await,
+    }))
+}
+
+/// One wake's answer. `state` is exactly one of `woken`, `nothing` and
+/// `rate-limited`; `until` (epoch seconds) names the reset a rate-limited
+/// watcher may not poll before, and belongs to that state only.
+#[derive(Serialize)]
+struct RefWatchWakeView {
+    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    until: Option<i64>,
+}
+
+/// `POST /api/sessions/{id}/refs/watch` — "check now": wake this session's
+/// PR/issue watcher so it polls its links immediately instead of waiting out
+/// the five-minute cadence.
+///
+/// It is ONE ORDINARY poll of that loop — same staging, same baselines, same
+/// notice rules, same cursor advancement — and it never bypasses a rate limit:
+/// while a `403`/`429` window is in force the watcher issues no request and
+/// reports the reset instead. 202 with what the wake did, 409 when the session
+/// is not live or has no watcher to wake (a subagent, a closed session).
+async fn wake_session_refs(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    // The wake is served at the runner's next intake point, so a session in a
+    // long turn may take a while to answer. Never hang the request on it.
+    const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+    let conflict = |message: String| {
+        (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response()
+    };
+    let answer = match live(&state, &id) {
+        Ok(SessionRef::Live(session)) => match session.handle.watch_refs_now() {
+            Ok(answer) => answer,
+            Err(_) => return conflict(format!("session {id} is not live")),
+        },
+        // Only the main session starts a watcher: a live subagent has nothing
+        // to wake, and saying so is better than a hollow 202.
+        Ok(SessionRef::Subagent { .. }) => {
+            return conflict(format!("session {id} has no ref watcher"));
+        }
+        Err(_) => return conflict(format!("session {id} is not live")),
+    };
+    let Ok(answered) = tokio::time::timeout(ANSWER_WAIT, answer).await else {
+        return conflict(format!("session {id} did not answer the wake"));
+    };
+    let Ok(Some(wake)) = answered else {
+        // A dropped reply is the runner's answer "no watcher".
+        return conflict(format!("session {id} has no ref watcher"));
+    };
+    let view = match wake {
+        crate::ref_watch::Wake::Polled => RefWatchWakeView {
+            state: "woken",
+            until: None,
+        },
+        crate::ref_watch::Wake::Nothing => RefWatchWakeView {
+            state: "nothing",
+            until: None,
+        },
+        crate::ref_watch::Wake::RateLimited { until } => RefWatchWakeView {
+            state: "rate-limited",
+            until,
+        },
+    };
+    (StatusCode::ACCEPTED, Json(view)).into_response()
+}
+
 /// Cap for user-assigned session titles: longer titles are truncated
 /// (chars, so multi-byte text is preserved), never rejected with 400 —
 /// the simplest contract, per the manual-naming design.
@@ -2228,66 +2925,6 @@ async fn session_archive(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn delete_session(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    // Known limitation (pre-existing, unrelated to the steering rework):
-    // for a WaitForInput web session this can leave an idle runner behind.
-    // `handle().cancel()` is a *release* that parks a WaitForInput session
-    // at Idle, and any other holder of the `Arc<LiveSession>` (e.g. an
-    // in-flight request) keeps the registry entry's `SessionTask` alive
-    // past `registry.remove` — an unaddressable idle runner that only ends
-    // when the last Arc drops or the process exits. Fixing this is tracked
-    // separately; the transcript stays and a later resume still works.
-    //
-    // Live session: cancel + remove from the registry. Dropping the
-    // registry entry (and with it the SessionTask) aborts the runner;
-    // in-flight SSE streams notice the closed event/status channels and
-    // end themselves.
-    //
-    // A live subagent is truly terminated through its parent's
-    // `BackgroundTasks::cancel_with_source(task_id, …)` instead of a plain
-    // `handle().cancel()`: the latter is a *release* — it preempts the
-    // in-flight operation and (for a FinishWhenIdle subagent with nothing
-    // queued) finalizes the runner as Cancelled, but it does not remove the
-    // `Sessions` registry entry / running_tasks row or abort a runner that
-    // is parked at an idle select. The abort drops the delegate wrapper,
-    // whose captured cleanup removes the `Sessions` entry and the
-    // running_tasks row, and dropping the wrapper's runner handle aborts
-    // the subagent runner (SessionTask::drop). This is the same path
-    // the task-panel cancel (`DELETE /api/sessions/{parent}/tasks/{id}`)
-    // uses. The transcript stays in its session file either way.
-    if let Ok(session) = live(&state, &id) {
-        match session {
-            SessionRef::Live(session) => {
-                session.handle.cancel();
-                state.registry.remove(&id);
-            }
-            SessionRef::Subagent {
-                parent, task_id, ..
-            } => {
-                // An authenticated DELETE is a user request, exactly like the
-                // task-panel cancel above — never a system teardown.
-                parent
-                    .background
-                    .cancel_with_source(task_id, CancellationSource::User);
-            }
-        }
-    }
-    // Hide from the sessions list: delete the session's metadata rows
-    // (Greptime/SQLite audit table; JSONL sidecar file). The transcript
-    // stays, so a later resume still works.
-    let root = state.factory.root();
-    meta_store(&state)
-        .await
-        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?
-        .delete_meta(root, &id)
-        .await
-        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 // Background tasks
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -2341,7 +2978,7 @@ async fn finished_tasks(State(state): State<Arc<AppState>>) -> Json<Vec<Finished
         }
     }
 }
-/// `DELETE /api/sessions/{id}/tasks/{task_id}` — cancel one running
+/// DELETE on `/api/sessions/{id}/tasks/{task_id}` — cancel one running
 /// background task. 204 when cancelled; 404 for an unknown session or an
 /// unknown task id in that session.
 async fn cancel_task(
@@ -2910,9 +3547,12 @@ async fn session_fork(
         .await
         .map_err(|e| {
             let message = format!("{e:#}");
-            if message.contains("fork point")
+            // The admission conflict is typed (`session_status`); the two
+            // remaining clauses are the fork-boundary rejections, which are
+            // still classified by text and keep their existing status.
+            if session_status(&e) == StatusCode::CONFLICT
+                || message.contains("fork point")
                 || message.contains("no completed turn")
-                || message.contains("already live locally")
             {
                 error(StatusCode::CONFLICT, format!("无法 fork：{message}"))
             } else {
@@ -3120,11 +3760,11 @@ async fn generate_summary(state: &AppState, id: &str, digest: &str) {
 ///
 /// The task deliberately holds only the watch/broadcast *receivers*, not a
 /// `SessionHandle`: a handle clone would keep the runner's shared state
-/// (event log, command channel) alive after session deletion, so the status
+/// (event log, command channel) alive after the runner exits, so the status
 /// sender would never drop and the task would leak. Receivers die with the
-/// senders, so the task exits on its own when the session is deleted or the
-/// runner exits. On a broadcast lag it resyncs through the registry exactly
-/// like `forward_events` does.
+/// senders, so the task exits on its own when the runner exits. On a
+/// broadcast lag it resyncs through the registry exactly like
+/// `forward_events` does.
 fn spawn_summary_listener(state: Arc<AppState>, id: String, session: Arc<LiveSession>) {
     tokio::spawn(async move {
         let (snapshot, mut events, mut status) = session.handle.attach();
@@ -3772,7 +4412,7 @@ async fn forward_events(
                         return;
                     }
                 }
-                // Status sender dropped: the session was deleted. End the stream.
+                // Status sender dropped: the runner exited. End the stream.
                 Err(_) => return,
             },
             event = events.recv() => match event {
@@ -3789,8 +4429,8 @@ async fn forward_events(
                     // SNAPSHOT_MAX; it only needs to cover the broadcast gap
                     // with margin). The session is re-resolved through the
                     // unified lookup so a subagent stream resyncs exactly
-                    // like a registry stream; a deleted session (registry
-                    // entry or subagent `Sessions` entry gone) ends the
+                    // like a registry stream; a session whose runner has
+                    // exited (subagent `Sessions` entry gone) ends the
                     // stream.
                     if web {
                         let _ = send(Ok(Event::default().event("bootstrap-required")));
@@ -3809,7 +4449,7 @@ async fn forward_events(
                     events = new_events;
                     status = new_status;
                 }
-                // Broadcast sender dropped: the session was deleted.
+                // Broadcast sender dropped: the runner exited.
                 Err(RecvError::Closed) => return,
             },
             _ = tick.tick() => {
@@ -4769,6 +5409,8 @@ mod tests {
             questions: vec![crate::runner::UserQuestion {
                 id: "confirm".into(),
                 prompt: "Continue?".into(),
+                options: Vec::new(),
+                free_text: false,
             }],
         };
         assert_eq!(
@@ -4776,6 +5418,73 @@ mod tests {
             json!({"status": "WaitingInput", "call_id": "call-7",
                    "questions": [{"id": "confirm", "prompt": "Continue?"}],
                    "pending_questions": []})
+        );
+    }
+
+    /// The wire shape the web JS reads: a question with options carries them
+    /// (both as the blocking `WaitingInput` questions and inside
+    /// `pending_questions`), while a question without options keeps exactly
+    /// the old shape — no `options` key at all.
+    #[test]
+    fn status_json_carries_question_options_only_when_present() {
+        use serde_json::json;
+        let optioned = crate::runner::UserQuestion {
+            id: "perm".into(),
+            prompt: "Allow?".into(),
+            options: vec![
+                crate::runner::UserOption {
+                    id: "allow-once".into(),
+                    label: "允许一次".into(),
+                    description: Some("仅此一次".into()),
+                },
+                crate::runner::UserOption {
+                    id: "deny".into(),
+                    label: "拒绝".into(),
+                    description: None,
+                },
+            ],
+            free_text: false,
+        };
+        let request = UserInputRequest {
+            call_id: "call-perm".into(),
+            questions: vec![optioned],
+        };
+        assert_eq!(
+            status_json(&SessionStatus::WaitingInput(request.clone()), &[]),
+            json!({"status": "WaitingInput", "call_id": "call-perm",
+                   "questions": [{"id": "perm", "prompt": "Allow?", "options": [
+                       {"id": "allow-once", "label": "允许一次", "description": "仅此一次"},
+                       {"id": "deny", "label": "拒绝"}
+                   ]}],
+                   "pending_questions": []})
+        );
+        assert_eq!(
+            status_json(&SessionStatus::Idle, std::slice::from_ref(&request)),
+            json!({"status": "Idle", "pending_questions": [
+                {"call_id": "call-perm", "questions": [{"id": "perm", "prompt": "Allow?",
+                   "options": [
+                       {"id": "allow-once", "label": "允许一次", "description": "仅此一次"},
+                       {"id": "deny", "label": "拒绝"}
+                   ]}]}
+            ]})
+        );
+        // Old sessions (and free-text questions) never grow an empty key.
+        assert_eq!(
+            status_json(
+                &SessionStatus::Idle,
+                &[UserInputRequest {
+                    call_id: "call-text".into(),
+                    questions: vec![crate::runner::UserQuestion {
+                        id: "name".into(),
+                        prompt: "Your name?".into(),
+                        options: Vec::new(),
+                        free_text: false,
+                    }],
+                }]
+            ),
+            json!({"status": "Idle", "pending_questions": [
+                {"call_id": "call-text", "questions": [{"id": "name", "prompt": "Your name?"}]}
+            ]})
         );
     }
 
@@ -4791,6 +5500,8 @@ mod tests {
             questions: vec![crate::runner::UserQuestion {
                 id: "name".into(),
                 prompt: "Your name?".into(),
+                options: Vec::new(),
+                free_text: false,
             }],
         };
         assert!(handle.pending_questions().is_empty());
@@ -4834,6 +5545,8 @@ mod tests {
             questions: vec![crate::runner::UserQuestion {
                 id: "q".into(),
                 prompt: "?".into(),
+                options: Vec::new(),
+                free_text: false,
             }],
         }));
         state.registry.insert(
@@ -4908,6 +5621,95 @@ mod tests {
                 .unwrap()
                 .status(),
             StatusCode::ACCEPTED
+        );
+    }
+
+    /// `free_text` is opt-in per question: the same POST is 202 for a question
+    /// that offers its options as suggestions and stays 400 (with the allowed
+    /// ids) for a strict one — an ACP permission question must never have a
+    /// non-option approval accepted.
+    #[tokio::test]
+    async fn prompt_endpoint_takes_free_text_only_where_the_question_allows_it() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+        let state = test_app_state("sekrit");
+        let (handle, emitter, _receiver) = crate::runner::session_test_channel();
+        emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+            call_id: "http-suggest".into(),
+            questions: vec![crate::runner::UserQuestion {
+                id: "region".into(),
+                prompt: "部署区域？".into(),
+                options: vec![crate::runner::UserOption {
+                    id: "cn-east".into(),
+                    label: "华东".into(),
+                    description: None,
+                }],
+                free_text: true,
+            }],
+        }));
+        state.registry.insert(
+            "http-suggest".into(),
+            live_session_with_handle(handle.clone()),
+        );
+        let strict_state = test_app_state("sekrit");
+        let (strict, strict_emitter, _strict_receiver) = crate::runner::session_test_channel();
+        strict_emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+            call_id: "http-strict".into(),
+            questions: vec![crate::runner::UserQuestion {
+                id: "permission".into(),
+                prompt: "Allow?".into(),
+                options: vec![crate::runner::UserOption {
+                    id: "allow-once".into(),
+                    label: "允许一次".into(),
+                    description: None,
+                }],
+                free_text: false,
+            }],
+        }));
+        strict_state.registry.insert(
+            "http-strict".into(),
+            live_session_with_handle(strict.clone()),
+        );
+        let request = |session: &str, text: &str, call_id: &str| {
+            Request::builder()
+                .uri(format!("/api/sessions/{session}/prompt"))
+                .method("POST")
+                .header(header::AUTHORIZATION, "Bearer sekrit")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"text":"{text}","call_id":"{call_id}"}}"#
+                )))
+                .unwrap()
+        };
+        let suggest_app = router(state);
+        assert_eq!(
+            suggest_app
+                .clone()
+                .oneshot(request("http-suggest", "就用华南", "http-suggest"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        let strict_app = router(strict_state);
+        let rejected = strict_app
+            .clone()
+            .oneshot(request("http-strict", "sure go ahead", "http-strict"))
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let body = String::from_utf8(
+            axum::body::to_bytes(rejected.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            body.contains("not an option of this question")
+                && body.contains("allowed ids: allow-once"),
+            "{body}"
         );
     }
 
@@ -5526,6 +6328,147 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An `AppState` around `factory`, for handler tests that really build
+    /// sessions (admission conflicts, store failures).
+    fn rooted_state(factory: crate::session_factory::SessionFactory) -> Arc<AppState> {
+        Arc::new(AppState {
+            factory,
+            registry: Arc::new(SessionRegistry::default()),
+            token: "sekrit".to_owned(),
+            meta_store: SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            shutdown: watch::channel(()).0,
+        })
+    }
+
+    /// `POST /api/sessions {id}` on an id the process-local admission registry
+    /// already holds: `409 CONFLICT`, with exactly the plain-text body the
+    /// message-matching code produced (nothing about the conflict changes
+    /// except how it is classified).
+    #[tokio::test]
+    async fn create_session_live_reservation_conflict_is_409() {
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let state = rooted_state(crate::session_factory::SessionFactory::test_factory(
+            root.clone(),
+        ));
+        let app = router(state.clone());
+        let post = |app: Router| async move {
+            app.oneshot(
+                Request::builder()
+                    .uri("/api/sessions")
+                    .method("POST")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"id":"web-taken"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+
+        // A live runner holds the permit for this id (an already-built
+        // session and an in-flight build look the same to the registry).
+        let permit = state
+            .factory
+            .local_sessions()
+            .reserve(state.factory.local_session_key("web-taken"))
+            .unwrap();
+        let response = post(app.clone()).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(body.to_vec()).unwrap(),
+            "session web-taken is already live locally"
+        );
+
+        // Releasing the permit frees the id: the same request now builds.
+        drop(permit);
+        let response = post(app).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    /// The regression this guards: the status comes from the error TYPE, never
+    /// from its English wording. A deliberately reworded conflict still
+    /// answers `409`, and a plain error that merely contains the old marker
+    /// answers `500`.
+    #[test]
+    fn session_build_status_is_typed_not_textual() {
+        let produced = anyhow::Error::new(
+            crate::session_factory::SessionAlreadyLive::already_live("web-1"),
+        );
+        assert_eq!(
+            format!("{produced:#}"),
+            "session web-1 is already live locally"
+        );
+        assert_eq!(session_status(&produced), StatusCode::CONFLICT);
+        // Context on top does not hide the type.
+        assert_eq!(
+            session_status(&produced.context("cannot resume web-1")),
+            StatusCode::CONFLICT
+        );
+
+        // Rewording the conflict message — the whole point of the type — must
+        // not demote it to a `500`.
+        let reworded = anyhow::Error::new(crate::session_factory::SessionAlreadyLive::reworded(
+            "那个会话仍在运行，请稍后再试",
+        ));
+        assert_eq!(session_status(&reworded), StatusCode::CONFLICT);
+
+        // And the inverse: the old marker as plain text decides nothing now.
+        let old_marker = anyhow!("session web-1 is already live locally");
+        assert_eq!(
+            session_status(&old_marker),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    /// A genuine failure at the same call site keeps its `500`: the store
+    /// cannot be opened (the backend path is a directory), which is not a
+    /// conflict. Nothing here edits a message to fake the failure.
+    #[tokio::test]
+    #[cfg(feature = "sqlite")]
+    async fn create_session_store_failure_is_500() {
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let blocked = root.join("db-is-a-directory");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let state = rooted_state(
+            crate::session_factory::SessionFactory::test_factory_with_backend(
+                root,
+                crate::config::SessionBackend::Sqlite {
+                    path: Some(blocked.display().to_string()),
+                },
+            ),
+        );
+        let app = router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions")
+                    .method("POST")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"id":"web-broken"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("SQLite"), "{body}");
     }
 
     /// A surviving `running_tasks` record does not act as a cross-process
@@ -6755,6 +7698,1305 @@ model = "deepseek-chat"
         }
     }
 
+    /// An `AppState` whose sessions live in a SQLite database under `root`,
+    /// with the matching meta store: the refs handlers need a backend that
+    /// supports links and a session row to attach one to.
+    #[cfg(feature = "sqlite")]
+    async fn sqlite_app_state(token: &str, root: &std::path::Path) -> Arc<AppState> {
+        let factory = crate::session_factory::SessionFactory::test_factory_with_backend(
+            root.to_path_buf(),
+            crate::config::SessionBackend::Sqlite {
+                path: Some(root.join("sessions.db").display().to_string()),
+            },
+        );
+        let meta_store = SessionStore::connect_meta(factory.backend(), factory.root())
+            .await
+            .unwrap();
+        Arc::new(AppState {
+            factory,
+            registry: Arc::new(SessionRegistry::default()),
+            token: token.to_owned(),
+            meta_store,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            shutdown: watch::channel(()).0,
+        })
+    }
+
+    /// Item 6: on JSONL a number POST must report the unsupported backend,
+    /// never a git-resolution failure — the backend check comes first.
+    #[tokio::test]
+    async fn refs_post_on_jsonl_reports_unsupported_before_touching_git() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap(); // deliberately NOT a git repository
+        let factory =
+            crate::session_factory::SessionFactory::test_factory(temp.path().to_path_buf());
+        let state = Arc::new(AppState {
+            factory,
+            registry: Arc::new(SessionRegistry::default()),
+            token: "sekrit".to_owned(),
+            meta_store: SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            shutdown: watch::channel(()).0,
+        });
+        let (id, session) = live_session("jsonl-refs");
+        state.registry.insert(id, session);
+        let app = router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/jsonl-refs/refs")
+                    .method("POST")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"number":25}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            "this backend does not support session links",
+            "a JSONL number POST must not probe git first"
+        );
+    }
+
+    /// `GET /api/refs/search?number=29` — the sidebar filter's number union:
+    /// 200 with exactly the sessions whose stored link IS that object (not
+    /// `#129`), and 400 for junk or `0` instead of treating it as 0.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn refs_search_returns_the_sessions_linking_that_object() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        let root = state.factory.root().to_path_buf();
+        store
+            .add_ref(
+                &root,
+                "links-29",
+                "pr",
+                "https://github.com/acme/widget/pull/29",
+            )
+            .await
+            .expect("link #29");
+        store
+            .add_ref(
+                &root,
+                "links-129",
+                "pr",
+                "https://github.com/acme/widget/pull/129",
+            )
+            .await
+            .expect("link #129");
+        let app = router(state);
+        let get = |path: &'static str| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .method("GET")
+                        .header(header::AUTHORIZATION, "Bearer sekrit")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let response = get("/api/refs/search?number=29").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(view["supported"], true);
+        assert_eq!(
+            view["sessions"],
+            serde_json::json!(["links-29"]),
+            "…/pull/129 is a different object"
+        );
+
+        for path in [
+            "/api/refs/search?number=abc",
+            "/api/refs/search?number=0",
+            "/api/refs/search?number=",
+            "/api/refs/search",
+        ] {
+            let response = get(path).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{path} must be a 400, never a silent 0"
+            );
+        }
+    }
+
+    /// On JSONL the search answers `supported: false` — the same answer every
+    /// other ref read gives, never an empty list pretending the query ran.
+    #[tokio::test]
+    async fn refs_search_on_jsonl_reports_unsupported() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let factory =
+            crate::session_factory::SessionFactory::test_factory(temp.path().to_path_buf());
+        let state = Arc::new(AppState {
+            factory,
+            registry: Arc::new(SessionRegistry::default()),
+            token: "sekrit".to_owned(),
+            meta_store: SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            shutdown: watch::channel(()).0,
+        });
+        let app = router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/refs/search?number=29")
+                    .method("GET")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(view["supported"], false);
+        assert_eq!(view["sessions"], serde_json::json!([]));
+    }
+
+    /// A link is a row keyed by (workspace, session, url), and the storage
+    /// primitive needs no `sessions` metadata row to hold one. The add
+    /// endpoint must therefore accept an id that has no live handle and no
+    /// metadata row (another client's session, a store copied to a new root):
+    /// refusing it made a link impossible to create for exactly the sessions
+    /// that never write that row, and bought nothing — the row is only ever
+    /// read back by naming the same id.
+    ///
+    /// What such a session really cannot do is resolve a bare NUMBER: with no
+    /// live handle there is no known workspace, so no `origin` may be read —
+    /// and guessing one would file the link against someone else's repo.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn refs_post_accepts_a_session_id_without_a_metadata_row() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        let app = router(state.clone());
+        let post = |id: &'static str, body: &'static str| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .uri(format!("/api/sessions/{id}/refs"))
+                        .method("POST")
+                        .header(header::AUTHORIZATION, "Bearer sekrit")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        // No live handle, no metadata row: the URL form must still store it.
+        assert!(
+            !store
+                .session_exists(state.factory.root(), "never-existed")
+                .await
+                .unwrap(),
+            "the point of this test is an id with no metadata row"
+        );
+        let response = post(
+            "never-existed",
+            r#"{"url":"https://github.com/acme/widget/pull/25"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            view["refs"][0]["url"],
+            "https://github.com/acme/widget/pull/25"
+        );
+        assert_eq!(
+            store
+                .list_refs(state.factory.root(), "never-existed")
+                .await
+                .unwrap()
+                .iter()
+                .map(|link| link.url.clone())
+                .collect::<Vec<_>>(),
+            vec!["https://github.com/acme/widget/pull/25".to_owned()],
+            "the row is readable by the same session id, with or without metadata"
+        );
+
+        // The number form is the part that needs a workspace: refused with
+        // the reason, never resolved against some other session's `origin`.
+        let response = post("never-existed", r#"{"number":25}"#).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&body),
+            "this session's workspace is unknown — pass a full URL instead"
+        );
+        assert_eq!(
+            store
+                .list_refs(state.factory.root(), "never-existed")
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "the refused number POST adds nothing"
+        );
+    }
+
+    /// A URL carries its own kind in its path: a GitHub `/pull/N` is a pull
+    /// request, `/issues/N` an issue, and every URL without a recognised shape
+    /// is a plain link (which is what the editor's removed 「链接」 choice used
+    /// to record). Nothing in the request states a kind.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn refs_post_takes_a_urls_kind_from_its_own_path() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        store
+            .create_meta(
+                state.factory.root(),
+                "editor",
+                Some("m"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let app = router(state.clone());
+        let post = |body: &'static str| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .uri("/api/sessions/editor/refs")
+                        .method("POST")
+                        .header(header::AUTHORIZATION, "Bearer sekrit")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        for (body, kind, url) in [
+            (
+                r#"{"url":"https://github.com/acme/widget/pull/9"}"#,
+                "pr",
+                "https://github.com/acme/widget/pull/9",
+            ),
+            (
+                r#"{"url":"https://github.com/acme/widget/issues/8"}"#,
+                "issue",
+                "https://github.com/acme/widget/issues/8",
+            ),
+            (
+                r#"{"url":"https://example.org/docs/x"}"#,
+                "link",
+                "https://example.org/docs/x",
+            ),
+            // `+27` IS 27: the stored object wins on this path exactly as it
+            // does in the tool, instead of being filed as a plain link.
+            (
+                r#"{"url":"https://github.com/acme/widget/pull/+27"}"#,
+                "pr",
+                "https://github.com/acme/widget/pull/27",
+            ),
+            // Another forge's `/issues/7` is NOT a GitHub object: a plain
+            // link, stored as given (the watcher could never read it).
+            (
+                r#"{"url":"https://example.org/a/b/issues/7"}"#,
+                "link",
+                "https://example.org/a/b/issues/7",
+            ),
+        ] {
+            let response = post(body).await;
+            assert_eq!(response.status(), StatusCode::OK, "{body}");
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let chip = view["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|chip| chip["url"] == url)
+                .unwrap_or_else(|| panic!("{body} did not add {url}: {view}"));
+            assert_eq!(chip["kind"], kind, "{body}");
+            assert!(
+                view.get("note").is_none(),
+                "a URL needs no lookup, so nothing is assumed: {body}"
+            );
+        }
+        assert_eq!(
+            store
+                .list_refs(state.factory.root(), "editor")
+                .await
+                .unwrap()
+                .iter()
+                .map(|link| (link.kind.as_str(), link.url.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("pr", "https://github.com/acme/widget/pull/9"),
+                ("issue", "https://github.com/acme/widget/issues/8"),
+                ("link", "https://example.org/docs/x"),
+                ("pr", "https://github.com/acme/widget/pull/27"),
+                ("link", "https://example.org/a/b/issues/7"),
+            ],
+            "the stored rows carry the kinds their paths named"
+        );
+
+        // An OLD client body — `kind` plus `url` — must not be silently
+        // re-read as something else: the unknown field is a 400 naming the
+        // accepted shapes.
+        let response = post(r#"{"kind":"link","url":"https://example.org/docs/y"}"#).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let message = String::from_utf8_lossy(&bytes);
+        assert!(
+            message.contains("{\"number\": 27}")
+                && message.contains("{\"url\"")
+                && message.contains("unknown field `kind`"),
+            "a stale body is refused, naming the accepted shapes: {message}"
+        );
+        assert!(
+            !store
+                .list_refs(state.factory.root(), "editor")
+                .await
+                .unwrap()
+                .iter()
+                .any(|link| link.url == "https://example.org/docs/y"),
+            "the refused stale body adds nothing"
+        );
+
+        // Only a body we cannot READ as this shape is rewritten to that 400.
+        // A wrong `Content-Type` is the extractor's own 415, not a 400, so a
+        // client sees what actually went wrong.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/editor/refs")
+                    .method("POST")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .body(Body::from(r#"{"number": 27}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "a wrong content type keeps the extractor's 415"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let message = String::from_utf8_lossy(&bytes);
+        assert!(
+            !message.contains("send one link"),
+            "the 415 must not be rewritten into the body-shape 400: {message}"
+        );
+        assert_eq!(
+            store
+                .list_refs(state.factory.root(), "editor")
+                .await
+                .unwrap()
+                .len(),
+            5,
+            "the refused content type adds nothing"
+        );
+    }
+
+    /// ONE number grammar on the HTTP path too (the same rule the tool and the
+    /// editor apply): `# 27` is not a number — the space makes it a URL `ref`,
+    /// which is refused — and `0` is not a link. Both refusals name the forms.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn refs_post_refuses_a_number_spelling_it_cannot_use() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        store
+            .create_meta(
+                state.factory.root(),
+                "editor",
+                Some("m"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let app = router(state.clone());
+        let post = |body: &'static str| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/sessions/editor/refs")
+                            .method("POST")
+                            .header(header::AUTHORIZATION, "Bearer sekrit")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+        // `# 27` reaches the URL arm (it is not `^#?[0-9]+$`) and is refused
+        // with the accepted forms.
+        let (status, body) = post(r##"{"url":"# 27"}"##).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body.contains("27 or #27") && body.contains("`url`") && body.contains("http(s) URL"),
+            "the refusal names the accepted forms: {body}"
+        );
+        // `0` is not a link.
+        let (status, body) = post(r#"{"number":0}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body.contains("27 or #27") && body.contains("`url`"),
+            "the refusal names the accepted forms: {body}"
+        );
+        assert!(
+            store
+                .list_refs(state.factory.root(), "editor")
+                .await
+                .unwrap()
+                .is_empty(),
+            "neither refusal stores a row"
+        );
+    }
+
+    /// Link status is display-only and must never take the links down with it:
+    /// a PR/issue GitHub cannot be asked about (another forge here, so the test
+    /// makes no network call) is `unknown`, a plain link has no status at all,
+    /// and both keep their rows and labels.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn refs_status_is_unknown_for_a_link_github_cannot_be_asked_about() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        store
+            .create_meta(
+                state.factory.root(),
+                "status",
+                Some("m"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        // A PR row on another forge: the URL add path would file this as a
+        // plain link (no watcher could read it), so it is seeded straight into
+        // the store — the shape a legacy row can still have.
+        store
+            .add_ref(
+                state.factory.root(),
+                "status",
+                "pr",
+                "https://gitlab.com/acme/widget/pull/3",
+            )
+            .await
+            .unwrap();
+        let app = router(state);
+        let call = |method: &'static str, path: &'static str, body: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let request = Request::builder()
+                    .uri(path)
+                    .method(method)
+                    .header(header::AUTHORIZATION, "Bearer sekrit");
+                let request = match body {
+                    Some(body) => request
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body)),
+                    None => request.body(Body::empty()),
+                }
+                .unwrap();
+                app.oneshot(request).await.unwrap()
+            }
+        };
+        let response = call(
+            "POST",
+            "/api/sessions/status/refs",
+            Some(r#"{"url":"https://example.org/docs/x"}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = call("GET", "/api/sessions/status/refs/status", None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(view["supported"], true);
+        assert_eq!(
+            view["statuses"]["https://gitlab.com/acme/widget/pull/3"]["state"], "unknown",
+            "a PR GitHub cannot be asked about is unknown, never a guess"
+        );
+        assert!(
+            view["statuses"]["https://example.org/docs/x"].is_null(),
+            "a plain link has no status entry at all"
+        );
+        assert!(
+            view["statuses"].as_object().unwrap().len() == 1,
+            "exactly the unreadable PR carries a state: {view}"
+        );
+        // ...and it carries NO diff size: `additions`/`deletions`/`changed_files`
+        // are absent, never a placeholder `0` that would read as "+0 / −0".
+        let unread = &view["statuses"]["https://gitlab.com/acme/widget/pull/3"];
+        for field in ["additions", "deletions", "changed_files"] {
+            assert!(
+                unread.get(field).is_none(),
+                "an unread PR has no {field}: {unread}"
+            );
+        }
+        // Both rows — and their labels — survive an unreadable status.
+        let response = call("GET", "/api/sessions/status/refs", None).await;
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let links: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            links["refs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|chip| (
+                    chip["kind"].as_str().unwrap_or_default().to_owned(),
+                    chip["url"].as_str().unwrap_or_default().to_owned(),
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "pr".to_owned(),
+                    "https://gitlab.com/acme/widget/pull/3".to_owned()
+                ),
+                ("link".to_owned(), "https://example.org/docs/x".to_owned()),
+            ],
+            "status never takes the links down with it"
+        );
+    }
+
+    /// A PR whose numbers WERE read serves its diff size on the wire:
+    /// `additions`/`deletions`/`changed_files` — the popover's
+    /// `+N / −M · K 个文件` row — and nothing else changes about the
+    /// observation (`state_line` still carries the state, not the diff).
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn refs_status_carries_the_pr_diff_size_when_it_was_read() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        store
+            .create_meta(
+                state.factory.root(),
+                "sized",
+                Some("m"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let url = "https://github.com/acme/widget/pull/9876";
+        store
+            .add_ref(state.factory.root(), "sized", "pr", url)
+            .await
+            .unwrap();
+        // The chip cache IS the observation the handler serves on a
+        // non-refresh read: seed it instead of standing up a `gh` fixture, so
+        // this test asserts the WIRE shape, not the CLI plumbing (which
+        // `link_status` covers on its own).
+        let mut status =
+            crate::link_status::status_for_test(crate::link_status::READY, None, Vec::new(), None);
+        status.additions = Some(1234);
+        status.deletions = Some(567);
+        status.changed_files = Some(12);
+        crate::link_status::seed_for_test("pr", url, status);
+
+        let app = router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/sized/refs/status")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let seen = &view["statuses"][url];
+        assert_eq!(seen["state"], crate::link_status::READY);
+        assert_eq!(seen["additions"], 1234);
+        assert_eq!(seen["deletions"], 567);
+        assert_eq!(seen["changed_files"], 12);
+        // The diff is DATA beside the one line: the line keeps its dimensions
+        // (`detail`/`state_line` unchanged — no `+1234 / −567` glued on).
+        assert_eq!(seen["detail"], "可合", "the line is unchanged: {seen}");
+        assert_eq!(seen["state_line"], "可合", "the line is unchanged: {seen}");
+    }
+
+    /// A session whose links CAN be added and whose numbers CAN be resolved:
+    /// a git root whose `origin` is a GitHub remote, a SQLite app state, and
+    /// one LIVE session bound to a SQLite store (the handler writes through
+    /// the live session's own store, and only a live handle has a workspace).
+    #[cfg(feature = "sqlite")]
+    async fn refs_live_state(
+        temp: &std::path::Path,
+        id: &str,
+    ) -> (Arc<AppState>, SessionStore, Router) {
+        for args in [
+            vec!["init", "-q"],
+            vec!["remote", "add", "origin", "git@github.com:Acme/Widget.git"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(temp)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let state = sqlite_app_state("sekrit", temp).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        insert_live_session(&state, id).await;
+        let app = router(state.clone());
+        (state, store, app)
+    }
+
+    /// Register one LIVE session bound to its own SQLite store: the handler
+    /// writes through the live session's store, and only a live handle has a
+    /// workspace.
+    #[cfg(feature = "sqlite")]
+    async fn insert_live_session(state: &Arc<AppState>, id: &str) {
+        let live_store = SessionStore::connect(state.factory.backend(), state.factory.root(), id)
+            .await
+            .unwrap();
+        let (handle, _emitter, _commands) = crate::runner::session_test_channel();
+        let workspace = crate::workspace::Workspace::new(std::env::temp_dir()).unwrap();
+        let (_tools, background) =
+            crate::tools::builtins(workspace, SandboxPolicy::fixed(None), false, None);
+        state.registry.insert(
+            id.to_owned(),
+            Arc::new(LiveSession {
+                handle,
+                task: crate::runner::SessionTask::from_join_handle(tokio::spawn(async {})),
+                store: live_store,
+                background,
+                sessions: Sessions::default(),
+                model_name: Mutex::new("test-model".into()),
+                role_name: None,
+                created_at: chrono::Utc::now(),
+                local_permit: None,
+            }),
+        );
+    }
+
+    /// A DELETE may evict only the status entry of a row it ACTUALLY removed.
+    /// Two sessions can hold the same URL, so a DELETE from a session that
+    /// owns nothing used to wipe the owner's cached status — the handler
+    /// forgot by the REQUEST's inferred kind instead of the removed row.
+    #[cfg(all(feature = "sqlite", unix))]
+    #[tokio::test]
+    async fn refs_delete_forgets_only_a_row_it_actually_removed() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let (state, store, app) = refs_live_state(temp.path(), "owner").await;
+        insert_live_session(&state, "other").await;
+        let url = "https://github.com/acme/widget/pull/41";
+        let (status, body) = post_ref(&app, "owner", &format!(r#"{{"url":"{url}"}}"#)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        crate::link_status::seed_for_test(
+            "pr",
+            url,
+            crate::link_status::status_for_test(crate::link_status::READY, None, Vec::new(), None),
+        );
+        assert_eq!(
+            crate::link_status::cached_state("pr", url),
+            Some(crate::link_status::READY),
+            "the status to protect is cached before the DELETE"
+        );
+
+        let delete = |id: &'static str, app: Router| async move {
+            app.oneshot(
+                Request::builder()
+                    .uri(format!("/api/sessions/{id}/refs?url={url}"))
+                    .method("DELETE")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+        // A session that does not own the URL removes NOTHING — so it must
+        // forget nothing either.
+        let response = delete("other", app.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(view["refs"], serde_json::json!([]), "nothing to remove");
+        assert_eq!(
+            crate::link_status::cached_state("pr", url),
+            Some(crate::link_status::READY),
+            "a no-op DELETE must not evict another session's cached status"
+        );
+        assert_eq!(
+            store.list_refs(temp.path(), "owner").await.unwrap().len(),
+            1,
+            "the owner's row is untouched"
+        );
+
+        // The owner's own DELETE removes the row AND its status.
+        let response = delete("owner", app.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            crate::link_status::cached_state("pr", url),
+            None,
+            "an actual removal evicts the row's cached status"
+        );
+        assert!(
+            store
+                .list_refs(temp.path(), "owner")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A `gh` stand-in for [`refs_live_state`]: `gh api -i` answered from a
+    /// script with one status line and one body, and every invocation
+    /// appended to a log, so a test can prove HOW MANY lookups ran. The
+    /// program is armed through the same thread-local seam the production
+    /// call reads; a path that cannot run stands in for a machine without
+    /// `gh`.
+    #[cfg(all(feature = "sqlite", unix))]
+    fn gh_lookup_fixture(
+        dir: &std::path::Path,
+        name: &str,
+        status: &str,
+        body: &str,
+    ) -> (String, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join(name);
+        let log = dir.join(format!("{name}.log"));
+        let text = format!(
+            "#!/bin/sh\necho call >> '{log}'\nprintf 'HTTP/2.0 {status}\\r\\n\\r\\n%s' '{body}'\n",
+            log = log.display(),
+        );
+        std::fs::write(&script, text).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (script.display().to_string(), log)
+    }
+
+    /// POST one `/refs` body and hand back the status and the raw body text.
+    #[cfg(all(feature = "sqlite", unix))]
+    async fn post_ref(app: &Router, id: &str, body: &str) -> (StatusCode, String) {
+        use tower::util::ServiceExt;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/sessions/{id}/refs"))
+                    .method("POST")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// 「自动」 + a number: the request carries `{number}` and nothing else, so
+    /// the KIND is detected instead of assumed. One repository shares a number
+    /// space between issues and pull requests, and `<repo>/issues/N` serves
+    /// both — only a pull request carries a `pull_request` object, so that
+    /// field is the answer. The issue case is the one the old PR default got
+    /// WRONG: it stored an issue as a `pr` with a `/pull/N` URL.
+    #[cfg(all(feature = "sqlite", unix))]
+    #[tokio::test]
+    async fn refs_post_detects_whether_a_bare_number_is_a_pr_or_an_issue() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_state, store, app) = refs_live_state(temp.path(), "auto-kind").await;
+        let (program, log) = gh_lookup_fixture(
+            temp.path(),
+            "gh-pr",
+            "200 OK",
+            r#"{"number":29,"title":"One identity for a link","state":"open","pull_request":{"url":"https://api.github.com/repos/acme/widget/pulls/29"}}"#,
+        );
+        let _guard = crate::tools::link_ref::LookupProgramGuard::arm(&program);
+
+        let (status, body) = post_ref(&app, "auto-kind", r#"{"number":29}"#).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(view["refs"][0]["kind"], "pr");
+        assert_eq!(
+            view["refs"][0]["url"], "https://github.com/acme/widget/pull/29",
+            "the detected PR resolves to the canonical /pull/ URL"
+        );
+        assert!(
+            view.get("note").is_none(),
+            "a detected kind is not an assumption, so there is nothing to note"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().lines().count(),
+            1,
+            "one number asked GitHub exactly once"
+        );
+
+        // The SAME shape, but no `pull_request`: that number is an ISSUE, and
+        // the row must say so — the old default filed it as a PR.
+        let (program, _log) = gh_lookup_fixture(
+            temp.path(),
+            "gh-issue",
+            "200 OK",
+            r#"{"number":30,"title":"Chips overlap","state":"open"}"#,
+        );
+        drop(_guard);
+        let _guard = crate::tools::link_ref::LookupProgramGuard::arm(&program);
+        let (status, body) = post_ref(&app, "auto-kind", r#"{"number":30}"#).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let view: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(view["refs"][1]["kind"], "issue");
+        assert_eq!(
+            view["refs"][1]["url"],
+            "https://github.com/acme/widget/issues/30"
+        );
+        assert_eq!(
+            store
+                .list_refs(temp.path(), "auto-kind")
+                .await
+                .unwrap()
+                .iter()
+                .map(|link| (link.kind.as_str(), link.url.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("pr", "https://github.com/acme/widget/pull/29"),
+                ("issue", "https://github.com/acme/widget/issues/30"),
+            ],
+            "the detected kinds are what the rows carry"
+        );
+    }
+
+    /// A number GitHub cannot answer for is an ERROR and stores nothing — a
+    /// 404 (nothing exists) and, just as firmly, a lookup that cannot run (the
+    /// kind would be a guess, and a guessed row, chip and watch would point at
+    /// the wrong object). The reply therefore carries no `note` field and no
+    /// half-assumed row; the full URL is the way forward.
+    #[cfg(all(feature = "sqlite", unix))]
+    #[tokio::test]
+    async fn refs_post_refuses_a_number_it_cannot_look_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_state, store, app) = refs_live_state(temp.path(), "auto-kind").await;
+
+        let (program, log) = gh_lookup_fixture(
+            temp.path(),
+            "gh-404",
+            "404 Not Found",
+            r#"{"message":"Not Found","documentation_url":"https://docs.github.com/rest"}"#,
+        );
+        let guard = crate::tools::link_ref::LookupProgramGuard::arm(&program);
+        let (status, body) = post_ref(&app, "auto-kind", r#"{"number":77}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            "GitHub answered 404 for acme/widget#77: not found, or not visible to this token.",
+            "a missing number says WHAT GitHub answered, and that it may be a \
+             visibility problem rather than an absent link"
+        );
+        assert!(
+            store
+                .list_refs(temp.path(), "auto-kind")
+                .await
+                .unwrap()
+                .is_empty(),
+            "a number that does not exist adds no row"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().lines().count(),
+            1,
+            "exactly one lookup, and it was the 404"
+        );
+
+        // A `gh` that cannot run: no answer means NO row. The old behaviour
+        // stored a PR-shaped URL plus a note, which a chip and a watch would
+        // then follow to the wrong object.
+        drop(guard);
+        let missing = temp.path().join("no-such-gh");
+        let _guard =
+            crate::tools::link_ref::LookupProgramGuard::arm(&missing.display().to_string());
+        let (status, body) = post_ref(&app, "auto-kind", r#"{"number":31}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body.contains("cannot tell what acme/widget#31 is")
+                && body.contains("did not run")
+                && body.contains("pass the full URL instead"),
+            "the refusal says WHY and what to do instead: {body}"
+        );
+        assert!(
+            store
+                .list_refs(temp.path(), "auto-kind")
+                .await
+                .unwrap()
+                .is_empty(),
+            "an unanswerable lookup stores NOTHING"
+        );
+
+        // Only a NUMBER asks: a URL carries its own kind, so the fixture a
+        // URL add would log never runs — and a successful add has exactly the
+        // two documented fields, no `note`.
+        let (program, log) = gh_lookup_fixture(
+            temp.path(),
+            "gh-url-only",
+            "200 OK",
+            r#"{"number":29,"pull_request":{}}"#,
+        );
+        drop(_guard);
+        let _guard = crate::tools::link_ref::LookupProgramGuard::arm(&program);
+        for body in [
+            r#"{"url":"https://github.com/acme/widget/pull/29"}"#,
+            r#"{"url":"https://github.com/acme/widget/issues/32"}"#,
+            r#"{"url":"https://example.org/docs/x"}"#,
+        ] {
+            let (status, reply) = post_ref(&app, "auto-kind", body).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            let view: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            let keys: Vec<&str> = view
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(
+                keys,
+                ["supported", "refs"],
+                "the reply has no note field at all: {reply}"
+            );
+        }
+        assert!(!log.exists(), "a URL add must never call GitHub");
+    }
+
+    /// The single-input form's edges: BOTH a number and a URL is refused (a
+    /// request names one thing), and a session with no live handle still has
+    /// no workspace to read `origin` from — so it asks for a full URL instead
+    /// of guessing a repository, and never reaches GitHub.
+    #[cfg(all(feature = "sqlite", unix))]
+    #[tokio::test]
+    async fn refs_post_takes_one_selector_and_a_number_needs_a_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_state, store, app) = refs_live_state(temp.path(), "auto-kind").await;
+        let (program, log) = gh_lookup_fixture(
+            temp.path(),
+            "gh-unused",
+            "200 OK",
+            r#"{"number":29,"pull_request":{}}"#,
+        );
+        let _guard = crate::tools::link_ref::LookupProgramGuard::arm(&program);
+
+        let (status, body) = post_ref(
+            &app,
+            "auto-kind",
+            r#"{"number":29,"url":"https://github.com/acme/widget/pull/29"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, "provide `number` (27) or `url`");
+
+        let (status, body) = post_ref(&app, "never-existed", r#"{"number":29}"#).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body, "this session's workspace is unknown — pass a full URL instead",
+            "no live handle still means no workspace, even in a GitHub repo"
+        );
+        assert!(
+            store
+                .list_refs(temp.path(), "never-existed")
+                .await
+                .unwrap()
+                .is_empty(),
+            "the refused bare number adds nothing"
+        );
+        assert!(
+            store
+                .list_refs(temp.path(), "auto-kind")
+                .await
+                .unwrap()
+                .is_empty(),
+            "the refused two-form request adds nothing either"
+        );
+        assert!(
+            !log.exists(),
+            "neither refusal needed GitHub, so it must not have been asked"
+        );
+    }
+
+    /// A chip is shortened to `#27` only when the link lives in the session's
+    /// OWN repository — the same host AND the same owner/repo. Anywhere else
+    /// the prefix stays: another repository, another host, and a plain link
+    /// (which is never shortened at all). With no evidence — an unknown
+    /// workspace, or one whose `origin` is not a GitHub remote — nothing is
+    /// shortened.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn ref_chips_shorten_only_the_sessions_own_repository() {
+        let temp = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["remote", "add", "origin", "git@github.com:acme/widget.git"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(temp.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let link = |kind: &str, url: &str, label: &str| crate::session_store::SessionRef {
+            kind: kind.into(),
+            url: url.into(),
+            label: label.into(),
+        };
+        let refs = vec![
+            link(
+                "pr",
+                "https://github.com/acme/widget/pull/27",
+                "acme/widget#27",
+            ),
+            link(
+                "issue",
+                "https://github.com/acme/widget/issues/22",
+                "acme/widget#22",
+            ),
+            link(
+                "pr",
+                "https://github.com/acme/other/pull/27",
+                "acme/other#27",
+            ),
+            link(
+                "pr",
+                "https://gitlab.com/acme/widget/pull/27",
+                "gitlab.com/acme/widget#27",
+            ),
+            link("link", "https://example.org/docs/x", "example.org/docs/x"),
+        ];
+        let chips = ref_chips(Some(temp.path()), refs.clone()).await;
+        assert_eq!(chips[0].short.as_deref(), Some("#27"));
+        assert_eq!(chips[1].short.as_deref(), Some("#22"));
+        assert_eq!(chips[2].short, None, "another repository keeps the prefix");
+        assert_eq!(chips[3].short, None, "another host keeps the prefix");
+        assert_eq!(chips[4].short, None, "a plain link is never shortened");
+        assert_eq!(chips[0].label, "acme/widget#27", "the full identity stays");
+        assert!(
+            ref_chips(None, refs.clone())
+                .await
+                .iter()
+                .all(|chip| chip.short.is_none()),
+            "an unknown workspace shortens nothing"
+        );
+        let bare = tempfile::tempdir().unwrap();
+        assert!(
+            ref_chips(Some(bare.path()), refs)
+                .await
+                .iter()
+                .all(|chip| chip.short.is_none()),
+            "a workspace without a GitHub origin shortens nothing"
+        );
+    }
+
+    /// The chip label of the session's OWN repository survives a MIXED-CASE
+    /// `origin`. Adding PR 27 by number resolves `git@github.com:Acme/Widget.git`
+    /// (`Acme/Widget`, the case the remote was cloned with) and stores the
+    /// canonical lowercase URL (`acme/widget/pull/27`), so the "same
+    /// repository" test compares `Acme/Widget` with `acme/widget` and must
+    /// still shorten — GitHub's `owner/repo` is case-insensitive. A genuinely
+    /// different repository keeps its `owner/repo#27` prefix.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn ref_chips_shorten_a_mixed_case_origin() {
+        use serde_json::json;
+        let temp = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["remote", "add", "origin", "git@github.com:Acme/Widget.git"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(temp.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        // The number's kind is DETECTED; this fixture says pull request.
+        let gh = tempfile::tempdir().unwrap();
+        let script = gh.path().join("gh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' \
+             '{\"number\":27,\"pull_request\":{\"url\":\"https://api.github.com/repos/acme/widget/pulls/27\"}}'\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _gh = crate::tools::link_ref::LookupProgramGuard::arm(&script.display().to_string());
+        for arguments in [
+            json!({"ref": "27"}),
+            json!({"ref": "https://github.com/acme/other/pull/27"}),
+        ] {
+            crate::tools::link_ref::execute(
+                "link_ref",
+                &store,
+                temp.path(),
+                Some(temp.path()),
+                "mixed",
+                &arguments,
+            )
+            .await
+            .expect("add");
+        }
+        let refs = store.list_refs(temp.path(), "mixed").await.unwrap();
+        assert_eq!(
+            refs.iter()
+                .map(|link| link.label.as_str())
+                .collect::<Vec<_>>(),
+            ["acme/widget#27", "acme/other#27"],
+            "the number form stored the mixed-case origin's repo canonically"
+        );
+        let chips = ref_chips(Some(temp.path()), refs).await;
+        assert_eq!(
+            chips[0].short.as_deref(),
+            Some("#27"),
+            "the session's own repository is shortened whatever the origin's case"
+        );
+        assert_eq!(chips[0].label, "acme/widget#27", "the full identity stays");
+        assert_eq!(
+            chips[1].short, None,
+            "a genuinely different repository keeps the prefix"
+        );
+        assert_eq!(chips[1].label, "acme/other#27");
+    }
+
+    /// JSONL keeps no links at all, so there is nothing to ask GitHub about:
+    /// the status endpoint reports the unsupported backend instead of
+    /// pretending every link is `unknown`.
+    #[tokio::test]
+    async fn refs_status_on_jsonl_reports_unsupported() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let factory =
+            crate::session_factory::SessionFactory::test_factory(temp.path().to_path_buf());
+        let state = Arc::new(AppState {
+            factory,
+            registry: Arc::new(SessionRegistry::default()),
+            token: "sekrit".to_owned(),
+            meta_store: SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            shutdown: watch::channel(()).0,
+        });
+        let app = router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/jsonl-refs/refs/status")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(view["supported"], false);
+        assert_eq!(view["statuses"], serde_json::json!({}));
+    }
+
     fn live_session(id: &str) -> (String, Arc<LiveSession>) {
         let (handle, _emitter, _commands) = crate::runner::session_test_channel();
         (id.to_owned(), live_session_with_handle(handle))
@@ -7475,6 +9717,7 @@ model = "deepseek-chat"
             title: title.map(str::to_owned),
             pinned: None,
             archived: None,
+            acp_session_id: None,
             writer: None,
             label: None,
         };
@@ -7600,6 +9843,7 @@ model = "deepseek-chat"
             title: None,
             pinned: None,
             archived,
+            acp_session_id: None,
             writer: None,
             label: None,
         };
@@ -7746,6 +9990,7 @@ model = "deepseek-chat"
             title: None,
             pinned: None,
             archived: None,
+            acp_session_id: None,
             writer: None,
             label: None,
         };
@@ -8598,18 +10843,9 @@ model = "deepseek-chat"
         ));
         // Subagent ids resolve through the parent's Sessions registry.
         match live(&state, "sub-abc").unwrap() {
-            SessionRef::Subagent {
-                entry,
-                parent: found_parent,
-                task_id,
-            } => {
+            SessionRef::Subagent { entry } => {
                 assert_eq!(entry.session_id, "sub-abc");
                 assert_eq!(entry.model, "sub-model");
-                assert_eq!(task_id, 7, "the subagent's task id in the parent registry");
-                assert!(
-                    Arc::ptr_eq(&found_parent, &parent),
-                    "parent must be the owning live session"
-                );
             }
             _ => panic!("expected a Subagent ref, got a registry session"),
         }
@@ -8619,288 +10855,6 @@ model = "deepseek-chat"
         // is no longer resolvable live.
         parent.sessions.remove(7);
         assert!(live(&state, "sub-abc").is_err());
-    }
-
-    /// Delete is idempotent for unknown/historical ids: it removes the
-    /// registry entry when present and hides the metadata rows (no-op on
-    /// the Jsonl test store), returning 204 either way.
-    #[tokio::test]
-    async fn delete_session_hides_unknown_and_known() {
-        use axum::body::Body;
-        use axum::http::Request;
-        use tower::util::ServiceExt;
-
-        let state = test_app_state("sekrit");
-        let app = router(state.clone());
-        let unknown = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/sessions/some-historical-id")
-                    .method("DELETE")
-                    .header(header::AUTHORIZATION, "Bearer sekrit")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            unknown.status(),
-            StatusCode::NO_CONTENT,
-            "deleting an unknown session hides it idempotently"
-        );
-        // A live registry session also deletes cleanly — and the
-        // main-session teardown must not fabricate a background completion
-        // (only a *subagent* DELETE routes through `cancel_with_source`).
-        // A pending background task makes the no-completion assertion
-        // non-vacuous: DELETE drops the registry entry, it does not complete
-        // the task.
-        let (id, session, mut completions) = live_session_with_background_sender("web-del");
-        session
-            .background
-            .spawn_with_id(
-                "main teardown probe".into(),
-                None,
-                None,
-                None,
-                crate::tools::new_exit_slot(),
-                |_| {},
-                || async {
-                    std::future::pending::<()>().await;
-                    String::new()
-                },
-            )
-            .expect("probe background task starts");
-        state.registry.insert(id.clone(), session);
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/api/sessions/{id}"))
-                    .method("DELETE")
-                    .header(header::AUTHORIZATION, "Bearer sekrit")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        assert!(state.registry.get(&id).is_none(), "registry entry removed");
-        tokio::task::yield_now().await;
-        assert!(
-            completions.try_recv().is_err(),
-            "main-session teardown must not deliver a completion"
-        );
-    }
-
-    /// Regression (interrupt-no-longer-kills-delegate): `DELETE
-    /// /api/sessions/{id}` on a live delegate subagent must TRULY terminate
-    /// it. A plain `handle().cancel()` is a *release* — it preempts the
-    /// in-flight operation and (for a FinishWhenIdle subagent with nothing
-    /// queued) finalizes the runner as Cancelled, but it does not remove
-    /// the `Sessions` registry entry / running_tasks row or abort a runner
-    /// parked at an idle select — so the endpoint routes through the
-    /// parent's `BackgroundTasks::cancel_with_source(task_id, …)` instead: the delegate
-    /// wrapper is aborted, its captured cleanup removes the `Sessions`
-    /// entry, and dropping the wrapper's runner handle aborts the subagent
-    /// runner. The delivered completion carries the User cancellation
-    /// source (the authenticated request), and the main-session teardown
-    /// path stays completion-free.
-    #[tokio::test]
-    async fn delete_subagent_session_aborts_delegate_runner_and_cleans_up() {
-        use async_trait::async_trait;
-        use axum::body::Body;
-        use axum::http::Request;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use tokio::sync::Notify;
-        use tower::util::ServiceExt;
-
-        use crate::agent::{Agent, AssistantMessage, ModelDeltaKind, ToolSpec, Usage};
-        use crate::runner::{SessionResult, SessionRunner};
-
-        // A subagent model that blocks inside complete() until the runner is
-        // aborted: the subagent is Busy and can never finish on its own.
-        struct BlockingModel {
-            entered: Arc<Notify>,
-            dropped: Arc<Notify>,
-            side_effects: Arc<AtomicUsize>,
-        }
-        struct DropProbe(Arc<Notify>);
-        impl Drop for DropProbe {
-            fn drop(&mut self) {
-                self.0.notify_one();
-            }
-        }
-        #[async_trait]
-        impl Model for BlockingModel {
-            async fn complete(
-                &mut self,
-                _: &[Message],
-                _: &[ToolSpec],
-                _: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
-            ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
-                let _probe = DropProbe(self.dropped.clone());
-                self.entered.notify_one();
-                std::future::pending::<()>().await;
-                self.side_effects.fetch_add(1, Ordering::SeqCst);
-                Ok((
-                    AssistantMessage {
-                        content: Some("too late".into()),
-                        tool_calls: Vec::new(),
-                        reasoning: None,
-                    },
-                    None,
-                ))
-            }
-        }
-
-        let state = test_app_state("sekrit");
-        let (parent_id, parent, mut completions) =
-            live_session_with_background_sender("web-parent-del");
-        let temp = tempfile::tempdir().unwrap();
-
-        // The delegate subagent runner (FinishWhenIdle), blocked in the model.
-        let entered = Arc::new(Notify::new());
-        let dropped = Arc::new(Notify::new());
-        let side_effects = Arc::new(AtomicUsize::new(0));
-        let agent = Agent::new(
-            Box::new(BlockingModel {
-                entered: entered.clone(),
-                dropped: dropped.clone(),
-                side_effects: side_effects.clone(),
-            }),
-            vec![],
-        );
-        let (runner, handle) = SessionRunner::new(
-            agent,
-            SessionStore::Jsonl,
-            temp.path().into(),
-            "sub-del".into(),
-            IdlePolicy::FinishWhenIdle,
-        );
-        let runner_task = runner.start(Some("delegated task".into()));
-
-        // Register the delegate in the parent's task panel the way
-        // Delegate::execute does: spawn_with_id + Sessions entry in the
-        // on_id hook; the work future mirrors the wrapper's runner_result
-        // await, and `TestCleanup` mirrors DelegateCleanup — removed on the
-        // normal-completion path AND on abort (Drop runs when the wrapper
-        // future is dropped).
-        struct TestCleanup {
-            sessions: Sessions,
-            slot: Arc<Mutex<Option<u64>>>,
-        }
-        impl Drop for TestCleanup {
-            fn drop(&mut self) {
-                if let Some(id) = self.slot.lock().unwrap().take() {
-                    self.sessions.remove(id);
-                }
-            }
-        }
-        let sessions = parent.sessions.clone();
-        let slot = Arc::new(Mutex::new(None::<u64>));
-        let entry = Arc::new(crate::delegate::SessionEntry {
-            handle: handle.clone(),
-            model: "sub-model".into(),
-            role: None,
-            cwd: "/tmp".into(),
-            session_id: "sub-del".into(),
-            context_window: None,
-            store: SessionStore::Jsonl,
-            local_permit: None,
-        });
-        let hook_sessions = sessions.clone();
-        let hook_slot = slot.clone();
-        let hook_entry = entry.clone();
-        // Construct the guard BEFORE the spawn and capture it into the
-        // wrapper, mirroring DelegateCleanup in delegate.rs: `entered`
-        // only proves the subagent runner reached its model call, not that
-        // the wrapper's work factory was invoked. If the DELETE abort lands
-        // before the wrapper's first poll, the closure is dropped
-        // un-invoked, and only a guard already captured in it can still
-        // remove the Sessions entry.
-        let cleanup = TestCleanup {
-            sessions: sessions.clone(),
-            slot: slot.clone(),
-        };
-        parent
-            .background
-            .spawn_with_id(
-                "sub-del task".into(),
-                None,
-                None,
-                None,
-                crate::tools::new_exit_slot(),
-                move |id| {
-                    *hook_slot.lock().unwrap() = Some(id);
-                    hook_sessions.insert(id, hook_entry);
-                },
-                move || {
-                    let cleanup = cleanup;
-                    async move {
-                        // Inline of Delegate::runner_result (private).
-                        let result = if let Err(error) = runner_task.join().await {
-                            SessionResult::Failed(error.to_string())
-                        } else {
-                            match handle.status().borrow().clone() {
-                                SessionStatus::Finished(result) => result,
-                                _ => SessionResult::Closed,
-                            }
-                        };
-                        drop(cleanup); // normal completion: remove the entry
-                        match result {
-                            SessionResult::Completed(answer) => answer.unwrap_or_default(),
-                            SessionResult::Failed(error) => format!("subagent failed: {error}"),
-                            SessionResult::Cancelled => "subagent cancelled".into(),
-                            SessionResult::Closed => "subagent closed".into(),
-                        }
-                    }
-                },
-            )
-            .unwrap();
-        // The subagent must be inside its model call before the DELETE, so
-        // the only way it can end is the abort.
-        entered.notified().await;
-        state.registry.insert(parent_id, parent.clone());
-        assert_eq!(parent.background.running().len(), 1);
-        assert_eq!(parent.sessions.list().len(), 1);
-
-        let app = router(state.clone());
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/sessions/sub-del")
-                    .method("DELETE")
-                    .header(header::AUTHORIZATION, "Bearer sekrit")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-
-        // The runner was truly aborted: its model future was dropped before
-        // any side effect ran.
-        dropped.notified().await;
-        tokio::task::yield_now().await;
-        assert_eq!(side_effects.load(Ordering::SeqCst), 0);
-        // The task-panel registration and the Sessions entry are gone.
-        assert!(parent.background.running().is_empty());
-        assert!(parent.sessions.list().is_empty());
-        // The parent saw the same "background task cancelled" completion a
-        // task-panel cancel produces — attributed to the authenticated
-        // DELETE (User), not to a system teardown.
-        assert!(matches!(
-            completions.try_recv(),
-            Ok(AgentEvent::BackgroundCompleted {
-                output,
-                cancellation_source: Some(CancellationSource::User),
-                ..
-            }) if output == "background task cancelled"
-        ));
-        assert!(
-            completions.try_recv().is_err(),
-            "the DELETE delivers exactly one completion"
-        );
     }
 
     /// `POST /api/sessions/{id}/cancel` on a REAL runner — the endpoint was
@@ -10506,7 +12460,7 @@ model = "deepseek-chat"
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    /// `DELETE /api/sessions/{id}/tasks/{task_id}` returns 404 for an
+    /// DELETE on `/api/sessions/{id}/tasks/{task_id}` returns 404 for an
     /// unknown session and for a known session with no such task.
     #[tokio::test]
     async fn cancel_task_404_for_unknown_session_and_unknown_task() {
@@ -11199,7 +13153,7 @@ model = "deepseek-chat"
 
     /// `GET /api/tasks` lists running bash and delegate tasks across
     /// sessions with the wire fields (sorted by `(session_id, id)`), and
-    /// `DELETE /api/sessions/{id}/tasks/{task_id}` cancels one (204, then
+    /// DELETE on `/api/sessions/{id}/tasks/{task_id}` cancels one (204, then
     /// the task is gone; a second cancel 404s).
     #[tokio::test]
     async fn list_tasks_and_cancel_running_tasks() {
@@ -11486,5 +13440,704 @@ model = "deepseek-chat"
             .unwrap_err();
         assert!(error.contains("already live locally"), "{error}");
         drop(built);
+    }
+
+    /// A live session whose command channel this test drives: `answer` is what
+    /// the session's (fake) watcher replies to a wake.
+    fn live_session_answering(
+        state: &Arc<AppState>,
+        id: &str,
+        answer: Option<crate::ref_watch::Wake>,
+    ) {
+        let (handle, _emitter, mut commands) = crate::runner::session_test_channel();
+        tokio::spawn(async move {
+            if let Some(crate::runner::SessionCommand::WatchRefs { reply }) = commands.recv().await
+            {
+                // A failed send just means the endpoint hung up.
+                let _ = reply.send(answer);
+            }
+        });
+        state
+            .registry
+            .insert(id.to_owned(), live_session_with_handle(handle));
+    }
+
+    fn jsonl_app_state(token: &str) -> Arc<AppState> {
+        Arc::new(AppState {
+            factory: crate::session_factory::SessionFactory::test_factory(std::env::temp_dir()),
+            registry: Arc::new(SessionRegistry::default()),
+            token: token.to_owned(),
+            meta_store: SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            shutdown: watch::channel(()).0,
+        })
+    }
+
+    async fn wake_refs(state: Arc<AppState>, id: &str) -> (StatusCode, serde_json::Value) {
+        use tower::util::ServiceExt;
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/sessions/{id}/refs/watch"))
+                    .method("POST")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view = serde_json::from_slice(&body)
+            .unwrap_or_else(|_| serde_json::json!({ "raw": String::from_utf8_lossy(&body) }));
+        (status, view)
+    }
+
+    /// `POST /api/sessions/{id}/refs/watch` on an id that is not live: a clear
+    /// 409 with a JSON error — never a panic and never a 500.
+    #[tokio::test]
+    async fn refs_watch_reports_409_for_a_session_that_is_not_live() {
+        let state = jsonl_app_state("sekrit");
+        let (status, view) = wake_refs(state, "not-live").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            view["error"], "session not-live is not live",
+            "the 409 explains itself: {view}"
+        );
+
+        // No bearer token: the same route is behind the same auth as the
+        // other refs endpoints.
+        use tower::util::ServiceExt;
+        let response = router(jsonl_app_state("sekrit"))
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/not-live/refs/watch")
+                    .method("POST")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// A live session with no watcher (a subagent, or one that never started
+    /// one) has nothing to wake: 409, not a hollow 202.
+    #[tokio::test]
+    async fn refs_watch_reports_409_when_the_session_has_no_watcher() {
+        let state = jsonl_app_state("sekrit");
+        live_session_answering(&state, "no-watcher", None);
+        let (status, view) = wake_refs(state, "no-watcher").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(view["error"], "session no-watcher has no ref watcher");
+    }
+
+    /// The three states a wake can report, in one small JSON object — and no
+    /// new field on the status payload.
+    #[tokio::test]
+    async fn refs_watch_reports_woken_nothing_and_the_rate_limit() {
+        let state = jsonl_app_state("sekrit");
+        live_session_answering(&state, "woken", Some(crate::ref_watch::Wake::Polled));
+        live_session_answering(&state, "nothing", Some(crate::ref_watch::Wake::Nothing));
+        live_session_answering(
+            &state,
+            "limited",
+            Some(crate::ref_watch::Wake::RateLimited {
+                until: Some(1_800_000_000),
+            }),
+        );
+        let (status, view) = wake_refs(state.clone(), "woken").await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(view, serde_json::json!({ "state": "woken" }));
+        let (status, view) = wake_refs(state.clone(), "nothing").await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(view, serde_json::json!({ "state": "nothing" }));
+        let (status, view) = wake_refs(state, "limited").await;
+        assert_eq!(
+            status,
+            StatusCode::ACCEPTED,
+            "a rate limit is a state, not an error"
+        );
+        assert_eq!(
+            view,
+            serde_json::json!({ "state": "rate-limited", "until": 1_800_000_000 })
+        );
+    }
+
+    // ---- GET /api/sessions historical-list cache ----
+
+    /// One historical metadata row for the cache tests.
+    fn history_meta(id: &str) -> crate::session_store::SessionMeta {
+        crate::session_store::SessionMeta {
+            session_id: id.to_owned(),
+            created_at: chrono::DateTime::from_timestamp(1_700_000_000, 0)
+                .unwrap()
+                .naive_utc(),
+            last_active_at: chrono::DateTime::from_timestamp(1_700_000_100, 0)
+                .unwrap()
+                .naive_utc(),
+            model: Some("test-model".to_owned()),
+            role: None,
+            entry_count: 1,
+            parent_session_id: None,
+            parent_task_id: None,
+            title: None,
+            pinned: None,
+            archived: None,
+            acp_session_id: None,
+            writer: None,
+            label: None,
+        }
+    }
+
+    fn test_cache_key(root: &str, filtered: bool, live_hash: u64) -> ListMetaCacheKey {
+        ListMetaCacheKey {
+            backend: SessionBackend::Jsonl,
+            root: PathBuf::from(root),
+            sidebar_filtered: filtered,
+            live_ids_hash: live_hash,
+        }
+    }
+
+    /// One authed `GET /api/sessions` on a fresh router clone.
+    async fn get_sessions(app: &Router, uri: &str) -> Vec<u8> {
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    fn listed_ids(body: &[u8]) -> Vec<String> {
+        let mut rows: Vec<SessionMeta> = serde_json::from_slice(body).unwrap();
+        rows.sort_by(|a, b| a.id.cmp(&b.id));
+        rows.into_iter().map(|row| row.id).collect()
+    }
+
+    #[tokio::test]
+    async fn list_meta_cache_hits_inside_the_ttl_and_refetches_after() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = ListMetaCache::default();
+        let key = test_cache_key("/ws", false, 0);
+        let base = std::time::Instant::now();
+        let calls = AtomicUsize::new(0);
+        let fetch = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok((vec![history_meta("cached")], ListMetaDiagnostics::default())) }
+        };
+
+        let (first, first_diagnostics) = list_meta_cached(&cache, &key, base, 9, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(first_diagnostics.cache, LIST_META_CACHE_MISS);
+        let (second, second_diagnostics) = list_meta_cached(
+            &cache,
+            &key,
+            base + LIST_META_CACHE_TTL - std::time::Duration::from_millis(1),
+            9,
+            &fetch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second_diagnostics.cache, LIST_META_CACHE_HIT);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "two identical reads inside the TTL are one backend query"
+        );
+        assert_eq!(second[0].session_id, first[0].session_id);
+
+        let (_, third_diagnostics) =
+            list_meta_cached(&cache, &key, base + LIST_META_CACHE_TTL, 9, &fetch)
+                .await
+                .unwrap();
+        assert_eq!(third_diagnostics.cache, LIST_META_CACHE_MISS);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "at the TTL boundary the backend is read again"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_meta_cache_treats_a_newer_meta_epoch_as_a_miss() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = ListMetaCache::default();
+        let key = test_cache_key("/ws", false, 0);
+        let now = std::time::Instant::now();
+        let calls = AtomicUsize::new(0);
+        let fetch = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok((vec![history_meta("row")], ListMetaDiagnostics::default())) }
+        };
+        list_meta_cached(&cache, &key, now, 4, &fetch)
+            .await
+            .unwrap();
+        let (_, diagnostics) = list_meta_cached(&cache, &key, now, 5, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(diagnostics.cache, LIST_META_CACHE_MISS);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "a metadata write between two reads invalidates the entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_meta_cache_separates_same_size_live_id_sets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = ListMetaCache::default();
+        let now = std::time::Instant::now();
+        let calls = AtomicUsize::new(0);
+        let fetch = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok((vec![history_meta("row")], ListMetaDiagnostics::default())) }
+        };
+        let a: HashSet<String> = ["alpha", "beta"]
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        let b: HashSet<String> = ["alpha", "gamma"]
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        assert_eq!(a.len(), b.len());
+        let key_a = test_cache_key("/ws", true, live_ids_hash(&a));
+        let key_b = test_cache_key("/ws", true, live_ids_hash(&b));
+        assert_ne!(
+            key_a, key_b,
+            "same-size live-id sets with different content are different keys"
+        );
+        list_meta_cached(&cache, &key_a, now, 0, &fetch)
+            .await
+            .unwrap();
+        list_meta_cached(&cache, &key_b, now, 0, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "a different sidebar filter is a different cache entry"
+        );
+    }
+
+    #[test]
+    fn live_ids_hash_is_content_addressed_and_order_independent() {
+        let a: HashSet<String> = ["alpha", "beta"]
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        let rebuilt: HashSet<String> = ["beta", "alpha"]
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        assert_eq!(
+            live_ids_hash(&a),
+            live_ids_hash(&rebuilt),
+            "insertion/iteration order must not change the key"
+        );
+        let same_size_different: HashSet<String> = ["alpha", "gamma"]
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        assert_ne!(
+            live_ids_hash(&a),
+            live_ids_hash(&same_size_different),
+            "content, not size, is what the filter answer depends on"
+        );
+    }
+
+    #[test]
+    fn list_meta_cache_keeps_the_entry_from_the_newer_read() {
+        let cache = ListMetaCache::default();
+        let key = test_cache_key("/ws", false, 0);
+        let t0 = std::time::Instant::now();
+        let t1 = t0 + std::time::Duration::from_millis(10);
+        // The newer read (started later) lands first.
+        cache.put(
+            key.clone(),
+            t1,
+            t1,
+            0,
+            vec![history_meta("new")],
+            ListMetaDiagnostics::default(),
+        );
+        // The older read, which started before it, must not replace it.
+        cache.put(
+            key.clone(),
+            t1,
+            t0,
+            0,
+            vec![history_meta("old")],
+            ListMetaDiagnostics::default(),
+        );
+        let (rows, _) = cache.get(&key, t1, 0).expect("still cached");
+        assert_eq!(rows[0].session_id, "new");
+    }
+
+    #[test]
+    fn list_meta_cache_evicts_least_recently_used_not_first_in() {
+        let cache = ListMetaCache::default();
+        let now = std::time::Instant::now();
+        let keys: Vec<_> = (0..LIST_META_CACHE_CAP)
+            .map(|i| test_cache_key("/ws", false, i as u64))
+            .collect();
+        for key in &keys {
+            cache.put(
+                key.clone(),
+                now,
+                now,
+                0,
+                vec![history_meta("row")],
+                ListMetaDiagnostics::default(),
+            );
+        }
+        // Touch the first entry so it becomes the most recently used.
+        assert!(cache.get(&keys[0], now, 0).is_some());
+        // One more key must evict entry #1, not the touched #0.
+        cache.put(
+            test_cache_key("/ws", false, 999),
+            now,
+            now,
+            0,
+            vec![history_meta("row")],
+            ListMetaDiagnostics::default(),
+        );
+        assert!(cache.get(&keys[0], now, 0).is_some(), "touched entry stays");
+        assert!(cache.get(&keys[1], now, 0).is_none(), "coldest entry went");
+    }
+
+    #[tokio::test]
+    async fn list_meta_cache_hit_reports_no_backend_work() {
+        let cache = ListMetaCache::default();
+        let key = test_cache_key("/ws", false, 0);
+        let now = std::time::Instant::now();
+        let fetch = || async {
+            let diagnostics = ListMetaDiagnostics {
+                query_ms: 42,
+                sidecars_seen: 7,
+                ..Default::default()
+            };
+            Ok((vec![history_meta("row")], diagnostics))
+        };
+        let (_, miss) = list_meta_cached(&cache, &key, now, 0, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(miss.query_ms, 42);
+        let (_, hit) = list_meta_cached(&cache, &key, now, 0, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(hit.cache, LIST_META_CACHE_HIT);
+        assert_eq!(hit.query_ms, 0, "a hit spent no backend time");
+        assert_eq!(hit.sidecars_seen, 0, "a hit opened no sidecars");
+    }
+
+    #[tokio::test]
+    async fn list_meta_cache_never_caches_a_failed_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = ListMetaCache::default();
+        let key = test_cache_key("/ws", false, 0);
+        let now = std::time::Instant::now();
+        let attempts = AtomicUsize::new(0);
+        let fetch = || {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 0 {
+                    Err(anyhow!("backend read failed"))
+                } else {
+                    Ok((
+                        vec![history_meta("recovered")],
+                        ListMetaDiagnostics::default(),
+                    ))
+                }
+            }
+        };
+        let failed = list_meta_cached(&cache, &key, now, 0, &fetch).await;
+        assert!(failed.is_err(), "the failure reaches the caller");
+        let (rows, diagnostics) = list_meta_cached(&cache, &key, now, 0, &fetch)
+            .await
+            .unwrap();
+        assert_eq!(diagnostics.cache, LIST_META_CACHE_MISS);
+        assert_eq!(rows[0].session_id, "recovered");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            2,
+            "an errored read is retried, never served as a cached empty list"
+        );
+    }
+
+    #[test]
+    fn list_meta_cache_evicts_the_oldest_entry_at_the_cap() {
+        let cache = ListMetaCache::default();
+        let now = std::time::Instant::now();
+        for i in 0..=LIST_META_CACHE_CAP {
+            cache.put(
+                test_cache_key("/ws", false, i as u64),
+                now,
+                now,
+                0,
+                vec![history_meta(&format!("row-{i}"))],
+                ListMetaDiagnostics::default(),
+            );
+        }
+        assert_eq!(cache.entries.lock().unwrap().len(), LIST_META_CACHE_CAP);
+        assert!(
+            cache
+                .get(&test_cache_key("/ws", false, 0), now, 0)
+                .is_none(),
+            "the oldest insertion is evicted"
+        );
+        assert!(
+            cache
+                .get(
+                    &test_cache_key("/ws", false, LIST_META_CACHE_CAP as u64),
+                    now,
+                    0
+                )
+                .is_some(),
+            "the newest insertion stays"
+        );
+    }
+
+    /// Two identical polls inside the TTL: one backend read, same bytes.
+    #[tokio::test]
+    async fn list_sessions_repeated_poll_is_one_backend_read_and_identical_rows() {
+        for attempt in 0..8 {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().to_path_buf();
+            let store = SessionStore::Jsonl;
+            for id in ["poll-a", "poll-b"] {
+                store
+                    .create_meta(&root, id, Some("test-model"), None, None, None, None)
+                    .await
+                    .unwrap();
+            }
+            let app = router(rooted_state(
+                crate::session_factory::SessionFactory::test_factory(root),
+            ));
+            let _ = take_list_meta_backend_calls();
+            let epoch = crate::session_store::meta_epoch();
+            let first = get_sessions(&app, "/api/sessions").await;
+            let calls_after_first = take_list_meta_backend_calls();
+            let second = get_sessions(&app, "/api/sessions").await;
+            let calls_after_second = take_list_meta_backend_calls();
+            if crate::session_store::meta_epoch() != epoch {
+                // Another test wrote metadata between the polls; that write
+                // invalidates the process-wide cache BY DESIGN, so this pair
+                // is not a clean observation. Retry with a fresh workspace.
+                assert!(attempt < 7, "parallel writes invalidated every attempt");
+                continue;
+            }
+            assert_eq!(calls_after_first, 1, "the cold poll reads the backend once");
+            assert_eq!(
+                calls_after_second, 0,
+                "a poll inside the TTL must not reach the backend"
+            );
+            assert_eq!(first, second, "the cached answer is byte-identical");
+            assert_eq!(listed_ids(&first), ["poll-a", "poll-b"]);
+            return;
+        }
+    }
+
+    /// A metadata write from THIS process is visible on the very next poll.
+    #[tokio::test]
+    async fn list_sessions_cache_is_invalidated_by_this_processes_metadata_writes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let store = SessionStore::Jsonl;
+        store
+            .create_meta(
+                &root,
+                "existing",
+                Some("test-model"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let app = router(rooted_state(
+            crate::session_factory::SessionFactory::test_factory(root.clone()),
+        ));
+        let first = get_sessions(&app, "/api/sessions").await;
+        assert_eq!(listed_ids(&first), ["existing"]);
+
+        let epoch_before_create = crate::session_store::meta_epoch();
+        store
+            .create_meta(&root, "added", Some("test-model"), None, None, None, None)
+            .await
+            .unwrap();
+        assert!(
+            crate::session_store::meta_epoch() > epoch_before_create,
+            "create_meta bumps the process metadata epoch"
+        );
+        let epoch_before_title = crate::session_store::meta_epoch();
+        store
+            .set_title(&root, "existing", Some("renamed"))
+            .await
+            .unwrap();
+        assert!(
+            crate::session_store::meta_epoch() > epoch_before_title,
+            "set_title bumps the process metadata epoch"
+        );
+
+        let second = get_sessions(&app, "/api/sessions").await;
+        assert_eq!(
+            listed_ids(&second),
+            ["added", "existing"],
+            "the next poll after a create sees the new row"
+        );
+        let rows: Vec<SessionMeta> = serde_json::from_slice(&second).unwrap();
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.id == "existing")
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("renamed"),
+            "the next poll after a rename sees the title"
+        );
+
+        store.set_pinned(&root, "added", true).await.unwrap();
+        store.set_archived(&root, "added", true).await.unwrap();
+        let third = get_sessions(&app, "/api/sessions").await;
+        let rows: Vec<SessionMeta> = serde_json::from_slice(&third).unwrap();
+        let added = rows.iter().find(|row| row.id == "added").unwrap();
+        assert_eq!(added.pinned, Some(true));
+        assert_eq!(added.archived, Some(true), "pin/archive writes invalidate");
+
+        // A later write must invalidate too — archive again (the table has no
+        // delete: removing a row is not a capability this store has).
+        store.set_archived(&root, "existing", true).await.unwrap();
+        let fourth = get_sessions(&app, "/api/sessions").await;
+        let rows: Vec<SessionMeta> = serde_json::from_slice(&fourth).unwrap();
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.id == "existing")
+                .unwrap()
+                .archived,
+            Some(true),
+            "a later metadata write invalidates the cache too"
+        );
+    }
+
+    /// A degraded read is retried, never cached as an empty list.
+    #[tokio::test]
+    async fn list_sessions_does_not_cache_a_failed_metadata_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let store = SessionStore::Jsonl;
+        store
+            .create_meta(&root, "good", Some("test-model"), None, None, None, None)
+            .await
+            .unwrap();
+        // The derived session id ("bad.name") is not a valid name, so the
+        // sidecar listing read fails and the request degrades to no
+        // historical rows.
+        let bad = root
+            .join(".e-agent")
+            .join("sessions")
+            .join("bad.name.meta.jsonl");
+        std::fs::write(&bad, "{}\n").unwrap();
+        let app = router(rooted_state(
+            crate::session_factory::SessionFactory::test_factory(root),
+        ));
+        let degraded = get_sessions(&app, "/api/sessions").await;
+        assert_eq!(
+            listed_ids(&degraded),
+            Vec::<String>::new(),
+            "the failed read degrades this request to an empty historical list"
+        );
+        std::fs::remove_file(&bad).unwrap();
+        let recovered = get_sessions(&app, "/api/sessions").await;
+        assert_eq!(
+            listed_ids(&recovered),
+            ["good"],
+            "the next request retries the backend and sees the rows"
+        );
+    }
+
+    /// A different live-id set (same size) is a different cache entry.
+    #[tokio::test]
+    async fn list_sessions_cache_separates_different_live_id_sets() {
+        use crate::delegate::SessionEntry;
+        use crate::runner::SessionStatus as Status;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let store = SessionStore::Jsonl;
+        store
+            .create_meta(&root, "parent", Some("test-model"), None, None, None, None)
+            .await
+            .unwrap();
+        for child in ["child-a", "child-b"] {
+            store
+                .create_meta(
+                    &root,
+                    child,
+                    Some("test-model"),
+                    None,
+                    Some("parent"),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let state = rooted_state(crate::session_factory::SessionFactory::test_factory(root));
+        let app = router(state.clone());
+        let (parent_handle, _parent_emitter, _parent_commands) =
+            crate::runner::session_test_channel();
+        let parent = live_session_with_handle(parent_handle);
+        let child_entry = |session_id: &str| {
+            let (handle, emitter, _commands) = crate::runner::session_test_channel();
+            emitter.set_status(Status::Idle);
+            Arc::new(SessionEntry {
+                handle,
+                model: "sub-model".into(),
+                role: None,
+                cwd: "/tmp".into(),
+                session_id: session_id.to_owned(),
+                context_window: None,
+                store: SessionStore::Jsonl,
+                local_permit: None,
+            })
+        };
+        state.registry.insert("parent".to_owned(), parent.clone());
+        parent.sessions.insert(1, child_entry("child-a"));
+
+        let first = get_sessions(&app, "/api/sessions?exclude=archived_children").await;
+        assert_eq!(listed_ids(&first), ["child-a", "parent"]);
+
+        parent.sessions.remove(1);
+        parent.sessions.insert(2, child_entry("child-b"));
+        let second = get_sessions(&app, "/api/sessions?exclude=archived_children").await;
+        assert_eq!(
+            listed_ids(&second),
+            ["child-b", "parent"],
+            "a different live-id set must not reuse the previous cache entry"
+        );
     }
 }

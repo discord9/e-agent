@@ -168,6 +168,25 @@ pub(crate) struct TuiState {
     pub(crate) output_height: usize,
     pub(crate) busy: Option<BusyState>,
     pub(crate) waiting_question: Option<String>,
+    /// Fixed choices of the pending blocking question (`WaitingInput`). Empty
+    /// for a free-text question, which keeps today's input-box behaviour.
+    pub(crate) waiting_options: Vec<crate::runner::UserOption>,
+    /// The `call_id` the list above was captured WITH. A key is answered with
+    /// THIS id, never with the id of whatever question is live at the moment
+    /// the key is handled: another frontend can answer that question and a
+    /// different one can open before the next redraw, and the user's key
+    /// belongs to the list they were looking at.
+    pub(crate) waiting_call_id: Option<String>,
+    /// Highlighted index into `waiting_options` (clamped on render/submit).
+    pub(crate) waiting_selection: usize,
+    /// Whether the pending question's `options` are only suggestions (the
+    /// question's `free_text` flag, decided by its producer). True lets a
+    /// printable key start a typed answer next to the list; false (an ACP
+    /// permission question) keeps the list as the only answer.
+    pub(crate) waiting_free_text: bool,
+    /// The typed answer of a `free_text` option question, shown on its own row
+    /// under the options. Empty means the keys act on the list alone.
+    pub(crate) waiting_text: String,
     pub(crate) streamed: bool,
     pub(crate) active_lane: Option<ActiveStreamLane>,
     /// Whether model reasoning ("thinking") lines render as a single
@@ -968,6 +987,129 @@ impl TuiState {
             KeyCode::Backspace => self.input.backspace(),
             KeyCode::Delete => self.input.delete(),
             _ => {}
+        }
+    }
+
+    /// Keys owned by a pending `WaitingInput` question that carries fixed
+    /// options: the input box shows a selectable list instead of free text, so
+    /// ↑/↓ move the highlight and Enter submits it (a strict question also takes
+    /// 1..9 as one-key shortcuts). Returns false for keys the list does not own,
+    /// so the caller keeps its normal handling (cancel, exit, scrolling when
+    /// nothing waits).
+    ///
+    /// A `free_text` question (its producer says the options are suggestions)
+    /// additionally accepts the human's own words: any printable key — digits
+    /// included — starts or extends a typed answer, Enter submits it while it is
+    /// non-empty, Backspace edits it down to empty, and Esc clears it. The list
+    /// stays the primary interaction (↑/↓ + Enter still pick an option; the
+    /// 1..9 shortcuts are the strict questions' alone, so a typed answer may
+    /// start with a digit). A strict question never enters text mode: its keys
+    /// behave exactly as before.
+    ///
+    /// The submitted `call_id` is the one captured WITH these options (see
+    /// [`Self::waiting_call_id`]), never the live status id: the runner then
+    /// accepts the answer only if that exact ask is still open, so a key meant
+    /// for A can never approve B.
+    pub(crate) fn handle_option_key(&mut self, key: KeyEvent, handle: &RunnerHandle) -> bool {
+        let count = self.waiting_options.len();
+        if count == 0 {
+            return false;
+        }
+        let last = count - 1;
+        let typed = self.waiting_free_text && !self.waiting_text.trim().is_empty();
+        match key.code {
+            KeyCode::Up => {
+                self.waiting_selection = self.waiting_selection.min(last).saturating_sub(1);
+                true
+            }
+            KeyCode::Down => {
+                self.waiting_selection = (self.waiting_selection + 1).min(last);
+                true
+            }
+            KeyCode::Enter => {
+                if typed {
+                    self.submit_text(handle);
+                } else {
+                    self.submit_option(self.waiting_selection.min(last), handle);
+                }
+                true
+            }
+            // Digits are one-key option shortcuts ONLY for a strict question.
+            // On a `free_text` question they are ordinary characters: a digit
+            // that answered option 2 would make "2 周内" impossible to type and
+            // would submit an option the human never chose.
+            KeyCode::Char(digit @ '1'..='9')
+                if key.modifiers.is_empty() && !self.waiting_free_text =>
+            {
+                let index = usize::from(digit as u8 - b'1');
+                if index <= last {
+                    self.waiting_selection = index;
+                    self.submit_option(index, handle);
+                }
+                true
+            }
+            // Free text: a printable key — digits included — extends the typed
+            // answer instead of being swallowed.
+            KeyCode::Char(c)
+                if self.waiting_free_text
+                    && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) =>
+            {
+                self.waiting_text.push(c);
+                true
+            }
+            // A strict question's list replaces the input box, so printable
+            // keys must not accumulate into an invisible buffer.
+            KeyCode::Char(_)
+                if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+            {
+                true
+            }
+            KeyCode::Backspace if self.waiting_free_text => {
+                self.waiting_text.pop();
+                true
+            }
+            // Esc clears a started answer first; only an empty buffer (and every
+            // strict question) lets Esc keep its usual "leave the view" meaning
+            // (the caller's is_exit).
+            KeyCode::Esc if self.waiting_free_text && !self.waiting_text.is_empty() => {
+                self.waiting_text.clear();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Submit the typed answer through the SAME `submit_prompt_with_call_id`
+    /// path the option list uses; the runner resolves an exact option id as
+    /// that option and anything else as the question's free text. The raw
+    /// buffer is posted (the runner trims only its free-text fallback), so a
+    /// typed answer can never be rewritten into a different option id.
+    fn submit_text(&mut self, handle: &RunnerHandle) {
+        let Some(call_id) = self.waiting_call_id.clone() else {
+            return;
+        };
+        let text = self.waiting_text.clone();
+        match handle.submit_prompt_with_call_id(Some(call_id), text) {
+            crate::runner::PromptSubmission::Answered => self.waiting_text.clear(),
+            crate::runner::PromptSubmission::Invalid(error) => self.push_line(error, LineKind::Dim),
+            _ => {}
+        }
+    }
+
+    /// Submit one fixed option through the SAME `submit_prompt_with_call_id`
+    /// path the free-text answer uses; the runner validates the id.
+    fn submit_option(&mut self, index: usize, handle: &RunnerHandle) {
+        let (Some(call_id), Some(option)) = (
+            self.waiting_call_id.clone(),
+            self.waiting_options.get(index),
+        ) else {
+            return;
+        };
+        let id = option.id.clone();
+        if let crate::runner::PromptSubmission::Invalid(error) =
+            handle.submit_prompt_with_call_id(Some(call_id), id)
+        {
+            self.push_line(error, LineKind::Dim);
         }
     }
 
