@@ -88,7 +88,8 @@
     <button id="sidebarCloseBtn" title="关闭">×</button>
   </div>
   <div class="sidebar-filter">
-    <input id="sidebarFilter" type="search" placeholder="筛选标题 / ID…" autocomplete="off" spellcheck="false">
+    <input id="sidebarFilter" type="search" placeholder="筛选标题 / ID / 链接号…" autocomplete="off" spellcheck="false">
+    <div id="sidebarFilterHint" class="sidebar-filter-hint" role="status" hidden></div>
   </div>
   <div id="sidebarTree" class="sidebar-tree"></div>
 </aside>
@@ -107,6 +108,9 @@
     <!-- 压缩是低频操作：放顶部信息栏最右侧，避免与取消/发送相邻误触 -->
     <button id="diffBtn" class="compact-head" title="查看当前工作区的 git 变更" aria-controls="diffPanel" aria-expanded="false">变更</button>
     <button id="compactBtn" class="compact-head" title="压缩上下文（释放 token）">压缩</button>
+    <!-- 会话链接块固定在头部最后：它自带两行（chips 满宽 + 按钮组右对齐），
+         放在最后才不会再把这之后的项目挤到第三行；DOM 顺序 = 视觉顺序。 -->
+    <span id="chatRefs" class="chat-refs"></span>
   </div>
   <div id="chatEmpty" class="chat-empty" role="status">
     <strong>从侧边栏选择会话</strong>

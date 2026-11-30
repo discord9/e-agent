@@ -83,6 +83,60 @@ CREATE TABLE IF NOT EXISTS running_tasks (
 )
 "#;
 
+/// DDL for the session PR/issue link table. Idempotent. One row per
+/// (workspace, session, url): the URL ALONE is the identity, and `kind` is an
+/// attribute of that URL — linking the same URL once as a plain `link` and
+/// once as a `pr` is one link, and an unlink by URL needs no kind. The url is
+/// stored CANONICAL (the GitHub object it denotes, see
+/// [`crate::session_store::canonical_ref_url`]), so one pull request can only
+/// ever be one row.
+/// `created_at_us` orders the chips oldest-first; a re-add keeps its original
+/// position. This is a separate row table on purpose: links are not
+/// session metadata, so writes never touch the `sessions` snapshot log.
+const CREATE_TABLE_SESSION_REFS: &str = r#"
+CREATE TABLE IF NOT EXISTS session_refs (
+    workspace_id TEXT NOT NULL,
+    session_id   TEXT NOT NULL,
+    url          TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    created_at_us INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, session_id, url)
+)
+"#;
+
+/// The session_refs URL-identity rebuild, in order, as ONE unit: each
+/// statement is only correct together with the others. An interrupted run
+/// that kept the rename would leave every link in
+/// `session_refs_legacy_kind`, and the next `connect` — which creates the
+/// new-key table before it probes it — would find the right schema, skip the
+/// migration, and strand those links forever. See
+/// [`rebuild_session_refs_url_identity`].
+const MIGRATE_SESSION_REFS_URL_IDENTITY: [&str; 4] = [
+    "ALTER TABLE session_refs RENAME TO session_refs_legacy_kind",
+    CREATE_TABLE_SESSION_REFS,
+    "INSERT OR REPLACE INTO session_refs \
+     (workspace_id, session_id, url, kind, created_at_us) \
+     SELECT workspace_id, session_id, url, kind, created_at_us \
+     FROM session_refs_legacy_kind ORDER BY created_at_us ASC",
+    "DROP TABLE session_refs_legacy_kind",
+];
+
+// Test seam: the statement index after which
+// `rebuild_session_refs_url_identity` behaves as if the process died there, so
+// a test can prove an interrupted migration strands nothing. Thread-local so
+// parallel tests on other connections are unaffected.
+#[cfg(test)]
+thread_local! {
+    static MIGRATION_INTERRUPT_AFTER: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Set (or clear) the interruption point for THIS thread's next connect.
+#[cfg(test)]
+pub(crate) fn interrupt_refs_migration_after(statement: Option<usize>) {
+    MIGRATION_INTERRUPT_AFTER.with(|after| after.set(statement));
+}
+
 /// DDL for the sessions metadata table. Idempotent.
 ///
 /// Semantics: an append-only lifecycle AUDIT log, not a one-row-per-session
@@ -125,6 +179,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     pinned INTEGER NULL,
     archived INTEGER NULL,
     writer TEXT NULL,
+    acp_session_id TEXT NULL,
     PRIMARY KEY (workspace_id, session_id, last_active_at)
 )
 "#;
@@ -199,7 +254,25 @@ pub struct SqliteSession {
     /// row yet).
     /// Interior mutability because every touch path takes `&self`.
     cached_meta: std::sync::Mutex<Option<SessionMeta>>,
+    /// `sessions.acp_session_id` exists (its migration at connect succeeded).
+    /// When it does not, metadata reads project `NULL` in its place and writes
+    /// omit the column: ordinary session creation keeps working, while
+    /// [`Self::set_acp_session_id`] fails instead of reporting a write it
+    /// cannot make (the ACP layer treats `Ok` as "the id is durable").
+    acp_available: bool,
 }
+
+/// The shared `sessions` metadata projection, in [`row_to_meta`] order.
+const META_COLUMNS: &str = "created_at, last_active_at, model, \"role\", entry_count, \
+     parent_session_id, parent_task_id, title, pinned, archived, writer, acp_session_id";
+
+/// The same projection for a database whose `sessions.acp_session_id`
+/// migration failed: `NULL` stands in for the missing column, so the column
+/// layout — and therefore [`row_to_meta`], `create_meta`, and every other
+/// metadata read — is unchanged and only the ACP reuse feature degrades.
+const META_COLUMNS_WITHOUT_ACP: &str = "created_at, last_active_at, model, \"role\", \
+     entry_count, parent_session_id, parent_task_id, title, pinned, archived, writer, \
+     NULL AS acp_session_id";
 
 /// Ensure the parent directory of the database file exists before turso
 /// opens it, so a configured `path = "~/.local/share/e-agent/sessions.db"`-style
@@ -225,6 +298,171 @@ fn ensure_db_parent_dir(db_path: &str) -> Result<(), String> {
     }
 }
 
+/// Rebuild `session_refs` under the URL identity in ONE transaction.
+///
+/// The statements rename the legacy (kind-keyed) table away, create the
+/// URL-keyed one, copy every row across and drop the old table. Run
+/// separately, a crash between two of them is indistinguishable from success
+/// on the next start: the schema probe sees a URL-keyed `session_refs` and
+/// never looks for the leftover legacy table, so a rename-without-copy
+/// silently loses every link in the database. In one transaction those
+/// intermediate states are unobservable — a failure rolls the rebuild back,
+/// leaving the legacy table intact, and a process death leaves the write
+/// lock's transaction to SQLite's own recovery, which discards it the same
+/// way. The next `connect` then retries the whole rebuild from the top.
+async fn rebuild_session_refs_url_identity(conn: &mut turso::Connection) -> Result<(), String> {
+    // BEGIN IMMEDIATE, like `append_located`: reserve the write lock before
+    // the probe-and-copy window instead of upgrading a read snapshot in the
+    // middle of it.
+    let tx = conn
+        .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+        .await
+        .map_err(|e| format!("cannot begin session_refs migration: {e}"))?;
+    let outcome: Result<(), String> = async {
+        for (index, sql) in MIGRATE_SESSION_REFS_URL_IDENTITY.iter().enumerate() {
+            tx.execute(sql, ())
+                .await
+                .map_err(|e| format!("cannot migrate session_refs to URL identity: {e}"))?;
+            #[cfg(not(test))]
+            let _ = index;
+            #[cfg(test)]
+            if MIGRATION_INTERRUPT_AFTER.with(std::cell::Cell::get) == Some(index) {
+                // Stand-in for the process dying here: the loop stops, no
+                // COMMIT is issued, and unwinding drops the connection.
+                panic!("simulated process death after session_refs migration statement {index}");
+            }
+        }
+        Ok(())
+    }
+    .await;
+    match outcome {
+        Ok(()) => tx
+            .commit()
+            .await
+            .map_err(|e| format!("cannot commit session_refs migration: {e}")),
+        Err(error) => {
+            // Explicit rollback: turso's Transaction drop defers the ROLLBACK
+            // to the connection's next operation, which would leave the write
+            // lock held across the error return.
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
+}
+
+/// One stored link row: (workspace, session, url, kind, created_at_us).
+type StoredRef = (String, String, String, String, i64);
+
+/// Every stored link row, in no particular order.
+async fn stored_refs(conn: &turso::Connection) -> Result<Vec<StoredRef>, String> {
+    let mut rows = conn
+        .query(
+            "SELECT workspace_id, session_id, url, kind, created_at_us FROM session_refs",
+            (),
+        )
+        .await
+        .map_err(|e| format!("cannot read session links: {e}"))?;
+    let mut stored = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("cannot read session links: {e}"))?
+    {
+        let text = |index: usize| -> Result<String, String> {
+            Ok(row
+                .get_value(index)
+                .map_err(|e| format!("cannot read session links: {e}"))?
+                .as_text()
+                .cloned()
+                .unwrap_or_default())
+        };
+        let created = row
+            .get_value(4)
+            .map_err(|e| format!("cannot read session links: {e}"))?
+            .as_integer()
+            .copied()
+            .unwrap_or_default();
+        stored.push((text(0)?, text(1)?, text(2)?, text(3)?, created));
+    }
+    stored.sort();
+    Ok(stored)
+}
+
+/// The same rows with every URL replaced by the canonical URL of the object
+/// it denotes ([`crate::session_store::canonical_ref_url`]), one row per
+/// (workspace, session, canonical url). Two rows that collapse into one keep
+/// the EARLIEST `created_at_us` — and that row's kind — so a chip keeps the
+/// position the human first saw it in.
+fn canonical_refs(stored: &[StoredRef]) -> Vec<StoredRef> {
+    let mut merged: std::collections::BTreeMap<(String, String, String), (String, i64)> =
+        std::collections::BTreeMap::new();
+    for (workspace, session, url, kind, created) in stored {
+        let url = crate::session_store::canonical_ref_url(url).unwrap_or_else(|_| url.clone());
+        let slot = merged
+            .entry((workspace.clone(), session.clone(), url))
+            .or_insert_with(|| (kind.clone(), *created));
+        if *created < slot.1 {
+            *slot = (kind.clone(), *created);
+        }
+    }
+    merged
+        .into_iter()
+        .map(|((workspace, session, url), (kind, created))| {
+            (workspace, session, url, kind, created)
+        })
+        .collect()
+}
+
+/// Rewrite stored links as their canonical object URL, once. A database that
+/// already says what it means is only READ: the repair takes the write lock
+/// (and rewrites the table in ONE transaction) only when a row needs it.
+async fn normalize_session_ref_urls(conn: &mut turso::Connection) -> Result<(), String> {
+    let stored = stored_refs(conn).await?;
+    if canonical_refs(&stored) == stored {
+        return Ok(());
+    }
+    // Re-read inside the write transaction: the repair must not drop a link
+    // another process added between the probe and the rewrite.
+    let tx = conn
+        .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+        .await
+        .map_err(|e| format!("cannot begin session_refs normalization: {e}"))?;
+    let outcome: Result<(), String> = async {
+        let stored = stored_refs(&tx).await?;
+        tx.execute("DELETE FROM session_refs", ())
+            .await
+            .map_err(|e| format!("cannot normalize session links: {e}"))?;
+        for (workspace, session, url, kind, created) in canonical_refs(&stored) {
+            tx.execute(
+                "INSERT INTO session_refs \
+                 (workspace_id, session_id, url, kind, created_at_us) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                (
+                    workspace.as_str(),
+                    session.as_str(),
+                    url.as_str(),
+                    kind.as_str(),
+                    created,
+                ),
+            )
+            .await
+            .map_err(|e| format!("cannot normalize session links: {e}"))?;
+        }
+        Ok(())
+    }
+    .await;
+    match outcome {
+        Ok(()) => tx
+            .commit()
+            .await
+            .map_err(|e| format!("cannot commit session_refs normalization: {e}")),
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
+}
+
 impl SqliteSession {
     /// Connect to the SQLite/turso database file and ensure the tables
     /// exist. `db_path` is a path to a SQLite-compatible database file
@@ -247,7 +485,7 @@ impl SqliteSession {
             .build()
             .await
             .map_err(|e| format!("cannot open SQLite database '{db_path}': {e}"))?;
-        let conn = db
+        let mut conn = db
             .connect()
             .map_err(|e| format!("cannot connect to SQLite database '{db_path}': {e}"))?;
 
@@ -277,12 +515,59 @@ impl SqliteSession {
         conn.execute(CREATE_TABLE_RUNNING_TASKS, ())
             .await
             .map_err(|e| format!("cannot create running_tasks table: {e}"))?;
+        conn.execute(CREATE_TABLE_SESSION_REFS, ())
+            .await
+            .map_err(|e| format!("cannot create session_refs table: {e}"))?;
         conn.execute(CREATE_TABLE_SESSIONS, ())
             .await
             .map_err(|e| format!("cannot create sessions table: {e}"))?;
         conn.execute(CREATE_TABLE_USAGE, ())
             .await
             .map_err(|e| format!("cannot create usage_entries table: {e}"))?;
+
+        // The URL is the link identity now. Databases created before that
+        // change still key session_refs by (workspace, session, kind, url);
+        // `CREATE TABLE IF NOT EXISTS` cannot change a primary key, so probe
+        // and rebuild once. The rebuild is ONE transaction, so an
+        // interruption cannot leave the links in the legacy table where
+        // nothing would ever read them again.
+        {
+            let mut rows = conn
+                .query("PRAGMA table_info(session_refs)", ())
+                .await
+                .map_err(|e| format!("cannot inspect session_refs table schema: {e}"))?;
+            let mut kind_is_key = false;
+            while let Some(row) = rows
+                .next()
+                .await
+                .map_err(|e| format!("cannot inspect session_refs table schema: {e}"))?
+            {
+                let name = row
+                    .get_value(1)
+                    .map_err(|e| format!("cannot inspect session_refs table schema: {e}"))?
+                    .as_text()
+                    .cloned()
+                    .unwrap_or_default();
+                let pk = row
+                    .get_value(5)
+                    .map_err(|e| format!("cannot inspect session_refs table schema: {e}"))?
+                    .as_integer()
+                    .copied()
+                    .unwrap_or(0);
+                if name == "kind" && pk > 0 {
+                    kind_is_key = true;
+                }
+            }
+            if kind_is_key {
+                rebuild_session_refs_url_identity(&mut conn).await?;
+            }
+        }
+        // The stored URL is the OBJECT's canonical URL now, so the fragment
+        // and casing spellings an older build stored are folded into the one
+        // row they always denoted (earliest `created_at_us` wins). Without
+        // this a database would silently keep duplicates that a re-add of the
+        // canonical URL can no longer reach.
+        normalize_session_ref_urls(&mut conn).await?;
 
         // Idempotent schema migration for the `title`, `pinned`,
         // `archived` and `writer` columns — a table-structure evolution:
@@ -309,6 +594,7 @@ impl SqliteSession {
         let mut pinned_available = true;
         let mut archived_available = true;
         let mut writer_available = true;
+        let mut acp_available = true;
         {
             let mut rows = conn
                 .query("PRAGMA table_info(sessions)", ())
@@ -337,7 +623,7 @@ impl SqliteSession {
             // trailing `NULL` as NOT NULL (CREATE TABLE is unaffected —
             // fresh DBs keep nullable columns), so the ALTER must OMIT the
             // constraint; ADD COLUMN defaults to nullable anyway.
-            let migrations: [(&str, &str, &str, &mut bool); 4] = [
+            let migrations: [(&str, &str, &str, &mut bool); 5] = [
                 ("title", "TEXT", "session titles", &mut title_available),
                 (
                     "pinned",
@@ -352,6 +638,12 @@ impl SqliteSession {
                     &mut archived_available,
                 ),
                 ("writer", "TEXT", "writer audit", &mut writer_available),
+                (
+                    "acp_session_id",
+                    "TEXT",
+                    "ACP session reuse",
+                    &mut acp_available,
+                ),
             ];
             for (name, sql_type, feature, available) in migrations {
                 if columns.iter().any(|c| c == name) {
@@ -495,12 +787,16 @@ impl SqliteSession {
         // feature column is unavailable (failed migration): the cache
         // query references the columns and would error on an unmigrated
         // table, exactly like Greptime's degraded mode.
-        let cached_meta =
-            if title_available && pinned_available && archived_available && writer_available {
-                let mut rows = conn
+        let cached_meta = if title_available
+            && pinned_available
+            && archived_available
+            && writer_available
+            && acp_available
+        {
+            let mut rows = conn
                     .query(
                         "SELECT created_at, last_active_at, model, \"role\", entry_count, \
-                                parent_session_id, parent_task_id, title, pinned, archived, writer \
+                                parent_session_id, parent_task_id, title, pinned, archived, writer, acp_session_id \
                          FROM sessions \
                          WHERE workspace_id = ?1 AND session_id = ?2 \
                          ORDER BY last_active_at DESC LIMIT 1",
@@ -508,17 +804,17 @@ impl SqliteSession {
                     )
                     .await
                     .map_err(|e| format!("cannot query session metadata: {e}"))?;
-                match rows
-                    .next()
-                    .await
-                    .map_err(|e| format!("cannot query session metadata: {e}"))?
-                {
-                    Some(row) => Some(row_to_meta(&row, session_id)?),
-                    None => None,
-                }
-            } else {
-                None
-            };
+            match rows
+                .next()
+                .await
+                .map_err(|e| format!("cannot query session metadata: {e}"))?
+            {
+                Some(row) => Some(row_to_meta(&row, session_id)?),
+                None => None,
+            }
+        } else {
+            None
+        };
 
         let session = Self {
             conn: Arc::new(tokio::sync::Mutex::new(conn)),
@@ -530,6 +826,7 @@ impl SqliteSession {
                 &crate::session_store::normalize_db_path(db_path),
             ),
             cached_meta: std::sync::Mutex::new(cached_meta),
+            acp_available,
         };
 
         // Seed next_seq from the DB's current max seq (see db_max_seq).
@@ -2258,16 +2555,26 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
 
     /// Latest metadata snapshot for one session, or `None` when the
     /// session has no row yet (brand-new session, or a subagent whose
-    /// parent has not written its row yet).
-    async fn load_meta_row(&self, session_id: &str) -> Result<Option<SessionMeta>, String> {
+    /// parent has not written its row yet). Also the existence check the
+    /// session-link write path uses.
+    pub(crate) async fn load_meta_row(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<SessionMeta>, String> {
+        let columns = if self.acp_available {
+            META_COLUMNS
+        } else {
+            META_COLUMNS_WITHOUT_ACP
+        };
         let conn = self.conn.lock().await;
         let mut rows = conn
             .query(
-                "SELECT created_at, last_active_at, model, \"role\", entry_count, \
-                        parent_session_id, parent_task_id, title, pinned, archived, writer \
-                 FROM sessions \
-                 WHERE workspace_id = ?1 AND session_id = ?2 \
-                 ORDER BY last_active_at DESC LIMIT 1",
+                &format!(
+                    "SELECT {columns} \
+                     FROM sessions \
+                     WHERE workspace_id = ?1 AND session_id = ?2 \
+                     ORDER BY last_active_at DESC LIMIT 1"
+                ),
                 (self.workspace_id.as_str(), session_id),
             )
             .await
@@ -2290,29 +2597,60 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
         // `writer: None`; the stamped value is what lands in the column.
         meta.writer = Some(process_identity().to_owned());
         let conn = self.conn.lock().await;
-        conn.execute(
-            "INSERT INTO sessions \
-             (workspace_id, session_id, created_at, last_active_at, model, \"role\", \
-              entry_count, parent_session_id, parent_task_id, title, pinned, archived, writer) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            (
-                self.workspace_id.as_str(),
-                meta.session_id.as_str(),
-                datetime_to_us(meta.created_at),
-                datetime_to_us(meta.last_active_at),
-                meta.model.as_deref(),
-                meta.role.as_deref(),
-                meta.entry_count,
-                meta.parent_session_id.as_deref(),
-                meta.parent_task_id,
-                meta.title.as_deref(),
-                meta.pinned.map(|p| if p { 1 } else { 0 }),
-                meta.archived.map(|a| if a { 1 } else { 0 }),
-                meta.writer.as_deref(),
-            ),
-        )
-        .await
-        .map_err(|e| format!("cannot insert session metadata: {e}"))?;
+        // The ACP id column is only named when its migration succeeded: on a
+        // database without it the row is written without that column, so a
+        // failed `sessions.acp_session_id` migration costs the ACP reuse
+        // feature and nothing else (session creation keeps working).
+        let written = if self.acp_available {
+            conn.execute(
+                "INSERT INTO sessions \
+                 (workspace_id, session_id, created_at, last_active_at, model, \"role\", \
+                  entry_count, parent_session_id, parent_task_id, title, pinned, archived, writer, \
+                  acp_session_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                (
+                    self.workspace_id.as_str(),
+                    meta.session_id.as_str(),
+                    datetime_to_us(meta.created_at),
+                    datetime_to_us(meta.last_active_at),
+                    meta.model.as_deref(),
+                    meta.role.as_deref(),
+                    meta.entry_count,
+                    meta.parent_session_id.as_deref(),
+                    meta.parent_task_id,
+                    meta.title.as_deref(),
+                    meta.pinned.map(|p| if p { 1 } else { 0 }),
+                    meta.archived.map(|a| if a { 1 } else { 0 }),
+                    meta.writer.as_deref(),
+                    meta.acp_session_id.as_deref(),
+                ),
+            )
+            .await
+        } else {
+            conn.execute(
+                "INSERT INTO sessions \
+                 (workspace_id, session_id, created_at, last_active_at, model, \"role\", \
+                  entry_count, parent_session_id, parent_task_id, title, pinned, archived, writer) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                (
+                    self.workspace_id.as_str(),
+                    meta.session_id.as_str(),
+                    datetime_to_us(meta.created_at),
+                    datetime_to_us(meta.last_active_at),
+                    meta.model.as_deref(),
+                    meta.role.as_deref(),
+                    meta.entry_count,
+                    meta.parent_session_id.as_deref(),
+                    meta.parent_task_id,
+                    meta.title.as_deref(),
+                    meta.pinned.map(|p| if p { 1 } else { 0 }),
+                    meta.archived.map(|a| if a { 1 } else { 0 }),
+                    meta.writer.as_deref(),
+                ),
+            )
+            .await
+        };
+        written.map_err(|e| format!("cannot insert session metadata: {e}"))?;
         Ok(())
     }
 
@@ -2367,6 +2705,7 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
             title: existing.title.clone(),
             pinned: existing.pinned,
             archived: existing.archived,
+            acp_session_id: existing.acp_session_id.clone(),
             writer: None, // stamped by insert_meta with the writing process
             label: None,  // label lives in running_tasks, resolved at list time
         }
@@ -2440,6 +2779,7 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
             title: title.map(str::to_owned), // a fresh session may be named at creation (subagent label)
             pinned: None,                    // a fresh session is unpinned until the user pins it
             archived: None, // a fresh session is unarchived until the user archives it
+            acp_session_id: None, // no ACP conversation until `acp_prompt` runs
             writer: None,   // stamped by insert_meta with the writing process
             label: None,    // label lives in running_tasks, resolved at list time
         };
@@ -2479,7 +2819,7 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
     /// (`build` → `create_meta`); the no-op guard only protects callers
     /// against racing a session that was never created.
     ///
-    /// `session_id` is explicit (like [`Self::delete_meta`]) so a
+    /// `session_id` is explicit (like [`Self::set_pinned`]) so a
     /// workspace-scoped meta store can rename historical sessions it is
     /// not bound to; for the bound session the cached snapshot is used
     /// (and refreshed) so the rename is immediately visible to later
@@ -2660,14 +3000,20 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
     /// activity first. This is the audit view — [`Self::list_meta`] shows
     /// only the latest snapshot per session.
     pub async fn audit_meta(&self, session_id: &str) -> Result<Vec<SessionMeta>, String> {
+        let columns = if self.acp_available {
+            META_COLUMNS
+        } else {
+            META_COLUMNS_WITHOUT_ACP
+        };
         let conn = self.conn.lock().await;
         let mut rows = conn
             .query(
-                "SELECT created_at, last_active_at, model, \"role\", entry_count, \
-                        parent_session_id, parent_task_id, title, pinned, archived, writer \
-                 FROM sessions \
-                 WHERE workspace_id = ?1 AND session_id = ?2 \
-                 ORDER BY last_active_at ASC",
+                &format!(
+                    "SELECT {columns} \
+                     FROM sessions \
+                     WHERE workspace_id = ?1 AND session_id = ?2 \
+                     ORDER BY last_active_at ASC"
+                ),
                 (self.workspace_id.as_str(), session_id),
             )
             .await
@@ -2683,22 +3029,52 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
         Ok(out)
     }
 
-    /// Hide a session from the sessions list: delete ALL of its metadata
-    /// rows (the complete audit trail). Resume still works because
-    /// `session_entries` is untouched. Known limitation (documented, per
-    /// the audit-log design without tombstones): a later
-    /// [`Self::backfill_sessions`] bootstrap run re-creates the row from
-    /// the transcript, so hiding is scoped to the current server lifetime.
-    pub async fn delete_meta(&self, session_id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().await;
-        conn.execute(
-            "DELETE FROM sessions WHERE workspace_id = ?1 AND session_id = ?2",
-            (self.workspace_id.as_str(), session_id),
-        )
-        .await
-        .map_err(|e| format!("cannot delete session metadata: {e}"))?;
+    /// The ACP session id this session last used, or `None` when it never
+    /// ran `acp_prompt` (also `None` for a session with no metadata row).
+    /// Reads the newest snapshot row, so a value written by another process
+    /// on the same database file is visible.
+    pub async fn acp_session_id(&self, session_id: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .load_meta_row(session_id)
+            .await?
+            .and_then(|meta| meta.acp_session_id))
+    }
+
+    /// Record (or clear) the ACP session id: appends one full snapshot row
+    /// with the new value and a fresh `last_active_at`, exactly like
+    /// [`Self::set_title`]. Never self-creates (R3): a session with no
+    /// metadata row is a no-op `Ok`.
+    ///
+    /// A database whose `sessions.acp_session_id` migration failed has no
+    /// column to write. The ordinary metadata writes keep working in that
+    /// state (they simply omit the column), but THIS write must not report a
+    /// success it cannot deliver: the ACP layer treats `Ok` as "the id is
+    /// durable" and would resume a conversation that was never recorded, so it
+    /// fails loudly instead.
+    pub async fn set_acp_session_id(
+        &self,
+        session_id: &str,
+        acp_session_id: Option<&str>,
+    ) -> Result<(), String> {
+        if !self.acp_available {
+            return Err(format!(
+                "cannot persist the ACP session id: this database has no `sessions.acp_session_id` \
+                 column (its migration failed), so the id for `{session_id}` was NOT written"
+            ));
+        }
+        let meta = if session_id == self.session_id {
+            self.effective_meta().await?
+        } else {
+            self.load_meta_row(session_id).await?
+        };
+        let Some(mut meta) = meta else {
+            return Ok(());
+        };
+        meta.acp_session_id = acp_session_id.map(str::to_owned);
+        meta.last_active_at = us_to_datetime(next_event_time_us());
+        self.insert_meta(&mut meta).await?;
         if session_id == self.session_id {
-            *self.cached_meta.lock().unwrap() = None;
+            *self.cached_meta.lock().unwrap() = Some(meta);
         }
         Ok(())
     }
@@ -2817,11 +3193,12 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
                 entry_count,
                 parent_session_id: None,
                 parent_task_id: None,
-                title: None,    // pre-table sessions have no user-assigned name
-                pinned: None,   // pre-table sessions are unpinned
-                archived: None, // pre-table sessions are unarchived
-                writer: None,   // stamped by insert_meta with the writing process
-                label: None,    // label lives in running_tasks, resolved at list time
+                title: None,          // pre-table sessions have no user-assigned name
+                pinned: None,         // pre-table sessions are unpinned
+                archived: None,       // pre-table sessions are unarchived
+                acp_session_id: None, // pre-table sessions have no ACP conversation
+                writer: None,         // stamped by insert_meta with the writing process
+                label: None,          // label lives in running_tasks, resolved at list time
             })
             .await?;
         }
@@ -2895,6 +3272,131 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
         )
         .await
         .map_err(|e| format!("cannot clear background task: {e}"))?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Session links (`session_refs` row table)
+    // ------------------------------------------------------------------
+    //
+    // Links are keyed by the session id passed explicitly (a workspace-
+    // scoped `meta_store` can serve historical sessions the same way).
+
+    /// Every (kind, url) link for one session, oldest first.
+    pub async fn session_refs(&self, session_id: &str) -> Result<Vec<(String, String)>, String> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT kind, url FROM session_refs \
+                 WHERE workspace_id = ?1 AND session_id = ?2 \
+                 ORDER BY created_at_us, url",
+                (self.workspace_id.as_str(), session_id),
+            )
+            .await
+            .map_err(|e| format!("cannot load session links: {e}"))?;
+        let mut links = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|e| format!("cannot load session links: {e}"))?
+        {
+            let kind = row
+                .get_value(0)
+                .map_err(|e| format!("cannot load session links: {e}"))?
+                .as_text()
+                .cloned()
+                .unwrap_or_default();
+            let url = row
+                .get_value(1)
+                .map_err(|e| format!("cannot load session links: {e}"))?
+                .as_text()
+                .cloned()
+                .unwrap_or_default();
+            links.push((kind, url));
+        }
+        Ok(links)
+    }
+
+    /// Candidate `(session, url)` links for one GitHub object number: the cheap
+    /// `LIKE` half of the search only
+    /// ([`crate::session_store::ref_url_number_suffix`]). It never decides —
+    /// [`crate::session_store::ref_url_matches_number`] does, for both backends.
+    pub async fn session_ref_candidates(
+        &self,
+        number: u64,
+    ) -> Result<Vec<(String, String)>, String> {
+        let suffix = crate::session_store::ref_url_number_suffix(number);
+        let conn = self.conn.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT session_id, url FROM session_refs \
+                 WHERE workspace_id = ?1 AND url LIKE ?2",
+                (self.workspace_id.as_str(), suffix.as_str()),
+            )
+            .await
+            .map_err(|e| format!("cannot search session links: {e}"))?;
+        let mut candidates = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|e| format!("cannot search session links: {e}"))?
+        {
+            let session = row
+                .get_value(0)
+                .map_err(|e| format!("cannot search session links: {e}"))?
+                .as_text()
+                .cloned()
+                .unwrap_or_default();
+            let url = row
+                .get_value(1)
+                .map_err(|e| format!("cannot search session links: {e}"))?
+                .as_text()
+                .cloned()
+                .unwrap_or_default();
+            candidates.push((session, url));
+        }
+        Ok(candidates)
+    }
+
+    /// Insert one link. The URL is the identity: re-adding it keeps the same
+    /// row and its original `created_at_us` (hence its position) and only
+    /// re-states its `kind` attribute.
+    pub async fn add_session_ref(
+        &self,
+        session_id: &str,
+        kind: &str,
+        url: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT INTO session_refs \
+             (workspace_id, session_id, url, kind, created_at_us) \
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT (workspace_id, session_id, url) DO UPDATE SET kind = excluded.kind",
+            (
+                self.workspace_id.as_str(),
+                session_id,
+                url,
+                kind,
+                next_event_time_us(),
+            ),
+        )
+        .await
+        .map_err(|e| format!("cannot record session link: {e}"))?;
+        Ok(())
+    }
+
+    /// Delete one link by URL. `kind` is an attribute, so it is not part of
+    /// the identity an unlink has to know. Absent rows are a no-op.
+    pub async fn remove_session_ref(&self, session_id: &str, url: &str) -> Result<(), String> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "DELETE FROM session_refs \
+             WHERE workspace_id = ?1 AND session_id = ?2 AND url = ?3",
+            (self.workspace_id.as_str(), session_id, url),
+        )
+        .await
+        .map_err(|e| format!("cannot remove session link: {e}"))?;
         Ok(())
     }
 
@@ -3537,6 +4039,11 @@ fn row_to_meta(row: &turso::Row, session_id: &str) -> Result<SessionMeta, String
             .map_err(|e| format!("cannot query session metadata: {e}"))?
             .as_text()
             .cloned(),
+        acp_session_id: row
+            .get_value(11)
+            .map_err(|e| format!("cannot query session metadata: {e}"))?
+            .as_text()
+            .cloned(),
         label: None, // label lives in running_tasks, resolved at list time
     })
 }
@@ -3630,6 +4137,9 @@ fn meta_from_row_values(row: &turso::Row, session_id: &str) -> Result<SessionMet
         title,
         pinned,
         archived,
+        // The list projection selects a fixed column set and does not carry
+        // the ACP session id.
+        acp_session_id: None,
         writer: row
             .get_value(11)
             .map_err(|e| format!("cannot list session metadata: {e}"))?
