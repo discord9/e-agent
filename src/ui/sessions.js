@@ -1499,7 +1499,10 @@ function syncChatRefBadge(chip, status) {
   }
   if (!badge) {
     badge = el("span", "chat-ref-badge");
-    chip.insertBefore(badge, chip.querySelector(".chat-ref-remove"));
+    // 计数和圆点都在回答「这个 PR 怎么样了」，标签才是身份：徽章紧跟在圆点
+    // 后面、排在标签之前（`●③ #27 ×`），不挤在标签和 `×` 之间。
+    const dot = chip.querySelector(".chat-ref-dot");
+    chip.insertBefore(badge, dot ? dot.nextSibling : chip.firstChild);
   }
   badge.textContent = text;
   badge.setAttribute("aria-label", "未解决评论 " + text);

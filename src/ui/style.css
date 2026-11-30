@@ -510,7 +510,9 @@
   .chat-ref-chip.issue { border-color: var(--blue); }
   .chat-ref-chip.link { border-color: var(--yellow); }
   /* 链接状态：chip 上只允许一个小圆点（颜色即状态），文字细节只进 tooltip
-     / 展开行，绝不挤占 `owner/repo#N` 和 `×` 的位置。unknown 不画点。 */
+     / 展开行，绝不挤占 `owner/repo#N` 和 `×` 的位置。实心点 = 已经有结论的
+     状态；空环 = 还没结论（open 蓝环、unknown 灰环）—— 6px 下靠色相区分，
+     不靠环的粗细。 */
   .chat-ref-dot {
     width: 6px;
     height: 6px;
@@ -519,8 +521,13 @@
     flex: none;
   }
   .chat-ref-dot.ready { background: var(--green); }        /* 可以合了 */
-  .chat-ref-dot.approved { background: var(--blue); }      /* 已批但还没绿 */
-  .chat-ref-dot.open { background: var(--blue); }          /* 开着、在推进 */
+  .chat-ref-dot.approved { background: var(--blue); }      /* 已批但还没绿：实心蓝 */
+  /* 开着、在推进：**空心的蓝环**。和 approved 的实心蓝一眼能分开，也和
+     unknown 的空心灰环靠色相（蓝 vs 灰）分开，不只是环宽不同。 */
+  .chat-ref-dot.open {
+    background: transparent;
+    box-shadow: inset 0 0 0 1.5px var(--blue);
+  }
   .chat-ref-dot.needs { background: var(--orange); }       /* 冲突/红检查/要求改 */
   .chat-ref-dot.draft { background: var(--base1); }        /* 草稿：灰 */
   .chat-ref-dot.merged { background: var(--violet); }      /* 已合并：紫 */

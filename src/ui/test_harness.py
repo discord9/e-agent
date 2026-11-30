@@ -1048,6 +1048,25 @@ async function main(){
       const badge=prChip.querySelector(".chat-ref-badge");
       focusedChk("unresolved comments paint a compact badge",
         !!badge && badge.textContent==="3" && badge.className==="chat-ref-badge");
+      /* 顺序 = 「状态」在前、「身份」在后：圆点 → 计数 → 标签 → 移除按钮
+         （`.chat-ref-popover` 是挂在 chip 里的浮层，不参与这条视觉顺序）。 */
+      const chipOrder=(chip)=>[...chip.children]
+        .map((c)=>c instanceof El ? c.className : "")
+        .filter((c)=>/chat-ref-(dot|badge|link|remove)/.test(c))
+        .map((c)=>(c.match(/chat-ref-(dot|badge|link|remove)/)||[])[0]);
+      focusedChk("the badge sits between the dot and the label (dot → badge → link → remove)",
+        JSON.stringify(chipOrder(prChip))
+          === JSON.stringify(["chat-ref-dot","chat-ref-badge","chat-ref-link","chat-ref-remove"]),
+        JSON.stringify(chipOrder(prChip)));
+      // 有圆点但没计数（unknown 状态）→ 圆点仍在最前；从未查过 → 没有圆点。
+      focusedChk("a chip with a dot but no badge keeps dot → link → remove",
+        JSON.stringify(chipOrder(chipFor(unknownUrl)))
+          === JSON.stringify(["chat-ref-dot","chat-ref-link","chat-ref-remove"]),
+        JSON.stringify(chipOrder(chipFor(unknownUrl))));
+      focusedChk("a never-observed chip has no dot and no badge",
+        JSON.stringify(chipOrder(chipFor(neverUrl)))
+          === JSON.stringify(["chat-ref-link","chat-ref-remove"]),
+        JSON.stringify(chipOrder(chipFor(neverUrl))));
       focusedChk("native title tooltip removed", !prLink.getAttribute("title"));
       focusedChk("popover hidden before focus/hover", pop.hidden===true);
       for (const fn of prChip._listeners["focusin"]||[]) fn({type:"focusin"});
@@ -1147,6 +1166,13 @@ async function main(){
           retryCalls.length===1, "calls="+retryCalls.length);
         focusedChk("successful retry replaces the dot in place",
           chipFor(unknownUrl).querySelector(".chat-ref-dot").className === "chat-ref-dot ready");
+        // 原地重建：圆点仍排在最前，徽章的 chip 顺序不变。
+        focusedChk("the in-place retry rebuild keeps the dot first and the badge in place",
+          JSON.stringify(chipOrder(chipFor(prUrl)))
+            === JSON.stringify(["chat-ref-dot","chat-ref-badge","chat-ref-link","chat-ref-remove"])
+          && JSON.stringify(chipOrder(chipFor(unknownUrl)))
+            === JSON.stringify(["chat-ref-dot","chat-ref-link","chat-ref-remove"]),
+          JSON.stringify(chipOrder(chipFor(unknownUrl))));
         focusedChk("successful retry keeps the popover open and updates it",
           unknownPop.hidden===false
           && unknownPop.textContent.includes("Fixed now")
@@ -10602,6 +10628,25 @@ _refs_last_ok = bool(
         _head_block_html.rindex('id="chatStatus"'), _head_block_html.rindex('id="chatSessionId"')))
 print(("PASS" if _refs_last_ok else "FAIL") + " refs block is the last child of .chat-head")
 _refs_strip_css_ok = _refs_strip_css_ok and _refs_last_ok
+
+# 圆点语义：approved 实心蓝、open 空心蓝环、unknown 空心灰环。gjs 没有样式引擎
+# （没有 getComputedStyle 的层叠计算），所以这里比对 style.css 里三条规则本身：
+# approved 必须有不透明的背景；open 必须是透明背景 + 蓝色 inset 环；unknown 的
+# 环必须是另一个颜色（--base0），否则「开着」和「查过失败」只能靠环宽区分。
+_refs_dot_open = _rule('.chat-ref-dot.open')
+_refs_dot_ok = (
+    bool(_refs_dot_open)
+    and 'background: transparent' in _refs_dot_open
+    and 'inset' in _refs_dot_open and 'var(--blue)' in _refs_dot_open
+    and 'background: var(--blue)' in _rule('.chat-ref-dot.approved')
+    and 'background: transparent' not in _rule('.chat-ref-dot.approved')
+    and 'var(--base0)' in _rule('.chat-ref-dot.unknown')
+    and 'var(--blue)' not in _rule('.chat-ref-dot.unknown')
+    # 两者的环宽可以不同，但色相必须不同（上面两条已断言），这里只记下数值。
+    and '1.5px' in _refs_dot_open and '0 0 0 1px' in _rule('.chat-ref-dot.unknown'))
+print(("PASS" if _refs_dot_ok else "FAIL")
+      + " dot states differ: approved solid blue / open hollow blue ring / unknown hollow grey ring")
+_refs_strip_css_ok = _refs_strip_css_ok and _refs_dot_ok
 print(("PASS" if _refs_strip_css_ok else "FAIL")
       + " refs strip: full-width scroller row + pinned action row, fixed floats")
 if not (_usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok
