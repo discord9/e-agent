@@ -427,11 +427,12 @@ then merged/closed, then approved, then ready. A chip also carries a small
 count badge when the pull request has **unresolved review comments** (`3`, or
 `3+` when the count stopped at the 500-thread cap); a link whose count was never
 read shows no badge — "not read" is not "none". Hovering or focusing a chip
-opens a real popover (a native `title` tooltip cannot hold links): the PR/issue
-title, the state line `state · merge · review · checks · head`, the failing
-check names when a check is failing, the unresolved-comment count, and clickable
-new-tab links to the PR/issue, the checks/actions page, the head commit, and
-the review/files page. A plain link's popover contains just the link. Escape
+opens a real popover (a native `title` tooltip cannot hold links): the label and
+the title are the new-tab link to the PR/issue, followed by the state line
+`state · merge · review · checks · head`, the diff size `+1,234 / −567 · 12 个文件`
+when it was read, the failing check names when a check is failing, and the
+unresolved-comment count. There is no separate "open" row: the title is the
+entry. A plain link's popover is its label, which is the link. Escape
 closes it; moving away closes after a short grace so the pointer can travel
 into it; focusing the chip and tabbing enters its links. The expanded editor
 row is the same clickable link. A plain link has no dot and no status.

@@ -915,7 +915,9 @@ async function main(){
       state.workspace={id:"refs-ws", name:"Refs", url:"", token:""};
       state.token="";
       state.sessionId="refs-test";
-      const ready={state:"ready", detail:"READY · merge clean · review approved · checks 2✓ · head 255e5c0 · One identity for a link", state_line:"READY · merge clean · review approved · checks 2✓ · head 255e5c0", title:"One identity for a link", head:"255e5c0deadbeefcafe", failing:["build","test"], unresolved:3};
+      // `additions/deletions/changed_files` 是 PR 的 diff 统计（服务端读到就有，
+      // 包括真实的 0）；缺这个字段的状态（unknown / issue / 旧后端）不画那一行。
+      const ready={state:"ready", detail:"READY · merge clean · review approved · checks 2✓ · head 255e5c0 · One identity for a link", state_line:"READY · merge clean · review approved · checks 2✓ · head 255e5c0", title:"One identity for a link", head:"255e5c0deadbeefcafe", additions:1234, deletions:567, changed_files:12, failing:["build","test"], unresolved:3};
       const unknown={state:"unknown", detail:"UNKNOWN", state_line:"UNKNOWN"};
       state.sessionRefs={
         id:"refs-test", supported:true,
@@ -1071,24 +1073,41 @@ async function main(){
       focusedChk("popover hidden before focus/hover", pop.hidden===true);
       for (const fn of prChip._listeners["focusin"]||[]) fn({type:"focusin"});
       focusedChk("focus opens popover", pop.hidden===false);
+      // 浮层里可以点的是这条链接**本身**：标题行和标签行各自是同一个 href 的
+      // `<a>`，底部那行 `打开 #27` 已经删掉（它和标题重复，是主子点名的那行）。
       const anchors=[...pop.querySelectorAll("a")];
       const anchorFor=(href)=>anchors.find(a=>a.getAttribute("href")===href);
       const prAnchor=anchorFor(prUrl);
-      // 浮层底部只留一个链接：就是这条链接本身（checks/commit/review 已删）。
-      focusedChk("the popover offers exactly one link — the link itself",
-        anchors.length===1 && !!prAnchor, "n="+anchors.length);
-      focusedChk("that link reads 打开 #<num> and opens a new tab",
-        prAnchor && prAnchor.textContent==="打开 #27"
-        && prAnchor.getAttribute("target")==="_blank"
-        && String(prAnchor.getAttribute("rel")||"").includes("noopener"),
-        prAnchor && prAnchor.textContent);
+      const labelAnchor=pop.querySelector("a.chat-ref-popover-label");
+      const titleAnchor=pop.querySelector("a.chat-ref-popover-title");
+      focusedChk("the label row links to the PR in a new tab",
+        !!labelAnchor && labelAnchor.getAttribute("href")===prUrl
+        && labelAnchor.textContent==="acme/widget#27"
+        && labelAnchor.getAttribute("target")==="_blank"
+        && String(labelAnchor.getAttribute("rel")||"").includes("noopener")
+        && String(labelAnchor.getAttribute("rel")||"").includes("noreferrer"),
+        labelAnchor && labelAnchor.textContent);
+      focusedChk("the title row is the same link (keeps its class/typography)",
+        !!titleAnchor && titleAnchor.getAttribute("href")===prUrl
+        && titleAnchor.textContent==="One identity for a link"
+        && titleAnchor.className==="chat-ref-popover-title"
+        && titleAnchor.getAttribute("target")==="_blank"
+        && String(titleAnchor.getAttribute("rel")||"").includes("noopener"),
+        titleAnchor && titleAnchor.textContent);
+      focusedChk("no 打开 … row, and exactly those two anchors",
+        anchors.length===2 && !!prAnchor
+        && !pop.textContent.includes("打开")
+        && !pop.querySelector(".chat-ref-popover-link"),
+        "n="+anchors.length);
       focusedChk("no derived checks/commit/review destinations",
         !anchorFor("https://github.com/acme/widget/actions")
         && !anchorFor("https://github.com/acme/widget/commit/255e5c0deadbeefcafe")
         && !anchorFor(prUrl+"/files"));
-      focusedChk("title + state line are plain text",
-        pop.textContent.includes("One identity for a link")
-        && pop.textContent.includes("READY · merge clean · review approved · checks 2✓ · head 255e5c0"));
+      focusedChk("the state line is plain text",
+        pop.textContent.includes("READY · merge clean · review approved · checks 2✓ · head 255e5c0"));
+      focusedChk("the diff row reads +1,234 / −567 · 12 个文件 at a glance",
+        (pop.querySelector(".chat-ref-popover-diff")||{}).textContent==="+1,234 / −567 · 12 个文件",
+        (pop.querySelector(".chat-ref-popover-diff")||{}).textContent);
       focusedChk("popover names the failing checks",
         pop.textContent.includes("检查失败 build, test"));
       focusedChk("popover counts the unresolved comments",
@@ -1102,10 +1121,12 @@ async function main(){
         (unknownChip.querySelector(".chat-ref-dot")||{}).className === "chat-ref-dot unknown");
       for (const fn of unknownChip._listeners["focusin"]||[]) fn({type:"focusin"});
       focusedChk("unknown opens popover", unknownPop.hidden===false);
-      focusedChk("unknown shows just the link",
+      focusedChk("unknown shows the label as the link, plus 重试",
         unknownPop.querySelectorAll("a").length===1
         && unknownPop.querySelectorAll("a")[0].getAttribute("href")===unknownUrl
-        && unknownPop.querySelectorAll("a")[0].textContent==="打开 #28");
+        && unknownPop.querySelectorAll("a")[0].className==="chat-ref-popover-label"
+        && unknownPop.querySelectorAll("a")[0].textContent==="acme/widget#28"
+        && !unknownPop.querySelector(".chat-ref-popover-diff"));
       let retry=unknownPop.querySelector(".chat-ref-popover-action");
       focusedChk("unknown offers 重试", !!retry && retry.textContent==="重试");
 
@@ -1119,10 +1140,12 @@ async function main(){
       const plainChip=chipFor(plainUrl);
       const plainPop=plainChip.querySelector(".chat-ref-popover");
       for (const fn of plainChip._listeners["focusin"]||[]) fn({type:"focusin"});
-      focusedChk("plain link popover is just the link",
+      focusedChk("a plain link's popover is just the link (the label row)",
         plainPop.querySelectorAll("a").length===1
         && plainPop.querySelectorAll("a")[0].getAttribute("href")===plainUrl
-        && plainPop.querySelectorAll("a")[0].textContent==="打开链接"
+        && plainPop.querySelectorAll("a")[0].className==="chat-ref-popover-label"
+        && plainPop.querySelectorAll("a")[0].textContent==="example.org/docs/x"
+        && !plainPop.textContent.includes("打开")
         && !plainPop.querySelector(".chat-ref-popover-action"));
       // 未解决评论只在真读到且 > 0 时出现：查过失败的、从未查过的、普通链接
       // 都不画徽章（0 也不画），读不到绝不冒充 0。
@@ -1228,10 +1251,26 @@ async function main(){
             const fbChip=buildChatRefChip(
               {kind:"pr", url:fallbackUrl, label:"acme/widget#77", short:"#77"},
               {statuses:{[fallbackUrl]:fallback}, retrying:""});
-            const fbText=fbChip.querySelector(".chat-ref-popover").textContent;
+            const fbPop=fbChip.querySelector(".chat-ref-popover");
+            const fbText=fbPop.textContent;
             focusedChk("a status without state_line still prints one status row",
               countOf(fbText, fallback.detail)===1 && countOf(fbText, fallback.title)===1,
               "detail="+countOf(fbText, fallback.detail)+" title="+countOf(fbText, fallback.title));
+            // 没有 diff 数据就没有这一行：绝不冒充 `+0 / −0`。
+            focusedChk("no diff row when the counts were not read",
+              !fbPop.querySelector(".chat-ref-popover-diff")
+              && !fbText.includes("个文件") && !fbText.includes("+0 / −0"));
+            // 真读到 0 也是数据：`+0 / −0 · 1 个文件` 照样画（文件数不为 0 时才
+            // 真的说明「改了 0 行」）。
+            const zeroUrl="https://github.com/acme/widget/pull/78";
+            const zeroChip=buildChatRefChip(
+              {kind:"pr", url:zeroUrl, label:"acme/widget#78", short:"#78"},
+              {statuses:{[zeroUrl]:{state:"open", state_line:"OPEN",
+                additions:0, deletions:0, changed_files:0}}, retrying:""});
+            const zeroRow=zeroChip.querySelector(".chat-ref-popover-diff");
+            focusedChk("a real 0 is data, not absence",
+              !!zeroRow && zeroRow.textContent==="+0 / −0 · 0 个文件",
+              zeroRow && zeroRow.textContent);
           } catch (e) {
             focusedChk("the popover prints each row once", false, String(e && e.stack || e));
           }
@@ -11418,6 +11457,44 @@ _refs_dot_ok = (
 print(("PASS" if _refs_dot_ok else "FAIL")
       + " dot states differ: approved solid blue / open hollow blue ring / unknown hollow grey ring")
 _refs_strip_css_ok = _refs_strip_css_ok and _refs_dot_ok
+# 浮层的身份行就是链接（标题行 + 标签行，没有独立的 `打开 #27` 行了）：它们是
+# `<a>`，`.chat-ref-chip a` 会给出链接色，所以必须有一条更强的规则保住各自原来的
+# 行色（muted 标签、主文字标题），hover 才变蓝 + 下划线 —— 可点可见但不刷成蓝。
+# gjs 没有 getComputedStyle，只能比对规则本身。
+_refs_anchor_hover = _rule('.chat-ref-chip .chat-ref-popover-label:hover, .chat-ref-chip .chat-ref-popover-title:hover')
+_refs_anchor_ok = bool(
+    'var(--base01)' in _rule('.chat-ref-chip .chat-ref-popover-label')
+    and 'var(--base02)' in _rule('.chat-ref-chip .chat-ref-popover-title')
+    and 'text-decoration: none' in _rule('.chat-ref-chip .chat-ref-popover-label')
+    and 'text-decoration: none' in _rule('.chat-ref-chip .chat-ref-popover-title')
+    and _refs_anchor_hover and 'var(--blue)' in _refs_anchor_hover
+    and 'underline' in _refs_anchor_hover
+    # 那行独立的 `打开 …` 链接连同它的样式一起删掉了（`.chat-ref-popover-links`
+    # 只是剩下那颗 retry 按钮的行，别把它的前缀当成旧规则还在）
+    and '.chat-ref-popover-link {' not in _usage_css
+    and '.chat-ref-popover-link:' not in _usage_css
+    and 'chatRefAnchor' in js and 'chatRefOpenText' not in js)
+print(("PASS" if _refs_anchor_ok else "FAIL")
+      + " popover identity rows are links (label muted / title bold, hover blue)")
+_refs_strip_css_ok = _refs_strip_css_ok and _refs_anchor_ok
+# diff 统计行的颜色：新增用已有的状态绿、删除用已有的状态红，都印在 popover 的
+# --base3 底色上；11px 的小字号必须过 WCAG AA（>=4.5:1）。
+_refs_diff_ok = bool('var(--status-green)' in _rule('.chat-ref-popover-add')
+                     and 'var(--status-red)' in _rule('.chat-ref-popover-del'))
+for _sel, _var in [('.chat-ref-popover-add', 'status-green'),
+                   ('.chat-ref-popover-del', 'status-red')]:
+    _fg, _bg = _var_hex(_var), _var_hex('base3')
+    if not _fg or not _bg:
+        _refs_diff_ok = False
+        print("FAIL diff row colour: %s missing" % _sel)
+        continue
+    _cr = _contrast(_fg, _bg)
+    if _cr < 4.5:
+        _refs_diff_ok = False
+    print(("PASS" if _cr >= 4.5 else "FAIL") + " contrast %.2f:1 %s on the popover" % (_cr, _sel))
+print(("PASS" if _refs_diff_ok else "FAIL")
+      + " diff row: additions green / deletions red, AA on the popover")
+_refs_strip_css_ok = _refs_strip_css_ok and _refs_diff_ok
 print(("PASS" if _refs_strip_css_ok else "FAIL")
       + " refs strip: full-width scroller row + pinned action row, fixed floats")
 if not (_usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok

@@ -562,11 +562,14 @@
   }
   .chat-ref-chip a { color: var(--base02); text-decoration: none; }
   .chat-ref-chip a:hover { color: var(--blue); text-decoration: underline; }
-  .chat-ref-chip .chat-ref-popover-link {
-    color: var(--blue);
-    text-decoration: underline;
-  }
-  .chat-ref-chip .chat-ref-popover-link:hover { color: var(--cyan); }
+  /* 浮层里的标题行和标签行本身就是链接（没有独立的 `打开 #` 行了）。它们必须
+     保住各自原来的行样式 —— `.chat-ref-chip a` 的链接色否则会盖掉 muted 的标签
+     —— 只在 hover 时像 chip 里的链接一样变蓝加下划线：可点一眼可见，又不会把
+     浮层刷成一片蓝。 */
+  .chat-ref-chip .chat-ref-popover-label { color: var(--base01); text-decoration: none; }
+  .chat-ref-chip .chat-ref-popover-title { color: var(--base02); text-decoration: none; }
+  .chat-ref-chip .chat-ref-popover-label:hover,
+  .chat-ref-chip .chat-ref-popover-title:hover { color: var(--blue); text-decoration: underline; }
   /* 头部只剩「标题行 + chips + 按钮组」：chip 详情和添加链接的编辑器都走浮层。
      两个浮层共用一套盒子：
        - `position: fixed`（而不是 absolute）：chips 住在一个 `overflow-x:auto`
@@ -635,6 +638,13 @@
     font-size: 11px;
     overflow-wrap: anywhere;
   }
+  /* PR 的 diff 统计行：新增用已有的状态绿、删除用已有的状态红（小字号要过
+     WCAG AA，`--green`/`--red` 在 popover 的浅底上不够），文件数是次要信息，
+     跟着这一行的 muted 色走。 */
+  .chat-ref-popover-add { color: var(--status-green); }
+  .chat-ref-popover-del { color: var(--status-red); }
+  /* 浮层的动作行：标题/标签本身就是链接了，这一行现在只剩 `重试` / `查询状态`
+     那颗按钮（读不到的 PR/issue 才有）。 */
   .chat-ref-popover-links {
     display: flex;
     align-items: center;

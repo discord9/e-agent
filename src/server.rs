@@ -8301,6 +8301,15 @@ model = "deepseek-chat"
             view["statuses"].as_object().unwrap().len() == 1,
             "exactly the unreadable PR carries a state: {view}"
         );
+        // ...and it carries NO diff size: `additions`/`deletions`/`changed_files`
+        // are absent, never a placeholder `0` that would read as "+0 / −0".
+        let unread = &view["statuses"]["https://gitlab.com/acme/widget/pull/3"];
+        for field in ["additions", "deletions", "changed_files"] {
+            assert!(
+                unread.get(field).is_none(),
+                "an unread PR has no {field}: {unread}"
+            );
+        }
         // Both rows — and their labels — survive an unreadable status.
         let response = call("GET", "/api/sessions/status/refs", None).await;
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
@@ -8326,6 +8335,74 @@ model = "deepseek-chat"
             ],
             "status never takes the links down with it"
         );
+    }
+
+    /// A PR whose numbers WERE read serves its diff size on the wire:
+    /// `additions`/`deletions`/`changed_files` — the popover's
+    /// `+N / −M · K 个文件` row — and nothing else changes about the
+    /// observation (`state_line` still carries the state, not the diff).
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn refs_status_carries_the_pr_diff_size_when_it_was_read() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        store
+            .create_meta(
+                state.factory.root(),
+                "sized",
+                Some("m"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let url = "https://github.com/acme/widget/pull/9876";
+        store
+            .add_ref(state.factory.root(), "sized", "pr", url)
+            .await
+            .unwrap();
+        // The chip cache IS the observation the handler serves on a
+        // non-refresh read: seed it instead of standing up a `gh` fixture, so
+        // this test asserts the WIRE shape, not the CLI plumbing (which
+        // `link_status` covers on its own).
+        let mut status =
+            crate::link_status::status_for_test(crate::link_status::READY, None, Vec::new(), None);
+        status.additions = Some(1234);
+        status.deletions = Some(567);
+        status.changed_files = Some(12);
+        crate::link_status::seed_for_test("pr", url, status);
+
+        let app = router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/sized/refs/status")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let seen = &view["statuses"][url];
+        assert_eq!(seen["state"], crate::link_status::READY);
+        assert_eq!(seen["additions"], 1234);
+        assert_eq!(seen["deletions"], 567);
+        assert_eq!(seen["changed_files"], 12);
+        // The diff is DATA beside the one line: the line keeps its dimensions
+        // (`detail`/`state_line` unchanged — no `+1234 / −567` glued on).
+        assert_eq!(seen["detail"], "READY", "the line is unchanged: {seen}");
+        assert_eq!(seen["state_line"], "READY", "the line is unchanged: {seen}");
     }
 
     /// A session whose links CAN be added and whose numbers CAN be resolved:
