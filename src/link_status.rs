@@ -119,7 +119,8 @@ pub(crate) struct WatchBaseline {
 pub(crate) struct LinkStatus {
     pub state: &'static str,
     /// `state · merge · review · checks · head · title` (the historical
-    /// one-line tooltip/expanded-row text).
+    /// one-line tooltip/expanded-row text). For a `NEEDS` state a reason
+    /// (`合并冲突` / `检查失败` / `评审要求修改`) directly follows the word.
     pub detail: String,
     /// The same line WITHOUT the title. The popover shows the title as its
     /// own plain-text row and this as the state line.
@@ -532,6 +533,9 @@ fn threads_query(target: &Target, cursor: Option<&str>) -> Option<String> {
 /// not green yet (pending checks, BEHIND, a merge state GitHub cannot compute).
 /// Everything else open is OPEN (in flight). A state GitHub does not report is
 /// `unknown` rather than an interpretation.
+///
+/// A `NEEDS` line names its blocker(s) in the UI's language, ahead of the raw
+/// tokens, so the one word `NEEDS YOU` never hides which of the three it is.
 fn pr_status(json: &Value) -> LinkStatus {
     let text = |name: &str| json.get(name).and_then(Value::as_str);
     let draft = json
@@ -559,7 +563,8 @@ fn pr_status(json: &Value) -> LinkStatus {
         .as_ref()
         .is_none_or(|c| c.failed == 0 && c.pending == 0);
     let conflict = merge.as_deref() == Some("DIRTY");
-    let state = if conflict || failing || review == Some(ReviewDecision::Changes) {
+    let changes_requested = review == Some(ReviewDecision::Changes);
+    let state = if conflict || failing || changes_requested {
         NEEDS
     } else if draft {
         DRAFT
@@ -575,10 +580,31 @@ fn pr_status(json: &Value) -> LinkStatus {
         OPEN
     };
     let mut parts = Vec::new();
-    if let Some(merge) = merge {
+    // `NEEDS YOU` alone never said WHAT is needed, and `merge dirty` is GitHub
+    // jargon three different blockers had to share. The line leads with the
+    // reason in the UI's language: conflict first (it blocks the merge
+    // outright), then a failing check, then a review asking for changes.
+    let needs = state == NEEDS;
+    if needs {
+        for (blocked, reason) in [
+            (conflict, "合并冲突"),
+            (failing, "检查失败"),
+            (changes_requested, "评审要求修改"),
+        ] {
+            if blocked {
+                parts.push(reason.to_owned());
+            }
+        }
+    }
+    // A token that only restates a rendered reason is gone; one that carries
+    // something the reason does not (`merge behind`, an approval) stays.
+    if let Some(merge) = merge.filter(|_| !(needs && conflict)) {
         parts.push(format!("merge {}", merge.to_ascii_lowercase()));
     }
-    if let Some(review) = review_token.filter(|review| !review.is_empty()) {
+    if let Some(review) = review_token
+        .filter(|review| !review.is_empty())
+        .filter(|_| !(needs && changes_requested))
+    {
         parts.push(format!(
             "review {}",
             review.to_ascii_lowercase().replace('_', " ")
@@ -1457,6 +1483,16 @@ mod tests {
         ])
     }
 
+    /// Two NAMED failing checks around one green one: the names live in
+    /// `LinkStatus::failing`, so the one line must not repeat them.
+    fn named_failing_checks() -> Value {
+        json!([
+            {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "FAILURE"},
+            {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "FAILURE"},
+            {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}
+        ])
+    }
+
     /// A `gh pr view --json …` document shaped like the real one.
     fn pr_fixture(
         state: &str,
@@ -1568,8 +1604,8 @@ mod tests {
                 mixed_checks()
             ))
             .detail,
-            "NEEDS YOU · merge clean · review approved · checks 3✓/1✗/1 pending · \
-             head 255e5c0 · One identity for a link"
+            "NEEDS YOU · 检查失败 · merge clean · review approved · \
+             checks 3✓/1✗/1 pending · head 255e5c0 · One identity for a link"
         );
         // Only what was obtained: an issue has no merge, review, checks, or head.
         assert_eq!(
@@ -1586,7 +1622,8 @@ mod tests {
         ));
         assert_eq!(
             pr.state_line,
-            "NEEDS YOU · merge clean · review approved · checks 3✓/1✗/1 pending · head 255e5c0"
+            "NEEDS YOU · 检查失败 · merge clean · review approved · \
+             checks 3✓/1✗/1 pending · head 255e5c0"
         );
         assert_eq!(pr.title.as_deref(), Some("One identity for a link"));
         assert_eq!(pr.head.as_deref(), Some("255e5c0deadbeefcafe"));
@@ -1613,6 +1650,78 @@ mod tests {
         assert_eq!(checks(Some(&json!([]))).unwrap().label(), "no checks");
         let only_green = json!([{"__typename": "StatusContext", "state": "SUCCESS"}]);
         assert_eq!(checks(Some(&only_green)).unwrap().label(), "checks 1✓");
+    }
+
+    /// The `NEEDS YOU` line must say WHAT is needed: the owner's chip was red
+    /// while the line read `merge dirty` — GitHub jargon that never named the
+    /// blocker, and one word shared by three different blockers.
+    #[test]
+    fn a_needs_line_leads_with_its_reason() {
+        let needs = |review: Option<&str>, merge: Option<&str>, checks: Value| {
+            let status = pr_status(&pr_fixture("OPEN", false, None, review, merge, checks));
+            assert_eq!(status.state, NEEDS, "{}", status.state_line);
+            // The popover builds its rows from the SAME observation: detail is
+            // `state_line` plus the title, never a second opinion.
+            assert_eq!(
+                status.detail,
+                format!("{} · One identity for a link", status.state_line)
+            );
+            status.state_line
+        };
+        // A conflict leads, and the `merge dirty` token restating it is gone.
+        // `head` always stays.
+        let conflict = needs(None, Some("DIRTY"), green_checks());
+        assert!(conflict.contains("合并冲突"), "{conflict}");
+        assert!(!conflict.contains("merge dirty"), "{conflict}");
+        assert_eq!(conflict, "NEEDS YOU · 合并冲突 · checks 3✓ · head 255e5c0");
+        // A failing check is the reason; its NAMES stay in the `failing` field
+        // (the popover's own `检查失败 …` row), not in this line.
+        let failed = pr_status(&pr_fixture(
+            "OPEN",
+            false,
+            None,
+            None,
+            Some("CLEAN"),
+            named_failing_checks(),
+        ));
+        assert_eq!(
+            failed.state_line,
+            "NEEDS YOU · 检查失败 · merge clean · checks 1✓/2✗ · head 255e5c0"
+        );
+        assert_eq!(failed.failing, ["build", "test"]);
+        assert!(
+            !failed.state_line.contains("build") && !failed.state_line.contains("test"),
+            "{}",
+            failed.state_line
+        );
+        // Changes requested likewise drops the token it restates.
+        let changes = needs(Some("CHANGES_REQUESTED"), Some("CLEAN"), green_checks());
+        assert_eq!(
+            changes,
+            "NEEDS YOU · 评审要求修改 · merge clean · checks 3✓ · head 255e5c0"
+        );
+        assert!(!changes.contains("review changes requested"), "{changes}");
+        // `merge behind` is not a restatement of any reason, so it stays.
+        let behind = needs(None, Some("BEHIND"), named_failing_checks());
+        assert_eq!(
+            behind,
+            "NEEDS YOU · 检查失败 · merge behind · checks 1✓/2✗ · head 255e5c0"
+        );
+        // All three: conflict first (it blocks the merge outright), then the
+        // failing check, then the review.
+        let all = needs(
+            Some("CHANGES_REQUESTED"),
+            Some("DIRTY"),
+            named_failing_checks(),
+        );
+        assert_eq!(
+            all,
+            "NEEDS YOU · 合并冲突 · 检查失败 · 评审要求修改 · \
+             checks 1✓/2✗ · head 255e5c0"
+        );
+        let at = |reason: &str| all.find(reason).unwrap_or_else(|| panic!("{reason}"));
+        assert!(at("合并冲突") < at("检查失败"));
+        assert!(at("检查失败") < at("评审要求修改"));
     }
 
     #[test]
