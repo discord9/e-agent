@@ -55,15 +55,17 @@ pub(crate) const UNKNOWN: &str = "unknown";
 /// the content — so it answers the empty string and [`LinkStatus::new`] drops
 /// it instead of printing a dangling separator.
 fn word(state: &str) -> &'static str {
+    // The line is read by a human, so it says the state in words instead of a
+    // colour legend. `NEEDS` has no word of its own: the reasons follow.
     match state {
-        READY => "READY",
-        APPROVED => "APPROVED",
-        OPEN => "OPEN",
+        READY => "可合",
+        APPROVED => "已批准",
+        OPEN => "进行中",
         NEEDS => "",
-        DRAFT => "DRAFT",
-        MERGED => "MERGED",
-        CLOSED => "CLOSED",
-        _ => "UNKNOWN",
+        DRAFT => "草稿",
+        MERGED => "已合并",
+        CLOSED => "已关闭",
+        _ => "未知",
     }
 }
 
@@ -1692,7 +1694,7 @@ mod tests {
         // Only what was obtained: an issue has no merge, review, checks, or head.
         assert_eq!(
             issue_status(&json!({"state": "OPEN", "title": "Crash on start"})).detail,
-            "OPEN · Crash on start"
+            "进行中 · Crash on start"
         );
         let pr = pr_status(&pr_fixture(
             "OPEN",
@@ -1710,8 +1712,8 @@ mod tests {
         assert_eq!(pr.title.as_deref(), Some("One identity for a link"));
         assert_eq!(pr.head.as_deref(), Some("255e5c0deadbeefcafe"));
         // Nothing obtained: one word, no placeholder fields, no invented links.
-        assert_eq!(LinkStatus::unknown().detail, "UNKNOWN");
-        assert_eq!(LinkStatus::unknown().state_line, "UNKNOWN");
+        assert_eq!(LinkStatus::unknown().detail, "未知");
+        assert_eq!(LinkStatus::unknown().state_line, "未知");
         assert_eq!(LinkStatus::unknown().title, None);
         assert_eq!(LinkStatus::unknown().head, None);
         // A link whose watch gave up is a THIRD thing: the dot stays the muted
@@ -1742,7 +1744,7 @@ mod tests {
     #[test]
     fn the_diff_size_is_data_the_state_line_never_prints() {
         let green = || pr_fixture("OPEN", false, None, None, Some("CLEAN"), green_checks());
-        let line = "READY · merge clean · checks 3✓ · head 255e5c0";
+        let line = "可合 · merge clean · checks 3✓ · head 255e5c0";
         let plain = pr_status(&green());
         assert_eq!(
             (plain.additions, plain.deletions, plain.changed_files),
@@ -1950,7 +1952,7 @@ mod tests {
         assert_eq!(status.state, OPEN);
         assert_eq!(
             status.state_line,
-            "OPEN · merge blocked · review review required · checks 50✓ · head 255e5c0"
+            "进行中 · merge blocked · review review required · checks 50✓ · head 255e5c0"
         );
         assert!(!status.state_line.contains('✗'), "{}", status.state_line);
         assert!(
@@ -2050,7 +2052,7 @@ mod tests {
             assert_ne!(status.state, NEEDS, "{conclusion}");
             assert_eq!(status.state, READY, "{conclusion}");
             assert_eq!(
-                status.state_line, "READY · merge clean · checks 1✓ · head 255e5c0",
+                status.state_line, "可合 · merge clean · checks 1✓ · head 255e5c0",
                 "{conclusion}"
             );
         }
@@ -2828,7 +2830,7 @@ mod tests {
         let status = pr_status(&merged);
         assert_eq!(status.state, MERGED);
         assert!(
-            status.state_line.starts_with("MERGED"),
+            status.state_line.starts_with("已合并"),
             "{}",
             status.state_line
         );
