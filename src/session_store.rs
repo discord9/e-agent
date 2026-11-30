@@ -879,6 +879,250 @@ pub(crate) struct ProjectedBackgroundTask {
     pub subagent_session_id: Option<String>,
 }
 
+/// One pull-request / issue / plain link recorded against a session in the
+/// `session_refs` row table. `label` is derived from the kind and URL for
+/// display (`owner/repo#14`, `host/owner/repo#14`, or `host/path` for a
+/// plain link) and is never stored: the URL remains the identity.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SessionRef {
+    /// `"pr"`, `"issue"`, or `"link"`.
+    pub kind: String,
+    pub url: String,
+    pub label: String,
+}
+
+/// The one error every JSONL session-link operation returns. Kept in one
+/// place so the tool and the HTTP API phrase "unsupported" identically.
+pub(crate) const SESSION_REFS_UNSUPPORTED: &str = "this backend does not support session links";
+
+/// Validate a link kind. The table stores only these two values.
+pub(crate) fn validate_ref_kind(kind: &str) -> Result<(), String> {
+    match kind {
+        "pr" | "issue" | "link" => Ok(()),
+        other => Err(format!(
+            "unknown link kind {other:?}; expected \"pr\", \"issue\", or \"link\""
+        )),
+    }
+}
+
+/// Parse and validate a PR/issue URL. Credentials and non-http(s) URLs are
+/// refused before any row is written.
+pub(crate) fn parse_ref_url(raw: &str) -> Result<url::Url, String> {
+    let parsed =
+        url::Url::parse(raw.trim()).map_err(|_| "must be an absolute http(s) URL".to_owned())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("must be an absolute http(s) URL".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("must not carry credentials".into());
+    }
+    Ok(parsed)
+}
+
+/// The GitHub pull request or issue one URL denotes — the ONE place that
+/// decision is made, for BOTH the stored URL and its kind.
+///
+/// Only `github.com` (or `www.github.com`), without a port, with exactly
+/// `owner/repo/action/N` names an object: the action must match
+/// CASE-SENSITIVELY (`/Pull/27` is a page, not a pull request) and the number
+/// must parse as one (`+27` is 27). Such an object is canonicalized —
+/// `/pulls/N` → `/pull/N`, `owner/repo` lowercased, `?q`/`#fragment` dropped,
+/// because the URL is its identity. Anything else — another forge's
+/// `issues/7` (which no watcher could ever read), a GitHub page that is not
+/// an object (`/pull/27/files`) — is NOT an object.
+fn github_object(parsed: &url::Url) -> Option<(&'static str, String)> {
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host.strip_prefix("www.").unwrap_or(&host) != "github.com" || parsed.port().is_some() {
+        return None;
+    }
+    let segments = url_segments(parsed);
+    let [owner, repo, action, number] = segments.as_slice() else {
+        return None;
+    };
+    let (kind, action) = match *action {
+        "pull" | "pulls" => ("pr", "pull"),
+        "issues" | "issue" => ("issue", "issues"),
+        _ => return None,
+    };
+    let number = number.parse::<u64>().ok()?;
+    Some((
+        kind,
+        format!(
+            "https://github.com/{}/{}/{action}/{number}",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase()
+        ),
+    ))
+}
+
+/// The canonical URL for one stored link: a GitHub pull request or issue is
+/// stored as the OBJECT it denotes, so one PR is one row however the caller
+/// spelled it — `https://github.com/Owner/Repo/pull/27#discussion` and
+/// `https://github.com/owner/repo/pulls/27/` both become
+/// `https://github.com/owner/repo/pull/27` (`/issues/N` stays an issue).
+///
+/// Every other URL — another forge, or a GitHub page that is not an object
+/// (`/pull/27/files`, a compare page) — is stored exactly as parsed, so
+/// nothing is rewritten on a guess.
+pub(crate) fn canonical_ref_url(raw: &str) -> Result<String, String> {
+    let parsed = parse_ref_url(raw)?;
+    Ok(match github_object(&parsed) {
+        Some((_kind, url)) => url,
+        None => parsed.to_string(),
+    })
+}
+
+/// The kind AND canonical URL of one link, from ONE reading of the URL —
+/// the add paths' only classifier, so HTTP and the tool can never disagree
+/// about what a URL is.
+///
+/// A GitHub object is `pr`/`issue` with its canonical URL; everything else is
+/// a plain `link` stored exactly as parsed (query and fragment kept).
+pub(crate) fn canonical_ref_object(raw: &str) -> Result<(&'static str, String), String> {
+    let parsed = parse_ref_url(raw)?;
+    Ok(github_object(&parsed).unwrap_or(("link", parsed.to_string())))
+}
+
+/// The cheap `LIKE` pattern that narrows candidate links for one GitHub object
+/// number: an object url ENDS with `/<number>`, and `…/pull/129` does not
+/// contain `/29`, so this drops the neighbours without deciding anything.
+///
+/// It is only a narrowing step on purpose — digits carry no case, so the two
+/// backends cannot disagree on it, and the real answer comes from
+/// [`ref_url_matches_number`], which both backends share.
+pub(crate) fn ref_url_number_suffix(number: u64) -> String {
+    format!("%/{number}")
+}
+
+/// The ONE decision "this stored link IS GitHub object `number`", shared by
+/// every backend so SQLite and GreptimeDB can never drift (their `LIKE` rules
+/// already disagree: SQLite's is ASCII-case-insensitive, GreptimeDB's is
+/// case-sensitive).
+///
+/// The identity is the PATH: host `github.com` (or `www.github.com`), exactly
+/// `owner/repo/pull|issues/<number>`, nothing more. So
+/// `https://example.com/?next=/pull/29` is not PR 29 (a query never carries the
+/// identity), `…/pull/29/files` is not (an extra segment), `…/pull/129` is a
+/// different object, and `/pulls/29` is not the canonical spelling. A query or
+/// fragment anywhere, or a trailing slash after the number, also disqualifies
+/// the row: it is not the canonical object url, and — the practical half —
+/// every url this accepts ends with `/<n>`, so the `LIKE` narrowing each
+/// backend does can never miss a row this accepts.
+/// The action is matched exactly for the same reason: `/PULL/29` is an
+/// un-canonicalized leftover, and letting one backend's case-insensitive
+/// `LIKE` accept it would make the two answer differently.
+pub(crate) fn ref_url_matches_number(raw: &str, number: u64) -> bool {
+    let Ok(parsed) = parse_ref_url(raw) else {
+        return false;
+    };
+    if parsed.port().is_some() || parsed.query().is_some() || parsed.fragment().is_some() {
+        return false;
+    }
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host.strip_prefix("www.").unwrap_or(&host) != "github.com" {
+        return false;
+    }
+    let segments = url_segments(&parsed);
+    let [owner, repo, action, tail] = segments.as_slice() else {
+        return false;
+    };
+    if owner.is_empty() || repo.is_empty() || !matches!(*action, "pull" | "issues") {
+        return false;
+    }
+    // Exact digits, and the number ends the path (`…/pull/29`, not
+    // `…/pull/29/`, `…/pull/029` or `…/pull/+29`).
+    *tail == number.to_string() && parsed.path().ends_with(&format!("/{number}"))
+}
+
+/// Path segments of a URL, empty segments dropped.
+fn url_segments(parsed: &url::Url) -> Vec<&str> {
+    parsed
+        .path_segments()
+        .map(|segments| segments.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+/// Host plus a non-default port (`example.com:8443`).
+fn url_host(parsed: &url::Url) -> String {
+    let host = parsed.host_str().unwrap_or_default();
+    match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    }
+}
+
+/// The display label for a stored link.
+///
+/// `https://github.com/acme/widget/pull/14` → `acme/widget#14`;
+/// `https://gitlab.example.com/acme/widget/-/merge_requests/14` →
+/// `gitlab.example.com/acme/widget#14` (non-GitHub hosts keep the host so
+/// the label stays unambiguous). An unparseable shape falls back to
+/// `host/path` — never to a bare number.
+pub fn session_ref_label(raw: &str) -> String {
+    let Ok(parsed) = parse_ref_url(raw) else {
+        return raw.to_owned();
+    };
+    pr_issue_label(&parsed)
+}
+
+/// The display label for one stored link, respecting its kind. A plain
+/// `link` is always `host/path` (no `#N`); PRs and issues keep
+/// `owner/repo#N` / `host/owner/repo#N`.
+pub fn session_ref_label_for_kind(kind: &str, raw: &str) -> String {
+    let Ok(parsed) = parse_ref_url(raw) else {
+        return raw.to_owned();
+    };
+    if kind == "link" {
+        plain_link_label(&parsed)
+    } else {
+        pr_issue_label(&parsed)
+    }
+}
+
+fn plain_link_label(parsed: &url::Url) -> String {
+    let host = url_host(parsed);
+    let path = parsed.path().trim_matches('/');
+    if path.is_empty() {
+        host
+    } else {
+        format!("{host}/{path}")
+    }
+}
+
+fn pr_issue_label(parsed: &url::Url) -> String {
+    let host = url_host(parsed);
+    let segments = url_segments(parsed);
+    let marker = segments.iter().position(|segment| {
+        matches!(
+            *segment,
+            "pull" | "pulls" | "issues" | "issue" | "merge_requests" | "pull-requests"
+        )
+    });
+    if let Some(index) = marker {
+        let number = segments
+            .get(index + 1)
+            .filter(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()));
+        if let Some(number) = number {
+            let mut before = &segments[..index];
+            // GitLab inserts a literal `-` before the action segment.
+            if before.last() == Some(&"-") {
+                before = &before[..before.len() - 1];
+            }
+            if before.len() >= 2 {
+                let owner = before[before.len() - 2];
+                let repo = before[before.len() - 1];
+                let base = format!("{owner}/{repo}#{number}");
+                return if host == "github.com" || host == "www.github.com" {
+                    base
+                } else {
+                    format!("{host}/{base}")
+                };
+            }
+        }
+    }
+    plain_link_label(parsed)
+}
+
 #[derive(Clone)]
 pub enum SessionStore {
     /// Default file-based JSONL backend. Stateless — delegates to
@@ -1068,6 +1312,19 @@ pub(crate) fn decode_history_rows(
         });
     }
     Ok(out)
+}
+
+// Test-only tripwire: how many times the backend delete was actually invoked.
+// An unlink that never SAW the row must not reach it, and "nothing came back"
+// is not evidence — only this count is.
+#[cfg(test)]
+thread_local! {
+    static REMOVE_REF_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_remove_ref_calls_for_test() -> usize {
+    REMOVE_REF_CALLS.with(|calls| calls.replace(0))
 }
 
 impl SessionStore {
@@ -3390,6 +3647,29 @@ impl SessionStore {
         }
     }
 
+    /// Whether one session has a metadata row. This is a query, not an
+    /// authorization gate: session links are keyed rows and never needed one
+    /// (`add_ref` works for a session id with no metadata at all).
+    pub async fn session_exists(&self, root: &Path, session: &str) -> Result<bool> {
+        Ok(match self {
+            SessionStore::Jsonl => jsonl_list_meta(root)?
+                .iter()
+                .any(|meta| meta.session_id == session),
+            #[cfg(feature = "greptime")]
+            SessionStore::Greptime { session: db, .. } => {
+                db.load_meta_row(session).await?.is_some()
+            }
+            #[cfg(feature = "sqlite")]
+            SessionStore::Sqlite { session: db, .. } => db
+                .lock()
+                .await
+                .load_meta_row(session)
+                .await
+                .map_err(anyhow::Error::msg)?
+                .is_some(),
+        })
+    }
+
     /// Find child sessions using each session's latest metadata snapshot.
     /// Greptime uses a targeted workspace-scoped query; other backends keep
     /// their existing list-and-filter behavior.
@@ -4104,6 +4384,178 @@ impl SessionStore {
                 .map_err(anyhow::Error::msg)
                 .map(Some),
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Session links (`session_refs` row table)
+    // ------------------------------------------------------------------
+    //
+    // PR/issue links are ordinary rows keyed by (workspace, session, kind,
+    // url) — NOT session metadata: adding or removing one never touches the
+    // `sessions` snapshot log. JSONL has no table, so it reports the
+    // unsupported error instead of pretending the list is empty.
+
+    /// Whether this backend can store session links at all.
+    pub fn supports_session_refs(&self) -> bool {
+        !matches!(self, SessionStore::Jsonl)
+    }
+
+    /// Every link for one session, in the backend's stable link order
+    /// (SQLite: insertion order; Greptime: key order, because its time index
+    /// is derived from the key so an exact re-add stays one row).
+    pub async fn list_refs(&self, _root: &Path, session: &str) -> Result<Vec<SessionRef>> {
+        let rows = match self {
+            SessionStore::Jsonl => anyhow::bail!(SESSION_REFS_UNSUPPORTED),
+            #[cfg(feature = "greptime")]
+            SessionStore::Greptime { session: db, .. } => db.session_refs(session).await?,
+            #[cfg(feature = "sqlite")]
+            SessionStore::Sqlite { session: db, .. } => db
+                .lock()
+                .await
+                .session_refs(session)
+                .await
+                .map_err(anyhow::Error::msg)?,
+        };
+        Ok(rows
+            .into_iter()
+            .map(|(kind, url)| SessionRef {
+                label: session_ref_label_for_kind(&kind, &url),
+                kind,
+                url,
+            })
+            .collect())
+    }
+
+    /// The ids of the sessions of this workspace whose stored link IS one
+    /// GitHub object: a pull request (`…/pull/<number>`) or an issue
+    /// (`…/issues/<number>`). The backends only NARROW candidate rows with the
+    /// cheap [`ref_url_number_suffix`] `LIKE`; the one shared
+    /// [`ref_url_matches_number`] predicate decides, then ids are deduplicated
+    /// and sorted (a session linking both a PR and an issue of that number is
+    /// listed once).
+    ///
+    /// Read-only and workspace-wide (the sidebar filter's number union), and
+    /// JSONL reports the unsupported error like every other ref read — never an
+    /// empty list pretending the query ran.
+    pub async fn sessions_linking(&self, _root: &Path, number: u64) -> Result<Vec<String>> {
+        let candidates = match self {
+            SessionStore::Jsonl => anyhow::bail!(SESSION_REFS_UNSUPPORTED),
+            #[cfg(feature = "greptime")]
+            SessionStore::Greptime { session: db, .. } => db.session_ref_candidates(number).await?,
+            #[cfg(feature = "sqlite")]
+            SessionStore::Sqlite { session: db, .. } => db
+                .lock()
+                .await
+                .session_ref_candidates(number)
+                .await
+                .map_err(anyhow::Error::msg)?,
+        };
+        let mut sessions: Vec<String> = candidates
+            .into_iter()
+            .filter(|(_, url)| ref_url_matches_number(url, number))
+            .map(|(session, _)| session)
+            .collect();
+        sessions.sort();
+        sessions.dedup();
+        Ok(sessions)
+    }
+
+    /// Insert one link and return the session's list in stored order. The URL
+    /// is stored in its CANONICAL form ([`canonical_ref_url`]), so adding any
+    /// spelling of an already-linked object is an idempotent no-op: the row,
+    /// its `kind`, its label and its position stay the existing ones and
+    /// nothing is written.
+    ///
+    /// The add-time baseline of a row this call CREATES is reserved BEFORE the
+    /// row becomes visible (see `link_status::reserve`): a watcher that scans
+    /// in between must find the reservation, because taking its own later read
+    /// as the baseline is how a close right after an add used to vanish. A
+    /// failed insert drops the reservation, so no slot and no wait outlive it.
+    pub async fn add_ref(
+        &self,
+        root: &Path,
+        session: &str,
+        kind: &str,
+        url: &str,
+    ) -> Result<Vec<SessionRef>> {
+        if !self.supports_session_refs() {
+            anyhow::bail!(SESSION_REFS_UNSUPPORTED);
+        }
+        validate_ref_kind(kind).map_err(anyhow::Error::msg)?;
+        let url = canonical_ref_url(url).map_err(anyhow::Error::msg)?;
+        // An alias add is an idempotent no-op that RETURNS the existing link:
+        // it stops here, BEFORE either backend write. Writing it anyway let a
+        // second statement of the same object restate its `kind` — a linked
+        // PR pasted again as a plain `link` stopped being watched, because the
+        // watcher's target set excludes plain links.
+        let existing = self.list_refs(root, session).await?;
+        if existing.iter().any(|link| link.url == url) {
+            return Ok(existing);
+        }
+        let reservation = crate::link_status::reserve(session, kind, &url);
+        match self {
+            SessionStore::Jsonl => unreachable!("checked above"),
+            #[cfg(feature = "greptime")]
+            SessionStore::Greptime { session: db, .. } => {
+                db.add_session_ref(session, kind, &url).await?
+            }
+            #[cfg(feature = "sqlite")]
+            SessionStore::Sqlite { session: db, .. } => db
+                .lock()
+                .await
+                .add_session_ref(session, kind, &url)
+                .await
+                .map_err(anyhow::Error::msg)?,
+        }
+        if let Some(reservation) = reservation {
+            // The row exists now: fetch its add-time observation off the
+            // caller's path and hand it to that session's watcher.
+            reservation.observe();
+        }
+        self.list_refs(root, session).await
+    }
+
+    /// Remove one link by its URL: the row that was ACTUALLY removed (`None`
+    /// when nothing was) and the remaining list. The URL alone is the
+    /// identity — `kind` is an attribute, never part of the key — and it is
+    /// canonicalized the same way an add is, so removing any spelling of the
+    /// object removes its one row. Removing an absent link is a no-op.
+    ///
+    /// The removed row is returned so a caller clears a cache entry by what
+    /// the STORE held (its kind and canonical URL), never by inferring from
+    /// the request that asked for the removal.
+    pub async fn remove_ref(
+        &self,
+        root: &Path,
+        session: &str,
+        url: &str,
+    ) -> Result<(Option<SessionRef>, Vec<SessionRef>)> {
+        if !self.supports_session_refs() {
+            anyhow::bail!(SESSION_REFS_UNSUPPORTED);
+        }
+        #[cfg(test)]
+        REMOVE_REF_CALLS.with(|calls| calls.set(calls.get() + 1));
+        let url = canonical_ref_url(url).map_err(anyhow::Error::msg)?;
+        let removed = self
+            .list_refs(root, session)
+            .await?
+            .into_iter()
+            .find(|link| link.url == url);
+        match self {
+            SessionStore::Jsonl => unreachable!("checked above"),
+            #[cfg(feature = "greptime")]
+            SessionStore::Greptime { session: db, .. } => {
+                db.remove_session_ref(session, &url).await?
+            }
+            #[cfg(feature = "sqlite")]
+            SessionStore::Sqlite { session: db, .. } => db
+                .lock()
+                .await
+                .remove_session_ref(session, &url)
+                .await
+                .map_err(anyhow::Error::msg)?,
+        }
+        Ok((removed, self.list_refs(root, session).await?))
     }
 }
 
@@ -5179,6 +5631,173 @@ mod shared_helpers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_ref_labels_identify_the_repository() {
+        assert_eq!(
+            session_ref_label("https://github.com/discord9/e-agent/pull/25"),
+            "discord9/e-agent#25"
+        );
+        assert_eq!(
+            session_ref_label("https://github.com/discord9/e-agent/issues/22"),
+            "discord9/e-agent#22"
+        );
+        assert_eq!(
+            session_ref_label("https://gitlab.com/group/project/-/merge_requests/7"),
+            "gitlab.com/group/project#7"
+        );
+        assert_eq!(
+            session_ref_label("https://git.example.com/group/project/pull/3"),
+            "git.example.com/group/project#3"
+        );
+        // Unparseable shapes fall back to host/path, never a bare number.
+        assert_eq!(
+            session_ref_label("https://github.com/discord9/e-agent/compare/main...dev"),
+            "github.com/discord9/e-agent/compare/main...dev"
+        );
+        // A plain link is always host/path, even when its path contains a
+        // PR-shaped segment.
+        assert_eq!(
+            session_ref_label_for_kind("link", "https://example.com/docs/issues/9"),
+            "example.com/docs/issues/9"
+        );
+        assert_eq!(
+            session_ref_label_for_kind("link", "https://example.com/docs/x"),
+            "example.com/docs/x"
+        );
+        assert_eq!(
+            session_ref_label_for_kind("pr", "https://github.com/discord9/e-agent/pull/25"),
+            "discord9/e-agent#25"
+        );
+    }
+
+    #[test]
+    fn ref_urls_refuse_unsafe_shapes() {
+        assert_eq!(
+            parse_ref_url("ftp://github.com/a/b/pull/1").unwrap_err(),
+            "must be an absolute http(s) URL"
+        );
+        assert_eq!(
+            parse_ref_url("not a url").unwrap_err(),
+            "must be an absolute http(s) URL"
+        );
+        assert_eq!(
+            parse_ref_url("https://user:secret@github.com/a/b/pull/1").unwrap_err(),
+            "must not carry credentials"
+        );
+    }
+
+    #[test]
+    fn link_is_a_valid_kind() {
+        assert!(validate_ref_kind("link").is_ok());
+        assert!(validate_ref_kind("commit").is_err());
+    }
+
+    /// The number search's ONE decision, shared by both backends (their `LIKE`
+    /// rules already disagree about case, so the SQL only narrows and this
+    /// predicate answers). The stored url must BE the GitHub object: a query, a
+    /// fragment, an extra segment, another host, another number or an
+    /// un-canonicalized action all stay out.
+    #[test]
+    fn ref_number_matching_uses_the_canonical_object_url() {
+        assert_eq!(ref_url_number_suffix(29), "%/29");
+        // Every url this predicate accepts ends with the number it accepted,
+        // so the cheap `LIKE` narrowing cannot miss an accepted row.
+        for url in [
+            "https://github.com/a/b/pull/29",
+            "https://www.github.com/a/b/pull/29",
+            "https://github.com/a/b/issues/29",
+            "https://github.com/A/B/pull/29",
+        ] {
+            assert!(ref_url_matches_number(url, 29), "{url} is PR 29");
+            assert!(
+                url.ends_with("/29"),
+                "the narrowing suffix must reach it: {url}"
+            );
+        }
+        for url in [
+            // A page that MENTIONS pull 29 is not pull 29.
+            "https://example.com/?next=/pull/29",
+            "https://github.com/a/b/pull/29/files",
+            "https://github.com/a/b/pull/29/",
+            "https://github.com/a/b/pull/29#discussion_r1",
+            "https://github.com/a/b/pull/29?tab=files",
+            "https://github.com/a/b/pull/129",
+            "https://github.com/a/b/pull/290",
+            "https://github.com/a/b/pull/029",
+            "https://github.com/a/b/pulls/29",
+            "https://github.com/a/b/PULL/29",
+            "https://github.com:8443/a/b/pull/29",
+            "https://gitlab.com/a/b/pull/29",
+            "https://github.com/a/b",
+            "https://github.com/a/b/pull/",
+            "not a url",
+        ] {
+            assert!(!ref_url_matches_number(url, 29), "{url} is not PR 29");
+        }
+    }
+
+    /// ONE classifier answers both "what is this" and "what is its stored
+    /// URL", so a raw URL add and a canonicalized one cannot disagree.
+    #[test]
+    fn one_url_has_one_kind_and_one_canonical_form() {
+        for (raw, kind, url) in [
+            (
+                "HTTPS://WWW.GITHUB.COM/Acme/R/pull/27?q=x#discussion",
+                "pr",
+                "https://github.com/acme/r/pull/27",
+            ),
+            (
+                "https://github.com/Acme/R/issues/27",
+                "issue",
+                "https://github.com/acme/r/issues/27",
+            ),
+            (
+                "https://github.com/acme/r/pulls/27/",
+                "pr",
+                "https://github.com/acme/r/pull/27",
+            ),
+            // A number is a number: `+27` is 27, on BOTH this path and the
+            // one that used to classify before canonicalizing.
+            (
+                "https://github.com/acme/r/pull/+27",
+                "pr",
+                "https://github.com/acme/r/pull/27",
+            ),
+        ] {
+            assert_eq!(
+                canonical_ref_object(raw).unwrap(),
+                (kind, url.to_owned()),
+                "{raw}"
+            );
+            assert_eq!(canonical_ref_url(raw).unwrap(), url, "{raw}");
+        }
+        // No object: a PLAIN LINK, stored exactly as parsed — query and
+        // fragment included, and never the `issue`/`pr` kind a forge we
+        // cannot read would tempt us into.
+        for raw in [
+            "https://example.org/a/b/issues/7",
+            "https://gitlab.com/a/b/-/merge_requests/2",
+            "https://github.com/a/b/pull/27/files",
+            "https://github.com/a/b/compare/main...dev",
+            "https://github.com/a/b/Pull/27",
+            "https://example.org/pull/7",
+            "https://example.org/pull/7/manual",
+            "https://github.com/pull/7",
+            "https://example.com/docs/x?q=1#top",
+        ] {
+            assert_eq!(
+                canonical_ref_object(raw).unwrap(),
+                ("link", raw.to_owned()),
+                "{raw}"
+            );
+            assert_eq!(canonical_ref_url(raw).unwrap(), raw, "{raw}");
+        }
+        assert_eq!(
+            canonical_ref_object("not a url").unwrap_err(),
+            "must be an absolute http(s) URL"
+        );
+    }
 
     /// JSONL `load_older` pages by ABSOLUTE position (there is no seq
     /// column): `before_seq` is the 0-based file position, the returned

@@ -27,6 +27,7 @@ fn option_request() -> e_agent::runner::UserInputRequest {
                     description: None,
                 },
             ],
+            free_text: false,
         }],
     }
 }
@@ -61,6 +62,7 @@ fn repl_free_text_answer_still_trims() {
         id: "answer".into(),
         prompt: "为什么？".into(),
         options: Vec::new(),
+        free_text: false,
     };
     assert_eq!(
         repl_answer(&question, "  保留首尾空格 \r\n"),

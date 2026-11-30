@@ -32,7 +32,7 @@ use crate::runner::{IdlePolicy, SessionBootstrap, SessionHandle, SessionRunner};
 use crate::session_store::SessionStore;
 use crate::tools::{
     AuthResolver, BackgroundTasks, DEEPSEEK_API_KEY_ENV, SEARXNG_BASE_URL_ENV,
-    WEB_FETCH_PROVIDER_ENV, WEB_SEARCH_PROVIDER_ENV, add_root_user_input_tool,
+    WEB_FETCH_PROVIDER_ENV, WEB_SEARCH_PROVIDER_ENV, add_root_ref_tools, add_root_user_input_tool,
     builtins_with_bash_timeout, generate_image_tool,
 };
 use crate::workspace::Workspace;
@@ -87,6 +87,41 @@ pub struct LocalSessionKey {
     pub session: String,
 }
 
+/// Typed admission conflict: this session id is already reserved in this
+/// process (a live runner, or a build that is still reserving it).
+///
+/// This exists so a caller can tell an EXPECTED conflict from a genuine
+/// failure by TYPE instead of matching the English wording (the HTTP layer
+/// answers `409 CONFLICT` for this type and `500` for everything else).
+/// `Display` renders the plain message the pre-typing `anyhow!` produced, so
+/// logs and non-HTTP callers (TUI/REPL) are unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionAlreadyLive(String);
+
+impl SessionAlreadyLive {
+    /// The one place the client-visible wording lives. It is deliberately
+    /// NOT part of the classification: reword it and every conflicted
+    /// request still answers `409`.
+    pub(crate) fn already_live(session: &str) -> Self {
+        Self(format!("session {session} is already live locally"))
+    }
+
+    /// Same type, arbitrary wording: proves the conflict status comes from
+    /// the type and never from this text.
+    #[cfg(test)]
+    pub(crate) fn reworded(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl std::fmt::Display for SessionAlreadyLive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SessionAlreadyLive {}
+
 /// Shared process-local admission registry. Persisted rows are deliberately
 /// not consulted; a permit only represents a live local runner.
 #[derive(Clone, Default)]
@@ -100,11 +135,13 @@ pub struct LocalSessionPermit {
 }
 
 impl LocalSessionRegistry {
-    #[allow(clippy::result_unit_err)]
-    pub fn reserve(&self, key: LocalSessionKey) -> Result<LocalSessionPermit, ()> {
+    /// Reserve `key` for the caller's lifetime. A duplicate reservation is
+    /// [`SessionAlreadyLive`], not a `()`: callers that must answer over HTTP
+    /// classify it by type.
+    pub fn reserve(&self, key: LocalSessionKey) -> Result<LocalSessionPermit, SessionAlreadyLive> {
         let mut live = self.live.lock().unwrap();
         if !live.insert(key.clone()) {
-            return Err(());
+            return Err(SessionAlreadyLive::already_live(&key.session));
         }
         Ok(LocalSessionPermit {
             registry: self.clone(),
@@ -922,11 +959,14 @@ impl SessionFactory {
         fork_target: Option<&str>,
     ) -> anyhow::Result<SessionBuild> {
         let mut session = id.to_owned();
+        // The admission rejection is propagated UNWRAPPED: a typed
+        // [`SessionAlreadyLive`] must stay downcastable for the HTTP layer,
+        // so no `anyhow!`/`.context()` is put on top of it (its `Display`
+        // already carries the human message).
         let mut local_permit = if fork_target.is_some() || fork_from.is_none() {
             Some(
                 self.local_sessions
-                    .reserve(self.local_session_key(&session))
-                    .map_err(|_| anyhow!("session {session} is already live locally"))?,
+                    .reserve(self.local_session_key(&session))?,
             )
         } else {
             None
@@ -1001,10 +1041,11 @@ impl SessionFactory {
             eprintln!("e-agent: forked session: {new_id}");
             session = new_id;
             if local_permit.is_none() {
+                // Fork target reservation: same typed conflict as above,
+                // propagated unwrapped for the same reason.
                 local_permit = Some(
                     self.local_sessions
-                        .reserve(self.local_session_key(&session))
-                        .map_err(|_| anyhow!("session {session} is already live locally"))?,
+                        .reserve(self.local_session_key(&session))?,
                 );
             }
         }
@@ -1060,6 +1101,12 @@ impl SessionFactory {
         register_run_rust(&mut tools, &tools_workspace, self.code_mode, self.read_only, self.rust_sandbox.clone());
         // Only the root/main session can pause for Web human input.
         add_root_user_input_tool(&mut tools);
+        // Main-agent only: the session-link verbs. A link is what the
+        // PR/issue watcher turns into a model turn, so a subagent — which is
+        // built from the common builtins — gets neither the verbs nor the
+        // watcher (see `with_ref_watch` below). Read-only main sessions keep
+        // only the read verb.
+        add_root_ref_tools(&mut tools, self.read_only);
         // Main-agent only: `generate_image` (direct Codex image HTTP).
         // Read-only sessions skip it (it creates files), and so does a
         // workspace rooted at or below the canonical global skills
@@ -1271,9 +1318,14 @@ impl SessionFactory {
         .await?;
         // The root/main session is the only one with a user-facing
         // `WaitingInput` frontend (Web/TUI), so it is the only session
-        // allowed to suspend on `request_user_input` for an answer.
+        // allowed to suspend on `request_user_input` for an answer. It is also
+        // the only session that watches its linked PRs: the watcher can start
+        // an automatic turn, and a subagent has exactly one task to finish.
+        // Both opt-ins are installed HERE, so `delegate`/`btw`/`fork` build
+        // their runners without them and have nothing to switch off.
         let runner = runner
             .with_background_tasks(background.clone())
+            .with_ref_watch()
             .with_user_input_allowed();
         Ok(SessionBuild {
             runner,
@@ -4927,5 +4979,62 @@ mod generate_image_registration_tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod admission_conflict_tests {
+    use super::*;
+
+    /// A non-HTTP caller (the CLI/TUI/REPL `factory.build(..)?` path in
+    /// `main.rs`) still gets a readable message: the typed conflict renders
+    /// through `Display` exactly like the old `anyhow!` text, while `anyhow`
+    /// keeps it downcastable for the HTTP layer. Both properties are load
+    /// bearing, so both are asserted here.
+    #[tokio::test]
+    async fn a_second_build_reads_as_a_plain_conflict_message() {
+        let temp = tempfile::tempdir().unwrap();
+        let factory = SessionFactory::test_factory(temp.path().to_path_buf());
+        let live = factory
+            .build(
+                "dup",
+                None,
+                None,
+                IdlePolicy::WaitForInput,
+                UnfinishedPolicy::Consume,
+            )
+            .await
+            .expect("the first build owns the reservation");
+        let error = match factory
+            .build(
+                "dup",
+                None,
+                None,
+                IdlePolicy::WaitForInput,
+                UnfinishedPolicy::Consume,
+            )
+            .await
+        {
+            Ok(_) => panic!("the id is already live in this process"),
+            Err(error) => error,
+        };
+        // Unchanged human wording — the log line / TUI failure text.
+        assert_eq!(format!("{error:#}"), "session dup is already live locally");
+        assert!(
+            error.downcast_ref::<SessionAlreadyLive>().is_some(),
+            "the conflict survives `anyhow` as a type: {error:#}"
+        );
+        drop(live);
+        // The permit is released with the build, so the id frees up again.
+        factory
+            .build(
+                "dup",
+                None,
+                None,
+                IdlePolicy::WaitForInput,
+                UnfinishedPolicy::Consume,
+            )
+            .await
+            .expect("the released id can be built again");
     }
 }

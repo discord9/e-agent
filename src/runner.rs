@@ -2,9 +2,9 @@
 
 use crate::{
     agent::{
-        Agent, AgentEvent, BACKGROUND_REMINDER, CompactionOutput, GoalStatus, ImagePart, Message,
-        Model, POLL_GUARD_TERMINATION_NOTICE, RoundOutput, SessionEntry, ToolCall, ToolOutput,
-        ToolSpec, is_poll_guard_terminate, tool_error_content,
+        Agent, AgentEvent, BACKGROUND_REMINDER, CancellationSource, CompactionOutput, GoalStatus,
+        ImagePart, Message, Model, POLL_GUARD_TERMINATION_NOTICE, RoundOutput, SessionEntry,
+        ToolCall, ToolOutput, ToolSpec, is_poll_guard_terminate, tool_error_content,
     },
     model::{ImageRejection, image_rejection},
     session_store::{LocatedKey, SessionStore},
@@ -43,6 +43,15 @@ pub struct UserQuestion {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<UserOption>,
+    /// Whether `options` are suggestions the human may answer past in their own
+    /// words. Decided by the question's PRODUCER, never inferred from the shape
+    /// of `options`: `request_user_input` accepts free text (options are hints),
+    /// while an ACP permission question rejects anything but an offered id
+    /// because a non-option answer is a protocol error there. `false` is the
+    /// strict, options-only question and serializes exactly as before (no
+    /// `free_text` key at all).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub free_text: bool,
 }
 
 /// One question waiting for a human.
@@ -173,42 +182,55 @@ struct ResolvedAnswer {
 ///
 /// * A free-text question (no options) accepts any non-empty answer and keeps
 ///   its trimmed text: there is no identity to protect, only layout to drop.
-/// * A question with options accepts exactly one of those option ids and
-///   yields the model-facing `Selected option: {id} ({label})`, so the model
-///   never has to remember the id → label mapping. The id is compared byte for
-///   byte — no trimming, case folding, or other normalisation: an id is an
-///   identity the asking tool sends back verbatim, so `" x "` and `"x"` are two
-///   different options and a trimmed match would answer the wrong one.
+/// * A question with options accepts one of those option ids and yields the
+///   model-facing `Selected option: {id} ({label})`, so the model never has to
+///   remember the id → label mapping. The id is compared byte for byte — no
+///   trimming, case folding, or other normalisation: an id is an identity the
+///   asking tool sends back verbatim, so `" x "` and `"x"` are two different
+///   options and a trimmed match would answer the wrong one.
+/// * Only a `free_text` question accepts a non-option answer past its options:
+///   its `options` are suggestions, so any other non-empty text is a text answer
+///   (`option: None`). Without the flag the list is exhaustive and the
+///   submission is rejected — an ACP permission question must never have an
+///   approval invented out of arbitrary text.
 fn resolve_answer(question: &UserQuestion, submitted: &str) -> Result<ResolvedAnswer, String> {
-    if question.options.is_empty() {
-        let answer = submitted.trim();
-        if answer.is_empty() {
-            return Err("answer must not be empty".into());
-        }
-        return Ok(ResolvedAnswer {
-            value: answer.to_owned(),
-            option: None,
-        });
-    }
-    let Some(option) = question
+    // An exact option id wins whatever the question allows: it is an identity
+    // the asking tool sent verbatim, so `free_text` only widens what a question
+    // accepts — it never turns a listed id into prose.
+    if let Some(option) = question
         .options
         .iter()
         .find(|option| option.id == submitted)
-    else {
-        let allowed: Vec<&str> = question
-            .options
-            .iter()
-            .map(|option| option.id.as_str())
-            .collect();
-        return Err(format!(
-            "answer {submitted:?} is not an option of this question; allowed ids: {}",
-            allowed.join(", ")
-        ));
-    };
-    Ok(ResolvedAnswer {
-        value: format!("Selected option: {} ({})", option.id, option.label),
-        option: Some(option.id.clone()),
-    })
+    {
+        return Ok(ResolvedAnswer {
+            value: format!("Selected option: {} ({})", option.id, option.label),
+            option: Some(option.id.clone()),
+        });
+    }
+    // Not a listed id: a free-text question (no options at all, or `free_text`
+    // ones offered as suggestions) keeps its trimmed text — there is no
+    // identity to protect, only layout to drop.
+    if question.options.is_empty() || question.free_text {
+        let answer = submitted.trim();
+        if !answer.is_empty() {
+            return Ok(ResolvedAnswer {
+                value: answer.to_owned(),
+                option: None,
+            });
+        }
+        if question.options.is_empty() {
+            return Err("answer must not be empty".into());
+        }
+    }
+    let allowed: Vec<&str> = question
+        .options
+        .iter()
+        .map(|option| option.id.as_str())
+        .collect();
+    Err(format!(
+        "answer {submitted:?} is not an option of this question; allowed ids: {}",
+        allowed.join(", ")
+    ))
 }
 
 const EVENT_CAPACITY: usize = 256;
@@ -572,6 +594,13 @@ pub enum SessionCommand {
     AgentMessage {
         source: String,
         body: String,
+    },
+    /// "Check now" for this session's PR/issue watcher. It rides the ordinary
+    /// steering channel; the runner forwards it to the watcher it owns and the
+    /// watcher answers with what the wake did. Dropping `reply` unanswered is
+    /// the answer "this session has no watcher to wake".
+    WatchRefs {
+        reply: crate::ref_watch::WakeReply,
     },
     /// A tool asking the human mid-call (`SessionHandle::ask_user`). The
     /// runner surfaces `request` as this session's blocking question and
@@ -1211,6 +1240,30 @@ impl SessionHandle {
             shared.commands_open = false;
         }
     }
+    /// Wake this session's PR/issue watcher for one ORDINARY poll ("check
+    /// now"). The request rides the existing steering command channel; the
+    /// runner forwards it to the watcher it owns and the watcher answers what
+    /// the wake did (`None` = no watcher to wake). A closed channel is the
+    /// same "no longer live" failure every other steering call reports.
+    pub fn watch_refs_now(
+        &self,
+    ) -> Result<oneshot::Receiver<Option<crate::ref_watch::Wake>>, String> {
+        let mut shared = self.shared.lock().unwrap();
+        if !shared.commands_open || self.commands.is_closed() {
+            return Err("target session is no longer live".into());
+        }
+        let (reply, answer) = oneshot::channel();
+        if self
+            .commands
+            .send(SessionCommand::WatchRefs { reply })
+            .is_err()
+        {
+            shared.commands_open = false;
+            return Err("target session is no longer live".to_owned());
+        }
+        Ok(answer)
+    }
+
     /// Queue a human goal mutation (create / pause / resume / clear). The
     /// runner applies it at the next safe point and persists a
     /// `GoalUpdated` entry; failures surface as `AgentEvent::Error`.
@@ -1516,8 +1569,25 @@ pub struct SessionRunner {
     agent: Agent,
     store: SessionStore,
     root: PathBuf,
+    /// The directory Git is read from for session links. It defaults to
+    /// `root` (a main session stores and works in the same workspace), but a
+    /// delegate's transcript/rows live under the parent's persistence root
+    /// while it works in its own workspace — and only THAT workspace's
+    /// `origin` may be resolved for a bare PR/issue number.
+    link_workspace: PathBuf,
     session: String,
     shared: Arc<Mutex<Shared>>,
+    /// The PR watcher's background-registry id. It is aborted when this
+    /// runner goes away, so the watcher never outlives its session.
+    ref_watch: Option<u64>,
+    /// The "check now" signal for that watcher. It is the ONLY handle a
+    /// session has on its watcher (the command channel carries the request),
+    /// so a session without a watcher has nothing to wake.
+    ref_watch_wake: Option<mpsc::UnboundedSender<crate::ref_watch::WakeReply>>,
+    #[cfg(test)]
+    ref_watch_interval: Option<std::time::Duration>,
+    #[cfg(test)]
+    ref_watch_program: Option<String>,
     background: Option<crate::tools::BackgroundTasks>,
     projected_background: Option<Vec<crate::session_store::ProjectedBackgroundTask>>,
     bootstrap_projection_pending: bool,
@@ -1561,6 +1631,12 @@ pub struct SessionRunner {
 impl Drop for SessionRunner {
     fn drop(&mut self) {
         self.shared.lock().unwrap().commands_open = false;
+        // The PR watcher is a registry task, and the registry outlives one
+        // session (it is shared by the whole process). Its lifecycle is tied
+        // here: whatever ends the runner also ends the watcher.
+        if let (Some(background), Some(id)) = (self.background.as_ref(), self.ref_watch.take()) {
+            background.cancel_with_source(id, CancellationSource::System);
+        }
     }
 }
 
@@ -1630,6 +1706,14 @@ fn respond_web_attach_locked(shared: &Shared, reply: oneshot::Sender<WebAttach>)
 }
 
 impl SessionRunner {
+    /// Bind the workspace Git is read from for session links (see
+    /// [`Self::link_workspace`]). Only a delegate — whose persistence root is
+    /// not where it works — needs to call this.
+    pub(crate) fn with_link_workspace(mut self, workspace: PathBuf) -> Self {
+        self.link_workspace = workspace;
+        self
+    }
+
     pub(crate) fn with_background_tasks(
         mut self,
         background: crate::tools::BackgroundTasks,
@@ -1647,6 +1731,35 @@ impl SessionRunner {
     /// waiting for an answer nobody can give.
     pub(crate) fn with_user_input_allowed(self) -> Self {
         self.shared.lock().unwrap().user_input_allowed = true;
+        self
+    }
+
+    /// Test-only cadence/executable seams for the PR watcher: production
+    /// uses five minutes and `gh`.
+    #[cfg(test)]
+    pub(crate) fn with_ref_watch_interval(mut self, interval: std::time::Duration) -> Self {
+        self.ref_watch_interval = Some(interval);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ref_watch_program(mut self, program: String) -> Self {
+        self.ref_watch_program = Some(program);
+        self
+    }
+
+    /// Start the PR/issue watcher for this session. Only the root/main
+    /// session construction calls it, next to the link tools it pairs with:
+    /// a watcher turns an observed change on a linked PR into an automatic
+    /// model turn, which is the main session's job. Delegate, btw and fork
+    /// runners are built by `delegate` and never call this, so a child is
+    /// structurally incapable of subscribing — there is no role check to
+    /// repeat, and no default to turn off.
+    ///
+    /// It starts HERE rather than in [`Self::start`] so the opt-in lives in
+    /// one place: `start` knows nothing about links.
+    pub(crate) fn with_ref_watch(mut self) -> Self {
+        self.start_ref_watch();
         self
     }
 
@@ -1806,9 +1919,16 @@ impl SessionRunner {
             Self {
                 agent,
                 store,
+                link_workspace: root.clone(),
                 root,
                 session,
                 shared,
+                ref_watch: None,
+                ref_watch_wake: None,
+                #[cfg(test)]
+                ref_watch_interval: None,
+                #[cfg(test)]
+                ref_watch_program: None,
                 background: None,
                 projected_background: None,
                 bootstrap_projection_pending: true,
@@ -1897,6 +2017,49 @@ impl SessionRunner {
             }
         }
         Ok(())
+    }
+
+    /// Tie one PR/issue watcher to this live runner. It is a normal
+    /// background-registry task with no completion event of its own: every
+    /// change it observes becomes one `AgentEvent::Notice` on this session's
+    /// existing background channel. Called from [`Self::with_ref_watch`] only
+    /// — never from a constructor, and never from `start`.
+    fn start_ref_watch(&mut self) {
+        let Some(background) = self.background.clone() else {
+            return;
+        };
+        if !self.store.supports_session_refs() {
+            return;
+        }
+        #[cfg(test)]
+        let interval = self
+            .ref_watch_interval
+            .unwrap_or(crate::ref_watch::POLL_INTERVAL);
+        #[cfg(not(test))]
+        let interval = crate::ref_watch::POLL_INTERVAL;
+        #[cfg(test)]
+        let program = self
+            .ref_watch_program
+            .clone()
+            .unwrap_or_else(|| "gh".to_owned());
+        #[cfg(not(test))]
+        let program = "gh".to_owned();
+        let sender = self.agent.background_sender();
+        match crate::ref_watch::spawn(
+            &background,
+            self.store.clone(),
+            self.root.clone(),
+            self.session.clone(),
+            interval,
+            program,
+            move |text| sender.send(AgentEvent::Notice(text)).is_ok(),
+        ) {
+            Ok((id, wake)) => {
+                self.ref_watch = Some(id);
+                self.ref_watch_wake = Some(wake);
+            }
+            Err(error) => tracing::warn!("cannot start PR watcher: {error}"),
+        }
     }
 
     pub fn start(mut self, initial_prompt: Option<String>) -> SessionTask {
@@ -2846,6 +3009,17 @@ impl SessionRunner {
             }
             SessionCommand::WebAttach(reply) => {
                 self.pending_web_attaches.push(reply);
+                Steering::None
+            }
+            SessionCommand::WatchRefs { reply } => {
+                // The watcher is a task this runner owns, so the wake is
+                // forwarded straight to it — no second command channel, no
+                // scheduler. Dropping `reply` (no watcher, or a watcher
+                // already gone) IS the answer; the caller sees a closed
+                // reply, never a silent success.
+                if let Some(wake) = self.ref_watch_wake.as_ref() {
+                    let _ = wake.send(reply);
+                }
                 Steering::None
             }
             SessionCommand::AskUser { .. } => {
@@ -4298,33 +4472,63 @@ impl SessionRunner {
                         continue;
                     }
                     self.prepare_web_attach();
-                    let waited = if call.name == "history" || call.name == "read_output" {
+                    let waited = if matches!(
+                        call.name.as_str(),
+                        "history" | "read_output" | "link_ref" | "unlink_ref" | "list_refs"
+                    ) {
                         #[cfg(test)]
                         if let Some(hook) = self.before_read_only_tool.take() {
                             hook();
                         }
-                        // These runner-bound, read-only tools still use the
-                        // normal operation wait so attach/cancel remain live.
+                        // These runner-bound tools still use the normal
+                        // operation wait so attach/cancel remain live.
                         // Own the binding in the future to avoid borrowing the
                         // runner while its command receiver is mutably borrowed.
                         let store = self.store.clone();
                         let root = self.root.clone();
+                        let link_workspace = self.link_workspace.clone();
                         let session = self.session.clone();
+                        // These tools are intercepted BY NAME, so the name
+                        // alone would let a provider dispatch one this session
+                        // never registered — a read-only session has no
+                        // `link_ref` schema, but a call naming it must not
+                        // mutate anything either. The registry is the same
+                        // authority `execute_on` uses for every other tool.
+                        let registered = self.agent.tool_names();
                         let call = &call;
                         let mut operation = Box::pin(async move {
+                            if !registered.iter().any(|name| name == &call.name) {
+                                return Err(format!("unknown tool: {}", call.name));
+                            }
                             let arguments: serde_json::Value =
                                 serde_json::from_str(&call.arguments)
                                     .map_err(|error| format!("invalid JSON arguments: {error}"))?;
-                            let text = if call.name == "history" {
-                                crate::tools::history::execute(&store, &root, &session, &arguments)
+                            let text = match call.name.as_str() {
+                                "history" => {
+                                    crate::tools::history::execute(
+                                        &store, &root, &session, &arguments,
+                                    )
                                     .await?
-                            } else {
-                                let (reference, offset, limit) =
-                                    crate::tools::output::parse_arguments(&arguments)?;
-                                crate::tools::output::execute(
-                                    &store, &root, &session, &reference, offset, limit,
-                                )
-                                .await?
+                                }
+                                "link_ref" | "unlink_ref" | "list_refs" => {
+                                    crate::tools::link_ref::execute(
+                                        &call.name,
+                                        &store,
+                                        &root,
+                                        Some(&link_workspace),
+                                        &session,
+                                        &arguments,
+                                    )
+                                    .await?
+                                }
+                                _ => {
+                                    let (reference, offset, limit) =
+                                        crate::tools::output::parse_arguments(&arguments)?;
+                                    crate::tools::output::execute(
+                                        &store, &root, &session, &reference, offset, limit,
+                                    )
+                                    .await?
+                                }
                             };
                             Ok::<ToolOutput, String>(ToolOutput::text(text))
                         });
