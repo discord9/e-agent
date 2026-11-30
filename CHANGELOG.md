@@ -8,6 +8,20 @@ does not yet follow semantic versioning strictly.
 
 ### Added
 
+- **Unresolved review comments are watched — and re-stated every 30 minutes** —
+  the PR watcher now reads `reviewThreads` through the GraphQL request it
+  already makes for the review decision (no extra request, no new scheduler,
+  no persisted state). A change in the count — `0 → 3`, `3 → 5`, `3 → 0`, or an
+  unknown count becoming a known one — is one notice
+  (`PR owner/repo#27 有 3 条未解决评论`, `PR owner/repo#27 未解决评论已清零`);
+  while the count stays above zero the link says it again every thirty
+  minutes, each link on its own clock, so nobody has to nag about it by hand. `👁` answers with the current count
+  instead of waiting out that period, but never states the same count twice, so
+  pressing it cannot repeat itself. A count past the first page prints as `3+`,
+  and one that cannot be read stays `None` — never `0`, so a failed read cannot
+  report a pull request as clean. A link added while its threads were already
+  open baselines them from the add-time status observation, so the add itself
+  is not reported as `0 → N`.
 - **"Check now" for session links (`👁`)** — the web UI's link header gains a
   third icon cell right after `↻`: it wakes the session's PR/issue **watcher**
   (`POST /api/sessions/{id}/refs/watch`, through the existing steering command

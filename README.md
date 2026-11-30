@@ -467,8 +467,9 @@ commit statuses, reviews), while comment lists are bounded by
 `issues/{n}/comments?since=` / review-comment watermarks. An unchanged poll
 therefore sends only conditional reads for those REST resources — plus ONE
 unconditional request per pull request, the GraphQL read of GitHub's aggregate
-`reviewDecision`, which is not exposed by any REST resource and carries no
-validator to revalidate with. It produces nothing to report: a `304` on a
+`reviewDecision` and of the first page of its `reviewThreads` (neither is
+exposed by a REST resource, neither answer carries a validator, and one
+document answers both). It produces nothing to report: a `304` on a
 resource and an unchanged answer to that one request are both "no change", and
 a change reads the nested resources it needs. A `403`/`429` pauses the whole
 watcher until `X-RateLimit-Reset`.
@@ -476,9 +477,10 @@ watcher until `X-RateLimit-Reset`.
 Five minutes is the default cadence, not a rule: a frontend "check now" (`👁`)
 waking the session — one `POST /api/sessions/{id}/refs/watch` — makes the SAME
 loop run its ordinary tick immediately (same staging, baselines, notice rules
-and cursors), through the session's existing command channel. It is never a way
-around a rate limit: while a `403`/`429` window is in force the wake issues no
-request and reports the reset instead.
+and cursors; only the unresolved-comment reminder's own thirty-minute period is
+skipped, because the human asked), through the session's existing command
+channel. It is never a way around a rate limit: while a `403`/`429` window is in
+force the wake issues no request and reports the reset instead.
 
 Only transitions become a turn: checks going from all-passing (or pending) to
 failing, a review decision becoming changes-requested or approved, a merge, a
@@ -490,6 +492,24 @@ never reports the past. Adding a link while the session is live uses the same
 add-time status observation as that baseline: the immediate add fetch is
 silent, the add itself never produces a turn, and the first transition after
 the add does.
+
+The unresolved review-thread count is the ONE thing that is also repeated,
+because it is a number that can sit still for days: a change — `0 → N`, `N → M`,
+`N → 0` — is one notice, and while the count stays above zero the link states it
+again every thirty minutes, each link on its own clock, so the human is not
+their own reminder. Two shapes say it:
+
+```text
+PR owner/repo#27 有 3 条未解决评论
+PR owner/repo#27 未解决评论已清零
+```
+
+A count that ran past the first page of `reviewThreads` is a floor and prints
+`3+` (it is read once per poll, never paged: the notice does not cost a second
+request). A count that could not be read is never stated at all — "not read" is
+not `0`, so a failing read cannot report a pull request as clean. `👁` answers
+with the current count instead of waiting out that half hour, but never states
+the same count twice, so pressing it cannot repeat itself.
 
 The message is delivered through the existing durable `Notice` projection, so
 the transcript renders a dim notice rather than a user bubble, while the model

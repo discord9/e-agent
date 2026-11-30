@@ -29,7 +29,7 @@ pub(crate) const CACHE_TTL: Duration = Duration::from_secs(60);
 const GH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How many review threads one page of `reviewThreads` asks for.
-const THREAD_PAGE: u32 = 100;
+pub(crate) const THREAD_PAGE: u32 = 100;
 
 /// How many thread pages ONE observation may follow. A pull request with more
 /// than `THREAD_PAGE * MAX_THREAD_PAGES` (500) review threads stops here, and
@@ -114,6 +114,10 @@ pub(crate) struct WatchBaseline {
     pub failing: Vec<String>,
     /// The normalized review decision, if one exists.
     pub review: Option<ReviewDecision>,
+    /// Unresolved review threads, when they were read. `None` is "not read,
+    /// or the read failed" — NEVER `Some(0)`, which would make a link added
+    /// with open threads report them as a `0 → 3` change five minutes later.
+    pub unresolved: Option<u32>,
 }
 
 /// One link's status: the state token the chip's dot paints, the single
@@ -418,6 +422,12 @@ async fn gh_status_with(program: &str, target: &Target) -> LinkStatus {
         let threads = unresolved_threads(program, target).await;
         status.unresolved = threads.unresolved;
         status.unresolved_capped = threads.capped;
+        // The watcher baselines the SAME observation: a link added while three
+        // threads were already open must not report them as a `0 → 3` change
+        // on its first poll.
+        if let Some(watch) = &mut status.watch {
+            watch.unresolved = threads.unresolved;
+        }
         status
     } else {
         // An issue has no review threads: nothing to read, so nothing is
@@ -685,6 +695,9 @@ fn pr_status(json: &Value) -> LinkStatus {
         },
         failing: names,
         review,
+        // The threads are a SECOND, staged read this mapping never sees: the
+        // caller that makes it fills the baseline's half in with the count.
+        unresolved: None,
     });
     status
 }
@@ -708,6 +721,8 @@ fn issue_status(json: &Value) -> LinkStatus {
         terminal: (state == CLOSED).then_some("closed"),
         failing: Vec::new(),
         review: None,
+        // An issue has no review threads: nothing to read, nothing claimed.
+        unresolved: None,
     });
     status
 }
@@ -1497,8 +1512,24 @@ pub(crate) fn status_for_test(
         terminal,
         failing,
         review: review.and_then(ReviewDecision::from_token),
+        unresolved: None,
     });
     status
+}
+
+#[cfg(test)]
+impl LinkStatus {
+    /// The same observation with a thread count, for the watcher tests that
+    /// need an add-time baseline which already saw unresolved comments. The
+    /// count is written to BOTH halves — the chip's badge and the watcher's
+    /// baseline are one observation, never two numbers.
+    pub(crate) fn with_unresolved(mut self, unresolved: u32) -> Self {
+        self.unresolved = Some(unresolved);
+        if let Some(watch) = &mut self.watch {
+            watch.unresolved = Some(unresolved);
+        }
+        self
+    }
 }
 
 #[cfg(test)]
@@ -2359,6 +2390,13 @@ mod tests {
             !status.unresolved_capped,
             "the last page said there is none more"
         );
+        // The add-time baseline carries the SAME count, so a link added with
+        // open threads has nothing to report on its first poll.
+        assert_eq!(
+            status.watch.as_ref().and_then(|watch| watch.unresolved),
+            Some(3),
+            "the watcher baselines the count the chip shows"
+        );
         // The rest of the observation is untouched by the second read.
         assert_eq!(status.state, READY);
         assert!(status.state_line.contains("review approved"));
@@ -2840,6 +2878,7 @@ mod tests {
                 terminal: Some("merged"),
                 failing: Vec::new(),
                 review: Some(ReviewDecision::Approved),
+                unresolved: None,
             }
         );
         // Without `mergedAt` the state alone still says merged.
