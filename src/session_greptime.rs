@@ -3086,6 +3086,30 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
             .collect())
     }
 
+    /// Candidate `(session, url)` links for one GitHub object number: the cheap
+    /// `LIKE` half of the search only
+    /// ([`crate::session_store::ref_url_number_suffix`]). It never decides —
+    /// [`crate::session_store::ref_url_matches_number`] does, for both backends.
+    /// `GROUP BY` (not `DISTINCT`) collapses same-url rows merge lag may leave
+    /// visible, the same way the per-session read does.
+    pub async fn session_ref_candidates(&self, number: u64) -> Result<Vec<(String, String)>> {
+        let suffix = crate::session_store::ref_url_number_suffix(number);
+        let rows = self
+            .client
+            .query(
+                "SELECT session_id, ref_url FROM session_refs \
+                 WHERE workspace_id = $1 AND ref_url LIKE $2 \
+                 GROUP BY session_id, ref_url",
+                &[&self.workspace_id, &suffix],
+            )
+            .await
+            .context("cannot search session links")?;
+        Ok(rows
+            .iter()
+            .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
+            .collect())
+    }
+
     /// Insert one link. The time index is derived from the URL, so re-adding
     /// the same URL (under any `kind`) writes the SAME row: one link survives
     /// and its `kind` attribute is the one last stated.
@@ -3637,6 +3661,120 @@ mod tests {
             sql.iter()
                 .any(|statement| statement.contains("session_refs"))
         );
+    }
+
+    /// The sidebar filter's number query, as TEXT (runs without a server): the
+    /// SQL only NARROWS candidates on the number suffix and never names
+    /// `pull`/`issues` — GreptimeDB's `LIKE` is case-sensitive while SQLite's
+    /// is not, so the answer comes from the shared
+    /// [`crate::session_store::ref_url_matches_number`] predicate instead of
+    /// from whichever engine runs it.
+    #[test]
+    fn the_number_search_sql_only_narrows_and_never_decides() {
+        let suffix = crate::session_store::ref_url_number_suffix(29);
+        assert_eq!(suffix, "%/29");
+        assert!(!suffix.ends_with('%'), "a trailing % would match 290");
+        assert!(!suffix.contains("pull") && !suffix.contains("issues"));
+
+        let source = include_str!("session_greptime.rs");
+        let query = source
+            .split("pub async fn session_ref_candidates")
+            .nth(1)
+            .and_then(|rest| rest.split("pub async fn add_session_ref").next())
+            .expect("the number query must be in this file");
+        assert!(query.contains("ref_url LIKE $2"), "{query}");
+        assert!(
+            !query.contains("pull") && !query.contains("issues"),
+            "which object a url denotes is the shared predicate's call, \
+             not this SQL's: {query}"
+        );
+        assert!(
+            !query.contains("LIKE '%29"),
+            "the number is never baked into the literal SQL: {query}"
+        );
+    }
+
+    /// Against a live database (skipped without `GREPTIME_PG`): the same rows
+    /// the SQLite store test uses must answer identically here — `29` finds
+    /// exactly the session linking `…/pull/29`, while a look-alike query
+    /// parameter, an extra path segment and `/PULL/29` (which SQLite's
+    /// case-insensitive `LIKE` would have accepted) are all "not that object".
+    /// A fresh workspace id keeps the answer independent of rows left in the
+    /// shared database.
+    #[tokio::test]
+    async fn sessions_linking_finds_only_the_exact_object_number() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let wid = derive_workspace_id(Path::new(&format!(
+            "/tmp/e-agent-test-refsearch-{}",
+            crate::session::new_id()
+        )));
+        let sid = format!("test-gt-refsearch-{}", crate::session::new_id());
+        let session =
+            std::sync::Arc::new(GreptimeSession::connect(&conn, &wid, &sid).await.unwrap());
+        let store = crate::session_store::SessionStore::Greptime {
+            session: session.clone(),
+            conn: conn.clone(),
+        };
+        let root = Path::new("/tmp");
+        let (exact, neighbour, none) = ("gt-ref-29", "gt-ref-129", "gt-ref-none");
+        let lookalikes = [
+            ("gt-ref-lookalike", "https://example.com/?next=/pull/29"),
+            (
+                "gt-ref-extra",
+                "https://github.com/acme/widget/pull/29/files",
+            ),
+            ("gt-ref-upper", "https://github.com/acme/widget/PULL/29"),
+        ];
+        session
+            .add_session_ref(exact, "pr", "https://github.com/acme/widget/pull/29")
+            .await
+            .unwrap();
+        // Both object forms of the number count, and one session is one id.
+        session
+            .add_session_ref(exact, "issue", "https://github.com/acme/widget/issues/29")
+            .await
+            .unwrap();
+        session
+            .add_session_ref(neighbour, "pr", "https://github.com/acme/widget/pull/129")
+            .await
+            .unwrap();
+        for (owner, url) in lookalikes {
+            session.add_session_ref(owner, "link", url).await.unwrap();
+        }
+
+        assert_eq!(
+            store.sessions_linking(root, 29).await.unwrap(),
+            vec![exact.to_string()],
+            ".../pull/129, ?next=/pull/29, .../pull/29/files and /PULL/29 \
+             must not answer 29"
+        );
+        assert_eq!(
+            store.sessions_linking(root, 129).await.unwrap(),
+            vec![neighbour.to_string()]
+        );
+        assert!(
+            !store
+                .sessions_linking(root, 29)
+                .await
+                .unwrap()
+                .contains(&none.to_string()),
+            "the session with no link is never a hit"
+        );
+        assert!(store.sessions_linking(root, 291).await.unwrap().is_empty());
+        for (target, url) in [
+            (exact, "https://github.com/acme/widget/pull/29"),
+            (exact, "https://github.com/acme/widget/issues/29"),
+            (neighbour, "https://github.com/acme/widget/pull/129"),
+        ] {
+            session.remove_session_ref(target, url).await.unwrap();
+        }
+        for (owner, url) in lookalikes {
+            session.remove_session_ref(owner, url).await.unwrap();
+        }
     }
 
     /// A fake `session_refs` table for tests without a server: it applies the

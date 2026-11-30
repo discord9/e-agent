@@ -3337,6 +3337,47 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
         Ok(links)
     }
 
+    /// Candidate `(session, url)` links for one GitHub object number: the cheap
+    /// `LIKE` half of the search only
+    /// ([`crate::session_store::ref_url_number_suffix`]). It never decides —
+    /// [`crate::session_store::ref_url_matches_number`] does, for both backends.
+    pub async fn session_ref_candidates(
+        &self,
+        number: u64,
+    ) -> Result<Vec<(String, String)>, String> {
+        let suffix = crate::session_store::ref_url_number_suffix(number);
+        let conn = self.conn.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT session_id, url FROM session_refs \
+                 WHERE workspace_id = ?1 AND url LIKE ?2",
+                (self.workspace_id.as_str(), suffix.as_str()),
+            )
+            .await
+            .map_err(|e| format!("cannot search session links: {e}"))?;
+        let mut candidates = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|e| format!("cannot search session links: {e}"))?
+        {
+            let session = row
+                .get_value(0)
+                .map_err(|e| format!("cannot search session links: {e}"))?
+                .as_text()
+                .cloned()
+                .unwrap_or_default();
+            let url = row
+                .get_value(1)
+                .map_err(|e| format!("cannot search session links: {e}"))?
+                .as_text()
+                .cloned()
+                .unwrap_or_default();
+            candidates.push((session, url));
+        }
+        Ok(candidates)
+    }
+
     /// Insert one link. The URL is the identity: re-adding it keeps the same
     /// row and its original `created_at_us` (hence its position) and only
     /// re-states its `kind` attribute.

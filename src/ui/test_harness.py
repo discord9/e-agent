@@ -275,7 +275,7 @@ for(const id of ["topActions","backParentBtn","connState","banner","bannerText",
   "usageInfo","messages","promptInput","sendBtn","cancelBtn","compactBtn",
   "queueBar","goalBar","waitingInputPanel","waitingInputQuestions","waitingInputStatus","waitingInputError",
   "pendingQuestionsPanel","pendingQuestionsList","promptLabel","slashMenu","jumpBottomBtn","composerMeta","sidebarBtn","sidebarOverlay","sidebar",
-  "sidebarCloseBtn","sidebarFilter","sidebarTree","tasksToggleBar","composerTasks","forkMenu",
+  "sidebarCloseBtn","sidebarFilter","sidebarFilterHint","sidebarTree","tasksToggleBar","composerTasks","forkMenu",
   "workspaceSelect","workspaceAddBtn","workspaceRemoveBtn","workspaceEditor",
   "wsNameInput","wsUrlInput","wsTokenInput","wsSaveBtn","wsCancelBtn",
   "usageDashboardBtn","usageDashboard","usageTitle","usageScopeNote","usageUpdatedAt",
@@ -1428,6 +1428,354 @@ async function main(){
             window.innerWidth = prevVW; window.innerHeight = prevVH;
           } catch (e) {
             focusedChk("one-row scroll strip assertions", false, String(e && e.stack || e));
+          }
+
+          /* ---------------------------------------------------------------
+           * 侧边栏筛选的数字并集：`29` / `#29`（空白去掉、一个可选 `#`）就问
+           * 各 workspace 自己的 /api/refs/search，`pr29`/`issue29` 这类带类型
+           * 词的写法**不**是链接号（不查、不并集）；title/id 匹配照旧，后端回
+           * 的 id 只追加。`abc` 永远不查；查询失败在筛选框下挂一行状态；
+           * 并集按 workspace 分开（同一会话 id 在两个服务器上是两个会话）；
+           * 只链接了该号的子会话保留其父节点；迟到的旧响应（含清空重打同一个
+           * 号、切 workspace 后再打）一律丢弃；清空筛选清空并集。
+           * debounce ~250ms：一次按键不查一次。
+           * ------------------------------------------------------------- */
+          try {
+            const filterNode = elsById["sidebarFilter"];
+            const treeNode = elsById["sidebarTree"];
+            const treeText = () => treeNode.textContent;
+            // 并集按 workspace 存（wsId → Set）。旧实现的单个全局 Set 也照读，
+            // 这样回归时每条断言各自红/绿，而不是整块抛异常。
+            const refsOf = (wsId) => (state.sidebar.filterRefs instanceof Map
+              ? (state.sidebar.filterRefs.get(wsId) || new Set())
+              : state.sidebar.filterRefs);
+            const wsSections = () => [...treeNode.querySelectorAll(".tree-ws-section")]
+              .filter((sec) => !sec.classList.contains("pinned"));
+            const pinnedSection = () => treeNode.querySelector(".tree-ws-section.pinned");
+            const filterSave = {
+              workspaces: state.workspaces, workspace: state.workspace, token: state.token,
+              lastList: state.lastList, lists: state.workspaceLists,
+              expanded: state.sidebar.expanded, filter: state.sidebar.filter,
+              refs: state.sidebar.filterRefs, showAll: state.sidebar.showAllWs,
+            };
+
+            const searchCalls = [];     // {ws: "wsA"|"wsB", url}
+            const answers = { wsA: [], wsB: [] };
+            let holdFor = null;         // ws id whose next search response hangs
+            const held = [];            // {ws, resolve}
+            let searchSupported = true;
+            let searchFails = false;
+            const realFetch = globalThis.fetch;
+            globalThis.fetch = (url, opts = {}) => {
+              const text = String(url);
+              if (text.includes("/api/refs/search")) {
+                const ws = text.startsWith("http://b.local") ? "wsB" : "wsA";
+                searchCalls.push({ ws, url: text });
+                if (searchFails) return resp(500, "boom", opts.signal);
+                if (!searchSupported) {
+                  return resp(200, JSON.stringify({ supported: false, sessions: [] }), opts.signal);
+                }
+                if (holdFor === ws) {
+                  holdFor = null;
+                  return new Promise((resolve) => { held.push({ ws, resolve }); });
+                }
+                return resp(200, JSON.stringify({ supported: true, sessions: answers[ws] || [] }), opts.signal);
+              }
+              return realFetch(url, opts);
+            };
+            // 触发 input 事件（真实 handler：小写化 + 重置每 workspace 的
+            // 「显示全部」+ 排防抖 + 立即重绘）。
+            const typeFilter = (text) => {
+              filterNode.value = text;
+              for (const fn of filterNode._listeners["input"] || []) fn();
+            };
+            // gjs 定时器不自动跑：手动触发那个防抖定时器，再冲刷微任务。
+            const runDebounce = async () => {
+              const id = state.sidebar.filterRefTimer;
+              const fn = id ? scheduledTimeouts[id - 1] : null;
+              if (fn) { scheduledTimeouts[id - 1] = null; fn(); }
+              await flush();
+              await flush();
+            };
+            const showWorkspaces = (wsA, listA, wsB, listB) => {
+              state.workspaces = [wsA, wsB].filter(Boolean);
+              state.workspace = state.workspaces[0];
+              state.token = "";
+              state.lastList = listA || [];
+              state.workspaceLists = {};
+              state.workspaceErrors = {};
+              if (wsB) state.workspaceLists[wsB.id] = listB || [];
+              for (const ws of state.workspaces) {
+                // 完整列表已就绪：带筛选词的渲染直接用它们，而不是在
+                // 「正在加载完整会话以搜索…」时另发一轮详情请求。
+                workspaceDetailsLoaded.add(workspaceIdentityKey(ws, workspaceToken(ws)));
+              }
+              state.sidebar.filter = "";
+              state.sidebar.filterRefs = new Map();
+              state.sidebar.showAllWs = new Set();
+              state.sidebar.expanded = new Set();
+              renderSidebarTree(true);
+            };
+
+            // ---- A) 单个 workspace：debounce / 归一化 / 失败降级 -------------
+            showWorkspaces({ id: "wsA", name: "A", url: "", token: "" }, [
+              { id: "title29", status: "Idle", title: "Bump to v29 deps", created_at: "2024-01-02T00:00:00Z", entry_count: 1, active: true },
+              { id: "linked", status: "Idle", title: "Release train", created_at: "2024-01-03T00:00:00Z", entry_count: 1, active: true },
+              { id: "other", status: "Idle", title: "Other object", created_at: "2024-01-04T00:00:00Z", entry_count: 1, active: true },
+            ]);
+            answers.wsA = ["linked"];
+            answers.wsB = [];
+
+            // 解析器只认裸数字和 `#29`（空白去掉、一个可选 `#`）：类型词
+            // pr/issue/pull 不再被剥掉，因为查询同时找 pull 和 issues。
+            focusedChk("the filter parser takes a bare number or #N only",
+              filterRefNumber("29") === "29" && filterRefNumber("#29") === "29"
+              && filterRefNumber("  29  ") === "29"
+              && filterRefNumber("pr29") === "" && filterRefNumber("issue29") === ""
+              && filterRefNumber("pull 29") === "" && filterRefNumber("abc") === "",
+              "pr29=" + JSON.stringify(filterRefNumber("pr29")));
+
+            typeFilter("29");
+            focusedChk("29 schedules one debounced lookup and fetches nothing yet",
+              searchCalls.length === 0 && !!state.sidebar.filterRefTimer,
+              "calls=" + searchCalls.length + " timer=" + String(state.sidebar.filterRefTimer));
+            focusedChk("29 keeps the title match before the lookup returns",
+              treeText().includes("title29") && !treeText().includes("linked"));
+            typeFilter("2");
+            typeFilter("29");
+            await runDebounce();
+            focusedChk("29 fires exactly one lookup for the final text",
+              searchCalls.length === 1 && searchCalls[0].url.includes("number=29"),
+              "calls=" + JSON.stringify(searchCalls.map((c) => c.url)));
+            focusedChk("29 unions the linked session with the title match",
+              treeText().includes("title29") && treeText().includes("linked")
+              && !treeText().includes("other"),
+              "tree=" + treeText().slice(0, 120));
+            focusedChk("29 stores the returned ids per workspace",
+              refsOf("wsA").has("linked") && refsOf("wsA").size === 1
+              && state.sidebar.filterRefs.size === 1);
+
+            // 另一种写法：`#29`（title 不再命中 → 只剩并集项）。
+            const beforeHash = searchCalls.length;
+            typeFilter("#29");
+            await runDebounce();
+            focusedChk("`#29` is the same lookup and unions",
+              searchCalls.length === beforeHash + 1
+              && searchCalls[searchCalls.length - 1].url.includes("number=29")
+              && treeText().includes("linked") && !treeText().includes("title29"),
+              "call=" + searchCalls[searchCalls.length - 1].url + " tree=" + treeText().slice(0, 90));
+            // 前后空白由 input handler 去掉 → 还是同一个号，title 命中也照旧。
+            const beforeSpaces = searchCalls.length;
+            typeFilter("  29  ");
+            await runDebounce();
+            focusedChk("`  29  ` is the same lookup (surrounding whitespace stripped)",
+              searchCalls.length === beforeSpaces + 1 && state.sidebar.filter === "29"
+              && searchCalls[searchCalls.length - 1].url.includes("number=29")
+              && treeText().includes("linked") && treeText().includes("title29"),
+              "filter=" + JSON.stringify(state.sidebar.filter)
+              + " call=" + searchCalls[searchCalls.length - 1].url
+              + " tree=" + treeText().slice(0, 90));
+            // 带类型词的写法不再是链接号：查询同时找 pull 和 issues，`pr29`
+            // 会假装只筛 PR → 不查、不并集（title/id 匹配照旧）。
+            for (const spelling of ["pr29", "issue29", "pull 29", "PR #29"]) {
+              const before = searchCalls.length;
+              typeFilter(spelling);
+              await runDebounce();
+              focusedChk("`" + spelling + "` is not a link number: no lookup, no union",
+                searchCalls.length === before
+                && state.sidebar.filterRefs.size === 0 && !treeText().includes("linked"),
+                "calls=" + (searchCalls.length - before) + " tree=" + treeText().slice(0, 80));
+            }
+
+            // `abc`：不查、并集清空、title/id 匹配照旧。
+            const callsBeforeAbc = searchCalls.length;
+            typeFilter("abc");
+            await runDebounce();
+            focusedChk("a non-numeric filter never calls the endpoint",
+              searchCalls.length === callsBeforeAbc
+              && !searchCalls.some((c) => c.url.includes("number=abc")),
+              "calls=" + JSON.stringify(searchCalls.slice(-2).map((c) => c.url)));
+            focusedChk("a non-numeric filter clears the ref union",
+              state.sidebar.filterRefs.size === 0 && treeText().includes("无匹配会话"),
+              "refs=" + state.sidebar.filterRefs.size + " tree=" + treeText().slice(0, 60));
+            typeFilter("release");
+            focusedChk("title/id matching still works without the union",
+              treeText().includes("linked") && !treeText().includes("title29"));
+
+            // 真的失败（HTTP/网络）：不能装成「没有命中」——筛选框下面挂一行
+            // 状态，title/id 匹配照旧，也不弹 toast。
+            searchFails = true;
+            const noticesBeforeFail = elsById["messages"].children.length;
+            typeFilter("29");
+            await runDebounce();
+            const filterHint = elsById["sidebarFilterHint"];
+            focusedChk("a failed lookup shows an inline state, not a silent empty union",
+              filterHint.hidden === false && filterHint.textContent === "链接查询失败"
+              && elsById["messages"].children.length === noticesBeforeFail,
+              "hidden=" + String(filterHint.hidden) + " text=" + JSON.stringify(filterHint.textContent));
+            focusedChk("a failed lookup keeps title/ID matches rendered",
+              treeText().includes("title29") && !treeText().includes("无匹配会话"),
+              "tree=" + treeText().slice(0, 80));
+            searchFails = false;
+            typeFilter("release");
+            focusedChk("the failure line goes away with the next filter text",
+              elsById["sidebarFilterHint"].hidden === true,
+              "hidden=" + String(elsById["sidebarFilterHint"].hidden));
+
+            // supported:false（JSONL 后端）：不弹错、不挡 title/id 匹配。
+            searchSupported = false;
+            const noticesBefore = elsById["messages"].children.length;
+            typeFilter("29");
+            await runDebounce();
+            focusedChk("supported:false is not an error: no notice, no line, no union",
+              [...state.sidebar.filterRefs.values()].every((ids) => ids.size === 0)
+              && elsById["messages"].children.length === noticesBefore
+              && elsById["sidebarFilterHint"].hidden === true,
+              "refs=" + JSON.stringify([...state.sidebar.filterRefs.values()].map((ids) => ids.size))
+              + " hidden=" + String(elsById["sidebarFilterHint"].hidden));
+            typeFilter("v29");
+            focusedChk("supported:false keeps title matching working",
+              treeText().includes("title29") && !treeText().includes("linked"));
+            searchSupported = true;
+
+            // 清空筛选：并集立刻清空（不等防抖、不再查），全部会话回来。
+            typeFilter("29");
+            await runDebounce();
+            const callsBeforeClear = searchCalls.length;
+            typeFilter("");
+            focusedChk("clearing the filter resets the ref union immediately",
+              state.sidebar.filterRefs.size === 0 && searchCalls.length === callsBeforeClear
+              && treeText().includes("title29") && treeText().includes("linked")
+              && treeText().includes("other"),
+              "refs=" + state.sidebar.filterRefs.size);
+
+            // ---- B) 两个 workspace 里同名会话：命中按 workspace 归属 --------
+            // 同一个 id `dup` 在 A、B 都存在，只有 B 的服务器说它链接了 29：
+            // A 里的 dup 绝不能因此出现，B 里的 dup 必须被自己的查询找到。
+            showWorkspaces(
+              { id: "wsA", name: "A", url: "", token: "" }, [
+                { id: "dup", status: "Idle", title: "Dup in A", created_at: "2024-01-02T00:00:00Z", entry_count: 1, active: true },
+                { id: "title29", status: "Idle", title: "Bump to v29 deps", created_at: "2024-01-03T00:00:00Z", entry_count: 1, active: true },
+              ],
+              { id: "wsB", name: "B", url: "http://b.local", token: "" }, [
+                { id: "dup", status: "Idle", title: "Dup in B", created_at: "2024-02-02T00:00:00Z", entry_count: 1, active: true },
+              ]);
+            answers.wsA = [];
+            answers.wsB = ["dup"];
+            typeFilter("29");
+            await runDebounce();
+            const twoWs = wsSections();
+            focusedChk("every workspace the sidebar shows is queried",
+              searchCalls.slice(-2).some((c) => c.ws === "wsA")
+              && searchCalls.slice(-2).some((c) => c.ws === "wsB")
+              && searchCalls.slice(-1)[0].url.startsWith("http://b.local"),
+              "calls=" + JSON.stringify(searchCalls.slice(-2).map((c) => c.url)));
+            focusedChk("a hit in a non-active workspace is found by its own query",
+              refsOf("wsB").has("dup") && !refsOf("wsA").has("dup"),
+              "A=" + [...refsOf("wsA")].join("|") + " B=" + [...refsOf("wsB")].join("|"));
+            focusedChk("a same-named session in another workspace does not match",
+              twoWs.length === 2
+              && !twoWs[0].textContent.includes("dup")        // A：同名但不是它链接的
+              && twoWs[0].textContent.includes("title29")
+              && twoWs[1].textContent.includes("dup"),        // B：真正的命中
+              "A=" + twoWs[0].textContent.slice(0, 70) + " B=" + (twoWs[1] || {}).textContent);
+
+            // ---- C) 只链接了该号的子会话：父节点必须留下来 -------------------
+            showWorkspaces({ id: "wsA", name: "A", url: "", token: "" }, [
+              { id: "parentp", status: "Idle", title: "Long refactor", created_at: "2024-01-02T00:00:00Z", entry_count: 1, active: true },
+              { id: "kidc", parent_session_id: "parentp", title: "Child work", status: "Idle", entry_count: 1, active: true },
+            ]);
+            answers.wsA = ["kidc"];
+            answers.wsB = [];
+            typeFilter("29");
+            await runDebounce();
+            focusedChk("a parent whose attached child is a ref hit is retained",
+              treeText().includes("parentp") && treeText().includes("kidc")
+              && !treeText().includes("无匹配会话"),
+              "tree=" + treeText().slice(0, 120));
+            // 置顶路径同一规则：父节点被筛掉就没有地方渲染这个子会话。
+            state.lastList = [
+              { id: "parentp", status: "Idle", title: "Long refactor", created_at: "2024-01-02T00:00:00Z", entry_count: 1, active: true, pinned: true },
+              { id: "kidc", parent_session_id: "parentp", title: "Child work", status: "Idle", entry_count: 1, active: true },
+            ];
+            typeFilter("29");
+            await runDebounce();
+            const pinnedSec = pinnedSection();
+            focusedChk("a pinned parent whose attached child is a ref hit is retained",
+              !!pinnedSec && pinnedSec.textContent.includes("parentp")
+              && pinnedSec.textContent.includes("kidc"),
+              "pinned=" + (pinnedSec ? pinnedSec.textContent.slice(0, 90) : "<none>"));
+
+            // ---- D) 同一个筛选词的两份响应倒序到达：新的那份留下 -------------
+            showWorkspaces({ id: "wsA", name: "A", url: "", token: "" }, [
+              { id: "linked", status: "Idle", title: "Release train", created_at: "2024-01-03T00:00:00Z", entry_count: 1, active: true },
+            ]);
+            answers.wsA = ["linked"];
+            answers.wsB = [];
+            typeFilter("29");
+            holdFor = "wsA";
+            await runDebounce();                     // 第一轮：wsA 挂起
+            const heldFirst = held[held.length - 1];
+            typeFilter("");                          // 清空（代次 +1）
+            typeFilter("29");                        // 重打同一个词（代次再 +1）
+            await runDebounce();                     // 第二轮：立刻落地
+            focusedChk("the newer same-text response lands first",
+              heldFirst !== undefined && refsOf("wsA").has("linked")
+              && !refsOf("wsA").has("stale"), "A=" + [...refsOf("wsA")].join("|"));
+            heldFirst.resolve({ ok: true, status: 200,
+              json: async () => ({ supported: true, sessions: ["stale"] }),
+              text: async () => "" });
+            await flush();
+            await flush();
+            focusedChk("a late response for the same filter text is discarded",
+              !refsOf("wsA").has("stale") && refsOf("wsA").has("linked")
+              && !treeText().includes("stale"),
+              "A=" + [...refsOf("wsA")].join("|"));
+
+            // ---- E) 切 workspace 作废在途响应（筛选词之后又变回一样的文本） --
+            showWorkspaces(
+              { id: "wsA", name: "A", url: "", token: "" }, [
+                { id: "linked", status: "Idle", title: "Release train", created_at: "2024-01-03T00:00:00Z", entry_count: 1, active: true },
+              ],
+              { id: "wsB", name: "B", url: "http://b.local", token: "" }, [
+                { id: "bonly", status: "Idle", title: "B only", created_at: "2024-02-03T00:00:00Z", entry_count: 1, active: true },
+              ]);
+            answers.wsA = [];
+            answers.wsB = [];
+            typeFilter("29");
+            holdFor = "wsA";
+            await runDebounce();                     // 在途，wsA 挂起
+            const heldBeforeSwitch = held[held.length - 1];
+            const genBeforeSwitch = state.sidebar.filterRefGen;
+            await switchWorkspace("wsB");            // 真实切换：代次 +1
+            await flush();
+            typeFilter("29");                        // 切过去后再打一模一样的词
+            await runDebounce();
+            heldBeforeSwitch.resolve({ ok: true, status: 200,
+              json: async () => ({ supported: true, sessions: ["stale"] }),
+              text: async () => "" });
+            await flush();
+            await flush();
+            focusedChk("a workspace switch invalidates pending responses",
+              heldBeforeSwitch !== undefined
+              && state.sidebar.filterRefGen > genBeforeSwitch
+              && ![...state.sidebar.filterRefs.values()].some((ids) => ids.has("stale"))
+              && !treeText().includes("stale"),
+              "gen=" + genBeforeSwitch + "→" + state.sidebar.filterRefGen
+              + " refs=" + JSON.stringify([...state.sidebar.filterRefs.values()].map((ids) => [...ids])));
+
+            globalThis.fetch = realFetch;
+            state.workspaces = filterSave.workspaces;
+            state.workspace = filterSave.workspace;
+            state.token = filterSave.token;
+            state.lastList = filterSave.lastList;
+            state.workspaceLists = filterSave.lists;
+            state.sidebar.expanded = filterSave.expanded;
+            state.sidebar.filter = filterSave.filter;
+            state.sidebar.filterRefs = filterSave.refs;
+            state.sidebar.showAllWs = filterSave.showAll;
+          } catch (e) {
+            focusedChk("sidebar filter ref lookup assertions", false, String(e && e.stack || e));
           }
           console.log(focusedFail===0 ? "ALL PASS" : focusedFail+" FAILURES");
           imports.system.exit(0);

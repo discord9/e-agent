@@ -31,6 +31,7 @@
 //! | DELETE | `/api/sessions/{id}/refs`         | remove one PR/issue link          |
 //! | GET    | `/api/sessions/{id}/refs/status`  | chip states + detail lines, `gh`-backed, 60 s cache |
 //! | POST   | `/api/sessions/{id}/refs/watch`   | "check now": wake the PR watcher for one ordinary poll |
+//! | GET    | `/api/refs/search`                | sessions of this workspace linking PR/issue `number` (sidebar filter) |
 //! | DELETE | `/api/sessions/{id}`              | cancel + remove from the registry  |
 //! | GET    | `/api/tasks`                        | running background tasks, all sessions |
 //! | DELETE | `/api/sessions/{id}/tasks/{task_id}` | cancel one background task          |
@@ -299,6 +300,7 @@ fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/sessions/{id}/refs/status", get(session_link_statuses))
         .route("/api/sessions/{id}/refs/watch", post(wake_session_refs))
+        .route("/api/refs/search", get(refs_search))
         .route("/api/sessions/{id}/pin", put(session_pin))
         .route("/api/sessions/{id}/archive", put(session_archive))
         .route("/api/sessions/{id}", delete(delete_session))
@@ -2169,6 +2171,71 @@ async fn session_links(
     Ok(Json(SessionLinksView {
         supported: true,
         refs: ref_chips(workspace.as_deref(), refs).await,
+    }))
+}
+
+/// One workspace's answer: the ids of the sessions whose stored link is that
+/// GitHub object. `supported: false` is the JSONL answer — never an empty list
+/// pretending the query ran.
+#[derive(Serialize)]
+struct RefSearchView {
+    supported: bool,
+    sessions: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RefSearchQuery {
+    #[serde(default)]
+    number: Option<String>,
+}
+
+/// `GET /api/refs/search?number=29` — which sessions of THIS workspace link
+/// pull request or issue 29. Read-only: it is the sidebar filter's number
+/// union, so it never writes, migrates or polls.
+///
+/// The number is validated here rather than by the extractor's type: a junk
+/// value must be a 400 with a reason, and `0` is not a GitHub object.
+async fn refs_search(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<RefSearchQuery>,
+) -> Result<Json<RefSearchView>, (StatusCode, String)> {
+    let raw = query
+        .number
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .ok_or_else(|| {
+            error(
+                StatusCode::BAD_REQUEST,
+                "`number` is required, e.g. /api/refs/search?number=29".to_owned(),
+            )
+        })?;
+    let number = raw
+        .parse::<u64>()
+        .ok()
+        .filter(|number| *number > 0)
+        .ok_or_else(|| {
+            error(
+                StatusCode::BAD_REQUEST,
+                format!("`number` must be a positive integer, not {raw:?}"),
+            )
+        })?;
+    let store = meta_store(&state)
+        .await
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    if !store.supports_session_refs() {
+        return Ok(Json(RefSearchView {
+            supported: false,
+            sessions: Vec::new(),
+        }));
+    }
+    let sessions = store
+        .sessions_linking(state.factory.root(), number)
+        .await
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    Ok(Json(RefSearchView {
+        supported: true,
+        sessions,
     }))
 }
 
@@ -7433,6 +7500,120 @@ model = "deepseek-chat"
             "this backend does not support session links",
             "a JSONL number POST must not probe git first"
         );
+    }
+
+    /// `GET /api/refs/search?number=29` — the sidebar filter's number union:
+    /// 200 with exactly the sessions whose stored link IS that object (not
+    /// `#129`), and 400 for junk or `0` instead of treating it as 0.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn refs_search_returns_the_sessions_linking_that_object() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        let root = state.factory.root().to_path_buf();
+        store
+            .add_ref(
+                &root,
+                "links-29",
+                "pr",
+                "https://github.com/acme/widget/pull/29",
+            )
+            .await
+            .expect("link #29");
+        store
+            .add_ref(
+                &root,
+                "links-129",
+                "pr",
+                "https://github.com/acme/widget/pull/129",
+            )
+            .await
+            .expect("link #129");
+        let app = router(state);
+        let get = |path: &'static str| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .method("GET")
+                        .header(header::AUTHORIZATION, "Bearer sekrit")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let response = get("/api/refs/search?number=29").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(view["supported"], true);
+        assert_eq!(
+            view["sessions"],
+            serde_json::json!(["links-29"]),
+            "…/pull/129 is a different object"
+        );
+
+        for path in [
+            "/api/refs/search?number=abc",
+            "/api/refs/search?number=0",
+            "/api/refs/search?number=",
+            "/api/refs/search",
+        ] {
+            let response = get(path).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{path} must be a 400, never a silent 0"
+            );
+        }
+    }
+
+    /// On JSONL the search answers `supported: false` — the same answer every
+    /// other ref read gives, never an empty list pretending the query ran.
+    #[tokio::test]
+    async fn refs_search_on_jsonl_reports_unsupported() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let factory =
+            crate::session_factory::SessionFactory::test_factory(temp.path().to_path_buf());
+        let state = Arc::new(AppState {
+            factory,
+            registry: Arc::new(SessionRegistry::default()),
+            token: "sekrit".to_owned(),
+            meta_store: SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            shutdown: watch::channel(()).0,
+        });
+        let app = router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/refs/search?number=29")
+                    .method("GET")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(view["supported"], false);
+        assert_eq!(view["sessions"], serde_json::json!([]));
     }
 
     /// A link is a row keyed by (workspace, session, url), and the storage
