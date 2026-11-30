@@ -126,6 +126,89 @@ fn request_user_input_schema_and_validation_are_strict() {
 }
 
 #[test]
+fn request_user_input_options_schema_and_validation_are_strict() {
+    let tool = RequestUserInput;
+    let spec = tool.spec();
+    let questions = &spec.parameters["properties"]["questions"];
+    assert_eq!(questions["maxItems"], 1);
+    let options = &questions["items"]["properties"]["options"];
+    assert_eq!(options["type"], "array");
+    assert_eq!(options["minItems"], 1);
+    assert_eq!(options["items"]["type"], "object");
+    assert_eq!(options["items"]["additionalProperties"], false);
+    assert_eq!(
+        options["items"]["required"],
+        serde_json::json!(["id", "label"])
+    );
+    assert_eq!(
+        options["items"]["properties"]["description"]["type"],
+        "string"
+    );
+    // The description must state the suggestion / typed-answer contract.
+    let described = options["description"].as_str().unwrap();
+    assert!(
+        described.contains("Suggested choices")
+            && described.contains("`id`")
+            && described.contains("their own words"),
+        "options description: {described}"
+    );
+
+    let parsed = parse_questions(
+        r#"{"questions":[{"id":"perm","prompt":"Allow?","options":[
+            {"id":"allow-once","label":"允许一次","description":"仅此一次"},
+            {"id":"deny","label":"拒绝"}]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.question.options.len(), 2);
+    assert_eq!(parsed.question.options[0].id, "allow-once");
+    assert_eq!(parsed.question.options[0].label, "允许一次");
+    assert_eq!(
+        parsed.question.options[0].description.as_deref(),
+        Some("仅此一次")
+    );
+    assert_eq!(parsed.question.options[1].id, "deny");
+    assert_eq!(parsed.question.options[1].description, None);
+    assert!(
+        parse_questions(r#"{"questions":[{"id":"name","prompt":"Your name?"}]}"#)
+            .unwrap()
+            .question
+            .options
+            .is_empty()
+    );
+
+    for args in [
+        // duplicate option ids
+        r#"{"questions":[{"id":"q","prompt":"p","options":[{"id":"a","label":"A"},{"id":"a","label":"B"}]}]}"#,
+        // empty ids
+        r#"{"questions":[{"id":"q","prompt":"p","options":[{"id":"","label":"A"}]}]}"#,
+        r#"{"questions":[{"id":"q","prompt":"p","options":[{"id":"  ","label":"A"}]}]}"#,
+        // empty labels
+        r#"{"questions":[{"id":"q","prompt":"p","options":[{"id":"a","label":""}]}]}"#,
+        r#"{"questions":[{"id":"q","prompt":"p","options":[{"id":"a","label":" "}]}]}"#,
+        // schema violations: empty list, missing label, extra field,
+        // non-string description, non-object option
+        r#"{"questions":[{"id":"q","prompt":"p","options":[]}]}"#,
+        r#"{"questions":[{"id":"q","prompt":"p","options":[{"id":"a"}]}]}"#,
+        r#"{"questions":[{"id":"q","prompt":"p","options":[{"id":"a","label":"A","extra":1}]}]}"#,
+        r#"{"questions":[{"id":"q","prompt":"p","options":[{"id":"a","label":"A","description":2}]}]}"#,
+        r#"{"questions":[{"id":"q","prompt":"p","options":[{"id":"a","label":"A"},"b"]}]}"#,
+        r#"{"questions":[{"id":"q","prompt":"p","options":{}}]}"#,
+    ] {
+        assert!(
+            parse_questions(args).is_err(),
+            "accepted invalid options: {args}"
+        );
+    }
+    let error = match parse_questions(
+        r#"{"questions":[{"id":"q","prompt":"p","options":[{"id":"dup","label":"A"},{"id":"dup","label":"B"}]}]}"#,
+    ) {
+        Ok(_) => panic!("duplicate option ids must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.contains("unique") && error.contains("dup"), "{error}");
+}
+
+#[test]
 fn request_user_input_is_not_in_common_builtins() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = Workspace::new(temp.path()).unwrap();
@@ -156,6 +239,83 @@ fn request_user_input_is_not_in_common_builtins() {
         !tools
             .iter()
             .any(|tool| tool.spec().name == "request_user_input")
+    );
+}
+
+/// The session-link verbs are MAIN-AGENT ONLY, and they are installed by the
+/// root session construction, not by the common builtins: a link is what the
+/// PR watcher turns into an automatic model turn, so a writable subagent that
+/// could link a PR could schedule turns of its own. A read-only root keeps the
+/// read verb only.
+#[test]
+fn session_link_verbs_are_root_session_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let names = |tools: &[Box<dyn Tool>]| -> Vec<String> {
+        tools.iter().map(|tool| tool.spec().name).collect()
+    };
+    let links = ["link_ref", "unlink_ref", "list_refs"];
+
+    // The child path: `delegate`/`btw`/`fork` build exactly this, and it
+    // carries none of the three — writable and read-only alike.
+    for read_only in [false, true] {
+        let background = BackgroundTasks::new(None, SandboxPolicy::fixed(None));
+        let tools = builtins_with_background(
+            workspace.clone(),
+            background,
+            SandboxPolicy::fixed(None),
+            read_only,
+            true,
+            Some("sub-refs".into()),
+        );
+        let names = names(&tools);
+        for link in links {
+            assert!(
+                !names.iter().any(|name| name == link),
+                "a subagent must never get {link}: {names:?}"
+            );
+        }
+    }
+
+    // The root construction installs them next to the other main-only tools.
+    let (mut tools, _) = builtins_with_web_search(
+        workspace.clone(),
+        None,
+        None,
+        SandboxPolicy::fixed(None),
+        false,
+        None,
+        None,
+    );
+    let common = names(&tools);
+    assert!(
+        !links
+            .iter()
+            .any(|link| common.iter().any(|name| name == link)),
+        "the common builtins must not carry a link verb: {common:?}"
+    );
+    add_root_ref_tools(&mut tools, false);
+    assert_eq!(
+        names(&tools)[common.len()..],
+        links,
+        "a writable root gets all three"
+    );
+
+    let (mut read_only, _) = builtins_with_web_search(
+        workspace,
+        None,
+        None,
+        SandboxPolicy::fixed(None),
+        true,
+        None,
+        None,
+    );
+    let common = names(&read_only).len();
+    add_root_ref_tools(&mut read_only, true);
+    assert_eq!(
+        names(&read_only)[common..],
+        ["list_refs"],
+        "a read-only root keeps the read verb only"
     );
 }
 
@@ -344,7 +504,7 @@ fn web_search_registration_requires_a_nonempty_key() {
             "request_compaction",
             "get_context_usage",
             "read_output",
-            "history"
+            "history",
         ]
         .map(String::from)
     );
@@ -3017,7 +3177,7 @@ fn read_only_builtins_exclude_write_edit_and_bash_without_sandbox() {
             "request_compaction",
             "get_context_usage",
             "read_output",
-            "history"
+            "history",
         ],
         "read-only without a sandbox: no write/edit and fail-closed no bash"
     );
@@ -3065,7 +3225,7 @@ fn read_only_builtins_keep_bash_with_a_narrowed_sandbox() {
             "request_compaction",
             "get_context_usage",
             "read_output",
-            "history"
+            "history",
         ],
         "read-only with a sandbox keeps the shell and web_search"
     );

@@ -727,6 +727,901 @@ async fn request_user_input_waits_answers_and_resumes_same_turn() {
     drop(task);
 }
 
+/// A tool that asks the human ONE option question mid-call, exactly as the
+/// ACP tool does, and records the id it got back.
+struct AskTool {
+    handle: Option<SessionHandle>,
+    answer: Arc<Mutex<Option<Option<String>>>>,
+}
+
+#[async_trait]
+impl Tool for AskTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "ask_tool".into(),
+            description: "test only".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }
+    }
+    async fn execute(&self, _: Value) -> Result<ToolOutput, String> {
+        let handle = self.handle.as_ref().expect("the runner binds a handle");
+        let request = UserInputRequest {
+            call_id: "tool-ask".into(),
+            questions: vec![UserQuestion {
+                id: "permission".into(),
+                prompt: "Allow the tool to run?".into(),
+                options: vec![
+                    UserOption {
+                        id: "allow".into(),
+                        label: "Allow".into(),
+                        description: None,
+                    },
+                    UserOption {
+                        id: "deny".into(),
+                        label: "Deny".into(),
+                        description: Some("reject_once".into()),
+                    },
+                ],
+                free_text: false,
+            }],
+        };
+        // No frontend must mean `Err` (the tool then applies its own policy),
+        // never a parked turn.
+        let answer = match handle.ask_user(request) {
+            Ok(answer) => answer.await.ok().flatten(),
+            Err(_) => None,
+        };
+        *self.answer.lock().unwrap() = Some(answer.clone());
+        Ok(ToolOutput::text(format!("answer: {answer:?}")))
+    }
+    fn set_session_handle(&mut self, _session_id: &str, handle: SessionHandle) {
+        self.handle = Some(handle);
+    }
+}
+
+/// The next `WaitingInput` request, or a failure naming the status actually
+/// observed (a parked turn that never reaches `WaitingInput` fails here).
+async fn wait_for_question(status: &mut watch::Receiver<SessionStatus>) -> UserInputRequest {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let SessionStatus::WaitingInput(request) = &*status.borrow() {
+                return request.clone();
+            }
+            status.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no question surfaced; status={:?}", *status.borrow()))
+}
+
+/// Wait for the committed tool result event of `call_id`. The durable row is
+/// already written when it is emitted, so the store can be read right after.
+async fn wait_for_tool_result(events: &mut broadcast::Receiver<AgentEvent>, call_id: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let AgentEvent::ToolResult {
+                call_id: Some(id), ..
+            } = events.recv().await.expect("the session emits events")
+                && id == call_id
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the tool result must be emitted")
+}
+
+fn ask_tool_agent(answer: Arc<Mutex<Option<Option<String>>>>) -> Agent {
+    Agent::new(
+        Box::new(ScriptedAssistantModel {
+            replies: VecDeque::from(vec![
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "call-ask".into(),
+                        name: "ask_tool".into(),
+                        arguments: "{}".into(),
+                    }],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("done".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                },
+            ]),
+        }),
+        vec![Box::new(AskTool {
+            handle: None,
+            answer,
+        })],
+    )
+}
+
+/// A tool's mid-call question parks the turn through the SAME frontend as
+/// `request_user_input`, and the tool gets the chosen option id back.
+#[tokio::test]
+async fn a_tool_question_parks_the_turn_and_returns_the_chosen_option_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let answer = Arc::new(Mutex::new(None));
+    let (runner, handle) = SessionRunner::new(
+        ask_tool_agent(answer.clone()),
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "tool-ask".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner = runner.with_user_input_allowed();
+    let (_, mut events, mut status) = handle.attach();
+    let task = runner.start(Some("start".into()));
+
+    let request = wait_for_question(&mut status).await;
+    assert_eq!(request.call_id, "tool-ask");
+    assert_eq!(request.questions[0].prompt, "Allow the tool to run?");
+    assert_eq!(
+        request.questions[0]
+            .options
+            .iter()
+            .map(|option| option.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["allow", "deny"]
+    );
+    // An id the question does not offer is refused and leaves it answerable.
+    assert!(matches!(
+        handle.submit_prompt_with_call_id(Some("tool-ask".into()), "bogus".into()),
+        PromptSubmission::Invalid(_)
+    ));
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some("tool-ask".into()), "deny".into()),
+        PromptSubmission::Answered
+    );
+
+    wait_for_tool_result(&mut events, "call-ask").await;
+    drop(task);
+    assert_eq!(*answer.lock().unwrap(), Some(Some("deny".to_owned())));
+    let entries = SessionStore::Jsonl
+        .load(temp.path(), "tool-ask")
+        .await
+        .unwrap()
+        .entries;
+    let result = tool_entries(&entries)
+        .into_iter()
+        .find_map(|message| match message {
+            Message::Tool {
+                call_id, content, ..
+            } if call_id == "call-ask" => Some(content.clone()),
+            _ => None,
+        })
+        .expect("the tool result is committed");
+    assert_eq!(result, r#"answer: Some("deny")"#);
+}
+
+/// Without a frontend a tool's ask is refused outright: no `WaitingInput`, no
+/// parked turn — the tool applies its own policy on the next line.
+#[tokio::test]
+async fn a_tool_question_without_a_frontend_is_refused_instead_of_parking() {
+    let temp = tempfile::tempdir().unwrap();
+    let answer = Arc::new(Mutex::new(None));
+    let (runner, handle) = SessionRunner::new(
+        ask_tool_agent(answer.clone()),
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "tool-ask-child".into(),
+        IdlePolicy::WaitForInput,
+    );
+    // A delegate/btw/fork child: no `with_user_input_allowed`.
+    let (_, mut events, _status) = handle.attach();
+    let task = runner.start(Some("start".into()));
+    wait_for_tool_result(&mut events, "call-ask").await;
+    drop(task);
+    assert_eq!(*answer.lock().unwrap(), Some(None));
+    let entries = SessionStore::Jsonl
+        .load(temp.path(), "tool-ask-child")
+        .await
+        .unwrap()
+        .entries;
+    assert!(
+        tool_entries(&entries).iter().any(|message| matches!(
+            message,
+            Message::Tool { call_id, content, .. }
+                if call_id == "call-ask" && content == "answer: None"
+        )),
+        "the tool ran without asking"
+    );
+}
+
+/// A tool that asks THREE questions: two at once (the shape that used to be
+/// told `Ok` twice because `ask_user` only enqueued) and one after the first
+/// was answered (the slot must be free again by then).
+struct DoubleAskTool {
+    handle: Option<SessionHandle>,
+    /// Whether the second, concurrent ask was refused `Busy` (the honest
+    /// answer) and the later one was admitted.
+    second_busy: Arc<Mutex<Option<bool>>>,
+    third_ok: Arc<Mutex<Option<bool>>>,
+}
+
+#[async_trait]
+impl Tool for DoubleAskTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "double_ask".into(),
+            description: "test only".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }
+    }
+    async fn execute(&self, _: Value) -> Result<ToolOutput, String> {
+        let handle = self.handle.as_ref().expect("the runner binds a handle");
+        let request = |call_id: &str| UserInputRequest {
+            call_id: call_id.into(),
+            questions: vec![UserQuestion {
+                id: "permission".into(),
+                prompt: "Allow the tool to run?".into(),
+                options: vec![UserOption {
+                    id: "allow".into(),
+                    label: "Allow".into(),
+                    description: None,
+                }],
+                free_text: false,
+            }],
+        };
+        let first = handle.ask_user(request("tool-ask-1"));
+        let second = handle.ask_user(request("tool-ask-2"));
+        *self.second_busy.lock().unwrap() = Some(matches!(second, Err(AskRefusal::Busy)));
+        let first_answer = match first {
+            Ok(answer) => answer.await.ok().flatten(),
+            Err(_) => None,
+        };
+        // The slot is free again once the first question was answered, so this
+        // ask must be admitted (and its answer delivered).
+        let third = handle.ask_user(request("tool-ask-3"));
+        *self.third_ok.lock().unwrap() = Some(third.is_ok());
+        let third_answer = match third {
+            Ok(answer) => answer.await.ok().flatten(),
+            Err(_) => None,
+        };
+        Ok(ToolOutput::text(format!(
+            "first {first_answer:?} third {third_answer:?}"
+        )))
+    }
+    fn set_session_handle(&mut self, _session_id: &str, handle: SessionHandle) {
+        self.handle = Some(handle);
+    }
+}
+
+/// The session's mid-call ask slot is reserved at `ask_user` time, not when the
+/// runner publishes the question: of two concurrent generic callers exactly one
+/// is admitted, the other is refused `Busy` deterministically — and the slot is
+/// free again once the admitted ask was answered.
+#[tokio::test]
+async fn a_second_mid_call_ask_is_refused_while_the_first_is_still_queued() {
+    let temp = tempfile::tempdir().unwrap();
+    let second_busy = Arc::new(Mutex::new(None));
+    let third_ok = Arc::new(Mutex::new(None));
+    let agent = Agent::new(
+        Box::new(ScriptedAssistantModel {
+            replies: VecDeque::from(vec![
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "call-double".into(),
+                        name: "double_ask".into(),
+                        arguments: "{}".into(),
+                    }],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("done".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                },
+            ]),
+        }),
+        vec![Box::new(DoubleAskTool {
+            handle: None,
+            second_busy: second_busy.clone(),
+            third_ok: third_ok.clone(),
+        })],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "double-ask".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner = runner.with_user_input_allowed();
+    let (_, mut events, mut status) = handle.attach();
+    let task = runner.start(Some("start".into()));
+
+    let request = wait_for_question(&mut status).await;
+    assert_eq!(
+        request.call_id, "tool-ask-1",
+        "the admitted ask is the one published"
+    );
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some(request.call_id.clone()), "allow".into()),
+        PromptSubmission::Answered
+    );
+
+    // The later ask is surfaced only after the first was answered. Wait for
+    // THAT question (the status may still hold the previous one for a moment).
+    let later = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let SessionStatus::WaitingInput(request) = &*status.borrow()
+                && request.call_id == "tool-ask-3"
+            {
+                return request.clone();
+            }
+            status.changed().await.expect("the runner keeps its status");
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the second ask was not surfaced; status={:?}",
+            *status.borrow()
+        )
+    });
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some(later.call_id.clone()), "allow".into()),
+        PromptSubmission::Answered
+    );
+    wait_for_tool_result(&mut events, "call-double").await;
+
+    assert_eq!(
+        *second_busy.lock().unwrap(),
+        Some(true),
+        "two concurrent callers must never both be told the slot is theirs"
+    );
+    assert_eq!(
+        *third_ok.lock().unwrap(),
+        Some(true),
+        "the slot must be released once the admitted question was answered"
+    );
+    drop(task);
+    let entries = SessionStore::Jsonl
+        .load(temp.path(), "double-ask")
+        .await
+        .unwrap()
+        .entries;
+    assert!(
+        entries.iter().any(|entry| matches!(
+            entry,
+            SessionEntry::Message {
+                message: Message::Tool { call_id, content, .. }
+            } if call_id == "call-double"
+                && content == "first Some(\"allow\") third Some(\"allow\")"
+        )),
+        "both admitted asks received their answer"
+    );
+}
+
+/// `NoFrontend` is the ONE refusal that licenses a caller's own policy, so a
+/// dead handle must be `Closed` instead: nothing may apply a fallback on
+/// behalf of a session that is gone.
+#[test]
+fn a_closed_handle_refuses_as_closed_before_it_calls_itself_frontendless() {
+    let (handle, _emitter, commands) = session_test_channel();
+    drop(commands);
+    let refusal = match handle.ask_user(UserInputRequest {
+        call_id: "ask-closed".into(),
+        questions: vec![UserQuestion {
+            id: "permission".into(),
+            prompt: "Allow the tool to run?".into(),
+            options: vec![UserOption {
+                id: "allow".into(),
+                label: "Allow".into(),
+                description: None,
+            }],
+            free_text: false,
+        }],
+    }) {
+        Ok(_) => panic!("a dead handle must refuse the ask"),
+        Err(refusal) => refusal,
+    };
+    assert_eq!(refusal, AskRefusal::Closed);
+}
+
+/// End-to-end blocking path with options: a blank answer is rejected while the
+/// turn stays parked, and the accepted option reaches the model as
+/// `Selected option: {id} ({label})` inside the tool result. (`request_user_input`
+/// options are suggestions, so any other non-empty text is a text answer — the
+/// strict, id-only question is the tool-ask one covered separately.)
+#[tokio::test]
+async fn blocking_option_question_answer_reaches_the_model_with_id_and_label() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent = Agent::new(
+        Box::new(ScriptedAssistantModel {
+            replies: VecDeque::from(vec![
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "call-opt".into(),
+                        name: "request_user_input".into(),
+                        arguments: r#"{"questions":[{"id":"perm","prompt":"Allow?","options":[{"id":"allow-once","label":"允许一次"},{"id":"deny","label":"拒绝","description":"仅此一次"}]}]}"#.into(),
+                    }],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("decided".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                },
+            ]),
+        }),
+        vec![
+            Box::new(crate::tools::user_input::RequestUserInput),
+            Box::new(KeepAliveTool { sender: None }),
+        ],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "option-input".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner = runner.with_user_input_allowed();
+    let (_, _events, mut status) = handle.attach();
+    let task = runner.start(Some("start".into()));
+    let waiting = wait_for_status(&mut status, |status| {
+        matches!(status, SessionStatus::WaitingInput(_))
+    })
+    .await;
+    match waiting {
+        SessionStatus::WaitingInput(request) => {
+            assert_eq!(request.call_id, "call-opt");
+            assert_eq!(request.questions[0].options.len(), 2);
+        }
+        other => panic!("expected WaitingInput, got {other:?}"),
+    }
+    assert!(matches!(
+        handle.submit_prompt_with_call_id(Some("call-opt".into()), "  ".into()),
+        PromptSubmission::Invalid(error) if error.contains("allow-once") && error.contains("deny")
+    ));
+    assert!(
+        matches!(&*status.borrow(), SessionStatus::WaitingInput(request) if request.call_id == "call-opt"),
+        "a rejected answer leaves the turn parked: {:?}",
+        *status.borrow()
+    );
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some("call-opt".into()), "deny".into()),
+        PromptSubmission::Answered
+    );
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::AssistantText(text) if text == "decided"),
+    )
+    .await;
+    wait_for_status(&mut status, |status| matches!(status, SessionStatus::Idle)).await;
+    let entries = SessionStore::Jsonl
+        .load(temp.path(), "option-input")
+        .await
+        .unwrap()
+        .entries;
+    match tool_entries(&entries)[0] {
+        Message::Tool {
+            call_id, content, ..
+        } => {
+            assert_eq!(call_id, "call-opt");
+            assert!(
+                content.contains("Selected option: deny (拒绝)"),
+                "model-facing answer: {content}"
+            );
+            assert!(content.contains("\"id\":\"perm\""), "{content}");
+        }
+        other => panic!("expected the tool result, got {other:?}"),
+    }
+    drop(task);
+}
+
+/// End-to-end free-text answer past a `request_user_input` question's options:
+/// the human's own words reach the parked tool call as the answer value with NO
+/// option id, which is exactly what the tool would have received if the question
+/// had offered no options at all.
+#[tokio::test]
+async fn free_text_answer_to_an_option_question_reaches_the_tool_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent = Agent::new(
+        Box::new(ScriptedAssistantModel {
+            replies: VecDeque::from(vec![
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "call-suggest".into(),
+                        name: "request_user_input".into(),
+                        arguments: r#"{"questions":[{"id":"region","prompt":"部署区域？","options":[{"id":"cn-east","label":"华东"},{"id":"cn-north","label":"华北"}]}]}"#.into(),
+                    }],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("deployed".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                },
+            ]),
+        }),
+        vec![
+            Box::new(crate::tools::user_input::RequestUserInput),
+            Box::new(KeepAliveTool { sender: None }),
+        ],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "free-text-input".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner = runner.with_user_input_allowed();
+    let (_, _events, mut status) = handle.attach();
+    let task = runner.start(Some("start".into()));
+    let waiting = wait_for_status(&mut status, |status| {
+        matches!(status, SessionStatus::WaitingInput(_))
+    })
+    .await;
+    match waiting {
+        SessionStatus::WaitingInput(request) => {
+            assert_eq!(request.call_id, "call-suggest");
+            assert_eq!(request.questions[0].options.len(), 2);
+            assert!(
+                request.questions[0].free_text,
+                "request_user_input options are suggestions, so the panel may take text"
+            );
+        }
+        other => panic!("expected WaitingInput, got {other:?}"),
+    }
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some("call-suggest".into()), " 就用华南 ".into()),
+        PromptSubmission::Answered
+    );
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::AssistantText(text) if text == "deployed"),
+    )
+    .await;
+    wait_for_status(&mut status, |status| matches!(status, SessionStatus::Idle)).await;
+    let entries = SessionStore::Jsonl
+        .load(temp.path(), "free-text-input")
+        .await
+        .unwrap()
+        .entries;
+    match tool_entries(&entries)[0] {
+        Message::Tool {
+            call_id, content, ..
+        } => {
+            assert_eq!(call_id, "call-suggest");
+            assert!(
+                content.contains("\"value\":\"就用华南\""),
+                "the trimmed text is the answer: {content}"
+            );
+            assert!(
+                !content.contains("Selected option"),
+                "no option was picked: {content}"
+            );
+        }
+        other => panic!("expected the tool result, got {other:?}"),
+    }
+    drop(task);
+}
+
+/// A strict question may carry fixed options. Only an exact option id is
+/// accepted, the rejection names the allowed ids, and the model-facing answer
+/// carries both the id and its label so no mapping has to be remembered.
+#[test]
+fn option_answer_accepts_only_listed_ids_and_keeps_id_and_label() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+        call_id: "call-perm".into(),
+        questions: vec![option_question()],
+    }));
+    // A label, a translated name and a padded id are all NOT ids: an option id
+    // is an identity the asking tool sends back verbatim, so `" allow-once "`
+    // is a different id from `"allow-once"` (`" x "` vs `"x"` may both be
+    // offered). Never trim, case-fold, or otherwise guess.
+    for submitted in ["allow", "允许一次", " allow-once ", "ALLOW-ONCE"] {
+        match handle.submit_prompt_with_call_id(Some("call-perm".into()), submitted.into()) {
+            PromptSubmission::Invalid(error) => assert!(
+                error.contains("allow-once") && error.contains("deny"),
+                "{error}"
+            ),
+            other => panic!("accepted {submitted:?}: {other:?}"),
+        }
+    }
+    // A rejected answer never claims the question.
+    assert!(commands.try_recv().is_err());
+    // The exact id is accepted and resolves to
+    // `Selected option: {id} ({label})`.
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some("call-perm".into()), "allow-once".into()),
+        PromptSubmission::Answered
+    );
+    match commands.try_recv().unwrap() {
+        SessionCommand::Answer {
+            call_id,
+            answers,
+            option,
+        } => {
+            assert_eq!(call_id, "call-perm");
+            assert_eq!(
+                option.as_deref(),
+                Some("allow-once"),
+                "the accepted id is carried, not re-derived from the text"
+            );
+            assert_eq!(
+                answers,
+                vec![(
+                    "perm".to_owned(),
+                    "Selected option: allow-once (允许一次)".to_owned()
+                )]
+            );
+        }
+        _ => panic!("expected the structured answer command"),
+    }
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some("call-perm".into()), "deny".into()),
+        PromptSubmission::Conflict
+    );
+}
+
+/// The async path shares the same acceptance rule: the later user-shaped
+/// message (:Notice) carries the id and the label.
+#[test]
+fn async_option_answer_uses_the_same_resolution() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    emitter.register_pending_question(UserInputRequest {
+        call_id: "call-async-perm".into(),
+        questions: vec![option_question()],
+    });
+    assert!(matches!(
+        handle.submit_prompt_with_call_id(Some("call-async-perm".into()), "allow".into()),
+        PromptSubmission::Invalid(error) if error.contains("allow-once, deny")
+    ));
+    assert_eq!(
+        handle.pending_questions(),
+        vec![UserInputRequest {
+            call_id: "call-async-perm".into(),
+            questions: vec![option_question()],
+        }],
+        "a rejected answer leaves the question answerable"
+    );
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some("call-async-perm".into()), "deny".into()),
+        PromptSubmission::Answered
+    );
+    match commands.try_recv().unwrap() {
+        SessionCommand::Answer {
+            call_id,
+            answers,
+            option,
+        } => {
+            assert_eq!(call_id, "call-async-perm");
+            assert_eq!(option.as_deref(), Some("deny"));
+            assert_eq!(
+                answers,
+                vec![("perm".to_owned(), "Selected option: deny (拒绝)".to_owned())]
+            );
+        }
+        _ => panic!("expected the structured answer command"),
+    }
+}
+
+/// A free-text question has no id to protect, so its answer is accepted as its
+/// trimmed text (layout dropped, nothing rewritten).
+#[test]
+fn free_text_answer_still_accepts_any_non_empty_text() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+        call_id: "call-text".into(),
+        questions: vec![UserQuestion {
+            id: "answer".into(),
+            prompt: "Your name?".into(),
+            options: Vec::new(),
+            free_text: false,
+        }],
+    }));
+    assert!(matches!(
+        handle.submit_prompt_with_call_id(Some("call-text".into()), "  ".into()),
+        PromptSubmission::Invalid(_)
+    ));
+    assert!(commands.try_recv().is_err());
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some("call-text".into()), " Ada 你好 ".into()),
+        PromptSubmission::Answered
+    );
+    match commands.try_recv().unwrap() {
+        SessionCommand::Answer {
+            call_id,
+            answers,
+            option,
+        } => {
+            assert_eq!(call_id, "call-text");
+            assert_eq!(option, None, "a free-text question names no option");
+            assert_eq!(answers, vec![("answer".to_owned(), "Ada 你好".to_owned())]);
+        }
+        _ => panic!("expected the structured answer command"),
+    }
+}
+
+/// `free_text` is the producer's opt-in, never inferred from `options`: a
+/// `request_user_input` question keeps its option ids as fast paths AND accepts
+/// the human's own words, while a strict (ACP-shaped) question rejects anything
+/// but an offered id with today's exact error.
+#[test]
+fn free_text_option_question_accepts_text_but_a_strict_one_does_not() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+        call_id: "call-suggest".into(),
+        questions: vec![UserQuestion {
+            free_text: true,
+            ..option_question()
+        }],
+    }));
+    // Free text is accepted as the trimmed plain text and names no option, so
+    // the asking tool never receives a fabricated id.
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some("call-suggest".into()), " 我要自定义方案 ".into()),
+        PromptSubmission::Answered
+    );
+    match commands.try_recv().unwrap() {
+        SessionCommand::Answer {
+            call_id,
+            answers,
+            option,
+        } => {
+            assert_eq!(call_id, "call-suggest");
+            assert_eq!(option, None, "a typed answer names no option");
+            assert_eq!(
+                answers,
+                vec![("perm".to_owned(), "我要自定义方案".to_owned())]
+            );
+        }
+        _ => panic!("expected the structured answer command"),
+    }
+
+    // An exact option id still answers as an option, flag or not.
+    emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+        call_id: "call-suggest-2".into(),
+        questions: vec![UserQuestion {
+            free_text: true,
+            ..option_question()
+        }],
+    }));
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some("call-suggest-2".into()), "deny".into()),
+        PromptSubmission::Answered
+    );
+    match commands.try_recv().unwrap() {
+        SessionCommand::Answer {
+            option, answers, ..
+        } => {
+            assert_eq!(option.as_deref(), Some("deny"));
+            assert_eq!(
+                answers,
+                vec![("perm".to_owned(), "Selected option: deny (拒绝)".to_owned())]
+            );
+        }
+        _ => panic!("expected the structured answer command"),
+    }
+
+    // A strict question is unchanged: not an option, not an answer — the very
+    // same rejection (wording included) an options-only question gives today.
+    emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+        call_id: "call-perm-strict".into(),
+        questions: vec![option_question()],
+    }));
+    match handle.submit_prompt_with_call_id(Some("call-perm-strict".into()), "custom plan".into()) {
+        PromptSubmission::Invalid(error) => assert_eq!(
+            error,
+            "answer \"custom plan\" is not an option of this question; \
+             allowed ids: allow-once, deny"
+        ),
+        other => panic!("a strict question accepted free text: {other:?}"),
+    }
+    assert!(
+        commands.try_recv().is_err(),
+        "the strict question stays open"
+    );
+    // Nor does a blank answer become one: it keeps the allowed-ids rejection.
+    emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+        call_id: "call-suggest-3".into(),
+        questions: vec![UserQuestion {
+            free_text: true,
+            ..option_question()
+        }],
+    }));
+    assert!(matches!(
+        handle.submit_prompt_with_call_id(Some("call-suggest-3".into()), "  ".into()),
+        PromptSubmission::Invalid(error) if error.contains("allowed ids: allow-once, deny")
+    ));
+    assert!(commands.try_recv().is_err());
+}
+
+/// A question with options serializes them; one without serializes exactly as
+/// before (no empty `options` key), which is what the frontends and the
+/// status payload rely on.
+#[test]
+fn user_question_serde_omits_empty_options() {
+    let with_options = UserQuestion {
+        id: "perm".into(),
+        prompt: "Allow?".into(),
+        options: vec![
+            UserOption {
+                id: "allow-once".into(),
+                label: "允许一次".into(),
+                description: Some("仅此一次".into()),
+            },
+            UserOption {
+                id: "deny".into(),
+                label: "拒绝".into(),
+                description: None,
+            },
+        ],
+        free_text: false,
+    };
+    assert_eq!(
+        serde_json::to_value(&with_options).unwrap(),
+        serde_json::json!({
+            "id": "perm",
+            "prompt": "Allow?",
+            "options": [
+                {"id": "allow-once", "label": "允许一次", "description": "仅此一次"},
+                {"id": "deny", "label": "拒绝"}
+            ]
+        })
+    );
+    let plain = UserQuestion {
+        id: "name".into(),
+        prompt: "Your name?".into(),
+        options: Vec::new(),
+        free_text: false,
+    };
+    assert_eq!(
+        serde_json::to_value(&plain).unwrap(),
+        serde_json::json!({"id": "name", "prompt": "Your name?"})
+    );
+    // The flag itself is the only byte difference in a question that opts in,
+    // so an old frontend that ignores it still sees the same options.
+    let suggest = UserQuestion {
+        free_text: true,
+        ..option_question()
+    };
+    assert_eq!(
+        serde_json::to_value(&suggest).unwrap(),
+        serde_json::json!({
+            "id": "perm",
+            "prompt": "Allow?",
+            "options": [
+                {"id": "allow-once", "label": "允许一次", "description": "仅此一次"},
+                {"id": "deny", "label": "拒绝"}
+            ],
+            "free_text": true
+        })
+    );
+}
+
+fn option_question() -> UserQuestion {
+    UserQuestion {
+        id: "perm".into(),
+        prompt: "Allow?".into(),
+        options: vec![
+            UserOption {
+                id: "allow-once".into(),
+                label: "允许一次".into(),
+                description: Some("仅此一次".into()),
+            },
+            UserOption {
+                id: "deny".into(),
+                label: "拒绝".into(),
+                description: None,
+            },
+        ],
+        free_text: false,
+    }
+}
+
 /// A delegate/btw/fork session has no frontend that could answer a
 /// `request_user_input` question, so the interception must fail that call
 /// back to the model as an ordinary tool error and keep the SAME turn going
@@ -1422,6 +2317,10 @@ async fn async_request_user_input_receipts_and_keeps_the_turn_going() {
             questions: vec![UserQuestion {
                 id: "name".into(),
                 prompt: "Your name?".into(),
+                options: Vec::new(),
+                // `request_user_input` always lets the human answer in their
+                // own words — options or not.
+                free_text: true,
             }],
         }]
     );
@@ -10360,6 +11259,102 @@ async fn history_runner_binds_only_its_current_session() {
     );
 }
 
+/// Blocker 4: the runner binds session links to the persistence root's
+/// store, but resolves Git in the session's EXECUTION workspace. A child
+/// working in repo B must never record repo A's pull request just because
+/// its transcript lives under A's persistence root.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn link_ref_runner_reads_the_execution_workspace_not_the_store_root() {
+    fn git_workspace(origin: &str) -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        for args in [vec!["init", "-q"], vec!["remote", "add", "origin", origin]] {
+            let status = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(temp.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+        temp
+    }
+
+    // The number's kind is DETECTED through `gh`; this fixture answers "a pull
+    // request" so the run never touches the network.
+    let gh = tempfile::tempdir().unwrap();
+    let script = gh.path().join("gh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' \
+         '{\"number\":7,\"pull_request\":{\"url\":\"https://api.github.com/repos/acme/child/pulls/7\"}}'\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _gh = crate::tools::link_ref::LookupProgramGuard::arm(&script.display().to_string());
+    let parent = git_workspace("git@github.com:acme/parent.git");
+    let child = git_workspace("git@github.com:acme/child.git");
+    let session_id = format!("refs-workspace-{}", crate::session::new_id());
+    let store = SessionStore::connect(
+        &crate::config::SessionBackend::Sqlite { path: None },
+        parent.path(),
+        &session_id,
+    )
+    .await
+    .unwrap();
+    let agent = Agent::new(
+        Box::new(ScriptedAssistantModel {
+            replies: VecDeque::from(vec![
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "refs-link".into(),
+                        name: "link_ref".into(),
+                        arguments: serde_json::json!({"ref": "7"}).to_string(),
+                    }],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("done".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+            ]),
+        }),
+        vec![Box::new(crate::tools::link_ref::LinkRef)],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        store.clone(),
+        parent.path().into(),
+        session_id.clone(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    let runner = runner.with_link_workspace(child.path().to_path_buf());
+    let task = runner.start(Some("link a PR".into()));
+    let mut status = handle.status();
+    assert_eq!(
+        wait_for_status(&mut status, |status| matches!(
+            status,
+            SessionStatus::Finished(_)
+        ))
+        .await,
+        SessionStatus::Finished(SessionResult::Completed(Some("done".into())))
+    );
+    task.join().await.unwrap();
+
+    let refs = store.list_refs(parent.path(), &session_id).await.unwrap();
+    assert_eq!(
+        refs.iter()
+            .map(|link| link.url.as_str())
+            .collect::<Vec<_>>(),
+        ["https://github.com/acme/child/pull/7"],
+        "the child's own origin resolves, never the persistence root's"
+    );
+}
+
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn history_runner_global_search_attach_and_cancel_while_sqlite_read_pending() {
@@ -19094,4 +20089,1001 @@ async fn cancelled_waiting_input_turn_touches_session_meta_once() {
         "exactly one metadata touch for the cancelled turn"
     );
     drop(task);
+}
+
+/// The PR watcher's delivery path: one automatic notice is one durable
+/// `Notice` entry (rendered as a notice, never a user bubble) and exactly one
+/// ordinary model turn, whose context projects that same text as a user
+/// message carrying the automatic header and disclaimer.
+#[tokio::test]
+async fn an_automatic_notice_is_one_notice_entry_and_one_projected_user_message() {
+    use crate::ref_watch::{DISCLAIMER, HEADER};
+
+    let temp = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let sender = Arc::new(Mutex::new(None));
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: vec![(
+                AssistantMessage {
+                    content: Some("reacted".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                },
+                None,
+            )]
+            .into(),
+            calls: calls.clone(),
+        }),
+        vec![
+            Box::new(NoticeEmitter {
+                sender: sender.clone(),
+            }),
+            Box::new(KeepAliveTool { sender: None }),
+        ],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "auto-notice".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let (_, mut events, mut status) = handle.attach();
+    // No initial prompt: the automatic notice is the only reason this
+    // otherwise-idle session makes a provider request.
+    let task = runner.start(None);
+    wait_for_status(&mut status, |status| matches!(status, SessionStatus::Idle)).await;
+
+    let text = format!(
+        "{HEADER} PR #27 检查失败：build, test（2 项）\n\
+         discord9 · \"这版先别合，测试挂了\"\n\
+         {DISCLAIMER}"
+    );
+    sender
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .send(AgentEvent::Notice(text.clone()))
+        .unwrap();
+
+    let mut user_prompts = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.unwrap() {
+                AgentEvent::UserPrompt(prompt) => user_prompts.push(prompt),
+                AgentEvent::AssistantText(answer) if answer == "reacted" => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the automatic notice must start a turn");
+
+    let contexts = calls.lock().unwrap().clone();
+    assert_eq!(contexts.len(), 1, "exactly one automatic turn");
+    let projected = contexts[0]
+        .iter()
+        .find_map(|message| match message {
+            Message::User { content, .. } if content == &text => Some(content.clone()),
+            _ => None,
+        })
+        .expect("the model sees the projected automatic message");
+    assert!(projected.starts_with(HEADER));
+    assert!(projected.ends_with(DISCLAIMER));
+
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "auto-notice")
+        .await
+        .unwrap();
+    assert_eq!(
+        loaded
+            .entries
+            .iter()
+            .filter(
+                |entry| matches!(entry, SessionEntry::Notice { text: notice } if notice == &text)
+            )
+            .count(),
+        1,
+        "exactly one automatic notice entry"
+    );
+    assert!(
+        !loaded.entries.iter().any(|entry| matches!(
+            entry,
+            SessionEntry::Message {
+                message: Message::User { content, .. }
+            } if content.contains(HEADER)
+        )),
+        "an automatic message is never persisted as a user prompt"
+    );
+    assert!(
+        user_prompts
+            .iter()
+            .all(|prompt| !prompt.starts_with(HEADER)),
+        "an automatic message is never fanned out as a UserPrompt bubble: {user_prompts:?}"
+    );
+    drop(calls);
+    drop(task);
+}
+
+/// Blocker 9: the read-only restriction is not a schema footnote. A provider
+/// that returns a `link_ref` call in a read-only session never registered the
+/// tool, so the name alone must not reach the mutation: the intercepted path
+/// checks the session's own registry first and answers `unknown tool`.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn a_read_only_session_refuses_an_injected_link_ref_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let session_id = format!("read-only-link-ref-{}", crate::session::new_id());
+    let store = SessionStore::connect(
+        &crate::config::SessionBackend::Sqlite { path: None },
+        temp.path(),
+        &session_id,
+    )
+    .await
+    .unwrap();
+    let (tools, background) = crate::tools::builtins(
+        crate::workspace::Workspace::new(temp.path()).unwrap(),
+        SandboxPolicy::fixed(None),
+        true,
+        None,
+    );
+    let names = tools
+        .iter()
+        .map(|tool| tool.spec().name)
+        .collect::<Vec<_>>();
+    assert!(
+        !names.iter().any(|name| name == "link_ref"),
+        "a read-only session never registers link_ref: {names:?}"
+    );
+    let agent = Agent::new(
+        Box::new(ScriptedAssistantModel {
+            replies: VecDeque::from(vec![
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "injected-link".into(),
+                        name: "link_ref".into(),
+                        arguments: serde_json::json!({
+                            "kind": "pr",
+                            "repo": "acme/widget",
+                            "number": 27
+                        })
+                        .to_string(),
+                    }],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("done".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                },
+            ]),
+        }),
+        tools,
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        store.clone(),
+        temp.path().into(),
+        session_id.clone(),
+        IdlePolicy::WaitForInput,
+    );
+    // The runner's idle loop observes the background channel; a session built
+    // without it sees the sender side gone and closes. Wire the tasks the
+    // builtins handed back, like every other runner test.
+    let runner = runner.with_background_tasks(background.clone());
+    let (_, mut events, _status) = handle.attach();
+    let mut task = runner.start(Some("try to link".into()));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.unwrap() {
+                AgentEvent::ToolResult {
+                    is_error, content, ..
+                } => {
+                    assert!(is_error, "the injected mutation must be refused");
+                    assert!(content.contains("unknown tool: link_ref"), "{content}");
+                }
+                AgentEvent::AssistantText(text) if text == "done" => break,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the read-only session must finish its turn");
+    assert_eq!(
+        store.list_refs(temp.path(), &session_id).await.unwrap(),
+        Vec::new(),
+        "nothing was linked"
+    );
+    // This test is about the read-only tool registry, not liveness: a
+    // WaitForInput session with no agent-owned background sender may close
+    // itself after the turn, and that does not weaken the refusal assertion.
+    task.abort();
+}
+
+/// Blocker 4: cancelling the watcher must cancel its SUBPROCESS, not just the
+/// registry id. Teardown happens while a `gh` call is in flight; without
+/// `kill_on_drop` that child would keep running after its session is gone.
+#[cfg(all(unix, feature = "sqlite"))]
+#[tokio::test]
+async fn aborting_the_session_kills_an_in_flight_gh_child() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    // A `gh` that records its own pid and then runs forever: the watcher's
+    // poll is in flight for as long as this child lives.
+    let script = root.join("gh-slow");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$$\" > '{}/child.pid'\nexec sleep 300\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let session_id = format!("watch-kill-{}", crate::session::new_id());
+    let store = SessionStore::connect(
+        &crate::config::SessionBackend::Sqlite { path: None },
+        root,
+        &session_id,
+    )
+    .await
+    .unwrap();
+    store
+        .add_ref(
+            root,
+            &session_id,
+            "pr",
+            "https://github.com/acme/widget/pull/27",
+        )
+        .await
+        .unwrap();
+    let (_, background) = crate::tools::builtins(
+        crate::workspace::Workspace::new(root).unwrap(),
+        SandboxPolicy::fixed(None),
+        false,
+        None,
+    );
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: VecDeque::new(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    let (runner, _handle) = SessionRunner::new(
+        agent,
+        store.clone(),
+        root.into(),
+        session_id.clone(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner = runner
+        .with_background_tasks(background.clone())
+        .with_ref_watch_interval(std::time::Duration::from_millis(20))
+        .with_ref_watch_program(script.display().to_string())
+        .with_ref_watch();
+    let mut task = runner.start(None);
+
+    // Wait until the `gh` child is really alive.
+    let pid_path = root.join("child.pid");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let pid = loop {
+        if let Ok(pid) = std::fs::read_to_string(&pid_path)
+            && let Ok(pid) = pid.trim().parse::<i32>()
+        {
+            break pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the watcher never started its gh child"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert!(child_alive(pid), "the gh child must be running");
+
+    task.abort();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !background.all_running_ids().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "aborting the runner must abort the PR watcher"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // The child must be gone with it: a live pid here means the watcher's
+    // `gh` outlived the session that asked for it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while child_alive(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the in-flight gh child (pid {pid}) outlived its watcher"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Whether `pid` is still a live process (Linux `/proc`).
+#[cfg(all(unix, feature = "sqlite"))]
+fn child_alive(pid: i32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// The watcher is an ordinary background-registry task: aborting the runner
+/// (the DELETE-session/cancel path) aborts it too, so it never outlives the
+/// runner.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn aborting_the_session_aborts_its_pr_watcher() {
+    let temp = tempfile::tempdir().unwrap();
+    let session = std::sync::Arc::new(tokio::sync::Mutex::new(
+        crate::session_sqlite::SqliteSession::connect(":memory:", "workspace", "watch-stop")
+            .await
+            .expect("in-memory SQLite"),
+    ));
+    let store = SessionStore::Sqlite {
+        session,
+        path: ":memory:".into(),
+    };
+    store
+        .add_ref(
+            temp.path(),
+            "watch-stop",
+            "pr",
+            "https://github.com/acme/widget/pull/27",
+        )
+        .await
+        .unwrap();
+    let (_, background) = crate::tools::builtins(
+        crate::workspace::Workspace::new(temp.path()).unwrap(),
+        SandboxPolicy::fixed(None),
+        false,
+        None,
+    );
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: VecDeque::new(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    let (runner, _handle) = SessionRunner::new(
+        agent,
+        store,
+        temp.path().into(),
+        "watch-stop".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner = runner
+        .with_background_tasks(background.clone())
+        .with_ref_watch_interval(std::time::Duration::from_millis(50))
+        .with_ref_watch_program("/nonexistent/gh-for-e-agent-ref-watch".into())
+        .with_ref_watch();
+    let mut task = runner.start(None);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while background.all_running_ids().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the PR watcher was never registered"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    task.abort();
+    // Dropping the aborted runner (the DELETE-session path) cancels its
+    // registered watcher synchronously; the registry removal is immediate.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !background.all_running_ids().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "aborting the runner must abort the PR watcher"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// End-to-end: a linked PR's real poll (through the `gh` command seam) turns a
+/// ready→failing transition into exactly one automatic turn, with a notice
+/// transcript entry and the documented header/disclaimer in the projection.
+#[cfg(all(unix, feature = "sqlite"))]
+#[tokio::test]
+async fn a_watched_pr_transition_starts_exactly_one_automatic_turn() {
+    use crate::ref_watch::{DISCLAIMER, HEADER};
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    // The fake GitHub CLI: one PR (#27) with two checks. The mode file is
+    // flipped by the test after the baseline poll; a request carrying the
+    // current ETag answers 304 so later polls stay silent.
+    let script = root.join("gh-fake");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+dir='{root}'
+path=''
+etag=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -H)
+      shift
+      case "$1" in
+        If-None-Match:*) etag=$(printf '%s' "$1" | sed 's/^If-None-Match: *//') ;;
+      esac
+      ;;
+    -f)
+      # The one GraphQL read: its body is the query, so the endpoint that
+      # follows it names the request.
+      shift
+      ;;
+    api|-i|--hostname|github.com|--method|GET) ;;
+    *) path="$1" ;;
+  esac
+  shift
+done
+printf '%s\n' "$path" >> "$dir/requests"
+mode=$(cat "$dir/mode")
+case "$path" in
+  repos/acme/widget/pulls/27)
+    case "$mode" in red) current=pr-red ;; *) current=pr-green ;; esac
+    body='{{"state":"OPEN","merged":false,"head":{{"sha":"abc123"}}}}'
+    ;;
+  repos/acme/widget/commits/abc123/check-runs*)
+    case "$mode" in
+      red) current=checks-red; body='{{"check_runs":[{{"name":"build","status":"COMPLETED","conclusion":"FAILURE"}},{{"name":"test","status":"COMPLETED","conclusion":"FAILURE"}}]}}' ;;
+      *) current=checks-green; body='{{"check_runs":[{{"name":"build","status":"COMPLETED","conclusion":"SUCCESS"}},{{"name":"test","status":"COMPLETED","conclusion":"SUCCESS"}}]}}' ;;
+    esac
+    ;;
+  repos/acme/widget/commits/abc123/status*)
+    current=status
+    body='{{"statuses":[]}}'
+    ;;
+  repos/acme/widget/pulls/27/reviews*)
+    current=reviews
+    body='[]'
+    ;;
+  repos/acme/widget/issues/27/comments*|repos/acme/widget/pulls/27/comments*)
+    current=comments
+    body='[]'
+    ;;
+  graphql)
+    # The aggregate review decision, which GitHub publishes only here. It has
+    # no validator, so the request never carries an ETag.
+    current=decision
+    body='{{"data":{{"repository":{{"pullRequest":{{"reviewDecision":null}}}}}}}}'
+    ;;
+  *)
+    printf 'HTTP/2.0 404 Not Found\r\n\r\n'
+    exit 1
+    ;;
+esac
+if [ "$etag" = "$current" ]; then
+  printf 'HTTP/2.0 304 Not Modified\r\n\r\n'
+  exit 1
+fi
+printf 'HTTP/2.0 200 OK\r\nEtag: %s\r\n\r\n%s' "$current" "$body"
+"#,
+            root = root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join("mode"), "green").unwrap();
+
+    let session = std::sync::Arc::new(tokio::sync::Mutex::new(
+        crate::session_sqlite::SqliteSession::connect(":memory:", "workspace", "watch-e2e")
+            .await
+            .expect("in-memory SQLite"),
+    ));
+    let store = SessionStore::Sqlite {
+        session,
+        path: ":memory:".into(),
+    };
+    store
+        .add_ref(
+            root,
+            "watch-e2e",
+            "pr",
+            "https://github.com/acme/widget/pull/27",
+        )
+        .await
+        .unwrap();
+    let (_, background) = crate::tools::builtins(
+        crate::workspace::Workspace::new(root).unwrap(),
+        SandboxPolicy::fixed(None),
+        false,
+        None,
+    );
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: vec![(
+                AssistantMessage {
+                    content: Some("reacted".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                },
+                None,
+            )]
+            .into(),
+            calls: calls.clone(),
+        }),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        store.clone(),
+        root.into(),
+        "watch-e2e".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner = runner
+        .with_background_tasks(background.clone())
+        .with_ref_watch_interval(std::time::Duration::from_millis(25))
+        .with_ref_watch_program(script.display().to_string())
+        .with_ref_watch();
+    let (_, mut events, _status) = handle.attach();
+    let mut task = runner.start(None);
+
+    // Baseline: the main document, the aggregate decision, and the PR's
+    // reviews.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let requests = || {
+        std::fs::read_to_string(root.join("requests"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    while requests() < 5 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the watcher never completed its baseline poll"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    std::fs::write(root.join("mode"), "red").unwrap();
+
+    let mut seen = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.unwrap() {
+                AgentEvent::AssistantText(answer) if answer == "reacted" => break,
+                event => seen.push(format!("{event:?}")),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the PR transition must start an automatic turn: events={seen:?} requests={:?} mode={:?}",
+            std::fs::read_to_string(root.join("requests")).unwrap_or_default(),
+            std::fs::read_to_string(root.join("mode")).unwrap_or_default()
+        )
+    });
+
+    let contexts = calls.lock().unwrap().clone();
+    assert_eq!(contexts.len(), 1, "the transition is exactly one turn");
+    let projected = contexts[0]
+        .iter()
+        .find_map(|message| match message {
+            Message::User { content, .. } if content.starts_with(HEADER) => Some(content.clone()),
+            _ => None,
+        })
+        .expect("the model sees the automatic projection");
+    assert!(
+        projected.contains("PR acme/widget#27 检查失败：build, test（2 项）"),
+        "{projected}"
+    );
+    assert!(projected.contains(DISCLAIMER), "{projected}");
+
+    let loaded = store.load(root, "watch-e2e").await.unwrap();
+    assert!(
+        loaded.entries.iter().any(|entry| matches!(
+            entry,
+            SessionEntry::Notice { text } if text.starts_with(HEADER) && text.contains(DISCLAIMER)
+        )),
+        "the transcript carries an automatic notice"
+    );
+    assert!(
+        !loaded.entries.iter().any(|entry| matches!(
+            entry,
+            SessionEntry::Message {
+                message: Message::User { content, .. }
+            } if content.contains(HEADER)
+        )),
+        "never persisted as a user prompt"
+    );
+
+    // Let a few more polls run: the now-304 main document produces no turn.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        1,
+        "the reaction turn consumed the only scripted reply and no second turn ran"
+    );
+    task.abort();
+}
+
+/// The fake `gh` behind the "check now" tests: one PR (#27) whose single check
+/// is green while `<root>/mode` says `green` and red when it says `red`, with
+/// the ETag revalidation every poll depends on. Each invocation appends its
+/// path to `<root>/requests`, which is what these tests count.
+#[cfg(all(unix, feature = "sqlite"))]
+fn check_now_gh(root: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = root.join("gh-check-now");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+dir='{root}'
+path=''
+etag=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -H)
+      shift
+      case "$1" in
+        If-None-Match:*) etag=$(printf '%s' "$1" | sed 's/^If-None-Match: *//') ;;
+      esac
+      ;;
+    -f) shift ;;
+    api|-i|--hostname|github.com|--method|GET) ;;
+    *) path="$1" ;;
+  esac
+  shift
+done
+printf '%s\n' "$path" >> "$dir/requests"
+mode=$(cat "$dir/mode")
+case "$path" in
+  repos/acme/widget/pulls/27)
+    case "$mode" in red) current=pr-red ;; *) current=pr-green ;; esac
+    body='{{"state":"OPEN","merged":false,"head":{{"sha":"abc123"}}}}'
+    ;;
+  repos/acme/widget/commits/abc123/check-runs*)
+    case "$mode" in
+      red) current=checks-red; body='{{"check_runs":[{{"name":"build","status":"COMPLETED","conclusion":"FAILURE"}}]}}' ;;
+      *) current=checks-green; body='{{"check_runs":[{{"name":"build","status":"COMPLETED","conclusion":"SUCCESS"}}]}}' ;;
+    esac
+    ;;
+  repos/acme/widget/commits/abc123/status*) current=status; body='{{"statuses":[]}}' ;;
+  repos/acme/widget/pulls/27/reviews*) current=reviews; body='[]' ;;
+  repos/acme/widget/issues/27/comments*|repos/acme/widget/pulls/27/comments*)
+    current=comments; body='[]' ;;
+  graphql)
+    current=decision
+    body='{{"data":{{"repository":{{"pullRequest":{{"reviewDecision":null}}}}}}}}'
+    ;;
+  *)
+    printf 'HTTP/2.0 404 Not Found\r\n\r\n'
+    exit 1
+    ;;
+esac
+if [ "$etag" = "$current" ]; then
+  printf 'HTTP/2.0 304 Not Modified\r\n\r\n'
+  exit 1
+fi
+printf 'HTTP/2.0 200 OK\r\nEtag: %s\r\n\r\n%s' "$current" "$body"
+"#,
+            root = root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join("mode"), "green").unwrap();
+    script
+}
+
+/// One in-memory SQLite store holding a single linked PR for `session`.
+#[cfg(all(unix, feature = "sqlite"))]
+async fn check_now_store(session: &str, root: &std::path::Path) -> SessionStore {
+    let store = SessionStore::Sqlite {
+        session: Arc::new(tokio::sync::Mutex::new(
+            crate::session_sqlite::SqliteSession::connect(":memory:", "workspace", session)
+                .await
+                .expect("in-memory SQLite"),
+        )),
+        path: ":memory:".into(),
+    };
+    store
+        .add_ref(
+            root,
+            session,
+            "pr",
+            "https://github.com/acme/widget/pull/27",
+        )
+        .await
+        .unwrap();
+    store
+}
+
+/// How many `gh` invocations the fixture has recorded so far.
+#[cfg(all(unix, feature = "sqlite"))]
+fn gh_calls(root: &std::path::Path) -> usize {
+    std::fs::read_to_string(root.join("requests"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+/// Wait until the fixture stops being asked anything: the start-up baseline
+/// poll is over and (at an hour's cadence) nothing else will poll.
+#[cfg(all(unix, feature = "sqlite"))]
+async fn settle(root: &std::path::Path) -> usize {
+    let mut last = usize::MAX;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let now = gh_calls(root);
+        if now == last && now > 0 {
+            return now;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the watcher's baseline poll never settled (calls={now}, requests={:?})",
+            std::fs::read_to_string(root.join("requests")).unwrap_or_default()
+        );
+        last = now;
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+}
+
+/// `👁` "check now": with an hour between scheduled polls, an explicit wake must
+/// poll IMMEDIATELY — and that poll is one ordinary tick, so a real change
+/// behind it fires exactly one notice (never a second path, never a duplicate).
+#[cfg(all(unix, feature = "sqlite"))]
+#[tokio::test]
+async fn a_check_now_wake_polls_immediately_and_reports_the_change_once() {
+    use crate::ref_watch::{DISCLAIMER, HEADER, Wake};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let script = check_now_gh(root);
+    let session = format!("watch-now-{}", crate::session::new_id());
+    let store = check_now_store(&session, root).await;
+    let (_, background) = crate::tools::builtins(
+        crate::workspace::Workspace::new(root).unwrap(),
+        SandboxPolicy::fixed(None),
+        false,
+        None,
+    );
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: vec![(
+                AssistantMessage {
+                    content: Some("reacted".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                },
+                None,
+            )]
+            .into(),
+            calls: calls.clone(),
+        }),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        store.clone(),
+        root.into(),
+        session.clone(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner = runner
+        .with_background_tasks(background.clone())
+        .with_ref_watch_interval(std::time::Duration::from_secs(3600))
+        .with_ref_watch_program(script.display().to_string())
+        .with_ref_watch();
+    let (_, mut events, _status) = handle.attach();
+    let mut task = runner.start(None);
+
+    let baseline = settle(root).await;
+    // The hour-long cadence is the whole point: no timer poll is coming.
+    std::fs::write(root.join("mode"), "red").unwrap();
+    assert_eq!(gh_calls(root), baseline, "nothing may poll before the wake");
+
+    let answer = handle
+        .watch_refs_now()
+        .expect("the live runner accepts a wake");
+    let wake = tokio::time::timeout(std::time::Duration::from_secs(5), answer)
+        .await
+        .expect("the watcher answers the wake")
+        .expect("the wake reply channel is alive")
+        .expect("this session has a watcher");
+    assert_eq!(wake, Wake::Polled, "the wake ran an ordinary poll");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while gh_calls(root) == baseline {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a wake must poll immediately, not at the next hour (requests={:?})",
+            std::fs::read_to_string(root.join("requests")).unwrap_or_default()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let mut seen = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.unwrap() {
+                AgentEvent::AssistantText(answer) if answer == "reacted" => break,
+                event => seen.push(format!("{event:?}")),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the woken poll must report the change: events={seen:?}"));
+
+    let loaded = store.load(root, &session).await.unwrap();
+    let notices = loaded
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                SessionEntry::Notice { text } if text.starts_with(HEADER)
+            )
+        })
+        .count();
+    assert_eq!(notices, 1, "the pending change is exactly one notice");
+    assert!(
+        loaded.entries.iter().any(|entry| matches!(
+            entry,
+            SessionEntry::Notice { text }
+                if text.contains("检查失败：build（1 项）") && text.ends_with(DISCLAIMER)
+        )),
+        "the notice is the ordinary one"
+    );
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        1,
+        "and exactly one automatic turn"
+    );
+    task.abort();
+}
+
+/// Control for the test above: without a wake, the same setup polls NOTHING in
+/// the same short window — so the wake test cannot be passing on the timer.
+#[cfg(all(unix, feature = "sqlite"))]
+#[tokio::test]
+async fn without_a_wake_the_same_setup_polls_nothing() {
+    use crate::ref_watch::HEADER;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let script = check_now_gh(root);
+    let session = format!("watch-idle-{}", crate::session::new_id());
+    let store = check_now_store(&session, root).await;
+    let (_, background) = crate::tools::builtins(
+        crate::workspace::Workspace::new(root).unwrap(),
+        SandboxPolicy::fixed(None),
+        false,
+        None,
+    );
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: VecDeque::new(),
+            calls: calls.clone(),
+        }),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    let (runner, _handle) = SessionRunner::new(
+        agent,
+        store.clone(),
+        root.into(),
+        session.clone(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner = runner
+        .with_background_tasks(background.clone())
+        .with_ref_watch_interval(std::time::Duration::from_secs(3600))
+        .with_ref_watch_program(script.display().to_string())
+        .with_ref_watch();
+    let mut task = runner.start(None);
+
+    let baseline = settle(root).await;
+    std::fs::write(root.join("mode"), "red").unwrap();
+    // Longer than the wake test's whole deadline: a timer poll would show up.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(
+        gh_calls(root),
+        baseline,
+        "an hour's cadence must poll nothing inside this window"
+    );
+    assert_eq!(calls.lock().unwrap().len(), 0, "and no automatic turn");
+    let loaded = store.load(root, &session).await.unwrap();
+    assert!(
+        !loaded.entries.iter().any(|entry| matches!(
+            entry,
+            SessionEntry::Notice { text } if text.starts_with(HEADER)
+        )),
+        "an unpolled change is never noticed"
+    );
+    task.abort();
+}
+
+/// A rate limit is not bypassed by a manual wake: while a `403` window is in
+/// force the watcher issues NO request and the wake reports the reset instead.
+#[cfg(all(unix, feature = "sqlite"))]
+#[tokio::test]
+async fn a_rate_limited_watcher_is_not_woken_into_a_request() {
+    use crate::ref_watch::Wake;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let session = format!("watch-limited-{}", crate::session::new_id());
+    let store = check_now_store(&session, root).await;
+    // Every read is one `403` whose reset is an hour away: the watcher pauses
+    // on its baseline poll and may not poll again before that second.
+    let reset = chrono::Utc::now().timestamp() + 3600;
+    let script = root.join("gh-rate-limited");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf 'call\\n' >> '{root}/requests'\n\
+             printf 'HTTP/2.0 403 Forbidden\\r\\nX-RateLimit-Reset: {reset}\\r\\n\\r\\n{{}}'\n",
+            root = root.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (_, background) = crate::tools::builtins(
+        crate::workspace::Workspace::new(root).unwrap(),
+        SandboxPolicy::fixed(None),
+        false,
+        None,
+    );
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: VecDeque::new(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    let (runner, handle) =
+        SessionRunner::new(agent, store, root.into(), session, IdlePolicy::WaitForInput);
+    let runner = runner
+        .with_background_tasks(background.clone())
+        .with_ref_watch_interval(std::time::Duration::from_secs(3600))
+        .with_ref_watch_program(script.display().to_string())
+        .with_ref_watch();
+    let mut task = runner.start(None);
+
+    let baseline = settle(root).await;
+    assert_eq!(baseline, 1, "one rate-limited read ends the baseline poll");
+
+    let answer = handle.watch_refs_now().expect("the runner accepts a wake");
+    let wake = tokio::time::timeout(std::time::Duration::from_secs(5), answer)
+        .await
+        .expect("the watcher answers the wake")
+        .expect("the wake reply channel is alive")
+        .expect("this session has a watcher");
+    match wake {
+        Wake::RateLimited { until } => {
+            let until = until.expect("a reset names the instant it ends at");
+            assert!(
+                until >= reset - 1,
+                "the reported reset is GitHub's ({until} vs {reset})"
+            );
+        }
+        other => panic!("a paused watcher must report the limit, got {other:?}"),
+    }
+    // The pause is a real pause: no request before the reset.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        gh_calls(root),
+        baseline,
+        "a wake must not issue a request before X-RateLimit-Reset (requests={:?})",
+        std::fs::read_to_string(root.join("requests")).unwrap_or_default()
+    );
+    task.abort();
 }

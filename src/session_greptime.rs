@@ -72,8 +72,39 @@ CREATE TABLE IF NOT EXISTS running_tasks (
 )
 "#;
 
+/// DDL for the session PR/issue link table. Idempotent. One row per
+/// (workspace, session, normalised url): the URL ALONE is the identity and
+/// `kind` is an attribute of it, so linking one URL as a plain `link` and
+/// again as a `pr` is one link and an unlink by URL needs no kind.
+/// `created_at_us` is the TIME INDEX and is therefore part of the row
+/// identity, so it is DERIVED FROM THE URL ([`session_ref_time_us`]) instead
+/// of the wall clock: the same URL always maps to the same row, which is what
+/// makes a repeated add a rewrite and a removal exact. This is a separate row
+/// table on purpose: links are not session metadata, so writes never touch
+/// the `sessions` snapshot log.
+///
+/// The column is `ref_url`, NOT `url`: `url` is a reserved keyword in
+/// GreptimeDB 1.2 and the SQL parser rejects an unquoted `url` identifier
+/// BEFORE `IF NOT EXISTS` is evaluated, so a `url` column made every connect
+/// fail (`cannot create session_refs table`). Renaming removes the landmine;
+/// quoting it would only hide it. Only the SQL column name changed — the Rust
+/// API still returns `(kind, url)`.
+const CREATE_TABLE_SESSION_REFS: &str = r#"
+CREATE TABLE IF NOT EXISTS session_refs (
+    workspace_id STRING NOT NULL,
+    session_id STRING NOT NULL,
+    ref_url STRING NOT NULL,
+    kind STRING NOT NULL,
+    created_at_us TIMESTAMP(9) NOT NULL TIME INDEX,
+    PRIMARY KEY (workspace_id, session_id, ref_url)
+) WITH (
+    sst_format = 'flat',
+)
+"#;
+
 /// DDL for the sessions metadata table. Idempotent. NOT `append_mode`
-/// (unlike `session_entries`) so `delete_meta` can DELETE rows.
+/// (unlike `session_entries`): rows are never deleted, so the engine has no
+/// reason to keep the table append-only.
 ///
 /// Semantics: an append-only lifecycle AUDIT log, not a one-row-per-session
 /// upsert table. Every create/touch appends a COMPLETE snapshot row
@@ -113,6 +144,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     pinned BOOLEAN NULL,
     archived BOOLEAN NULL,
     writer STRING NULL,
+    acp_session_id STRING NULL,
     entry_count BIGINT NOT NULL DEFAULT 0,
     parent_session_id STRING NULL,
     parent_task_id BIGINT NULL,
@@ -164,6 +196,125 @@ CREATE TABLE IF NOT EXISTS usage_entries (
 
 fn advance_cursor(cursor: &AtomicI64, next: i64) {
     cursor.fetch_max(next, Ordering::AcqRel);
+}
+
+/// Epoch of the derived link timestamps: 2020-01-01T00:00:00Z in µs.
+const SESSION_REF_EPOCH_US: i64 = 1_577_836_800_000_000;
+
+/// The stable TIME INDEX of one session link.
+///
+/// A Greptime row is identified by (primary key, time index), so a fresh
+/// wall-clock `created_at_us` per insert made two adds of the same URL two
+/// distinct rows. Deriving the time index from the URL alone pins each
+/// logical link to one row: a repeated add — under any `kind`, which is only
+/// an attribute — rewrites the same row, and an unlink by URL matches it.
+/// Link order is therefore the URL order, not creation order — links have no
+/// meaningful creation order.
+fn session_ref_time_us(url: &str) -> i64 {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(url.as_bytes());
+    let digest = hasher.finalize();
+    let offset = u64::from_be_bytes(digest[..8].try_into().expect("sha256 digest prefix"));
+    SESSION_REF_EPOCH_US + (offset % 1_000_000_000) as i64
+}
+
+/// One stored link row: (session, url, kind, created_at_us).
+type StoredLinkRow = (String, String, String, i64);
+
+/// One step of the connect-time link normalization, in execution order.
+/// `created_us` is the row identity's time index, so a delete names exactly
+/// one stored row and can never take out the survivor an insert just wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RefRewrite {
+    Insert {
+        session: String,
+        url: String,
+        kind: String,
+        created_us: i64,
+    },
+    Delete {
+        session: String,
+        url: String,
+        created_us: i64,
+    },
+}
+
+/// The steps that collapse `stored` onto one row per (session, canonical url):
+/// the rule SQLite applies on connect
+/// ([`crate::session_sqlite`]'s `normalize_session_ref_urls`).
+///
+/// A row written before URLs became the link identity can spell the object
+/// non-canonically (`…/pull/27#discussion`, `…/Acme/Widget/pull/27`). The
+/// unlink is an EXACT url match, so such a row could not be removed from its
+/// chip, and re-adding the object left a second row for it.
+///
+/// Three properties this order is built around:
+/// - INSERT before DELETE within one object, so an interrupted run leaves the
+///   link readable under its old spelling (the next connect collapses it) and
+///   no link can ever be lost.
+/// - The survivor keeps the EARLIEST `created_at_us` row's `kind` — the chip
+///   keeps the kind the human first linked it as — and is written at the time
+///   index derived from its canonical URL, which is exactly the row identity a
+///   later add or unlink of that object computes. That also re-pins a row whose
+///   legacy wall-clock index is not derived yet: the index is part of the row
+///   identity, so a stale one would make the next add of that link a second row.
+/// - A row already at its canonical URL AND at its derived time index produces
+///   no step at all: a connect on a normalized table only reads.
+fn session_ref_rewrite(stored: &[StoredLinkRow]) -> Vec<RefRewrite> {
+    // Keyed by the stored ROW identity (canonical url, created_at_us) so merge
+    // lag that leaves physical duplicates collapses here; the key order
+    // (session, canonical url, created_at_us, stored url) puts each object's
+    // earliest row first, which is the survivor.
+    let mut rows: std::collections::BTreeMap<(String, String, i64, String), String> =
+        std::collections::BTreeMap::new();
+    for (session, url, kind, created) in stored {
+        let canonical =
+            crate::session_store::canonical_ref_url(url).unwrap_or_else(|_| url.clone());
+        rows.insert(
+            (session.clone(), canonical, *created, url.clone()),
+            kind.clone(),
+        );
+    }
+    let entries: Vec<_> = rows.into_iter().collect();
+    let mut steps = Vec::new();
+    let mut index = 0;
+    while index < entries.len() {
+        let session = entries[index].0.0.clone();
+        let canonical = entries[index].0.1.clone();
+        let survivor_kind = entries[index].1.clone();
+        let created_us = session_ref_time_us(&canonical);
+        let mut replaced = Vec::new();
+        while index < entries.len()
+            && entries[index].0.0 == session
+            && entries[index].0.1 == canonical
+        {
+            let (_, _, created, url) = &entries[index].0;
+            if url != &canonical || *created != created_us {
+                replaced.push((url.clone(), *created));
+            }
+            index += 1;
+        }
+        if replaced.is_empty() {
+            continue;
+        }
+        steps.push(RefRewrite::Insert {
+            session: session.clone(),
+            url: canonical,
+            kind: survivor_kind,
+            created_us,
+        });
+        steps.extend(
+            replaced
+                .into_iter()
+                .map(|(url, created_us)| RefRewrite::Delete {
+                    session: session.clone(),
+                    url,
+                    created_us,
+                }),
+        );
+    }
+    steps
 }
 
 pub struct GreptimeSession {
@@ -234,6 +385,10 @@ impl GreptimeSession {
             .await
             .context("cannot create running_tasks table")?;
         client
+            .execute(CREATE_TABLE_SESSION_REFS, &[])
+            .await
+            .context("cannot create session_refs table")?;
+        client
             .execute(CREATE_TABLE_SESSIONS, &[])
             .await
             .context("cannot create sessions table")?;
@@ -258,6 +413,7 @@ impl GreptimeSession {
         let mut pinned_available = true;
         let mut archived_available = true;
         let mut writer_available = true;
+        let mut acp_available = true;
         let columns: Vec<String> = client
             .query(
                 "SELECT column_name FROM information_schema.columns \
@@ -310,6 +466,24 @@ impl GreptimeSession {
                     tracing::warn!(
                         "e-agent: cannot add sessions.archived column (session archiving unavailable): \
                          {error:#}"
+                    );
+                }
+            }
+        }
+        if !columns.iter().any(|c| c == "acp_session_id") {
+            match client
+                .execute(
+                    "ALTER TABLE sessions ADD COLUMN acp_session_id STRING NULL",
+                    &[],
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(error) => {
+                    acp_available = false;
+                    tracing::warn!(
+                        "e-agent: cannot add sessions.acp_session_id column (ACP session reuse \
+                         unavailable): {error:#}"
                     );
                 }
             }
@@ -438,12 +612,16 @@ impl GreptimeSession {
         // touches rewrite complete rows without re-reading immutable
         // columns. The table is append-only; the newest row per session
         // wins (ORDER BY last_active_at DESC LIMIT 1).
-        let cached_meta =
-            if title_available && pinned_available && archived_available && writer_available {
-                let meta_row = client
+        let cached_meta = if title_available
+            && pinned_available
+            && archived_available
+            && writer_available
+            && acp_available
+        {
+            let meta_row = client
                     .query_opt(
                         "SELECT created_at, last_active_at, model, \"role\", entry_count, \
-                            parent_session_id, parent_task_id, title, pinned, archived, writer \
+                            parent_session_id, parent_task_id, title, pinned, archived, writer, acp_session_id \
                      FROM sessions \
                      WHERE workspace_id = $1 AND session_id = $2 \
                      ORDER BY last_active_at DESC LIMIT 1",
@@ -451,24 +629,25 @@ impl GreptimeSession {
                     )
                     .await
                     .context("cannot query session metadata")?;
-                meta_row.map(|row| SessionMeta {
-                    session_id: session_id.to_string(),
-                    created_at: row.get("created_at"),
-                    last_active_at: row.get("last_active_at"),
-                    model: row.get("model"),
-                    role: row.get("role"),
-                    entry_count: row.get("entry_count"),
-                    parent_session_id: row.get("parent_session_id"),
-                    parent_task_id: row.get("parent_task_id"),
-                    title: row.get("title"),
-                    pinned: row.get("pinned"),
-                    archived: row.get("archived"),
-                    writer: row.get("writer"),
-                    label: None, // label lives in running_tasks, resolved at list time
-                })
-            } else {
-                None
-            };
+            meta_row.map(|row| SessionMeta {
+                session_id: session_id.to_string(),
+                created_at: row.get("created_at"),
+                last_active_at: row.get("last_active_at"),
+                model: row.get("model"),
+                role: row.get("role"),
+                entry_count: row.get("entry_count"),
+                parent_session_id: row.get("parent_session_id"),
+                parent_task_id: row.get("parent_task_id"),
+                title: row.get("title"),
+                pinned: row.get("pinned"),
+                archived: row.get("archived"),
+                acp_session_id: row.get("acp_session_id"),
+                writer: row.get("writer"),
+                label: None, // label lives in running_tasks, resolved at list time
+            })
+        } else {
+            None
+        };
 
         let backend_fp = crate::session_store::backend_instance_fingerprint("greptime", conn);
         let session = Self {
@@ -485,6 +664,9 @@ impl GreptimeSession {
         session.advance_next_seq(max_seq.checked_add(1).context(format!(
             "max_seq overflow in connect for session '{session_id}'"
         ))?);
+        // Collapse link rows written before URLs became the link identity —
+        // the repair SQLite already does on connect.
+        session.normalize_session_refs().await;
         Ok(session)
     }
 
@@ -2183,13 +2365,14 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
 
     /// Latest metadata snapshot for one session, or `None` when the
     /// session has no row yet (brand-new session, or a subagent whose
-    /// parent has not written its row yet).
-    async fn load_meta_row(&self, session_id: &str) -> Result<Option<SessionMeta>> {
+    /// parent has not written its row yet). Also the existence check the
+    /// session-link write path uses.
+    pub(crate) async fn load_meta_row(&self, session_id: &str) -> Result<Option<SessionMeta>> {
         let row = self
             .client
             .query_opt(
                 "SELECT created_at, last_active_at, model, \"role\", entry_count, \
-                        parent_session_id, parent_task_id, title, pinned, archived, writer \
+                        parent_session_id, parent_task_id, title, pinned, archived, writer, acp_session_id \
                  FROM sessions \
                  WHERE workspace_id = $1 AND session_id = $2 \
                  ORDER BY last_active_at DESC LIMIT 1",
@@ -2209,6 +2392,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
             title: row.get("title"),
             pinned: row.get("pinned"),
             archived: row.get("archived"),
+            acp_session_id: row.get("acp_session_id"),
             writer: row.get("writer"),
             label: None, // label lives in running_tasks, resolved at list time
         }))
@@ -2225,8 +2409,9 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
             .execute(
                 "INSERT INTO sessions \
                  (workspace_id, session_id, created_at, last_active_at, model, \"role\", \
-                  entry_count, parent_session_id, parent_task_id, title, pinned, archived, writer) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                  entry_count, parent_session_id, parent_task_id, title, pinned, archived, writer, \
+                  acp_session_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
                 &[
                     &self.workspace_id,
                     &meta.session_id,
@@ -2241,6 +2426,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
                     &meta.pinned,
                     &meta.archived,
                     &meta.writer,
+                    &meta.acp_session_id,
                 ],
             )
             .await
@@ -2299,6 +2485,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
                 .or_else(|| existing.parent_session_id.clone()),
             parent_task_id: parent_task_id.or(existing.parent_task_id),
             title: existing.title.clone(),
+            acp_session_id: existing.acp_session_id.clone(),
             pinned: existing.pinned,
             archived: existing.archived,
             writer: None, // stamped by insert_meta with the writing process
@@ -2372,6 +2559,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
             parent_session_id: parent_session_id.map(str::to_owned),
             parent_task_id,
             title: title.map(str::to_owned), // a fresh session may be named at creation (subagent label)
+            acp_session_id: None,            // no ACP conversation until `acp_prompt` runs
             pinned: None,                    // a fresh session is unpinned until the user pins it
             archived: None, // a fresh session is unarchived until the user archives it
             writer: None,   // stamped by insert_meta with the writing process
@@ -2415,7 +2603,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
     /// (`build` → `create_meta`); the no-op guard only protects callers
     /// against racing a session that was never created.
     ///
-    /// `session_id` is explicit (like [`Self::delete_meta`]) so a
+    /// `session_id` is explicit (like [`Self::set_pinned`]) so a
     /// workspace-scoped meta store can rename historical sessions it is
     /// not bound to; for the bound session the cached snapshot is used
     /// (and refreshed) so the rename is immediately visible to later
@@ -2430,6 +2618,41 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
             return Ok(());
         };
         meta.title = title.map(str::to_owned);
+        meta.last_active_at = us_to_datetime(next_event_time_us());
+        self.insert_meta(&mut meta).await?;
+        if session_id == self.session_id {
+            *self.cached_meta.lock().unwrap() = Some(meta);
+        }
+        Ok(())
+    }
+
+    /// The ACP session id this session last used, or `None` when it never
+    /// ran `acp_prompt` (also `None` for a session with no metadata row).
+    pub async fn acp_session_id(&self, session_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .load_meta_row(session_id)
+            .await?
+            .and_then(|meta| meta.acp_session_id))
+    }
+
+    /// Record (or clear) the ACP session id: appends one full snapshot row
+    /// with the new value and a fresh `last_active_at`, exactly like
+    /// [`Self::set_title`]. Never self-creates (R3): a session with no
+    /// metadata row is a no-op `Ok`.
+    pub async fn set_acp_session_id(
+        &self,
+        session_id: &str,
+        acp_session_id: Option<&str>,
+    ) -> Result<()> {
+        let meta = if session_id == self.session_id {
+            self.effective_meta().await?
+        } else {
+            self.load_meta_row(session_id).await?
+        };
+        let Some(mut meta) = meta else {
+            return Ok(());
+        };
+        meta.acp_session_id = acp_session_id.map(str::to_owned);
         meta.last_active_at = us_to_datetime(next_event_time_us());
         self.insert_meta(&mut meta).await?;
         if session_id == self.session_id {
@@ -2638,6 +2861,9 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
                 title: row.get("title"),
                 pinned: row.get("pinned"),
                 archived: row.get("archived"),
+                // The list projection aggregates a fixed column set and does
+                // not carry the ACP session id.
+                acp_session_id: None,
                 writer: row.get("writer"),
                 label: None, // label lives in running_tasks, resolved at list time
             })
@@ -2663,7 +2889,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
             .client
             .query(
                 "SELECT created_at, last_active_at, model, \"role\", entry_count, \
-                        parent_session_id, parent_task_id, title, pinned, archived, writer \
+                        parent_session_id, parent_task_id, title, pinned, archived, writer, acp_session_id \
                  FROM sessions \
                  WHERE workspace_id = $1 AND session_id = $2 \
                  ORDER BY last_active_at ASC",
@@ -2685,30 +2911,11 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
                 title: row.get("title"),
                 pinned: row.get("pinned"),
                 archived: row.get("archived"),
+                acp_session_id: row.get("acp_session_id"),
                 writer: row.get("writer"),
                 label: None, // label lives in running_tasks, resolved at list time
             })
             .collect())
-    }
-
-    /// Hide a session from the sessions list: delete ALL of its metadata
-    /// rows (the complete audit trail). Resume still works because
-    /// `session_entries` is untouched. Known limitation (documented, per
-    /// the audit-log design without tombstones): a later
-    /// [`Self::backfill_sessions`] bootstrap run re-creates the row from
-    /// the transcript, so hiding is scoped to the current server lifetime.
-    pub async fn delete_meta(&self, session_id: &str) -> Result<()> {
-        self.client
-            .execute(
-                "DELETE FROM sessions WHERE workspace_id = $1 AND session_id = $2",
-                &[&self.workspace_id, &session_id],
-            )
-            .await
-            .context("cannot delete session metadata")?;
-        if session_id == self.session_id {
-            *self.cached_meta.lock().unwrap() = None;
-        }
-        Ok(())
     }
 
     /// One-time bootstrap migration: aggregate `session_entries` per
@@ -2757,11 +2964,12 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
                 entry_count: row.get("entry_count"),
                 parent_session_id: None,
                 parent_task_id: None,
-                title: None,    // pre-table sessions have no user-assigned name
-                pinned: None,   // pre-table sessions are unpinned
-                archived: None, // pre-table sessions are unarchived
-                writer: None,   // stamped by insert_meta with the writing process
-                label: None,    // label lives in running_tasks, resolved at list time
+                title: None,          // pre-table sessions have no user-assigned name
+                pinned: None,         // pre-table sessions are unpinned
+                archived: None,       // pre-table sessions are unarchived
+                acp_session_id: None, // pre-table sessions have no ACP conversation
+                writer: None,         // stamped by insert_meta with the writing process
+                label: None,          // label lives in running_tasks, resolved at list time
             })
             .await?;
         }
@@ -2831,6 +3039,172 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
             .await
             .context("cannot clear background task")?;
         Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Session links (`session_refs` row table)
+    // ------------------------------------------------------------------
+    //
+    // Links are keyed by the session id passed explicitly (a workspace-
+    // scoped `meta_store` can serve historical sessions the same way).
+
+    /// Every (kind, url) link for one session, in URL order. `GROUP BY` makes
+    /// the read one row per logical link even if merge lag leaves same-URL
+    /// rows in the table for a while.
+    pub async fn session_refs(&self, session_id: &str) -> Result<Vec<(String, String)>> {
+        let rows = self
+            .client
+            .query(
+                "SELECT kind, ref_url FROM session_refs \
+                 WHERE workspace_id = $1 AND session_id = $2 \
+                 GROUP BY kind, ref_url \
+                 ORDER BY ref_url",
+                &[&self.workspace_id, &session_id],
+            )
+            .await
+            .context("cannot load session links")?;
+        Ok(rows
+            .iter()
+            .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
+            .collect())
+    }
+
+    /// Candidate `(session, url)` links for one GitHub object number: the cheap
+    /// `LIKE` half of the search only
+    /// ([`crate::session_store::ref_url_number_suffix`]). It never decides —
+    /// [`crate::session_store::ref_url_matches_number`] does, for both backends.
+    /// `GROUP BY` (not `DISTINCT`) collapses same-url rows merge lag may leave
+    /// visible, the same way the per-session read does.
+    pub async fn session_ref_candidates(&self, number: u64) -> Result<Vec<(String, String)>> {
+        let suffix = crate::session_store::ref_url_number_suffix(number);
+        let rows = self
+            .client
+            .query(
+                "SELECT session_id, ref_url FROM session_refs \
+                 WHERE workspace_id = $1 AND ref_url LIKE $2 \
+                 GROUP BY session_id, ref_url",
+                &[&self.workspace_id, &suffix],
+            )
+            .await
+            .context("cannot search session links")?;
+        Ok(rows
+            .iter()
+            .map(|row| (row.get::<_, String>(0), row.get::<_, String>(1)))
+            .collect())
+    }
+
+    /// Insert one link. The time index is derived from the URL, so re-adding
+    /// the same URL (under any `kind`) writes the SAME row: one link survives
+    /// and its `kind` attribute is the one last stated.
+    pub async fn add_session_ref(&self, session_id: &str, kind: &str, url: &str) -> Result<()> {
+        let created_at = us_to_datetime(session_ref_time_us(url));
+        self.client
+            .execute(
+                "INSERT INTO session_refs \
+                 (workspace_id, session_id, ref_url, kind, created_at_us) \
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[&self.workspace_id, &session_id, &url, &kind, &created_at],
+            )
+            .await
+            .context("cannot record session link")?;
+        Ok(())
+    }
+
+    /// Delete one link by URL. `kind` is an attribute, so an unlink neither
+    /// infers nor needs it. Absent rows are a no-op.
+    pub async fn remove_session_ref(&self, session_id: &str, url: &str) -> Result<()> {
+        self.client
+            .execute(
+                "DELETE FROM session_refs \
+                 WHERE workspace_id = $1 AND session_id = $2 AND ref_url = $3",
+                &[&self.workspace_id, &session_id, &url],
+            )
+            .await
+            .context("cannot remove session link")?;
+        Ok(())
+    }
+
+    /// Rewrite every non-canonical link row of this WORKSPACE as the object it
+    /// denotes, once per connect ([`session_ref_rewrite`] decides the steps and
+    /// their order). Workspace-scoped rather than session-scoped because the
+    /// table is one table: a meta store (`META_STORE_SENTINEL`) serves the
+    /// workspace's historical sessions, and the chips of any of them read the
+    /// same rows.
+    ///
+    /// Best effort, like the ALTER migrations in `connect`: a repair must never
+    /// make a session unopenable, and an un-normalized row only degrades that
+    /// one link's chip (it stays readable; it cannot be unlinked by URL).
+    async fn normalize_session_refs(&self) {
+        let rows = match self
+            .client
+            .query(
+                "SELECT session_id, ref_url, kind, created_at_us FROM session_refs \
+                 WHERE workspace_id = $1",
+                &[&self.workspace_id],
+            )
+            .await
+        {
+            Ok(rows) => rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.get::<_, String>("session_id"),
+                        row.get::<_, String>("ref_url"),
+                        row.get::<_, String>("kind"),
+                        datetime_to_us(row.get::<_, chrono::NaiveDateTime>("created_at_us")),
+                    )
+                })
+                .collect::<Vec<StoredLinkRow>>(),
+            Err(error) => {
+                tracing::warn!(
+                    "e-agent: cannot read session links for normalization \
+                     (non-canonical link spellings stay): {error:#}"
+                );
+                return;
+            }
+        };
+        for step in session_ref_rewrite(&rows) {
+            let outcome = match &step {
+                RefRewrite::Insert {
+                    session,
+                    url,
+                    kind,
+                    created_us,
+                } => {
+                    let created_at = us_to_datetime(*created_us);
+                    self.client
+                        .execute(
+                            "INSERT INTO session_refs \
+                             (workspace_id, session_id, ref_url, kind, created_at_us) \
+                             VALUES ($1, $2, $3, $4, $5)",
+                            &[&self.workspace_id, session, url, kind, &created_at],
+                        )
+                        .await
+                }
+                RefRewrite::Delete {
+                    session,
+                    url,
+                    created_us,
+                } => {
+                    let created_at = us_to_datetime(*created_us);
+                    self.client
+                        .execute(
+                            "DELETE FROM session_refs \
+                             WHERE workspace_id = $1 AND session_id = $2 AND ref_url = $3 \
+                               AND created_at_us = $4",
+                            &[&self.workspace_id, session, url, &created_at],
+                        )
+                        .await
+                }
+            };
+            if let Err(error) = outcome {
+                tracing::warn!(
+                    "e-agent: cannot normalize session link {step:?} \
+                     (non-canonical link spellings stay): {error:#}"
+                );
+                return;
+            }
+        }
     }
 
     /// Look up one surviving row's full command by task id (the `/api/tasks`
@@ -3151,6 +3525,436 @@ mod tests {
         assert!(source.contains("ORDER BY seq DESC, event_time DESC LIMIT $5"));
         assert!(source.contains("ORDER BY seq DESC, event_time DESC LIMIT $4"));
         assert!(source.contains("pub async fn load_older_located"));
+    }
+
+    /// The link time index is derived from the URL, so one URL always maps
+    /// to the same (primary key, time index) row — that is what makes a
+    /// repeated add a rewrite instead of a second row, and what lets an
+    /// unlink name only the URL.
+    #[test]
+    fn session_ref_time_index_is_derived_from_the_url() {
+        let first = session_ref_time_us("https://github.com/acme/widget/pull/25");
+        assert_eq!(
+            first,
+            session_ref_time_us("https://github.com/acme/widget/pull/25"),
+            "the same link must land on the same row"
+        );
+        assert!(first >= SESSION_REF_EPOCH_US);
+        assert!(first < SESSION_REF_EPOCH_US + 1_000_000_000);
+        // Different URLs stay different timestamps.
+        for url in [
+            "https://github.com/acme/widget/pull/26",
+            "https://example.com/docs/x",
+        ] {
+            assert_ne!(first, session_ref_time_us(url), "{url}");
+        }
+    }
+
+    /// Every `"`-delimited string literal in `source`. Escapes are skipped so
+    /// a `\"` cannot end a literal early; a raw string's body is returned
+    /// from its opening quote (the SQL here has no `"` inside except the
+    /// pre-existing `"role"` quoting, which merely splits one literal in two).
+    fn string_literals(source: &str) -> Vec<&str> {
+        let bytes = source.as_bytes();
+        let mut out = Vec::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] != b'"' {
+                index += 1;
+                continue;
+            }
+            let start = index + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'"' {
+                if bytes[end] == b'\\' {
+                    end += 1;
+                }
+                end += 1;
+            }
+            if let Some(literal) = source.get(start..end) {
+                out.push(literal);
+            }
+            index = end + 1;
+        }
+        out
+    }
+
+    /// `url` is a reserved keyword in GreptimeDB 1.2: an unquoted `url`
+    /// column name fails the SQL PARSER, which runs before `IF NOT EXISTS`, so
+    /// one bad identifier made every `connect` fail on an otherwise empty
+    /// database. The link table's column is `ref_url`.
+    ///
+    /// This inspects statement TEXT, not a live parser (no server needed): no
+    /// SQL literal in this file may carry a bare `url` identifier, and every
+    /// statement against `session_refs` must name `ref_url`.
+    #[test]
+    fn link_sql_never_uses_the_reserved_url_keyword_as_a_column() {
+        fn tokens(literal: &str) -> Vec<&str> {
+            literal
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|token| !token.is_empty())
+                .collect()
+        }
+        fn is_sql(literal: &str) -> bool {
+            let text = literal.trim_start();
+            [
+                "CREATE TABLE",
+                "ALTER TABLE",
+                "SELECT ",
+                "INSERT INTO",
+                "DELETE FROM",
+                "UPDATE ",
+            ]
+            .iter()
+            .any(|verb| text.starts_with(verb))
+        }
+
+        let source = include_str!("session_greptime.rs");
+        let sql: Vec<&str> = string_literals(source)
+            .into_iter()
+            .filter(|literal| is_sql(literal))
+            .collect();
+        let refs: Vec<&str> = sql
+            .iter()
+            .copied()
+            .filter(|literal| tokens(literal).contains(&"session_refs"))
+            .collect();
+
+        for statement in &sql {
+            assert!(
+                !tokens(statement).contains(&"url"),
+                "unquoted `url` identifier (reserved in GreptimeDB) in: {statement}"
+            );
+        }
+        // The DDL plus the read, add, remove and two normalize statements, plus
+        // the live test's read-back: fewer means the scan missed a statement.
+        assert!(
+            refs.len() >= 7,
+            "expected every session_refs statement to be scanned, got {}",
+            refs.len()
+        );
+        for statement in &refs {
+            assert!(
+                tokens(statement).contains(&"ref_url"),
+                "session_refs statement must use the ref_url column: {statement}"
+            );
+        }
+        assert!(tokens(CREATE_TABLE_SESSION_REFS).contains(&"ref_url"));
+        assert!(
+            sql.iter()
+                .any(|statement| statement.contains("session_refs"))
+        );
+    }
+
+    /// The sidebar filter's number query, as TEXT (runs without a server): the
+    /// SQL only NARROWS candidates on the number suffix and never names
+    /// `pull`/`issues` — GreptimeDB's `LIKE` is case-sensitive while SQLite's
+    /// is not, so the answer comes from the shared
+    /// [`crate::session_store::ref_url_matches_number`] predicate instead of
+    /// from whichever engine runs it.
+    #[test]
+    fn the_number_search_sql_only_narrows_and_never_decides() {
+        let suffix = crate::session_store::ref_url_number_suffix(29);
+        assert_eq!(suffix, "%/29");
+        assert!(!suffix.ends_with('%'), "a trailing % would match 290");
+        assert!(!suffix.contains("pull") && !suffix.contains("issues"));
+
+        let source = include_str!("session_greptime.rs");
+        let query = source
+            .split("pub async fn session_ref_candidates")
+            .nth(1)
+            .and_then(|rest| rest.split("pub async fn add_session_ref").next())
+            .expect("the number query must be in this file");
+        assert!(query.contains("ref_url LIKE $2"), "{query}");
+        assert!(
+            !query.contains("pull") && !query.contains("issues"),
+            "which object a url denotes is the shared predicate's call, \
+             not this SQL's: {query}"
+        );
+        assert!(
+            !query.contains("LIKE '%29"),
+            "the number is never baked into the literal SQL: {query}"
+        );
+    }
+
+    /// Against a live database (skipped without `GREPTIME_PG`): the same rows
+    /// the SQLite store test uses must answer identically here — `29` finds
+    /// exactly the session linking `…/pull/29`, while a look-alike query
+    /// parameter, an extra path segment and `/PULL/29` (which SQLite's
+    /// case-insensitive `LIKE` would have accepted) are all "not that object".
+    /// A fresh workspace id keeps the answer independent of rows left in the
+    /// shared database.
+    #[tokio::test]
+    async fn sessions_linking_finds_only_the_exact_object_number() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let wid = derive_workspace_id(Path::new(&format!(
+            "/tmp/e-agent-test-refsearch-{}",
+            crate::session::new_id()
+        )));
+        let sid = format!("test-gt-refsearch-{}", crate::session::new_id());
+        let session =
+            std::sync::Arc::new(GreptimeSession::connect(&conn, &wid, &sid).await.unwrap());
+        let store = crate::session_store::SessionStore::Greptime {
+            session: session.clone(),
+            conn: conn.clone(),
+        };
+        let root = Path::new("/tmp");
+        let (exact, neighbour, none) = ("gt-ref-29", "gt-ref-129", "gt-ref-none");
+        let lookalikes = [
+            ("gt-ref-lookalike", "https://example.com/?next=/pull/29"),
+            (
+                "gt-ref-extra",
+                "https://github.com/acme/widget/pull/29/files",
+            ),
+            ("gt-ref-upper", "https://github.com/acme/widget/PULL/29"),
+        ];
+        session
+            .add_session_ref(exact, "pr", "https://github.com/acme/widget/pull/29")
+            .await
+            .unwrap();
+        // Both object forms of the number count, and one session is one id.
+        session
+            .add_session_ref(exact, "issue", "https://github.com/acme/widget/issues/29")
+            .await
+            .unwrap();
+        session
+            .add_session_ref(neighbour, "pr", "https://github.com/acme/widget/pull/129")
+            .await
+            .unwrap();
+        for (owner, url) in lookalikes {
+            session.add_session_ref(owner, "link", url).await.unwrap();
+        }
+
+        assert_eq!(
+            store.sessions_linking(root, 29).await.unwrap(),
+            vec![exact.to_string()],
+            ".../pull/129, ?next=/pull/29, .../pull/29/files and /PULL/29 \
+             must not answer 29"
+        );
+        assert_eq!(
+            store.sessions_linking(root, 129).await.unwrap(),
+            vec![neighbour.to_string()]
+        );
+        assert!(
+            !store
+                .sessions_linking(root, 29)
+                .await
+                .unwrap()
+                .contains(&none.to_string()),
+            "the session with no link is never a hit"
+        );
+        assert!(store.sessions_linking(root, 291).await.unwrap().is_empty());
+        for (target, url) in [
+            (exact, "https://github.com/acme/widget/pull/29"),
+            (exact, "https://github.com/acme/widget/issues/29"),
+            (neighbour, "https://github.com/acme/widget/pull/129"),
+        ] {
+            session.remove_session_ref(target, url).await.unwrap();
+        }
+        for (owner, url) in lookalikes {
+            session.remove_session_ref(owner, url).await.unwrap();
+        }
+    }
+
+    /// A fake `session_refs` table for tests without a server: it applies the
+    /// SAME row effects the connect-time rewrite's INSERT and DELETE issue
+    /// (both keyed by the exact row identity url + time index), so the plan can
+    /// be replayed — and interrupted at every step — without a live database.
+    #[derive(Default)]
+    struct FakeRefTable {
+        /// (url, kind, created_at_us)
+        rows: Vec<(String, String, i64)>,
+    }
+
+    impl FakeRefTable {
+        fn apply(&mut self, step: &RefRewrite) {
+            match step {
+                RefRewrite::Insert {
+                    url,
+                    kind,
+                    created_us,
+                    ..
+                } => {
+                    self.rows
+                        .retain(|(stored, _, created)| !(stored == url && created == created_us));
+                    self.rows.push((url.clone(), kind.clone(), *created_us));
+                }
+                RefRewrite::Delete {
+                    url, created_us, ..
+                } => self
+                    .rows
+                    .retain(|(stored, _, created)| !(stored == url && created == created_us)),
+            }
+        }
+
+        /// The kinds a chip list would show for one object: every row whose
+        /// stored spelling can be canonicalized to it. Empty = the link is
+        /// GONE; more than one = the same object shown twice.
+        fn object_kinds(&self, canonical: &str) -> Vec<String> {
+            self.rows
+                .iter()
+                .filter(|(url, _, _)| {
+                    crate::session_store::canonical_ref_url(url).is_ok_and(|url| url == canonical)
+                })
+                .map(|(_, kind, _)| kind.clone())
+                .collect()
+        }
+    }
+
+    /// Connect-time normalization of pre-canonicalization link rows. A stored
+    /// spelling that is not the object (`#discussion…`, `pulls`, the owner's
+    /// casing) is collapsed onto the canonical URL; in a GreptimeDB where the
+    /// unlink is an EXACT url match, such a row could not be removed from its
+    /// chip and re-adding the object left a second row for it.
+    ///
+    /// Replayed against [`FakeRefTable`] because there is no server here: the
+    /// survivor is written BEFORE its old spellings are dropped, so a crash
+    /// between the two statements leaves the link readable (the next connect
+    /// collapses it again) instead of losing it.
+    #[test]
+    fn link_rewrite_collapses_legacy_spellings_without_losing_the_link() {
+        let canonical = "https://github.com/acme/widget/pull/27";
+        let fragment = "https://github.com/Acme/Widget/pull/27#discussion_r1729";
+        let pulls = "https://github.com/acme/widget/pulls/27";
+        let derived = session_ref_time_us(canonical);
+        // Two spellings of ONE object, the earliest one a `pr`: the survivor
+        // keeps that kind, not the `link` stated last.
+        let stored: Vec<StoredLinkRow> = vec![
+            ("s".into(), fragment.into(), "pr".into(), 100),
+            ("s".into(), pulls.into(), "link".into(), 200),
+        ];
+
+        let steps = session_ref_rewrite(&stored);
+        assert_eq!(
+            steps,
+            vec![
+                RefRewrite::Insert {
+                    session: "s".into(),
+                    url: canonical.into(),
+                    kind: "pr".into(),
+                    created_us: derived,
+                },
+                RefRewrite::Delete {
+                    session: "s".into(),
+                    url: fragment.into(),
+                    created_us: 100,
+                },
+                RefRewrite::Delete {
+                    session: "s".into(),
+                    url: pulls.into(),
+                    created_us: 200,
+                },
+            ],
+            "the survivor is inserted first, at the time index a later add of \
+             the object computes; then the rows it replaces are deleted"
+        );
+
+        let mut table = FakeRefTable {
+            rows: stored
+                .iter()
+                .map(|(_, url, kind, created)| (url.clone(), kind.clone(), *created))
+                .collect(),
+        };
+        assert_eq!(
+            table.object_kinds(canonical),
+            ["pr", "link"],
+            "the legacy table shows one object twice"
+        );
+        for (index, step) in steps.iter().enumerate() {
+            table.apply(step);
+            assert!(
+                !table.object_kinds(canonical).is_empty(),
+                "interrupted after step {index} ({step:?}): the link is gone"
+            );
+        }
+        assert_eq!(
+            table.rows,
+            vec![(canonical.to_string(), "pr".to_string(), derived)],
+            "one row, one chip: the exact row a later add or unlink of the \
+             object names"
+        );
+
+        // A second connect only reads: the repair is idempotent.
+        let normalized: Vec<StoredLinkRow> = table
+            .rows
+            .iter()
+            .map(|(url, kind, created)| ("s".to_string(), url.clone(), kind.clone(), *created))
+            .collect();
+        assert!(session_ref_rewrite(&normalized).is_empty());
+        // A link with no canonical spelling to change (`example.org`) still
+        // needs its LEGACY time index re-pinned to the derived one — it is part
+        // of the row identity, so a wall-clock index would make the next add of
+        // that link a second row. Nothing else is touched: another session's
+        // normalized row yields no step.
+        let plain = "https://example.org/docs/x";
+        let stale: Vec<StoredLinkRow> = vec![
+            ("s".into(), plain.into(), "link".into(), 7),
+            ("t".into(), canonical.into(), "pr".into(), derived),
+        ];
+        assert_eq!(
+            session_ref_rewrite(&stale),
+            vec![
+                RefRewrite::Insert {
+                    session: "s".into(),
+                    url: plain.into(),
+                    kind: "link".into(),
+                    created_us: session_ref_time_us(plain),
+                },
+                RefRewrite::Delete {
+                    session: "s".into(),
+                    url: plain.into(),
+                    created_us: 7,
+                },
+            ]
+        );
+        // Already-normalized rows (canonical url at the derived index) are
+        // only read, whatever their kind or session.
+        let normalized_plain: Vec<StoredLinkRow> = vec![(
+            "s".into(),
+            plain.into(),
+            "link".into(),
+            session_ref_time_us(plain),
+        )];
+        assert!(session_ref_rewrite(&normalized_plain).is_empty());
+    }
+
+    /// Against a live database: the same URL added once as `link` and once
+    /// as `pr` leaves exactly ONE row (the URL is the identity, `kind` is an
+    /// attribute), and unlink by URL clears it without knowing the kind.
+    #[tokio::test]
+    async fn session_ref_double_add_keeps_one_row() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let wid = workspace_id();
+        let sid = format!("test-gt-refs-{}", crate::session::new_id());
+        let session = GreptimeSession::connect(&conn, &wid, &sid).await.unwrap();
+        let url = "https://github.com/acme/widget/pull/25";
+        session.add_session_ref(&sid, "link", url).await.unwrap();
+        session.add_session_ref(&sid, "pr", url).await.unwrap();
+        assert_eq!(
+            session.session_refs(&sid).await.unwrap(),
+            vec![("pr".to_string(), url.to_string())],
+            "one URL, one row, the last stated kind"
+        );
+        let rows = session
+            .client
+            .query(
+                "SELECT kind, ref_url FROM session_refs \
+                 WHERE workspace_id = $1 AND session_id = $2",
+                &[&wid, &sid],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "one logical link = one physical row");
+        session.remove_session_ref(&sid, url).await.unwrap();
+        assert!(session.session_refs(&sid).await.unwrap().is_empty());
     }
 
     #[test]
@@ -6390,6 +7194,7 @@ mod tests {
             title: Some("a title".into()),
             pinned: Some(true),
             archived: Some(true),
+            acp_session_id: None,
             writer: None,
             label: None,
         };
@@ -6446,6 +7251,7 @@ mod tests {
             title: None,
             pinned: None,
             archived: None,
+            acp_session_id: None,
             writer: None,
             label: None,
         };
@@ -6982,7 +7788,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sessions_meta_create_list_touch_audit_delete() {
+    async fn sessions_meta_create_list_touch_audit() {
         let conn = conn_str();
         if conn == "skipped" {
             eprintln!("skipping: GREPTIME_PG not set");
@@ -7065,22 +7871,6 @@ mod tests {
         assert!(
             latest.last_active_at > created.last_active_at,
             "touch must advance last_active_at"
-        );
-
-        // delete hides the session entirely (all audit rows gone).
-        session.delete_meta(&sid).await.unwrap();
-        assert!(
-            session.audit_meta(&sid).await.unwrap().is_empty(),
-            "delete removes the full audit trail"
-        );
-        assert!(
-            !session
-                .list_meta()
-                .await
-                .unwrap()
-                .iter()
-                .any(|m| m.session_id == sid),
-            "deleted session must not be listed"
         );
     }
 
@@ -7226,10 +8016,6 @@ mod tests {
         let mut children = session.child_session_ids(&root).await.unwrap();
         children.sort();
         assert_eq!(children, vec![other_to_root.clone()]);
-
-        for child_id in [&old_root_to_null, &other_to_root, &latest_other] {
-            session.delete_meta(child_id).await.unwrap();
-        }
     }
 
     #[tokio::test]
@@ -7406,9 +8192,6 @@ mod tests {
             1,
             "parent-less create over an existing parent-less row must not append"
         );
-
-        session.delete_meta(&sid).await.unwrap();
-        session2.delete_meta(&sid2).await.unwrap();
     }
 
     /// Missing-model backfill: rows written by `backfill_sessions`
@@ -7491,8 +8274,6 @@ mod tests {
             Some("model-y"),
             "the first recorded model wins"
         );
-
-        session.delete_meta(&sid).await.unwrap();
     }
 
     #[tokio::test]
@@ -7792,8 +8573,5 @@ mod tests {
             1,
             "second backfill appends nothing"
         );
-
-        // Clean up this run's meta row (entries stay — no deletion API).
-        session.delete_meta(&sid).await.unwrap();
     }
 }

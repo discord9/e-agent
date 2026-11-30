@@ -335,7 +335,6 @@ async def run_sidebar_actions(c):
     """列表页移除后的功能迁移：所有会话操作都从侧边栏完成。"""
     pinned = {"main-pinned": True, "main-normal": False, "main-legacy": False}
     archived = {"main-archived": True, "main-normal": False, "main-legacy": False}
-    deleted = set()
     base = [
         S("main-pinned", None, "置顶会话", True),
         S("main-normal", None, "普通会话", True),
@@ -347,8 +346,6 @@ async def run_sidebar_actions(c):
     def sessions():
         out = []
         for item in base:
-            if item["id"] in deleted:
-                continue
             row = dict(item)
             if row["id"] in pinned:
                 row["pinned"] = pinned[row["id"]]
@@ -381,17 +378,10 @@ async def run_sidebar_actions(c):
         await route.fulfill(status=201, content_type="application/json",
                             body=json.dumps({"id": sid, "status": "Idle"}))
 
-    async def on_delete(route, url, method):
-        sid = url.split("/api/sessions/")[1]
-        deleted.add(sid)
-        c.records["delete"].append(url)
-        await route.fulfill(status=204, content_type="application/json", body="")
-
     c.extra_handlers.extend([
         (lambda url, method: method == "PUT" and url.endswith("/pin"), on_pin),
         (lambda url, method: method == "PUT" and url.endswith("/archive"), on_archive),
         (lambda url, method: method == "POST" and url.rstrip("/").endswith("/api/sessions"), on_create),
-        (lambda url, method: method == "DELETE" and "/api/sessions/" in url, on_delete),
     ])
 
     await c.start()
@@ -434,14 +424,6 @@ async def run_sidebar_actions(c):
     await c.page.wait_for_timeout(300)
     c.check("sidebar actions：archive PUT true",
             c.records["archive"][-1][1] == '{"archived":true}', str(c.records["archive"]))
-
-    # delete：树行删除后缓存和 DOM 都移除。
-    legacy_row = c.page.locator("#sidebarTree .tree-row", has_text="旧服务器会话").first
-    await legacy_row.locator(".tree-del").click()
-    await c.page.wait_for_timeout(300)
-    c.check("sidebar actions：DELETE 发出", c.records["delete"][-1].endswith("/main-legacy"), str(c.records["delete"]))
-    c.check("sidebar actions：删除后树行消失",
-            await c.page.locator("#sidebarTree .tree-row", has_text="旧服务器会话").count() == 0, "")
 
     # 旧 server 降级提示不崩。
     c.pin_status = 404

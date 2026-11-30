@@ -551,12 +551,44 @@ fn project_main_status(state: &mut TuiState, status: &SessionStatus) {
         SessionStatus::Compacting => Some(BusyState::compacting()),
         SessionStatus::WaitingInput(request) => {
             state.waiting_question = request.questions.first().map(|q| q.prompt.clone());
+            let options = request
+                .questions
+                .first()
+                .map(|q| q.options.clone())
+                .unwrap_or_default();
+            // Keep the highlight on a status frame that re-publishes the SAME
+            // question (e.g. an async question registered meanwhile).
+            if options != state.waiting_options {
+                state.waiting_selection = 0;
+            }
+            // A typed answer belongs to the question it was typed for: a new ask
+            // starts empty, while the same ask re-published keeps it. A strict
+            // question never carries one at all.
+            let free_text = request
+                .questions
+                .first()
+                .is_some_and(|question| question.free_text);
+            if !free_text || state.waiting_call_id.as_deref() != Some(request.call_id.as_str()) {
+                state.waiting_text.clear();
+            }
+            state.waiting_free_text = free_text;
+            state.waiting_options = options;
+            // The rendered list is answered with the id it was CAPTURED with,
+            // captured here, together with the options: a later status frame
+            // (another frontend answered this ask, a different one opened) must
+            // not retarget the keys the user is about to press.
+            state.waiting_call_id = Some(request.call_id.clone());
             None
         }
         SessionStatus::Idle | SessionStatus::Finished(_) => None,
     };
     if !matches!(status, SessionStatus::WaitingInput(_)) {
         state.waiting_question = None;
+        state.waiting_options.clear();
+        state.waiting_free_text = false;
+        state.waiting_text.clear();
+        state.waiting_call_id = None;
+        state.waiting_selection = 0;
     }
 }
 
@@ -616,6 +648,13 @@ where
     );
     if active && is_cancel(key) {
         handle.cancel();
+        return Ok(KeyHandled::Continue);
+    }
+    // A pending question's list (and the typed answer of a `free_text` one)
+    // claims its keys before scroll handling and before Esc's "leave the view"
+    // meaning: Esc clears a started answer first and only then exits. The list
+    // answers with the call id it was captured with, not the live one.
+    if waiting_call_id.is_some() && state.handle_option_key(key, handle) {
         return Ok(KeyHandled::Continue);
     }
     if !active && is_exit(key) {

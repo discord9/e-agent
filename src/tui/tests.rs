@@ -36,6 +36,8 @@ async fn main_waiting_submission_is_call_id_bound_and_preserves_conflicts() {
         questions: vec![crate::runner::UserQuestion {
             id: "q".into(),
             prompt: "?".into(),
+            options: Vec::new(),
+            free_text: false,
         }],
     };
     emitter.set_status(SessionStatus::WaitingInput(request));
@@ -82,6 +84,8 @@ async fn main_waiting_submission_routes_matching_answer_through_key_handler() {
             questions: vec![crate::runner::UserQuestion {
                 id: "q".into(),
                 prompt: "?".into(),
+                options: Vec::new(),
+                free_text: false,
             }],
         },
     ));
@@ -110,6 +114,487 @@ async fn main_waiting_submission_routes_matching_answer_through_key_handler() {
     );
 }
 
+/// A pending question with fixed options turns the input box into a
+/// selectable list: ↑/↓ move the highlight, Enter and 1..9 submit the right
+/// option id through the one `submit_prompt_with_call_id` path.
+#[tokio::test]
+async fn main_option_question_moves_selection_and_submits_the_chosen_id() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    let request = option_request();
+    emitter.set_status(SessionStatus::WaitingInput(request.clone()));
+    let mut state = TuiState::default();
+    project_main_status(&mut state, &SessionStatus::WaitingInput(request.clone()));
+    assert_eq!(state.waiting_options.len(), 2);
+    assert_eq!(state.waiting_selection, 0);
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+    let mut events =
+        futures_util::stream::iter(Vec::<Result<crossterm::event::Event, std::io::Error>>::new())
+            .peekable();
+    let sessions = Sessions::default();
+    let (sender, _receiver) = mpsc::unbounded_channel();
+    // Same call the pre-draw urgent peek and the select branch share.
+    macro_rules! press {
+        ($code:expr) => {
+            handle_pressed_key(
+                &mut state,
+                KeyEvent::new($code, KeyModifiers::empty()),
+                &handle,
+                &handle.status(),
+                &sessions,
+                &sender,
+                &mut terminal,
+                &mut events,
+            )
+            .await
+            .unwrap()
+        };
+    }
+    // ↑/↓ only move the highlight; they never submit and never wrap past the
+    // ends (the list owns the key, so the scrollback does not move).
+    press!(KeyCode::Down);
+    assert_eq!(state.waiting_selection, 1);
+    press!(KeyCode::Down);
+    assert_eq!(state.waiting_selection, 1);
+    assert!(commands.try_recv().is_err());
+    press!(KeyCode::Up);
+    assert_eq!(state.waiting_selection, 0);
+    press!(KeyCode::Down);
+    // Enter submits the HIGHLIGHTED option's id.
+    press!(KeyCode::Enter);
+    match commands.try_recv().unwrap() {
+        crate::runner::SessionCommand::Answer {
+            call_id,
+            answers,
+            option,
+        } => {
+            assert_eq!(call_id, "perm-call");
+            assert_eq!(
+                option.as_deref(),
+                Some("deny"),
+                "the id travels with the answer"
+            );
+            assert_eq!(
+                answers,
+                vec![("perm".to_owned(), "Selected option: deny (拒绝)".to_owned())]
+            );
+        }
+        _ => panic!("expected the structured answer command"),
+    }
+    // Digits are 1-based shortcuts that select and submit in one keystroke.
+    emitter.set_status(SessionStatus::WaitingInput(request.clone()));
+    project_main_status(&mut state, &SessionStatus::WaitingInput(request.clone()));
+    press!(KeyCode::Char('1'));
+    assert_eq!(state.waiting_selection, 0);
+    match commands.try_recv().unwrap() {
+        crate::runner::SessionCommand::Answer { answers, .. } => assert_eq!(
+            answers,
+            vec![(
+                "perm".to_owned(),
+                "Selected option: allow-once (允许一次)".to_owned()
+            )]
+        ),
+        _ => panic!("expected the structured answer command"),
+    }
+    // Printable keys must not accumulate into the invisible free-text buffer.
+    emitter.set_status(SessionStatus::WaitingInput(request.clone()));
+    project_main_status(&mut state, &SessionStatus::WaitingInput(request.clone()));
+    press!(KeyCode::Char('x'));
+    assert!(state.input.text.is_empty());
+    assert!(commands.try_recv().is_err());
+}
+
+/// One key press against the main view, with the terminal/event-stream/registry
+/// the handler only needs to accept the key. Returns the handler's outcome so a
+/// test can assert on Esc's "leave the view" meaning.
+async fn press_main(state: &mut TuiState, handle: &RunnerHandle, code: KeyCode) -> KeyHandled {
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+    let mut events =
+        futures_util::stream::iter(Vec::<Result<crossterm::event::Event, std::io::Error>>::new())
+            .peekable();
+    let sessions = Sessions::default();
+    let (sender, _receiver) = mpsc::unbounded_channel();
+    handle_pressed_key(
+        state,
+        KeyEvent::new(code, KeyModifiers::empty()),
+        handle,
+        &handle.status(),
+        &sessions,
+        &sender,
+        &mut terminal,
+        &mut events,
+    )
+    .await
+    .unwrap()
+}
+
+/// On a `free_text` question a digit is an ordinary character, not a shortcut:
+/// a typed answer may START with one (option 2 must not be submitted behind the
+/// user's back), while a strict question keeps the 1..9 shortcuts.
+#[tokio::test]
+async fn main_free_text_question_types_a_leading_digit_instead_of_picking_it() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    let request = free_text_option_request();
+    emitter.set_status(SessionStatus::WaitingInput(request.clone()));
+    let mut state = TuiState::default();
+    project_main_status(&mut state, &SessionStatus::WaitingInput(request));
+    press_main(&mut state, &handle, KeyCode::Char('2')).await;
+    assert_eq!(state.waiting_text, "2", "the digit is typed, not submitted");
+    assert!(
+        commands.try_recv().is_err(),
+        "no option is approved by typing a digit"
+    );
+    assert_eq!(
+        state.waiting_selection, 0,
+        "the highlight never moved to the digit's option"
+    );
+    press_main(&mut state, &handle, KeyCode::Enter).await;
+    match commands.try_recv().unwrap() {
+        crate::runner::SessionCommand::Answer {
+            answers, option, ..
+        } => {
+            assert_eq!(option, None, "a typed digit answer names no option");
+            assert_eq!(answers, vec![("perm".to_owned(), "2".to_owned())]);
+        }
+        _ => panic!("expected the structured answer command"),
+    }
+
+    // The same key on a strict question still picks option 1 in one keystroke.
+    let strict = option_request();
+    emitter.set_status(SessionStatus::WaitingInput(strict.clone()));
+    project_main_status(&mut state, &SessionStatus::WaitingInput(strict));
+    press_main(&mut state, &handle, KeyCode::Char('1')).await;
+    assert!(
+        state.waiting_text.is_empty(),
+        "a strict question has no text mode"
+    );
+    match commands.try_recv().unwrap() {
+        crate::runner::SessionCommand::Answer { option, .. } => {
+            assert_eq!(option.as_deref(), Some("allow-once"))
+        }
+        _ => panic!("expected the structured answer command"),
+    }
+}
+
+/// A `free_text` option question (the producer said the options are
+/// suggestions) also takes the human's own words: a printable key starts a
+/// typed answer and Enter submits it through the same
+/// `submit_prompt_with_call_id` path, with no option id attached.
+#[tokio::test]
+async fn main_free_text_option_question_submits_a_typed_answer() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    let request = free_text_option_request();
+    emitter.set_status(SessionStatus::WaitingInput(request.clone()));
+    let mut state = TuiState::default();
+    project_main_status(&mut state, &SessionStatus::WaitingInput(request));
+    assert!(state.waiting_free_text);
+    press_main(&mut state, &handle, KeyCode::Char('华')).await;
+    press_main(&mut state, &handle, KeyCode::Char('南')).await;
+    assert_eq!(state.waiting_text, "华南");
+    assert!(
+        state.input.text.is_empty(),
+        "the inert composer must not collect the answer"
+    );
+    assert!(commands.try_recv().is_err(), "typing submits nothing");
+    press_main(&mut state, &handle, KeyCode::Enter).await;
+    match commands.try_recv().unwrap() {
+        crate::runner::SessionCommand::Answer {
+            call_id,
+            answers,
+            option,
+        } => {
+            assert_eq!(call_id, "perm-call");
+            assert_eq!(option, None, "a typed answer names no option");
+            assert_eq!(answers, vec![("perm".to_owned(), "华南".to_owned())]);
+        }
+        _ => panic!("expected the structured answer command"),
+    }
+    assert!(
+        state.waiting_text.is_empty(),
+        "the accepted answer clears the typed buffer"
+    );
+}
+
+/// Backspace eats the typed answer and, once it is empty, hands the keys back
+/// to the option list: Enter then submits the highlighted id.
+#[tokio::test]
+async fn main_free_text_backspace_to_empty_returns_the_keys_to_the_options() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    let request = free_text_option_request();
+    emitter.set_status(SessionStatus::WaitingInput(request.clone()));
+    let mut state = TuiState::default();
+    project_main_status(&mut state, &SessionStatus::WaitingInput(request));
+    press_main(&mut state, &handle, KeyCode::Down).await;
+    assert_eq!(state.waiting_selection, 1);
+    press_main(&mut state, &handle, KeyCode::Char('n')).await;
+    assert_eq!(state.waiting_text, "n");
+    press_main(&mut state, &handle, KeyCode::Backspace).await;
+    assert!(state.waiting_text.is_empty());
+    assert!(commands.try_recv().is_err(), "editing submits nothing");
+    press_main(&mut state, &handle, KeyCode::Enter).await;
+    match commands.try_recv().unwrap() {
+        crate::runner::SessionCommand::Answer {
+            answers, option, ..
+        } => {
+            assert_eq!(option.as_deref(), Some("deny"));
+            assert_eq!(
+                answers,
+                vec![("perm".to_owned(), "Selected option: deny (拒绝)".to_owned())]
+            );
+        }
+        _ => panic!("expected the structured answer command"),
+    }
+}
+
+/// Esc edits the started answer instead of leaving the view; with nothing
+/// typed it keeps its usual meaning.
+#[tokio::test]
+async fn main_free_text_esc_clears_the_typed_answer_before_leaving() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    let request = free_text_option_request();
+    emitter.set_status(SessionStatus::WaitingInput(request.clone()));
+    let mut state = TuiState::default();
+    project_main_status(&mut state, &SessionStatus::WaitingInput(request));
+    press_main(&mut state, &handle, KeyCode::Char('a')).await;
+    assert_eq!(state.waiting_text, "a");
+    assert!(matches!(
+        press_main(&mut state, &handle, KeyCode::Esc).await,
+        KeyHandled::Continue
+    ));
+    assert!(state.waiting_text.is_empty());
+    assert!(commands.try_recv().is_err(), "the ask is still open");
+    assert!(
+        matches!(
+            press_main(&mut state, &handle, KeyCode::Esc).await,
+            KeyHandled::Exit
+        ),
+        "with nothing typed Esc still leaves the view"
+    );
+}
+
+/// A strict question (ACP permission) is untouched: no text mode, printable
+/// keys stay swallowed, Esc keeps leaving, and Enter still submits the
+/// highlighted option id.
+#[tokio::test]
+async fn main_strict_option_question_never_enters_text_mode() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    let request = option_request();
+    assert!(!request.questions[0].free_text);
+    emitter.set_status(SessionStatus::WaitingInput(request.clone()));
+    let mut state = TuiState::default();
+    project_main_status(&mut state, &SessionStatus::WaitingInput(request));
+    assert!(!state.waiting_free_text);
+    press_main(&mut state, &handle, KeyCode::Char('x')).await;
+    assert!(state.waiting_text.is_empty(), "no text answer is collected");
+    assert!(state.input.text.is_empty(), "nor the invisible composer");
+    assert!(commands.try_recv().is_err());
+    assert!(matches!(
+        press_main(&mut state, &handle, KeyCode::Esc).await,
+        KeyHandled::Exit
+    ));
+    press_main(&mut state, &handle, KeyCode::Enter).await;
+    match commands.try_recv().unwrap() {
+        crate::runner::SessionCommand::Answer { option, .. } => {
+            assert_eq!(option.as_deref(), Some("allow-once"))
+        }
+        _ => panic!("expected the structured answer command"),
+    }
+}
+
+/// A key is answered with the call id the rendered list was CAPTURED with,
+/// never the one that happens to be live: another frontend can answer ask A
+/// and ask B can open before the next redraw, and a key meant for A must never
+/// approve B.
+#[tokio::test]
+async fn main_option_submission_uses_the_captured_call_id_not_the_live_one() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    let shown = option_request();
+    emitter.set_status(SessionStatus::WaitingInput(shown.clone()));
+    let mut state = TuiState::default();
+    project_main_status(&mut state, &SessionStatus::WaitingInput(shown.clone()));
+    assert_eq!(state.waiting_call_id.as_deref(), Some("perm-call"));
+    // Ask B opens before the redraw: the screen still shows A's list.
+    let fresh = crate::runner::UserInputRequest {
+        call_id: "perm-call-2".into(),
+        questions: shown.questions.clone(),
+    };
+    emitter.set_status(SessionStatus::WaitingInput(fresh.clone()));
+    assert!(
+        matches!(
+            &*handle.status().borrow(),
+            SessionStatus::WaitingInput(request) if request.call_id == "perm-call-2"
+        ),
+        "the live question is B"
+    );
+
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+    let mut events =
+        futures_util::stream::iter(Vec::<Result<crossterm::event::Event, std::io::Error>>::new())
+            .peekable();
+    let sessions = Sessions::default();
+    let (sender, _receiver) = mpsc::unbounded_channel();
+    handle_pressed_key(
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        &handle,
+        &handle.status(),
+        &sessions,
+        &sender,
+        &mut terminal,
+        &mut events,
+    )
+    .await
+    .unwrap();
+    // The key answers A, the ask the user was looking at. A is no longer open,
+    // so the runner refuses it — and B is never answered with A's option.
+    assert!(
+        commands.try_recv().is_err(),
+        "a key meant for A must never approve the live ask B"
+    );
+    // Proof that B was untouched: it is still answerable with its own id.
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some("perm-call-2".into()), "deny".into()),
+        crate::runner::PromptSubmission::Answered
+    );
+    match commands.try_recv().unwrap() {
+        crate::runner::SessionCommand::Answer { call_id, .. } => {
+            assert_eq!(call_id, "perm-call-2")
+        }
+        _ => panic!("expected the structured answer command"),
+    }
+
+    // Once B is drawn, the capture follows it.
+    project_main_status(&mut state, &SessionStatus::WaitingInput(fresh));
+    assert_eq!(state.waiting_call_id.as_deref(), Some("perm-call-2"));
+}
+
+/// The typed answer of a `free_text` option question renders on its own row
+/// under the list, so typing is never invisible while the options stay on
+/// screen.
+#[test]
+fn draw_shows_the_typed_answer_row_under_the_free_text_options() {
+    let mut state = TuiState {
+        waiting_question: Some("Allow?".into()),
+        waiting_options: option_request().questions[0].options.clone(),
+        waiting_free_text: true,
+        waiting_text: "华南".into(),
+        ..Default::default()
+    };
+    let backend = ratatui::backend::TestBackend::new(60, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    draw(&mut terminal, &mut state).unwrap();
+    let buffer = terminal.backend().buffer();
+    let rows: Vec<String> = (0..24)
+        .map(|y| {
+            (0..60)
+                .map(|x| buffer[(x, y)].symbol().chars().next().unwrap_or(' '))
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect();
+    let squashed: Vec<String> = rows.iter().map(|row| row.replace(' ', "")).collect();
+    let first = squashed
+        .iter()
+        .position(|row| row.contains("1.允许一次"))
+        .unwrap_or_else(|| panic!("option 1 not drawn: {rows:?}"));
+    let typed = squashed
+        .iter()
+        .position(|row| row.contains("回答:华南"))
+        .unwrap_or_else(|| panic!("typed answer row not drawn: {rows:?}"));
+    assert_eq!(
+        typed,
+        first + 2,
+        "the typed answer sits under both options: {rows:?}"
+    );
+    assert!(
+        squashed[first + 1].contains("2.拒绝"),
+        "the options stay visible: {rows:?}"
+    );
+}
+
+/// The list replaces the free-text buffer inside the SAME input box; the
+/// highlighted row uses the panel's selection background.
+#[test]
+fn draw_shows_the_pending_option_list_in_the_input_box() {
+    let mut state = TuiState {
+        waiting_question: Some("Allow?".into()),
+        waiting_options: option_request().questions[0].options.clone(),
+        waiting_selection: 1,
+        ..Default::default()
+    };
+    let backend = ratatui::backend::TestBackend::new(60, 12);
+    let mut terminal = Terminal::new(backend).unwrap();
+    draw(&mut terminal, &mut state).unwrap();
+    let buffer = terminal.backend().buffer();
+    let rows: Vec<String> = (0..12)
+        .map(|y| {
+            (0..60)
+                .map(|x| buffer[(x, y)].symbol().chars().next().unwrap_or(' '))
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect();
+    // TestBackend pads every wide (CJK) glyph with a placeholder cell, so the
+    // comparisons run on the space-free row text.
+    let squashed: Vec<String> = rows.iter().map(|row| row.replace(' ', "")).collect();
+    let first = squashed
+        .iter()
+        .position(|row| row.contains("1.允许一次"))
+        .unwrap_or_else(|| panic!("option 1 not drawn: {rows:?}"));
+    let second = squashed
+        .iter()
+        .position(|row| row.contains("2.拒绝"))
+        .unwrap_or_else(|| panic!("option 2 not drawn: {rows:?}"));
+    assert_eq!(second, first + 1, "one row per option: {rows:?}");
+    assert!(
+        rows.iter().any(|row| row.contains("waiting: Allow?")),
+        "the question keeps the input-box title: {rows:?}"
+    );
+    assert!(
+        squashed[second].contains("仅此一次"),
+        "the description rides on the option row: {:?}",
+        rows[second]
+    );
+    // The highlighted row carries the selection background, the other one the
+    // plain panel background.
+    let selected_bg = buffer[(1, second as u16)].bg;
+    let other_bg = buffer[(1, first as u16)].bg;
+    assert_eq!(selected_bg, SOLARIZED_LIGHT.selection);
+    assert_ne!(other_bg, SOLARIZED_LIGHT.selection);
+}
+
+fn option_request() -> crate::runner::UserInputRequest {
+    crate::runner::UserInputRequest {
+        call_id: "perm-call".into(),
+        questions: vec![crate::runner::UserQuestion {
+            id: "perm".into(),
+            prompt: "Allow?".into(),
+            options: vec![
+                crate::runner::UserOption {
+                    id: "allow-once".into(),
+                    label: "允许一次".into(),
+                    description: None,
+                },
+                crate::runner::UserOption {
+                    id: "deny".into(),
+                    label: "拒绝".into(),
+                    description: Some("仅此一次".into()),
+                },
+            ],
+            free_text: false,
+        }],
+    }
+}
+
+/// The same option list, but its producer says the options are suggestions
+/// (`request_user_input`), so the TUI also accepts a typed answer.
+fn free_text_option_request() -> crate::runner::UserInputRequest {
+    let mut request = option_request();
+    request.questions[0].free_text = true;
+    request
+}
+
 #[test]
 fn main_status_projection_clears_waiting_question_for_all_non_waiting_states() {
     let mut state = TuiState {
@@ -123,6 +608,7 @@ fn main_status_projection_clears_waiting_question_for_all_non_waiting_states() {
     ] {
         project_main_status(&mut state, &status);
         assert!(state.waiting_question.is_none());
+        assert!(state.waiting_call_id.is_none(), "no id outlives its list");
     }
     project_main_status(&mut state, &SessionStatus::Busy);
     assert!(state.waiting_question.is_none());
@@ -144,6 +630,8 @@ async fn attached_waiting_submission_routes_and_restores_unicode_cursor_on_confl
             questions: vec![crate::runner::UserQuestion {
                 id: "q".into(),
                 prompt: "?".into(),
+                options: Vec::new(),
+                free_text: false,
             }],
         },
     ));
