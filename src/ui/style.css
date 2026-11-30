@@ -431,7 +431,7 @@
   }
   /* 会话 PR/issue 链接 chips：固定两行，宽度再窄也不把按钮塞到 chips 那一行。
        行 1  .chat-ref-scroll-wrap → 横向滚动区，占满整行宽度
-       行 2  .chat-ref-actions     → `+ 链接` / `↻`（以及以后同组的图标），右对齐
+       行 2  .chat-ref-actions     → `+ 链接` / `↻`（以及以后同组的图标），左对齐、紧贴 chips 起点
      块本身 `flex: 0 0 100%`：永远整行，宽度与 chips 数量无关 —— 所以头部高度
      不随机链接数量变化（只是比单行布局高出一个按钮行，这是有意的）。 */
   .chat-refs {
@@ -675,7 +675,8 @@
     align-items: center;
     gap: 4px;
     flex: none;
-    align-self: flex-end;   /* 第二行，右对齐 */
+    align-self: flex-start; /* 第二行，左对齐：它们操作的是上面那排 chip，
+                               贴着起点比横跨整屏更好够、阅读顺序也更连贯 */
   }
   .chat-ref-actions > button {
     flex: none;
