@@ -52,13 +52,18 @@ MARKS = [REF(47, "ready", 185), REF(23, "needs", 5), REF(31, "approved", 400),
           "label": "gitlab.example.com/acme/widget#9", "short": "acme/widget#9",
           "kind": "link", "state": "open", "state_age_secs": 400}]
 
-# 计时用：全量响应里这三条链接都是 age=5。紧凑轮询**不返回**「计时的会话」
+# 计时用：权威全量里这三条链接都是 age=5。紧凑轮询**不返回**「计时的会话」
 # （它的观测时刻必须保留、继续变老），而「翻分钟的会话」和「同链接的会话」会
 # 带着 age=70 回来（前者跨过一分钟桶，后者和「计时的会话」**同一个 URL**：
 # 观测时刻属于「这一行」，不能按裸 URL 共享）。
 TIMED = [REF(32, "open", 5)]
 CROSSING = [REF(33, "ready", 5)]
 SAMEDUP = [REF(32, "open", 5)]   # 和 TIMED 完全同 URL，另一条行
+# 状态会变的那一行：权威全量给 READY/400s（老且 stale），紧凑窗口改成 NEEDS/5s，
+# 再下一轮窗口把它整个省略——它必须保持 NEEDS（用它自己的观测时刻），
+# 不能退回底本里的 READY。
+FLAKY_READY = [REF(34, "ready", 400)]
+FLAKY_NEEDS = [REF(34, "needs", 5)]
 
 SESSIONS = [
     S("refs-marks", "带链接的会话", refs=MARKS),
@@ -66,26 +71,34 @@ SESSIONS = [
     S("refs-timed", "计时的会话", refs=TIMED),
     S("refs-crossing", "翻分钟的会话", refs=CROSSING),
     S("refs-sameurl", "同链接的会话", refs=SAMEDUP),
+    S("refs-flaky", "改状态的会话", refs=FLAKY_READY),
 ]
 
-TOTALS = {"roots": 5, "archived": 0, "historical_children": 0, "all": 5}
+TOTALS = {"roots": 6, "archived": 0, "historical_children": 0, "all": 6}
 
 
 async def run_refs_sidebar(c):
-    # 两个阶段都走紧凑轮询的形状（partial + 同一份 totals）：树签名里包含
-    # totals/child_counts/summaries，所以只有让「行集合」变化而摘要不变，才能
-    # 证明后面的节点替换与否只跟年龄有关。
-    #   阶段一：响应带回全部行，每条链接都带着自己的 state_age_secs。
-    #   阶段二：响应带回「翻分钟的会话」和「同链接的会话」（两者年龄都变老）；
-    #          「计时的会话」不再被返回（它的观测时刻必须保留、继续变老），哪怕
-    #          「同链接的会话」返回的是**同一个 URL**——共用 URL 做键就会把它
-    #          的年龄顶成 70 秒。
-    phase = {"value": "full"}
+    # 三个阶段：
+    #   1) authoritative：裸数组（权威全量）→ 建立全量底本，每条链接都带
+    #      自己的 state_age_secs。
+    #   2) window-a：紧凑响应带回「翻分钟的会话」「同链接的会话」（年龄都变老）
+    #      和「改状态的会话」（state READY→NEEDS）；「计时的会话」不再被返回
+    #      （它的观测时刻必须保留、继续变老），哪怕「同链接的会话」返回的是
+    #      **同一个 URL**——共用 URL 做键就会把它的年龄顶成 70 秒。
+    #   3) window-b：紧凑响应把「改状态的会话」整个省略：它必须还是 NEEDS
+    #      （窗口行写回了全量底本），而不是退回底本里的 READY。
+    phase = {"value": "authoritative"}
+    clock = {"t": 1000}
 
     def sessions_payload():
-        rows = SESSIONS if phase["value"] == "full" else [
+        if phase["value"] == "authoritative":
+            return SESSIONS
+        rows = [
             S("refs-crossing", "翻分钟的会话", refs=[REF(33, "ready", 70)]),
-            S("refs-sameurl", "同链接的会话", refs=[REF(32, "open", 70)])]
+            S("refs-sameurl", "同链接的会话", refs=[REF(32, "open", 70)]),
+        ]
+        if phase["value"] == "window-a":
+            rows.append(S("refs-flaky", "改状态的会话", refs=FLAKY_NEEDS))
         return {"partial": True, "totals": TOTALS, "child_counts": {}, "summaries": {},
                 "sessions": rows}
 
@@ -148,6 +161,18 @@ async def run_refs_sidebar(c):
     c.check("没有 refs 的行不出现 .tree-refs",
             await plain.count() == 1 and await plain.locator(".tree-refs").count() == 0, "")
 
+    # ---------- 一之二、权威全量里的 READY/400s ----------
+    flaky = tree.locator(".tree-row", has_text="改状态的会话").first
+    flaky_ref = flaky.locator(".tree-ref").first
+    await flaky_ref.wait_for(state="attached", timeout=5000)
+    flaky_dot = flaky_ref.locator(".tree-ref-dot")
+    c.check("权威全量：改状态的会话是 ready + stale（400 秒）",
+            "ready" in (await flaky_dot.get_attribute("class") or "")
+            and "stale" in (await flaky_dot.get_attribute("class") or "")
+            and "上次观测" in (await flaky_ref.get_attribute("title") or ""),
+            str(await flaky_dot.get_attribute("class")) + " | "
+            + str(await flaky_ref.get_attribute("title")))
+
     # ---------- 二、年龄现算 + 只改 title 不重建树 ----------
     timed = tree.locator(".tree-row", has_text="计时的会话").first
     crossing = tree.locator(".tree-row", has_text="翻分钟的会话").first
@@ -158,21 +183,12 @@ async def run_refs_sidebar(c):
             "分钟前" not in (await timed_ref.get_attribute("title") or ""),
             await timed_ref.get_attribute("title") or "")
 
-    # 记住这两个节点：树一旦重建，它们就不再 isConnected。
-    await c.page.evaluate("""() => {
-      window.__kept = [...document.querySelectorAll('#sidebarTree .tree-row')]
-        .filter((r) => r.textContent.includes('计时的会话')
-                    || r.textContent.includes('翻分钟的会话'))
-        .map((r) => r.querySelector('.tree-ref'));
-    }""")
-    c.check("（准备）两条计时链接的节点已记录",
-            await c.ev("Array.isArray(window.__kept) && window.__kept.length === 2"),
-            str(await c.ev("window.__kept && window.__kept.length")))
-
     # 时钟推进 120 秒 + 切到紧凑轮询：「计时的会话」不再被返回，
-    # 「翻分钟的会话」age 5→70，「同链接的会话」（同一个 #32 URL）也被返回成 70。
+    # 「翻分钟的会话」age 5→70，「同链接的会话」（同一个 #32 URL）也被返回成 70，
+    # 「改状态的会话」READY→NEEDS。
+    clock["t"] = 1120
     await c.page.evaluate("window.__eagentT = 1120; true")
-    phase["value"] = "partial"
+    phase["value"] = "window-a"
 
     # #32 的观测时刻还是 995：现在应显示「2 分钟前」——它根本没被重新返回过。
     # 而同一个 URL 的另一行（同链接的会话）被重新返回成 70 秒：两条行各有自己的
@@ -186,10 +202,14 @@ async def run_refs_sidebar(c):
         return row && row.querySelector('.tree-ref');
       };
       const timed = ref('计时的会话'), crossing = ref('翻分钟的会话'), same = ref('同链接的会话');
-      return !!timed && !!crossing && !!same
+      const flakyRow = rows.find((r) => r.textContent.includes('改状态的会话'));
+      const flakyDot = flakyRow && flakyRow.querySelector('.tree-ref-dot');
+      return !!timed && !!crossing && !!same && !!flakyDot
         && (timed.title || '').includes('2 分钟前')
         && (crossing.title || '').includes('1 分钟前')
-        && (same.title || '').includes('1 分钟前');
+        && (same.title || '').includes('1 分钟前')
+        && (flakyDot.className || '').includes('needs')
+        && !(flakyDot.className || '').includes('stale');
     }""", timeout=15000)
     c.check("紧凑轮询没返回的链接：年龄自己长大（2 分钟前），不是冻结的 5 秒",
             "2 分钟前" in (await timed_ref.get_attribute("title") or ""),
@@ -202,7 +222,45 @@ async def run_refs_sidebar(c):
             and "2 分钟前" in (await timed_ref.get_attribute("title") or ""),
             "same=" + str(await same_ref.get_attribute("title"))
             + " timed=" + str(await timed_ref.get_attribute("title")))
-    c.check("年龄变化不重建树：两个 .tree-ref 节点仍是原来的 DOM 节点",
+    # 记住这一刻的节点：下一轮只有「年龄 + 一条行被省略」，树必须原样保留。
+    await c.page.evaluate("""() => {
+      window.__kept = [...document.querySelectorAll('#sidebarTree .tree-row')]
+        .filter((r) => r.textContent.includes('计时的会话')
+                    || r.textContent.includes('翻分钟的会话')
+                    || r.textContent.includes('改状态的会话'))
+        .map((r) => r.querySelector('.tree-ref'));
+    }""")
+    c.check("（准备）三条链接的节点已记录",
+            await c.ev("Array.isArray(window.__kept) && window.__kept.length === 3"),
+            str(await c.ev("window.__kept && window.__kept.length")))
+
+    # ---- 第三阶段：紧凑响应把「改状态的会话」整个省略 ----
+    # 它的 refs 已经写回全量底本（NEEDS/5s），所以这里必须还是 NEEDS，年龄按它
+    # 自己的观测时刻算（2 秒后 ≈ 7 秒：不写分钟数，也不 stale），而不是退回底本
+    # 里的 READY/400s。
+    clock["t"] = 1122
+    await c.page.evaluate("window.__eagentT = 1122; true")
+    phase["value"] = "window-b"
+    await c.page.wait_for_function("""() => {
+      const rows = [...document.querySelectorAll('#sidebarTree .tree-row')];
+      const row = rows.find((r) => r.textContent.includes('改状态的会话'));
+      const dot = row && row.querySelector('.tree-ref-dot');
+      const item = row && row.querySelector('.tree-ref');
+      if (!dot || !item) return false;
+      return (dot.className || '').includes('needs')
+        && !(dot.className || '').includes('ready')
+        && !(dot.className || '').includes('stale')
+        && !(item.title || '').includes('分钟前');
+    }""", timeout=15000)
+    flaky_class = await flaky_dot.get_attribute("class")
+    flaky_title = await flaky_ref.get_attribute("title")
+    c.check("紧凑窗口改过的状态写回了全量底本：该行退出窗口后仍是 needs（不是 ready）",
+            "needs" in (flaky_class or "") and "ready" not in (flaky_class or ""),
+            str(flaky_class))
+    c.check("…并且用它自己的观测时刻（≈7 秒：无分钟数、不再 stale）",
+            "分钟前" not in (flaky_title or "") and "stale" not in (flaky_class or ""),
+            str(flaky_title) + " | " + str(flaky_class))
+    c.check("年龄变化不重建树：三个 .tree-ref 节点仍是原来的 DOM 节点",
             await c.ev("window.__kept.every((n) => n && n.isConnected)"),
             str(await c.ev("window.__kept.map((n) => !!(n && n.isConnected))")))
     c.check("整行节点也没被替换（滚动/展开状态不受年龄影响）",

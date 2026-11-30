@@ -187,10 +187,13 @@ function afterPollRound() {
         els.backParentBtn.hidden = true;
       }
     }
-    if (!els.sidebar.hidden) renderSidebarTree();
     // 年龄/`上次观测` 只是标题和一个小 class：无论这一轮有没有重建树，都在
-    // 现有的 `.tree-ref` 上就地重算。这样 59→60 秒、5→6 分钟都不会重建树。
-    refreshSidebarRefTitles();
+    // 现有的 `.tree-ref` 上就地重算（59→60 秒、5→6 分钟都不重建树）。侧栏收起
+    // 时没有可见节点要改，整段跳过——打开时 openSidebar 本来就会强制重建。
+    if (!els.sidebar.hidden) {
+      renderSidebarTree();
+      refreshSidebarRefTitles();
+    }
   });
 }
 
@@ -238,6 +241,20 @@ function mergePolledSessions(detailRows, windowRows) {
   const byId = new Map((detailRows || []).map((s) => [s.id, s]));
   for (const s of windowRows) byId.set(s.id, Object.assign({}, byId.get(s.id) || {}, s));
   return Array.from(byId.values());
+}
+
+/* 紧凑窗口带回的行是这一行**最新的** refs：就地写回全量底本。
+   否则下一轮它退出窗口时，合并会拿底本里的旧 ref 配上新的观测时刻——一次
+   READY/400s → NEEDS/5s 的变化会退回「READY / 7s」（状态是旧的，时间是新的，
+   两处互相矛盾）。只写真正被返回的行：紧凑响应不代表其它行变了。 */
+function foldWindowRowsIntoBaseline(baseline, windowRows) {
+  if (!Array.isArray(baseline) || !Array.isArray(windowRows)) return;
+  for (const row of windowRows) {
+    if (!row || !row.id) continue;
+    const at = baseline.findIndex((s) => s && s.id === row.id);
+    if (at < 0) continue;                  // 底本还没有这一行：等它自己出现
+    Object.assign(baseline[at], row);      // 同一个会话对象：带上最新的 refs
+  }
 }
 
 function workspaceSnapshotFor(ws) {
@@ -289,11 +306,16 @@ async function pollWorkspaceSessionsNow(ws, identity) {
         const baseline = workspaceDetailLists.get(fullKey);
         const observed = baseline !== undefined ? baseline : (state.workspaceLists[ws.id] || []);
         list = mergePolledSessions(observed, snapshot.sessions);
+        // 窗口行写回底本：下一轮它退出窗口时不能再拿旧 ref 配新时刻。
+        foldWindowRowsIntoBaseline(baseline, snapshot.sessions);
       } else {
         list = snapshot.sessions;
         workspaceDetailLists.set(fullKey, list);
         workspaceDetailsLoaded.add(fullKey);
         workspaceDetailsStale.delete(fullKey);   // 权威全量：最新，非过期
+        // 裸数组同样是权威全量：会话不在里面 = 它没了，键跟着走（与显式全量
+        // 路径 fetchAllSessionsNow 一致）。
+        pruneSidebarRefObservations(ws.id, list);
       }
     }
   } catch (e) {
@@ -4076,12 +4098,23 @@ function sidebarRefStale(wsId, sessionId, ref) {
 function noteSidebarRefObservations(wsId, sessions) {
   const now = sidebarRefNow();
   for (const s of Array.isArray(sessions) ? sessions : []) {
-    if (!s || !s.id) continue;
-    for (const ref of Array.isArray(s.refs) ? s.refs : []) {
-      if (!ref || !ref.url || !ref.state) continue;
+    if (!s || !s.id || !Array.isArray(s.refs)) continue;
+    const live = new Set();
+    for (const ref of s.refs) {
+      if (!ref || !ref.url) continue;
+      live.add(String(ref.url));
+      if (!ref.state) continue;
       const age = Number(ref.state_age_secs);
       if (!Number.isFinite(age)) continue;
       sidebarRefObservedAt.set(sidebarRefObsKey(wsId, s.id, ref.url), now - Math.max(0, age));
+    }
+    // 这一行被**明确返回**了：它当前 refs 里没有的 URL 就是被删掉的链接，键跟着
+    // 走（否则每换一次链接就多一个永远不用的键）。只清这一行——紧凑响应没返回
+    // 的行不在这里，绝不会因为「这次没带回来」被当成「链接被删了」。
+    const prefix = sidebarRefObsKey(wsId, s.id, "");
+    for (const key of [...sidebarRefObservedAt.keys()]) {
+      if (!key.startsWith(prefix)) continue;
+      if (!live.has(key.slice(prefix.length))) sidebarRefObservedAt.delete(key);
     }
   }
 }
