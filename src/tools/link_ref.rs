@@ -323,8 +323,16 @@ fn render(refs: Vec<SessionRef>) -> String {
         // that observation failed. A cold cache omits the field entirely —
         // "we did not look" is not the same claim as "we looked and failed".
         let mut entry = json!({ "label": link.label, "url": link.url });
-        if let Some(status) = crate::link_status::cached_state(&link.kind, &link.url) {
-            entry["status"] = json!(status);
+        if let Some(status) = crate::link_status::cached_status(&link.kind, &link.url) {
+            // The state word says what the link IS (`open`, `draft`, …); what
+            // stands in the way rides beside it as `blocked`, in the UI's own
+            // words — there is no `needs` state to report any more, and a
+            // terminal link lists nothing because it is not asking for
+            // anything.
+            entry["status"] = json!(status.state);
+            if !status.blockers.is_empty() {
+                entry["blocked"] = json!(status.blockers);
+            }
         }
         match link.kind.as_str() {
             "pr" => prs.push(entry),

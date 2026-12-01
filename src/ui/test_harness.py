@@ -1028,7 +1028,7 @@ async function main(){
         !!refsLine && !String(refsLine.textContent).includes("example.org")
         && refItems.length === 4);
       focusedChk("the tooltip carries the full number and the existing state wording",
-        !!refItems[0] && refItems[0].title === "#21 READY · 未解决评论 3"
+        !!refItems[0] && refItems[0].title === "#21 可合 · 未解决评论 3"
         && !!refsLine && String(refsLine.title).includes("#20")
         && refItems[1].title === "#20",
         "item0=" + JSON.stringify(refItems[0] && refItems[0].title)
@@ -1039,8 +1039,8 @@ async function main(){
         !!refItems[3] && refItems[3].title === "#19",
         "item3=" + JSON.stringify(refItems[3] && refItems[3].title));
       // 同一链接、记忆是另一次观测（ready）而这次是 draft：也不能采用。
-      focusedChk("a memo observed in another state is not used either",
-        !!refItems[2] && refItems[2].title === "#12",
+      focusedChk("a memo observed in another state is not used, but the row still names its own state",
+        !!refItems[2] && refItems[2].title === "#12 草稿",
         "item2=" + JSON.stringify(refItems[2] && refItems[2].title));
       // 共同前缀压缩：第一个写全，之后和紧邻的上一个比，≥2 位才省。
       focusedChk("[10723, 10724] renders ●10723●…4 (single U+2026)",
@@ -1151,21 +1151,22 @@ async function main(){
         sidebarRefAge("obs-old", "old-s1", obsRef(90000)) === 90120,
         "age=" + sidebarRefAge("obs-old", "old-s1", obsRef(90000)));
       // ---- 紧凑窗口的行必须写回全量底本 --------------------------------
-      // READY/400s 的全量 → 紧凑返回 NEEDS/5s → 下一轮紧凑省略该行：
-      // 结果必须是 NEEDS（带上它自己的 5s 观测时刻），而不是底本里的 READY。
+      // READY/400s 的全量 → 紧凑返回 OPEN+blocked/5s → 下一轮紧凑省略该行：
+      // 结果必须是 OPEN+blocked（带上它自己的 5s 观测时刻），而不是底本里的
+      // READY——两根轴都要跟着写回，只写回 state 会留下一个假的绿点。
       const foldUrl = "https://github.com/acme/widget/pull/88";
-      const foldRef = (st, age) => ({ kind: "pr", url: foldUrl, label: "acme/widget#88",
-        short: "#88", state: st, state_age_secs: age });
-      const foldRow = (st, age) => ({ id: "fold-sid", title: "改状态", model: "kimi",
+      const foldRef = (st, age, blocked) => ({ kind: "pr", url: foldUrl, label: "acme/widget#88",
+        short: "#88", state: st, blocked: !!blocked, state_age_secs: age });
+      const foldRow = (st, age, blocked) => ({ id: "fold-sid", title: "改状态", model: "kimi",
         status: "Idle", busy: false, active: true,
         created_at: "2024-01-01T00:00:00Z", last_active_at: "2024-01-01T00:00:00Z",
-        entry_count: 3, refs: [foldRef(st, age)] });
+        entry_count: 3, refs: [foldRef(st, age, blocked)] });
       const foldTotals = { roots: 1, archived: 0, historical_children: 0, all: 1 };
-      // 真实轮询路径：权威全量（裸数组）→ 紧凑（NEEDS/5s）→ 紧凑（该行省略）。
+      // 真实轮询路径：权威全量（裸数组）→ 紧凑（OPEN+blocked/5s）→ 紧凑（该行省略）。
       const foldResponses = [
         [foldRow("ready", 400)],
         { partial: true, totals: foldTotals, child_counts: {}, summaries: {},
-          sessions: [foldRow("needs", 5)] },
+          sessions: [foldRow("open", 5, true)] },
         { partial: true, totals: foldTotals, child_counts: {}, summaries: {},
           sessions: [] },
       ];
@@ -1186,16 +1187,16 @@ async function main(){
       clock.t = 3000;
       await pollWorkspaceSessionsNow(foldWs, foldIdentity); foldAt = 1;
       clock.t = 3002;
-      await pollWorkspaceSessionsNow(foldWs, foldIdentity); foldAt = 2;   // NEEDS/5s
+      await pollWorkspaceSessionsNow(foldWs, foldIdentity); foldAt = 2;   // OPEN+blocked/5s
       clock.t = 3007;
       await pollWorkspaceSessionsNow(foldWs, foldIdentity);               // 该行退出窗口
       globalThis.fetch = beforeFoldFetch;
       const folded = (state.workspaceLists[foldWs.id] || []).find((s) => s.id === "fold-sid");
       const foldedRef = folded && folded.refs && folded.refs[0];
       focusedChk("a compact row is folded into the full baseline (state survives leaving the window)",
-        !!foldedRef && foldedRef.state === "needs",
-        "state=" + (foldedRef && foldedRef.state));
-      // NEEDS 那次观测在 t=3002（age=5 → 观测时刻 2997），现在 t=3007：10 秒。
+        !!foldedRef && foldedRef.state === "open" && foldedRef.blocked === true,
+        "state=" + (foldedRef && foldedRef.state) + " blocked=" + (foldedRef && foldedRef.blocked));
+      // OPEN 那次观测在 t=3002（age=5 → 观测时刻 2997），现在 t=3007：10 秒。
       focusedChk("…with its own observation clock and stale decision intact",
         !!foldedRef && sidebarRefAge("fold-ws", "fold-sid", foldedRef) === 10
         && sidebarRefStale("fold-ws", "fold-sid", foldedRef) === false,
@@ -1229,11 +1230,26 @@ async function main(){
       focusedChk("the clock seam is optional (gjs has no performance)",
         Number.isFinite(sidebarRefNow()) && sidebarRefNow() > 0,
         "now=" + sidebarRefNow());
-      focusedChk("refreshSidebarRefTitles rewrites the SAME node's tooltip (#48 MERGED)",
-        !!sigTipItem && sigTipItem.isConnected
-        && sigTipTitleA === "#48 READY" && sigTipItem.title === "#48 MERGED",
-        "before=" + JSON.stringify(sigTipTitleA)
-        + " after=" + JSON.stringify(sigTipItem && sigTipItem.title));
+      state.lastList = [sbRow("sid-tip", "同一链接", [sigTipRef])];
+      renderSidebarTree(true);
+      const tipItemNow = (() => {
+        const row = sbRowFor("同一链接");
+        return row ? row.querySelector(".tree-ref") : null;
+      })();
+      const tipTitleNow = tipItemNow ? tipItemNow.title : null;
+      refreshSidebarRefTitles();
+      focusedChk("a memo line no longer rewrites the row's own state word",
+        !!tipItemNow && tipTitleNow === "#48 可合" && tipItemNow.title === "#48 可合",
+        "before=" + JSON.stringify(tipTitleNow)
+        + " after=" + JSON.stringify(tipItemNow && tipItemNow.title));
+      sigTipRef.blockers = ["检查失败"];
+      state.workspaceLists[sbWs.id] = state.lastList;
+      refreshSidebarRefTitles();
+      focusedChk("refreshSidebarRefTitles rewrites the SAME node's tooltip",
+        !!tipItemNow && tipItemNow.isConnected
+        && tipItemNow.title === "#48 可合 · 检查失败",
+        "after blockers=" + JSON.stringify(tipItemNow && tipItemNow.title));
+
       state.lastList = sbLastList;
       renderSidebarTree(true);
       state.lastList = [sbRow("sid-parent", "父会话", [sbRef(21)]),
@@ -1621,6 +1637,108 @@ async function main(){
               zeroRow && zeroRow.textContent);
           } catch (e) {
             focusedChk("the popover prints each row once", false, String(e && e.stack || e));
+          }
+          try {
+            /* ---- 方案 A：两根轴（state + blocked）同时可见 ----------------
+               `chat-ref-dot <state> [+ blocked] [+ stale]`：形状/颜色说明
+               「这是什么」，橙色外环说明「有什么挡着」。两根轴能同时出现，
+               谁也不会把谁吃掉；终态（已合并/已关闭）不画环——那时候已经没
+               有人需要处理它了。类名由 chatRefDotClass 一处产生，胶囊、心跳
+               就地刷新、侧边栏三处共用。 */
+            const axisChip = (state_, blocked) => {
+              const u = "https://github.com/acme/widget/pull/9" + state_;
+              const chip = buildChatRefChip(
+                {kind:"pr", url:u, label:"acme/widget#9", short:"#9"},
+                {statuses:{[u]:{state:state_, blocked:blocked,
+                  state_line:"x"}}, retrying:""});
+              const dot = chip.querySelector(".chat-ref-dot");
+              return {cls: dot ? String(dot.className) : null, chip};
+            };
+            const draftBlocked = axisChip("draft", true);
+            focusedChk("draft + blocked renders both axes on one dot",
+              draftBlocked.cls === "chat-ref-dot draft blocked", "cls=" + draftBlocked.cls);
+            const openBlocked = axisChip("open", true);
+            focusedChk("open + blocked keeps the hollow ring and adds the blocked ring",
+              openBlocked.cls === "chat-ref-dot open blocked", "cls=" + openBlocked.cls);
+            const mergedBlocked = axisChip("merged", true);
+            focusedChk("a merged link reports blocked but paints no ring",
+              mergedBlocked.cls === "chat-ref-dot merged", "cls=" + mergedBlocked.cls);
+            const closedBlocked = axisChip("closed", true);
+            focusedChk("…and a closed one neither",
+              closedBlocked.cls === "chat-ref-dot closed", "cls=" + closedBlocked.cls);
+            const approvedBlocked = axisChip("approved", true);
+            focusedChk("approved + blocked stays the same blue dot, only the ring is added",
+              approvedBlocked.cls === "chat-ref-dot approved blocked",
+              "cls=" + approvedBlocked.cls);
+            focusedChk("no blocker, no ring",
+              axisChip("draft", false).cls === "chat-ref-dot draft"
+              && axisChip("open", false).cls === "chat-ref-dot open");
+            focusedChk("stale is the last class and stacks with blocked",
+              chatRefDotClass("draft", {blocked:true}, true) === "chat-ref-dot draft blocked stale"
+              && chatRefDotClass("ready", {blocked:false}, true) === "chat-ref-dot ready stale");
+            // 侧边栏用同一个函数，所以同一行也画两根轴（并且带 tree-ref-dot 前缀）。
+            const axisRef = {kind:"pr", url:"https://github.com/acme/widget/pull/93",
+              label:"acme/widget#93", short:"#93", state:"draft", blocked:true};
+            const axisLine = buildSidebarRefs({id:"axis-sid", refs:[axisRef]}, "axis-ws");
+            const axisTreeDot = axisLine && axisLine.querySelector(".chat-ref-dot");
+            focusedChk("the sidebar row paints the same two axes",
+              !!axisTreeDot
+              && String(axisTreeDot.className) === "tree-ref-dot chat-ref-dot draft blocked",
+              "sidebar=" + (axisTreeDot && String(axisTreeDot.className)));
+            // tooltip 的原因必须来自**这一行**（refs[].blockers），而不是 memo
+            // 里另一次观测的 state_line：环和解释必须是同一份观测，否则一个
+            // 「检查失败」的环会配上一句「合并冲突」。
+            const tipUrl = "https://github.com/acme/widget/pull/95";
+            rememberChatRefStatus("axis-ws3", tipUrl,
+              {state:"open", blocked:true, state_line:"进行中 · 合并冲突 · checks 3✓"});
+            const tipRef = {kind:"pr", url:tipUrl, label:"acme/widget#95", short:"#95",
+              state:"open", blocked:true, blockers:["检查失败"]};
+            const tipText = sidebarRefTip("axis-ws3", "axis-sid3", tipRef);
+            focusedChk("the sidebar tooltip takes its reason from THIS row's observation",
+              tipText === "#95 进行中 · 检查失败" && !tipText.includes("合并冲突"),
+              "tip=" + JSON.stringify(tipText));
+            // 没有 blockers 就只写状态词：绝不从 memo 的行里借一个原因过来。
+            const bareUrl = "https://github.com/acme/widget/pull/96";
+            rememberChatRefStatus("axis-ws3", bareUrl,
+              {state:"open", blocked:true, state_line:"进行中 · 合并冲突 · checks 3✓"});
+            const bareText = sidebarRefTip("axis-ws3", "axis-sid3",
+              {kind:"pr", url:bareUrl, label:"acme/widget#96", short:"#96", state:"open"});
+            focusedChk("a row without blockers says only the state word",
+              bareText === "#96 进行中", "tip=" + JSON.stringify(bareText));
+            const axisMerged = buildSidebarRefs({id:"axis-sid2", refs:[
+              {kind:"pr", url:"https://github.com/acme/widget/pull/94",
+               label:"acme/widget#94", short:"#94", state:"merged", blocked:true}]}, "axis-ws2");
+            const axisMergedDot = axisMerged && axisMerged.querySelector(".chat-ref-dot");
+            focusedChk("…and the sidebar draws no ring on a terminal link either",
+              !!axisMergedDot
+              && String(axisMergedDot.className) === "tree-ref-dot chat-ref-dot merged",
+              "sidebar=" + (axisMergedDot && String(axisMergedDot.className)));
+            // 浮层/tooltip：状态词 + 原因；终态只留状态词。
+            const draftStatus = {state:"draft", blocked:true,
+              state_line:"草稿 · 合并冲突 · checks 3✓"};
+            focusedChk("the hover says WHICH state and WHY (never just 草稿)",
+              chatRefChipTitle(draftStatus) === "草稿 · 合并冲突",
+              "title=" + chatRefChipTitle(draftStatus));
+            const mergedStatus = {state:"merged", blocked:true,
+              state_line:"已合并 · merge dirty · checks 3✓"};
+            focusedChk("a terminal hover lists no blocker reason",
+              chatRefChipTitle(mergedStatus) === "已合并",
+              "title=" + chatRefChipTitle(mergedStatus));
+            focusedChk("the state word of a blocked link is its own (进行中, not 需要处理)",
+              chatRefChipTitle({state:"open", blocked:true,
+                state_line:"进行中 · 检查失败 · checks 1✓/2✗"})
+              === "进行中 · 检查失败",
+              "title=" + chatRefChipTitle({state:"open", blocked:true,
+                state_line:"进行中 · 检查失败 · checks 1✓/2✗"}));
+            // 监视已停止：陈旧的橙环必须一起消失（否则等于宣称还有一个待处理原因）。
+            const stoppedAxis = chatRefVisibleStatus({state:"open", blocked:true,
+              failing:["build"], state_line:"进行中 · 检查失败", watching:"stopped",
+              reason:"列表超过可读取上限"});
+            focusedChk("a stopped watch drops the stale blocker ring",
+              stoppedAxis.blocked === false && stoppedAxis.state === "unknown",
+              "blocked=" + stoppedAxis.blocked + " state=" + stoppedAxis.state);
+          } catch (e) {
+            focusedChk("two axes render on one dot", false, String(e && e.stack || e));
           }
           try {
             /* ---- 一行定高、横向滚动的 chips 条 ----------------------------
@@ -2598,7 +2716,7 @@ async function main(){
               const text = String(url);
               if (/\/api\/sessions(\?|$)/.test(text)) {
                 listCalls.push(text);
-                // 服务端的 last_known 缓存已经更新：这一轮列表说 needs。
+                // 服务端的 last_known 缓存已经更新：这一轮列表说 open + 有东西挡着。
                 return resp(200, {
                   partial: true,
                   totals: { roots: 1, archived: 0, historical_children: 0, all: 1 },
@@ -2607,16 +2725,18 @@ async function main(){
                     status: "Idle", busy: false, active: true,
                     created_at: "2024-01-01T00:00:00Z",
                     last_active_at: "2024-01-01T00:00:00Z", entry_count: 3,
-                    refs: [Object.assign(liveRef(), { state: "needs", state_age_secs: 95 })] }],
+                    refs: [Object.assign(liveRef(),
+                      { state: "open", blocked: true, state_age_secs: 95 })] }],
                 }, opts.signal);
               }
               if (text.includes("/refs/status")) {
                 statusCalls.push(text);
                 return resp(200, JSON.stringify({ supported: true, statuses: {
                   [liveUrl]: {
-                    state: "needs",
-                    detail: "合并冲突 · 检查失败 build · One identity for a link",
-                    state_line: "合并冲突 · 检查失败 build",
+                    state: "open",
+                    blocked: true,
+                    detail: "进行中 · 合并冲突 · 检查失败 build · One identity for a link",
+                    state_line: "进行中 · 合并冲突 · 检查失败 build",
                     title: "One identity for a link", failing: ["build"], unresolved: 2,
                     state_age_secs: 95,
                   },
@@ -2633,8 +2753,8 @@ async function main(){
               globalThis.fetch = liveRealFetch;
               stopPolling();
             }
-            focusedChk("one heartbeat later the chip's dot follows the shared cache",
-              liveDot() === "chat-ref-dot needs", "dot=" + liveDot());
+            focusedChk("one heartbeat later the chip's dot follows the shared cache (state + blocked)",
+              liveDot() === "chat-ref-dot open blocked", "dot=" + liveDot());
             focusedChk("…and the SAME response rewrote the detail text (word / checks / comments)",
               /合并冲突/.test(livePop()) && /检查失败 build/.test(livePop())
               && /未解决评论 2/.test(livePop()) && !/READY/.test(livePop()),
@@ -2652,8 +2772,8 @@ async function main(){
               const dot = item ? item.querySelector(".chat-ref-dot") : null;
               return dot ? String(dot.className) : null;
             })();
-            focusedChk("after one tick the sidebar row and the chip agree",
-              listCalls.length >= 1 && liveTreeDot === "tree-ref-dot chat-ref-dot needs",
+            focusedChk("after one tick the sidebar row and the chip agree (two axes, one answer)",
+              listCalls.length >= 1 && liveTreeDot === "tree-ref-dot chat-ref-dot open blocked",
               "sidebar=" + liveTreeDot + " chip=" + liveDot());
 
             /* ---- 监视已停止：原因优先于缓存里的旧 state，且不会被下一拍冲掉 ----
@@ -2663,13 +2783,28 @@ async function main(){
             const stoppedCalls = [];
             const stoppedStub = (url, opts = {}) => {
               const text = String(url);
-              if (/\/api\/sessions(\?|$)/.test(text)) return liveStub(url, opts);
+              if (/\/api\/sessions(\?|$)/.test(text)) {
+                // 服务端对**已停止监视**的链接不再给 `blocked`/`blockers`（那一份
+                // 观测没人再刷新了），所以侧边栏这一行也没有橙环、没有原因——和
+                // 胶囊把 `blocked` 清掉是同一个答案。
+                return resp(200, {
+                  partial: true,
+                  totals: { roots: 1, archived: 0, historical_children: 0, all: 1 },
+                  child_counts: {}, summaries: {},
+                  sessions: [{ id: "refs-live", title: "同一条链接", model: "kimi",
+                    status: "Idle", busy: false, active: true,
+                    created_at: "2024-01-01T00:00:00Z",
+                    last_active_at: "2024-01-01T00:00:00Z", entry_count: 3,
+                    refs: [Object.assign(liveRef(),
+                      { state: "open", state_age_secs: 95 })] }],
+                }, opts.signal);
+              }
               if (text.includes("/refs/status")) {
                 stoppedCalls.push(text);
                 return resp(200, JSON.stringify({ supported: true, statuses: {
                   [liveUrl]: {
-                    // 缓存里仍是停止前那次观测（READY 的颜色 + 数字都在）。
-                    state: "ready", state_line: "READY · merge clean",
+                    // 缓存里仍是停止前那次观测（READY 的颜色、数字、橙环都在）。
+                    state: "ready", blocked: true, state_line: "READY · merge clean",
                     detail: "READY · merge clean · One identity for a link",
                     title: "One identity for a link", failing: ["build"], unresolved: 3,
                     state_age_secs: 120,
@@ -2709,10 +2844,21 @@ async function main(){
               globalThis.fetch = liveRealFetch;
               stopPolling();
             }
-            focusedChk("a second whole-table replacement keeps the stop state",
+            focusedChk("a second whole-table replacement keeps the stop state (and its ring off)",
               stoppedCalls.length >= 2 && liveDot() === "chat-ref-dot unknown"
               && /已停止监视/.test(livePop()),
               "calls=" + stoppedCalls.length + " dot=" + liveDot() + " pop=" + livePop());
+            const stoppedTreeDot = (() => {
+              const items = elsById["sidebarTree"].querySelectorAll(".tree-ref");
+              const item = items.find((candidate) => String(candidate.__refUrl || "") === liveUrl)
+                || items[0] || null;
+              const dot = item ? item.querySelector(".chat-ref-dot") : null;
+              return dot ? String(dot.className) : null;
+            })();
+            focusedChk("a stopped watch drops the sidebar's ring too (one link, one answer)",
+              stoppedTreeDot === "tree-ref-dot chat-ref-dot open"
+              && !String(stoppedTreeDot).includes("blocked"),
+              "sidebar=" + stoppedTreeDot + " chip=" + liveDot());
 
             /* ---- 心跳不换节点：浮层里正在聚焦的链接/按钮仍是同一个节点 ----
                整块 `textContent = ""` 重建会把 `<a>`/按钮一起换掉，键盘用户每
@@ -12197,23 +12343,58 @@ _refs_last_ok = bool(
 print(("PASS" if _refs_last_ok else "FAIL") + " refs block is the last child of .chat-head")
 _refs_strip_css_ok = _refs_strip_css_ok and _refs_last_ok
 
-# 圆点语义：approved 实心蓝、open 空心蓝环、unknown 空心灰环。gjs 没有样式引擎
-# （没有 getComputedStyle 的层叠计算），所以这里比对 style.css 里三条规则本身：
-# approved 必须有不透明的背景；open 必须是透明背景 + 蓝色 inset 环；unknown 的
-# 环必须是另一个颜色（--base0），否则「开着」和「查过失败」只能靠环宽区分。
+# 圆点语义（方案 A：形状说明 state，橙环说明 blocked）。gjs 没有样式引擎
+# （没有 getComputedStyle 的层叠计算），所以这里比对 style.css 的规则本身：
+#   · 6px，border-box，1px transparent 边框（同一颗直径，空心靠边框色）
+#   · draft/merged/closed/ready 实心；open/unknown 透明背景 + 1px 彩色边框
+#   · approved 实心蓝（填充只有两档：空心 = 还没结论，实心 = 有结论）
+#   · blocked 橙环用 outline（不参与布局，行高不动），offset 0
+#   · 旧的 1.5px inset 内描边写法必须消失
+_refs_dot_base = _rule('.chat-ref-dot')
 _refs_dot_open = _rule('.chat-ref-dot.open')
+_refs_dot_approved = _rule('.chat-ref-dot.approved')
+_refs_dot_blocked = _rule('.chat-ref-dot.blocked')
 _refs_dot_ok = (
-    bool(_refs_dot_open)
+    bool(_refs_dot_base) and bool(_refs_dot_open) and bool(_refs_dot_approved)
+    and bool(_refs_dot_blocked)
+    and 'width: 6px' in _refs_dot_base and 'height: 6px' in _refs_dot_base
+    and 'box-sizing: border-box' in _refs_dot_base
+    and 'border: 1px solid transparent' in _refs_dot_base
+    # 实心：草稿灰 / 已合并紫 / 已关闭暗红 / 可合绿
+    and 'var(--base1)' in _rule('.chat-ref-dot.draft')
+    and 'var(--violet)' in _rule('.chat-ref-dot.merged')
+    and 'var(--status-red)' in _rule('.chat-ref-dot.closed')
+    and 'var(--green)' in _rule('.chat-ref-dot.ready')
+    # 空心：open 蓝边框、unknown 灰边框（靠色相，不靠环宽），都没有内描边
     and 'background: transparent' in _refs_dot_open
-    and 'inset' in _refs_dot_open and 'var(--blue)' in _refs_dot_open
-    and 'background: var(--blue)' in _rule('.chat-ref-dot.approved')
-    and 'background: transparent' not in _rule('.chat-ref-dot.approved')
+    and 'border-color: var(--blue)' in _refs_dot_open
     and 'var(--base0)' in _rule('.chat-ref-dot.unknown')
     and 'var(--blue)' not in _rule('.chat-ref-dot.unknown')
-    # 两者的环宽可以不同，但色相必须不同（上面两条已断言），这里只记下数值。
-    and '1.5px' in _refs_dot_open and '0 0 0 1px' in _rule('.chat-ref-dot.unknown'))
+    and 'box-shadow' not in _refs_dot_open
+    and 'box-shadow' not in _rule('.chat-ref-dot.unknown')
+    # approved：整颗实心蓝（不是渐变、不是半满），填充只保留两档
+    and 'background: var(--blue)' in _refs_dot_approved
+    and 'background: transparent' not in _refs_dot_approved
+    and 'linear-gradient' not in _refs_dot_approved
+    and 'linear-gradient' not in _refs_dot_base + _refs_dot_open
+    # blocked：橙色 outline，紧贴点，不占布局
+    and 'outline: 1px solid #d97706' in _refs_dot_blocked
+    and 'outline-offset: 0' in _refs_dot_blocked
+    # 旧写法彻底消失：点的规则里没有 1.5px 内描边，也再没有 needs 状态
+    and '1.5px' not in _refs_dot_base + _refs_dot_open + _refs_dot_approved
+    and 'inset' not in _refs_dot_base + _refs_dot_open + _refs_dot_approved
+    and '.chat-ref-dot.needs' not in _usage_css)
 print(("PASS" if _refs_dot_ok else "FAIL")
-      + " dot states differ: approved solid blue / open hollow blue ring / unknown hollow grey ring")
+      + " dot states: solid lifecycle + hollow open/unknown + orange blocked outline")
+# 侧栏的点加 1px 右外边距抵消 outline 的 1px 外扩，行高不变（行高由 .tree-refs
+# 的 line-height 决定，margine 不参与）。
+_refs_tree_dot = _rule('.tree-refs .tree-ref-dot')
+_refs_dot_ok = (_refs_dot_ok
+                and 'margin-right: 1px' in _refs_tree_dot
+                and 'height' not in _refs_tree_dot
+                and 'line-height' not in _refs_tree_dot)
+print(("PASS" if _refs_dot_ok else "FAIL")
+      + " sidebar dot offsets the outline with a margin and changes no line height")
 _refs_strip_css_ok = _refs_strip_css_ok and _refs_dot_ok
 # 浮层的身份行就是链接（标题行 + 标签行，没有独立的 `打开 #27` 行了）：它们是
 # `<a>`，`.chat-ref-chip a` 会给出链接色，所以必须有一条更强的规则保住各自原来的

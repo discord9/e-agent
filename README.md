@@ -372,7 +372,7 @@ The `/api` surface (JSON except for the SSE endpoint):
 | GET | `/api/tasks` | running background tasks, all sessions |
 | DELETE | `/api/sessions/{id}/tasks/{task_id}` | cancel one background task |
 | GET | `/api/sessions/{id}/tasks/{task_id}/output` | full output of a running bash task |
-| GET | `/api/sessions/{id}/refs/status` | per-link chip state + one-line detail, `gh`-backed, 60-second memory cache; `?cache_only=1` answers the last known observation (state + `state_age_secs`, plus `watching: "stopped"` and its `reason` when the watcher gave up) without ever asking `gh`, which is what the 2-second heartbeat reads |
+| GET | `/api/sessions/{id}/refs/status` | per-link chip state + one-line detail, `gh`-backed, 60-second memory cache; `?cache_only=1` answers the last known observation (state + `blocked` + `state_age_secs`, plus `watching: "stopped"` and its `reason` when the watcher gave up) without ever asking `gh`, which is what the 2-second heartbeat reads |
 | POST | `/api/sessions/{id}/refs/watch` | "check now": wake the live session's PR watcher for one ordinary poll (202 `woken` / `nothing` / `rate-limited`, 409 when there is no watcher) |
 | GET | `/api/refs/search?number=29` | ids of this workspace's sessions whose stored link IS PR/issue 29 (`…/pull/29` or `…/issues/29`); `supported: false` on JSONL — the sidebar filter's number union |
 
@@ -411,19 +411,32 @@ the web UI each link is a chip: the label stays the full identity
 repository — that session's
 `origin` already names it — and the chip carries at most one small state dot:
 
-| Dot | Meaning |
-|-----|---------|
-| green | ready: open, merge clean, every check settled and green (or no checks), no changes requested |
-| blue | approved but not green yet, or simply open and in flight |
-| orange | needs you: a merge conflict, a failing check, or a review requesting changes |
-| grey | draft |
-| purple | merged |
-| dark red | closed without merging |
-| muted ring | the lookup was attempted and failed (`unknown`) |
+The dot has **two independent axes**, and both are drawn at once:
+
+| Dot shape | `state` — what the link IS |
+|-----------|----------------------------|
+| green, solid | ready: open, merge clean, every check settled and green (or no checks) |
+| blue, solid | approved, but not green yet (pending checks, `BEHIND`, a merge state GitHub cannot compute) |
+| blue, hollow ring | open, in flight |
+| grey, solid | draft |
+| purple, solid | merged |
+| dark red, solid | closed without merging |
+| grey, hollow ring | the lookup was attempted and failed (`unknown`) |
 | *(none)* | never observed, or a plain link; nothing was looked up |
 
-Blockers win: conflict or failing check, then changes requested, then draft,
-then merged/closed, then approved, then ready. A chip also carries a small
+| Orange outline | `blocked` — what stands in the way |
+|----------------|-------------------------------------|
+| present | a merge conflict (`DIRTY`), a failing check, or a review requesting changes |
+| absent | nothing in the way |
+
+The two combine instead of one replacing the other: a draft with conflicts is a
+grey dot with an orange ring, an `open` PR whose review asks for changes is the
+hollow blue dot with an orange ring, an `approved` PR with a failing check is a
+solid blue dot with the same ring, and so on. There is no "needs you" *state* —
+`state` answers what the link is and `blocked` answers whether it wants
+something from you. A **terminal** link (merged, closed) never paints the ring
+and never lists a reason, even when GitHub still reports `DIRTY` for it: a
+closed PR is not asking for anything. A chip also carries a small
 count badge when the pull request has **unresolved review comments** (`3`, or
 `3+` when the count stopped at the 500-thread cap); a link whose count was never
 read shows no badge — "not read" is not "none". Hovering or focusing a chip
@@ -454,8 +467,12 @@ answers 409 instead of pretending.
 The tools (`list_refs`, `link_ref`, `unlink_ref`) report a `status` token only
 when the in-memory cache already holds an observation: a cache miss omits the
 field (no placeholder, no `gh` call from the tool), a failed observation is
-`"unknown"`, and a successful one is the chip token. A plain link never has a
-status field.
+`"unknown"`, and a successful one is the lifecycle token (`open`, `draft`,
+`ready`, `approved`, `merged`, `closed`). The second axis rides beside it as
+`blocked` — a list of the blocker words (`["合并冲突"]`, `["检查失败"]`, …),
+absent when nothing is in the way — so a caller never has to read the token to
+find out whether the link wants something. A plain link never has a status
+field.
 
 #### PR/issue watcher
 
