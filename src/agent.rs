@@ -65,7 +65,7 @@ pub(crate) const SAME_ERROR_NOTICE: &str = "The same error came back again: a di
 /// Detector G: the same call appeared at least three times in the last twelve
 /// calls, with other calls in between. Unlike A, the repeats are not adjacent,
 /// so the text names the window rather than "the identical call before it".
-pub(crate) const WINDOW_REPEAT_NOTICE: &str = "This tool call returned the same result at least three times within the last 12 calls. Use the result already in context unless you have a reason to expect it to have changed.";
+pub(crate) const WINDOW_REPEAT_NOTICE: &str = "This tool call has returned the same result at least three times. Use the result already in context unless you have a reason to expect it to have changed.";
 
 impl poll_score::Notice {
     /// The constant text for what this detector actually observed.
