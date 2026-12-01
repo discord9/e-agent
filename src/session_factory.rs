@@ -48,7 +48,6 @@ pub(crate) struct RequestHead {
     /// policy.
     pub rust_sandbox: Option<crate::config::Sandbox>,
     pub read_only: bool,
-    pub protect_git: bool,
     pub code_mode: bool,
     pub mcp_servers: HashMap<String, crate::mcp::McpServerConfig>,
     /// The parent's goal projection at build time (folded from the restored
@@ -57,6 +56,12 @@ pub(crate) struct RequestHead {
     /// explicit clear tombstone from "never set".
     pub goal: Option<GoalSnapshot>,
     pub goal_cleared: bool,
+    /// Image hashes the parent's provider already rejected in this live
+    /// session (the fork takes this from the live parent, not from the
+    /// build-time snapshot). A fork installs them on its agent before its
+    /// first request, so it skips the same attachments under the same
+    /// omission notice instead of re-sending them.
+    pub omitted_images: Vec<String>,
 }
 
 /// What to do with background-task records left behind by a previous run
@@ -354,6 +359,7 @@ fn resolve_profile_from(
         AuthSource::Lazy(reloadable),
         base_url,
         model_override,
+        config.images_max_inline(),
     )?;
     Ok((model, context_window))
 }
@@ -475,6 +481,7 @@ impl SessionFactory {
                     AuthSource::Fixed(auth.as_ref()),
                     &base_url,
                     &model,
+                    config.images_max_inline(),
                 )?;
                 (Some(models), auth)
             }
@@ -663,9 +670,11 @@ impl SessionFactory {
     /// when there is no config or the profile is unknown — the caller turns
     /// that into a 400. A chatgpt-routed profile loads the login credentials
     /// lazily on first use ([`AuthSource::Lazy`]), so a login that happened
-    /// after start works without a restart. The context window accompanies
-    /// the concrete model so a runtime switch updates both runner
-    /// observations together.
+    /// after start works without a restart. The concrete model and its
+    /// context window are BOTH handed to the runner, which snapshots them as
+    /// the switch's live identity: a later `fork` inherits that resolution
+    /// instead of re-resolving it here against a config that may have
+    /// hot-reloaded (or lost the profile) since.
     pub fn resolve_profile(
         &self,
         profile: &str,
@@ -678,22 +687,6 @@ impl SessionFactory {
             profile,
             effort,
         )
-    }
-
-    /// Resolve a model profile by name at FORK time — the `fork` delegate's
-    /// child runs on the parent's current model, so a parent `/model <profile>`
-    /// switch (which only updates the live agent) must not leave the child on
-    /// the build-time model. `None` when the profile cannot be resolved (no
-    /// config, unknown profile); the fork then fails closed instead of
-    /// silently using the stale model. The effort level is the profile's own
-    /// configured default: the live identity carries the profile name only.
-    pub fn fork_model_resolver(&self) -> crate::delegate::ForkModelSource {
-        let reloadable = self.reloadable.clone();
-        let base_url = self.base_url.clone();
-        let model = self.model.clone();
-        Arc::new(move |profile: &str| {
-            resolve_profile_from(&reloadable, base_url.clone(), model.clone(), profile, None).ok()
-        })
     }
 
     /// Every switchable model profile name (`[models]` keys + `[roles]`
@@ -1206,10 +1199,6 @@ impl SessionFactory {
                 .expect("main request head initialized")
                 .clone()
         }));
-        // A forked child runs on the parent's CURRENT model: after a runtime
-        // `/model` switch the request head above is stale, so the fork asks
-        // the runner for its live identity and re-resolves that profile here.
-        delegate = delegate.with_fork_model_source(self.fork_model_resolver());
         let subagent_sessions = delegate.sessions();
         tools.push(Box::new(crate::delegate::SendMessage::parent(
             subagent_sessions.clone(),
@@ -1274,11 +1263,13 @@ impl SessionFactory {
             compaction_reminder: head_reminder,
             rust_sandbox: self.rust_sandbox.clone(),
             read_only: self.read_only,
-            protect_git: false,
             code_mode: self.code_mode,
             mcp_servers: mcp_servers_for_fork.clone(),
             goal: head_goal,
             goal_cleared: head_goal_cleared,
+            // A main session starts with no rejected images; the fork path
+            // overwrites this from the parent's live state.
+            omitted_images: Vec::new(),
         };
         *head_cell.lock().unwrap() = Some(head_value);
         let recovery_labels = if matches!(unfinished, UnfinishedPolicy::Consume) {
@@ -1846,6 +1837,9 @@ fn configured_model(
     auth: AuthSource<'_>,
     base_url: Option<String>,
     model: Option<String>,
+    // `[images] max_inline`: the inline-image cap every wire model built here
+    // applies (see `crate::images`).
+    max_inline: usize,
 ) -> anyhow::Result<ConfiguredModel> {
     let display = Some(resolved.display);
     match resolved.auth {
@@ -1859,7 +1853,8 @@ fn configured_model(
                 )?
                 .with_vision(resolved.vision)
                 .with_thinking(resolved.thinking)
-                .with_deepseek_compat(resolved.deepseek_compat),
+                .with_deepseek_compat(resolved.deepseek_compat)
+                .with_max_inline(max_inline),
             );
             cm.display = display;
             Ok(cm)
@@ -1877,7 +1872,8 @@ fn configured_model(
                     model.unwrap_or(resolved.model),
                     resolved.reasoning_effort,
                 )?
-                .with_vision(resolved.vision),
+                .with_vision(resolved.vision)
+                .with_max_inline(max_inline),
             );
             cm.display = display;
             Ok(cm)
@@ -1915,6 +1911,7 @@ fn build_runtime_models(
     auth: AuthSource<'_>,
     base_url: &Option<String>,
     model: &Option<String>,
+    max_inline: usize,
 ) -> anyhow::Result<RuntimeModels> {
     if matches!(resolved.main.auth, AuthMode::ChatGpt) && base_url.is_some() {
         return Err(anyhow!(
@@ -1928,17 +1925,26 @@ fn build_runtime_models(
     } else {
         resolved.main.context_window
     };
-    let main = configured_model(resolved.main, auth, base_url.clone(), model.clone())?;
+    let main = configured_model(
+        resolved.main,
+        auth,
+        base_url.clone(),
+        model.clone(),
+        max_inline,
+    )?;
     let subagent_context_window = resolved.subagent.as_ref().and_then(|r| r.context_window);
     let subagent = resolved
         .subagent
-        .map(|resolved| configured_model(resolved, auth, None, None))
+        .map(|resolved| configured_model(resolved, auth, None, None, max_inline))
         .transpose()?;
     let mut roles = HashMap::new();
     let mut role_context_windows = HashMap::new();
     for (role, resolved) in resolved.roles {
         role_context_windows.insert(role.clone(), resolved.context_window);
-        roles.insert(role, configured_model(resolved, auth, None, None)?);
+        roles.insert(
+            role,
+            configured_model(resolved, auth, None, None, max_inline)?,
+        );
     }
     Ok(RuntimeModels {
         main,
@@ -2025,7 +2031,14 @@ fn apply_reloaded_config(
     } else {
         None
     };
-    match build_runtime_models(resolved, AuthSource::Fixed(auth.as_ref()), base_url, model) {
+    let max_inline = config.images_max_inline();
+    match build_runtime_models(
+        resolved,
+        AuthSource::Fixed(auth.as_ref()),
+        base_url,
+        model,
+        max_inline,
+    ) {
         Ok(models) => {
             state.config = Some(config);
             state.auth = auth;
