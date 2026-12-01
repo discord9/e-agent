@@ -800,8 +800,11 @@ impl GreptimeSession {
     ///   ([`dedup_raw_located`] via [`Self::resolve_logical_entry`]): identical
     ///   payloads at the newest timestamp fold into one entry, divergent ones are
     ///   an error (fail closed), older versions are dropped. Only a confirmed
-    ///   winner is counted toward `limit`, so a superseded version that happens
-    ///   to match can neither duplicate an entry nor cost an extra empty page.
+    ///   winner is counted toward `limit`, and a logical key is emitted at most
+    ///   ONCE per page (a retried row resolves to the same winner, so counting
+    ///   it twice would spend `limit+1` on one entry and invent a `next_cursor`).
+    ///   A superseded version that happens to match can therefore neither
+    ///   duplicate an entry nor cost an extra empty page.
     ///   The resolution is per candidate row on purpose: folding in SQL
     ///   (`NOT EXISTS`/`DISTINCT ON` over the whole scope) cost 2x on the first
     ///   page, and folding only inside the keyset window is WRONG for a group
@@ -844,7 +847,33 @@ impl GreptimeSession {
                 )
                 .await
                 .context("cannot query session history")?;
-            return rows.iter().map(decode_history_row).collect();
+            // Fold each selected winner through the SAME rule the search path
+            // uses: a retry that left identical rows at the winner's timestamp
+            // folds into one entry, and DIVERGENT rows there fail closed instead
+            // of silently keeping whichever one `DISTINCT ON` happened to pick.
+            let mut out = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let workspace_id: String = row.get("workspace_id");
+                let session_id: String = row.get("session_id");
+                let seq: i64 = row.get("seq");
+                let event_time: chrono::NaiveDateTime = row.get("event_time");
+                match self
+                    .resolve_logical_entry(&workspace_id, &session_id, seq, event_time)
+                    .await?
+                {
+                    Some(entry) => out.push(HistoryEntry {
+                        workspace_id,
+                        session_id,
+                        seq,
+                        event_time: Some(event_time),
+                        entry,
+                    }),
+                    // Unreachable in practice (the row IS the newest version);
+                    // keep the row's own decode error surface if it ever is not.
+                    None => out.push(decode_history_row(row)?),
+                }
+            }
+            return Ok(out);
         }
         let needle = query.query.as_deref();
         // One fixed candidate: the JSON-escaped longest non-empty needle line
@@ -929,23 +958,38 @@ ORDER BY e.event_time DESC,e.workspace_id DESC,e.session_id DESC,e.seq DESC LIMI
                     }
                 }
                 // Logical-entry semantics: resolve this row's own group FIRST
-                // (superceded versions and divergent duplicates are decided
-                // there) and only a confirmed winner counts as a result.
+                // (superseded versions are dropped here, and divergent payloads
+                // at the newest timestamp fail closed there), then count it only
+                // if this PAGE has not emitted that logical key yet. An
+                // idempotent retry leaves several IDENTICAL rows at the same
+                // `(workspace, session, seq, event_time)`; each of them resolves
+                // to the same winner, so without this guard `limit+1` would be
+                // spent twice on one entry and hand out a phantom `next_cursor`.
+                // Rows of a tied group are all at the same key, so the keyset
+                // keeps the rest of the group behind the cursor on later pages.
+                let (row_workspace, row_session, row_seq): (String, String, i64) = (
+                    row.get("workspace_id"),
+                    row.get("session_id"),
+                    row.get("seq"),
+                );
                 let Some(entry) = self
                     .resolve_logical_entry(
-                        row.get("workspace_id"),
-                        row.get("session_id"),
-                        row.get("seq"),
+                        &row_workspace,
+                        &row_session,
+                        row_seq,
                         row.get("event_time"),
                     )
                     .await?
                 else {
                     continue;
                 };
+                if page_already_emits(&out, &row_workspace, &row_session, row_seq) {
+                    continue;
+                }
                 out.push(HistoryEntry {
-                    workspace_id: row.get("workspace_id"),
-                    session_id: row.get("session_id"),
-                    seq: row.get("seq"),
+                    workspace_id: row_workspace,
+                    session_id: row_session,
+                    seq: row_seq,
                     event_time: Some(row.get("event_time")),
                     entry,
                 });
@@ -3503,6 +3547,26 @@ ORDER BY e.event_time DESC,e.workspace_id DESC,e.session_id DESC,e.seq DESC LIMI
         };
         Ok((newest == event_time).then_some(entry))
     }
+}
+
+/// Whether this PAGE already emitted the logical entry
+/// `(workspace, session, seq)`.
+///
+/// An idempotent retry leaves several IDENTICAL physical rows at the same
+/// `(workspace, session, seq, event_time)`; each of them resolves to the same
+/// winner, so without this guard a page would count the same entry twice, spend
+/// the tool's `limit+1` extra slot on it and hand out a `next_cursor` that leads
+/// to a repeat. Rows of a tied group share the key, so the keyset keeps the rest
+/// of the group behind the cursor on later pages.
+fn page_already_emits(
+    out: &[HistoryEntry],
+    workspace_id: &str,
+    session_id: &str,
+    seq: i64,
+) -> bool {
+    out.iter().any(|known| {
+        known.workspace_id == workspace_id && known.session_id == session_id && known.seq == seq
+    })
 }
 
 /// The SQL candidate predicate for one needle.
@@ -6314,6 +6378,57 @@ mod tests {
             "identical tied rows fold to one entry and a one-row page never repeats"
         );
 
+        // The counting bug shows with a page big enough to hold BOTH tied rows:
+        // `limit = 2` must still be [2, 1], not [2, 2].
+        let two = same
+            .query_history(&HistoryQuery {
+                workspace_id: Some(wid.clone()),
+                session_id: Some(same_sid.clone()),
+                query: None,
+                after: None,
+                after_event_time: None,
+                exact_seq: None,
+                limit: 2,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            two.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![2, 1],
+            "a retried row must not occupy a second slot of the page"
+        );
+
+        // And through the tool: a page with room for all three logical entries
+        // (the tool asks for limit+1) carries no phantom `next_cursor`.
+        let root = std::path::Path::new("/tmp/e-agent-test");
+        let store = crate::session_store::SessionStore::connect(
+            &crate::config::SessionBackend::Greptime { conn: conn.clone() },
+            root,
+            &same_sid,
+        )
+        .await
+        .unwrap();
+        let body: serde_json::Value = serde_json::from_str(
+            &crate::tools::history::execute(
+                &store,
+                root,
+                &same_sid,
+                &serde_json::json!({"action":"list","session_id":same_sid,"limit":3}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            body["entries"].as_array().unwrap().len(),
+            3,
+            "three logical entries, not six physical rows: {body}"
+        );
+        assert!(
+            body["next_cursor"].is_null(),
+            "a retried row must not invent a next page: {body}"
+        );
+
         // Divergent payloads at the very same key: fail closed.
         let divergent_sid = format!("test-gt-history-div-{}", crate::session::new_id());
         let divergent = GreptimeSession::connect(&conn, &wid, &divergent_sid)
@@ -6492,6 +6607,34 @@ mod tests {
             vec![5, 4, 3, 2, 1, 0],
             "each logical entry appears exactly once, newest first"
         );
+    }
+
+    /// One PAGE emits a logical key once, however many identical retried rows
+    /// resolve to it — the guard that keeps a duplicate from spending the
+    /// tool's `limit+1` extra slot and inventing a `next_cursor`.
+    #[test]
+    fn a_page_emits_one_logical_key_once() {
+        let entry = |workspace: &str, session: &str, seq: i64| HistoryEntry {
+            workspace_id: workspace.to_owned(),
+            session_id: session.to_owned(),
+            seq,
+            event_time: None,
+            entry: SessionEntry::Notice {
+                text: format!("{workspace}/{session}/{seq}"),
+            },
+        };
+        let mut page = Vec::new();
+        assert!(!page_already_emits(&page, "w", "s", 7));
+        page.push(entry("w", "s", 7));
+        assert!(
+            page_already_emits(&page, "w", "s", 7),
+            "the retried row of the same logical entry must be skipped"
+        );
+        // Neighbours are untouched: another seq, another session, another
+        // workspace are different logical entries.
+        assert!(!page_already_emits(&page, "w", "s", 6));
+        assert!(!page_already_emits(&page, "w", "other", 7));
+        assert!(!page_already_emits(&page, "other", "s", 7));
     }
 
     /// The candidate predicate is a SUPERSET of the exact matches: it always

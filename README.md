@@ -340,12 +340,14 @@ case it cannot bound is a SINGLE hit whose provenance alone is that big (a
 pathological `workspace_id`), which is returned whole — a response can never be
 smaller than its one hit — and the provider's own head/tail bound applies.
 
-Append mode keeps superseded physical versions of an entry, so a search resolves
-each `(workspace, session, seq)` onto its newest version (identical payloads at
-the same timestamp fold, divergent ones are an error): results are LOGICAL
-entries, and within a **fixed snapshot** a page boundary can neither repeat nor
-skip one. A write that lands between two pages can still appear behind the
-cursor — the guarantee is about one consistent view, not about a moving log.
+On **Greptime** (and on SQLite, which folds in the same place inside its own
+query) `list`/`search` return LOGICAL entries: superseded physical versions of a
+`(workspace, session, seq)` are resolved onto the newest one, identical payloads
+at the same timestamp fold, and divergent ones are an error. That is a property
+of those backends' history query, not of append mode or of search in general.
+Even there, "no repeat, no skip" holds only within a **fixed snapshot**: a write
+that lands between two pages can still appear behind the cursor. A caller that
+needs a perfectly stable walk must re-read from the start.
 
 `read` returns the entry body (a background completion's `output`, a message's
 text). A body over 8 KiB that is a single persisted field of the CURRENT
@@ -354,9 +356,14 @@ any other long body — another session's, or a projection of several fields —
 returned whole as `text` with a `note`, because `read_output` refs only resolve
 against the session that is running.
 
-A search is bounded by an explicit scan window (4096 candidate rows) in addition
-to the 60-second timeout; an exhausted window or a timeout is an explicit error,
-never an empty page.
+A search is bounded by a 60-second timeout on every backend, and the error is
+always explicit — never an empty page. On top of that, **Greptime and JSONL** add
+an explicit candidate scan window (4096 rows): the SQL/JSONL side narrows
+candidates and the exact match is decided afterwards, so the window bounds that
+scan and "search window exhausted, narrow the query" is an error. **SQLite** has
+no candidate window: it filters exactly inside its own query (`instr` over the
+decoded projection) and then applies `LIMIT`, so a search there returns its page
+directly and bounded work is the database's business.
 
 ## Web UI / headless server
 
