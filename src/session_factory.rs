@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, bail};
 
 use crate::acp_model::AcpModel;
 use crate::agent::{Agent, GoalSnapshot, SessionEntry};
@@ -284,6 +284,10 @@ struct ProfilesResolved {
     main: ResolvedModel,
     subagent: Option<ResolvedModel>,
     roles: HashMap<String, ResolvedModel>,
+    /// `[roles]` entries routed to the reserved ACP entry. They have no
+    /// `ResolvedModel` (no provider endpoint, no credential); their
+    /// `AcpModel` is built from `[acp]` in `build_runtime_models`.
+    acp_roles: Vec<String>,
 }
 
 /// Outcome of one config reload attempt.
@@ -488,6 +492,8 @@ impl SessionFactory {
                 let models = build_runtime_models(
                     resolved,
                     AuthSource::Fixed(auth.as_ref()),
+                    config,
+                    &root,
                     &base_url,
                     &model,
                 )?;
@@ -686,6 +692,20 @@ impl SessionFactory {
         profile: &str,
         effort: Option<EffortOverride>,
     ) -> anyhow::Result<(ConfiguredModel, Option<u64>)> {
+        // `[roles]` may route a role to `acp`, but a live session can never
+        // SWITCH to it: an ACP agent needs a session of its own (its store row
+        // for continuation, its own workspace, its own permission frontend),
+        // which a `/model` switch on an existing session cannot provide. One
+        // rejection here covers every frontend (TUI, web, REPL).
+        if profile == crate::config::ACP_MODEL {
+            bail!(
+                "`{}` is not a switchable session model: it is a delegate entry — use \
+                 `delegate` with `model = \"{}\"`, which spawns a child session that \
+                 owns the ACP conversation",
+                crate::config::ACP_MODEL,
+                crate::config::ACP_MODEL
+            );
+        }
         resolve_profile_from(
             &self.reloadable,
             &self.root,
@@ -1934,6 +1954,7 @@ fn resolved_profiles(config: &Config, profile: Option<&str>) -> anyhow::Result<P
         main,
         subagent,
         roles,
+        acp_roles: config.acp_roles(),
     })
 }
 
@@ -1946,6 +1967,8 @@ fn resolved_profiles(config: &Config, profile: Option<&str>) -> anyhow::Result<P
 fn build_runtime_models(
     resolved: ProfilesResolved,
     auth: AuthSource<'_>,
+    config: &Config,
+    root: &Path,
     base_url: &Option<String>,
     model: &Option<String>,
 ) -> anyhow::Result<RuntimeModels> {
@@ -1962,8 +1985,8 @@ fn build_runtime_models(
         resolved.main.context_window
     };
     let main = configured_model(resolved.main, auth, base_url.clone(), model.clone())?;
-    let subagent_context_window = resolved.subagent.as_ref().and_then(|r| r.context_window);
-    let subagent = resolved
+    let mut subagent_context_window = resolved.subagent.as_ref().and_then(|r| r.context_window);
+    let mut subagent = resolved
         .subagent
         .map(|resolved| configured_model(resolved, auth, None, None))
         .transpose()?;
@@ -1972,6 +1995,30 @@ fn build_runtime_models(
     for (role, resolved) in resolved.roles {
         role_context_windows.insert(role.clone(), resolved.context_window);
         roles.insert(role, configured_model(resolved, auth, None, None)?);
+    }
+    // Roles routed to the ACP entry run the external agent. They are built
+    // exactly like a `delegate(model: "acp")` model: the child's own workspace,
+    // store row and permission frontend are bound at spawn time.
+    if !resolved.acp_roles.is_empty() {
+        let acp = config.acp().ok_or_else(|| {
+            anyhow!(
+                "[roles] routes a role to `{}`, which needs an `[acp]` section in the config",
+                crate::config::ACP_MODEL
+            )
+        })?;
+        for role in resolved.acp_roles {
+            let model = ConfiguredModel::acp(AcpModel::new(acp.clone(), root.to_path_buf()));
+            // `[roles] subagent = "acp"` is the DEFAULT subagent model, which
+            // the fallback delegation path reads from its own slot.
+            if role == "subagent" {
+                subagent = Some(model.clone());
+                subagent_context_window = None;
+            }
+            roles.insert(role.clone(), model);
+            // An external agent reports no context window, so the child does
+            // no e-agent auto-compaction: the agent owns its own history.
+            role_context_windows.insert(role, None);
+        }
     }
     Ok(RuntimeModels {
         main,
@@ -1992,6 +2039,7 @@ fn apply_reloaded_config(
     state: &mut ReloadableState,
     loaded: Option<Config>,
     profile: Option<&str>,
+    root: &Path,
     base_url: &Option<String>,
     model: &Option<String>,
 ) -> ReloadResult {
@@ -2058,7 +2106,14 @@ fn apply_reloaded_config(
     } else {
         None
     };
-    match build_runtime_models(resolved, AuthSource::Fixed(auth.as_ref()), base_url, model) {
+    match build_runtime_models(
+        resolved,
+        AuthSource::Fixed(auth.as_ref()),
+        &config,
+        root,
+        base_url,
+        model,
+    ) {
         Ok(models) => {
             state.config = Some(config);
             state.auth = auth;
@@ -2200,7 +2255,7 @@ fn reload_config_at(
     } else {
         None
     };
-    let result = apply_reloaded_config(&mut state, loaded, profile, base_url, model);
+    let result = apply_reloaded_config(&mut state, loaded, profile, root, base_url, model);
     if matches!(result, ReloadResult::Reloaded) {
         if let Some(policy) = policy {
             sandbox.replace(policy);
@@ -2566,7 +2621,7 @@ api_key_env = "PATH"
         );
         let result = {
             let mut state = factory.reloadable.write().unwrap();
-            apply_reloaded_config(&mut state, Some(second), None, &None, &None)
+            apply_reloaded_config(&mut state, Some(second), None, &factory.root, &None, &None)
         };
         assert!(matches!(result, ReloadResult::Reloaded), "{result:?}");
 
@@ -2630,7 +2685,7 @@ api_key_env = "PATH"
         let broken = test_config("nope/nope", "");
         let result = {
             let mut state = factory.reloadable.write().unwrap();
-            apply_reloaded_config(&mut state, Some(broken), None, &None, &None)
+            apply_reloaded_config(&mut state, Some(broken), None, &factory.root, &None, &None)
         };
         assert!(
             matches!(result, ReloadResult::Rejected(_)),
@@ -2650,7 +2705,7 @@ api_key_env = "PATH"
         );
         let result = {
             let mut state = factory.reloadable.write().unwrap();
-            apply_reloaded_config(&mut state, None, None, &None, &None)
+            apply_reloaded_config(&mut state, None, None, &factory.root, &None, &None)
         };
         assert!(matches!(result, ReloadResult::Reloaded));
         assert!(factory.current_config().is_none());
@@ -2701,6 +2756,7 @@ api_key_env = "PATH"
                 &mut state,
                 Some(second),
                 factory.profile.as_deref(),
+                &factory.root,
                 &None,
                 &None,
             )
@@ -3032,7 +3088,14 @@ fixer = "{role_profile}"
         };
         {
             let mut state = factory.reloadable.write().unwrap();
-            apply_reloaded_config(&mut state, Some(with_role("p1/m1")), None, &None, &None);
+            apply_reloaded_config(
+                &mut state,
+                Some(with_role("p1/m1")),
+                None,
+                &factory.root,
+                &None,
+                &None,
+            );
         }
         let resolver = factory.role_models_resolver();
         // Startup config routes fixer to p1/m1 (display name "m1").
@@ -3044,7 +3107,14 @@ fixer = "{role_profile}"
         // so a resident Delegate picks the new model up at spawn.
         {
             let mut state = factory.reloadable.write().unwrap();
-            apply_reloaded_config(&mut state, Some(with_role("p2/m2")), None, &None, &None);
+            apply_reloaded_config(
+                &mut state,
+                Some(with_role("p2/m2")),
+                None,
+                &factory.root,
+                &None,
+                &None,
+            );
         }
         let (model, _) = resolver("fixer").expect("fixer still routed");
         assert_eq!(model.display_name(), "m2");
@@ -3300,6 +3370,7 @@ model = "m2"
                 &mut state,
                 Some(with_subagent(Some("p1/m1"))),
                 None,
+                &factory.root,
                 &None,
                 &None,
             );
@@ -3320,6 +3391,7 @@ model = "m2"
                 &mut state,
                 Some(with_subagent(Some("p2/m2"))),
                 None,
+                &factory.root,
                 &None,
                 &None,
             );
@@ -3332,7 +3404,14 @@ model = "m2"
         // uses, so a resident Delegate and a fresh session agree.
         {
             let mut state = factory.reloadable.write().unwrap();
-            apply_reloaded_config(&mut state, Some(with_subagent(None)), None, &None, &None);
+            apply_reloaded_config(
+                &mut state,
+                Some(with_subagent(None)),
+                None,
+                &factory.root,
+                &None,
+                &None,
+            );
         }
         let (model, context_window) = resolver().expect("main fallback");
         assert_eq!(model.display_name(), "m1");
@@ -3402,7 +3481,7 @@ context_window = 3000
         };
         let apply = |config: Config| {
             let mut state = factory.reloadable.write().unwrap();
-            apply_reloaded_config(&mut state, Some(config), None, &None, &None);
+            apply_reloaded_config(&mut state, Some(config), None, &factory.root, &None, &None);
         };
         let resolver = factory.subagent_model_resolver();
 
@@ -4882,5 +4961,214 @@ mod admission_conflict_tests {
             )
             .await
             .expect("the released id can be built again");
+    }
+}
+
+#[cfg(test)]
+mod acp_role_tests {
+    use super::*;
+    use crate::agent::Model;
+    use crate::tools::acp::tests::{STUB, logged_frames, stub_config};
+
+    /// A config whose `[acp]` agent is the shared bash stub, plus the given
+    /// `[roles]` routing lines.
+    fn acp_config(root: &std::path::Path, routing: &str) -> String {
+        let config = stub_config(STUB, &root.join("frames.log"), "ok");
+        format!(
+            r#"default = "p1/m1"
+
+[acp]
+binary = "{}"
+args = [{}]
+
+[providers.p1]
+base_url = "http://one"
+api_key_env = "PATH"
+
+[models."p1/m1"]
+model = "m1"
+
+[roles]
+{routing}
+"#,
+            config.binary,
+            config
+                .args
+                .iter()
+                .map(|arg| format!("{arg:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+
+    /// Write `path` (creating parents) and return it.
+    fn write(path: &std::path::Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// The process-wide config lookup points at `root/xdg` for this test.
+    struct Xdg {
+        previous: Option<std::ffi::OsString>,
+        previous_home: Option<std::ffi::OsString>,
+    }
+
+    impl Xdg {
+        fn new(root: &std::path::Path) -> Self {
+            let xdg = root.join("xdg");
+            let home = root.join("home");
+            std::fs::create_dir_all(xdg.join("e-agent")).unwrap();
+            std::fs::create_dir_all(&home).unwrap();
+            let previous = std::env::var_os("XDG_CONFIG_HOME");
+            let previous_home = std::env::var_os("HOME");
+            unsafe {
+                std::env::set_var("XDG_CONFIG_HOME", &xdg);
+                std::env::set_var("HOME", &home);
+            }
+            Self {
+                previous,
+                previous_home,
+            }
+        }
+
+        fn config_path(root: &std::path::Path) -> std::path::PathBuf {
+            root.join("xdg").join("e-agent").join("config.toml")
+        }
+    }
+
+    impl Drop for Xdg {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => unsafe { std::env::set_var("XDG_CONFIG_HOME", value) },
+                None => unsafe { std::env::remove_var("XDG_CONFIG_HOME") },
+            }
+            match self.previous_home.take() {
+                Some(value) => unsafe { std::env::set_var("HOME", value) },
+                None => unsafe { std::env::remove_var("HOME") },
+            }
+        }
+    }
+
+    #[test]
+    fn a_role_routed_to_acp_starts_and_reloads_into_an_acp_model() {
+        let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let _xdg = Xdg::new(temp.path());
+        let config_path = Xdg::config_path(temp.path());
+        write(
+            &config_path,
+            &acp_config(temp.path(), "acp = \"acp\"\nsubagent = \"acp\""),
+        );
+
+        // STARTUP: the `provider/model` shape is not required for `acp`, and
+        // the factory builds the whole runtime model set without failing.
+        let factory =
+            SessionFactory::new(temp.path().to_path_buf(), None, None, None, false, false)
+                .expect("a config routing a role to `acp` must start");
+
+        let (model, window) =
+            factory.role_models_resolver()("acp").expect("the role resolves to the ACP agent");
+        assert!(model.is_acp(), "the role runs the external agent");
+        assert_eq!(model.display_name(), crate::config::ACP_MODEL);
+        assert_eq!(window, None, "the agent reports no context window");
+        // `[roles] subagent = "acp"`: the default subagent model is the agent
+        // too, with no e-agent context window.
+        let (subagent, subagent_window) =
+            factory.subagent_model_resolver()().expect("the subagent model");
+        assert!(subagent.is_acp());
+        assert_eq!(subagent_window, None);
+        // It is a real model, not a placeholder: `name()` is the agent
+        // program the `[acp]` section configures.
+        assert_eq!(model.name(), "/bin/bash");
+
+        // HOT RELOAD: routing a NEW role to `acp` re-resolves to the agent.
+        write(
+            &config_path,
+            &acp_config(temp.path(), "acp = \"acp\"\nfixer = \"acp\""),
+        );
+        assert!(matches!(factory.reload_config(), ReloadResult::Reloaded));
+        let (fixer, _) =
+            factory.role_models_resolver()("fixer").expect("the reloaded role resolves");
+        assert!(fixer.is_acp());
+        let rows = factory.model_profiles();
+        assert!(
+            !rows
+                .iter()
+                .any(|profile| profile == crate::config::ACP_MODEL),
+            "`acp` stays out of the switchable list: {rows:?}"
+        );
+
+        // A reload that routes a role to `acp` WITHOUT an `[acp]` section is
+        // rejected, and the previous config keeps running.
+        write(
+            &config_path,
+            r#"default = "p1/m1"
+[providers.p1]
+base_url = "http://one"
+api_key_env = "PATH"
+[models."p1/m1"]
+model = "m1"
+[roles]
+fixer = "acp"
+"#,
+        );
+        match factory.reload_config() {
+            ReloadResult::Rejected(reason) => {
+                assert!(reason.contains("`acp`"), "{reason}");
+                assert!(reason.contains("[acp]"), "{reason}");
+            }
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+        let (fixer, _) =
+            factory.role_models_resolver()("fixer").expect("the previous config still applies");
+        assert!(fixer.is_acp());
+    }
+
+    #[test]
+    fn the_acp_entry_cannot_be_switched_to_at_runtime() {
+        let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let _xdg = Xdg::new(temp.path());
+        write(
+            &Xdg::config_path(temp.path()),
+            &acp_config(temp.path(), "acp = \"acp\""),
+        );
+        let factory =
+            SessionFactory::new(temp.path().to_path_buf(), None, None, None, false, false)
+                .expect("startup");
+        let error = match factory.resolve_profile(crate::config::ACP_MODEL, None) {
+            Ok(_) => panic!("`acp` must not be switchable"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains("not a switchable session model"), "{error}");
+        assert!(error.contains("delegate"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_role_routed_acp_model_answers_one_turn() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = stub_config(STUB, &temp.path().join("frames.log"), "ok");
+        // The model the factory hands a role-routed child: built from `[acp]`
+        // with the factory root as its workspace.
+        let mut model = ConfiguredModel::acp(AcpModel::new(config, temp.path().to_path_buf()));
+        let (message, _) = model
+            .complete(
+                &[crate::agent::Message::User {
+                    content: "go".into(),
+                    images: Vec::new(),
+                }],
+                &[],
+                None,
+            )
+            .await
+            .expect("the ACP turn succeeds");
+        assert_eq!(message.content.as_deref(), Some("alpha beta"));
+        assert_eq!(
+            logged_frames(&temp.path().join("frames.log"))
+                .iter()
+                .filter(|frame| frame.contains("session/prompt"))
+                .count(),
+            1
+        );
     }
 }

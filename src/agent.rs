@@ -1386,6 +1386,15 @@ pub struct Agent {
     background_sender: mpsc::UnboundedSender<AgentEvent>,
     pending_background: VecDeque<SessionEntry>,
     subscriber: Option<mpsc::UnboundedSender<AgentEvent>>,
+    /// The live session endpoint this agent was bound to
+    /// ([`Self::set_session_handle`]), kept so a runtime model switch can
+    /// re-bind the replacement model. WEAK on purpose: a strong handle here
+    /// would keep the session's command channel open, and that channel
+    /// closing is what ends an idle runner.
+    session_endpoint: Option<(String, crate::runner::WeakSessionHandle)>,
+    /// The session's UI-only progress sink ([`Self::set_event_sender`]), kept
+    /// for the same reason.
+    display_sender: Option<mpsc::UnboundedSender<AgentEvent>>,
     /// Long-lived session sinks (e.g. a TUI view). Unlike
     /// `event_handler` and `subscriber` (per-turn), these survive across
     /// turns and receive every emitted event. Sinks are dropped once their
@@ -1468,6 +1477,8 @@ impl Agent {
             background_sender,
             pending_background: VecDeque::new(),
             subscriber: None,
+            session_endpoint: None,
+            display_sender: None,
             running_background: HashSet::new(),
             session_input_tokens: 0,
             session_output_tokens: 0,
@@ -1549,6 +1560,18 @@ impl Agent {
     pub fn set_model(&mut self, mut model: Box<dyn Model>, context_window: Option<u64>) {
         if let Some(id) = &self.request_session_id {
             model.set_request_session_id(id);
+        }
+        // The session endpoint and the display sink belong to the SESSION, not
+        // to the model object: a runtime switch (web/TUI `/model`) must hand
+        // them to the replacement too, or an ACP model would lose its
+        // permission frontend and its progress sink.
+        if let Some((session, weak)) = &self.session_endpoint
+            && let Some(handle) = weak.upgrade()
+        {
+            model.set_session_handle(session, handle);
+        }
+        if let Some(sender) = &self.display_sender {
+            model.set_event_sender(sender.clone());
         }
         self.model = model;
         self.context_window = context_window;
@@ -1633,6 +1656,7 @@ impl Agent {
     /// Bind tools (and a model that drives an external agent) to the runner
     /// endpoint after that endpoint exists.
     pub fn set_session_handle(&mut self, session_id: &str, handle: crate::runner::SessionHandle) {
+        self.session_endpoint = Some((session_id.to_owned(), handle.downgrade()));
         self.model.set_session_handle(session_id, handle.clone());
         for tool in &mut self.tools {
             tool.set_session_handle(session_id, handle.clone());
@@ -1641,6 +1665,7 @@ impl Agent {
 
     /// Bind the model's UI-only progress sink (see [`Model::set_event_sender`]).
     pub fn set_event_sender(&mut self, sender: mpsc::UnboundedSender<AgentEvent>) {
+        self.display_sender = Some(sender.clone());
         self.model.set_event_sender(sender);
     }
 

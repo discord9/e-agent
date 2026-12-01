@@ -7,9 +7,12 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use tokio::sync::mpsc;
+
 use crate::acp_model::AcpModel;
 use crate::agent::{
-    AssistantMessage, ImagePart, Message, Model, ModelDeltaKind, ToolCall, ToolSpec, Usage, preview,
+    AgentEvent, AssistantMessage, ImagePart, Message, Model, ModelDeltaKind, ToolCall, ToolSpec,
+    Usage, preview,
 };
 use crate::codex::{
     CONNECT_RETRY_ATTEMPTS, CONNECT_RETRY_BASE_BACKOFF_MS, CodexModel, DeltaSink,
@@ -65,6 +68,14 @@ impl ConfiguredModel {
         }
     }
 
+    /// Whether this configuration runs an EXTERNAL ACP agent. Such a model
+    /// needs a session of its own (store row, workspace, permission
+    /// frontend), so callers that would substitute it into an existing
+    /// session refuse instead.
+    pub fn is_acp(&self) -> bool {
+        matches!(self.kind, ConfiguredModelKind::Acp(_))
+    }
+
     /// The ACP agent inside this configuration, if it is one. A delegate
     /// binds it to the child's own workspace, store and session id before the
     /// child spawns, so the same resolved model can serve every child.
@@ -99,8 +110,28 @@ impl ConfiguredModel {
 #[async_trait::async_trait]
 impl Model for ConfiguredModel {
     fn set_request_session_id(&mut self, id: &str) {
-        if let ConfiguredModelKind::Chat(model) = &mut self.kind {
-            model.set_request_session_id(id);
+        match &mut self.kind {
+            ConfiguredModelKind::Chat(model) => model.set_request_session_id(id),
+            ConfiguredModelKind::Acp(model) => model.set_request_session_id(id),
+            ConfiguredModelKind::Codex(_) => {}
+        }
+    }
+
+    /// Forwarded to the ACP agent, which asks its permission requests through
+    /// the owning session. The HTTP wires ignore it (`Agent` calls this
+    /// through [`Box<dyn Model>`] here, so a wrapper that dropped it would
+    /// silently disable the permission frontend).
+    fn set_session_handle(&mut self, id: &str, handle: crate::runner::SessionHandle) {
+        if let ConfiguredModelKind::Acp(model) = &mut self.kind {
+            model.set_session_handle(id, handle);
+        }
+    }
+
+    /// Forwarded to the ACP agent, whose live progress is UI-only
+    /// `AgentEvent::Display`. Ignored by the HTTP wires.
+    fn set_event_sender(&mut self, sender: mpsc::UnboundedSender<AgentEvent>) {
+        if let ConfiguredModelKind::Acp(model) = &mut self.kind {
+            model.set_event_sender(sender);
         }
     }
 

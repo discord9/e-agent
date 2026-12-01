@@ -1454,6 +1454,52 @@ model = "m1"
     }
 
     #[test]
+    fn switching_to_the_acp_entry_is_refused() {
+        // `[roles]` may route a role to `acp`, but a live session can never
+        // switch to it: that needs a session of its own. The rejection is a
+        // real `/model` answer, not merely a hidden autocomplete entry.
+        let temp = tempfile::tempdir().unwrap();
+        let config: crate::config::Config = toml::from_str(
+            r#"default = "p1/m1"
+
+[acp]
+binary = "/bin/true"
+
+[providers.p1]
+base_url = "http://one"
+api_key_env = "PATH"
+[models."p1/m1"]
+model = "m1"
+[roles]
+acp = "acp"
+"#,
+        )
+        .unwrap();
+        let factory = Arc::new(SessionFactory::test_factory_with_config(
+            temp.path().to_path_buf(),
+            Some(config),
+        ));
+        let (handle, _sink, _source) = crate::runner::session_test_channel();
+        let mut state = TuiState {
+            factory: Some(factory),
+            model_name: "p1/m1".into(),
+            ..TuiState::default()
+        };
+
+        handle_model(
+            ModelCommand::Switch(crate::config::ACP_MODEL.into(), None),
+            &mut state,
+            &handle,
+        );
+
+        let line = state.lines.last().unwrap().text.clone();
+        assert!(line.contains("not a switchable session model"), "{line}");
+        assert!(line.contains("delegate"), "{line}");
+        assert_eq!(state.model_name, "p1/m1", "the session keeps its model");
+        assert!(state.model.is_none(), "no model was installed");
+    }
+
+    #[test]
     fn parse_model_commands() {
         assert_eq!(parse_model("/model"), Some(ModelCommand::Usage));
         assert_eq!(parse_model("/model "), Some(ModelCommand::Usage));

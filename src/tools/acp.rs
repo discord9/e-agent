@@ -727,6 +727,15 @@ impl Client {
         &self.session_id
     }
 
+    /// Whether the agent child has exited: its stdout closed, so every request
+    /// on this connection now fails. A caller that keeps the connection across
+    /// turns asks before reusing it, so a child that died BETWEEN turns is
+    /// replaced (and its session `session/load`ed) instead of failing a turn
+    /// first.
+    pub(crate) fn child_gone(&self) -> bool {
+        *self.shared.gone.borrow()
+    }
+
     /// The status lines of the handshake (`session/load` fell back to a new
     /// session, …), rendered the way the tool result renders them.
     pub(crate) fn notices(&self) -> Vec<String> {

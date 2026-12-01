@@ -135,7 +135,9 @@ async fn the_first_handshake_writes_the_session_id_and_a_restart_loads_it() {
     let config = stub_config(STUB, &log, "ok");
 
     let mut model = AcpModel::new(config.clone(), root.clone());
-    model.bind(root.clone(), store.clone(), root.clone(), "sub-acp");
+    model
+        .bind(root.clone(), store.clone(), root.clone(), "sub-acp")
+        .expect("bind");
     complete(&mut model, "list the files").await;
     // Continuation is durable: the child's row names the ACP session.
     assert_eq!(
@@ -146,7 +148,9 @@ async fn the_first_handshake_writes_the_session_id_and_a_restart_loads_it() {
     // A NEW process: a second model instance bound to the same session row
     // must `session/load` instead of starting a cold conversation.
     let mut resumed = AcpModel::new(config, root.clone());
-    resumed.bind(root.clone(), store.clone(), root.clone(), "sub-acp");
+    resumed
+        .bind(root.clone(), store.clone(), root.clone(), "sub-acp")
+        .expect("bind");
     let answer = complete(&mut resumed, "continue").await;
     assert_eq!(answer.content.as_deref(), Some("alpha beta"));
     let frames = logged_frames(&log);
@@ -174,7 +178,9 @@ async fn a_failed_load_starts_over_and_persists_the_fresh_id() {
         .await
         .unwrap();
     let mut model = AcpModel::new(stub_config(STUB, &log, "fail"), root.clone());
-    model.bind(root.clone(), store.clone(), root.clone(), "sub-acp");
+    model
+        .bind(root.clone(), store.clone(), root.clone(), "sub-acp")
+        .expect("bind");
 
     complete(&mut model, "list the files").await;
     // The abandoned id is replaced, so the NEXT process resumes the session
@@ -199,7 +205,9 @@ async fn progress_reaches_the_display_sink_but_a_load_replay_does_not() {
 
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
     let mut model = AcpModel::new(config.clone(), root.clone());
-    model.bind(root.clone(), store.clone(), root.clone(), "sub-acp");
+    model
+        .bind(root.clone(), store.clone(), root.clone(), "sub-acp")
+        .expect("bind");
     model.set_event_sender(sender);
     complete(&mut model, "go").await;
     let lines = display_lines(&mut events);
@@ -223,7 +231,9 @@ async fn progress_reaches_the_display_sink_but_a_load_replay_does_not() {
     // painted — e-agent already holds that transcript.
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
     let mut resumed = AcpModel::new(config, root.clone());
-    resumed.bind(root.clone(), store.clone(), root.clone(), "sub-acp");
+    resumed
+        .bind(root.clone(), store.clone(), root.clone(), "sub-acp")
+        .expect("bind");
     resumed.set_event_sender(sender);
     complete(&mut resumed, "continue").await;
     let lines = display_lines(&mut events);
@@ -258,12 +268,14 @@ async fn acp_child(
         .await
         .unwrap();
     let mut model = AcpModel::new(config, root.to_path_buf());
-    model.bind(
-        root.to_path_buf(),
-        store.clone(),
-        root.to_path_buf(),
-        session,
-    );
+    model
+        .bind(
+            root.to_path_buf(),
+            store.clone(),
+            root.to_path_buf(),
+            session,
+        )
+        .expect("bind");
     let agent = Agent::new(Box::new(model), Vec::new());
     let (runner, handle) = SessionRunner::new(
         agent,
@@ -419,7 +431,9 @@ async fn a_dead_child_is_reopened_with_session_load_on_the_next_turn() {
     // proving a NEW child was spawned at all.
     let config = stub_config(STUB, &log, "ok");
     let mut model = AcpModel::new(config, root.clone());
-    model.bind(root.clone(), store.clone(), root.clone(), "sub-acp");
+    model
+        .bind(root.clone(), store.clone(), root.clone(), "sub-acp")
+        .expect("bind");
     complete(&mut model, "first").await;
 
     // Kill the child behind the model's back: the next turn must reopen the
@@ -471,7 +485,7 @@ async fn delegate_runs_an_acp_child_as_a_real_session() {
     let root = Workspace::new(temp.path()).unwrap().root().to_path_buf();
     // A handshake pause, so the child is still live when the assertions below
     // read the registry (a finished child is unregistered).
-    let slow = format!("sleep 0.6\n{STUB}");
+    let slow = format!("sleep 0.6\n{NO_ASK_STUB}");
     let config = stub_config(&slow, &log, "ok");
     let workspace = Workspace::new(temp.path()).unwrap();
     let (_, background) =
@@ -659,4 +673,525 @@ async fn fork_and_model_are_mutually_exclusive() {
         .await
         .unwrap_err();
     assert!(error.contains("`fork` and `model`"), "{error}");
+}
+
+/// Streams `alpha `/`beta` and finishes: the plain delegate-pipeline stub,
+/// with no permission request (that half is pinned by the test below).
+const NO_ASK_STUB: &str = r#"
+log="$1"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
+  printf '%s\n' "$line" >> "$log"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"stub-acp","version":"9.9.9"},"authMethods":[]}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-new-1"}}\n' "$id"
+      ;;
+    *'"method":"session/load"'*)
+      sid=$(printf '%s' "$line" | grep -o '"sessionId":"[^"]*"' | head -1 | cut -d'"' -f4)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s' "$line" | grep -o '"sessionId":"[^"]*"' | head -1 | cut -d'"' -f4)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"alpha "}}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"beta"}}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+
+/// A stub that streams text with NEWLINES and a tool call, asks for permission
+/// ONCE, and only then finishes — the shape a real `agy acp` turn has. It
+/// sleeps before reading anything, so the test can subscribe to the child
+/// session's live event stream first.
+const DELEGATE_STUB: &str = r#"
+log="$1"
+sleep 0.4
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
+  printf '%s\n' "$line" >> "$log"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"stub-acp","version":"1.0.0"},"authMethods":[]}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-delegate-1"}}\n' "$id"
+      ;;
+    *'"method":"session/load"'*)
+      sid=$(printf '%s' "$line" | grep -o '"sessionId":"[^"]*"' | head -1 | cut -d'"' -f4)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s' "$line" | grep -o '"sessionId":"[^"]*"' | head -1 | cut -d'"' -f4)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"first line\\nsecond line\\n"}}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"run ls","kind":"execute","rawInput":{"command":"ls -la"}}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","id":9001,"method":"session/request_permission","params":{"sessionId":"%s","toolCall":{"toolCallId":"r1","title":"read notes.md","kind":"read"},"options":[{"optionId":"allow-1","name":"Allow once","kind":"allow_once"},{"optionId":"reject-1","name":"Reject","kind":"reject_once"}]}}\n' "$sid"
+      IFS= read -r answer
+      printf '%s\n' "$answer" >> "$log"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+
+/// Answers the handshake, streams one answer, and then EXITS: the next turn
+/// finds a live-looking model whose child is gone.
+const EXIT_STUB: &str = r#"
+log="$1"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
+  printf '%s\n' "$line" >> "$log"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"stub-acp","version":"1.0.0"},"authMethods":[]}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-exit-1"}}\n' "$id"
+      ;;
+    *'"method":"session/load"'*)
+      sid=$(printf '%s' "$line" | grep -o '"sessionId":"[^"]*"' | head -1 | cut -d'"' -f4)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid"
+      ;;
+    *'"method":"session/prompt"'*)
+      sid=$(printf '%s' "$line" | grep -o '"sessionId":"[^"]*"' | head -1 | cut -d'"' -f4)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"first answer"}}}}\n' "$sid"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#;
+
+/// Answers the handshake and then never answers a `session/prompt`.
+const HANG_PROMPT_STUB: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"stub-acp","version":"1.0.0"},"authMethods":[]}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-hang-1"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+
+fn chat_model() -> ConfiguredModel {
+    ConfiguredModel::chat(
+        crate::model::OpenAiModel::new(
+            "http://localhost".into(),
+            "test-key".into(),
+            "test-model".into(),
+            None,
+        )
+        .unwrap(),
+    )
+}
+
+/// A delegate whose `model: "acp"` entry resolves to the given stub agent,
+/// plus the completion receiver that keeps its sink open (a closed sink fails
+/// the delegate's delivery preflight).
+async fn acp_delegate(
+    root: &std::path::Path,
+    script: &str,
+    log: &std::path::Path,
+) -> (
+    Delegate,
+    tokio::sync::mpsc::UnboundedReceiver<crate::agent::AgentEvent>,
+) {
+    let config = stub_config(script, log, "ok");
+    let source_config = config.clone();
+    let source_root = root.to_path_buf();
+    let workspace = Workspace::new(root).unwrap();
+    let (_, background) =
+        crate::tools::builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let parent_store = SessionStore::Jsonl;
+    parent_store
+        .create_meta(root, "main-1", Some("p1/m1"), None, None, None, None)
+        .await
+        .unwrap();
+    let mut delegate = Delegate::new(chat_model(), workspace, background)
+        .with_persist_store(crate::config::SessionBackend::Jsonl)
+        .persist_sessions(root.to_path_buf())
+        .record_background_tasks_in(root.to_path_buf(), "main-1", parent_store)
+        .with_model_source(std::sync::Arc::new(move |name: &str| {
+            (name == crate::config::ACP_MODEL).then(|| {
+                (
+                    ConfiguredModel::acp(AcpModel::new(source_config.clone(), source_root.clone())),
+                    None,
+                )
+            })
+        }));
+    let (sender, completions) = tokio::sync::mpsc::unbounded_channel();
+    delegate.set_event_sender(sender);
+    (delegate, completions)
+}
+
+/// The real delegate path: the child's model is a `ConfiguredModel`, which is
+/// what the runner actually holds — so this is the test that proves the
+/// wrapper forwards the session endpoint and the display sink.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_delegate_path_carries_permissions_and_progress() {
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("frames.log");
+    let root = Workspace::new(temp.path()).unwrap().root().to_path_buf();
+    let (delegate, _completions) = acp_delegate(&root, DELEGATE_STUB, &log).await;
+
+    delegate
+        .execute(serde_json::json!({
+            "model": "acp",
+            "workspace": ".",
+            "task": "review the change",
+            "label": "acp review",
+        }))
+        .await
+        .expect("the ACP child is spawned");
+    let listed = delegate.sessions().list();
+    assert_eq!(listed.len(), 1, "one live ACP child");
+    let live = listed[0].1.clone();
+    // Subscribe BEFORE the agent's (deliberately delayed) handshake: the
+    // receiver is the same live stream the web child view attaches to.
+    let (_, mut events, status) = live.handle.attach();
+
+    let mut displays = Vec::new();
+    let mut answered: Option<String> = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let waiting = match &*status.borrow() {
+            SessionStatus::WaitingInput(ask) => Some(ask.clone()),
+            _ => None,
+        };
+        if let Some(ask) = waiting
+            && answered.as_deref() != Some(ask.call_id.as_str())
+        {
+            assert_eq!(ask.questions.len(), 1);
+            assert_eq!(ask.questions[0].prompt, "read notes.md");
+            assert_eq!(
+                ask.questions[0]
+                    .options
+                    .iter()
+                    .map(|option| option.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["allow-1", "reject-1"],
+                "the question carries the agent's own options"
+            );
+            assert_eq!(
+                live.handle
+                    .submit_prompt_with_call_id(Some(ask.call_id.clone()), "allow-1".into()),
+                PromptSubmission::Answered
+            );
+            answered = Some(ask.call_id.clone());
+            continue;
+        }
+        if matches!(*status.borrow(), SessionStatus::Finished(_)) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the ACP child never finished; status={:?}, displays={displays:?}",
+            *status.borrow()
+        );
+        tokio::select! {
+            event = events.recv() => {
+                if let Ok(crate::agent::AgentEvent::Display(line)) = event {
+                    displays.push(line);
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+        }
+    }
+
+    assert!(
+        answered.is_some(),
+        "the permission request reached the child's own frontend"
+    );
+    // Progress arrived on the live event stream, not as transcript text.
+    assert!(
+        displays.iter().any(|line| line == "[acp] first line"),
+        "streamed text: {displays:?}"
+    );
+    assert!(
+        displays.iter().any(|line| line == "[acp] run ls: ls -la"),
+        "tool call: {displays:?}"
+    );
+    // The human's answer went back to the agent verbatim.
+    let frames = logged_frames(&log);
+    assert!(
+        frames
+            .iter()
+            .any(|frame| frame.contains(r#""optionId":"allow-1""#)),
+        "{frames:?}"
+    );
+    // Presentation only: the session store keeps the ANSWER, never a
+    // `[acp] …` progress line.
+    let entries = SessionStore::Jsonl
+        .load(&root, &live.session_id)
+        .await
+        .unwrap()
+        .entries;
+    let stored = format!("{entries:?}");
+    assert!(
+        !stored.contains("[acp]"),
+        "Display lines are transient, never persisted: {stored}"
+    );
+    assert!(stored.contains("first line"), "{stored}");
+}
+
+#[tokio::test]
+async fn a_read_only_role_cannot_run_the_external_agent() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = Workspace::new(temp.path()).unwrap().root().to_path_buf();
+    std::fs::create_dir_all(root.join("agents")).unwrap();
+    std::fs::write(
+        root.join("agents/acp-reader.md"),
+        "---\nread_only = true\n---\nRead and report.\n",
+    )
+    .unwrap();
+    let log = temp.path().join("frames.log");
+    let config = stub_config(STUB, &log, "ok");
+    let source_config = config.clone();
+    let source_root = root.clone();
+    let delegate = bare_delegate(&root)
+        .with_roles_root(root.clone())
+        .with_model_source(std::sync::Arc::new(move |name: &str| {
+            (name == crate::config::ACP_MODEL).then(|| {
+                (
+                    ConfiguredModel::acp(AcpModel::new(source_config.clone(), source_root.clone())),
+                    None,
+                )
+            })
+        }));
+    let error = delegate
+        .execute(serde_json::json!({
+            "role": "acp-reader",
+            "model": "acp",
+            "workspace": ".",
+            "task": "read only",
+        }))
+        .await
+        .unwrap_err();
+    assert!(error.contains("read_only"), "{error}");
+    assert!(error.contains("ambient authority"), "{error}");
+    assert!(
+        !log.exists(),
+        "nothing was spawned for a refused combination"
+    );
+}
+
+#[tokio::test]
+async fn a_child_that_exited_between_turns_is_reloaded_immediately() {
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("frames.log");
+    let root = Workspace::new(temp.path()).unwrap().root().to_path_buf();
+    let store = SessionStore::Jsonl;
+    store
+        .create_meta(&root, "sub-acp", Some("acp"), None, None, None, None)
+        .await
+        .unwrap();
+    let mut model = AcpModel::new(stub_config(EXIT_STUB, &log, "ok"), root.clone());
+    model
+        .bind(root.clone(), store.clone(), root.clone(), "sub-acp")
+        .expect("bind");
+
+    let answer = complete(&mut model, "first").await;
+    assert_eq!(answer.content.as_deref(), Some("first answer"));
+    // The agent answered and exited; wait until the reader observed it. The
+    // next turn must NOT prompt the corpse.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !model.child_gone_for_test() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the agent's exit was never observed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let answer = complete(&mut model, "second").await;
+    assert_eq!(answer.content.as_deref(), Some("first answer"));
+    let frames = logged_frames(&log);
+    assert_eq!(count(&frames, "initialize"), 2, "a new child handshakes");
+    assert_eq!(
+        count(&frames, "session/load"),
+        1,
+        "the same conversation is reopened, not restarted"
+    );
+    assert_eq!(count(&frames, "session/new"), 1);
+    assert_eq!(count(&frames, "session/prompt"), 2);
+}
+
+#[tokio::test]
+async fn a_prompt_that_never_answers_times_out_and_drops_the_child() {
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("frames.log");
+    let root = Workspace::new(temp.path()).unwrap().root().to_path_buf();
+    let mut model = AcpModel::new(stub_config(HANG_PROMPT_STUB, &log, "ok"), root)
+        .with_prompt_timeout(std::time::Duration::from_millis(200));
+    let error = model
+        .complete(&user_turn("go"), &[], None)
+        .await
+        .expect_err("a wedged agent must not hold the turn forever");
+    let text = format!("{error:#}");
+    assert!(text.contains("timed out"), "{text}");
+    assert!(
+        model.session_id().is_none(),
+        "the wedged child is dropped, so the next turn reopens the session"
+    );
+}
+
+#[tokio::test]
+async fn an_open_conversation_is_not_reused_in_another_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("frames.log");
+    let here = temp.path().join("here");
+    let elsewhere = temp.path().join("elsewhere");
+    std::fs::create_dir_all(&here).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let store = SessionStore::Jsonl;
+    store
+        .create_meta(temp.path(), "sub-acp", Some("acp"), None, None, None, None)
+        .await
+        .unwrap();
+    let mut model = AcpModel::new(stub_config(STUB, &log, "ok"), here.clone());
+    model
+        .bind(
+            here.clone(),
+            store.clone(),
+            temp.path().to_path_buf(),
+            "sub-acp",
+        )
+        .expect("bind");
+    complete(&mut model, "first").await;
+
+    let error = model
+        .bind(
+            elsewhere.clone(),
+            store.clone(),
+            temp.path().to_path_buf(),
+            "sub-acp",
+        )
+        .expect_err("an ACP conversation is bound to its cwd");
+    let text = format!("{error:#}");
+    assert!(text.contains("bound to its working directory"), "{text}");
+    assert!(text.contains(&here.display().to_string()), "{text}");
+    assert!(text.contains(&elsewhere.display().to_string()), "{text}");
+
+    // The workspace it was opened in is still accepted.
+    model
+        .bind(here.clone(), store, temp.path().to_path_buf(), "sub-acp")
+        .expect("the original workspace still binds");
+    complete(&mut model, "second").await;
+}
+
+/// A fixed-answer model: the session starts on it, and the test then switches
+/// to the ACP agent through the runtime `/model` path.
+struct ScriptModel;
+
+#[async_trait::async_trait]
+impl Model for ScriptModel {
+    async fn complete(
+        &mut self,
+        _messages: &[Message],
+        _tools: &[ToolSpec],
+        _on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        Ok((
+            AssistantMessage {
+                content: Some("scripted".into()),
+                tool_calls: Vec::new(),
+                reasoning: None,
+            },
+            None,
+        ))
+    }
+}
+
+/// A runtime `/model` switch onto the ACP entry is refused, so the ONLY way an
+/// AcpModel reaches a live session is a delegate child... except for the
+/// session factory's own resolver, which the delegate uses. What this test
+/// pins is that a model switched in at runtime still gets the session endpoint
+/// and the display sink (the bindings belong to the session, not to the model
+/// object).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_switched_model_is_rebound_to_the_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("frames.log");
+    let root = Workspace::new(temp.path()).unwrap().root().to_path_buf();
+    let store = SessionStore::Jsonl;
+    store
+        .create_meta(&root, "switched", Some("acp"), None, None, None, None)
+        .await
+        .unwrap();
+    let session = "switched";
+    let config = stub_config(DELEGATE_STUB, &log, "ok");
+    let mut acp = AcpModel::new(config, root.clone());
+    acp.bind(root.clone(), store.clone(), root.clone(), session)
+        .expect("bind");
+    let agent = Agent::new(Box::new(ScriptModel), Vec::new());
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        store,
+        root.clone(),
+        session.to_owned(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    let (_, mut events, status) = handle.attach();
+    // The switch path: a NEW model object must inherit the session endpoint
+    // and the display sink from the agent, or the ACP agent could neither ask
+    // nor stream.
+    handle.switch_model(
+        crate::config::ACP_MODEL,
+        Box::new(ConfiguredModel::acp(acp)),
+        None,
+    );
+    let task = runner.with_user_input_allowed().start(Some("go".into()));
+
+    let mut displays = Vec::new();
+    let mut answered = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let waiting = match &*status.borrow() {
+            SessionStatus::WaitingInput(ask) => Some(ask.clone()),
+            _ => None,
+        };
+        if let Some(ask) = waiting
+            && !answered
+        {
+            assert_eq!(ask.questions[0].prompt, "read notes.md");
+            assert_eq!(
+                handle.submit_prompt_with_call_id(Some(ask.call_id.clone()), "reject-1".into()),
+                PromptSubmission::Answered
+            );
+            answered = true;
+            continue;
+        }
+        if matches!(*status.borrow(), SessionStatus::Finished(_)) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the switched-in ACP model never finished"
+        );
+        tokio::select! {
+            event = events.recv() => {
+                if let Ok(crate::agent::AgentEvent::Display(line)) = event {
+                    displays.push(line);
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+        }
+    }
+    drop(task);
+    assert!(
+        answered,
+        "the switched-in model received the session endpoint"
+    );
+    assert!(
+        displays.iter().any(|line| line == "[acp] first line"),
+        "the switched-in model received the display sink: {displays:?}"
+    );
 }

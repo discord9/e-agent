@@ -19,7 +19,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, anyhow};
+use anyhow::{Context, anyhow, bail};
 use tokio::sync::mpsc;
 
 use crate::agent::{AgentEvent, AssistantMessage, Message, Model, ModelDeltaKind, ToolSpec, Usage};
@@ -33,10 +33,19 @@ use crate::tools::acp::{Client, Open, Plan};
 ///
 /// The child is spawned lazily on the first [`Model::complete`] and then kept
 /// alive for the session's lifetime; dropping the model (the session ended)
-/// kills and reaps it. A turn that finds no live child — the first turn, or a
-/// turn after the agent died — reopens the SAME ACP conversation with
-/// `session/load`, so a subagent resumed in a new process continues where it
-/// left off.
+/// kills and reaps it. A turn that finds no live child — the first turn, a turn
+/// after the agent died, or a turn after it exited between turns (the reader's
+/// `gone` state is checked BEFORE prompting) — reopens the SAME ACP
+/// conversation with `session/load`, so a subagent resumed in a new process
+/// continues where it left off.
+///
+/// **An ACP conversation is bound to its cwd.** `sessions.acp_session_id`
+/// records the id and NOT the workspace it was opened in, so a resume into a
+/// different workspace cannot be detected before the agent answers: the client
+/// asks `session/load` and, when the agent refuses (a session it does not know
+/// in that cwd), starts a new conversation and says so in a display line —
+/// never a silent attach. Inside one model instance a cwd CHANGE is refused
+/// outright (see [`Self::bind`]), because there the mismatch is provable.
 pub struct AcpModel {
     /// The `[acp]` agent to run (`binary` + `args`), taken from the config at
     /// resolution time so a hot reload applies to the next spawned child.
@@ -59,6 +68,11 @@ pub struct AcpModel {
     /// Where progress lines go (`AgentEvent::Display`). `None` (a model built
     /// outside a runner) streams nothing.
     display: Option<mpsc::UnboundedSender<AgentEvent>>,
+    /// Ceiling for one `session/prompt` (production: [`PROMPT_TIMEOUT`]).
+    timeout: std::time::Duration,
+    /// The workspace the live conversation was opened in. `None` until a
+    /// handshake succeeds; a later cwd change is then a provable mismatch.
+    opened_in: Option<PathBuf>,
 }
 
 impl AcpModel {
@@ -73,6 +87,8 @@ impl AcpModel {
             session: String::new(),
             handle: None,
             display: None,
+            timeout: PROMPT_TIMEOUT,
+            opened_in: None,
         }
     }
 
@@ -81,11 +97,41 @@ impl AcpModel {
     /// durable `acp_session_id`) and its id. The session's own handle and
     /// display sink arrive separately, through [`Model::set_session_handle`]
     /// and [`Model::set_event_sender`] — the runner binds them when it exists.
-    pub(crate) fn bind(&mut self, cwd: PathBuf, store: SessionStore, root: PathBuf, session: &str) {
+    ///
+    /// Re-binding an ALREADY OPEN conversation to another cwd is refused: an
+    /// ACP session is bound to the directory the agent opened it in, and
+    /// loading it elsewhere would attach a conversation whose files nobody in
+    /// this workspace can see. (The durable row does not record the cwd, so a
+    /// cold restart cannot prove the mismatch; the agent's own refusal then
+    /// surfaces as the visible `session/load` fallback.)
+    pub(crate) fn bind(
+        &mut self,
+        cwd: PathBuf,
+        store: SessionStore,
+        root: PathBuf,
+        session: &str,
+    ) -> anyhow::Result<()> {
+        if let Some(opened_in) = &self.opened_in
+            && *opened_in != cwd
+        {
+            bail!(
+                "the ACP conversation {} was opened in {} but this session runs in {}: \
+                 an ACP session is bound to its working directory, so it is not reused \
+                 across workspaces — pass the original workspace, or start a fresh \
+                 subagent",
+                self.client
+                    .as_ref()
+                    .map(Client::session_id)
+                    .unwrap_or("(unknown)"),
+                opened_in.display(),
+                cwd.display(),
+            );
+        }
         self.cwd = cwd;
         self.store = Some(store);
         self.root = Some(root);
         self.session = session.to_owned();
+        Ok(())
     }
 
     /// The ACP session this model is bound to, once a handshake ran. Test-only
@@ -102,13 +148,38 @@ impl AcpModel {
         self.client = None;
     }
 
+    /// Test-only: replace the prompt ceiling so the timeout path is testable
+    /// without waiting the production thirty minutes.
+    #[cfg(test)]
+    pub(crate) fn with_prompt_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Test-only: whether the live child has been observed exiting.
+    #[cfg(test)]
+    pub(crate) fn child_gone_for_test(&self) -> bool {
+        self.client
+            .as_ref()
+            .is_some_and(crate::tools::acp::Client::child_gone)
+    }
+
     /// Open the agent process and this turn's ACP session: `session/load` the
     /// id this e-agent session last used (the agent's own capabilities decide;
     /// the client falls back visibly to `session/new`), or `session/new` when
     /// there is none.
     async fn connect(&mut self) -> anyhow::Result<()> {
         if self.client.is_some() {
-            return Ok(());
+            // A child that exited between turns is DEAD, not reusable: the
+            // next prompt would just fail. Detect it here (the reader flips
+            // `gone` when the agent's stdout closes) so this turn reopens the
+            // conversation with `session/load` instead of burning a turn.
+            match self.client.as_ref() {
+                Some(client) if !client.child_gone() => return Ok(()),
+                Some(_) => trace_child_replaced(),
+                None => return Ok(()),
+            }
+            self.client = None;
         }
         let stored = match (&self.store, &self.root) {
             (Some(store), Some(root)) if !self.session.is_empty() => store
@@ -148,6 +219,7 @@ impl AcpModel {
             self.show(notice.as_str());
         }
         self.remember(client.session_id()).await?;
+        self.opened_in = Some(self.cwd.clone());
         self.client = Some(client);
         Ok(())
     }
@@ -200,7 +272,7 @@ impl AcpModel {
                         "sessionId": session_id,
                         "prompt": [{"type": "text", "text": text}],
                     }),
-                    PROMPT_TIMEOUT,
+                    self.timeout,
                 )
                 .await
         };
@@ -286,6 +358,15 @@ impl Model for AcpModel {
     fn name(&self) -> &str {
         &self.config.binary
     }
+}
+
+/// One line when a turn finds its agent process gone: the child died while no
+/// turn was running, so this turn reopens the same ACP session.
+fn trace_child_replaced() {
+    tracing::info!(
+        target: "e_agent",
+        "ACP agent exited between turns; reopening its session with `session/load`"
+    );
 }
 
 /// ACP is stateful: the agent holds the conversation, so a turn sends only the

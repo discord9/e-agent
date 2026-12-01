@@ -263,8 +263,14 @@ a subagent gets MCP tools.
 
 `model: "acp"` runs the child on an external ACP (Agent Client Protocol) agent
 instead of a provider model: `[acp]` names the program (`binary`/`args`,
-default `agy acp --stdio`) and `model: "acp"` is the only entry — there is no
-ACP `[models]` profile and `/model` never offers it. The child is an ordinary
+default `agy acp --stdio`). That is the only entry — `delegate` with `model`,
+or `[roles] <role> = "acp"` (which routes a role and, for `subagent`, the
+default subagent). There is no ACP `[models]` profile, `/model acp` is REFUSED
+(not merely hidden: a live session cannot host an external agent, which needs
+its own store row, workspace and permission frontend), and a `read_only` role
+cannot be routed to it — a read-only role constrains e-agent's own file/bash
+tools and says nothing about a process with ambient authority, so the
+combination is an error rather than a boundary nobody enforces. The child is an ordinary
 delegated session in every other respect: it has a sidebar row and its own
 transcript, can be watched in the child view, is continued with `resume` and
 reached with `send_message`. The AGENT holds the conversation, so a turn sends
@@ -727,11 +733,12 @@ starts.
   ETag/rate-limit handling, and drops merged/closed links. A chip's state stays
   a 60-second in-memory `gh` read (`unknown` whenever that read fails), with no
   status for plain links.
-- An ACP agent is a delegate entry (`model = "acp"`), never a switchable
-  session model: no ACP `[models]` profile, one transport shared with
-  `acp_prompt`, no MCP injection into the agent, no process pool, no
-  remembered permission grants (every request is answered on its own), and no
-  OAuth/token handling — the agent authenticates itself.
+- An ACP agent is a delegate entry (`model = "acp"`, or a `[roles]` entry
+  routed to `acp`), never a switchable session model: no ACP `[models]`
+  profile, one transport shared with `acp_prompt`, no MCP injection into the
+  agent, no process pool, no remembered permission grants (every request is
+  answered on its own), and no OAuth/token handling — the agent authenticates
+  itself.
 - No cross-forge link canonicalization: only GitHub PR/issue object URLs are
   folded into one row. A GitLab or plain URL keeps the text it was given, so
   two spellings of it remain two links.

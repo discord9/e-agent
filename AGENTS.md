@@ -124,7 +124,8 @@ result or user correction challenges an assumption.
   (the parent root unless the caller passes a different `workspace`, which then
   gives up byte-identical prefix parity), and it still cannot delegate
   further or ask the user questions. A child may instead run on the external
-  ACP agent (`delegate` with `model = "acp"`, configured by `[acp]`): one
+  ACP agent (`delegate` with `model = "acp"`, or a `[roles]` entry routed to
+  the reserved `acp` name; configured by `[acp]`): one
   `session/load`-able ACP conversation per child, its `session/update`
   progress forwarded as `AgentEvent::Display` (never during a load replay), and
   its `session/request_permission` forwarded to the child's own question

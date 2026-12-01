@@ -725,9 +725,38 @@ impl Config {
     /// role is not routed (callers then fall back to the main profile).
     pub fn resolve_role(&self, role: &str) -> anyhow::Result<Option<ResolvedModel>> {
         match self.roles.get(role) {
+            // The reserved `acp` entry is not an HTTP wire: it has no
+            // provider/base_url/credential, so it produces no `ResolvedModel`
+            // (and must not fail the `provider/model` shape check). The
+            // runtime resolvers build its `AcpModel` — see
+            // `acp_roles` and `session_factory::build_runtime_models` — and
+            // this only validates the `[acp]` section it needs.
+            Some(profile) if profile == ACP_MODEL => {
+                self.acp().ok_or_else(|| {
+                    anyhow!(
+                        "[roles] {role} routes to `{ACP_MODEL}`, which needs an `[acp]` section \
+                         in the config (the agent program to run)"
+                    )
+                })?;
+                Ok(None)
+            }
             Some(profile) => Ok(Some(self.resolve_profile(profile)?)),
             None => Ok(None),
         }
+    }
+
+    /// The `[roles]` entries routed to the reserved ACP entry, sorted. A role
+    /// naming `acp` has no `ResolvedModel` (it is not an HTTP wire), so the
+    /// session factory builds its `AcpModel` from `[acp]` instead.
+    pub fn acp_roles(&self) -> Vec<String> {
+        let mut roles: Vec<String> = self
+            .roles
+            .iter()
+            .filter(|(_, profile)| profile.as_str() == ACP_MODEL)
+            .map(|(role, _)| role.clone())
+            .collect();
+        roles.sort();
+        roles
     }
 
     /// Resolve every routed role to its model (role name -> resolved model).

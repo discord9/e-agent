@@ -715,11 +715,12 @@ struct Shared {
     usage_pre_compaction: bool,
     commands_open: bool,
     /// Whether this session may suspend on a question and wait for a human
-    /// answer. Only the root/main session installs its single
-    /// `WaitingInput` frontend (`with_user_input_allowed`); delegate, btw and
-    /// fork runners keep `false`, so `request_user_input` fails back to their
-    /// model and a tool's mid-call ask (`SessionHandle::ask_user`) refuses
-    /// instead of parking a turn nobody can answer.
+    /// answer. The root/main session and a delegated ACP child install their
+    /// `WaitingInput` frontend (`with_user_input_allowed`); every other
+    /// delegate, btw and fork runner keeps `false`, so `request_user_input`
+    /// fails back to their model and a tool's mid-call ask
+    /// (`SessionHandle::ask_user`) refuses instead of parking a turn nobody
+    /// can answer.
     user_input_allowed: bool,
     /// Latest goal snapshot, mirrored from the runner for UI reads
     /// (REPL `/goal`, TUI GoalBar, web `GET /api/sessions/{id}/goal`).
@@ -848,6 +849,18 @@ pub struct WeakSessionHandle {
 }
 
 impl WeakSessionHandle {
+    /// The live strong end, when both the runner state and its command
+    /// channel still exist. A caller that needs a `SessionHandle` later (a
+    /// runtime model switch re-binding the replacement model) keeps this weak
+    /// form instead: a strong clone would keep the session's command channel
+    /// open, and that channel closing is what ends an idle runner.
+    pub fn upgrade(&self) -> Option<SessionHandle> {
+        Some(SessionHandle {
+            shared: self.shared.upgrade()?,
+            commands: self.commands.upgrade()?,
+        })
+    }
+
     /// The process-local asynchronous questions this session still awaits
     /// (`call_id` order). Losing the runner state yields an empty list.
     pub fn pending_questions(&self) -> Vec<UserInputRequest> {
@@ -1710,11 +1723,13 @@ impl SessionRunner {
     }
 
     /// Let this session suspend on `request_user_input` (and on a tool's
-    /// mid-call ask, `SessionHandle::ask_user`) until a human answers. Only the
-    /// root/main session installs this: it owns the single
-    /// `WaitingInput`/answer frontend. Delegate, btw and fork runners keep the
-    /// `false` default, so the tool fails back to their model instead of
-    /// waiting for an answer nobody can give.
+    /// mid-call ask, `SessionHandle::ask_user`) until a human answers. The
+    /// root/main session installs this, and so does a delegated ACP child: its
+    /// agent's `session/request_permission` is the one question such a child
+    /// asks, and it is shown/answered on the child's own frontend. Every other
+    /// delegate, btw and fork runner keeps the `false` default, so the tool
+    /// fails back to their model instead of waiting for an answer nobody can
+    /// give.
     pub(crate) fn with_user_input_allowed(self) -> Self {
         self.shared.lock().unwrap().user_input_allowed = true;
         self

@@ -685,7 +685,8 @@ impl Delegate {
                 store.clone(),
                 persist.root.clone(),
                 &persist.session_id,
-            );
+            )
+            .map_err(|error| format!("subagent failed: {error:#}"))?;
             // The delegated ACP agent's permission requests are the only
             // questions this child can ask, so it is allowed to park the turn
             // on one. That matters because these children are attachable
@@ -1840,6 +1841,20 @@ impl Tool for Delegate {
             })?;
             model = resolved;
             context_window = window;
+        }
+        // A read-only role's guarantees are e-agent TOOL guarantees (no
+        // write_file/edit_file, sandboxed bash). They say nothing about an
+        // external agent process, which runs with ambient authority — so the
+        // combination is refused rather than implying a boundary we cannot
+        // enforce.
+        if read_only && model.is_acp() {
+            return Err(format!(
+                "role `{}` is read_only, but `{}` runs an EXTERNAL agent with ambient \
+                 authority: a read-only role constrains e-agent's own file/bash tools and \
+                 cannot sandbox that process — use a role that may write, or a provider model",
+                role.as_deref().unwrap_or("(none)"),
+                crate::config::ACP_MODEL
+            ));
         }
         let resume = arguments
             .as_object()
