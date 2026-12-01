@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use super::*;
 use crate::agent::{
     Agent, AgentEvent, AssistantMessage, Message, Model, ModelDeltaKind, POLL_GUARD_ERROR,
-    REPEAT_CALL_NOTICE, REPEAT_SHAPE_NOTICE, SessionEntry, Tool, ToolCall, ToolOutput, ToolSpec,
-    Usage, WAIT_COMMAND_NOTICE, WAIT_TALK_NOTICE,
+    REPEAT_CALL_NOTICE, REPEAT_SHAPE_NOTICE, SAME_ERROR_NOTICE, SessionEntry, Tool, ToolCall,
+    ToolOutput, ToolSpec, Usage, WAIT_COMMAND_NOTICE, WAIT_TALK_NOTICE,
 };
 use crate::runner::{IdlePolicy, SessionRunner};
 use crate::session_store::SessionStore;
@@ -18,18 +18,22 @@ const SNAPSHOT: &str = "1 background task(s) running:\n#1: build (bash)";
 /// The same list after `#1` finished: the poll DID learn something.
 const FINISHED: &str = "No background tasks running.";
 
-/// One finished call, no background task started, no failure.
+/// One finished call, no background task started, no failure. The result is
+/// fed to the progress decay first, exactly as the runner does.
 fn call(watch: &mut PollWatch, tool: &str, arguments: &str, result: &str) -> Option<Notice> {
+    watch.note_result(result);
     watch.observe(tool, arguments, result, false, false)
 }
 
 /// One finished call that FAILED, no background task started.
 fn failed(watch: &mut PollWatch, tool: &str, arguments: &str, result: &str) -> Option<Notice> {
+    watch.note_result(result);
     watch.observe(tool, arguments, result, false, true)
 }
 
 /// One `bash` call that launched a background task.
 fn bash_launch(watch: &mut PollWatch, command: &str, result: &str) -> Option<Notice> {
+    watch.note_result(result);
     watch.observe(
         "bash",
         &json!({ "command": command, "background": true }).to_string(),
@@ -49,10 +53,10 @@ fn bash(watch: &mut PollWatch, command: &str, result: &str) -> Option<Notice> {
     )
 }
 
-/// Detector A: the second identical call in a row arms exactly one notice; the
-/// rest of the group stays quiet.
+/// The required contract, first: below `NOTICE_AT` a hit adds points and the
+/// turn stays silent.
 #[test]
-fn a_fires_on_the_first_repeat_and_only_once_per_group() {
+fn a_single_hit_below_notice_at_sends_no_notice() {
     let mut watch = PollWatch::default();
     watch.start_turn();
     assert_eq!(
@@ -61,35 +65,290 @@ fn a_fires_on_the_first_repeat_and_only_once_per_group() {
     );
     assert_eq!(
         call(&mut watch, "get_background_tasks", "{}", SNAPSHOT),
-        Some(Notice::Repeat)
+        None
+    );
+    assert_eq!(watch.score(), REPEAT_POINTS);
+    assert!(watch.score() < NOTICE_AT);
+}
+
+/// Crossing the threshold sends exactly one notice, and the once-per-turn
+/// latch suppresses every later crossing.
+#[test]
+fn the_threshold_sends_one_notice_and_the_latch_holds() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    // A (+2) then C (+1): the second identical sleep crosses.
+    assert_eq!(bash(&mut watch, "sleep 30", "ok"), None);
+    assert_eq!(bash(&mut watch, "sleep 30", "ok"), Some(Notice::Sleep));
+    assert_eq!(watch.score(), NOTICE_AT);
+    // A third signal in the same turn (B's third shape, D's third no-op) adds
+    // points but cannot send a second notice.
+    assert_eq!(bash(&mut watch, "sleep 30", "ok"), None);
+    assert!(watch.score() > NOTICE_AT);
+}
+
+/// Progress decay: a result that differs from the previous call's result takes
+/// one point off, so the next weak hit no longer reaches the threshold.
+#[test]
+fn a_changed_result_decays_the_score_below_the_notice_threshold() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    // A (+2), then a changed result decays it to 1.
+    assert_eq!(
+        call(&mut watch, "get_background_tasks", "{}", SNAPSHOT),
+        None
     );
     assert_eq!(
         call(&mut watch, "get_background_tasks", "{}", SNAPSHOT),
         None
     );
+    assert_eq!(watch.score(), REPEAT_POINTS);
+    assert_eq!(bash(&mut watch, "sleep 5", "ok"), None);
+    assert_eq!(watch.score(), REPEAT_POINTS - 1);
+    // C's hit adds one more: 2, still below NOTICE_AT, so nothing is sent.
+    assert_eq!(bash(&mut watch, "sleep 9", "ok"), None);
+    assert_eq!(watch.score(), NOTICE_AT - 1);
+}
+
+/// Detector G: the same call three times in the window even when other calls
+/// sit between the occurrences — A (adjacent) and B (same-shape run) cannot
+/// see this, but the third identical answer still changed nothing.
+#[test]
+fn g_adds_points_for_a_non_adjacent_window_repeat() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    let a = r#"{"path":"a.rs"}"#;
+    let b = r#"{"path":"b.rs"}"#;
+    assert_eq!(call(&mut watch, "read_file", a, "same"), None);
+    assert_eq!(call(&mut watch, "read_file", b, "other"), None);
+    assert_eq!(call(&mut watch, "read_file", a, "same"), None);
+    assert_eq!(call(&mut watch, "read_file", b, "other"), None);
+    assert_eq!(call(&mut watch, "read_file", a, "same"), None);
+    assert_eq!(watch.score(), WINDOW_POINTS);
+    assert_eq!(watch.hits(), [Notice::Window]);
+}
+
+/// G skips a repeated workSPACE write (it is a side effect, not a poll), but a
+/// FAILED write changed nothing and therefore still counts.
+#[test]
+fn g_skips_repeated_writes_unless_the_write_failed() {
+    let write = r#"{"path":"a.txt","content":"x"}"#;
+    let other = r#"{"path":"b.txt"}"#;
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    for _ in 0..2 {
+        assert_eq!(call(&mut watch, "write_file", write, "wrote 1 byte"), None);
+        assert_eq!(call(&mut watch, "read_file", other, "other"), None);
+    }
+    assert_eq!(call(&mut watch, "write_file", write, "wrote 1 byte"), None);
+    assert_eq!(watch.score(), 0, "a successful write never feeds G");
+    assert!(watch.hits().is_empty());
+
+    let error = "write failed: permission denied";
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    for _ in 0..2 {
+        assert_eq!(failed(&mut watch, "write_file", write, error), None);
+        assert_eq!(call(&mut watch, "read_file", other, "other"), None);
+    }
+    assert_eq!(failed(&mut watch, "write_file", write, error), None);
+    assert_eq!(watch.score(), WINDOW_POINTS);
+    assert_eq!(watch.hits(), [Notice::Window]);
+}
+
+/// G alone can cross: the same two calls alternate, so A never sees an
+/// adjacent repeat, but each fingerprint reaches three window occurrences.
+/// The two results are identical, so the progress decay never cancels a G
+/// point.
+#[test]
+fn g_alone_can_cross_notice_at() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    let a = r#"{"path":"a.rs"}"#;
+    let b = r#"{"path":"b.rs"}"#;
+    let mut notice = None;
+    for index in 0..7 {
+        let (path, _) = if index % 2 == 0 { (a, "a") } else { (b, "b") };
+        notice = call(&mut watch, "read_file", path, "same");
+    }
+    assert_eq!(notice, Some(Notice::Window));
+    assert_eq!(watch.score(), NOTICE_AT);
+    assert_eq!(watch.hits(), [Notice::Window]);
+}
+
+/// The window is exactly the current call plus the last WINDOW - 1: an
+/// occurrence twelve calls back is outside it and must not be counted.
+#[test]
+fn g_window_is_the_last_twelve_calls() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    let a = r#"{"path":"a.rs"}"#;
+    let same = "same";
+    // c1 distinct, c2 = A, c3..c11 distinct, c12 = A, c13 distinct, c14 = A.
+    // At c14 the last eleven calls (c3..c13) contain A only at c12, so the
+    // window count is 2 (c12 + c14). The c2 occurrence is the twelfth call
+    // back and is outside the window.
+    call(&mut watch, "read_file", r#"{"path":"x"}"#, "x");
+    call(&mut watch, "read_file", a, same);
+    for index in 3..=11 {
+        let path = format!(r#"{{"path":"f{index}"}}"#);
+        call(&mut watch, "read_file", &path, &format!("text{index}"));
+    }
+    call(&mut watch, "read_file", a, same);
+    call(&mut watch, "read_file", r#"{"path":"x"}"#, "x");
+    call(&mut watch, "read_file", a, same);
+    assert_eq!(watch.score(), 0, "two in-window occurrences are not enough");
+    assert!(watch.hits().is_empty());
+}
+
+/// G and A may hit the same call; each adds its own points exactly once (the
+/// window occurrence is not counted twice), and the first crossing names the
+/// notice.
+#[test]
+fn g_and_a_score_one_call_by_their_own_rules() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    let a = r#"{"path":"a.rs"}"#;
+    let b = r#"{"path":"b.rs"}"#;
+    call(&mut watch, "read_file", a, "same");
+    call(&mut watch, "read_file", b, "other");
+    call(&mut watch, "read_file", a, "same");
+    call(&mut watch, "read_file", b, "other");
+    // Fifth call: the third window occurrence, below the threshold alone.
+    assert_eq!(call(&mut watch, "read_file", a, "same"), None);
+    assert_eq!(watch.score(), WINDOW_POINTS);
+    // Sixth call: an adjacent repeat (A +2) AND the fourth window occurrence
+    // (G +1). The delta is 3, not 4: one G point for this call.
+    let before = watch.score();
+    assert_eq!(
+        call(&mut watch, "read_file", a, "same"),
+        Some(Notice::Repeat)
+    );
+    assert_eq!(watch.score() - before, REPEAT_POINTS + WINDOW_POINTS);
+    assert_eq!(watch.score(), 4);
+    assert!(watch.hits().contains(&Notice::Repeat));
+    assert!(watch.hits().contains(&Notice::Window));
+}
+
+/// Every signal's INITIAL point value, each measured on its own fixture.
+/// Changing `*_POINTS` or `NOTICE_AT` must update these expectations.
+#[test]
+fn every_detector_adds_its_initial_points() {
+    // A: the second identical call.
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    call(&mut watch, "get_background_tasks", "{}", SNAPSHOT);
+    call(&mut watch, "get_background_tasks", "{}", SNAPSHOT);
+    assert_eq!(watch.score(), REPEAT_POINTS);
+
+    // B: the third same-shape call (different arguments, same terse answer).
+    // `cat` keeps D out of the fixture: an `echo` would also be a no-op.
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    bash(&mut watch, "cat log1", "line1");
+    bash(&mut watch, "cat log2", "line2");
+    bash(&mut watch, "cat log3", "line3");
+    assert_eq!(watch.score(), SHAPE_POINTS);
+
+    // C: the second sleep-first command.
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    bash(&mut watch, "sleep 5", "ok");
+    bash(&mut watch, "sleep 10", "ok");
+    assert_eq!(watch.score(), SLEEP_POINTS);
+
+    // D: the third do-nothing command.
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    bash(&mut watch, "date", "20:15");
+    bash(&mut watch, "echo hi", "hi");
+    bash(&mut watch, "pwd", "/w");
+    assert_eq!(watch.score(), NOOP_POINTS);
+
+    // E: the second consecutive wait-talk message after a poll round.
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    watch.reasoning(Some("Wait. I will wait for the notice."));
+    call(&mut watch, "get_background_tasks", "{}", SNAPSHOT);
+    watch.reasoning(Some("Wait. I am still waiting for the notice."));
+    assert_eq!(watch.score(), WAIT_TALK_POINTS);
+
+    // F: the third identical failure from different arguments.
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    let error = "read failed: No such file or directory (os error 2)";
+    failed(&mut watch, "read_file", r#"{"path":"a"}"#, error);
+    failed(&mut watch, "read_file", r#"{"path":"b"}"#, error);
+    failed(&mut watch, "read_file", r#"{"path":"c"}"#, error);
+    assert_eq!(watch.score(), SAME_ERROR_POINTS);
+
+    // G: the third window occurrence of a non-adjacent call.
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    let a = r#"{"path":"a.rs"}"#;
+    let b = r#"{"path":"b.rs"}"#;
+    call(&mut watch, "read_file", a, "same");
+    call(&mut watch, "read_file", b, "other");
+    call(&mut watch, "read_file", a, "same");
+    call(&mut watch, "read_file", b, "other");
+    call(&mut watch, "read_file", a, "same");
+    assert_eq!(watch.score(), WINDOW_POINTS);
+}
+
+/// Detector A's repeat adds its points silently; on the third identical call
+/// detector B adds its own, and that crossing names the turn's one notice.
+#[test]
+fn a_repeat_and_b_shape_add_points_and_cross_on_the_third_identical_call() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    assert_eq!(
+        call(&mut watch, "get_background_tasks", "{}", SNAPSHOT),
+        None
+    );
+    assert_eq!(watch.score(), 0);
+    assert_eq!(
+        call(&mut watch, "get_background_tasks", "{}", SNAPSHOT),
+        None
+    );
+    assert_eq!(
+        watch.score(),
+        REPEAT_POINTS,
+        "A's hit is below the threshold"
+    );
+    // A has already hit; B is due on the third identical call and crosses.
+    assert_eq!(
+        call(&mut watch, "get_background_tasks", "{}", SNAPSHOT),
+        Some(Notice::Shape)
+    );
+    // The third identical call is also G's third window occurrence (+1).
+    assert_eq!(watch.score(), REPEAT_POINTS + SHAPE_POINTS + WINDOW_POINTS);
+    // The chains keep counting (A's second repeat, B's fourth shape): no hit.
     assert_eq!(
         call(&mut watch, "get_background_tasks", "{}", SNAPSHOT),
         None
     );
 }
 
-/// A different tool or different arguments breaks the chain, and the next
-/// chain's first repeat arms its own notice (one notice per turn, so the new
-/// chain is observed in a new turn).
+/// A different tool or different arguments breaks the chain, and a changed
+/// result decays the score: the next chain starts from what is left, and a new
+/// turn zeroes the score.
 #[test]
-fn a_broken_chain_lets_the_next_chain_arm_its_own_notice() {
+fn a_broken_chain_and_a_new_turn_restart_the_score() {
     let mut watch = PollWatch::default();
     watch.start_turn();
     call(&mut watch, "get_background_tasks", "{}", SNAPSHOT);
     assert_eq!(
         call(&mut watch, "get_background_tasks", "{}", SNAPSHOT),
-        Some(Notice::Repeat)
+        None
     );
-    // Different tool: the chain is broken.
+    assert_eq!(watch.score(), REPEAT_POINTS);
+    // Different tool and a different result: the chain is broken and the
+    // changed result decays the score.
     assert_eq!(
         call(&mut watch, "read_file", r#"{"path":"a.txt"}"#, "hi"),
         None
     );
+    assert_eq!(watch.score(), REPEAT_POINTS - 1);
     // Different arguments: no chain either, even for the polling tool.
     assert_eq!(
         call(
@@ -109,21 +368,37 @@ fn a_broken_chain_lets_the_next_chain_arm_its_own_notice() {
         ),
         None
     );
-    // A new turn, and a fresh shape chain (a read in between), so the polling
-    // tool's new chain reaches its own first repeat.
+    assert_eq!(watch.score(), 0);
+    // A new turn zeroes the score; a fresh shape chain (a read in between)
+    // lets the polling tool's new chain reach its own first repeat.
     watch.start_turn();
+    assert_eq!(watch.score(), 0);
     assert_eq!(
         call(&mut watch, "read_file", r#"{"path":"b.txt"}"#, "ho"),
         None
     );
+    // Different arguments from the previous turn's polls: this new A chain
+    // starts from zero window occurrences (G sees no third repeat), so the
+    // assertion isolates the A chain's turn-crossing behaviour.
     assert_eq!(
-        call(&mut watch, "get_background_tasks", "{}", SNAPSHOT),
+        call(
+            &mut watch,
+            "get_background_tasks",
+            r#"{"limit":3}"#,
+            SNAPSHOT
+        ),
         None
     );
     assert_eq!(
-        call(&mut watch, "get_background_tasks", "{}", SNAPSHOT),
-        Some(Notice::Repeat)
+        call(
+            &mut watch,
+            "get_background_tasks",
+            r#"{"limit":3}"#,
+            SNAPSHOT
+        ),
+        None
     );
+    assert_eq!(watch.score(), REPEAT_POINTS);
 }
 
 /// Same tool, same arguments, DIFFERENT result (a task finished between the
@@ -148,7 +423,12 @@ fn a_reordered_arguments_are_the_same_call() {
     );
     assert_eq!(
         call(&mut watch, "echo", r#"{ "limit": 5, "path": "a" }"#, "text"),
-        Some(Notice::Repeat)
+        None
+    );
+    assert_eq!(
+        watch.score(),
+        REPEAT_POINTS,
+        "one signal stays below NOTICE_AT"
     );
 }
 
@@ -181,16 +461,19 @@ fn canonicalisation_sorts_keys_and_preserves_array_order() {
 }
 
 /// Detector B: three consecutive calls whose commands differ only by a counter
-/// shape as one command, so the third one arms.
+/// shape as one command, so the third one adds its points. Alone it stays
+/// below the notice threshold.
 #[test]
-fn b_fires_on_the_third_same_shape_bash_call() {
+fn b_adds_its_points_on_the_third_same_shape_bash_call() {
     let mut watch = PollWatch::default();
     watch.start_turn();
-    assert_eq!(bash(&mut watch, "echo wait1", "wait1"), None);
-    assert_eq!(bash(&mut watch, "echo wait2", "wait2"), None);
-    assert_eq!(bash(&mut watch, "echo wait3", "wait3"), Some(Notice::Shape));
-    // The chain keeps counting, so the same shape run gets no second notice.
-    assert_eq!(bash(&mut watch, "echo wait4", "wait4"), None);
+    // `cat` is real work, so D's no-op counter stays out of this fixture.
+    assert_eq!(bash(&mut watch, "cat log1", "line1"), None);
+    assert_eq!(bash(&mut watch, "cat log2", "line2"), None);
+    assert_eq!(bash(&mut watch, "cat log3", "line3"), None);
+    assert_eq!(watch.score(), SHAPE_POINTS, "B alone is below NOTICE_AT");
+    // The chain keeps counting, so the same shape run gets no second hit.
+    assert_eq!(bash(&mut watch, "cat log4", "line4"), None);
 }
 
 /// A workspace write between the polls is progress, so the shape chain starts
@@ -250,10 +533,8 @@ fn b_fires_when_the_long_results_match_exactly() {
     watch.start_turn();
     assert_eq!(bash(&mut watch, "./bench --size 1", report), None);
     assert_eq!(bash(&mut watch, "./bench --size 2", report), None);
-    assert_eq!(
-        bash(&mut watch, "./bench --size 3", report),
-        Some(Notice::Shape)
-    );
+    assert_eq!(bash(&mut watch, "./bench --size 3", report), None);
+    assert_eq!(watch.score(), SHAPE_POINTS);
 }
 
 /// Documented limit, kept as a test so it cannot change silently: a result that
@@ -266,10 +547,8 @@ fn b_treats_terse_digit_only_results_as_the_same_answer() {
     watch.start_turn();
     assert_eq!(bash(&mut watch, "./bench --size 100", "12ms"), None);
     assert_eq!(bash(&mut watch, "./bench --size 200", "48ms"), None);
-    assert_eq!(
-        bash(&mut watch, "./bench --size 300", "130ms"),
-        Some(Notice::Shape)
-    );
+    assert_eq!(bash(&mut watch, "./bench --size 300", "130ms"), None);
+    assert_eq!(watch.score(), SHAPE_POINTS);
 }
 
 /// File tools are never shape-checked: reading five different files in a row is
@@ -310,16 +589,17 @@ fn polls_that_keep_learning_something_never_arm() {
     }
 }
 
-/// Detector C: the second `sleep`-first command of a turn arms one notice.
+/// Detector C: the second `sleep`-first command of a turn adds its point.
 #[test]
-fn c_fires_on_the_second_sleep_of_a_turn() {
+fn c_adds_its_point_on_the_second_sleep_of_a_turn() {
     let mut watch = PollWatch::default();
     watch.start_turn();
     assert_eq!(bash(&mut watch, "sleep 30; echo ok", "ok"), None);
     assert_eq!(
         bash(&mut watch, "sleep 30; git log -1 --oneline", "abc1234"),
-        Some(Notice::Sleep)
+        None
     );
+    assert_eq!(watch.score(), SLEEP_POINTS);
 }
 
 /// One short sleep is legitimate pacing.
@@ -364,10 +644,8 @@ fn d_fires_on_the_third_no_op_command_with_alternating_shapes() {
     watch.start_turn();
     assert_eq!(bash(&mut watch, "date -u +%H:%M:%S", "20:15:01"), None);
     assert_eq!(bash(&mut watch, "echo noop", "noop"), None);
-    assert_eq!(
-        bash(&mut watch, "date -u +%H:%M:%S", "20:15:09"),
-        Some(Notice::Noop)
-    );
+    assert_eq!(bash(&mut watch, "date -u +%H:%M:%S", "20:15:09"), None);
+    assert_eq!(watch.score(), NOOP_POINTS);
     assert_eq!(bash(&mut watch, "echo noop", "noop"), None);
 }
 
@@ -436,8 +714,9 @@ fn d_counts_a_bare_echo_with_a_quoted_variable() {
     assert_eq!(bash(&mut watch, "echo \"PWD=$PWD\"", "PWD=/work"), None);
     assert_eq!(
         bash(&mut watch, "echo \"HOME=$HOME\"", "HOME=/home/x"),
-        Some(Notice::Noop)
+        None
     );
+    assert_eq!(watch.score(), NOOP_POINTS);
 }
 
 /// A redirect writes a file, so it is not a no-op either.
@@ -486,8 +765,9 @@ fn e_fires_on_the_second_wait_talk_message() {
     assert_eq!(bash(&mut watch, "echo noop", "noop"), None);
     assert_eq!(
         watch.reasoning(Some("Wait. I will wait for the completion notice again.")),
-        Some(Notice::WaitTalk)
+        None
     );
+    assert_eq!(watch.score(), WAIT_TALK_POINTS);
 }
 
 /// The interjection sense of "wait" is not waiting for a task: when the turn is
@@ -542,8 +822,9 @@ fn e_ignores_a_duplicated_reasoning_string() {
     // The next genuinely different wait-narrating message is the second one.
     assert_eq!(
         watch.reasoning(Some("Wait. I am still waiting for it.")),
-        Some(Notice::WaitTalk)
+        None
     );
+    assert_eq!(watch.score(), WAIT_TALK_POINTS);
 }
 
 /// Two different wait-narrating messages still fire on their own (the dedup is
@@ -559,8 +840,9 @@ fn e_fires_on_two_different_wait_messages() {
     assert_eq!(bash(&mut watch, "echo noop", "noop"), None);
     assert_eq!(
         watch.reasoning(Some("Wait. I am still waiting for it.")),
-        Some(Notice::WaitTalk)
+        None
     );
+    assert_eq!(watch.score(), WAIT_TALK_POINTS);
 }
 
 /// The messages must be CONSECUTIVE: an ordinary message in between breaks the
@@ -630,8 +912,9 @@ fn f_fires_on_the_third_same_error_from_different_paths() {
     );
     assert_eq!(
         failed(&mut watch, "read_file", r#"{"path":"c.rs"}"#, error),
-        Some(Notice::SameError)
+        None
     );
+    assert_eq!(watch.score(), SAME_ERROR_POINTS);
     // The chain keeps counting, so the same family gets no second notice.
     assert_eq!(
         failed(&mut watch, "read_file", r#"{"path":"d.rs"}"#, error),
@@ -725,36 +1008,37 @@ fn wait_stems_counts_the_stem_at_word_boundaries() {
     assert_eq!(wait_stems("no waiting here"), 1);
 }
 
-/// Only one detector may produce a notice per turn: a sleep is also a no-op, so
-/// C and D accrue on the same call, and C (higher precedence) wins.
+/// Two signals on one call cross together: the second identical sleep hits A
+/// (+2) and C (+1), and the hit that reaches NOTICE_AT names the notice.
 #[test]
-fn sleep_is_counted_by_c_and_d_but_only_c_fires() {
+fn a_repeated_sleep_hits_a_and_c_and_sends_one_notice() {
     let mut watch = PollWatch::default();
     watch.start_turn();
     assert_eq!(bash(&mut watch, "sleep 30", "ok"), None);
-    assert_eq!(bash(&mut watch, "sleep 30", "ok"), Some(Notice::Repeat));
-    // A: identical call, so A wins over C and D on this very call.
+    assert_eq!(
+        bash(&mut watch, "sleep 30", "ok"),
+        Some(Notice::Sleep),
+        "A and C together cross the threshold"
+    );
+    assert_eq!(watch.score(), REPEAT_POINTS + SLEEP_POINTS);
+    // A third identical sleep keeps counting A and B, but the latch holds.
     assert_eq!(bash(&mut watch, "sleep 30", "ok"), None);
 }
 
-/// After the turn's one notice, no detector may add another in the same turn —
-/// not even a detector that is due on a later call.
+/// After the turn's one notice, a later hit still adds its points but can
+/// never send a second notice in the same turn.
 #[test]
 fn the_turn_latch_caps_delivery_at_one_notice() {
     let mut watch = PollWatch::default();
     watch.start_turn();
-    assert_eq!(bash(&mut watch, "sleep 30; echo ok", "ok"), None);
-    assert_eq!(
-        bash(&mut watch, "sleep 30; git log -1 --oneline", "abc"),
-        Some(Notice::Sleep)
-    );
-    // Now identical to the previous call: A is due, but the turn already has
-    // its notice.
-    assert_eq!(
-        bash(&mut watch, "sleep 30; git log -1 --oneline", "abc"),
-        None
-    );
-    assert_eq!(bash(&mut watch, "date", "20:15"), None);
+    // A and C cross on the second identical sleep.
+    assert_eq!(bash(&mut watch, "sleep 30", "ok"), None);
+    assert_eq!(bash(&mut watch, "sleep 30", "ok"), Some(Notice::Sleep));
+    let crossed = watch.score();
+    // The third call is a later hit (D is due on the third no-op; B on the
+    // third shape): it adds points but the latch holds.
+    assert_eq!(bash(&mut watch, "sleep 30", "ok"), None);
+    assert!(watch.score() > crossed, "the later hit still scores");
 }
 
 /// Every detector maps to the constant text that describes what it observed.
@@ -765,6 +1049,13 @@ fn every_detector_maps_to_its_own_text() {
     assert_eq!(Notice::Sleep.text(), WAIT_COMMAND_NOTICE);
     assert_eq!(Notice::Noop.text(), WAIT_COMMAND_NOTICE);
     assert_eq!(Notice::WaitTalk.text(), WAIT_TALK_NOTICE);
+    assert_eq!(Notice::SameError.text(), SAME_ERROR_NOTICE);
+    // G has no text of its own; a crossing it causes uses the repeat text.
+    assert_eq!(Notice::Window.text(), REPEAT_CALL_NOTICE);
+    assert_eq!(
+        Notice::Window.cited_text(1, None),
+        Notice::Repeat.cited_text(1, None)
+    );
 }
 
 /// The texts stay short, ASCII, and free of pleading.
@@ -935,11 +1226,11 @@ fn notice_positions(request: &[Message], text: &str) -> Vec<usize> {
         .collect()
 }
 
-/// The core bug, pinned on the production path: detection runs in the runner's
+/// The core bug, pinned on the production path: scoring runs in the runner's
 /// turn loop, so a main session and every subagent get the one advisory notice
 /// as a session EVENT that rides the next request — not a side channel.
 #[tokio::test]
-async fn runner_emits_one_repeat_notice_as_an_event_on_the_next_request() {
+async fn runner_emits_one_scored_notice_as_an_event_on_the_next_request() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let arguments = r#"{"command":"git status --short"}"#;
     let model = ScriptedModel {
@@ -959,15 +1250,17 @@ async fn runner_emits_one_repeat_notice_as_an_event_on_the_next_request() {
     let (entries, events) =
         run_turn(Box::new(model), vec![FixedTool::ok("bash", "clean")], None).await;
 
-    // One notice for the turn, whose ONE citation names the second call.
-    assert_eq!(notices(&entries, REPEAT_CALL_NOTICE), 1);
+    // Three identical calls: A (+2) then B (+2) cross NOTICE_AT once, and the
+    // hit that crosses (B) names the turn's one notice.
+    assert_eq!(notices(&entries, REPEAT_SHAPE_NOTICE), 1);
+    assert_eq!(notices(&entries, REPEAT_CALL_NOTICE), 0);
     // A durable Notice entry, never a user message.
     assert!(
         !entries.iter().any(|entry| matches!(
             entry,
             SessionEntry::Message {
                 message: Message::User { content, .. }
-            } if content.starts_with(REPEAT_CALL_NOTICE)
+            } if content.starts_with(REPEAT_SHAPE_NOTICE)
         )),
         "{entries:?}"
     );
@@ -975,14 +1268,14 @@ async fn runner_emits_one_repeat_notice_as_an_event_on_the_next_request() {
     assert!(
         events.iter().any(|event| matches!(
             event,
-            AgentEvent::Notice(text) if text.starts_with(REPEAT_CALL_NOTICE)
+            AgentEvent::Notice(text) if text.starts_with(REPEAT_SHAPE_NOTICE)
         )),
         "{events:?}"
     );
     // It rides the NEXT request, after the whole tool batch.
     let requests = requests.lock().unwrap();
     let request = &requests[1];
-    let positions = notice_positions(request, REPEAT_CALL_NOTICE);
+    let positions = notice_positions(request, REPEAT_SHAPE_NOTICE);
     let last_tool = request
         .iter()
         .rposition(|message| matches!(message, Message::Tool { .. }))
@@ -1004,6 +1297,7 @@ async fn repeat_notice_cites_the_event_and_never_pastes_the_result() {
                 vec![
                     tool_call("c1", "bash", arguments),
                     tool_call("c2", "bash", arguments),
+                    tool_call("c3", "bash", arguments),
                 ],
                 None,
             ),
@@ -1013,8 +1307,8 @@ async fn repeat_notice_cites_the_event_and_never_pastes_the_result() {
     };
     let (entries, _) = run_turn(Box::new(model), vec![FixedTool::ok("bash", &huge)], None).await;
 
-    let text = notice_text(&entries, REPEAT_CALL_NOTICE).expect("one repeat notice");
-    assert!(text.starts_with(REPEAT_CALL_NOTICE));
+    let text = notice_text(&entries, REPEAT_SHAPE_NOTICE).expect("one crossing notice");
+    assert!(text.starts_with(REPEAT_SHAPE_NOTICE));
     // The events it observed: the round of the turn, the tool, the arguments.
     assert!(text.contains("round 1"), "{text}");
     assert!(text.contains("tool bash"), "{text}");
@@ -1098,7 +1392,8 @@ async fn sleep_wait_notice_rides_the_next_request() {
             assistant(
                 vec![
                     tool_call("c1", "bash", r#"{"command":"sleep 30; echo ok"}"#),
-                    tool_call("c2", "bash", r#"{"command":"sleep 30; git log -1"}"#),
+                    // Identical to c1: A (+2) and C (+1) cross together.
+                    tool_call("c2", "bash", r#"{"command":"sleep 30; echo ok"}"#),
                 ],
                 None,
             ),
@@ -1121,22 +1416,33 @@ async fn wait_talk_notice_rides_the_next_request() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let model = ScriptedModel {
         replies: vec![
+            // Two identical polls: A (+2) and the poll corroboration E needs.
             assistant(
-                vec![tool_call("c1", "bash", r#"{"command":"date"}"#)],
+                vec![
+                    tool_call("c1", "get_background_tasks", "{}"),
+                    tool_call("c2", "get_background_tasks", "{}"),
+                ],
                 Some("Wait. I need to wait for the completion notice."),
             ),
+            // The second wait-talk message is E's hit (+1): 3, the crossing.
             assistant(
-                vec![tool_call("c2", "bash", r#"{"command":"echo noop"}"#)],
+                vec![tool_call("c3", "get_background_tasks", "{}")],
                 Some("Wait. I will wait for the notice again."),
             ),
             answer("done"),
         ],
         requests: requests.clone(),
     };
-    let (entries, _) = run_turn(Box::new(model), vec![FixedTool::ok("bash", "ok")], None).await;
+    let (entries, _) = run_turn(
+        Box::new(model),
+        vec![FixedTool::ok("get_background_tasks", SNAPSHOT)],
+        None,
+    )
+    .await;
 
     assert_eq!(notices(&entries, WAIT_TALK_NOTICE), 1);
     assert_eq!(notices(&entries, WAIT_COMMAND_NOTICE), 0);
+    assert_eq!(notices(&entries, REPEAT_SHAPE_NOTICE), 0);
     let text = notice_text(&entries, WAIT_TALK_NOTICE).expect("one wait-talk notice");
     assert!(text.contains("round 2"), "{text}");
     let requests = requests.lock().unwrap();

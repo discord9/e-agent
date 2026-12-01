@@ -1,25 +1,57 @@
-//! Advisory detectors for a turn spent waiting instead of ending.
+//! Advisory scoring for a turn spent waiting instead of ending.
 //!
 //! `get_background_tasks` renders only `#id: label (role)`, optional tags and
 //! (for bash tasks) the full command — no output, no progress, no timestamps —
 //! and a background completion is pushed into the next model call on its own,
-//! so an identical second call cannot change the answer. The file keeps its
-//! historical name; nothing here scores anything. Five BINARY detectors watch
-//! finished tool calls and the current turn's reasoning, and the first one to
-//! fire reports one [`Notice`]; the caller — the runner's turn loop
+//! so an identical second call cannot change the answer. Seven BINARY
+//! detectors watch finished tool calls and the current turn's reasoning; a hit
+//! is silent. It adds its points to the turn's score, and only when the score
+//! reaches [`NOTICE_AT`] does the caller — the runner's turn loop
 //! (`SessionRunner::run` in `src/runner.rs`), the one path a main session and
-//! every subagent actually take — renders it as a single advisory
-//! `SessionEntry::Notice` on the next request, through the session's one event
-//! fanout. Nothing here edits a tool result, ends a turn, or keeps a score.
+//! every subagent actually take — render ONE advisory `SessionEntry::Notice`
+//! on the next request, through the session's one event fanout. Nothing here
+//! edits a tool result, ends a turn, or runs a second mechanism.
 //!
-//! | detector | trigger | fires on |
-//! |----------|---------|----------|
-//! | [`Notice::Repeat`]   | same tool + canonical arguments + identical result | 2nd call |
-//! | [`Notice::Shape`]    | same digit-normalised `bash`/poll shape AND result | 3rd call |
-//! | [`Notice::Sleep`]    | `bash` whose first command is `sleep`              | 2nd in a turn |
-//! | [`Notice::Noop`]     | `bash` whose first command is a no-op (no `|`/`>`)  | 3rd in a turn |
-//! | [`Notice::WaitTalk`] | consecutive assistant messages repeating `wait`     | 2nd message in a turn |
-//! | [`Notice::SameError`]| same tool returning the same failure, any arguments   | 3rd call in a turn |
+//! ## The score
+//!
+//! One signal is deliberately not enough: the weights (A +2, B +2, C +1,
+//! D +1, E +1, F +1, G +1) and the threshold (3) are initial values, tuned so
+//! one hit stays below it and two signals in the same turn cross it. A hit is
+//! the detector's existing trigger (the second identical call, the third same
+//! shape, …), counted once per chain/streak, so sustained repetition does not
+//! multiply one signal's points. G is the exception to "one hit": it fires on
+//! every call from the third occurrence of its fingerprint in the window, so
+//! a long non-adjacent poll can cross on its own. The hitting signal that
+//! pushes the score over the threshold names the one notice's text; G has no
+//! text of its own and reuses the repeat text.
+//!
+//! ## The window (G)
+//!
+//! A and B only see adjacent calls. A poll that alternates with something else
+//! (`grep … | head`, a `read_file`, then the same `grep … | head` again) has
+//! neither an adjacent repeat nor a same-shape run, however many times it
+//! returns the identical text. G keeps the fingerprints (tool, canonical
+//! arguments, result — exactly [`Call`]'s identity) of the last [`WINDOW`]
+//! calls and adds points when the current fingerprint occurs [`WINDOW_AT`]
+//! times in that window. Mutating tools are skipped unless the call FAILED: a
+//! repeated write is a side effect, a failed write changed nothing, and a
+//! read-only tool or `bash` poll is exactly what G exists to see.
+//!
+//! Progress decays the score: every tool call whose result differs from the
+//! previous call's result takes one point off ([`PollWatch::note_result`],
+//! floor 0). The first result of a turn has no predecessor to differ from, and
+//! [`PollWatch::start_turn`] zeroes the score. There is no time decay and no
+//! paging rule: only an actually different result counts as progress.
+//!
+//! | detector | trigger | fires on | points |
+//! |----------|---------|----------|--------|
+//! | [`Notice::Repeat`]   | same tool + canonical arguments + identical result | 2nd call | +2 |
+//! | [`Notice::Shape`]    | same digit-normalised `bash`/poll shape AND result | 3rd call | +2 |
+//! | [`Notice::Sleep`]    | `bash` whose first command is `sleep`              | 2nd in a turn | +1 |
+//! | [`Notice::Noop`]     | `bash` whose first command is a no-op (no `|`/`>`)  | 3rd in a turn | +1 |
+//! | [`Notice::WaitTalk`] | consecutive assistant messages repeating `wait`     | 2nd message in a turn | +1 |
+//! | [`Notice::SameError`]| same tool returning the same failure, any arguments   | 3rd call in a turn | +1 |
+//! | [`Notice::Window`]   | same call WINDOW_AT times in the last WINDOW calls (not necessarily adjacent) | 3rd window occurrence | +1 |
 //!
 //! Two of them are deliberately narrow, because a shape that looks like a poll
 //! is often real work: [`Notice::Shape`] also requires the RESULTS to match (a
@@ -28,13 +60,13 @@
 //! requires the turn to be doing nothing but polling / shell no-ops (saying
 //! "wait" while debugging a borrow error is prose, not waiting).
 //!
-//! Precedence, highest first: Repeat, Shape, Sleep, Noop, WaitTalk. A `sleep`
-//! is also a no-op (so `Sleep` and `Noop` both accrue on the same call), but
-//! `Sleep` fires one call earlier and wins there. Shape never overlaps Repeat
-//! on the same call: Repeat needs (tool, arguments, result) to be identical and
-//! a `bash` shape match needs the arguments to differ by more than key order.
-//! The once-per-turn latch ([`PollWatch::arm`]) caps delivery at one notice per
-//! turn, so two detectors can never produce two notices in the same turn.
+//! A `sleep` is also a no-op, so both C and D accrue on the same call — but C
+//! is due on the second sleep and D on the third no-op, so their hits land on
+//! different calls. Shape never overlaps Repeat on the same call: Repeat needs
+//! (tool, arguments, result) to be identical and a `bash` shape match needs the
+//! arguments to differ by more than key order. The once-per-turn latch
+//! ([`PollWatch::arm`]) caps delivery at one notice per turn, so two crossings
+//! can never produce two notices in the same turn.
 //!
 //! ## Who owns a repeated poll
 //!
@@ -43,7 +75,7 @@
 //! detectors never observe a result that guard answered: one repetition gets
 //! exactly one advisory, and it is the guard's. Everything else — repeated
 //! `bash` polls, repeated failures, shell waits, waiting talk — is the
-//! detectors' to report.
+//! detectors' to score.
 //!
 //! ## Evidence, not excerpts
 //!
@@ -90,6 +122,40 @@ const WAIT_STEMS_PER_MESSAGE: usize = 2;
 /// path followed by a corrected one); by the third, a different argument has
 /// already been shown not to change the reason.
 const SAME_ERROR_AT: u32 = 3;
+
+/// Points a detector hit adds to the turn's score. These are INITIAL values,
+/// tuned together with [`NOTICE_AT`] so one signal stays below the threshold
+/// and two signals in the same turn cross it. Adjust the weights and the
+/// threshold together when the replay corpus shows the balance is wrong.
+const REPEAT_POINTS: i32 = 2;
+const SHAPE_POINTS: i32 = 2;
+const SLEEP_POINTS: i32 = 1;
+const NOOP_POINTS: i32 = 1;
+const WAIT_TALK_POINTS: i32 = 1;
+const SAME_ERROR_POINTS: i32 = 1;
+
+/// Detector G's window: the last this many calls are remembered (the current
+/// call included). Twelve is about two tool batches, so a poll interleaved
+/// with one or two other calls stays visible while a genuinely different
+/// task no longer competes after a dozen calls.
+const WINDOW: usize = 12;
+
+/// Detector G fires when one fingerprint occurs this many times inside
+/// [`WINDOW`] (the current call included). Two occurrences can be a legitimate
+/// retry; the third identical answer, with other work in between, cannot have
+/// changed the answer.
+const WINDOW_AT: usize = 3;
+
+/// Points detector G adds per qualifying call. A window occurrence is weaker
+/// evidence than A's adjacent repeat, so it earns one point — but G fires on
+/// every call from the third window occurrence on, not once per streak.
+const WINDOW_POINTS: i32 = 1;
+
+/// The score at which the turn gets its one advisory notice. An INITIAL value
+/// (adjustable with the weights above): a single +2 or +1 hit stays silent, a
+/// second signal in the same turn crosses it, and the once-per-turn latch
+/// ([`PollWatch::arm`]) guarantees at most one notice.
+const NOTICE_AT: i32 = 3;
 
 /// Detector B compares results, not just command shapes: a result at most this
 /// many bytes only has to match with its digits erased (a poll echoes the
@@ -159,7 +225,8 @@ pub(crate) fn arguments_digest(arguments: &str) -> String {
     digest(&canonical)
 }
 
-/// One observed call, reduced to what "the same call" means (detector A).
+/// One observed call, reduced to what "the same call" means (detectors A and
+/// G: tool, canonical arguments, result digest).
 #[derive(PartialEq, Eq)]
 struct Call {
     tool: String,
@@ -178,8 +245,9 @@ struct Shape {
     result: String,
 }
 
-/// Which detector reported the advisory notice. The caller maps it to the
-/// constant text that describes what was actually observed.
+/// Which detector hit. A hit adds its points silently; only the hit that
+/// pushes the turn's score to [`NOTICE_AT`] names the one advisory notice, and
+/// the caller maps it to the constant text that describes what was observed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Notice {
     /// A: the immediately preceding call was the same call.
@@ -197,6 +265,11 @@ pub enum Notice {
     /// F: the same tool returned the same failure again, whatever the
     /// arguments — retrying with another input changed nothing.
     SameError,
+    /// G: the same call (tool, canonical arguments, identical result) appeared
+    /// WINDOW_AT times in the last WINDOW calls, without being adjacent.
+    /// It has no notice text of its own: a crossing it causes reuses the
+    /// repeat text ([`crate::agent::REPEAT_CALL_NOTICE`]).
+    Window,
 }
 
 /// Consecutive-call and per-turn wait detectors for one session.
@@ -209,6 +282,11 @@ pub struct PollWatch {
     /// A: the previous call and how many times it has just repeated.
     previous: Option<Call>,
     repeats: u32,
+    /// G: the fingerprints of the last `WINDOW - 1` observed calls, oldest
+    /// first. Mutating calls (unless failed) never enter it. The window is a
+    /// property of the call sequence, like A/B's chains, so it survives a
+    /// turn boundary; `invalidate` drops it with the rest.
+    window: std::collections::VecDeque<Call>,
     /// B: the previous shape (command and result) and how many consecutive
     /// calls share it.
     shape: Option<Shape>,
@@ -228,8 +306,20 @@ pub struct PollWatch {
     /// many consecutive calls share that failure.
     error: Option<(String, String)>,
     errors: u32,
-    /// The shared once-per-turn latch: the first detector to fire owns the
-    /// turn's single notice.
+    /// The turn's accumulated no-progress score: detector hits add points,
+    /// every tool result that differs from the previous one takes one point
+    /// off (floor 0), and [`Self::start_turn`] zeroes it.
+    score: i32,
+    /// Digest of the previous tool result, so a call whose result DIFFERS from
+    /// its predecessor is recognised as progress and decays the score. The
+    /// first result of a turn has no predecessor to differ from.
+    previous_result: Option<String>,
+    /// Every hit of the most recent observe/reasoning call: test support for
+    /// the replay harness, which reports the score composition.
+    #[cfg(test)]
+    hits: Vec<Notice>,
+    /// The shared once-per-turn latch: the first crossing owns the turn's
+    /// single notice.
     armed: bool,
     /// Digest of the previous `get_background_tasks` result, so a changed
     /// running-task set is recognised as progress.
@@ -270,6 +360,9 @@ impl PollWatch {
         self.last_reasoning = None;
         self.error = None;
         self.errors = 0;
+        // The score and its progress baseline are per turn.
+        self.score = 0;
+        self.previous_result = None;
     }
 
     /// A background completion was injected at a model-call boundary: waiting
@@ -283,7 +376,36 @@ impl PollWatch {
         self.errors = 0;
     }
 
-    /// Detector E, called once per assistant message with its reasoning text.
+    /// The turn's current score, for the replay harness and its tests.
+    #[cfg(test)]
+    pub fn score(&self) -> i32 {
+        self.score
+    }
+
+    /// The hits of the most recent observe/reasoning call (test support).
+    #[cfg(test)]
+    pub fn hits(&self) -> &[Notice] {
+        &self.hits
+    }
+
+    /// One committed tool result, whose text is exactly what the model sees.
+    /// A result that differs from the previous call's result is progress: it
+    /// takes one point off the turn's score (never below 0). The first result
+    /// of a turn has no predecessor to differ from.
+    pub fn note_result(&mut self, result: &str) {
+        let digest = digest(result);
+        if self
+            .previous_result
+            .as_deref()
+            .is_some_and(|previous| previous != digest.as_str())
+        {
+            self.score = (self.score - 1).max(0);
+        }
+        self.previous_result = Some(digest);
+    }
+
+    /// Detector E, called once per assistant message with its reasoning text;
+    /// returns the signal when its hit brings the score to [`NOTICE_AT`].
     ///
     /// Waiting talk on its own proves nothing: "Wait, that is the wrong borrow"
     /// is reasoning about a mistake. E therefore wants TWO CONSECUTIVE messages
@@ -292,6 +414,8 @@ impl PollWatch {
     /// of them followed by nothing but polling / shell no-ops
     /// (`wait_activity`).
     pub fn reasoning(&mut self, reasoning: Option<&str>) -> Option<Notice> {
+        #[cfg(test)]
+        self.hits.clear();
         // The same reasoning string twice in a row is ONE message that batched
         // rounds projected twice, not two thoughts: it neither adds to the
         // streak nor breaks it.
@@ -309,13 +433,15 @@ impl PollWatch {
             return None;
         }
         self.waits = self.waits.saturating_add(1);
-        if self.waits >= WAIT_TALK_AT && self.wait_activity {
-            return self.arm(Some(Notice::WaitTalk));
+        if self.waits == WAIT_TALK_AT && self.wait_activity {
+            let crossed = self.add(WAIT_TALK_POINTS, Notice::WaitTalk);
+            return self.arm(crossed);
         }
         None
     }
 
-    /// Detectors A–D, called once per finished tool call.
+    /// Detectors A–D and F, called once per finished tool call; returns the
+    /// signal when this call's hits bring the score to [`NOTICE_AT`].
     ///
     /// `background_started` is [`crate::agent::ToolOutput::background_started`]:
     /// a call that launched background work is progress, whatever it looked
@@ -354,6 +480,36 @@ impl PollWatch {
             self.poll = Some(result_digest.clone());
         }
         let side_effect = background_started || mutating_tool(tool) || tasks_changed;
+
+        // G: the same call need not be ADJACENT to be redundant. Count this
+        // fingerprint in the last WINDOW calls (the stored WINDOW - 1 plus the
+        // current one). Mutating tools are skipped unless the call FAILED: a
+        // repeated write is a side effect, while a failed write changed
+        // nothing. The window is updated even when G does not fire.
+        let g_skipped = !failed && g_mutating_tool(tool, parsed.as_ref());
+        let g_hit = !g_skipped
+            && self
+                .window
+                .iter()
+                .filter(|call| {
+                    call.tool == tool && call.arguments == canonical && call.digest == result_digest
+                })
+                .count()
+                + 1
+                >= WINDOW_AT;
+        if !g_skipped {
+            self.window.push_back(Call {
+                tool: tool.to_owned(),
+                arguments: canonical.clone(),
+                digest: result_digest.clone(),
+            });
+            // Keep WINDOW - 1 past calls, so this call plus them is the
+            // WINDOW-call window the count above used.
+            while self.window.len() >= WINDOW {
+                self.window.pop_front();
+            }
+        }
+
         // Wait counters need a higher bar than the shape chain: a real shell
         // command is work too, even though it is not a "side effect" for
         // detector B. A command that merely WAITS in the shell is not work,
@@ -438,26 +594,48 @@ impl PollWatch {
         };
         self.error = failure;
 
-        // Precedence: the most literal evidence wins, and only one notice can
-        // be armed per turn.
-        let notice = if self.repeats == REPEAT_AT {
-            Some(Notice::Repeat)
-        } else if self.shapes == SHAPE_AT && polling_tool(tool) {
-            Some(Notice::Shape)
-        } else if sleep_wait && self.sleeps == SLEEP_AT {
-            Some(Notice::Sleep)
-        } else if self.noops == NOOP_AT {
-            Some(Notice::Noop)
-        } else if self.errors == SAME_ERROR_AT {
-            Some(Notice::SameError)
-        } else {
-            None
-        };
-        self.arm(notice)
+        // Every hit adds its points silently. The FIRST hit that brings the
+        // score to NOTICE_AT names the turn's one notice; a later hit on the
+        // same call still adds its points but cannot change that text. The
+        // order below is only the order points are added within one call.
+        #[cfg(test)]
+        self.hits.clear();
+        let mut crossed = None;
+        if self.repeats == REPEAT_AT {
+            crossed = crossed.or(self.add(REPEAT_POINTS, Notice::Repeat));
+        }
+        if self.shapes == SHAPE_AT && polling_tool(tool) {
+            crossed = crossed.or(self.add(SHAPE_POINTS, Notice::Shape));
+        }
+        if sleep_wait && self.sleeps == SLEEP_AT {
+            crossed = crossed.or(self.add(SLEEP_POINTS, Notice::Sleep));
+        }
+        if self.noops == NOOP_AT {
+            crossed = crossed.or(self.add(NOOP_POINTS, Notice::Noop));
+        }
+        if self.errors == SAME_ERROR_AT {
+            crossed = crossed.or(self.add(SAME_ERROR_POINTS, Notice::SameError));
+        }
+        // G is evaluated last: when another signal crosses on the same call,
+        // that signal (with its more literal text) names the notice; G only
+        // names it when it is the crossing hit.
+        if g_hit {
+            crossed = crossed.or(self.add(WINDOW_POINTS, Notice::Window));
+        }
+        self.arm(crossed)
     }
 
-    /// The shared once-per-turn latch: whichever detector fires first wins, so
-    /// two detectors never produce two notices in one turn.
+    /// Add one detector hit's points (saturating) and report the signal when
+    /// this hit brings the score to [`NOTICE_AT`].
+    fn add(&mut self, points: i32, signal: Notice) -> Option<Notice> {
+        self.score = self.score.saturating_add(points);
+        #[cfg(test)]
+        self.hits.push(signal);
+        (self.score >= NOTICE_AT).then_some(signal)
+    }
+
+    /// The shared once-per-turn latch: the first crossing owns the turn's
+    /// single notice, so no two crossings can produce two notices in one turn.
     fn arm(&mut self, notice: Option<Notice>) -> Option<Notice> {
         match notice {
             Some(notice) if !self.armed => {
@@ -473,6 +651,30 @@ impl PollWatch {
 /// around them is not polling.
 fn mutating_tool(tool: &str) -> bool {
     matches!(tool, "write_file" | "edit_file")
+}
+
+/// Detector G's skip set: tools whose success writes something. The same write
+/// repeated is a side effect, not a poll; a FAILED write changed nothing and
+/// stays visible to G (the caller only skips when `failed` is false).
+/// `notes` writes only when its action says so.
+fn g_mutating_tool(tool: &str, arguments: Option<&Value>) -> bool {
+    mutating_tool(tool)
+        || matches!(
+            tool,
+            "append"
+                | "append_file"
+                | "apply_patch"
+                | "create_file"
+                | "delete_file"
+                | "move_file"
+                | "remove_file"
+                | "generate_image"
+        )
+        || (tool == "notes"
+            && arguments
+                .and_then(|value| value.get("action"))
+                .and_then(Value::as_str)
+                == Some("write"))
 }
 
 /// Tools detector B covers: the ones this agent polls with. A file tool is

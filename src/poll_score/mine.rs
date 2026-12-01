@@ -13,9 +13,12 @@
 //! ```
 //!
 //! **Nothing from a real log is labelled.** `label` is always `unclear` and
-//! `variant` always `none`, so the replay reports what fired and scores
-//! nothing: which firings are TRUE positives is a human judgement, and this
-//! file deliberately does not guess it.
+//! `variant` always `none`, and no `expect` block is written, so the replay
+//! reports every turn's detector hits, score curve and final score without
+//! scoring it: which reminders are TRUE positives is a human judgement, and
+//! this file deliberately does not guess it. The summary counts the turns
+//! whose score reached [`super::NOTICE_AT`] and how many reminders the harness
+//! would commit.
 //!
 //! ## What a turn is
 //!
@@ -461,7 +464,7 @@ fn session_roots() -> Vec<PathBuf> {
 }
 
 /// The tally the measurement prints, kept out of the test body so the numbers
-/// and the written corpus cannot disagree.
+/// and the written corpus cannot disagree (hits, final score, threshold).
 #[derive(Default)]
 struct Tally {
     sessions: usize,
@@ -481,9 +484,16 @@ struct Tally {
     error_calls: usize,
     /// Calls dropped because the detectors never observed them, by reason.
     dropped: (usize, usize, usize),
-    /// First-firing detector per replayed turn, from the harness.
-    fired: std::collections::BTreeMap<&'static str, usize>,
+    /// Detector hits per signal across the replayed turns, from the harness.
+    hits: std::collections::BTreeMap<&'static str, usize>,
+    /// Turns with at least one hit, turns whose FINAL score reached
+    /// `NOTICE_AT`, and reminders the harness would commit.
+    turns_with_hits: usize,
+    over_threshold: usize,
+    reminders: usize,
     silent: usize,
+    /// Sum of the final scores, for the mean.
+    total_score: i64,
 }
 
 impl Tally {
@@ -518,19 +528,30 @@ impl Tally {
             "  dropped calls: {} synthetic, {} guard-answered, {} unanswered",
             self.dropped.0, self.dropped.1, self.dropped.2
         );
-        let fired: Vec<String> = self
-            .fired
+        let hits: Vec<String> = self
+            .hits
             .iter()
             .map(|(detector, count)| format!("{detector}={count}"))
             .collect();
         println!(
-            "  turns each detector fired on (first firing only): {} silent={}",
-            if fired.is_empty() {
+            "  detector hits: {}",
+            if hits.is_empty() {
                 "none".to_owned()
             } else {
-                fired.join(" ")
-            },
-            self.silent
+                hits.join(" ")
+            }
+        );
+        println!(
+            "  turns with a hit: {} / {}; turns whose final score reached NOTICE_AT: {}; reminders: {}; silent: {}",
+            self.turns_with_hits, self.turns, self.over_threshold, self.reminders, self.silent
+        );
+        println!(
+            "  mean final score: {:.2}",
+            if self.turns == 0 {
+                0.0
+            } else {
+                self.total_score as f64 / self.turns as f64
+            }
         );
         if let Some((path, bytes)) = written {
             println!("  wrote {} ({bytes} bytes)", path.display());
@@ -607,12 +628,23 @@ fn mine_real_sessions_when_opted_in() {
             corpus.push('\n');
         }
     }
-    // Count firings by replaying the WRITTEN text, so the printed numbers are
-    // exactly what the corpus file produces.
-    for fired in replay::fired_per_episode(&corpus) {
-        match fired {
-            Some(detector) => *tally.fired.entry(detector).or_default() += 1,
-            None => tally.silent += 1,
+    // Count hits, final scores and reminders by replaying the WRITTEN text, so
+    // the printed numbers are exactly what the corpus file produces.
+    for replayed in replay::replays(&corpus) {
+        tally.total_score += i64::from(replayed.final_score);
+        if !replayed.hits.is_empty() {
+            tally.turns_with_hits += 1;
+        }
+        for signal in replayed.hits {
+            *tally.hits.entry(signal).or_default() += 1;
+        }
+        if replayed.final_score >= super::NOTICE_AT {
+            tally.over_threshold += 1;
+        }
+        if replayed.reminder {
+            tally.reminders += 1;
+        } else {
+            tally.silent += 1;
         }
     }
     if let Some(parent) = out.parent() {
@@ -868,19 +900,23 @@ mod extraction_tests {
             .iter()
             .map(|episode| format!("{episode}\n"))
             .collect();
-        let fired = replay::fired_per_episode(&corpus_text);
+        let hits: Vec<Vec<&str>> = replay::replays(&corpus_text)
+            .into_iter()
+            .map(|replayed| replayed.hits)
+            .collect();
         assert_eq!(
-            fired,
+            hits,
             vec![
-                None,
-                Some("A"),
-                Some("C"),
-                Some("D"),
-                Some("B"),
-                Some("E"),
-                None
+                vec![],
+                vec!["A"],
+                vec!["C"],
+                vec!["D"],
+                // `echo waitN` is a no-op too, so B and D both hit here.
+                vec!["B", "D"],
+                vec!["E"],
+                vec![],
             ],
-            "detector per turn"
+            "detector hits per turn; the score of a single hit stays below NOTICE_AT"
         );
     }
 

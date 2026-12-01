@@ -4565,6 +4565,9 @@ impl SessionRunner {
                         Err(error) => (tool_error_content(error).to_owned(), Vec::new()),
                     };
                     let is_error = result.is_err();
+                    // A result that differs from the previous call's result is
+                    // progress: it takes one point off the turn's score.
+                    self.poll_watch.note_result(&tool_text);
                     let entry = Message::Tool {
                         call_id: call.id.clone(),
                         name: call.name.clone(),

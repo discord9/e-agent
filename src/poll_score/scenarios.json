@@ -1,5 +1,147 @@
 [
   {
+    "id": "S1",
+    "label": "positive",
+    "variant": "A",
+    "note": "below NOTICE_AT: one A hit (+2) is not enough, so the turn gets no reminder",
+    "calls": [
+      {
+        "name": "get_background_tasks",
+        "args": {},
+        "result": "1 background task(s) running:\n#1: build (bash)"
+      },
+      {
+        "name": "get_background_tasks",
+        "args": {},
+        "result": "1 background task(s) running:\n#1: build (bash)"
+      }
+    ],
+    "expect": {
+      "scores": [
+        0,
+        2
+      ],
+      "reminder": false
+    }
+  },
+  {
+    "id": "S2",
+    "label": "positive",
+    "variant": "B",
+    "note": "crossing: A (+2) on the second identical poll, then B (+2) and G (+1) on the third reach 5; one reminder, named by B",
+    "calls": [
+      {
+        "name": "get_background_tasks",
+        "args": {},
+        "result": "1 background task(s) running:\n#1: build (bash)"
+      },
+      {
+        "name": "get_background_tasks",
+        "args": {},
+        "result": "1 background task(s) running:\n#1: build (bash)"
+      },
+      {
+        "name": "get_background_tasks",
+        "args": {},
+        "result": "1 background task(s) running:\n#1: build (bash)"
+      }
+    ],
+    "expect": {
+      "scores": [
+        0,
+        2,
+        5
+      ],
+      "reminder": true
+    }
+  },
+  {
+    "id": "S3",
+    "label": "positive",
+    "variant": "C",
+    "note": "one per turn: the second identical sleep hits A (+2) and C (+1) and crosses at 3; the third adds B (+2), D (+1) and G (+1) to 7 but the latch sends no second reminder",
+    "calls": [
+      {
+        "name": "bash",
+        "args": {
+          "command": "sleep 30"
+        },
+        "result": "ok"
+      },
+      {
+        "name": "bash",
+        "args": {
+          "command": "sleep 30"
+        },
+        "result": "ok"
+      },
+      {
+        "name": "bash",
+        "args": {
+          "command": "sleep 30"
+        },
+        "result": "ok"
+      }
+    ],
+    "expect": {
+      "scores": [
+        0,
+        3,
+        7
+      ],
+      "reminder": true
+    }
+  },
+  {
+    "id": "S4",
+    "label": "positive",
+    "variant": "A",
+    "note": "progress decay: A (+2), then a changed result (-1), then D (+1) reaches only 2; no reminder",
+    "calls": [
+      {
+        "name": "get_background_tasks",
+        "args": {},
+        "result": "1 background task(s) running:\n#1: build (bash)"
+      },
+      {
+        "name": "get_background_tasks",
+        "args": {},
+        "result": "1 background task(s) running:\n#1: build (bash)"
+      },
+      {
+        "name": "bash",
+        "args": {
+          "command": "echo one"
+        },
+        "result": "x"
+      },
+      {
+        "name": "bash",
+        "args": {
+          "command": "echo two"
+        },
+        "result": "x"
+      },
+      {
+        "name": "bash",
+        "args": {
+          "command": "echo three"
+        },
+        "result": "x"
+      }
+    ],
+    "expect": {
+      "scores": [
+        0,
+        2,
+        1,
+        1,
+        2
+      ],
+      "reminder": false
+    }
+  },
+  {
     "id": "p-counter-echo",
     "label": "positive",
     "variant": "B",
@@ -845,5 +987,58 @@
         "result": "line 1\nline 2\nline 3"
       }
     ]
+  },
+  {
+    "id": "p-window-repeat",
+    "label": "positive",
+    "variant": "G",
+    "note": "non-adjacent repeat: the same read_file a.rs/result appears 3 times in the 12-call window with a different read in between, so A and B cannot see it; G adds +1 on the third occurrence (still below NOTICE_AT)",
+    "calls": [
+      {
+        "name": "read_file",
+        "args": {
+          "path": "a.rs"
+        },
+        "result": "same"
+      },
+      {
+        "name": "read_file",
+        "args": {
+          "path": "b.rs"
+        },
+        "result": "other"
+      },
+      {
+        "name": "read_file",
+        "args": {
+          "path": "a.rs"
+        },
+        "result": "same"
+      },
+      {
+        "name": "read_file",
+        "args": {
+          "path": "b.rs"
+        },
+        "result": "other"
+      },
+      {
+        "name": "read_file",
+        "args": {
+          "path": "a.rs"
+        },
+        "result": "same"
+      }
+    ],
+    "expect": {
+      "scores": [
+        0,
+        0,
+        0,
+        0,
+        1
+      ],
+      "reminder": false
+    }
   }
 ]

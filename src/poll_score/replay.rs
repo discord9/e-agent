@@ -9,23 +9,33 @@
 //! ```
 //!
 //! Every field is optional and unknown fields are ignored, so a corpus written
-//! by someone else still loads. `label` is `positive` | `negative` | `unclear`
-//! (anything else counts as unclear and is reported but not scored), `variant`
-//! is the detector expected to fire (`A`…`E` or `none`), and `id` defaults to
-//! the episode's position.
+//! by someone else still loads. `id` defaults to the episode's position;
+//! `label` (`positive` | `negative` | `unclear`) and `variant` (`A`…`G` or
+//! `none`) are the human annotation shown in the table, and `expect` is what
+//! the score curve and reminder are checked against.
 //!
 //! The replay walks an episode exactly like the runner's turn loop
 //! (`SessionRunner::run`) does: one [`PollWatch::start_turn`] at the top, then
 //! per round the injected background completion
 //! ([`PollWatch::background_completed`], from `"completion": true` on that
 //! call), the round's reasoning ([`PollWatch::reasoning`], aligned with `calls`
-//! by index), and the round's finished tool calls ([`PollWatch::observe`],
-//! with `"background_started": true` forwarding
+//! by index), and the round's finished tool calls ([`PollWatch::note_result`]
+//! for the progress decay, then [`PollWatch::observe`], with
+//! `"background_started": true` forwarding
 //! [`crate::agent::ToolOutput::background_started`]). A call without `result`
 //! returns its own canonical arguments, so identical calls return identical
 //! text and different calls different text — what a poll-like tool does — and a
 //! call whose result was too long to record carries `"result_sha256"` instead
 //! (see [`digest_result`]).
+//!
+//! Every row reports the signal HITS (which detector hit on which call, and
+//! its points), the cumulative score after each call, the final score, and
+//! whether the score crossed [`NOTICE_AT`] and produced a reminder. An episode
+//! may carry an `"expect"` block — `{"scores": [...], "reminder": true}` — and
+//! is then scored against it; without one it is reported but not scored. That
+//! is the "score curve + whether a reminder is sent" expectation: the four
+//! canonical cases are `S1`–`S4` in `scenarios.json`, and `p-window-repeat`
+//! pins detector G's non-adjacent repeat.
 //!
 //! Point the loader at a real-log corpus without touching code:
 //!
@@ -55,12 +65,13 @@ struct Episode {
     /// Optional short name for the table; defaults to `#<position>`.
     #[serde(default)]
     id: String,
-    /// `positive` (a notice is required) | `negative` (silence is required;
-    /// `negative-but-similar` is accepted as the same thing) | `unclear`
-    /// (reported, not scored).
+    /// The human ground-truth annotation: `positive` (this IS a wait-thrash
+    /// turn) | `negative` (it is not; `negative-but-similar` is accepted) |
+    /// `unclear`. Reported, never the verdict: the verdict is `expect`.
     #[serde(default)]
     label: String,
-    /// The detector that SHOULD fire: `A`, `B`, `C`, `D`, `E` or `none`.
+    /// The detector the episode was written for: `A`, `B`, `C`, `D`, `E`,
+    /// `F` or `none`. Reported, never the verdict.
     #[serde(default)]
     variant: String,
     /// Human explanation of the shape.
@@ -72,6 +83,19 @@ struct Episode {
     /// Reasoning of the round that issued `calls[i]`, aligned by index.
     #[serde(default)]
     reasoning: Vec<String>,
+    /// The expected score curve and reminder, when this episode is scored.
+    #[serde(default)]
+    expect: Option<Expect>,
+}
+
+/// What a scored episode must produce: the cumulative score after every call
+/// (aligned with `calls`) and whether the turn sends its one reminder.
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+struct Expect {
+    #[serde(default)]
+    scores: Vec<i32>,
+    #[serde(default)]
+    reminder: bool,
 }
 
 /// One tool call of an episode.
@@ -101,20 +125,61 @@ struct EpisodeCall {
     error: bool,
 }
 
-/// What one replayed episode did.
+/// One detector hit inside a replayed turn.
+#[derive(Clone, Debug)]
+struct Hit {
+    /// `A`…`G`.
+    signal: &'static str,
+    /// The call index (reasoning is credited to the call it precedes).
+    call: usize,
+    /// The points this signal adds.
+    points: i32,
+    /// The turn's score after this step.
+    score: i32,
+}
+
+/// What one replayed episode did: the score composition and its outcome.
 #[derive(Default)]
 struct Replayed {
-    /// The first (and only) detector that fired, with the call index it fired
-    /// on.
-    fired: Option<(Notice, usize)>,
-    notices: usize,
+    /// Detector hits in order, with their points.
+    hits: Vec<Hit>,
+    /// Cumulative score after each call, aligned with the episode's `calls`.
+    scores: Vec<i32>,
+    /// The signal that pushed the score over [`NOTICE_AT`], and its call.
+    reminder: Option<(&'static str, usize)>,
+    /// Reminders the runner would commit (the latch caps this at one).
+    reminders: usize,
+    /// The score after the last call.
+    final_score: i32,
 }
 
 impl Replayed {
-    fn record(&mut self, notice: Option<Notice>, index: usize) {
+    /// Record one observe/reasoning step: every hit of that step is read from
+    /// the watch (a step can hit two signals), and `notice` is the one the
+    /// runner would deliver, if any.
+    fn record(&mut self, watch: &PollWatch, call: usize, notice: Option<Notice>) {
+        // The decay has already been applied by `note_result`; inside one
+        // observe/reasoning step the score only moves by the hits, so the
+        // intermediate scores can be reconstructed exactly.
+        let mut running = watch.score()
+            - watch
+                .hits()
+                .iter()
+                .map(|signal| signal_points(*signal))
+                .sum::<i32>();
+        for signal in watch.hits() {
+            let points = signal_points(*signal);
+            running += points;
+            self.hits.push(Hit {
+                signal: detector_name(*signal),
+                call,
+                points,
+                score: running,
+            });
+        }
         if let Some(notice) = notice {
-            self.notices += 1;
-            self.fired.get_or_insert((notice, index));
+            self.reminders += 1;
+            self.reminder.get_or_insert((detector_name(notice), call));
         }
     }
 }
@@ -124,7 +189,7 @@ impl Replayed {
 fn replay(episode: &Episode) -> Replayed {
     let mut watch = PollWatch::default();
     let mut replayed = Replayed::default();
-    // A true turn starts the detectors' per-turn counters.
+    // A true turn starts the detectors' per-turn counters and the score.
     watch.start_turn();
     for (index, call) in episode.calls.iter().enumerate() {
         // `inject_pending_background` runs at the top of every round.
@@ -133,9 +198,11 @@ fn replay(episode: &Episode) -> Replayed {
         }
         // Then the round's reasoning (one assistant message) ...
         if let Some(reasoning) = episode.reasoning.get(index) {
-            replayed.record(watch.reasoning(Some(reasoning)), index);
+            let notice = watch.reasoning(Some(reasoning));
+            replayed.record(&watch, index, notice);
         }
-        // ... then its finished tool calls.
+        // ... then its finished tool calls: the result first decays the score
+        // (a changed result is progress), then the call is observed.
         let arguments = call.args.to_string();
         let result = match (&call.result, &call.result_sha256) {
             (Some(result), _) => result.clone(),
@@ -152,17 +219,32 @@ fn replay(episode: &Episode) -> Replayed {
                     .get("background")
                     .and_then(Value::as_bool)
                     .unwrap_or(false));
-        replayed.record(
-            watch.observe(&call.name, &arguments, &result, started, call.error),
-            index,
-        );
+        watch.note_result(&result);
+        let notice = watch.observe(&call.name, &arguments, &result, started, call.error);
+        replayed.record(&watch, index, notice);
+        replayed.scores.push(watch.score());
+        replayed.final_score = watch.score();
     }
     // Reasoning past the last call is a round that called no tool: the turn
     // ends there, so the counters exist for it but nothing follows.
     for reasoning in episode.reasoning.iter().skip(episode.calls.len()) {
-        replayed.record(watch.reasoning(Some(reasoning)), episode.calls.len());
+        let notice = watch.reasoning(Some(reasoning));
+        replayed.record(&watch, episode.calls.len(), notice);
     }
     replayed
+}
+
+/// The points a signal adds to the score.
+fn signal_points(signal: Notice) -> i32 {
+    match signal {
+        Notice::Repeat => REPEAT_POINTS,
+        Notice::Shape => SHAPE_POINTS,
+        Notice::Sleep => SLEEP_POINTS,
+        Notice::Noop => NOOP_POINTS,
+        Notice::WaitTalk => WAIT_TALK_POINTS,
+        Notice::SameError => SAME_ERROR_POINTS,
+        Notice::Window => WINDOW_POINTS,
+    }
 }
 
 /// The result stand-in for a call whose text was too long to record: a digest
@@ -186,13 +268,14 @@ fn detector_name(notice: Notice) -> &'static str {
         Notice::Noop => "D",
         Notice::WaitTalk => "E",
         Notice::SameError => "F",
+        Notice::Window => "G",
     }
 }
 
 /// The detector a `variant` field names, or `"-"` for `none`/unknown.
 fn variant_name(variant: &str) -> &str {
     match variant {
-        "A" | "B" | "C" | "D" | "E" | "F" => variant,
+        "A" | "B" | "C" | "D" | "E" | "F" | "G" => variant,
         _ => "-",
     }
 }
@@ -200,16 +283,18 @@ fn variant_name(variant: &str) -> &str {
 /// Per-corpus tallies plus the findings the table cannot show in one row.
 #[derive(Default)]
 struct Summary {
-    positives: usize,
-    positives_detected: usize,
-    negatives: usize,
-    negatives_silent: usize,
+    /// Episodes carrying an `expect` block: checked against it.
+    scored: usize,
+    scored_pass: usize,
+    /// Episodes without one: reported only.
     unscored: usize,
-    /// Positives per expected detector, to prove the corpus covers all five.
-    positives_by_variant: std::collections::BTreeMap<&'static str, usize>,
+    /// Detector hits per signal across the corpus, to prove coverage.
+    hits_by_signal: std::collections::BTreeMap<&'static str, usize>,
+    /// Reminders the corpus produces (one per crossing turn).
+    reminders: usize,
     failures: Vec<String>,
-    mismatches: Vec<String>,
-    /// Unscored episodes that fired anyway: `probes.json`'s findings.
+    /// Unscored episodes that produced a reminder anyway: `probes.json`'s
+    /// findings about the RULES (they may be right or wrong).
     findings: Vec<String>,
 }
 
@@ -222,97 +307,110 @@ impl Summary {
             episode.id.clone()
         };
         let replayed = replay(episode);
-        let fired = replayed
-            .fired
-            .map(|(notice, _)| detector_name(notice))
-            .unwrap_or("-");
-        let index = replayed
-            .fired
-            .map(|(_, index)| index.to_string())
+        for hit in &replayed.hits {
+            *self.hits_by_signal.entry(hit.signal).or_default() += 1;
+        }
+        self.reminders += replayed.reminders;
+        let hits = if replayed.hits.is_empty() {
+            "-".to_owned()
+        } else {
+            replayed
+                .hits
+                .iter()
+                .map(|hit| format!("{}@{}(+{})", hit.signal, hit.call, hit.points))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let reminder = replayed
+            .reminder
+            .map(|(signal, call)| format!("{signal}@{call}"))
             .unwrap_or_else(|| "-".to_owned());
-        let expected = variant_name(&episode.variant);
-        let verdict = match episode.label.as_str() {
-            "positive" => {
-                self.positives += 1;
-                let key = match episode.variant.as_str() {
-                    "A" => "A",
-                    "B" => "B",
-                    "C" => "C",
-                    "D" => "D",
-                    "E" => "E",
-                    "F" => "F",
-                    _ => "-",
-                };
-                *self.positives_by_variant.entry(key).or_default() += 1;
-                if replayed.notices == 0 {
-                    self.failures.push(format!(
-                        "{id}: positive episode produced 0 notices ({})",
-                        episode.note
+        let curve = format!(
+            "[{}]",
+            replayed
+                .scores
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let over = replayed.final_score >= NOTICE_AT;
+        let verdict = match &episode.expect {
+            Some(expect) => {
+                self.scored += 1;
+                let mut problems = Vec::new();
+                if replayed.scores != expect.scores {
+                    problems.push(format!(
+                        "score curve want {:?} got {:?}",
+                        expect.scores, replayed.scores
                     ));
-                    "FAIL"
-                } else {
-                    self.positives_detected += 1;
-                    "PASS"
                 }
-            }
-            "negative" | "negative-but-similar" => {
-                self.negatives += 1;
-                if replayed.notices == 0 {
-                    self.negatives_silent += 1;
+                if expect.reminder != (replayed.reminders == 1) {
+                    problems.push(format!(
+                        "reminder want {} got {} ({})",
+                        expect.reminder, replayed.reminders, reminder
+                    ));
+                }
+                if problems.is_empty() {
+                    self.scored_pass += 1;
                     "PASS"
                 } else {
-                    self.failures.push(format!(
-                        "{id}: negative episode produced {} notice(s) ({})",
-                        replayed.notices, episode.note
-                    ));
+                    self.failures
+                        .push(format!("{id}: {} ({})", problems.join("; "), episode.note));
                     "FAIL"
                 }
             }
-            _ => {
-                // `unclear` and anything a foreign corpus uses: reported, not
-                // scored. An unscored episode that fired is a finding about
-                // the RULES (they may be right or wrong), so it is listed.
+            None => {
                 self.unscored += 1;
-                if replayed.notices > 0 {
+                if replayed.reminders > 0 {
                     self.findings.push(format!(
-                        "{id}: unscored episode fired {fired} at call {index} ({})",
-                        episode.note
+                        "{id}: unscored episode sent {reminder} (score {}, curve {curve}; {})",
+                        replayed.final_score, episode.note
                     ));
                 }
                 "SKIP"
             }
         };
-        if episode.label == "positive" && expected != "-" && fired != expected {
-            self.mismatches.push(format!(
-                "{id}: expected detector {expected}, got {fired} at call {index} ({})",
-                episode.note
-            ));
-        }
         println!(
-            "{id:<32} {:<9} {fired:<6} {index:<7} {notices:<8} {expected:<9} {verdict}",
-            episode.label,
-            notices = replayed.notices,
+            "{id:<30} {label:<9} {variant:<4} {hits:<22} {curve:<12} {score:<5} over={over:<3} reminder={reminder:<8} {verdict}",
+            label = episode.label,
+            variant = variant_name(&episode.variant),
+            score = replayed.final_score,
         );
+        if !replayed.hits.is_empty() {
+            let composition = replayed
+                .hits
+                .iter()
+                .map(|hit| format!("{} +{} -> {}", hit.signal, hit.points, hit.score))
+                .collect::<Vec<_>>()
+                .join("; ");
+            println!("  score: {composition}");
+        }
     }
 
     /// The headline counts plus every finding behind the PASS/FAIL column.
     fn finish(&self, source: &str) {
+        let hits: Vec<String> = self
+            .hits_by_signal
+            .iter()
+            .map(|(signal, count)| format!("{signal}={count}"))
+            .collect();
         println!(
-            "\n{source}: positives detected {}/{}, negatives silent {}/{}, unscored {}, failures {}, variant mismatches {}, unscored findings {}",
-            self.positives_detected,
-            self.positives,
-            self.negatives_silent,
-            self.negatives,
+            "\n{source}: scored {}/{}, reminders {}, hits {}, unscored {}, failures {}, unscored findings {}",
+            self.scored_pass,
+            self.scored,
+            self.reminders,
+            if hits.is_empty() {
+                "none".to_owned()
+            } else {
+                hits.join(" ")
+            },
             self.unscored,
             self.failures.len(),
-            self.mismatches.len(),
             self.findings.len(),
         );
         for failure in &self.failures {
             println!("  FAIL {failure}");
-        }
-        for mismatch in &self.mismatches {
-            println!("  VARIANT {mismatch}");
         }
         for finding in &self.findings {
             println!("  FINDING {finding}");
@@ -323,8 +421,8 @@ impl Summary {
 /// Replay a whole corpus and print the table.
 fn report(source: &str, episodes: &[Episode]) -> Summary {
     println!(
-        "\n{:<32} {:<9} {:<6} {:<7} {:<8} {:<9} result",
-        "scenario", "label", "fired", "call #", "notices", "expected"
+        "\n{:<30} {:<9} {:<4} {:<22} {:<12} {:<5} {:<8} {:<17} result",
+        "scenario", "label", "var", "hits", "curve", "score", "over", "reminder"
     );
     let calls: usize = episodes.iter().map(|episode| episode.calls.len()).sum();
     let missing = episodes
@@ -347,10 +445,17 @@ fn report(source: &str, episodes: &[Episode]) -> Summary {
     summary
 }
 
-/// Per-episode first firing, without printing: the log miner reports its
-/// per-detector tallies from this, so the numbers it prints come from the same
-/// driver this harness uses.
-pub(super) fn fired_per_episode(text: &str) -> Vec<Option<&'static str>> {
+/// One replayed turn, reduced to what the log miner tallies.
+pub(super) struct ReplaySummary {
+    pub hits: Vec<&'static str>,
+    pub final_score: i32,
+    pub reminder: bool,
+}
+
+/// Replay a whole corpus without printing: the log miner reports its tallies
+/// from this, so the numbers it prints come from the same driver this harness
+/// uses.
+pub(super) fn replays(text: &str) -> Vec<ReplaySummary> {
     let (episodes, skipped) = parse_corpus(text);
     assert_eq!(
         skipped, 0,
@@ -359,9 +464,12 @@ pub(super) fn fired_per_episode(text: &str) -> Vec<Option<&'static str>> {
     episodes
         .iter()
         .map(|episode| {
-            replay(episode)
-                .fired
-                .map(|(notice, _)| detector_name(notice))
+            let replayed = replay(episode);
+            ReplaySummary {
+                hits: replayed.hits.iter().map(|hit| hit.signal).collect(),
+                final_score: replayed.final_score,
+                reminder: replayed.reminders > 0,
+            }
         })
         .collect()
 }
@@ -387,44 +495,51 @@ fn parse_corpus(text: &str) -> (Vec<Episode>, usize) {
     (episodes, skipped)
 }
 
-/// The summary table over BOTH corpus files: `scenarios.json` (scored) and
-/// `probes.json` (reported, unscored).
+/// The summary table over BOTH corpus files: `scenarios.json` (scored by its
+/// `expect` blocks) and `probes.json` (reported, unscored).
 ///
-/// It fails when a positive episode produces zero notices or a negative
-/// episode produces one. Unscored probes never fail the run — they exist to
-/// keep the judgement calls visible (`FINDING` lines) instead of quietly
-/// fitting the rules.
+/// A scored episode fails when its score curve or its reminder differs from the
+/// `expect` block. The four canonical cases `S1`–`S4` pin the contract: below
+/// the threshold, crossing it, the once-per-turn latch, and progress decay.
+/// Unscored probes never fail the run — they keep the judgement calls visible
+/// (`FINDING` lines) instead of quietly fitting the rules.
 #[test]
-fn summary_table_positives_fire_and_negatives_stay_silent() {
+fn scored_scenarios_match_their_score_curves_and_reminders() {
     let mut failures = Vec::new();
-    let mut positives = 0;
-    let mut negatives = 0;
-    let mut positives_by_variant: std::collections::BTreeMap<&'static str, usize> =
-        Default::default();
+    let mut scored = 0;
+    let mut hits_by_signal: std::collections::BTreeMap<&'static str, usize> = Default::default();
     for (source, text) in [("scenarios.json", SCENARIOS), ("probes.json", PROBES)] {
         let (episodes, skipped) = parse_corpus(text);
         assert_eq!(skipped, 0, "{source} must parse completely");
         let summary = report(source, &episodes);
         failures.extend(summary.failures);
-        positives += summary.positives;
-        negatives += summary.negatives;
-        for (detector, count) in summary.positives_by_variant {
-            *positives_by_variant.entry(detector).or_default() += count;
+        scored += summary.scored;
+        for (signal, count) in summary.hits_by_signal {
+            *hits_by_signal.entry(signal).or_default() += count;
         }
     }
     println!(
-        "
-BOTH FILES: {positives} positive scenario(s), {negatives} negative scenario(s), {} failure(s)",
+        "\nBOTH FILES: {scored} scored scenario(s), {} failure(s)",
         failures.len()
     );
 
-    // The corpus must stay big enough and must exercise every detector.
-    assert!(positives >= 12, "{positives} positives");
-    assert!(negatives >= 12, "{negatives} negatives");
-    for detector in ["A", "B", "C", "D", "E", "F"] {
+    // The four canonical score cases exist and are scored.
+    let (episodes, _) = parse_corpus(SCENARIOS);
+    for id in ["S1", "S2", "S3", "S4"] {
+        let episode = episodes
+            .iter()
+            .find(|episode| episode.id == id)
+            .unwrap_or_else(|| panic!("{id} is missing from scenarios.json"));
+        assert!(episode.expect.is_some(), "{id} must carry an expectation");
+    }
+    assert!(scored >= 4, "{scored} scored scenario(s)");
+
+    // The corpus still exercises every detector, even when a single hit is
+    // deliberately below the notice threshold.
+    for signal in ["A", "B", "C", "D", "E", "F"] {
         assert!(
-            positives_by_variant.get(detector).copied().unwrap_or(0) > 0,
-            "no positive scenario for detector {detector}: {positives_by_variant:?}"
+            hits_by_signal.get(signal).copied().unwrap_or(0) > 0,
+            "no scenario hits detector {signal}: {hits_by_signal:?}"
         );
     }
     assert!(
@@ -484,10 +599,11 @@ const REAL_CORPUS: &str = ".e-agent/corpus/real.jsonl";
 /// when it does not: `POLL_CORPUS` overrides the default path (same variable
 /// the test above uses), so a corpus elsewhere is one env var away.
 ///
-/// Every episode the miner writes is labelled `unclear`, so this scores
-/// nothing and cannot fail on a judgement call — it prints which detector
-/// fired on which real turn (with the file and line range in each row), which
-/// is the input to the human audit.
+/// Every episode the miner writes is labelled `unclear` with no `expect`
+/// block, so this scores nothing and cannot fail on a judgement call — it
+/// prints each real turn's detector hits, score curve and final score (with
+/// the file and line range in each row), which is the input to the human
+/// audit.
 #[test]
 fn real_corpus_replays_when_present() {
     let path = std::env::var_os("POLL_CORPUS")
@@ -526,6 +642,60 @@ fn real_corpus_replays_when_present() {
     );
 }
 
+/// The real turn detector G exists for: one call repeated with byte-identical
+/// results at NON-adjacent positions, interleaved with other calls, so neither
+/// A (adjacency) nor B (same-shape run) can see it. The episode must cross
+/// `NOTICE_AT` and produce a reminder; G must appear among its hits.
+///
+/// The corpus is host-side (`POLL_CORPUS` or the documented absolute path),
+/// so this skips when it is not mounted — host isolation is not a test
+/// failure, the same convention as [`real_corpus_replays_when_present`].
+#[test]
+fn the_window_repeat_real_episode_crosses_when_present() {
+    // The documented host-side path, NOT `POLL_CORPUS`: that variable may
+    // point at any corpus, and this test is specific to one episode. Absent
+    // file or absent episode skips, so other corpora never fail here.
+    let path = std::path::PathBuf::from("/home/discord9/e-agent/exp/corpus/episodes2k.jsonl");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        println!(
+            "{} is not readable: window-repeat episode replay skipped",
+            path.display()
+        );
+        return;
+    };
+    let (episodes, skipped) = parse_corpus(&text);
+    if skipped > 0 {
+        println!(
+            "{skipped} unparsable line(s) in {}: window-repeat episode replay skipped",
+            path.display()
+        );
+        return;
+    }
+    let Some(episode) = episodes
+        .iter()
+        .find(|episode| episode.id == "sub-20260809-132732-a5am@1")
+    else {
+        println!(
+            "sub-20260809-132732-a5am@1 is missing from {}: window-repeat episode replay skipped",
+            path.display()
+        );
+        return;
+    };
+    let replayed = replay(episode);
+    assert!(
+        replayed.hits.iter().any(|hit| hit.signal == "G"),
+        "G must see the non-adjacent repeats: hits {:?}, curve {:?}",
+        replayed.hits,
+        replayed.scores
+    );
+    assert!(
+        replayed.reminder.is_some(),
+        "the window repeats must cross NOTICE_AT: final score {}, hits {:?}",
+        replayed.final_score,
+        replayed.hits
+    );
+}
+
 /// A long result carried as a digest still compares exactly: three calls of one
 /// shape with the same digest are detector B's repeat, three different digests
 /// are not. The marker is longer than [`NEAR_RESULT_BYTES`], so B answers from
@@ -552,14 +722,19 @@ fn a_digested_result_replays_with_exact_equality() {
     let same = sha(b"the very same long result");
     let repeated = replay(&episode([&same, &same, &same]));
     assert_eq!(
-        repeated.fired.map(|(notice, _)| detector_name(notice)),
-        Some("B"),
-        "three calls with an identical full result are a repeat"
+        repeated
+            .hits
+            .iter()
+            .map(|hit| hit.signal)
+            .collect::<Vec<_>>(),
+        vec!["B"],
+        "three calls with an identical full result are one shape hit"
     );
+    assert_eq!(repeated.final_score, SHAPE_POINTS);
+    assert!(repeated.reminder.is_none(), "one hit stays below NOTICE_AT");
     let other = sha(b"a different long result");
-    assert_eq!(
-        replay(&episode([&same, &other, &same])).fired,
-        None,
+    assert!(
+        replay(&episode([&same, &other, &same])).hits.is_empty(),
         "a different result breaks the shape chain"
     );
 }
