@@ -209,6 +209,7 @@ class El {
     if (this.textContent) return escHtml(this.textContent);
     return ""; }
   set innerHTML(v){ /* 与真实 DOM 一致：替换会断开旧子节点（isConnected → false） */
+    this._dropFocus(true);
     for (const c of this._children) { if (c instanceof El) c._parent = null; }
     if(String(v)==="") { this._children=[]; this._innerHTML=""; }
     else { this._children = parseHtml(v); this._innerHTML=""; } }
@@ -218,7 +219,8 @@ class El {
       for (const c of this._children) out += (c instanceof El) ? c.textContent : (c.text != null ? c.text : "");
       return out;
     } return this._text; }
-  set textContent(v){ this._text = String(v == null ? "" : v); this._children = []; this._innerHTML = ""; }
+  set textContent(v){ this._dropFocus(true);
+    this._text = String(v == null ? "" : v); this._children = []; this._innerHTML = ""; }
   setAttribute(k, v){ this._attrs[k]=String(v); }
   getAttribute(k){ return Object.prototype.hasOwnProperty.call(this._attrs,k) ? this._attrs[k] : null; }
   hasAttribute(k){ return Object.prototype.hasOwnProperty.call(this._attrs,k); }
@@ -255,6 +257,7 @@ class El {
     if(i<0) this._children.push(n); else this._children.splice(i,0,n);
     n._parent=this; return n; }
   remove(){ if(this._parent){ const p=this._parent;
+    this._dropFocus();
     const i=p._children.indexOf(this); if(i>=0) p._children.splice(i,1);
     this._parent=null; } }
   insertAdjacentText(pos, t){ if(pos==="beforeend") this._children.push({text:t}); }
@@ -269,8 +272,14 @@ class El {
     walk(this); return out; }
   querySelector(sel){ return this.querySelectorAll(sel)[0] ?? null; }
   closest(sel){ let n=this; while(n){ if(matchSel(n,sel)) return n; n=n._parent; } return null; }
-  focus(){}
-  blur(){}
+  focus(){ document.activeElement = this; }
+  blur(){ if (document.activeElement === this) document.activeElement = null; }
+  /* 真实 DOM：把含焦点的节点从文档里拿掉，焦点回到 body（null）。只换子节点
+     （`textContent = ""`）时节点本身还在，它自己的焦点不受影响。 */
+  _dropFocus(keepSelf){ const active = document.activeElement;
+    if (!active) return;
+    if (keepSelf && active === this) return;
+    if (this.contains(active)) document.activeElement = null; }
   setPointerCapture(){}
   getBoundingClientRect(){ return { top: 0, bottom: 32, height: 32 }; }
   get offsetHeight(){ return this.hidden ? 0 : this._offsetHeight; }
@@ -308,7 +317,11 @@ const _docEl = new El("html");
 const _docListeners={};
 globalThis.document={ createElement:t=>new El(t), createComment:t=>new El("#comment"), createTextNode:t=>({text:String(t), _parent:null}),
   getElementById:id=>elsById[id], addEventListener(type,fn){ _docListeners[type]=fn; },
-  dispatchEvent(e){ if(_docListeners[e.type]) _docListeners[e.type](e); }, documentElement:_docEl };
+  dispatchEvent(e){ if(_docListeners[e.type]) _docListeners[e.type](e); }, documentElement:_docEl,
+  /* 焦点：真实浏览器里移除/重建含焦点的子树会把 activeElement 打回 body
+     （这里的 body 就是 null）。「心跳重建浮层会不会把键盘用户踢出去」只能
+     靠这个可观测。 */
+  activeElement: null };
 globalThis.navigator={ onLine:true };
 globalThis.TextEncoder=class { encode(s){ return new Uint8Array(Array.from(unescape(encodeURIComponent(String(s)))).map(c=>c.charCodeAt(0))); } };
 globalThis.confirm=()=>true;
@@ -2525,6 +2538,343 @@ async function main(){
             globalThis.fetch = savedFetch;
           } catch (e) {
             focusedChk("session-switch dot memo assertions", false, String(e && e.stack || e));
+          }
+
+          /* ---- 胶囊与侧边栏读同一份服务端缓存（同一个 2 秒心跳）-------------
+             回归：侧边栏每 2 秒读 /api/sessions 的 refs[].state（服务端的
+             last_known 缓存），胶囊却只在打开会话时读一次 /refs/status、把答案
+             存在前端 —— 缓存一更新，侧边栏先变，胶囊停在旧值（两份事实）。
+             现在胶囊挂在**同一个** tick 上读 `cache_only=1`，用同一次响应更新
+             点颜色、hover 年龄与浮层文案（状态词 / checks / merge / 评论数）。 */
+          try {
+            const liveUrl = "https://github.com/acme/widget/pull/47";
+            const liveWs = { id: "refs-live-ws", name: "Live", url: "", token: "" };
+            const liveRef = () => ({ kind: "pr", url: liveUrl, label: "acme/widget#47", short: "#47" });
+            const savedLive = {
+              workspaces: state.workspaces, workspace: state.workspace, token: state.token,
+              sessionId: state.sessionId, refs: state.sessionRefs, lastList: state.lastList,
+              lists: state.workspaceLists, errors: state.workspaceErrors,
+              sidebarOpen: state.sidebar.open, showAll: new Set(state.sidebar.showAllWs),
+              pollTimer: state.pollTimer, pollGen: state.pollGen,
+            };
+            const liveHost = elsById["chatRefs"];
+            const liveChip = () => [...liveHost.querySelectorAll(".chat-ref-chip")]
+              .find((c) => c.getAttribute("data-ref-url") === liveUrl) || null;
+            const liveDot = () => {
+              const chip = liveChip();
+              const dot = chip ? chip.querySelector(".chat-ref-dot") : null;
+              return dot ? String(dot.className) : null;
+            };
+            const livePop = () => (liveChip() ? liveChip().querySelectorAll(".chat-ref-popover-state") : [])
+              .map((row) => String(row.textContent)).join(" | ");
+            state.workspaces = [liveWs];
+            state.workspace = liveWs;
+            state.token = "";
+            state.workspaceErrors = {};
+            state.workspaceLists = {};
+            state.sessionId = "refs-live";
+            state.sidebar.open = true;
+            state.sidebar.showAllWs = new Set([liveWs.id]);
+            // 打开会话的那一刻：胶囊拿到的是 READY。
+            state.sessionRefs = {
+              id: "refs-live", wsId: liveWs.id, supported: true, refs: [liveRef()],
+              statuses: { [liveUrl]: {
+                state: "ready", detail: "READY · merge clean · One identity for a link",
+                state_line: "READY · merge clean", title: "One identity for a link",
+                unresolved: 3, state_age_secs: 90,
+              } },
+              editorOpen: false, draft: "", error: "", busy: false,
+              retrying: "", refreshing: false, checking: false,
+            };
+            renderChatRefs();
+            focusedChk("before the flip the chip shows the READY observation",
+              liveDot() === "chat-ref-dot ready" && /READY/.test(livePop()),
+              "dot=" + liveDot() + " pop=" + livePop());
+
+            const liveRealFetch = globalThis.fetch;
+            const statusCalls = [];
+            const listCalls = [];
+            const liveStub = (url, opts = {}) => {
+              const text = String(url);
+              if (/\/api\/sessions(\?|$)/.test(text)) {
+                listCalls.push(text);
+                // 服务端的 last_known 缓存已经更新：这一轮列表说 needs。
+                return resp(200, {
+                  partial: true,
+                  totals: { roots: 1, archived: 0, historical_children: 0, all: 1 },
+                  child_counts: {}, summaries: {},
+                  sessions: [{ id: "refs-live", title: "同一条链接", model: "kimi",
+                    status: "Idle", busy: false, active: true,
+                    created_at: "2024-01-01T00:00:00Z",
+                    last_active_at: "2024-01-01T00:00:00Z", entry_count: 3,
+                    refs: [Object.assign(liveRef(), { state: "needs", state_age_secs: 95 })] }],
+                }, opts.signal);
+              }
+              if (text.includes("/refs/status")) {
+                statusCalls.push(text);
+                return resp(200, JSON.stringify({ supported: true, statuses: {
+                  [liveUrl]: {
+                    state: "needs",
+                    detail: "合并冲突 · 检查失败 build · One identity for a link",
+                    state_line: "合并冲突 · 检查失败 build",
+                    title: "One identity for a link", failing: ["build"], unresolved: 2,
+                    state_age_secs: 95,
+                  },
+                } }), opts.signal);
+              }
+              return liveRealFetch(url, opts);
+            };
+            try {
+              globalThis.fetch = liveStub;
+              pollRound();            // 就是那个 2 秒心跳（不是新定时器）
+              await flush();
+              await flush();
+            } finally {
+              globalThis.fetch = liveRealFetch;
+              stopPolling();
+            }
+            focusedChk("one heartbeat later the chip's dot follows the shared cache",
+              liveDot() === "chat-ref-dot needs", "dot=" + liveDot());
+            focusedChk("…and the SAME response rewrote the detail text (word / checks / comments)",
+              /合并冲突/.test(livePop()) && /检查失败 build/.test(livePop())
+              && /未解决评论 2/.test(livePop()) && !/READY/.test(livePop()),
+              "pop=" + livePop());
+            focusedChk("…and the hover age came from that same status, not a second read",
+              /分钟前/.test(String(liveChip().title)) && /合并冲突/.test(String(liveChip().title)),
+              "title=" + String(liveChip() && liveChip().title));
+            focusedChk("the heartbeat asks for the cache only — never the gh-backed status path",
+              statusCalls.length >= 1 && statusCalls.every((u) => u.includes("cache_only=1")),
+              "calls=" + JSON.stringify(statusCalls));
+            const liveTreeDot = (() => {
+              const items = elsById["sidebarTree"].querySelectorAll(".tree-ref");
+              const item = items.find((candidate) => String(candidate.__refUrl || "") === liveUrl)
+                || items[0] || null;
+              const dot = item ? item.querySelector(".chat-ref-dot") : null;
+              return dot ? String(dot.className) : null;
+            })();
+            focusedChk("after one tick the sidebar row and the chip agree",
+              listCalls.length >= 1 && liveTreeDot === "tree-ref-dot chat-ref-dot needs",
+              "sidebar=" + liveTreeDot + " chip=" + liveDot());
+
+            /* ---- 监视已停止：原因优先于缓存里的旧 state，且不会被下一拍冲掉 ----
+               服务端把停止态和缓存答案一起送来（`watching` + `reason`）。胶囊
+               每拍**整表替换** statuses，停止态要是不在每一次响应里，下一拍就
+               会被缓存里的旧 state 冲回去，重新画成一个谁也不再刷新的绿点。 */
+            const stoppedCalls = [];
+            const stoppedStub = (url, opts = {}) => {
+              const text = String(url);
+              if (/\/api\/sessions(\?|$)/.test(text)) return liveStub(url, opts);
+              if (text.includes("/refs/status")) {
+                stoppedCalls.push(text);
+                return resp(200, JSON.stringify({ supported: true, statuses: {
+                  [liveUrl]: {
+                    // 缓存里仍是停止前那次观测（READY 的颜色 + 数字都在）。
+                    state: "ready", state_line: "READY · merge clean",
+                    detail: "READY · merge clean · One identity for a link",
+                    title: "One identity for a link", failing: ["build"], unresolved: 3,
+                    state_age_secs: 120,
+                    watching: "stopped", reason: "列表超过可读取上限",
+                  },
+                } }), opts.signal);
+              }
+              return liveRealFetch(url, opts);
+            };
+            try {
+              globalThis.fetch = stoppedStub;
+              pollRound();
+              await flush();
+              await flush();
+            } finally {
+              globalThis.fetch = liveRealFetch;
+              stopPolling();
+            }
+            focusedChk("a stopped watch outranks the cached state (muted dot, not READY)",
+              liveDot() === "chat-ref-dot unknown", "dot=" + liveDot());
+            focusedChk("…and the popover prints the reason instead of the stale state",
+              /已停止监视：列表超过可读取上限/.test(livePop())
+              && !/READY/.test(livePop()), "pop=" + livePop());
+            focusedChk("…the hover title says it too",
+              String(liveChip().title).indexOf("已停止监视：列表超过可读取上限") === 0,
+              "title=" + String(liveChip().title));
+            focusedChk("…and the stopped link carries no stale count badge",
+              liveChip().querySelector(".chat-ref-badge") === null,
+              "badge=" + String((liveChip().querySelector(".chat-ref-badge") || {}).textContent));
+            // 再走一拍同样的 cache_only：整表替换之后停止态仍在。
+            try {
+              globalThis.fetch = stoppedStub;
+              pollRound();
+              await flush();
+              await flush();
+            } finally {
+              globalThis.fetch = liveRealFetch;
+              stopPolling();
+            }
+            focusedChk("a second whole-table replacement keeps the stop state",
+              stoppedCalls.length >= 2 && liveDot() === "chat-ref-dot unknown"
+              && /已停止监视/.test(livePop()),
+              "calls=" + stoppedCalls.length + " dot=" + liveDot() + " pop=" + livePop());
+
+            /* ---- 心跳不换节点：浮层里正在聚焦的链接/按钮仍是同一个节点 ----
+               整块 `textContent = ""` 重建会把 `<a>`/按钮一起换掉，键盘用户每
+               拍被踢回 body 一次。现在只改文本与属性。 */
+            const settle = async (stub) => {
+              try {
+                globalThis.fetch = stub;
+                pollRound();
+                await flush();
+                await flush();
+              } finally {
+                globalThis.fetch = liveRealFetch;
+                stopPolling();
+              }
+            };
+            await settle(liveStub);          // 有状态：浮层里是身份行 + 状态行
+            const focusLabel = liveChip().querySelector(".chat-ref-popover-label");
+            let focusOk = !!focusLabel;
+            if (focusOk) {
+              focusLabel.focus();
+              focusOk = document.activeElement === focusLabel;
+            }
+            await settle(liveStub);
+            const labelAfter = liveChip().querySelector(".chat-ref-popover-label");
+            focusedChk("one heartbeat keeps the focused link node itself (no rebuild)",
+              focusOk && labelAfter === focusLabel && document.activeElement === focusLabel,
+              "sameNode=" + String(labelAfter === focusLabel)
+              + " focusOk=" + String(focusOk)
+              + " active=" + String(document.activeElement === focusLabel));
+            // 停止态下浮层里才有「重试」按钮：它的节点也必须被复用。
+            await settle(stoppedStub);
+            const focusAction = liveChip().querySelector(".chat-ref-popover-action");
+            let actionOk = !!focusAction && String(focusAction.textContent) === "重试";
+            if (actionOk) {
+              focusAction.focus();
+              actionOk = document.activeElement === focusAction;
+            }
+            await settle(stoppedStub);
+            const actionAfter = liveChip().querySelector(".chat-ref-popover-action");
+            focusedChk("…and reuses the retry button node (focus stays on it)",
+              actionOk && actionAfter === focusAction && document.activeElement === focusAction,
+              "sameButton=" + String(actionAfter === focusAction)
+              + " active=" + String(document.activeElement === focusAction)
+              + " text=" + String(actionAfter && actionAfter.textContent));
+
+            /* ---- 切 workspace：旧 sessionRefs 必须清掉，心跳不许把旧会话 ID
+               发到新服务器 --------------------------------------------------- */
+            const liveWsB = { id: "refs-live-ws-b", name: "Live B", url: "", token: "" };
+            state.workspaces = [liveWs, liveWsB];
+            state.workspace = liveWs;
+            state.token = "";
+            state.sessionId = "refs-live";
+            state.sessionRefs = {
+              id: "refs-live", wsId: liveWs.id, supported: true, refs: [liveRef()],
+              statuses: { [liveUrl]: { state: "ready", state_line: "READY",
+                detail: "READY", state_age_secs: 90 } },
+              editorOpen: false, draft: "", error: "", busy: false,
+              retrying: "", refreshing: false, checking: false,
+            };
+            renderChatRefs();
+            const switchCalls = [];
+            try {
+              globalThis.fetch = (url, opts = {}) => {
+                switchCalls.push(String(url));
+                return liveStub(url, opts);
+              };
+              await switchWorkspace(liveWsB.id);
+              await flush();
+              pollRound();
+              await flush();
+              pollRound();
+              await flush();
+            } finally {
+              globalThis.fetch = liveRealFetch;
+              stopPolling();
+            }
+            focusedChk("switching workspace drops the old session's chips",
+              state.sessionRefs === null && state.workspace.id === liveWsB.id,
+              "refs=" + String(state.sessionRefs) + " ws=" + state.workspace.id);
+            focusedChk("…and no heartbeat names the old session after the switch",
+              switchCalls.every((u) => u.indexOf("/refs/status") < 0)
+              && switchCalls.every((u) => u.indexOf("refs-live") < 0),
+              "calls=" + JSON.stringify(switchCalls));
+            // 防御：即使残留（清空没发生的那条路径），身份对不上就不发请求。
+            state.sessionRefs = {
+              id: "refs-live", wsId: liveWs.id, supported: true, refs: [liveRef()],
+              statuses: {}, editorOpen: false, draft: "", error: "", busy: false,
+              retrying: "", refreshing: false, checking: false,
+            };
+            state.sessionId = null;
+            const staleCalls = [];
+            try {
+              globalThis.fetch = (url, opts = {}) => {
+                staleCalls.push(String(url));
+                return liveStub(url, opts);
+              };
+              pollRound();
+              await flush();
+            } finally {
+              globalThis.fetch = liveRealFetch;
+              stopPolling();
+            }
+            focusedChk("a stale sessionRefs (wrong session/workspace) sends no request",
+              staleCalls.every((u) => u.indexOf("/refs/status") < 0),
+              "calls=" + JSON.stringify(staleCalls));
+            // 没有 PR/issue 的会话：这一拍不发 cache_only（普通链接没有状态可读）。
+            state.workspaces = [liveWs];
+            state.workspace = liveWs;
+            state.sessionId = "refs-plain";
+            state.sessionRefs = {
+              id: "refs-plain", wsId: liveWs.id, supported: true,
+              refs: [{ kind: "link", url: "https://example.org/docs/x",
+                label: "example.org/docs/x" }],
+              statuses: {}, editorOpen: false, draft: "", error: "", busy: false,
+              retrying: "", refreshing: false, checking: false,
+            };
+            const plainCalls = [];
+            try {
+              globalThis.fetch = (url, opts = {}) => {
+                plainCalls.push(String(url));
+                return liveStub(url, opts);
+              };
+              pollRound();
+              await flush();
+            } finally {
+              globalThis.fetch = liveRealFetch;
+              stopPolling();
+            }
+            focusedChk("a session without PR/issue links asks the status endpoint not at all",
+              plainCalls.every((u) => u.indexOf("/refs/status") < 0),
+              "calls=" + JSON.stringify(plainCalls));
+
+            // 会话切走 / 关掉：状态同步必须停下（沿用 state.sessionRefs 的生命周期检查）。
+            const stoppedAt = statusCalls.length;
+            state.sessionId = "refs-gone";
+            clearChatRefs();
+            try {
+              globalThis.fetch = liveStub;
+              pollRound();
+              await flush();
+            } finally {
+              globalThis.fetch = liveRealFetch;
+              stopPolling();
+            }
+            focusedChk("no open session = no chip status read at all",
+              statusCalls.length === stoppedAt,
+              "extra=" + JSON.stringify(statusCalls.slice(stoppedAt)));
+            state.workspaces = savedLive.workspaces;
+            state.workspace = savedLive.workspace;
+            state.token = savedLive.token;
+            state.sessionId = savedLive.sessionId;
+            state.sessionRefs = savedLive.refs;
+            state.lastList = savedLive.lastList;
+            state.workspaceLists = savedLive.lists;
+            state.workspaceErrors = savedLive.errors;
+            state.sidebar.open = savedLive.sidebarOpen;
+            state.sidebar.showAllWs = savedLive.showAll;
+            state.pollTimer = savedLive.pollTimer;
+            state.pollGen = savedLive.pollGen;
+            renderChatRefs();
+          } catch (e) {
+            focusedChk("chip heartbeat cache sync", false, String(e && e.stack || e));
           }
           console.log(focusedFail===0 ? "ALL PASS" : focusedFail+" FAILURES");
           imports.system.exit(0);
