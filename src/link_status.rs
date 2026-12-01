@@ -205,6 +205,18 @@ pub(crate) struct LinkStatus {
     /// "zero seconds ago".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state_age_secs: Option<u64>,
+    /// `Some("stopped")` when this link's WATCHER gave up: its reads can never
+    /// be whole, so the `state` beside it may be an old answer nobody is
+    /// refreshing. The stop table is separate memory state (see `ref_watch`),
+    /// not part of the observation, so this is filled in per ANSWER by the
+    /// cache-only read — the mode that would otherwise repaint a stopped link
+    /// as the `ready` it used to be.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watching: Option<&'static str>,
+    /// Why the watch stopped, in words, for `watching == "stopped"`. Never set
+    /// without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Internal only: the same observation in the shape the PR watcher
     /// compares against. Never serialized.
     #[serde(skip)]
@@ -240,6 +252,8 @@ impl LinkStatus {
             unresolved: None,
             unresolved_capped: false,
             state_age_secs: None,
+            watching: None,
+            reason: None,
             watch: None,
         }
     }
@@ -260,6 +274,8 @@ impl LinkStatus {
             unresolved: None,
             unresolved_capped: false,
             state_age_secs: None,
+            watching: None,
+            reason: None,
             watch: None,
         }
     }
@@ -285,6 +301,8 @@ impl LinkStatus {
             unresolved: None,
             unresolved_capped: false,
             state_age_secs: None,
+            watching: None,
+            reason: None,
             watch: None,
         }
     }
@@ -1312,6 +1330,18 @@ pub(crate) fn last_known_state(kind: &str, url: &str) -> Option<(&'static str, u
 pub(crate) fn last_known_status(kind: &str, url: &str) -> Option<(LinkStatus, u64)> {
     let target = target(kind, url)?;
     cache().last_known_full(target.key(), Instant::now())
+}
+
+/// The wire token for a watch that gave up: the cache-only read reports it
+/// next to the (possibly stale) `state` it is refusing to present as live.
+pub(crate) const WATCHING_STOPPED: &str = "stopped";
+
+/// Why this link's WATCHER stopped polling it, in words; `None` while it is
+/// still watched (or was never watched). A pure memory read, exactly like
+/// [`last_known_status`] — no `gh`.
+pub(crate) fn watch_stopped(kind: &str, url: &str) -> Option<&'static str> {
+    let target = target(kind, url)?;
+    crate::ref_watch::stopped_reason(target.key())
 }
 
 /// Claim the add-time baseline of one link in one session WITHOUT waiting for

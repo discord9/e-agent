@@ -302,10 +302,46 @@ pub(crate) fn unreadable(key: &str) -> Option<&'static str> {
         .map(Unwhole::detail)
 }
 
+/// WHY a link's watch stopped, in words, or `None` when it is not stopped.
+///
+/// [`unreadable`] answers the chip's default (gh-backed) read with ONE whole
+/// detail line. The cache-only read has to carry the same fact in its own
+/// fields instead — it answers from the observation cache, whose `state` may
+/// still be an old `ready`, so a reader that only got the state would paint a
+/// colour for a link nobody is polling any more.
+pub(crate) fn stopped_reason(key: &str) -> Option<&'static str> {
+    locks()
+        .get(key)
+        .and_then(|stop| stop.reason)
+        .map(Unwhole::reason)
+}
+
 /// Forget a stop: the link was unlinked and re-added (a new lifetime starts
 /// with its own count), or a retry was consumed.
 fn forget_stop(key: &str) {
     locks().remove(key);
+}
+
+/// Test seam: mark one link stopped as if its watch gave up, and clear it
+/// again. The stop table is process-global and keyed by the link's URL, so a
+/// test that uses this must seed its own URL.
+#[cfg(test)]
+pub(crate) fn stop_for_test(kind: &str, url: &str, capped: bool) {
+    if let Some(target) = crate::link_status::target(kind, url) {
+        let reason = if capped {
+            Unwhole::Cap
+        } else {
+            Unwhole::Malformed
+        };
+        stop(target.key(), reason);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn clear_stop_for_test(kind: &str, url: &str) {
+    if let Some(target) = crate::link_status::target(kind, url) {
+        forget_stop(target.key());
+    }
 }
 
 /// The terminal states the watcher stops on.

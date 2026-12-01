@@ -2649,7 +2649,8 @@ struct SessionLinkStatusView {
 ///    [`crate::link_status::last_known_status`] the session list paints, age
 ///    included) and nothing else: no `gh`, ever. `state_age_secs` says how old
 ///    the observation is, so the frontend can print the age instead of
-///    presenting a stale colour as a live one.
+///    presenting a stale colour as a live one; `watching`/`reason` carry the
+///    watcher's stop state, which outranks that stale state.
 ///
 /// A link GitHub cannot be asked about (another forge, a plain link, a fetch
 /// that failed) stays listed: a PR/issue reports `unknown`, and a plain link
@@ -2721,11 +2722,31 @@ async fn session_link_statuses(
             // observation for stays ABSENT (no state, no age) — the sidebar
             // paints its empty ring for it, and a made-up `0` here would
             // claim an observation nobody made. A plain link never has one.
-            if let Some((mut status, age)) =
-                crate::link_status::last_known_status(&link.kind, &link.url)
-            {
-                status.state_age_secs = Some(age);
-                statuses.insert(link.url.clone(), status);
+            //
+            // The watcher's stop state rides along, in its own fields: the
+            // cached `state` of a stopped link may be an old `ready`, and this
+            // is the ONLY read the chip gets every 2 seconds, so a stop that
+            // lived only in the default (gh-backed) answer would be erased by
+            // the next tick.
+            let stopped = crate::link_status::watch_stopped(&link.kind, &link.url);
+            match crate::link_status::last_known_status(&link.kind, &link.url) {
+                Some((mut status, age)) => {
+                    status.state_age_secs = Some(age);
+                    status.watching = stopped.map(|_| crate::link_status::WATCHING_STOPPED);
+                    status.reason = stopped.map(str::to_owned);
+                    statuses.insert(link.url.clone(), status);
+                }
+                // A stopped link with no observation in this process is still
+                // reported: dropping the entry would let the next whole-table
+                // replacement forget that the watch gave up.
+                None => {
+                    if let Some(reason) = stopped {
+                        let mut status = crate::link_status::LinkStatus::unreadable(reason);
+                        status.watching = Some(crate::link_status::WATCHING_STOPPED);
+                        status.reason = Some(reason.to_owned());
+                        statuses.insert(link.url.clone(), status);
+                    }
+                }
             }
             continue;
         }
@@ -8768,6 +8789,133 @@ model = "deepseek-chat"
         assert_eq!(statuses.len(), 1, "exactly the observed PR: {view}");
     }
 
+    /// The chip's heartbeat REPLACES its whole status table every 2 s, so the
+    /// cache-only answer has to carry the WATCHER's stop state: the cached
+    /// `state` of a stopped link can still be an old `ready`, and a stop that
+    /// lived only in the default (gh-backed) answer would be erased by the
+    /// next tick — the chip would go back to painting a link nobody polls.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn refs_status_cache_only_carries_a_stopped_watch_and_its_reason() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        store
+            .create_meta(
+                state.factory.root(),
+                "watch-stopped",
+                Some("m"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let observed = "https://github.com/watch-stopped-probe/widget/pull/81";
+        let never = "https://github.com/watch-stopped-probe/widget/pull/82";
+        for url in [observed, never] {
+            store
+                .add_ref(state.factory.root(), "watch-stopped", "pr", url)
+                .await
+                .unwrap();
+        }
+        // The stop table is process-global: clear it even when an assertion
+        // fails, so a sibling test never sees this fixture's stop.
+        struct ClearStops([&'static str; 2]);
+        impl Drop for ClearStops {
+            fn drop(&mut self) {
+                for url in self.0 {
+                    crate::ref_watch::clear_stop_for_test("pr", url);
+                }
+            }
+        }
+        let _clear = ClearStops([observed, never]);
+        // A fresh READY: exactly the colour the chip would keep painting.
+        crate::link_status::seed_for_test("pr", observed, cached_ready_status());
+        // The watcher gave up on both links: one has an observation, one never
+        // got one.
+        crate::ref_watch::stop_for_test("pr", observed, true);
+        crate::ref_watch::stop_for_test("pr", never, false);
+
+        let app = router(state);
+        let call = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .header(header::AUTHORIZATION, "Bearer sekrit")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+
+        let _no_gh = crate::link_status::NoGhGuard::arm();
+        let view = call("/api/sessions/watch-stopped/refs/status?cache_only=1").await;
+        let row = &view["statuses"][observed];
+        assert_eq!(
+            row["state"],
+            crate::link_status::READY,
+            "the cached colour is still reported beside it: {row}"
+        );
+        assert_eq!(
+            row["watching"],
+            crate::link_status::WATCHING_STOPPED,
+            "the stop state rides along, so the heartbeat cannot erase it: {row}"
+        );
+        assert_eq!(row["reason"], "列表超过可读取上限", "{row}");
+        // Same fact as the chip's default read, which words it as ONE line.
+        let key = crate::link_status::target("pr", observed)
+            .expect("a GitHub target")
+            .key()
+            .to_owned();
+        let default_line = crate::ref_watch::unreadable(&key).expect("the watch is stopped");
+        assert!(
+            default_line.contains(row["reason"].as_str().unwrap_or_default()),
+            "both reads name the same reason: {default_line} vs {row}"
+        );
+
+        // A stopped link this process never observed is still reported: an
+        // absent entry would let the next whole-table replacement forget it.
+        let cold = &view["statuses"][never];
+        assert_eq!(cold["watching"], "stopped", "{view}");
+        assert_eq!(cold["reason"], "返回的记录无法解析", "{view}");
+        assert!(
+            cold.get("state_age_secs").is_none(),
+            "no observation, no age: {cold}"
+        );
+
+        // A cleared stop (the one retry the per-link button asks for) is not
+        // claimed any more, and the never-observed link is absent again.
+        for url in [observed, never] {
+            crate::ref_watch::clear_stop_for_test("pr", url);
+        }
+        let after = call("/api/sessions/watch-stopped/refs/status?cache_only=1").await;
+        assert!(
+            after["statuses"][observed].get("watching").is_none(),
+            "a retried watch stops claiming it is stopped: {after}"
+        );
+        assert!(
+            after["statuses"]
+                .as_object()
+                .is_some_and(|rows| { !rows.contains_key(never) }),
+            "and a link with no observation and no stop stays absent: {after}"
+        );
+    }
+
     /// A session whose links CAN be added and whose numbers CAN be resolved:
     /// a git root whose `origin` is a GitHub remote, a SQLite app state, and
     /// one LIVE session bound to a SQLite store (the handler writes through
@@ -10734,6 +10882,8 @@ model = "deepseek-chat"
             unresolved: None,
             unresolved_capped: false,
             state_age_secs: None,
+            watching: None,
+            reason: None,
             watch: None,
         }
     }

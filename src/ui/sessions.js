@@ -1066,7 +1066,7 @@ async function fetchChatRefs(id) {
   const wsId = state.workspace.id;
   const epoch = sessionOpenEpoch;
   state.sessionRefs = {
-    id, supported: null, refs: [], statuses: {}, editorOpen: false,
+    id, wsId, supported: null, refs: [], statuses: {}, editorOpen: false,
     draft: "", error: "", busy: false, retrying: "", refreshing: false, checking: false,
   };
   renderChatRefs();
@@ -1079,6 +1079,9 @@ async function fetchChatRefs(id) {
     const refs = Array.isArray(data.refs) ? data.refs : [];
     state.sessionRefs = {
       id,
+      // 这份状态属于**哪个 workspace 的哪个会话**：心跳据它自己判断，不靠
+      // 「现在打开的是谁」这种全局量去猜（切 workspace 后两者会不一致）。
+      wsId,
       supported: data.supported !== false,
       refs,
       // 第一帧就有圆点：先用记忆里这些 URL 的上一次观测填上，不等 /refs/status。
@@ -1090,7 +1093,7 @@ async function fetchChatRefs(id) {
     if (state.sessionId !== id || state.workspace.id !== wsId || epoch !== sessionOpenEpoch) return;
     // 读取失败不冒充「无链接」：隐藏编辑区，会话其余功能不受影响。
     state.sessionRefs = {
-      id, supported: null, refs: [], statuses: {}, editorOpen: false,
+      id, wsId, supported: null, refs: [], statuses: {}, editorOpen: false,
       draft: "", error: "", busy: false, retrying: "", refreshing: false, checking: false,
     };
   }
@@ -1122,6 +1125,14 @@ function chatRefStatusQuery(opts) {
 function refreshChatRefStatusesFromCache() {
   const st = state.sessionRefs;
   if (!st || typeof st.id !== "string" || st.supported !== true) return;
+  // 发请求**之前**核对身份：这份 sessionRefs 必须是「现在打开的这个会话」
+  // 且仍属于「它自己那个 workspace」。切 workspace 后残留的 st（旧服务器的
+  // 会话 id）一旦发到新服务器，问的就是一个别人的会话。
+  if (st.id !== state.sessionId || st.wsId !== state.workspace.id) return;
+  // 没有 PR/issue 的会话没有任何状态可读（普通链接没有状态，服务端也不会给
+  // 它条目）：这一拍不发请求。refs 还没加载完（空数组）同样等下一拍。
+  const statusy = (st.refs || []).some((ref) => ref && (ref.kind === "pr" || ref.kind === "issue"));
+  if (!statusy) return;
   if (st.syncing) return;
   void fetchChatRefStatuses(st.id, { cacheOnly: true });
 }
@@ -1131,6 +1142,9 @@ async function fetchChatRefStatuses(id, opts) {
   if (!st || st.id !== id || st.supported !== true) return;
   const wsId = state.workspace.id;
   const cacheOnly = !!(opts && opts.cacheOnly);
+  // The same identity check at the one place a request actually leaves: a
+  // cache-only read must never name a session of another workspace.
+  if (cacheOnly && (st.id !== state.sessionId || st.wsId !== wsId)) return;
   if (cacheOnly) st.syncing = true;
   try {
     const res = await api(
@@ -1190,7 +1204,7 @@ function applyChatRefStatus(st, url) {
   if (!chip) return;
   const ref = (st.refs || []).find((candidate) => candidate.url === url);
   if (!ref) return;
-  const status = st.statuses && st.statuses[url];
+  const status = chatRefVisibleStatus(st.statuses && st.statuses[url]);
   let dot = chip.querySelector(".chat-ref-dot");
   if (status && status.state) {
     if (!dot) {
@@ -1206,7 +1220,7 @@ function applyChatRefStatus(st, url) {
   chip.title = chatRefChipTitle(status);
   const popover = chip.querySelector(".chat-ref-popover");
   if (popover) {
-    appendChatRefPopoverContent(popover, ref, status, st);
+    syncChatRefPopoverContent(popover, ref, status, st);
     // 内容变了高度也会变：开着的 popover 重新按锚定位置量一次。
     if (activeChatRefPopover && activeChatRefPopover.root === popover) {
       positionChatRefFloat(chip, popover);
@@ -1487,18 +1501,6 @@ function bindChatRefWindowListeners() {
   }
 }
 
-/* 浮层里的链接行：标题和标签**本身就是**链接（同一个 href，新标签页打开）。
-   原来那行独立的 `打开 #21` 删掉了 —— 它和标题说的是同一件事，只是少了标题；
-   有了可点的标题，那一行就是重复。属性集中在 chatRefAnchor 一处，免得浮层里
-   每个 `<a>` 各自记得 target/rel。 */
-function chatRefAnchor(cls, text, href) {
-  const anchor = el("a", cls, text);
-  anchor.setAttribute("href", href);
-  anchor.setAttribute("target", "_blank");
-  anchor.setAttribute("rel", "noopener noreferrer");
-  return anchor;
-}
-
 /* `gh pr view` 的计数：千位分隔（`1,234`）。不缩写、不带单位，数字说什么就是
    什么 —— `1.2k` 让「多少个文件」变成猜。 */
 function chatRefCount(n) {
@@ -1508,13 +1510,15 @@ function chatRefCount(n) {
 /* PR 的 diff 统计行：`+1,234 / −567 · 12 个文件`。新增绿、删除红（都是已有的
    状态文字色），文件数跟着这一行的 muted 色。三段各自独立：服务端没读到就没有
    这个字段，缺的那段不画（绝不印 `+0 / −0`，那会把「没读到」说成「没改动」）；
-   三段都缺就整行不出现。 */
-function appendChatRefDiffRow(popover, status) {
+   三段都缺就整行不出现（调用方只在真的有数字时才建这一行）。
+   这一行里没有可聚焦的东西，所以整行重填文字是安全的；可聚焦的行（链接、重试
+   按钮）走下面的就地同步，节点本身不动。 */
+function fillChatRefDiffRow(row, status) {
   const count = (name) => (status && typeof status[name] === "number" ? status[name] : null);
   const additions = count("additions");
   const deletions = count("deletions");
   const files = count("changed_files");
-  const row = el("span", "chat-ref-popover-state chat-ref-popover-diff");
+  row.textContent = "";
   if (additions !== null && deletions !== null) {
     row.append(el("span", "chat-ref-popover-add", "+" + chatRefCount(additions)));
     row.append(" / ");
@@ -1524,33 +1528,105 @@ function appendChatRefDiffRow(popover, status) {
     if (row.textContent) row.append(" · ");
     row.append(chatRefCount(files) + " 个文件");
   }
-  if (row.textContent) popover.append(row);
 }
 
-function appendChatRefPopoverContent(popover, ref, status, st) {
-  popover.textContent = "";
+/* 浮层的一行：身份写在节点上（`__refRow`）。已有的行**原样复用**，只改文本与
+   属性；只有这一行第一次出现时才建节点。 */
+function chatRefPopoverRow(popover, kind) {
+  for (const node of popover.children) if (node.__refRow === kind) return node;
+  const classes = {
+    label: "chat-ref-popover-label",
+    title: "chat-ref-popover-title",
+    diff: "chat-ref-popover-state chat-ref-popover-diff",
+    action: "chat-ref-popover-links",
+  };
+  const tag = (kind === "label" || kind === "title") ? "a" : "span";
+  const node = el(tag, classes[kind] || "chat-ref-popover-state");
+  node.__refRow = kind;
+  return node;
+}
+
+/* 一行按规范顺序就位：位置本来就对就不动它（移动 DOM 节点会让里面的焦点元素
+   失焦，而心跳每 2 秒就会跑一次这一套）。 */
+function placeChatRefPopoverRow(popover, node, prev) {
+  const next = prev ? prev.nextSibling : popover.firstChild;
+  if (node !== next) popover.insertBefore(node, next);
+  return node;
+}
+
+/* 浮层里的链接行：标题和标签**本身就是**链接（同一个 href，新标签页打开）。
+   属性集中在 chatRefAnchorTo 一处，免得浮层里每个 `<a>` 各自记得 target/rel；
+   文本与 href 就地改写，`<a>` 节点本身保留（键盘焦点、选中都不丢）。 */
+function chatRefAnchorTo(anchor, text, href) {
+  anchor.textContent = text;
+  anchor.setAttribute("href", href);
+  anchor.setAttribute("target", "_blank");
+  anchor.setAttribute("rel", "noopener noreferrer");
+  return anchor;
+}
+
+/* 手动查询的一行：一个按钮，点它走原查询路径（`refresh=1`）。按钮只建一次，
+   之后只改文字/禁用态——每拍重建会把它从键盘焦点里踢出去。 */
+function fillChatRefActionRow(row, url, label, retrying) {
+  let action = row.__refAction;
+  if (!action) {
+    action = el("button", "chat-ref-popover-action");
+    action.type = "button";
+    action.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      refreshChatRefStatus({ url: row.__refUrl });
+    });
+    row.__refAction = action;
+    row.append(action);
+  }
+  row.__refUrl = url;
+  action.textContent = retrying ? "查询中…" : label;
+  action.disabled = retrying;
+}
+
+/* 浮层内容就地同步（心跳的落点）。每一行有稳定的身份：
+   label / title / state / stopped / diff / failing / unresolved / action。
+   行还在就只改文字与属性，行集合真变了才增删节点——整块 `textContent = ""`
+   重建会连正在聚焦的链接与按钮一起换掉，键盘用户每拍被踢回 body 一次。 */
+function syncChatRefPopoverContent(popover, ref, status, st) {
   const known = !!(status && status.state && status.state !== "unknown");
+  const stopped = !!(status && status.watching === "stopped");
+  const wanted = [];
+  const row = (kind, update) => {
+    const node = chatRefPopoverRow(popover, kind);
+    update(node);
+    wanted.push(node);
+  };
   // 身份行永远在，而且它就是链接：普通链接（没有状态、没有标题）的浮层只有这
   // 一行，点它就走 —— 不再另起一行 `打开链接`。
-  popover.append(chatRefAnchor("chat-ref-popover-label", ref.label || ref.url, ref.url));
+  row("label", (node) => chatRefAnchorTo(node, ref.label || ref.url, ref.url));
   if (status && status.title) {
-    popover.append(chatRefAnchor("chat-ref-popover-title", status.title, ref.url));
+    row("title", (node) => chatRefAnchorTo(node, status.title, ref.url));
   }
-  if (known) {
+  // 监视已停止：停止原因优先于缓存里的旧 state（它可能还是一个 READY）。
+  // 默认（gh）路径对同一链接给的就是 unreadable：原因就是唯一那一行。
+  if (stopped) {
+    const reason = status.reason || status.state_line || "无法完整读取";
+    row("stopped", (node) => { node.textContent = "已停止监视：" + reason; });
+  } else if (known) {
     const line = status.state_line || status.detail || "";
-    if (line) popover.append(el("span", "chat-ref-popover-state", line));
+    if (line) row("state", (node) => { node.textContent = line; });
     // 一次看到的 PR 多大：状态行只说「怎么样了」，这一行说「改了多少」。
-    appendChatRefDiffRow(popover, status);
+    if (["additions", "deletions", "changed_files"]
+      .some((name) => typeof status[name] === "number")) {
+      row("diff", (node) => fillChatRefDiffRow(node, status));
+    }
     // 状态行只印计数；popover 这一行给出失败检查的名字（服务端没读到就没有
     // 这个字段，这里也就没有这一行）。
     const failing = Array.isArray(status.failing) ? status.failing : [];
     if (failing.length) {
-      popover.append(el("span", "chat-ref-popover-state", "检查失败 " + failing.join(", ")));
+      row("failing", (node) => { node.textContent = "检查失败 " + failing.join(", "); });
     }
     // 未解决评论：读到且 > 0 才印；读不到就不出现，不写 `0`。
     const unresolved = chatRefUnresolvedText(status);
     if (unresolved) {
-      popover.append(el("span", "chat-ref-popover-state", "未解决评论 " + unresolved));
+      row("unresolved", (node) => { node.textContent = "未解决评论 " + unresolved; });
     }
   }
   // Manual observation is offered only for a PR/issue link: a plain link has
@@ -1559,20 +1635,16 @@ function appendChatRefPopoverContent(popover, ref, status, st) {
   if (ref.kind === "pr" || ref.kind === "issue") {
     const label = known ? "" : (status && status.state === "unknown" ? "重试" : "查询状态");
     if (label) {
-      const links = el("span", "chat-ref-popover-links");
-      const retrying = !!(st && st.retrying === ref.url);
-      const action = el("button", "chat-ref-popover-action", retrying ? "查询中…" : label);
-      action.type = "button";
-      action.disabled = retrying;
-      action.addEventListener("click", (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        refreshChatRefStatus(ref);
-      });
-      links.append(action);
-      popover.append(links);
+      row("action", (node) => fillChatRefActionRow(
+        node, ref.url, label, !!(st && st.retrying === ref.url)));
     }
   }
+  // 不再需要的行删掉（只有这一种情况会动到 DOM 结构）。
+  const keep = new Set(wanted);
+  for (const node of [...popover.children]) if (!keep.has(node)) node.remove();
+  // 保留的行按规范顺序就位。
+  let prev = null;
+  for (const node of wanted) prev = placeChatRefPopoverRow(popover, node, prev);
 }
 
 /* 触屏没有 hover：手机上点 chip 的**任何位置**（数字徽章、标签、边框内空白）
@@ -1665,11 +1737,41 @@ function refAgeText(age) {
   return (age > 300 ? "上次观测 · " : "") + Math.floor(age / 60) + " 分钟前";
 }
 
+/* 渲染用的状态：**监视已停止**优先于缓存里的旧 state。
+   服务端把两者一起送来（缓存答案 `state` + `watching: "stopped"` + `reason`），
+   因为缓存里那个 state 可能是停止之前最后一次读到的 READY —— 一次整表替换就
+   会把「已停止监视」冲掉，胶囊回去画一个谁也不再刷新的绿色。默认（gh）路径对
+   同一链接给的是 unreadable：`unknown` + 原因那一行。这里把缓存答案投影成同一
+   个形状，两条路径画同一件事。
+   只投影给胶囊：`st.statuses` 保持服务端的原样，侧边栏那一行仍按它的 `state`
+   画最后一次观测的颜色与年龄（它本来就只是「最后一次看到」）。 */
+function chatRefVisibleStatus(status) {
+  if (!status || status.watching !== "stopped") return status;
+  const reason = String(status.reason || status.state_line || status.detail || "无法完整读取");
+  return Object.assign({}, status, {
+    state: "unknown",
+    detail: reason,
+    state_line: reason,
+    // 停止之后那次观测的数字不再代表「现在」：默认路径对停止的链接也不给这些
+    // 字段，于是两条路径连徽章和 diff 行都画得一样。
+    failing: [],
+    unresolved: undefined,
+    unresolved_capped: false,
+    additions: undefined,
+    deletions: undefined,
+    changed_files: undefined,
+  });
+}
+
 /* 胶囊的 hover 文案：状态词 + 未解决评论 + 观测年龄（`state_age_secs` 由服务端
    的同一次缓存答案给出，和侧边栏那一行是同一个数字）。没有状态就没有文案：
-   「从未观测过」不是一种可以说出口的状态。 */
+   「从未观测过」不是一种可以说出口的状态。监视已停止的链接只说原因：点已经
+   灰了，再叠一个状态词只会说两件事。 */
 function chatRefChipTitle(status) {
   if (!status || !status.state) return "";
+  if (status.watching === "stopped") {
+    return "已停止监视：" + String(status.reason || status.state_line || "无法完整读取");
+  }
   const parts = [];
   const word = String(status.state_line || status.detail || "").split(" · ")[0].trim();
   if (word) parts.push(word);
@@ -1700,7 +1802,7 @@ function syncChatRefBadge(chip, status) {
 }
 
 function buildChatRefChip(ref, st) {
-  const status = st.statuses && st.statuses[ref.url];
+  const status = chatRefVisibleStatus(st.statuses && st.statuses[ref.url]);
   const kindClass = ref.kind === "issue" ? "issue" : (ref.kind === "link" ? "link" : "pr");
   const chip = el("span", "chat-ref-chip " + kindClass);
   chip.setAttribute("data-ref-url", ref.url);
@@ -1724,7 +1826,7 @@ function buildChatRefChip(ref, st) {
   link.setAttribute("aria-label", "打开 " + (ref.label || ref.url));
   chip.append(link);
   const popover = makeChatRefPopover(chip, ref);
-  appendChatRefPopoverContent(popover, ref, status, st);
+  syncChatRefPopoverContent(popover, ref, status, st);
   chip.append(popover);
   // 触屏：点 chip 的任何位置都只开详情浮层（不再直接导航）。`×` 自己
   // stopPropagation，仍是显式的「移除」。
