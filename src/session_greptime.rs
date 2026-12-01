@@ -15,10 +15,10 @@ use crate::output_receipt::{
     ReceiptError, ReceiptErrorKind, VerifiedRef, field_bytes, validate_location_for_store,
 };
 use crate::session_store::{
-    EntryLocation, HistoryEntry, HistoryQuery, LocatedKey, SessionMeta, UsageRow, datetime_to_us,
-    dedup_finished_rows, dedup_raw_entries, dedup_raw_located, entry_kind, entry_payload_hash,
-    format_conflict_error, is_error, next_event_time_us, process_identity, us_to_datetime,
-    workspace_id_fingerprint,
+    EntryLocation, HISTORY_SCAN_MAX_ROWS, HistoryEntry, HistoryQuery, HistoryWindowExhausted,
+    LocatedKey, SessionMeta, UsageRow, datetime_to_us, dedup_finished_rows, dedup_raw_entries,
+    dedup_raw_located, entry_kind, entry_payload_hash, format_conflict_error, is_error,
+    next_event_time_us, process_identity, us_to_datetime, workspace_id_fingerprint,
 };
 // Public path preserved for `src/bin/import_jsonl.rs` (was a `pub fn`
 // defined here before the shared-helper extraction).
@@ -790,12 +790,16 @@ impl GreptimeSession {
 
     /// Direct physical-record history search (older matching versions stay
     /// searchable). SQL narrows candidates to the JSON-escaped longest
-    /// non-empty needle line, or to any payload containing a literal `\u` or
-    /// `\/` — the alternate valid JSON encodings an external writer can use.
-    /// Rust then keeps only [`crate::tools::history::searchable_content`]
-    /// matches. Bounded candidate pages continue until `limit` matches:
-    /// session scope by `(event_time, seq)` keyset, session-less `offset`
-    /// counting exact matches, never candidates. Malformed payloads stay
+    /// non-empty needle line and — only when the needle's OWN characters can
+    /// actually be written that way — the alternate `\uXXXX` / `\/` encodings
+    /// an external writer may produce. Rust then keeps only
+    /// [`crate::tools::history::searchable_content`] matches.
+    ///
+    /// Paging is keyset-only on `(event_time, workspace_id, session_id, seq)`,
+    /// in both session and session-less scope: a continuation never re-walks
+    /// the rows it already returned (no `OFFSET`). One scan is bounded by
+    /// [`HISTORY_SCAN_MAX_ROWS`]; hitting that bound is
+    /// [`HistoryWindowExhausted`], never a short page. Malformed payloads stay
     /// unsearchable; the exact-seq read path keeps its decode error.
     pub async fn query_history(&self, query: &HistoryQuery) -> Result<Vec<HistoryEntry>> {
         let workspace = query.workspace_id.as_deref();
@@ -812,10 +816,8 @@ impl GreptimeSession {
         // One fixed candidate: the JSON-escaped longest non-empty needle line
         // occurs in every canonically written exact match's raw payload, even
         // when a real newline joins two fields (each side keeps its own line).
-        // The escaped needle misses rows whose writer chose `\uXXXX` or an
-        // escaped `\/`, so those fixed patterns widen the candidate set; the
-        // extra rows are false positives Rust removes. An all-newline needle
-        // has no line, stays a full scan, and Rust decides exactly.
+        // An all-newline needle has no line, stays a full scan, and Rust
+        // decides exactly.
         let candidate = needle.map(|needle| {
             let longest = needle
                 .split('\n')
@@ -825,86 +827,84 @@ impl GreptimeSession {
             let escaped = serde_json::to_string(longest).expect("a string always serializes");
             escaped[1..escaped.len() - 1].to_owned()
         });
-        // Search candidates stay bounded (Rust filters them); a plain list
-        // keeps its single fetch.
+        // The escapes below are only reachable for needles that can actually
+        // BE written that way, so a plain ASCII needle keeps the single exact
+        // `strpos` predicate instead of `strpos(payload,'\u') > 0`, which
+        // matches nearly every row and turns each page back into a full scan.
+        let widens_unicode = candidate
+            .as_deref()
+            .is_some_and(|escaped| !escaped.chars().all(|c| c.is_ascii_graphic() || c == ' '));
+        let widens_solidus = candidate
+            .as_deref()
+            .is_some_and(|escaped| escaped.contains('/'));
+        // Candidate pages stay bounded (Rust filters them); a plain list keeps
+        // its single fetch because every row is a result.
         let page = if needle.is_some() {
             Self::HISTORY_CANDIDATE_PAGE
         } else {
             limit.max(1)
         };
-        // Session-less paging: a list keeps `offset` as SQL OFFSET (every row
-        // is a result); a search walks candidates from the start and drops the
-        // first `skip` EXACT matches, because the caller counts results.
-        let offset = if session.is_none() && needle.is_none() {
-            query.offset.unwrap_or(0).max(0)
-        } else {
-            0
-        };
-        let skip = if session.is_none() && needle.is_some() {
-            query.offset.unwrap_or(0).max(0)
-        } else {
-            0
-        };
-        // The needle placeholder is `$3` in the session branch, `$2` without.
-        let needle_at = if session.is_some() {
-            "$3::string"
-        } else {
-            "$2::string"
-        };
-        let predicate = if candidate.is_some() {
-            format!(
-                " AND (strpos(payload,{needle_at})>0 OR strpos(payload,chr(92)||'u')>0 OR strpos(payload,chr(92)||'/')>0)"
-            )
-        } else {
-            String::new()
-        };
-        let sql = if session.is_some() {
-            format!(
-                r#"SELECT workspace_id,session_id,seq,event_time,payload FROM session_entries
-WHERE workspace_id=$1::string AND session_id=$2::string AND ($3::string IS NULL OR $3::string IS NOT NULL){predicate}
-AND ($4::timestamp(9) IS NULL OR event_time<$4::timestamp(9) OR (event_time=$4::timestamp(9) AND seq<$5::bigint))
-ORDER BY event_time DESC,seq DESC LIMIT $6::bigint"#
-            )
-        } else {
-            format!(
-                r#"SELECT workspace_id,session_id,seq,event_time,payload FROM session_entries
-WHERE ($1::string IS NULL OR workspace_id=$1::string) AND ($2::string IS NULL OR $2::string IS NOT NULL){predicate}
-ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
-            )
-        };
-        let mut out = Vec::new();
-        let mut consumed = offset;
-        let mut dropped = 0i64;
-        let mut after_time = query.after_event_time;
-        let mut after_seq = query.after.as_ref().map(|entry| entry.2);
-        loop {
-            let rows = if let Some(session) = session {
-                let workspace = workspace.expect("session has workspace");
-                let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[
-                    &workspace,
-                    &session,
-                    &candidate.as_deref(),
-                    &after_time,
-                    &after_seq,
-                    &page,
-                ];
-                self.client.query(&sql, params).await
-            } else {
-                let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] =
-                    &[&workspace, &candidate.as_deref(), &page, &consumed];
-                self.client.query(&sql, params).await
+        let mut predicate = String::new();
+        if candidate.is_some() {
+            predicate.push_str(" AND (strpos(payload,$3::string)>0");
+            if widens_unicode {
+                predicate.push_str(" OR strpos(payload,chr(92)||'u')>0");
             }
-            .context("cannot query session history")?;
-            let fetched = rows.len() as i64;
-            if session.is_some()
-                && let Some(last) = rows.last()
-            {
-                // Continue strictly after the last candidate row, so a page
-                // that filtering made short still reaches the next one.
+            if widens_solidus {
+                predicate.push_str(" OR strpos(payload,chr(92)||'/')>0");
+            }
+            predicate.push(')');
+        } else {
+            // Keeps `$3` typed for the driver when no needle is bound.
+            predicate.push_str(" AND ($3::string IS NULL OR $3::string IS NOT NULL)");
+        }
+        // One keyset SQL for both scopes: the `(event_time, workspace_id,
+        // session_id, seq)` total order is strict, so a page that filtering
+        // made short still continues exactly where the last row ended, and a
+        // fixed `(workspace, session)` scope simply narrows the tie-breaks.
+        let sql = format!(
+            r#"SELECT workspace_id,session_id,seq,event_time,payload FROM session_entries
+WHERE ($1::string IS NULL OR workspace_id=$1::string) AND ($2::string IS NULL OR session_id=$2::string){predicate}
+AND ($4::timestamp(9) IS NULL
+ OR event_time<$4::timestamp(9)
+ OR (event_time=$4::timestamp(9) AND (workspace_id<$5::string
+ OR (workspace_id=$5::string AND (session_id<$6::string
+ OR (session_id=$6::string AND seq<$7::bigint))))))
+ORDER BY event_time DESC,workspace_id DESC,session_id DESC,seq DESC LIMIT $8::bigint"#
+        );
+        let mut out = Vec::new();
+        let mut after_time = query.after_event_time;
+        let mut after_workspace = query.after.as_ref().map(|entry| entry.0.clone());
+        let mut after_session = query.after.as_ref().map(|entry| entry.1.clone());
+        let mut after_seq = query.after.as_ref().map(|entry| entry.2);
+        let mut scanned = 0usize;
+        loop {
+            let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[
+                &workspace,
+                &session,
+                &candidate.as_deref(),
+                &after_time,
+                &after_workspace.as_deref(),
+                &after_session.as_deref(),
+                &after_seq,
+                &page,
+            ];
+            let rows = self
+                .client
+                .query(&sql, params)
+                .await
+                .context("cannot query session history")?;
+            let fetched = rows.len();
+            scanned += fetched;
+            if let Some(last) = rows.last() {
+                // Continue strictly after the last CANDIDATE row (not the last
+                // match): a page that filtering made short must still reach
+                // the rows after it.
                 after_time = Some(last.get("event_time"));
+                after_workspace = Some(last.get("workspace_id"));
+                after_session = Some(last.get("session_id"));
                 after_seq = Some(last.get("seq"));
             }
-            consumed += fetched;
             for row in rows {
                 if out.len() as i64 >= limit {
                     break;
@@ -915,14 +915,13 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
                         continue;
                     }
                 }
-                if dropped < skip {
-                    dropped += 1;
-                    continue;
-                }
                 out.push(decode_history_row(&row)?);
             }
-            if fetched < page || out.len() as i64 >= limit {
+            if fetched < page as usize || out.len() as i64 >= limit {
                 break;
+            }
+            if scanned >= HISTORY_SCAN_MAX_ROWS {
+                return Err(anyhow::Error::new(HistoryWindowExhausted { scanned }));
             }
         }
         Ok(out)
@@ -5504,7 +5503,6 @@ mod tests {
                 query: Some(needle.into()),
                 after: None,
                 after_event_time: None,
-                offset: None,
                 exact_seq: None,
                 limit: 5,
             })
@@ -5518,7 +5516,6 @@ mod tests {
                 query: Some(needle.into()),
                 after: None,
                 after_event_time: None,
-                offset: None,
                 exact_seq: None,
                 limit: 1,
             })
@@ -5531,7 +5528,6 @@ mod tests {
                 query: Some(needle.into()),
                 after: Some((wid.clone(), sid.clone(), first[0].seq)),
                 after_event_time: first[0].event_time,
-                offset: None,
                 exact_seq: None,
                 limit: 1,
             })
@@ -5550,7 +5546,6 @@ mod tests {
                 query: Some(needle.into()),
                 after: None,
                 after_event_time: None,
-                offset: Some(0),
                 exact_seq: None,
                 limit: 1,
             })
@@ -5561,9 +5556,12 @@ mod tests {
                 workspace_id: None,
                 session_id: None,
                 query: Some(needle.into()),
-                after: None,
-                after_event_time: None,
-                offset: Some(1),
+                after: Some((
+                    cross_first[0].workspace_id.clone(),
+                    cross_first[0].session_id.clone(),
+                    cross_first[0].seq,
+                )),
+                after_event_time: cross_first[0].event_time,
                 exact_seq: None,
                 limit: 1,
             })
@@ -5649,7 +5647,6 @@ mod tests {
                 query: Some("toolneedle".into()),
                 after: None,
                 after_event_time: None,
-                offset: None,
                 exact_seq: None,
                 limit: 4,
             })
@@ -5669,7 +5666,6 @@ mod tests {
                 query: Some(r#""path":"/tmp/x""#.into()),
                 after: None,
                 after_event_time: None,
-                offset: None,
                 exact_seq: None,
                 limit: 4,
             })
@@ -5720,7 +5716,6 @@ mod tests {
                 query: Some("idonlymarker".into()),
                 after: None,
                 after_event_time: None,
-                offset: None,
                 exact_seq: None,
                 limit: 4,
             })
@@ -5737,7 +5732,6 @@ mod tests {
                 query: Some("tool_calls".into()),
                 after: None,
                 after_event_time: None,
-                offset: None,
                 exact_seq: None,
                 limit: 4,
             })
@@ -5757,7 +5751,6 @@ mod tests {
                 query: Some("content".into()),
                 after: None,
                 after_event_time: None,
-                offset: None,
                 exact_seq: None,
                 limit: 4,
             })
@@ -5815,7 +5808,6 @@ mod tests {
                     query: Some(needle.into()),
                     after: None,
                     after_event_time: None,
-                    offset: None,
                     exact_seq: None,
                     limit: 4,
                 })
@@ -5834,7 +5826,6 @@ mod tests {
                 query: Some("contentonlymarker".into()),
                 after: None,
                 after_event_time: None,
-                offset: None,
                 exact_seq: None,
                 limit: 4,
             })
@@ -5855,7 +5846,6 @@ mod tests {
                 query: Some("reasononly".into()),
                 after: None,
                 after_event_time: None,
-                offset: None,
                 exact_seq: None,
                 limit: 4,
             })
@@ -5874,7 +5864,6 @@ mod tests {
                 query: Some(r#""quoted reasoning""#.into()),
                 after: None,
                 after_event_time: None,
-                offset: None,
                 exact_seq: None,
                 limit: 4,
             })
@@ -5892,7 +5881,6 @@ mod tests {
                 query: None,
                 after: None,
                 after_event_time: None,
-                offset: None,
                 exact_seq: Some(9),
                 limit: 1,
             })
@@ -5946,7 +5934,6 @@ mod tests {
                     query: Some(query.to_owned()),
                     after: None,
                     after_event_time: None,
-                    offset: None,
                     exact_seq: None,
                     limit,
                 })
@@ -5965,7 +5952,8 @@ mod tests {
         // 2  assistant    — marker only in reasoning and in the call id
         // 3  system       — system content is not searchable
         // 4  compaction   — summaries are not searchable
-        // 5  background   — completions are not searchable
+        // 5  background   — completions ARE searchable (the only copy of a
+        //                   subagent's final receipt)
         // 6  user         — real match
         // 7  notice       — real match
         let marker = format!("exact-{}", crate::session::new_id());
@@ -6073,13 +6061,15 @@ mod tests {
 
         assert_eq!(
             search(&session, &wid, &sid, &marker, 10).await,
-            vec![7, 6, 0],
-            "only notice text, user content and the index-9 call argument match"
+            vec![7, 6, 5, 0],
+            "notice text, user content, the background completion's output and the index-9 \
+             call argument match; tool results, reasoning, system text and summaries do not"
         );
         assert_eq!(
             search(&session, &wid, &sid, &name_marker, 10).await,
-            vec![0],
-            "the index-19 call name stays searchable while reasoning and ids do not"
+            vec![5, 0],
+            "the index-19 call name and the completion's output stay searchable while reasoning \
+             and call ids do not"
         );
         assert_eq!(
             search(&session, &wid, &sid, &escaped_needle, 10).await,

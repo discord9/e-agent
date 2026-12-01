@@ -1299,6 +1299,12 @@ pub struct HistoryEntry {
 
 /// One bounded logical-history selection. SQL backends resolve winners and
 /// select keys in the database; JSONL retains its existing file fallback.
+///
+/// Paging is keyset-only: [`Self::after`] is the last returned
+/// `(workspace_id, session_id, seq)` and, for backends whose total order is
+/// event-time based ([`SessionStore::history_query_uses_event_time_keyset`]),
+/// [`Self::after_event_time`] is that same row's `event_time`. There is no
+/// OFFSET field: a skipped page must never be re-walked.
 #[derive(Clone, Debug)]
 pub struct HistoryQuery {
     pub workspace_id: Option<String>,
@@ -1306,10 +1312,42 @@ pub struct HistoryQuery {
     pub query: Option<String>,
     pub after: Option<(String, String, i64)>,
     pub after_event_time: Option<chrono::NaiveDateTime>,
-    pub offset: Option<i64>,
     pub exact_seq: Option<i64>,
     pub limit: usize,
 }
+
+/// Explicit upper bound on the candidate rows ONE bounded history scan may
+/// examine. Reaching it is an error ("search window exhausted"), never an
+/// empty page: the caller must narrow the query instead of believing the
+/// transcript ended.
+pub const HISTORY_SCAN_MAX_ROWS: usize = 4096;
+
+/// Model-facing text for [`HISTORY_SCAN_MAX_ROWS`]. A search that stops at the
+/// window returns this as an explicit error; it is never reported as a normal
+/// (empty or short) page.
+pub const HISTORY_WINDOW_EXHAUSTED: &str = "search window exhausted, narrow the query";
+
+/// The bounded scan hit [`HISTORY_SCAN_MAX_ROWS`] before the requested result
+/// page was filled. Carried as a typed `anyhow` error so the tool layer can
+/// surface it verbatim instead of the generic load failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryWindowExhausted {
+    pub scanned: usize,
+}
+
+impl std::fmt::Display for HistoryWindowExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} (scanned {} candidate rows without filling the page). This is not an empty \
+             result: narrow the scope (session / workspace), add a more specific literal \
+             fragment, or page with the cursor from an earlier result.",
+            HISTORY_WINDOW_EXHAUSTED, self.scanned
+        )
+    }
+}
+
+impl std::error::Error for HistoryWindowExhausted {}
 
 /// Decode only SQL-selected winner ties. Rows must be ordered so physical
 /// ties are adjacent; an unrelated record is deliberately never decoded.
@@ -1433,7 +1471,12 @@ impl SessionStore {
         !matches!(self, SessionStore::Jsonl)
     }
 
-    pub fn history_query_uses_cross_scope_offset(&self) -> bool {
+    /// True when this backend orders logical history by `event_time` and pages
+    /// it with the `(event_time, workspace_id, session_id, seq)` keyset, so a
+    /// continuation cursor must carry `after_event_time`. SQLite orders by
+    /// `(workspace_id, session_id, seq)` and JSONL by session file, so neither
+    /// needs it.
+    pub fn history_query_uses_event_time_keyset(&self) -> bool {
         match self {
             #[cfg(feature = "greptime")]
             SessionStore::Greptime { .. } => true,

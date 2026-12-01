@@ -319,6 +319,14 @@ pages it with `read_output` instead of re-reading the transcript.
 `history` searches and reads past sessions, current session entries, and tool
 calls through the session store, scoped to the workspace.
 
+`list`/`search` return lightweight hits — `workspace_id`, `session_id`, `seq`,
+`kind` and a bounded `snippet` — so a full page reaches the model instead of a
+byte-truncated one; the body comes from `read` (a background completion's
+`output`, a message's text), which names a `read_output ref=` for a body too long
+to inline. A search is bounded by an explicit scan window (4096 candidate rows)
+in addition to the 60-second timeout; an exhausted window or a timeout is an
+explicit error, never an empty page.
+
 ## Web UI / headless server
 
 `e-agent --serve` (alias: `e-agent web`) starts a headless HTTP server that

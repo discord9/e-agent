@@ -8,7 +8,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::agent::{Message, SessionEntry, Tool, ToolOutput, ToolSpec};
-use crate::session_store::{HistoryEntry, HistoryQuery, SessionStore, derive_workspace_id};
+use crate::output_receipt::FieldId;
+use crate::session_store::{
+    HISTORY_SCAN_MAX_ROWS, HistoryEntry, HistoryQuery, HistoryWindowExhausted, SessionStore,
+    derive_workspace_id,
+};
 
 pub const HISTORY_DEFAULT_LIMIT: usize = 20;
 pub const HISTORY_MAX_LIMIT: usize = 100;
@@ -16,6 +20,22 @@ pub const HISTORY_MAX_LIMIT: usize = 100;
 /// minutes. On expiry the caller gets an explicit error, never a partial or
 /// empty result page.
 const HISTORY_SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// One hit's snippet budget in CHARS. A whole page of hits has to survive the
+/// provider's 12 KiB request-side truncation, so a hit carries a bounded
+/// match-centred excerpt plus its provenance — never the full entry (the body
+/// is one `read` away).
+pub const HISTORY_SNIPPET_CHARS: usize = 200;
+/// Floor the page budget shrinks a snippet to before the page itself is cut
+/// short: a hit must always show some of the text it matched.
+const HISTORY_SNIPPET_MIN_CHARS: usize = 96;
+/// Byte budget for one rendered page of hits, comfortably under the 12 KiB
+/// provider copy bound. A longer page ends early and continues on its cursor.
+const HISTORY_HIT_PAGE_BYTES: usize = 9 * 1024;
+/// One `read` body budget in BYTES before it is served as an explicit
+/// `read_output ref=…` hint instead. `read` exists to hand back the body, so
+/// the budget is far more generous than a hit's snippet and stays under the
+/// 12 KiB provider copy bound.
+pub const HISTORY_READ_BYTES: usize = 8 * 1024;
 
 pub struct History;
 
@@ -24,7 +44,7 @@ impl Tool for History {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "history".into(),
-            description: "Read logical transcripts. An omitted `scope` means `session`; omitted `workspace_id`/`session_id` default to the current workspace/session (in session scope, a `workspace_id` other than the current workspace requires `session_id`). list/search/read return provenance, list/search return `next_cursor`, and `global` searches this configured store only. `search` matches `query` literally and case-sensitively over User content, Assistant text and tool calls (tool name plus the unparsed argument JSON), and Notice text; it does not search tool results, reasoning, or other fields. A search is bounded to 60 seconds; a timeout is an explicit error, never an empty or partial result.".into(),
+            description: "Read logical transcripts. An omitted `scope` means `session`; omitted `workspace_id`/`session_id` default to the current workspace/session (in session scope, a `workspace_id` other than the current workspace requires `session_id`). `list`/`search` return lightweight hits — `workspace_id`, `session_id`, `seq`, `kind` and a bounded `snippet` — plus `next_cursor`; the full body is one `read` away, so pass the hit's `workspace_id`, `session_id` and `seq` to `read` (omitted `workspace_id` means the current workspace; a hit from another workspace must name it). `read` returns the entry body (a background completion's `output`, a message's text), and for a body too long to inline it says how to fetch it with `read_output ref=…`. `global` searches this configured store only. `search` matches `query` literally and case-sensitively over User content, Assistant text and tool calls (tool name plus the unparsed argument JSON), Notice text, and background-completion output and label; it does not search tool results, reasoning, compaction summaries, or other fields. A search is bounded to 60 seconds and to a fixed scan window: a timeout or an exhausted window is an explicit error, never an empty or partial result.".into(),
             parameters: json!({
                 "type": "object",
                 "oneOf": [
@@ -60,8 +80,6 @@ struct Cursor {
     after_seq: i64,
     #[serde(default)]
     after_event_time: Option<chrono::NaiveDateTime>,
-    #[serde(default)]
-    offset: Option<i64>,
 }
 
 struct Args {
@@ -86,11 +104,11 @@ pub async fn execute(
     if args.action == "search" {
         return search_with_timeout(
             HISTORY_SEARCH_TIMEOUT,
-            execute_scoped(store, root, selectors, args),
+            execute_scoped(store, root, session, selectors, args),
         )
         .await;
     }
-    execute_scoped(store, root, selectors, args).await
+    execute_scoped(store, root, session, selectors, args).await
 }
 
 /// Bound a search without turning a timeout into an empty result page: an
@@ -166,6 +184,7 @@ fn resolve_selectors(
 async fn execute_scoped(
     store: &SessionStore,
     root: &std::path::Path,
+    session: &str,
     selectors: Selectors,
     args: Args,
 ) -> Result<String, String> {
@@ -178,41 +197,7 @@ async fn execute_scoped(
         return Err("history read requires scope `session` or no scope".into());
     }
     if args.action == "read" {
-        if store.supports_history_query() {
-            let entries = store
-                .query_history(&HistoryQuery {
-                    workspace_id: workspace_id.clone(),
-                    session_id: session_id.clone(),
-                    query: None,
-                    after: None,
-                    after_event_time: None,
-                    offset: None,
-                    exact_seq: args.seq,
-                    limit: 1,
-                })
-                .await
-                .map_err(history_load_error)?;
-            let Some(entry) = entries.into_iter().next() else {
-                return Err("history entry not found".into());
-            };
-            return Ok(json!({"workspace_id":entry.workspace_id,"session_id":entry.session_id,"seq":entry.seq,"entry":entry.entry}).to_string());
-        }
-        let entries = store
-            .load_history_session(
-                root,
-                workspace_id.as_deref().expect("session workspace"),
-                session_id.as_deref().expect("session id"),
-            )
-            .await
-            .map_err(history_load_error)?;
-        let seq = args.seq.expect("validated");
-        let Some((_, entry)) = entries.into_iter().find(|(n, _)| *n == seq) else {
-            return Err("history entry not found".into());
-        };
-        return Ok(
-            json!({"workspace_id":workspace_id,"session_id":session_id,"seq":seq,"entry":entry})
-                .to_string(),
-        );
+        return read_entry(store, root, session, workspace_id, session_id, &args).await;
     }
     let cursor = args
         .cursor
@@ -232,12 +217,7 @@ async fn execute_scoped(
         }
         if cursor.after_workspace.is_empty()
             || cursor.after_session.is_empty()
-            || (store.history_query_uses_cross_scope_offset()
-                && session_id.is_some()
-                && cursor.after_event_time.is_none())
-            || (store.history_query_uses_cross_scope_offset()
-                && session_id.is_none()
-                && !matches!(cursor.offset, Some(offset) if offset >= 0 && offset <= i64::MAX - args.limit as i64))
+            || (store.history_query_uses_event_time_keyset() && cursor.after_event_time.is_none())
         {
             return Err("invalid history cursor".into());
         }
@@ -253,6 +233,8 @@ async fn execute_scoped(
             return Err("history cursor is outside selected scope".into());
         }
     }
+    let mut page = Vec::new();
+    let mut more = false;
     if store.supports_history_query() {
         let entries = store
             .query_history(&HistoryQuery {
@@ -266,134 +248,442 @@ async fn execute_scoped(
                         c.after_seq,
                     )
                 }),
-                after_event_time: session_id
-                    .as_ref()
-                    .and_then(|_| cursor.as_ref().and_then(|c| c.after_event_time)),
-                offset: session_id
-                    .is_none()
-                    .then(|| cursor.as_ref().and_then(|c| c.offset))
-                    .flatten(),
+                after_event_time: cursor.as_ref().and_then(|c| c.after_event_time),
                 exact_seq: None,
                 limit: args.limit + 1,
             })
             .await
             .map_err(history_load_error)?;
-        let more = entries.len() > args.limit;
-        let page = entries.into_iter().take(args.limit).collect::<Vec<_>>();
-        let next_cursor = more.then(|| {
-            page.last()
-                .map(|e| {
-                    let session_cursor = session_id.is_some();
-                    serde_json::to_string(&Cursor {
-                        action: args.action.clone(),
-                        scope,
-                        workspace_id,
-                        session_id,
-                        query: args.query.clone(),
-                        after_workspace: e.workspace_id.clone(),
-                        after_session: e.session_id.clone(),
-                        after_seq: e.seq,
-                        after_event_time: session_cursor.then_some(e.event_time).flatten(),
-                        offset: (store.history_query_uses_cross_scope_offset() && !session_cursor)
-                            .then_some(
-                                cursor.as_ref().and_then(|c| c.offset).unwrap_or(0)
-                                    + args.limit as i64,
-                            ),
-                    })
-                    .expect("cursor serializes")
-                })
-                .expect("nonempty page")
-        });
-        return Ok(json!({"entries":page.iter().map(scoped_entry).collect::<Vec<_>>(),"next_cursor":next_cursor}).to_string());
-    }
-    let mut entries = Vec::new();
-    let mut after = cursor
-        .as_ref()
-        .map(|c| (c.after_workspace.clone(), c.after_session.clone()));
-    let mut pending_cursor = cursor.as_ref();
-    'scan: loop {
-        let keys = if let Some(cursor) = pending_cursor.take() {
-            vec![(cursor.after_workspace.clone(), cursor.after_session.clone())]
-        } else {
-            store
-                .history_session_keys(
-                    root,
-                    workspace_id.as_deref(),
-                    session_id.as_deref(),
-                    after.as_ref().map(|(w, s)| (w.as_str(), s.as_str())),
-                    32,
-                )
-                .await
-                .map_err(history_load_error)?
-        };
-        if keys.is_empty() {
-            break;
-        }
-        for (workspace, session) in keys {
-            let loaded = store
-                .load_history_session(root, &workspace, &session)
-                .await
-                .map_err(history_load_error)?;
-            for (seq, entry) in ordered_entries(&loaded) {
-                if cursor.as_ref().is_some_and(|c| {
-                    c.after_workspace == workspace
-                        && c.after_session == session
-                        && seq >= c.after_seq
-                }) {
-                    continue;
-                }
-                if args.action == "search"
-                    && !searchable_content(entry).is_some_and(|text| {
-                        text.contains(args.query.as_deref().expect("search query"))
-                    })
-                {
-                    continue;
-                }
-                entries.push(HistoryEntry {
-                    workspace_id: workspace.clone(),
-                    session_id: session.clone(),
-                    seq,
-                    event_time: None,
-                    entry: entry.clone(),
-                });
-                if entries.len() > args.limit {
-                    break 'scan;
-                }
-            }
-            after = Some((workspace, session));
-        }
-    }
-    let more = entries.len() > args.limit;
-    let page: Vec<_> = entries.into_iter().take(args.limit).collect();
-    let next_cursor = if more {
-        page.last().map(|e| {
-            serde_json::to_string(&Cursor {
-                action: args.action.clone(),
-                scope,
-                workspace_id,
-                session_id,
-                query: args.query.clone(),
-                after_workspace: e.workspace_id.clone(),
-                after_session: e.session_id.clone(),
-                after_seq: e.seq,
-                after_event_time: e.event_time,
-                offset: None,
-            })
-            .expect("cursor serializes")
-        })
+        more = entries.len() > args.limit;
+        page.extend(entries.into_iter().take(args.limit));
     } else {
-        None
-    };
-    Ok(json!({"entries":page.iter().map(scoped_entry).collect::<Vec<_>>(),"next_cursor":next_cursor}).to_string())
+        // JSONL has no query surface: scan its session files newest-first,
+        // one bounded window at a time, and stop at the same explicit scan cap
+        // the SQL backends use so a huge workspace reports an exhausted window
+        // instead of returning a page that pretends the log ended.
+        let mut after = cursor
+            .as_ref()
+            .map(|c| (c.after_workspace.clone(), c.after_session.clone()));
+        let mut pending_cursor = cursor.as_ref();
+        let mut scanned = 0usize;
+        'scan: loop {
+            let keys = if let Some(cursor) = pending_cursor.take() {
+                vec![(cursor.after_workspace.clone(), cursor.after_session.clone())]
+            } else {
+                store
+                    .history_session_keys(
+                        root,
+                        workspace_id.as_deref(),
+                        session_id.as_deref(),
+                        after.as_ref().map(|(w, s)| (w.as_str(), s.as_str())),
+                        32,
+                    )
+                    .await
+                    .map_err(history_load_error)?
+            };
+            if keys.is_empty() {
+                break;
+            }
+            for (workspace, session) in keys {
+                let loaded = store
+                    .load_history_session(root, &workspace, &session)
+                    .await
+                    .map_err(history_load_error)?;
+                for (seq, entry) in ordered_entries(&loaded) {
+                    if page.len() > args.limit {
+                        break 'scan;
+                    }
+                    scanned += 1;
+                    if scanned > HISTORY_SCAN_MAX_ROWS {
+                        return Err(window_exhausted(scanned));
+                    }
+                    if cursor.as_ref().is_some_and(|c| {
+                        c.after_workspace == workspace
+                            && c.after_session == session
+                            && seq >= c.after_seq
+                    }) {
+                        continue;
+                    }
+                    if args.action == "search"
+                        && !searchable_content(entry).is_some_and(|text| {
+                            text.contains(args.query.as_deref().expect("search query"))
+                        })
+                    {
+                        continue;
+                    }
+                    page.push(HistoryEntry {
+                        workspace_id: workspace.clone(),
+                        session_id: session.clone(),
+                        seq,
+                        event_time: None,
+                        entry: entry.clone(),
+                    });
+                    if page.len() > args.limit {
+                        more = true;
+                        break 'scan;
+                    }
+                }
+                after = Some((workspace, session));
+            }
+        }
+    }
+    page.truncate(args.limit);
+    // A page is bounded by BYTES, not only by `limit`: every hit keeps its
+    // provenance and a match-centred snippet, and the rest continues on the
+    // cursor. Otherwise a page of long entries would again be head/tail
+    // truncated by the provider copy bound and read as "only a few hits".
+    let (hits, rendered) = hit_page(&page, args.query.as_deref());
+    if rendered < page.len() {
+        more = true;
+    }
+    let next_cursor = more
+        .then(|| next_cursor_for(&args, scope, &workspace_id, &session_id, &page[..rendered]))
+        .flatten();
+    Ok(json!({"entries": hits, "next_cursor": next_cursor}).to_string())
 }
 
-fn scoped_entry(entry: &HistoryEntry) -> Value {
-    json!({"workspace_id":entry.workspace_id,"session_id":entry.session_id,"seq":entry.seq,"entry":entry.entry})
+/// Read one hit's body. `workspace_id` + `session_id` + `seq` are exactly the
+/// provenance `search`/`list` returned: an omitted `workspace_id` means the
+/// current workspace, but a hit that names another workspace is read THERE, and
+/// a miss in the current workspace retries store-wide by session id so a
+/// foreign hit stays readable even when the caller dropped `workspace_id`.
+async fn read_entry(
+    store: &SessionStore,
+    root: &std::path::Path,
+    session: &str,
+    workspace_id: Option<String>,
+    session_id: Option<String>,
+    args: &Args,
+) -> Result<String, String> {
+    let seq = args.seq.expect("validated");
+    let mut found = load_one(store, root, workspace_id.clone(), session_id.clone(), seq).await?;
+    if found.is_none() && args.workspace_id.is_none() && store.supports_history_query() {
+        found = load_one(store, root, None, session_id, seq).await?;
+    }
+    let Some(entry) = found else {
+        return Err(
+            "history entry not found (pass the hit's `workspace_id` and `session_id` with `seq`)"
+                .into(),
+        );
+    };
+    Ok(render_read(&entry, root, session))
 }
+
+/// Select exactly one logical entry, or `None` when it does not exist in the
+/// selected (or, with no workspace, any) namespace.
+async fn load_one(
+    store: &SessionStore,
+    root: &std::path::Path,
+    workspace_id: Option<String>,
+    session_id: Option<String>,
+    seq: i64,
+) -> Result<Option<HistoryEntry>, String> {
+    if store.supports_history_query() {
+        let entries = store
+            .query_history(&HistoryQuery {
+                workspace_id,
+                session_id,
+                query: None,
+                after: None,
+                after_event_time: None,
+                exact_seq: Some(seq),
+                limit: 1,
+            })
+            .await
+            .map_err(history_load_error)?;
+        return Ok(entries.into_iter().next());
+    }
+    let (workspace_id, session_id) = (
+        workspace_id.expect("session workspace"),
+        session_id.expect("session id"),
+    );
+    let entries = store
+        .load_history_session(root, &workspace_id, &session_id)
+        .await
+        .map_err(history_load_error)?;
+    Ok(entries
+        .into_iter()
+        .find(|(n, _)| *n == seq)
+        .map(|(seq, entry)| HistoryEntry {
+            workspace_id,
+            session_id,
+            seq,
+            event_time: None,
+            entry,
+        }))
+}
+
+/// One `read` result: provenance plus the entry's readable body (a background
+/// completion's `output`, a message's text, …). A body too long to inline is
+/// served as an explicit head+tail projection that names the `read_output` ref
+/// paging the rest, so `read` can never be silently cut by the provider's copy
+/// bound. The ref is emitted only for an entry of THIS session: `read_output`
+/// resolves refs against the runner's own store, so a foreign ref would read
+/// the wrong row — a foreign long body is served whole and the ordinary
+/// provider-side bound carries its own (resolvable) tool-result ref.
+fn render_read(entry: &HistoryEntry, root: &std::path::Path, session: &str) -> String {
+    let (body, field) = read_body(&entry.entry);
+    let here = entry.workspace_id == derive_workspace_id(root) && entry.session_id == session;
+    let reference = here
+        .then_some(field)
+        .flatten()
+        .map(|field| crate::output_receipt::direct_ref(entry.seq, field));
+    let mut value = json!({
+        "workspace_id": entry.workspace_id,
+        "session_id": entry.session_id,
+        "seq": entry.seq,
+        "kind": hit_kind(&entry.entry),
+        "bytes": body.len(),
+    });
+    match reference {
+        Some(reference) if body.len() > HISTORY_READ_BYTES => {
+            value["text"] = json!(bound_body(&body, &reference));
+            value["truncated"] = json!(true);
+            value["read_output"] = json!(reference);
+        }
+        _ => value["text"] = json!(body),
+    }
+    value.to_string()
+}
+
+/// UTF-8-safe head+tail projection of a long `read` body: the omitted byte
+/// count is always explicit, and `reference` names the field that pages it.
+fn bound_body(body: &str, reference: &str) -> String {
+    const HEAD: usize = 5 * 1024;
+    const TAIL: usize = 2 * 1024;
+    let head = crate::output_receipt::utf8_back_boundary(body.as_bytes(), HEAD);
+    let tail = crate::output_receipt::utf8_front_boundary(body.as_bytes(), body.len() - TAIL);
+    if tail <= head {
+        return format!(
+            "{}\n[truncated: {} bytes omitted; read_output ref={reference}]\n",
+            &body[..head],
+            body.len() - head
+        );
+    }
+    format!(
+        "{}\n[truncated: {} bytes omitted; read_output ref={reference}]\n{}",
+        &body[..head],
+        tail - head,
+        &body[tail..]
+    )
+}
+
+/// The readable body of one entry and the persisted field that carries it (the
+/// field a `read_output` ref pages). A background completion's body is its
+/// `output`; entries with no pageable field carry no ref.
+fn read_body(entry: &SessionEntry) -> (String, Option<FieldId>) {
+    match entry {
+        SessionEntry::Message {
+            message: Message::User { content, .. },
+        } => (content.clone(), Some(FieldId::UserContent)),
+        SessionEntry::Message {
+            message: Message::Assistant(assistant),
+        } => (
+            searchable_content(entry).unwrap_or_default(),
+            assistant
+                .tool_calls
+                .is_empty()
+                .then_some(FieldId::AssistantContent),
+        ),
+        SessionEntry::Message {
+            message: Message::Tool { content, .. },
+        } => (content.clone(), Some(FieldId::ToolContent)),
+        SessionEntry::Message {
+            message: Message::System { content },
+        } => (content.clone(), None),
+        SessionEntry::Notice { text } => (text.clone(), Some(FieldId::NoticeText)),
+        SessionEntry::BackgroundCompletion { output, .. } => {
+            (output.clone(), Some(FieldId::BgOutput))
+        }
+        SessionEntry::Compaction { summary, .. } => {
+            (summary.clone(), Some(FieldId::CompactionSummary))
+        }
+        SessionEntry::Error { text } => (text.clone(), None),
+        SessionEntry::ForkedFrom { .. } => (entry.forked_from_text().unwrap_or_default(), None),
+        SessionEntry::GoalUpdated { goal } => (
+            goal.as_ref()
+                .map(|goal| serde_json::to_string(goal).unwrap_or_default())
+                .unwrap_or_else(|| "goal cleared".to_owned()),
+            None,
+        ),
+    }
+}
+
+/// Render one page of lightweight hits: provenance, `kind` and a bounded
+/// match-centred snippet, never the entry body. The snippet shrinks first
+/// (down to a floor that still shows the match) and only then does the page end
+/// early, so the rendered page always fits the provider's copy bound — the
+/// truncation that used to hide most hits. Returns the hits and how many page
+/// entries were rendered.
+fn hit_page(page: &[HistoryEntry], query: Option<&str>) -> (Vec<Value>, usize) {
+    let mut chars = HISTORY_SNIPPET_CHARS;
+    let mut take = page.len();
+    loop {
+        let hits = page[..take]
+            .iter()
+            .map(|entry| hit_value(entry, query, chars))
+            .collect::<Vec<_>>();
+        let size = serde_json::to_string(&hits).map_or(usize::MAX, |body| body.len());
+        if size <= HISTORY_HIT_PAGE_BYTES || (chars <= HISTORY_SNIPPET_MIN_CHARS && take <= 1) {
+            return (hits, take);
+        }
+        if chars > HISTORY_SNIPPET_MIN_CHARS {
+            chars = (chars * 3 / 4).max(HISTORY_SNIPPET_MIN_CHARS);
+        } else {
+            take = take.saturating_sub(1);
+        }
+    }
+}
+
+fn hit_value(entry: &HistoryEntry, query: Option<&str>, snippet_chars: usize) -> Value {
+    let text = match query {
+        Some(_) => searchable_content(&entry.entry).unwrap_or_else(|| preview_text(&entry.entry)),
+        None => preview_text(&entry.entry),
+    };
+    json!({
+        "workspace_id": entry.workspace_id,
+        "session_id": entry.session_id,
+        "seq": entry.seq,
+        "kind": hit_kind(&entry.entry),
+        "snippet": snippet(&text, query, snippet_chars),
+    })
+}
+
+/// The `kind` a hit carries: the entry kind, refined to the message ROLE so a
+/// hit list says who said it instead of only "message".
+fn hit_kind(entry: &SessionEntry) -> &'static str {
+    match entry {
+        SessionEntry::Message { message } => match message {
+            Message::User { .. } => "user",
+            Message::Assistant(_) => "assistant",
+            Message::Tool { .. } => "tool",
+            Message::System { .. } => "system",
+        },
+        other => crate::session_store::entry_kind(other),
+    }
+}
+
+/// A match-centred excerpt of at most `max_chars` CHARACTERS, with `…` where
+/// the text was cut, so a hit shows why it matched. Whitespace runs collapse to
+/// single spaces so a multi-line entry reads as one snippet.
+fn snippet(text: &str, needle: Option<&str>, max_chars: usize) -> String {
+    let flat = collapse_ws(text);
+    let chars: Vec<char> = flat.chars().collect();
+    let total = chars.len();
+    if total <= max_chars {
+        return flat;
+    }
+    // Centre the window on the match; a needle that only matched across a
+    // field join has no contiguous occurrence, so its longest line is used.
+    let at = needle
+        .and_then(|needle| {
+            flat.find(needle)
+                .or_else(|| longest_line(needle).and_then(|line| flat.find(line)))
+        })
+        .map_or(0, |byte| flat[..byte].chars().count());
+    let budget = max_chars.max(2);
+    let lead = (budget / 3).min(60);
+    let start = at.saturating_sub(lead).min(total - budget);
+    let mut end = (start + budget).min(total);
+    let head_cut = start > 0;
+    if head_cut {
+        end -= 1;
+    }
+    if end < total {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(budget);
+    if head_cut {
+        out.push('…');
+    }
+    out.extend(chars[start..end].iter());
+    if end < total {
+        out.push('…');
+    }
+    out
+}
+
+/// Collapse every whitespace run to one space and trim the ends.
+fn collapse_ws(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(4096));
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn longest_line(needle: &str) -> Option<&str> {
+    needle
+        .split('\n')
+        .filter(|line| !line.is_empty())
+        .max_by_key(|line| line.len())
+}
+
+/// The store-independent `list` snippet source: every kind's readable text,
+/// including the kinds `search` deliberately skips (tool results, summaries,
+/// harness errors), because `list` is browsing rather than matching.
+fn preview_text(entry: &SessionEntry) -> String {
+    match entry {
+        SessionEntry::Message {
+            message: Message::Tool { content, .. },
+        } => content.clone(),
+        SessionEntry::Message {
+            message: Message::System { content },
+        } => content.clone(),
+        SessionEntry::Error { text } => text.clone(),
+        SessionEntry::ForkedFrom { .. } => entry.forked_from_text().unwrap_or_default(),
+        other => searchable_content(other).unwrap_or_default(),
+    }
+}
+
+/// The continuation cursor for the LAST RENDERED hit, so a page cut by the byte
+/// budget continues exactly where it stopped (no repeats, no gaps).
+fn next_cursor_for(
+    args: &Args,
+    scope: Scope,
+    workspace_id: &Option<String>,
+    session_id: &Option<String>,
+    rendered: &[HistoryEntry],
+) -> Option<String> {
+    rendered.last().map(|entry| {
+        serde_json::to_string(&Cursor {
+            action: args.action.clone(),
+            scope,
+            workspace_id: workspace_id.clone(),
+            session_id: session_id.clone(),
+            query: args.query.clone(),
+            after_workspace: entry.workspace_id.clone(),
+            after_session: entry.session_id.clone(),
+            after_seq: entry.seq,
+            after_event_time: entry.event_time,
+        })
+        .expect("cursor serializes")
+    })
+}
+
+fn window_exhausted(scanned: usize) -> String {
+    HistoryWindowExhausted { scanned }.to_string()
+}
+
 fn history_load_error(error: anyhow::Error) -> String {
+    if let Some(exhausted) = error.downcast_ref::<HistoryWindowExhausted>() {
+        // Already model-facing and path-free: an exhausted bounded scan is an
+        // explicit error, never an empty or short page.
+        return exhausted.to_string();
+    }
     tracing::error!("history: cannot load entries: {error:#}");
     "cannot load session history".into()
 }
+
 fn ordered_entries(entries: &[(i64, SessionEntry)]) -> Vec<(i64, &SessionEntry)> {
     let mut out = entries
         .iter()
@@ -403,8 +693,15 @@ fn ordered_entries(entries: &[(i64, SessionEntry)]) -> Vec<(i64, &SessionEntry)>
     out
 }
 /// Searchable text projection: User content, Assistant content plus every
-/// tool call's name and raw argument string, and Notice text. Tool result
-/// content and reasoning stay out.
+/// tool call's name and raw argument string, Notice text, and a background
+/// completion's `output` plus its `label`.
+///
+/// A background completion is included because its `output` is the only copy of
+/// a subagent's final receipt in the parent transcript — dropping it made the
+/// child's conclusion unfindable. Tool result content, reasoning, compaction
+/// summaries and system text stay out: a summary is a model-written paraphrase
+/// of entries that are each still persisted and searchable at their source, so
+/// indexing it would return a paraphrase where the user's actual words exist.
 pub(crate) fn searchable_content(entry: &SessionEntry) -> Option<String> {
     match entry {
         SessionEntry::Message {
@@ -423,6 +720,14 @@ pub(crate) fn searchable_content(entry: &SessionEntry) -> Option<String> {
             (!text.is_empty()).then_some(text)
         }
         SessionEntry::Notice { text } => Some(text.clone()),
+        SessionEntry::BackgroundCompletion { output, label, .. } => {
+            let mut text = output.clone();
+            if let Some(label) = label {
+                text.push('\n');
+                text.push_str(label);
+            }
+            (!text.is_empty()).then_some(text)
+        }
         _ => None,
     }
 }
@@ -823,8 +1128,26 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0]["seq"], json!(108)); // assistant text + tool calls
         assert_eq!(found[1]["seq"], json!(107)); // tool-call arguments only
-        assert_eq!(found[0]["entry"]["type"], json!("message"));
-        assert_eq!(found[1]["entry"]["type"], json!("message"));
+        assert_eq!(found[0]["kind"], json!("assistant"));
+        assert_eq!(found[1]["kind"], json!("assistant"));
+        // A hit is lightweight: provenance, kind and a snippet — never the
+        // entry body (that is one `read` away).
+        let mut keys: Vec<&str> = found[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["kind", "seq", "session_id", "snippet", "workspace_id"]
+        );
+        assert!(
+            found[0]["snippet"].as_str().unwrap().contains("needle"),
+            "a search hit's snippet keeps the match: {}",
+            found[0]["snippet"]
+        );
         // More matches exist, so the page carries a continuation cursor.
         assert!(result["next_cursor"].is_string());
 
@@ -840,7 +1163,17 @@ mod tests {
         )
         .unwrap();
         let all_matches = all_matches["entries"].as_array().unwrap();
-        let excluded_seqs = (excluded_start..excluded_start + 5).collect::<Vec<_>>();
+        // Old contract, now flipped: a background completion's `output` IS
+        // searchable (it is the only copy of a subagent's final receipt), so
+        // only the tool result, compaction summary, harness error and
+        // reasoning stay out.
+        let background = excluded_start + 2;
+        let excluded_seqs = [
+            excluded_start,
+            excluded_start + 1,
+            excluded_start + 3,
+            excluded_start + 4,
+        ];
         assert!(
             all_matches
                 .iter()
@@ -851,18 +1184,19 @@ mod tests {
                 .iter()
                 .map(|entry| (
                     entry["seq"].as_i64().unwrap(),
-                    entry["entry"]["type"].as_str().unwrap(),
+                    entry["kind"].as_str().unwrap().to_owned(),
                 ))
                 .collect::<Vec<_>>(),
             vec![
                 // The whole session is searched: the seq-0 "old needle"
                 // survives now that no newest-100 scan window applies.
-                (108, "message"),
-                (107, "message"),
-                (101, "message"),
-                (99, "notice"),
-                (98, "notice"),
-                (0, "message"),
+                (108, "assistant".to_owned()),
+                (107, "assistant".to_owned()),
+                (background, "background_completion".to_owned()),
+                (101, "assistant".to_owned()),
+                (99, "notice".to_owned()),
+                (98, "notice".to_owned()),
+                (0, "user".to_owned()),
             ]
         );
 
@@ -928,11 +1262,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_returns_complete_entry_and_not_found_and_empty_list() {
+    async fn read_returns_the_body_and_not_found_and_empty_list() {
         let temp = tempfile::tempdir().unwrap();
-        let complete = notice(&"x".repeat(5_000));
+        // An 8 KiB body still fits inline (with room for the JSON wrapper);
+        // anything longer is served as head+tail plus a `read_output` ref.
+        let body = "x".repeat(HISTORY_READ_BYTES - 1024);
+        let readable = notice(&body);
         SessionStore::Jsonl
-            .append(temp.path(), "current", std::slice::from_ref(&complete))
+            .append(temp.path(), "current", std::slice::from_ref(&readable))
             .await
             .unwrap();
         let read: Value = serde_json::from_str(
@@ -946,13 +1283,16 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(read["entry"], serde_json::to_value(complete).unwrap());
+        assert_eq!(read["text"], json!(body));
+        assert_eq!(read["kind"], json!("notice"));
+        assert_eq!(read["bytes"], json!(body.len()));
+        assert!(read.get("truncated").is_none());
         assert_eq!(
             read["workspace_id"],
             json!(derive_workspace_id(temp.path()))
         );
         assert_eq!(read["session_id"], json!("current"));
-        assert_eq!(
+        assert!(
             execute(
                 &SessionStore::Jsonl,
                 temp.path(),
@@ -960,8 +1300,8 @@ mod tests {
                 &json!({"action": "read", "seq": 9})
             )
             .await
-            .unwrap_err(),
-            "history entry not found"
+            .unwrap_err()
+            .starts_with("history entry not found")
         );
         let empty: Value = serde_json::from_str(
             &execute(
@@ -1023,7 +1363,12 @@ mod tests {
             json!(0),
             "marker is older than 100 entries"
         );
-        assert_eq!(found[0]["entry"]["text"], json!("9276 old marker"));
+        assert!(
+            found[0]["snippet"]
+                .as_str()
+                .unwrap()
+                .contains("9276 old marker")
+        );
         assert_eq!(found[0]["workspace_id"], json!(ws));
         assert_eq!(found[0]["session_id"], json!("current"));
         assert!(result["next_cursor"].is_null());
@@ -1124,7 +1469,7 @@ mod tests {
         .unwrap();
         assert_eq!(read_no_scope, read_scoped);
         let read: Value = serde_json::from_str(&read_no_scope).unwrap();
-        assert_eq!(read["entry"]["text"], json!("9276 first"));
+        assert_eq!(read["text"], json!("9276 first"));
     }
 
     #[tokio::test]
@@ -1192,7 +1537,7 @@ mod tests {
         .unwrap();
         let found = value["entries"].as_array().unwrap();
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0]["entry"]["text"], json!("9276 current"));
+        assert_eq!(found[0]["snippet"], json!("9276 current"));
         assert_eq!(found[0]["session_id"], json!("current"));
         let foreign: Value = serde_json::from_str(
             &execute(
@@ -1206,7 +1551,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(foreign["entries"].as_array().unwrap().len(), 1);
-        assert_eq!(foreign["entries"][0]["entry"]["text"], json!("9276 other"));
+        assert_eq!(foreign["entries"][0]["snippet"], json!("9276 other"));
     }
 
     #[tokio::test]
@@ -1399,7 +1744,7 @@ mod tests {
             .unwrap();
             assert_eq!(value, json!({"entries": [], "next_cursor": null}));
         }
-        assert_eq!(
+        assert!(
             execute(
                 &SessionStore::Jsonl,
                 temp.path(),
@@ -1407,8 +1752,8 @@ mod tests {
                 &json!({"action":"read","seq":0,"scope":"session","session_id":"ghost"}),
             )
             .await
-            .unwrap_err(),
-            "history entry not found"
+            .unwrap_err()
+            .starts_with("history entry not found")
         );
     }
     #[tokio::test]
@@ -1530,7 +1875,12 @@ mod tests {
             serde_json::from_str(&execute(&store, temp.path(), "other", &args).await.unwrap())
                 .unwrap();
         assert_eq!(value["entries"][0]["seq"], 0);
-        assert_eq!(value["entries"][0]["entry"]["text"], text);
+        assert!(
+            value["entries"][0]["snippet"]
+                .as_str()
+                .unwrap()
+                .contains("needle")
+        );
         let mut list = json!({"action":"list","scope":"session","session_id":"a","limit":1});
         let first: Value =
             serde_json::from_str(&execute(&store, temp.path(), "other", &list).await.unwrap())
@@ -1614,17 +1964,17 @@ mod tests {
                 (ws_b.clone(), "z".into(), 0)
             ]
         );
-        let second_page: Value = serde_json::from_str(&execute(&current, &a, "same", &json!({"action":"search","scope":"global","query":"needle","limit":1,"cursor":serde_json::to_string(&Cursor { action: "search".into(), scope: Scope::Global, workspace_id: None, session_id: None, query: Some("needle".into()), after_workspace: ws_a.clone(), after_session: "same".into(), after_seq: 0, after_event_time: None, offset: None }) .unwrap()})).await.unwrap()).unwrap();
+        let second_page: Value = serde_json::from_str(&execute(&current, &a, "same", &json!({"action":"search","scope":"global","query":"needle","limit":1,"cursor":serde_json::to_string(&Cursor { action: "search".into(), scope: Scope::Global, workspace_id: None, session_id: None, query: Some("needle".into()), after_workspace: ws_a.clone(), after_session: "same".into(), after_seq: 0, after_event_time: None }) .unwrap()})).await.unwrap()).unwrap();
         assert!(!second_page["entries"].as_array().unwrap().is_empty());
         let selected: Value = serde_json::from_str(&execute(&current,&a,"same",&json!({"action":"read","scope":"session","workspace_id":ws_b,"session_id":"same","seq":0})).await.unwrap()).unwrap();
-        assert_eq!(selected["entry"]["text"], "needle b0");
+        assert_eq!(selected["text"], "needle b0");
         let default: Value = serde_json::from_str(
             &execute(&current, &a, "same", &json!({"action":"read","seq":0}))
                 .await
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(default["entry"]["text"], "needle a0");
+        assert_eq!(default["text"], "needle a0");
     }
 
     /// Temp SQLite only: the original scoped-session call defaults to the
@@ -1721,5 +2071,293 @@ mod tests {
         }
         assert!(pages > 1, "more than one result page was required");
         assert_eq!(seen, vec![10, 8, 6, 4, 2, 0]);
+    }
+
+    /// The contract this shape exists for: a full 100-hit page must arrive
+    /// WHOLE. The old page returned 20 full entries (~36 KiB), so the provider
+    /// copy truncated it and the model saw only its newest few rows. Every hit
+    /// now carries provenance + a bounded snippet, the page is byte-budgeted,
+    /// and the cursor continues — nothing is dropped, repeated, or truncated.
+    #[tokio::test]
+    async fn a_full_page_of_hits_stays_under_12kib_with_snippets() {
+        let temp = tempfile::tempdir().unwrap();
+        let entries = (0..120)
+            .map(|index| notice(&format!("needle {index} {}", "x".repeat(120))))
+            .collect::<Vec<_>>();
+        SessionStore::Jsonl
+            .append(temp.path(), "wide", &entries)
+            .await
+            .unwrap();
+
+        let mut arguments = json!({"action":"search","query":"needle","limit":100});
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        loop {
+            let body = execute(&SessionStore::Jsonl, temp.path(), "wide", &arguments)
+                .await
+                .unwrap();
+            pages += 1;
+            assert!(pages <= 8, "paging must terminate");
+            assert!(
+                body.len() < 12 * 1024,
+                "page {pages} is {} bytes: a hit page must stay far under the \
+                 12 KiB provider copy bound",
+                body.len()
+            );
+            let value: Value = serde_json::from_str(&body).unwrap();
+            let hits = value["entries"].as_array().unwrap();
+            assert!(!hits.is_empty(), "a page is never empty before the end");
+            for hit in hits {
+                let snippet = hit["snippet"].as_str().unwrap();
+                assert!(!snippet.is_empty(), "every hit carries a snippet");
+                assert!(
+                    snippet.chars().count() <= HISTORY_SNIPPET_CHARS,
+                    "snippet stays within its char bound: {snippet}"
+                );
+                assert!(
+                    snippet.contains("needle"),
+                    "the snippet keeps the match context: {snippet}"
+                );
+                seen.push(hit["seq"].as_i64().unwrap());
+            }
+            if value["next_cursor"].is_null() {
+                break;
+            }
+            arguments["cursor"] = value["next_cursor"].clone();
+        }
+        assert!(
+            pages > 1,
+            "the byte budget must split the request into pages"
+        );
+        let expected = (0..120).rev().collect::<Vec<_>>();
+        assert_eq!(
+            seen, expected,
+            "paging over the byte-budgeted pages returns every hit exactly once, newest first"
+        );
+    }
+
+    /// Root cause C: a subagent's final receipt is persisted as a
+    /// `BackgroundCompletion`, and its `output` was NOT searchable — so the
+    /// child's conclusion could not be found from the parent session at all.
+    #[tokio::test]
+    async fn background_completion_output_is_searchable_and_read_returns_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let receipt = "child receipt: the fix is in src/tools/history.rs";
+        let entries = vec![
+            notice("filler"),
+            SessionEntry::BackgroundCompletion {
+                id: 7,
+                output: receipt.into(),
+                label: Some("review the diff".into()),
+                started_at_ms: None,
+                duration_ms: None,
+                exit_code: None,
+                signal: None,
+                status: None,
+                kind: None,
+                cancellation_source: None,
+            },
+        ];
+        SessionStore::Jsonl
+            .append(temp.path(), "parent", &entries)
+            .await
+            .unwrap();
+
+        for query in ["child receipt", "review the diff"] {
+            let value: Value = serde_json::from_str(
+                &execute(
+                    &SessionStore::Jsonl,
+                    temp.path(),
+                    "parent",
+                    &json!({"action":"search","query":query}),
+                )
+                .await
+                .unwrap(),
+            )
+            .unwrap();
+            let hits = value["entries"].as_array().unwrap();
+            assert_eq!(hits.len(), 1, "`{query}` must find the receipt: {value}");
+            assert_eq!(hits[0]["seq"], json!(1));
+            assert_eq!(hits[0]["kind"], json!("background_completion"));
+            assert!(hits[0]["snippet"].as_str().unwrap().contains(query));
+        }
+
+        let read: Value = serde_json::from_str(
+            &execute(
+                &SessionStore::Jsonl,
+                temp.path(),
+                "parent",
+                &json!({"action":"read","seq":1}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read["text"], json!(receipt), "read returns its `output`");
+        assert_eq!(read["kind"], json!("background_completion"));
+    }
+
+    /// A long body is not silently cut: `read` names the exact `read_output`
+    /// ref that pages the rest, and that ref resolves for THIS session.
+    #[tokio::test]
+    async fn long_read_bodies_name_a_working_read_output_ref() {
+        let temp = tempfile::tempdir().unwrap();
+        let output = format!("head-marker\n{}\ntail-marker", "y".repeat(12 * 1024));
+        let entry = SessionEntry::BackgroundCompletion {
+            id: 9,
+            output: output.clone(),
+            label: None,
+            started_at_ms: None,
+            duration_ms: None,
+            exit_code: None,
+            signal: None,
+            status: None,
+            kind: None,
+            cancellation_source: None,
+        };
+        SessionStore::Jsonl
+            .append(temp.path(), "current", std::slice::from_ref(&entry))
+            .await
+            .unwrap();
+        let read: Value = serde_json::from_str(
+            &execute(
+                &SessionStore::Jsonl,
+                temp.path(),
+                "current",
+                &json!({"action":"read","seq":0}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read["bytes"], json!(output.len()));
+        assert_eq!(read["truncated"], json!(true));
+        let reference = read["read_output"].as_str().unwrap().to_owned();
+        assert!(reference.starts_with("eout1."), "{reference}");
+        let text = read["text"].as_str().unwrap();
+        assert!(
+            text.len() < HISTORY_READ_BYTES,
+            "the inline body stays bounded"
+        );
+        assert!(text.contains("head-marker") && text.contains("tail-marker"));
+        assert!(text.contains(&format!("read_output ref={reference}")));
+        // The ref is real: read_output pages the persisted `output`.
+        let page = crate::tools::output::execute(
+            &SessionStore::Jsonl,
+            temp.path(),
+            "current",
+            &reference,
+            0,
+            16 * 1024,
+        )
+        .await
+        .unwrap();
+        let page: Value = serde_json::from_str(&page).unwrap();
+        assert_eq!(page["total_bytes"], json!(output.len()));
+        assert_eq!(page["text"], json!(output));
+    }
+
+    /// A bounded scan that cannot fill the page is an explicit error, never an
+    /// empty page and never a page that pretends the transcript ended.
+    #[tokio::test]
+    async fn exhausted_scan_window_is_an_explicit_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let entries = (0..crate::session_store::HISTORY_SCAN_MAX_ROWS + 8)
+            .map(|index| notice(&format!("filler {index}")))
+            .collect::<Vec<_>>();
+        SessionStore::Jsonl
+            .append(temp.path(), "big", &entries)
+            .await
+            .unwrap();
+        let error = execute(
+            &SessionStore::Jsonl,
+            temp.path(),
+            "big",
+            &json!({"action":"search","query":"no-such-needle","limit":20}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.contains(crate::session_store::HISTORY_WINDOW_EXHAUSTED),
+            "an exhausted window must say so: {error}"
+        );
+        assert!(
+            error.contains("not an empty result"),
+            "it must not read as 'no matches': {error}"
+        );
+        assert!(!error.contains("\"entries\""), "{error}");
+    }
+
+    /// Root cause C's second half: a hit from another workspace must be
+    /// readable. The hit carries `workspace_id`, `read` follows it there, and a
+    /// caller that dropped `workspace_id` still reaches the body because a miss
+    /// in the current workspace retries store-wide by session id.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn foreign_workspace_hits_are_readable() {
+        use crate::config::SessionBackend;
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("foreign.db");
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let backend = SessionBackend::Sqlite {
+            path: Some(db.to_str().unwrap().to_owned()),
+        };
+        let current = SessionStore::connect(&backend, &a, "mine").await.unwrap();
+        current
+            .append(&a, "mine", &[notice("mine only")])
+            .await
+            .unwrap();
+        let foreign = SessionStore::connect(&backend, &b, "theirs").await.unwrap();
+        foreign
+            .append(&b, "theirs", &[notice("foreign body")])
+            .await
+            .unwrap();
+
+        let value: Value = serde_json::from_str(
+            &execute(
+                &current,
+                &a,
+                "mine",
+                &json!({"action":"search","scope":"global","query":"foreign body"}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let hit = &value["entries"][0];
+        let workspace = hit["workspace_id"].as_str().unwrap().to_owned();
+        let session = hit["session_id"].as_str().unwrap().to_owned();
+        let seq = hit["seq"].as_i64().unwrap();
+        assert_eq!(workspace, derive_workspace_id(&b));
+
+        let read: Value = serde_json::from_str(
+            &execute(
+                &current,
+                &a,
+                "mine",
+                &json!({"action":"read","workspace_id":workspace,"session_id":session,"seq":seq}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read["text"], json!("foreign body"));
+        assert_eq!(read["workspace_id"], json!(workspace));
+
+        let fallback: Value = serde_json::from_str(
+            &execute(
+                &current,
+                &a,
+                "mine",
+                &json!({"action":"read","session_id":session,"seq":seq}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fallback["text"], json!("foreign body"));
     }
 }

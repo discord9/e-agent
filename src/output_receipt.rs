@@ -138,6 +138,14 @@ pub fn issue_direct(location: &EntryLocation, field: FieldId) -> String {
         LocatedKey::Jsonl { ordinal } => ordinal,
         LocatedKey::Sqlite { seq, .. } | LocatedKey::Greptime { seq, .. } => seq,
     };
+    direct_ref(entry_id, field)
+}
+
+/// Format a direct durable ref from the entry id alone (the logical `seq` on
+/// SQL backends, the record ordinal on JSONL). Callers that already hold the
+/// id — `history read` does — use this instead of fabricating a location; the
+/// ref stays session-bound, so it only pages THIS session's entry.
+pub fn direct_ref(entry_id: i64, field: FieldId) -> String {
     format!("{RECEIPT_VERSION}.{entry_id}.{}", field.short_code())
 }
 
