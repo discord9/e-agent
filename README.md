@@ -317,15 +317,38 @@ pages it with `read_output` instead of re-reading the transcript.
 ## History tool
 
 `history` searches and reads past sessions, current session entries, and tool
-calls through the session store, scoped to the workspace.
+calls through the session store. An omitted `scope` means `session` (the current
+session); `workspace` covers every session of one workspace and `global` every
+workspace of the configured store — a run against one backend never reaches
+another one's data.
 
 `list`/`search` return lightweight hits — `workspace_id`, `session_id`, `seq`,
-`kind` and a bounded `snippet` — so a full page reaches the model instead of a
-byte-truncated one; the body comes from `read` (a background completion's
-`output`, a message's text), which names a `read_output ref=` for a body too long
-to inline. A search is bounded by an explicit scan window (4096 candidate rows)
-in addition to the 60-second timeout; an exhausted window or a timeout is an
-explicit error, never an empty page.
+`kind` and a bounded `snippet` — instead of whole entries, so a page reaches the
+model whole rather than byte-truncated. The body comes from `read`, which takes
+the hit's `workspace_id` + `session_id` + `seq` and reads exactly that entry. Only
+an omitted `workspace_id` falls back: the current workspace first, then a
+store-wide lookup by session and that exact `seq`, which reports an ambiguity
+error (naming the workspaces) instead of silently picking one.
+
+A page is budgeted by BYTES, not only by `limit`: snippets shrink first and a
+page that still does not fit ends early, so **a page can hold fewer hits than
+`limit` and still carry `next_cursor`** — keep paging until it is null. The cursor
+is a keyset position (`event_time`, `workspace_id`, `session_id`, `seq`) plus a
+digest of the query, never the needle text, so paging neither re-walks nor
+repeats a page. Append mode keeps superseded physical versions of an entry, so a
+search folds each `(workspace, session, seq)` onto its newest version: results
+are LOGICAL entries, and a page boundary can neither repeat nor skip one.
+
+`read` returns the entry body (a background completion's `output`, a message's
+text). A body over 8 KiB that is a single persisted field of the CURRENT
+session's entry is served head+tail with a `read_output ref=…` paging the rest;
+any other long body — another session's, or a projection of several fields — is
+returned whole as `text` with a `note`, because `read_output` refs only resolve
+against the session that is running.
+
+A search is bounded by an explicit scan window (4096 candidate rows) in addition
+to the 60-second timeout; an exhausted window or a timeout is an explicit error,
+never an empty page.
 
 ## Web UI / headless server
 

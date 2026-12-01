@@ -788,16 +788,35 @@ impl GreptimeSession {
     /// exhausted.
     const HISTORY_CANDIDATE_PAGE: i64 = 64;
 
-    /// Direct physical-record history search (older matching versions stay
-    /// searchable). SQL narrows candidates to the JSON-escaped longest
-    /// non-empty needle line and — only when the needle's OWN characters can
-    /// actually be written that way — the alternate `\uXXXX` / `\/` encodings
-    /// an external writer may produce. Rust then keeps only
-    /// [`crate::tools::history::searchable_content`] matches.
+    /// Exact-seq reads fold to the NEWEST physical version per workspace, so the
+    /// fetch must be generous enough to reach a second workspace through a few
+    /// superseded versions of the first. The caller only reads the first rows.
+    const HISTORY_EXACT_ROWS: i64 = 64;
+
+    /// Direct logical-record history search.
+    ///
+    /// Two invariants define the semantics:
+    ///
+    /// - **One row per logical entry.** Append mode keeps every superseded
+    ///   physical version of a `(workspace, session, seq)`. Every row that
+    ///   would be RETURNED is checked against a newer version of its own group
+    ///   (one point lookup on the `(workspace, session)` primary key + time
+    ///   index), and a superseded one is dropped. So results are logical
+    ///   entries — the newest version — and a page boundary can neither repeat
+    ///   nor skip one, however many versions exist. The check is per returned
+    ///   row on purpose: folding in SQL (`NOT EXISTS`/`DISTINCT ON` over the
+    ///   whole scope) cost 2x on the first page, and folding only inside the
+    ///   keyset window is WRONG for a group that straddles the cursor (it would
+    ///   crown the older version).
+    /// - **Candidates are a superset, never a subset.** The predicate is the
+    ///   JSON-escaped longest non-empty needle line PLUS the fixed `\uXXXX` /
+    ///   `\/` patterns, so a payload written as `"\u0041BC"` is still a
+    ///   candidate for the needle `ABC`; Rust then keeps exactly
+    ///   [`crate::tools::history::searchable_content`] matches.
     ///
     /// Paging is keyset-only on `(event_time, workspace_id, session_id, seq)`,
-    /// in both session and session-less scope: a continuation never re-walks
-    /// the rows it already returned (no `OFFSET`). One scan is bounded by
+    /// in both session and session-less scope: a continuation never re-walks the
+    /// rows it already returned (no `OFFSET`). One scan is bounded by
     /// [`HISTORY_SCAN_MAX_ROWS`]; hitting that bound is
     /// [`HistoryWindowExhausted`], never a short page. Malformed payloads stay
     /// unsearchable; the exact-seq read path keeps its decode error.
@@ -805,12 +824,37 @@ impl GreptimeSession {
         let workspace = query.workspace_id.as_deref();
         let session = query.session_id.as_deref();
         let limit = query.limit as i64;
-        if let (Some(workspace), Some(session), Some(seq)) = (workspace, session, query.exact_seq) {
-            let rows = self.client.query(
-                "SELECT workspace_id,session_id,seq,event_time,payload FROM session_entries WHERE workspace_id=$1::string AND session_id=$2::string AND seq=$3::bigint ORDER BY event_time DESC LIMIT 1",
-                &[&workspace, &session, &seq],
-            ).await.context("cannot query session history")?;
-            return rows.iter().map(decode_history_row).collect();
+        if let (Some(session), Some(seq)) = (session, query.exact_seq) {
+            // Exact logical lookup: `seq` is part of the SQL, so this can never
+            // return a different entry. With `workspace_id = None` it yields one
+            // row per matching workspace (newest version first) — the caller
+            // reports an ambiguous hit instead of silently taking the first.
+            let rows = self
+                .client
+                .query(
+                    "SELECT workspace_id,session_id,seq,event_time,payload FROM session_entries \
+                     WHERE ($1::string IS NULL OR workspace_id=$1::string) AND session_id=$2::string AND seq=$3::bigint \
+                     ORDER BY workspace_id ASC, event_time DESC LIMIT $4::bigint",
+                    &[&workspace, &session, &seq, &Self::HISTORY_EXACT_ROWS],
+                )
+                .await
+                .context("cannot query session history")?;
+            let mut out: Vec<HistoryEntry> = Vec::new();
+            for row in rows {
+                let found = decode_history_row(&row)?;
+                if out
+                    .last()
+                    .is_some_and(|known| known.workspace_id == found.workspace_id)
+                {
+                    // A superseded version of the entry above it.
+                    continue;
+                }
+                out.push(found);
+                if out.len() as i64 >= limit.max(1) {
+                    break;
+                }
+            }
+            return Ok(out);
         }
         let needle = query.query.as_deref();
         // One fixed candidate: the JSON-escaped longest non-empty needle line
@@ -827,16 +871,6 @@ impl GreptimeSession {
             let escaped = serde_json::to_string(longest).expect("a string always serializes");
             escaped[1..escaped.len() - 1].to_owned()
         });
-        // The escapes below are only reachable for needles that can actually
-        // BE written that way, so a plain ASCII needle keeps the single exact
-        // `strpos` predicate instead of `strpos(payload,'\u') > 0`, which
-        // matches nearly every row and turns each page back into a full scan.
-        let widens_unicode = candidate
-            .as_deref()
-            .is_some_and(|escaped| !escaped.chars().all(|c| c.is_ascii_graphic() || c == ' '));
-        let widens_solidus = candidate
-            .as_deref()
-            .is_some_and(|escaped| escaped.contains('/'));
         // Candidate pages stay bounded (Rust filters them); a plain list keeps
         // its single fetch because every row is a result.
         let page = if needle.is_some() {
@@ -844,33 +878,22 @@ impl GreptimeSession {
         } else {
             limit.max(1)
         };
-        let mut predicate = String::new();
-        if candidate.is_some() {
-            predicate.push_str(" AND (strpos(payload,$3::string)>0");
-            if widens_unicode {
-                predicate.push_str(" OR strpos(payload,chr(92)||'u')>0");
-            }
-            if widens_solidus {
-                predicate.push_str(" OR strpos(payload,chr(92)||'/')>0");
-            }
-            predicate.push(')');
-        } else {
-            // Keeps `$3` typed for the driver when no needle is bound.
-            predicate.push_str(" AND ($3::string IS NULL OR $3::string IS NOT NULL)");
-        }
+        let predicate = history_candidate_predicate(candidate.as_deref());
         // One keyset SQL for both scopes: the `(event_time, workspace_id,
-        // session_id, seq)` total order is strict, so a page that filtering
-        // made short still continues exactly where the last row ended, and a
-        // fixed `(workspace, session)` scope simply narrows the tie-breaks.
+        // session_id, seq)` order is the page order, and every row that would
+        // be returned is then checked against a newer version of its own
+        // `(workspace, session, seq)` (see `is_newest_version`), so the results
+        // are logical entries and a page boundary can neither repeat nor skip
+        // one.
         let sql = format!(
-            r#"SELECT workspace_id,session_id,seq,event_time,payload FROM session_entries
-WHERE ($1::string IS NULL OR workspace_id=$1::string) AND ($2::string IS NULL OR session_id=$2::string){predicate}
+            r#"SELECT e.workspace_id,e.session_id,e.seq,e.event_time,e.payload FROM session_entries e
+WHERE ($1::string IS NULL OR e.workspace_id=$1::string) AND ($2::string IS NULL OR e.session_id=$2::string){predicate}
 AND ($4::timestamp(9) IS NULL
- OR event_time<$4::timestamp(9)
- OR (event_time=$4::timestamp(9) AND (workspace_id<$5::string
- OR (workspace_id=$5::string AND (session_id<$6::string
- OR (session_id=$6::string AND seq<$7::bigint))))))
-ORDER BY event_time DESC,workspace_id DESC,session_id DESC,seq DESC LIMIT $8::bigint"#
+ OR e.event_time<$4::timestamp(9)
+ OR (e.event_time=$4::timestamp(9) AND (e.workspace_id<$5::string
+ OR (e.workspace_id=$5::string AND (e.session_id<$6::string
+ OR (e.session_id=$6::string AND e.seq<$7::bigint))))))
+ORDER BY e.event_time DESC,e.workspace_id DESC,e.session_id DESC,e.seq DESC LIMIT $8::bigint"#
         );
         let mut out = Vec::new();
         let mut after_time = query.after_event_time;
@@ -898,8 +921,8 @@ ORDER BY event_time DESC,workspace_id DESC,session_id DESC,seq DESC LIMIT $8::bi
             scanned += fetched;
             if let Some(last) = rows.last() {
                 // Continue strictly after the last CANDIDATE row (not the last
-                // match): a page that filtering made short must still reach
-                // the rows after it.
+                // match): a page that filtering made short must still reach the
+                // rows after it.
                 after_time = Some(last.get("event_time"));
                 after_workspace = Some(last.get("workspace_id"));
                 after_session = Some(last.get("session_id"));
@@ -914,6 +937,19 @@ ORDER BY event_time DESC,workspace_id DESC,session_id DESC,seq DESC LIMIT $8::bi
                     if !history_payload_matches(&payload, needle) {
                         continue;
                     }
+                }
+                // Logical-entry semantics: a superseded version is never
+                // returned, and the check is a point lookup on this row's own
+                // group (see the fn doc).
+                let row_workspace: String = row.get("workspace_id");
+                let row_session: String = row.get("session_id");
+                let row_seq: i64 = row.get("seq");
+                let row_event_time: chrono::NaiveDateTime = row.get("event_time");
+                if !self
+                    .is_newest_version(&row_workspace, &row_session, row_seq, row_event_time)
+                    .await?
+                {
+                    continue;
                 }
                 out.push(decode_history_row(&row)?);
             }
@@ -3423,6 +3459,47 @@ ORDER BY event_time DESC,workspace_id DESC,session_id DESC,seq DESC LIMIT $8::bi
         }
         Ok(labels)
     }
+
+    /// True when `(workspace, session, seq, event_time)` is the NEWEST physical
+    /// version of that logical entry. Append mode keeps every superseded
+    /// version of a `(workspace, session, seq)`; this point lookup — primary key
+    /// and time index, `LIMIT 1` — is what makes a search return logical
+    /// entries without folding the whole scope in SQL.
+    async fn is_newest_version(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        seq: i64,
+        event_time: chrono::NaiveDateTime,
+    ) -> Result<bool> {
+        let rows = self
+            .client
+            .query(
+                "SELECT 1 FROM session_entries WHERE workspace_id=$1::string AND session_id=$2::string \
+                 AND seq=$3::bigint AND event_time>$4::timestamp(9) LIMIT 1",
+                &[&workspace_id, &session_id, &seq, &event_time],
+            )
+            .await
+            .context("cannot verify the history entry version")?;
+        Ok(rows.is_empty())
+    }
+}
+
+/// The SQL candidate predicate for one needle.
+///
+/// It must be a SUPERSET of the exact matches, never a subset: the escaped
+/// needle line covers every canonically written payload, and the unconditional
+/// `\u` / `\/` alternatives cover the other legal JSON spellings of the same
+/// text (a writer may emit `"\u0041BC"` where the needle is `ABC`). Gating them
+/// on the needle's own characters would drop such a row BEFORE Rust can decide,
+/// i.e. turn the candidate set into a subset — the false negatives this
+/// predicate exists to prevent. `None` (a plain list) binds `$3` anyway so the
+/// driver still has a type for it.
+fn history_candidate_predicate(candidate: Option<&str>) -> String {
+    match candidate {
+        Some(_) => " AND (strpos(e.payload,$3::string)>0 OR strpos(e.payload,chr(92)||'u')>0 OR strpos(e.payload,chr(92)||'/')>0)".to_owned(),
+        None => " AND ($3::string IS NULL OR $3::string IS NOT NULL)".to_owned(),
+    }
 }
 
 /// Decode one candidate payload and keep it only when the exact search
@@ -5887,6 +5964,212 @@ mod tests {
             .await
             .unwrap_err();
         assert!(selected_bad.to_string().contains("cannot decode"));
+    }
+
+    /// `exact_seq` is enforced IN SQL: without the workspace it must still
+    /// return only that seq (one row per matching workspace), never "the newest
+    /// row of the session" — which is what a read used to get back.
+    #[tokio::test]
+    async fn history_exact_seq_never_returns_another_seq() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let wid = workspace_id();
+        let sid = format!("test-gt-history-exact-{}", crate::session::new_id());
+        let session = GreptimeSession::connect(&conn, &wid, &sid).await.unwrap();
+        let entries = (0..4)
+            .map(|seq| {
+                (
+                    seq,
+                    us_to_datetime(next_event_time_us()),
+                    "notice".to_owned(),
+                    serde_json::to_string(&SessionEntry::Notice {
+                        text: format!("row {seq}"),
+                    })
+                    .unwrap(),
+                    false,
+                )
+            })
+            .collect::<Vec<_>>();
+        session.insert_prepped(&entries).await.unwrap();
+
+        let scoped = session
+            .query_history(&HistoryQuery {
+                workspace_id: Some(wid.clone()),
+                session_id: Some(sid.clone()),
+                query: None,
+                after: None,
+                after_event_time: None,
+                exact_seq: Some(1),
+                limit: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            scoped.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![1]
+        );
+        // No workspace named: still exactly seq 1, one row per workspace.
+        let store_wide = session
+            .query_history(&HistoryQuery {
+                workspace_id: None,
+                session_id: Some(sid.clone()),
+                query: None,
+                after: None,
+                after_event_time: None,
+                exact_seq: Some(1),
+                limit: 2,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store_wide.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![1],
+            "an unqualified exact read must not fall back to another seq"
+        );
+        assert_eq!(store_wide[0].workspace_id, wid);
+    }
+
+    /// Append mode keeps superseded versions of a `(workspace, session, seq)`.
+    /// The SQL folds each group onto its newest `event_time`, so paging returns
+    /// LOGICAL entries: a page boundary can neither repeat nor skip one.
+    #[tokio::test]
+    async fn history_search_pages_logical_entries_across_superseded_versions() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let wid = workspace_id();
+        let sid = format!("test-gt-history-fold-{}", crate::session::new_id());
+        let session = GreptimeSession::connect(&conn, &wid, &sid).await.unwrap();
+        for seq in 0..6i64 {
+            for version in 0..2u8 {
+                let payload = serde_json::to_string(&SessionEntry::Notice {
+                    text: format!("entry {seq} v{version}"),
+                })
+                .unwrap();
+                session
+                    .client
+                    .execute(
+                        "INSERT INTO session_entries (workspace_id,session_id,seq,event_time,entry_kind,payload,schema_version,is_error) VALUES ($1,$2,$3,$4,'notice',$5,1,false)",
+                        &[
+                            &wid,
+                            &sid,
+                            &seq,
+                            &us_to_datetime(next_event_time_us()),
+                            &payload,
+                        ],
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let mut after: Option<(String, String, i64)> = None;
+        let mut after_time = None;
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            assert!(pages <= 12, "paging must terminate");
+            let page = session
+                .query_history(&HistoryQuery {
+                    workspace_id: Some(wid.clone()),
+                    session_id: Some(sid.clone()),
+                    query: None,
+                    after: after.clone(),
+                    after_event_time: after_time,
+                    exact_seq: None,
+                    limit: 4,
+                })
+                .await
+                .unwrap();
+            let Some(last) = page.last() else { break };
+            for entry in &page {
+                seen.push(entry.seq);
+            }
+            if page.len() < 4 {
+                break;
+            }
+            after = Some((last.workspace_id.clone(), last.session_id.clone(), last.seq));
+            after_time = last.event_time;
+        }
+        assert_eq!(
+            seen,
+            vec![5, 4, 3, 2, 1, 0],
+            "each logical entry appears exactly once, newest first"
+        );
+    }
+
+    /// The candidate predicate is a SUPERSET of the exact matches: it always
+    /// carries the `\uXXXX` / `\/` alternatives, so an alternately encoded
+    /// payload (`"\u0041BC"` for `ABC`) still reaches the Rust filter. Gating
+    /// them on the needle's own characters would silently drop those rows.
+    #[test]
+    fn candidate_predicate_never_loses_alt_encodings() {
+        let predicate = history_candidate_predicate(Some("ABC"));
+        for required in [
+            "strpos(e.payload,$3::string)>0",
+            "chr(92)||'u'",
+            "chr(92)||'/'",
+        ] {
+            assert!(
+                predicate.contains(required),
+                "the candidate set must stay a superset, missing {required}: {predicate}"
+            );
+        }
+        // A plain list still binds `$3` so the driver keeps a type for it.
+        assert!(history_candidate_predicate(None).contains("$3::string"));
+    }
+
+    /// A payload written with `\uXXXX` escapes stays searchable for the plain
+    /// needle — the exact-match filter must never see a smaller candidate set
+    /// than the real matches.
+    #[tokio::test]
+    async fn history_search_finds_alt_escaped_payloads() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let wid = workspace_id();
+        let marker = format!("alt-{}", crate::session::new_id());
+        let sid = format!("test-gt-history-alt-{}", crate::session::new_id());
+        let session = GreptimeSession::connect(&conn, &wid, &sid).await.unwrap();
+        // `"\u0041BC-<marker>"` decodes to `ABC-<marker>`; the needle therefore
+        // only exists in the payload in its ESCAPED spelling.
+        session
+            .client
+            .execute(
+                "INSERT INTO session_entries (workspace_id,session_id,seq,event_time,entry_kind,payload,schema_version,is_error) VALUES ($1,$2,0,$3,'message',$4,1,false)",
+                &[
+                    &wid,
+                    &sid,
+                    &us_to_datetime(next_event_time_us()),
+                    &format!(r#"{{"type":"message","message":{{"User":{{"content":"ABC-{marker}"}}}}}}"#),
+                ],
+            )
+            .await
+            .unwrap();
+        let found = session
+            .query_history(&HistoryQuery {
+                workspace_id: Some(wid.clone()),
+                session_id: Some(sid.clone()),
+                query: Some(format!("ABC-{marker}")),
+                after: None,
+                after_event_time: None,
+                exact_seq: None,
+                limit: 4,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            found.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![0],
+            "an ASCII needle must still match its \\uXXXX spelling"
+        );
     }
 
     /// Regression for the broad-candidate / exact-filter search: the SQL side

@@ -28,9 +28,12 @@ pub const HISTORY_SNIPPET_CHARS: usize = 200;
 /// Floor the page budget shrinks a snippet to before the page itself is cut
 /// short: a hit must always show some of the text it matched.
 const HISTORY_SNIPPET_MIN_CHARS: usize = 96;
-/// Byte budget for one rendered page of hits, comfortably under the 12 KiB
-/// provider copy bound. A longer page ends early and continues on its cursor.
-const HISTORY_HIT_PAGE_BYTES: usize = 9 * 1024;
+/// Byte budget for one WHOLE tool response — the outer object, every hit and
+/// `next_cursor` — comfortably under the 12 KiB provider copy bound. It is
+/// measured on the final serialized body, so a long cursor or a caller's long
+/// query can never eat the budget unnoticed. A longer page ends early and
+/// continues on its cursor.
+const HISTORY_RESPONSE_BYTES: usize = 9 * 1024;
 /// One `read` body budget in BYTES before it is served as an explicit
 /// `read_output ref=…` hint instead. `read` exists to hand back the body, so
 /// the budget is far more generous than a hit's snippet and stays under the
@@ -44,7 +47,7 @@ impl Tool for History {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "history".into(),
-            description: "Read logical transcripts. An omitted `scope` means `session`; omitted `workspace_id`/`session_id` default to the current workspace/session (in session scope, a `workspace_id` other than the current workspace requires `session_id`). `list`/`search` return lightweight hits — `workspace_id`, `session_id`, `seq`, `kind` and a bounded `snippet` — plus `next_cursor`; the full body is one `read` away, so pass the hit's `workspace_id`, `session_id` and `seq` to `read` (omitted `workspace_id` means the current workspace; a hit from another workspace must name it). `read` returns the entry body (a background completion's `output`, a message's text), and for a body too long to inline it says how to fetch it with `read_output ref=…`. `global` searches this configured store only. `search` matches `query` literally and case-sensitively over User content, Assistant text and tool calls (tool name plus the unparsed argument JSON), Notice text, and background-completion output and label; it does not search tool results, reasoning, compaction summaries, or other fields. A search is bounded to 60 seconds and to a fixed scan window: a timeout or an exhausted window is an explicit error, never an empty or partial result.".into(),
+            description: "Read logical transcripts. An omitted `scope` means `session`; omitted `workspace_id`/`session_id` default to the current workspace/session (in session scope, a `workspace_id` other than the current workspace requires `session_id`). `list`/`search` return lightweight hits — `workspace_id`, `session_id`, `seq`, `kind` and a bounded `snippet` — plus `next_cursor`; the body is one `read` away, so pass the hit's `workspace_id`, `session_id` and `seq` to `read`, which reads exactly that entry and never substitutes another workspace's row. Only when `workspace_id` is omitted does `read` fall back: the current workspace first, then a store-wide lookup by session and that exact `seq`, which reports an ambiguity error instead of choosing one when several workspaces hold it. A page can carry fewer hits than `limit` and still have `next_cursor` (the page is byte-budgeted and snippets shrink first): keep paging until `next_cursor` is null. `read` returns the entry body (a background completion's `output`, a message's text). A body over 8 KiB that IS a single persisted field of the CURRENT session's entry is served head+tail with a `read_output ref=…` that pages the rest; any other long body — another session's, or a projection of several fields — is returned whole as `text` with a `note`, because `read_output` refs only resolve against this session. `global` searches this configured store only. `search` matches `query` literally and case-sensitively over User content, Assistant text and tool calls (tool name plus the unparsed argument JSON), Notice text, and background-completion output and label; it does not search tool results, reasoning, compaction summaries, or other fields. A search is bounded to 60 seconds and to a fixed scan window: a timeout or an exhausted window is an explicit error, never an empty or partial result.".into(),
             parameters: json!({
                 "type": "object",
                 "oneOf": [
@@ -74,7 +77,10 @@ struct Cursor {
     scope: Scope,
     workspace_id: Option<String>,
     session_id: Option<String>,
-    query: Option<String>,
+    /// Digest of the request's query, never the query itself: a cursor must not
+    /// carry kilobytes of needle text into a byte-budgeted response.
+    #[serde(default)]
+    query_hash: Option<String>,
     after_workspace: String,
     after_session: String,
     after_seq: i64,
@@ -211,7 +217,7 @@ async fn execute_scoped(
             || cursor.scope != scope
             || cursor.workspace_id != workspace_id
             || cursor.session_id != session_id
-            || cursor.query != args.query
+            || cursor.query_hash != query_digest(args.query.as_deref())
         {
             return Err("history cursor does not match this request".into());
         }
@@ -290,19 +296,20 @@ async fn execute_scoped(
                     .await
                     .map_err(history_load_error)?;
                 for (seq, entry) in ordered_entries(&loaded) {
-                    if page.len() > args.limit {
-                        break 'scan;
-                    }
-                    scanned += 1;
-                    if scanned > HISTORY_SCAN_MAX_ROWS {
-                        return Err(window_exhausted(scanned));
-                    }
+                    // Rows at or above the cursor were delivered by an earlier
+                    // page: skip them BEFORE counting, so resuming near the end
+                    // of a long session never spends the scan window on rows
+                    // this request may not return.
                     if cursor.as_ref().is_some_and(|c| {
                         c.after_workspace == workspace
                             && c.after_session == session
                             && seq >= c.after_seq
                     }) {
                         continue;
+                    }
+                    scanned += 1;
+                    if scanned > HISTORY_SCAN_MAX_ROWS {
+                        return Err(window_exhausted(scanned));
                     }
                     if args.action == "search"
                         && !searchable_content(entry).is_some_and(|text| {
@@ -328,25 +335,18 @@ async fn execute_scoped(
         }
     }
     page.truncate(args.limit);
-    // A page is bounded by BYTES, not only by `limit`: every hit keeps its
-    // provenance and a match-centred snippet, and the rest continues on the
-    // cursor. Otherwise a page of long entries would again be head/tail
-    // truncated by the provider copy bound and read as "only a few hits".
-    let (hits, rendered) = hit_page(&page, args.query.as_deref());
-    if rendered < page.len() {
-        more = true;
-    }
-    let next_cursor = more
-        .then(|| next_cursor_for(&args, scope, &workspace_id, &session_id, &page[..rendered]))
-        .flatten();
-    Ok(json!({"entries": hits, "next_cursor": next_cursor}).to_string())
+    let cursor_for = |rendered: &[HistoryEntry]| {
+        next_cursor_for(&args, scope, &workspace_id, &session_id, rendered)
+    };
+    Ok(render_page(&page, args.query.as_deref(), more, &cursor_for))
 }
 
-/// Read one hit's body. `workspace_id` + `session_id` + `seq` are exactly the
-/// provenance `search`/`list` returned: an omitted `workspace_id` means the
-/// current workspace, but a hit that names another workspace is read THERE, and
-/// a miss in the current workspace retries store-wide by session id so a
-/// foreign hit stays readable even when the caller dropped `workspace_id`.
+/// Read one hit's body. A hit carries its full provenance — `workspace_id`,
+/// `session_id` and `seq` — and `read` looks up EXACTLY that entry; it never
+/// substitutes another workspace's row. The only convenience for a caller that
+/// names just `session_id` is a narrow fallback: the current workspace first,
+/// then a store-wide lookup by session + that exact seq, which REFUSES to choose
+/// when several workspaces hold it (an ambiguity error names them).
 async fn read_entry(
     store: &SessionStore,
     root: &std::path::Path,
@@ -356,30 +356,55 @@ async fn read_entry(
     args: &Args,
 ) -> Result<String, String> {
     let seq = args.seq.expect("validated");
-    let mut found = load_one(store, root, workspace_id.clone(), session_id.clone(), seq).await?;
-    if found.is_none() && args.workspace_id.is_none() && store.supports_history_query() {
-        found = load_one(store, root, None, session_id, seq).await?;
+    let scoped = load_exact(store, root, workspace_id, session_id.clone(), seq, 1).await?;
+    if let Some(entry) = scoped.into_iter().next() {
+        return Ok(render_read(&entry, root, session));
     }
-    let Some(entry) = found else {
-        return Err(
-            "history entry not found (pass the hit's `workspace_id` and `session_id` with `seq`)"
-                .into(),
-        );
-    };
-    Ok(render_read(&entry, root, session))
+    if args.workspace_id.is_some() || !store.supports_history_query() {
+        return Err(NOT_FOUND.into());
+    }
+    // Only a session id was given: look that exact seq up store-wide, but never
+    // pick one of several matches.
+    let found = load_exact(store, root, None, session_id, seq, 2).await?;
+    match found.as_slice() {
+        [] => Err(NOT_FOUND.into()),
+        [entry] => Ok(render_read(entry, root, session)),
+        many => {
+            let mut workspaces = many
+                .iter()
+                .map(|entry| entry.workspace_id.as_str())
+                .collect::<Vec<_>>();
+            workspaces.sort_unstable();
+            Err(format!(
+                "history entry is ambiguous: seq {seq} of session `{}` exists in {} workspaces ({}); \
+                 pass the hit's `workspace_id` to choose one",
+                many[0].session_id,
+                workspaces.len(),
+                workspaces.join(", ")
+            ))
+        }
+    }
 }
 
-/// Select exactly one logical entry, or `None` when it does not exist in the
-/// selected (or, with no workspace, any) namespace.
-async fn load_one(
+/// The model-facing miss: name what the hit actually carries.
+const NOT_FOUND: &str =
+    "history entry not found (pass the hit's `workspace_id` and `session_id` with `seq`)";
+
+/// Select the logical entries for exactly `seq` within `session_id`, folded to
+/// the newest physical version per workspace. With `workspace_id = None` the
+/// result holds one entry per matching workspace (the caller decides whether
+/// that is a unique hit or an ambiguous one); with a workspace it holds at most
+/// one.
+async fn load_exact(
     store: &SessionStore,
     root: &std::path::Path,
     workspace_id: Option<String>,
     session_id: Option<String>,
     seq: i64,
-) -> Result<Option<HistoryEntry>, String> {
+    limit: usize,
+) -> Result<Vec<HistoryEntry>, String> {
     if store.supports_history_query() {
-        let entries = store
+        return store
             .query_history(&HistoryQuery {
                 workspace_id,
                 session_id,
@@ -387,11 +412,10 @@ async fn load_one(
                 after: None,
                 after_event_time: None,
                 exact_seq: Some(seq),
-                limit: 1,
+                limit,
             })
             .await
-            .map_err(history_load_error)?;
-        return Ok(entries.into_iter().next());
+            .map_err(history_load_error);
     }
     let (workspace_id, session_id) = (
         workspace_id.expect("session workspace"),
@@ -410,7 +434,9 @@ async fn load_one(
             seq,
             event_time: None,
             entry,
-        }))
+        })
+        .into_iter()
+        .collect())
 }
 
 /// One `read` result: provenance plus the entry's readable body (a background
@@ -423,11 +449,17 @@ async fn load_one(
 /// provider-side bound carries its own (resolvable) tool-result ref.
 fn render_read(entry: &HistoryEntry, root: &std::path::Path, session: &str) -> String {
     let (body, field) = read_body(&entry.entry);
+    // A `read_output` ref pages ONE persisted field of THIS session's entry: it
+    // resolves against the runner's own store, so it is offered only when the
+    // entry belongs to the current workspace AND session and the body IS that
+    // single field. Nothing here is portable across sessions, and the tool
+    // description says so.
     let here = entry.workspace_id == derive_workspace_id(root) && entry.session_id == session;
     let reference = here
         .then_some(field)
         .flatten()
         .map(|field| crate::output_receipt::direct_ref(entry.seq, field));
+    let long = body.len() > HISTORY_READ_BYTES;
     let mut value = json!({
         "workspace_id": entry.workspace_id,
         "session_id": entry.session_id,
@@ -436,12 +468,23 @@ fn render_read(entry: &HistoryEntry, root: &std::path::Path, session: &str) -> S
         "bytes": body.len(),
     });
     match reference {
-        Some(reference) if body.len() > HISTORY_READ_BYTES => {
+        Some(reference) if long => {
             value["text"] = json!(bound_body(&body, &reference));
             value["truncated"] = json!(true);
             value["read_output"] = json!(reference);
         }
-        _ => value["text"] = json!(body),
+        _ => {
+            value["text"] = json!(body);
+            if long {
+                // Say why no ref came with it instead of implying the text was
+                // paged somewhere.
+                value["note"] = json!(format!(
+                    "body returned whole ({} bytes): a read_output ref pages only a single persisted \
+                     field of the CURRENT session's entry, so none is offered for this one",
+                    body.len()
+                ));
+            }
+        }
     }
     value.to_string()
 }
@@ -509,13 +552,18 @@ fn read_body(entry: &SessionEntry) -> (String, Option<FieldId>) {
     }
 }
 
-/// Render one page of lightweight hits: provenance, `kind` and a bounded
-/// match-centred snippet, never the entry body. The snippet shrinks first
-/// (down to a floor that still shows the match) and only then does the page end
-/// early, so the rendered page always fits the provider's copy bound — the
-/// truncation that used to hide most hits. Returns the hits and how many page
-/// entries were rendered.
-fn hit_page(page: &[HistoryEntry], query: Option<&str>) -> (Vec<Value>, usize) {
+/// Render one page's response: lightweight hits plus the continuation cursor,
+/// inside [`HISTORY_RESPONSE_BYTES`]. The budget is measured on the FINAL
+/// serialized body, so the outer object and the cursor are paid for too. The
+/// snippet shrinks first (down to a floor that still shows the match) and only
+/// then does the page end early — a cut page keeps the cursor of its last
+/// RENDERED hit, so nothing is dropped or repeated.
+fn render_page(
+    page: &[HistoryEntry],
+    query: Option<&str>,
+    more: bool,
+    cursor_for: &dyn Fn(&[HistoryEntry]) -> Option<String>,
+) -> String {
     let mut chars = HISTORY_SNIPPET_CHARS;
     let mut take = page.len();
     loop {
@@ -523,9 +571,13 @@ fn hit_page(page: &[HistoryEntry], query: Option<&str>) -> (Vec<Value>, usize) {
             .iter()
             .map(|entry| hit_value(entry, query, chars))
             .collect::<Vec<_>>();
-        let size = serde_json::to_string(&hits).map_or(usize::MAX, |body| body.len());
-        if size <= HISTORY_HIT_PAGE_BYTES || (chars <= HISTORY_SNIPPET_MIN_CHARS && take <= 1) {
-            return (hits, take);
+        let cursor = (more || take < page.len())
+            .then(|| cursor_for(&page[..take]))
+            .flatten();
+        let body = json!({"entries": hits, "next_cursor": cursor}).to_string();
+        if body.len() <= HISTORY_RESPONSE_BYTES || (chars <= HISTORY_SNIPPET_MIN_CHARS && take <= 1)
+        {
+            return body;
         }
         if chars > HISTORY_SNIPPET_MIN_CHARS {
             chars = (chars * 3 / 4).max(HISTORY_SNIPPET_MIN_CHARS);
@@ -563,62 +615,60 @@ fn hit_kind(entry: &SessionEntry) -> &'static str {
     }
 }
 
-/// A match-centred excerpt of at most `max_chars` CHARACTERS, with `…` where
-/// the text was cut, so a hit shows why it matched. Whitespace runs collapse to
-/// single spaces so a multi-line entry reads as one snippet.
+/// A VERBATIM window of `text` around the actual match, at most `max_chars`
+/// CHARACTERS, with `…` on each side that was elided.
+///
+/// The window is positioned from the match's REAL offset in `text` — never from
+/// a re-rendered copy whose offsets have shifted — so the hit that made this row
+/// match is inside it. A marker character is reserved only on a side that
+/// actually loses text, so a one-character match at the very end of the text
+/// still appears instead of being eaten by a trailing `…`.
 fn snippet(text: &str, needle: Option<&str>, max_chars: usize) -> String {
-    let flat = collapse_ws(text);
-    let chars: Vec<char> = flat.chars().collect();
+    let chars: Vec<char> = text.chars().collect();
     let total = chars.len();
     if total <= max_chars {
-        return flat;
+        return text.to_owned();
     }
-    // Centre the window on the match; a needle that only matched across a
-    // field join has no contiguous occurrence, so its longest line is used.
-    let at = needle
-        .and_then(|needle| {
-            flat.find(needle)
-                .or_else(|| longest_line(needle).and_then(|line| flat.find(line)))
-        })
-        .map_or(0, |byte| flat[..byte].chars().count());
-    let budget = max_chars.max(2);
+    let budget = max_chars.max(3);
+    let at = match_offset(text, needle);
     let lead = (budget / 3).min(60);
-    let start = at.saturating_sub(lead).min(total - budget);
-    let mut end = (start + budget).min(total);
+    let start = at.saturating_sub(lead);
     let head_cut = start > 0;
-    if head_cut {
-        end -= 1;
-    }
-    if end < total {
-        end -= 1;
-    }
+    let room = budget - usize::from(head_cut);
+    let available = total - start;
+    let tail_cut = available > room;
+    let content = if tail_cut { room - 1 } else { available }
+        .max(1)
+        .min(available);
+    let end = start + content;
     let mut out = String::with_capacity(budget);
     if head_cut {
         out.push('…');
     }
     out.extend(chars[start..end].iter());
-    if end < total {
+    if tail_cut {
         out.push('…');
     }
     out
 }
 
-/// Collapse every whitespace run to one space and trim the ends.
-fn collapse_ws(text: &str) -> String {
-    let mut out = String::with_capacity(text.len().min(4096));
-    let mut pending_space = false;
-    for ch in text.chars() {
-        if ch.is_whitespace() {
-            pending_space = !out.is_empty();
-            continue;
-        }
-        if pending_space {
-            out.push(' ');
-            pending_space = false;
-        }
-        out.push(ch);
-    }
-    out
+/// The match's offset in CHARACTERS within the ORIGINAL text. A needle that
+/// only matched across a projected field join has no contiguous occurrence, so
+/// its longest non-empty line is used instead; with no needle (a `list` hit) the
+/// window starts at the top.
+fn match_offset(text: &str, needle: Option<&str>) -> usize {
+    needle
+        .and_then(|needle| {
+            text.find(needle)
+                .or_else(|| longest_line(needle).and_then(|line| text.find(line)))
+        })
+        .map_or(0, |byte| text[..byte].chars().count())
+}
+
+/// The first 16 hex digits of the request's query: a cursor carries this instead
+/// of the query text, so paging never spends the response budget on the needle.
+fn query_digest(query: Option<&str>) -> Option<String> {
+    query.map(|query| crate::agent::image_sha256(query.as_bytes())[..16].to_owned())
 }
 
 fn longest_line(needle: &str) -> Option<&str> {
@@ -660,7 +710,7 @@ fn next_cursor_for(
             scope,
             workspace_id: workspace_id.clone(),
             session_id: session_id.clone(),
-            query: args.query.clone(),
+            query_hash: query_digest(args.query.as_deref()),
             after_workspace: entry.workspace_id.clone(),
             after_session: entry.session_id.clone(),
             after_seq: entry.seq,
@@ -1964,7 +2014,7 @@ mod tests {
                 (ws_b.clone(), "z".into(), 0)
             ]
         );
-        let second_page: Value = serde_json::from_str(&execute(&current, &a, "same", &json!({"action":"search","scope":"global","query":"needle","limit":1,"cursor":serde_json::to_string(&Cursor { action: "search".into(), scope: Scope::Global, workspace_id: None, session_id: None, query: Some("needle".into()), after_workspace: ws_a.clone(), after_session: "same".into(), after_seq: 0, after_event_time: None }) .unwrap()})).await.unwrap()).unwrap();
+        let second_page: Value = serde_json::from_str(&execute(&current, &a, "same", &json!({"action":"search","scope":"global","query":"needle","limit":1,"cursor":serde_json::to_string(&Cursor { action: "search".into(), scope: Scope::Global, workspace_id: None, session_id: None, query_hash: query_digest(Some("needle")), after_workspace: ws_a.clone(), after_session: "same".into(), after_seq: 0, after_event_time: None }) .unwrap()})).await.unwrap()).unwrap();
         assert!(!second_page["entries"].as_array().unwrap().is_empty());
         let selected: Value = serde_json::from_str(&execute(&current,&a,"same",&json!({"action":"read","scope":"session","workspace_id":ws_b,"session_id":"same","seq":0})).await.unwrap()).unwrap();
         assert_eq!(selected["text"], "needle b0");
@@ -2359,5 +2409,307 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fallback["text"], json!("foreign body"));
+    }
+
+    /// A hit's `seq` is exact: reading a workspace that does not hold it is a
+    /// miss, never another workspace's row (the old store-wide retry dropped the
+    /// seq predicate and could return a different entry entirely).
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn read_never_substitutes_a_different_seq_or_workspace() {
+        use crate::config::SessionBackend;
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("exact.db");
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let backend = SessionBackend::Sqlite {
+            path: Some(db.to_str().unwrap().to_owned()),
+        };
+        let current = SessionStore::connect(&backend, &a, "mine").await.unwrap();
+        current
+            .append(&a, "mine", &[notice("mine 0"), notice("mine 1")])
+            .await
+            .unwrap();
+        let foreign = SessionStore::connect(&backend, &b, "theirs").await.unwrap();
+        foreign
+            .append(&b, "theirs", &[notice("theirs 0")])
+            .await
+            .unwrap();
+        let ws_b = derive_workspace_id(&b);
+
+        // `theirs` has seq 0 only: seq 5 must NOT resolve to another seq.
+        let missing = execute(
+            &current,
+            &a,
+            "mine",
+            &json!({"action":"read","workspace_id":ws_b,"session_id":"theirs","seq":5}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            missing.contains("not found"),
+            "a missing seq is a miss, got: {missing}"
+        );
+        // The same miss without a workspace must not fall back to the current
+        // workspace's `mine` session either.
+        let wrong_session = execute(
+            &current,
+            &a,
+            "mine",
+            &json!({"action":"read","session_id":"theirs","seq":5}),
+        )
+        .await
+        .unwrap_err();
+        assert!(wrong_session.contains("not found"), "{wrong_session}");
+        // seq 0 of `theirs` is the real entry, in ITS workspace.
+        let exact: Value = serde_json::from_str(
+            &execute(
+                &current,
+                &a,
+                "mine",
+                &json!({"action":"read","workspace_id":ws_b,"session_id":"theirs","seq":0}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(exact["text"], json!("theirs 0"));
+        assert_eq!(exact["workspace_id"], json!(ws_b));
+    }
+
+    /// The same session id + seq in two OTHER workspaces is an ambiguity error
+    /// that names them; it is never "the first row wins".
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn read_reports_an_ambiguous_cross_workspace_hit() {
+        use crate::config::SessionBackend;
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("ambiguous.db");
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        let c = temp.path().join("c");
+        for root in [&a, &b, &c] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        let backend = SessionBackend::Sqlite {
+            path: Some(db.to_str().unwrap().to_owned()),
+        };
+        let current = SessionStore::connect(&backend, &a, "mine").await.unwrap();
+        current.append(&a, "mine", &[notice("mine")]).await.unwrap();
+        for (root, text) in [(&b, "from b"), (&c, "from c")] {
+            let store = SessionStore::connect(&backend, root, "dup").await.unwrap();
+            store.append(root, "dup", &[notice(text)]).await.unwrap();
+        }
+        let error = execute(
+            &current,
+            &a,
+            "mine",
+            &json!({"action":"read","session_id":"dup","seq":0}),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(
+            error.contains(&derive_workspace_id(&b)) && error.contains(&derive_workspace_id(&c)),
+            "the error names every workspace holding it: {error}"
+        );
+        // Naming the workspace resolves it (no ambiguity, no guessing).
+        let chosen: Value = serde_json::from_str(
+            &execute(
+                &current,
+                &a,
+                "mine",
+                &json!({"action":"read","workspace_id":derive_workspace_id(&c),"session_id":"dup","seq":0}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(chosen["text"], json!("from c"));
+    }
+
+    /// Root cause for the paging cost: the scan window counts the rows THIS
+    /// request examines. Rows at or above the cursor belong to earlier pages and
+    /// must not spend it, so a long session whose every row matches still pages
+    /// to the end without a false "window exhausted".
+    #[tokio::test]
+    async fn resuming_near_the_end_of_a_long_session_does_not_exhaust_the_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let rows = crate::session_store::HISTORY_SCAN_MAX_ROWS + 200;
+        let entries = (0..rows)
+            .map(|index| notice(&format!("needle {index}")))
+            .collect::<Vec<_>>();
+        SessionStore::Jsonl
+            .append(temp.path(), "long", &entries)
+            .await
+            .unwrap();
+        let mut arguments = json!({"action":"search","query":"needle","limit":100});
+        let mut seen = 0usize;
+        let mut pages = 0usize;
+        loop {
+            pages += 1;
+            assert!(pages <= 64, "paging must terminate");
+            let body = execute(&SessionStore::Jsonl, temp.path(), "long", &arguments)
+                .await
+                .unwrap_or_else(|error| panic!("page {pages} failed: {error}"));
+            let value: Value = serde_json::from_str(&body).unwrap();
+            seen += value["entries"].as_array().unwrap().len();
+            if value["next_cursor"].is_null() {
+                break;
+            }
+            arguments["cursor"] = value["next_cursor"].clone();
+        }
+        assert_eq!(seen, rows, "every row is reachable, exactly once");
+    }
+
+    /// The page budget is measured on the FINAL response, so a long query can
+    /// never be smuggled through the cursor and blow the provider bound.
+    #[tokio::test]
+    async fn a_long_query_cannot_overflow_the_response_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let needle = "q".repeat(6 * 1024);
+        let entries = (0..120)
+            .map(|index| notice(&format!("{index} {needle} tail")))
+            .collect::<Vec<_>>();
+        SessionStore::Jsonl
+            .append(temp.path(), "wide", &entries)
+            .await
+            .unwrap();
+        let arguments = json!({"action":"search","query":needle,"limit":100});
+        let body = execute(&SessionStore::Jsonl, temp.path(), "wide", &arguments)
+            .await
+            .unwrap();
+        assert!(
+            body.len() < 12 * 1024,
+            "the response is {} bytes with a {} byte query",
+            body.len(),
+            needle.len()
+        );
+        let value: Value = serde_json::from_str(&body).unwrap();
+        let cursor = value["next_cursor"].as_str().expect("more hits remain");
+        assert!(
+            cursor.len() < 512,
+            "the cursor carries a query digest, not the query: {} bytes",
+            cursor.len()
+        );
+        assert!(!value["entries"].as_array().unwrap().is_empty());
+    }
+
+    /// A long body from ANOTHER session is returned whole and says why it has no
+    /// `read_output` ref (that ref only resolves against this session's store).
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_foreign_long_body_is_whole_and_says_why_it_is_not_pageable() {
+        use crate::config::SessionBackend;
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("foreign-long.db");
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let backend = SessionBackend::Sqlite {
+            path: Some(db.to_str().unwrap().to_owned()),
+        };
+        let current = SessionStore::connect(&backend, &a, "mine").await.unwrap();
+        current.append(&a, "mine", &[notice("mine")]).await.unwrap();
+        let output = format!("head\n{}\ntail", "z".repeat(12 * 1024));
+        let foreign = SessionStore::connect(&backend, &b, "theirs").await.unwrap();
+        foreign
+            .append(
+                &b,
+                "theirs",
+                &[SessionEntry::BackgroundCompletion {
+                    id: 3,
+                    output: output.clone(),
+                    label: None,
+                    started_at_ms: None,
+                    duration_ms: None,
+                    exit_code: None,
+                    signal: None,
+                    status: None,
+                    kind: None,
+                    cancellation_source: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let read: Value = serde_json::from_str(
+            &execute(
+                &current,
+                &a,
+                "mine",
+                &json!({"action":"read","workspace_id":derive_workspace_id(&b),"session_id":"theirs","seq":0}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read["text"], json!(output), "the body is not truncated");
+        assert!(read.get("read_output").is_none());
+        assert!(
+            read["note"].as_str().unwrap().contains("CURRENT session"),
+            "the note explains the ref is session-local: {}",
+            read["note"]
+        );
+    }
+
+    /// The snippet maps its window from the match's REAL position in the entry
+    /// text: a long prefix cannot push the match out, and a match at the very end
+    /// is not eaten by the trailing ellipsis.
+    #[tokio::test]
+    async fn snippets_keep_the_match_at_both_ends_of_a_long_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        // One character, as the very last char of the text.
+        let trailing = format!("{}Z", "x".repeat(6000));
+        let double_space = format!("{}foo  bar{}", "y".repeat(6000), "w".repeat(200));
+        SessionStore::Jsonl
+            .append(
+                temp.path(),
+                "edges",
+                &[notice(&trailing), notice(&double_space)],
+            )
+            .await
+            .unwrap();
+
+        let tail: Value = serde_json::from_str(
+            &execute(
+                &SessionStore::Jsonl,
+                temp.path(),
+                "edges",
+                &json!({"action":"search","query":"Z"}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let snippet = tail["entries"][0]["snippet"].as_str().unwrap();
+        assert!(
+            snippet.ends_with('Z'),
+            "a one-character match at the very end must survive, got: {snippet}"
+        );
+        assert!(
+            !snippet.ends_with("…"),
+            "no trailing ellipsis when nothing follows the match: {snippet}"
+        );
+
+        let spaced: Value = serde_json::from_str(
+            &execute(
+                &SessionStore::Jsonl,
+                temp.path(),
+                "edges",
+                &json!({"action":"search","query":"foo  bar"}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let snippet = spaced["entries"][0]["snippet"].as_str().unwrap();
+        assert!(
+            snippet.contains("foo  bar"),
+            "the snippet is verbatim around the match, got: {snippet}"
+        );
+        assert!(snippet.starts_with('…'), "{snippet}");
     }
 }

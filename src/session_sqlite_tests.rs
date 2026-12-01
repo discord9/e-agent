@@ -992,6 +992,83 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
     );
 }
 
+/// Append semantics keep every superseded physical version of a
+/// `(workspace, session, seq)`. Selection must return ONE logical entry — the
+/// newest version — so paging can neither repeat nor skip an entry at a page
+/// boundary, whatever the version count.
+#[tokio::test]
+async fn history_query_pages_logical_entries_across_superseded_versions() {
+    async fn page_seqs(session: &SqliteSession, limit: usize) -> Vec<i64> {
+        let mut arguments_after: Option<(String, String, i64)> = None;
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            assert!(pages <= 12, "paging must terminate");
+            let page = session
+                .query_history(&HistoryQuery {
+                    workspace_id: Some(session.workspace_id.clone()),
+                    session_id: Some(session.session_id.clone()),
+                    query: None,
+                    after: arguments_after.clone(),
+                    after_event_time: None,
+                    exact_seq: None,
+                    limit,
+                })
+                .await
+                .unwrap();
+            let Some(last) = page.last() else {
+                break;
+            };
+            for entry in &page {
+                seen.push(entry.seq);
+            }
+            if page.len() < limit {
+                break;
+            }
+            arguments_after = Some((last.workspace_id.clone(), last.session_id.clone(), last.seq));
+        }
+        seen
+    }
+
+    let (_dir, session, _sid) = fresh_session().await;
+    // Six logical entries, each written twice: the second write is the winner.
+    {
+        let conn = session.conn.lock().await;
+        for seq in 0..6i64 {
+            for version in 0..2u8 {
+                let payload = serde_json::to_string(&SessionEntry::Notice {
+                    text: format!("entry {seq} v{version}"),
+                })
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO session_entries (workspace_id,session_id,seq,event_time_us,entry_kind,payload,schema_version,is_error) VALUES (?1,?2,?3,?4,'notice',?5,1,0)",
+                    (
+                        session.workspace_id.as_str(),
+                        session.session_id.as_str(),
+                        seq,
+                        next_event_time_us(),
+                        payload,
+                    ),
+                )
+                .await
+                .unwrap();
+            }
+        }
+    }
+    let expected = vec![5i64, 4, 3, 2, 1, 0];
+    assert_eq!(
+        page_seqs(&session, 4).await,
+        expected,
+        "one page boundary splits the entries, and each appears exactly once"
+    );
+    assert_eq!(
+        page_seqs(&session, 1).await,
+        expected,
+        "a one-entry page still never repeats or skips a logical entry"
+    );
+}
+
 /// A background completion's `output` AND its `label` are searchable through
 /// the SQL projection, exactly like `history::searchable_content` — the child's
 /// final receipt is the only copy of that text in the parent transcript, so a

@@ -1300,6 +1300,12 @@ pub struct HistoryEntry {
 /// One bounded logical-history selection. SQL backends resolve winners and
 /// select keys in the database; JSONL retains its existing file fallback.
 ///
+/// `exact_seq` is an EXACT logical lookup: the store returns only rows with that
+/// `seq` (folded to the newest physical version per workspace). With
+/// [`Self::workspace_id`] set it yields at most one entry; with it unset it
+/// yields one entry PER matching workspace, so a caller can report an ambiguous
+/// cross-workspace hit instead of taking whichever row sorted first.
+///
 /// Paging is keyset-only: [`Self::after`] is the last returned
 /// `(workspace_id, session_id, seq)` and, for backends whose total order is
 /// event-time based ([`SessionStore::history_query_uses_event_time_keyset`]),
