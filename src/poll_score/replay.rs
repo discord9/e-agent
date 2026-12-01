@@ -219,14 +219,24 @@ fn replay(episode: &Episode) -> Replayed {
         // `bash background: true` always starts a background task in the live
         // path, so the launch flag is inferred when a corpus only records the
         // argument.
-        let started = call.background_started
-            || (call.name == "bash"
-                && !call.error
-                && call
-                    .args
-                    .get("background")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false));
+        // The success condition gates the WHOLE inference: a corpus flag or an
+        // error body containing the launch phrase must not mark a failed call.
+        // `detached: true` is successful but reports background_started=false
+        // in the live tool, so it is excluded too.
+        let detached = call
+            .args
+            .get("detached")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let started = !call.error
+            && !detached
+            && (call.background_started
+                || (call.name == "bash"
+                    && call
+                        .args
+                        .get("background")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)));
         if call.guard_answered {
             // Guard answer: one decay + a None slot + A/B truncation. It is
             // neither dropped nor fed to observe, matching the runner.
@@ -748,6 +758,65 @@ fn a_guard_answer_decays_and_occupies_a_slot() {
             .iter()
             .any(|hit| hit.call == 3 && hit.signal == "A"),
         "the guard truncated A at the final read: {:?}",
+        replayed.hits
+    );
+}
+
+/// A detached bash launch is successful but reports
+/// `background_started=false` in the live tool: the replay must observe it,
+/// not treat it as a side effect.
+#[test]
+fn a_detached_launch_is_observed() {
+    let call = serde_json::json!({
+        "name": "bash",
+        "args": {"command": "sleep 5", "background": true, "detached": true},
+        "result": "started background task 1: sleep 5"
+    });
+    let episode: Episode = serde_json::from_value(serde_json::json!({
+        "id": "detached",
+        "calls": [call, call, call]
+    }))
+    .expect("detached episode parses");
+    let replayed = replay(&episode);
+    assert!(
+        replayed.hits.iter().any(|hit| hit.signal == "A"),
+        "the detached calls are ordinary observations: {:?}",
+        replayed.hits
+    );
+    assert!(
+        replayed.reminder.is_some(),
+        "three identical observations cross: {:?}",
+        replayed.hits
+    );
+}
+
+/// The success condition gates the whole inference: a failed call whose error
+/// body contains the launch phrase (and an old corpus flag) is not a launch.
+/// It must still feed C: two failed `sleep` calls with the mislabel would
+/// otherwise stay at A's 2 points and never cross.
+#[test]
+fn an_error_body_with_the_launch_phrase_is_not_a_launch() {
+    let call = serde_json::json!({
+        "name": "bash",
+        "args": {"command": "sleep 5", "background": true},
+        "result": "started background task 1: boot failed",
+        "error": true,
+        "background_started": true
+    });
+    let episode: Episode = serde_json::from_value(serde_json::json!({
+        "id": "failed-launch",
+        "calls": [call, call]
+    }))
+    .expect("error episode parses");
+    let replayed = replay(&episode);
+    assert!(
+        replayed.hits.iter().any(|hit| hit.signal == "C"),
+        "the failed sleep still feeds C: {:?}",
+        replayed.hits
+    );
+    assert!(
+        replayed.reminder.is_some(),
+        "A (+2) and C (+1) cross: {:?}",
         replayed.hits
     );
 }

@@ -414,21 +414,7 @@ fn mine_session(text: &str) -> (Vec<MinedTurn>, usize) {
                     let mut saw_launch = false;
                     let mut saw_other = false;
                     for call in &mut turn.calls[batch..] {
-                        // Only the call itself can say it launched background
-                        // work: its `background: true` argument or the
-                        // "started background task …" receipt. A read in the
-                        // same mixed batch must not inherit the flag.
-                        let arg_launch = !call.error
-                            && call
-                                .args
-                                .get("background")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                        let receipt = call
-                            .result
-                            .as_deref()
-                            .is_some_and(|result| result.contains("started background task"));
-                        if arg_launch || receipt {
+                        if is_background_launch(call) {
                             call.background_started = true;
                             saw_launch = true;
                         } else {
@@ -454,6 +440,42 @@ fn mine_session(text: &str) -> (Vec<MinedTurn>, usize) {
     }
     turns.extend(current.take().and_then(MinedTurn::finish));
     (turns, bad)
+}
+
+/// A successful, non-detached bash launch: `background: true`, or the strict
+/// `started background task <id>:` receipt. Only `bash` can produce that
+/// receipt; a read whose text merely CONTAINS the phrase is not a launch. A
+/// detached command returns the receipt too, but the live tool reports
+/// `background_started = false` for it (`src/tools/bash.rs:273-289`), so it is
+/// excluded here as well.
+fn is_background_launch(call: &MinedCall) -> bool {
+    if call.error || call.name != "bash" {
+        return false;
+    }
+    if call
+        .args
+        .get("detached")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let background = call
+        .args
+        .get("background")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    background || call.result.as_deref().is_some_and(started_task_receipt)
+}
+
+/// The bash background receipt, anchored to its exact prefix and numeric id:
+/// `started background task 12: label`. Substring matches are deliberately
+/// rejected.
+fn started_task_receipt(result: &str) -> bool {
+    result
+        .strip_prefix("started background task ")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(id, _)| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// True when the shipped snapshot guard already answered this result, so the
@@ -1045,7 +1067,12 @@ mod extraction_tests {
                 "started background task 1: cargo build",
                 false,
             ),
-            result("call_1", "read_file", "hello", false),
+            result(
+                "call_1",
+                "read_file",
+                "let note = \"started background task 7: this is source text\";",
+                false,
+            ),
             SessionEntry::Notice {
                 text: BACKGROUND_REMINDER.to_owned(),
             },
@@ -1059,7 +1086,60 @@ mod extraction_tests {
         assert!(calls[0].background_started, "the launch is identifiable");
         assert!(
             !calls[1].background_started,
-            "the read did not launch anything"
+            "a read whose TEXT contains the receipt phrase did not launch anything"
+        );
+        assert_eq!(turns[0].uncertain_background_batches, 1);
+    }
+
+    /// Detached and failed bash calls are not launches even when their result
+    /// text contains the receipt phrase.
+    #[test]
+    fn a_detached_or_failed_receipt_is_not_a_launch() {
+        let detached = vec![
+            prompt("detach it"),
+            round(
+                None,
+                &[(
+                    "bash",
+                    r#"{"command":"sleep 9","background":true,"detached":true}"#,
+                )],
+            ),
+            result(
+                "call_0",
+                "bash",
+                "started background task 1: sleep 9",
+                false,
+            ),
+            SessionEntry::Notice {
+                text: BACKGROUND_REMINDER.to_owned(),
+            },
+        ];
+        let (turns, bad) = mine_session(&session_text(&detached));
+        assert_eq!(bad, 0);
+        assert!(
+            !turns[0].calls[0].background_started,
+            "detached is not a launch"
+        );
+        assert_eq!(turns[0].uncertain_background_batches, 1);
+
+        let failed = vec![
+            prompt("fail it"),
+            round(None, &[("bash", r#"{"command":"make","background":true}"#)]),
+            result(
+                "call_0",
+                "bash",
+                "started background task 2: boot failed",
+                true,
+            ),
+            SessionEntry::Notice {
+                text: BACKGROUND_REMINDER.to_owned(),
+            },
+        ];
+        let (turns, bad) = mine_session(&session_text(&failed));
+        assert_eq!(bad, 0);
+        assert!(
+            !turns[0].calls[0].background_started,
+            "an error is not a launch"
         );
         assert_eq!(turns[0].uncertain_background_batches, 1);
     }
