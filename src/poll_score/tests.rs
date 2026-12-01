@@ -153,6 +153,84 @@ fn g_skips_repeated_writes_unless_the_write_failed() {
     assert_eq!(watch.hits(), [Notice::Window]);
 }
 
+/// H counts one fingerprint across the WHOLE turn, so a loop whose identical
+/// calls are more than 12 calls apart still accumulates; the fifth occurrence
+/// starts scoring and the seventh crosses.
+#[test]
+fn h_counts_a_spaced_repeat_across_the_whole_turn() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    let a = r#"{"path":"a.rs"}"#;
+    let mut last = None;
+    for occurrence in 0..7 {
+        last = call(&mut watch, "read_file", a, "same");
+        if occurrence < 6 {
+            for gap in 0..13 {
+                let path = format!(r#"{{"path":"gap{occurrence}_{gap}"}}"#);
+                assert_eq!(call(&mut watch, "read_file", &path, "same"), None);
+            }
+        }
+    }
+    assert_eq!(watch.score(), NOTICE_AT);
+    assert_eq!(last, Some(Notice::Turn));
+    assert_eq!(watch.hits(), [Notice::Turn]);
+}
+
+/// H never sees a successful side effect (it does not reach observe), but a
+/// failed side effect is ordinary evidence and counts.
+#[test]
+fn h_skips_successful_side_effects_but_counts_failures() {
+    let write = r#"{"path":"a.txt","content":"x"}"#;
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    for _ in 0..5 {
+        assert_eq!(call(&mut watch, "write_file", write, "wrote 1 byte"), None);
+    }
+    assert_eq!(watch.score(), 0);
+    assert!(
+        !watch.hits().contains(&Notice::Turn),
+        "successful writes never feed H: {:?}",
+        watch.hits()
+    );
+
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    let error = "write failed: permission denied";
+    for _ in 0..5 {
+        let _ = failed(&mut watch, "write_file", write, error);
+    }
+    assert!(
+        watch.hits().contains(&Notice::Turn),
+        "failed writes feed H: {:?}",
+        watch.hits()
+    );
+}
+
+/// H's counters are per turn: four occurrences in one turn do not make the
+/// fifth occurrence of the NEXT turn a hit.
+#[test]
+fn start_turn_resets_the_whole_turn_counts() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    let a = r#"{"path":"a.rs"}"#;
+    for occurrence in 0..4 {
+        assert_eq!(call(&mut watch, "read_file", a, "same"), None);
+        for gap in 0..13 {
+            let path = format!(r#"{{"path":"gap{occurrence}_{gap}"}}"#);
+            assert_eq!(call(&mut watch, "read_file", &path, "same"), None);
+        }
+    }
+    assert_eq!(watch.score(), 0);
+    assert!(!watch.hits().contains(&Notice::Turn));
+    watch.start_turn();
+    assert_eq!(call(&mut watch, "read_file", a, "same"), None);
+    assert!(
+        !watch.hits().contains(&Notice::Turn),
+        "the count restarted at one: {:?}",
+        watch.hits()
+    );
+}
+
 /// A successful side effect is real work: it resets C/D/E/F's streak state,
 /// so failures/wait commands on either side do not add up. The score, window,
 /// and latch are untouched.
@@ -1343,6 +1421,7 @@ fn every_detector_maps_to_its_own_text() {
     assert_eq!(Notice::WaitTalk.text(), WAIT_TALK_NOTICE);
     assert_eq!(Notice::SameError.text(), SAME_ERROR_NOTICE);
     assert_eq!(Notice::Window.text(), WINDOW_REPEAT_NOTICE);
+    assert_eq!(Notice::Turn.text(), WINDOW_REPEAT_NOTICE);
     let cited = Notice::Window.cited_text(2, None);
     assert!(cited.starts_with(WINDOW_REPEAT_NOTICE), "{cited}");
     assert!(cited.contains("round 2"), "{cited}");

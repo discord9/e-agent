@@ -77,6 +77,9 @@ impl poll_score::Notice {
             poll_score::Notice::WaitTalk => WAIT_TALK_NOTICE,
             poll_score::Notice::SameError => SAME_ERROR_NOTICE,
             poll_score::Notice::Window => WINDOW_REPEAT_NOTICE,
+            // H has no text of its own; its whole-turn repeat uses the same
+            // "same result repeated" advice.
+            poll_score::Notice::Turn => WINDOW_REPEAT_NOTICE,
         }
     }
 

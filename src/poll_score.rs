@@ -3,7 +3,7 @@
 //! `get_background_tasks` renders only `#id: label (role)`, optional tags and
 //! (for bash tasks) the full command — no output, no progress, no timestamps —
 //! and a background completion is pushed into the next model call on its own,
-//! so an identical second call cannot change the answer. Seven BINARY
+//! so an identical second call cannot change the answer. Eight BINARY
 //! detectors watch finished tool calls and the current turn's reasoning; a hit
 //! is silent. It adds its points to the turn's score, and only when the score
 //! reaches [`NOTICE_AT`] does the caller — the runner's turn loop
@@ -15,16 +15,18 @@
 //! ## The score
 //!
 //! One signal is deliberately not enough: the weights (A +2, B +2, C +1,
-//! D +1, E +1, F +1, G +1) and the threshold (3) are initial values, tuned so
-//! one hit stays below it and two signals in the same turn cross it. A hit is
-//! the detector's existing trigger (the second identical call, the third same
-//! shape, …), counted once per chain/streak, so sustained repetition does not
-//! multiply one signal's points. G is the exception to "one hit": it fires on
-//! every call from the third occurrence of its fingerprint in the window, so
-//! a long non-adjacent poll can cross on its own. The hitting signal that
+//! D +1, E +1, F +1, G +1, H +1) and the threshold (3) are initial values,
+//! tuned so one hit stays below it and two signals in the same turn cross it.
+//! A hit is the detector's existing trigger (the second identical call, the
+//! third same shape, …), counted once per chain/streak, so sustained
+//! repetition does not multiply one signal's points. G and H are the
+//! exceptions to "one hit": G fires on every call from the third occurrence of
+//! its fingerprint in the window, and H fires on every call from the fifth
+//! occurrence anywhere in the turn. A sparse loop can space its repeats too
+//! far apart for G's 12-call window; H still sees it. The hitting signal that
 //! pushes the score over the threshold names the one notice's text; G has its
 //! own text because "the identical call before it" would be false for a
-//! repeat with other calls in between.
+//! repeat with other calls in between, and H reuses it.
 //!
 //! ## The window (G)
 //!
@@ -53,6 +55,7 @@
 //! | [`Notice::WaitTalk`] | consecutive assistant messages repeating `wait`     | 2nd message in a turn | +1 |
 //! | [`Notice::SameError`]| same tool returning the same failure, any arguments   | 3rd call in a turn | +1 |
 //! | [`Notice::Window`]   | same call WINDOW_AT times in the last WINDOW calls (not necessarily adjacent) | 3rd window occurrence | +1 |
+//! | [`Notice::Turn`]     | same call TURN_AT times anywhere in the turn (however far apart) | 5th turn occurrence | +1 |
 //!
 //! Two of them are deliberately narrow, because a shape that looks like a poll
 //! is often real work: [`Notice::Shape`] also requires the RESULTS to match (a
@@ -152,6 +155,17 @@ const WINDOW_AT: usize = 3;
 /// every call from the third window occurrence on, not once per streak.
 const WINDOW_POINTS: i32 = 1;
 
+/// Detector H fires on the TURN_AT-th occurrence of one fingerprint ANYWHERE
+/// in the turn. A sparse loop can put dozens of calls between two identical
+/// ones, so G's 12-call window never sees three of them; the whole-turn count
+/// does.
+const TURN_AT: u32 = 5;
+
+/// Points detector H adds per qualifying occurrence (the fifth and every one
+/// after it). Weak evidence per call, but it keeps accumulating across the
+/// whole turn.
+const TURN_POINTS: i32 = 1;
+
 /// The score at which the turn gets its one advisory notice. An INITIAL value
 /// (adjustable with the weights above): a single +2 or +1 hit stays silent, a
 /// second signal in the same turn crosses it, and the once-per-turn latch
@@ -226,9 +240,9 @@ pub(crate) fn arguments_digest(arguments: &str) -> String {
     digest(&canonical)
 }
 
-/// One observed call, reduced to what "the same call" means (detectors A and
-/// G: tool, canonical arguments, result digest).
-#[derive(PartialEq, Eq)]
+/// One observed call, reduced to what "the same call" means (detectors A, G,
+/// and H: tool, canonical arguments, result digest).
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Call {
     tool: String,
     arguments: String,
@@ -270,6 +284,10 @@ pub enum Notice {
     /// WINDOW_AT times in the last WINDOW calls, without being adjacent. Its
     /// text names the window, not "the identical call before it".
     Window,
+    /// H: the same call appeared TURN_AT times anywhere in this turn, however
+    /// far apart. It has no text of its own: a crossing it causes reuses G's
+    /// whole-window wording, which is the same advice.
+    Turn,
 }
 
 /// Consecutive-call and per-turn wait detectors for one session.
@@ -282,6 +300,10 @@ pub struct PollWatch {
     /// A: the previous call and how many times it has just repeated.
     previous: Option<Call>,
     repeats: u32,
+    /// H: how many times each fingerprint has been observed in this turn.
+    /// Cleared by `start_turn` (per-turn) and by `invalidate` (the old context
+    /// evidence is gone).
+    turn_counts: std::collections::HashMap<Call, u32>,
     /// G: the last `WINDOW - 1` calls, oldest first. `None` is a call G
     /// cannot match (a successful side-effecting tool, a background launch, or
     /// a result the shipped poll guard answered): it still occupies a window
@@ -371,6 +393,7 @@ impl PollWatch {
         // The score and its progress baseline are per turn.
         self.score = 0;
         self.previous_result = None;
+        self.turn_counts.clear();
     }
 
     /// A background completion was injected at a model-call boundary: waiting
@@ -568,21 +591,29 @@ impl PollWatch {
         // reach here: they occupy a `None` slot in `note_unobserved_call`, so
         // the window is always the last WINDOW CALLS. A FAILED side-effecting
         // call does reach here and participates.
+        let fingerprint = Call {
+            tool: tool.to_owned(),
+            arguments: canonical.clone(),
+            digest: result_digest.clone(),
+        };
         let g_hit = self
             .window
             .iter()
             .flatten()
-            .filter(|call| {
-                call.tool == tool && call.arguments == canonical && call.digest == result_digest
-            })
+            .filter(|call| *call == &fingerprint)
             .count()
             + 1
             >= WINDOW_AT;
-        self.window.push_back(Some(Call {
-            tool: tool.to_owned(),
-            arguments: canonical.clone(),
-            digest: result_digest.clone(),
-        }));
+        // H: the same fingerprint may be spread across the whole turn. Every
+        // observed call increments its count; from TURN_AT on, each occurrence
+        // scores. Successful side effects/guards never reach here.
+        let seen = {
+            let count = self.turn_counts.entry(fingerprint.clone()).or_insert(0);
+            *count = count.saturating_add(1);
+            *count
+        };
+        let turn_hit = seen >= TURN_AT;
+        self.window.push_back(Some(fingerprint));
         // Keep WINDOW - 1 past calls, so this call plus them is the
         // WINDOW-call window the count above used.
         while self.window.len() >= WINDOW {
@@ -704,6 +735,12 @@ impl PollWatch {
         // names it when it is the crossing hit.
         if g_hit {
             crossed = crossed.or(self.add(WINDOW_POINTS, Notice::Window));
+        }
+        // H is last: another signal crossing on the same call keeps its more
+        // specific text; H only names the notice when it is the crossing hit
+        // (and then uses G's whole-repeat wording).
+        if turn_hit {
+            crossed = crossed.or(self.add(TURN_POINTS, Notice::Turn));
         }
         self.arm(crossed)
     }

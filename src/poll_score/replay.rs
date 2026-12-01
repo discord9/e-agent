@@ -268,6 +268,7 @@ fn signal_points(signal: Notice) -> i32 {
         Notice::WaitTalk => WAIT_TALK_POINTS,
         Notice::SameError => SAME_ERROR_POINTS,
         Notice::Window => WINDOW_POINTS,
+        Notice::Turn => TURN_POINTS,
     }
 }
 
@@ -293,13 +294,14 @@ fn detector_name(notice: Notice) -> &'static str {
         Notice::WaitTalk => "E",
         Notice::SameError => "F",
         Notice::Window => "G",
+        Notice::Turn => "H",
     }
 }
 
 /// The detector a `variant` field names, or `"-"` for `none`/unknown.
 fn variant_name(variant: &str) -> &str {
     match variant {
-        "A" | "B" | "C" | "D" | "E" | "F" | "G" => variant,
+        "A" | "B" | "C" | "D" | "E" | "F" | "G" | "H" => variant,
         _ => "-",
     }
 }
@@ -676,7 +678,7 @@ fn real_corpus_replays_when_present() {
 /// so this skips when it is not mounted — host isolation is not a test
 /// failure, the same convention as [`real_corpus_replays_when_present`].
 #[test]
-fn the_window_repeat_real_episode_crosses_when_present() {
+fn the_sparse_repeat_real_episode_must_remind_when_present() {
     // The documented host-side path, NOT `POLL_CORPUS`: that variable may
     // point at any corpus, and this test is specific to one episode. Absent
     // file or absent episode skips, so other corpora never fail here.
@@ -708,14 +710,17 @@ fn the_window_repeat_real_episode_crosses_when_present() {
     };
     let replayed = replay(episode);
     assert!(
-        replayed.hits.iter().any(|hit| hit.signal == "G"),
-        "G must see the non-adjacent repeats: hits {:?}, curve {:?}",
+        replayed.hits.iter().any(|hit| hit.signal == "H"),
+        "H must see the whole-turn repeats G's 12-call window cannot: hits {:?}, curve {:?}",
         replayed.hits,
         replayed.scores
     );
+    // This is the sparse loop H exists for: the same call returns once every
+    // few dozen calls. It must cross NOTICE_AT and produce a reminder; that is
+    // the host-side acceptance this episode was kept for.
     assert!(
         replayed.reminder.is_some(),
-        "the window repeats must cross NOTICE_AT: final score {}, hits {:?}",
+        "the sparse repeats must cross NOTICE_AT: final score {}, hits {:?}",
         replayed.final_score,
         replayed.hits
     );
