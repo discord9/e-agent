@@ -4367,11 +4367,9 @@ function pruneSidebarRefObservations(wsId, sessions) {
   }
 }
 
-/* 一条链接的 tooltip：完整编号，加上——只有当服务端这次给的 `state` 与
-   memo 里那次观测的 `state` 一致时——胶囊那套状态文案和「未解决评论 N」。
-   点用 `ref.state` 画，tooltip 不能讲另一个答案：memo 没有 TTL，陈旧的一次
-   `READY` 配着空心灰环是两处互相矛盾的真相。没有新鲜状态、或记忆是另一次
-   观测，就只剩编号。
+/* 一条链接的 tooltip：完整编号 + 这一行自己的状态词 + 这一行自己的
+   `blockers`。memo 只在它的 `state` 与这一行一致时补充「未解决评论 N」——
+   没有 TTL 的旧 READY 配着空心灰环是两处互相矛盾的真相；对不上就不补。
    `state` 是「最后一次观测」，年龄按**现在**算（见 sidebarRefAge）：超过一分钟
    写「· N 分钟前」，超过五分钟写成「· 上次观测 · N 分钟前」（配合点的 stale
    类）。60 秒以内不写——列表每 2 秒轮询一次，每次多一个字只是噪音。 */
@@ -4386,8 +4384,8 @@ function sidebarRefTip(wsId, sessionId, ref) {
   let tip = "#" + number + (word ? " " + word : "");
   // 原因只来自**这一行自己的那次观测**：服务端把同一条 last-known 的
   // `blockers` 放在 refs[] 里（和 `state`、`blocked` 同一份），这里只读它。
-  // memo 只负责把 state 换成状态词；从别处的 state_line 里猜原因会把另一次
-  // 观测的原因配到这一行的环上，那是两处互相矛盾的真相。
+  // memo 只补充未解决评论数；从别处的 state_line 里猜原因会把另一次观测的
+  // 原因配到这一行的环上，那是两处互相矛盾的真相。
   for (const blocker of Array.isArray(ref.blockers) ? ref.blockers : []) {
     tip += " · " + blocker;
   }
