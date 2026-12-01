@@ -1613,8 +1613,11 @@ function syncChatRefPopoverContent(popover, ref, status, st) {
     const line = status.state_line || status.detail || "";
     if (line) row("state", (node) => { node.textContent = line; });
     // 一次看到的 PR 多大：状态行只说「怎么样了」，这一行说「改了多少」。
-    if (["additions", "deletions", "changed_files"]
-      .some((name) => typeof status[name] === "number")) {
+    // Only rows that can actually print something: a file count, or a
+    // additions/deletions pair. One half alone has no text to fill.
+    const hasDiffPair = typeof status.additions === "number"
+      && typeof status.deletions === "number";
+    if (hasDiffPair || typeof status.changed_files === "number") {
       row("diff", (node) => fillChatRefDiffRow(node, status));
     }
     // 状态行只印计数；popover 这一行给出失败检查的名字（服务端没读到就没有
