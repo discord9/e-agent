@@ -317,7 +317,53 @@ pages it with `read_output` instead of re-reading the transcript.
 ## History tool
 
 `history` searches and reads past sessions, current session entries, and tool
-calls through the session store, scoped to the workspace.
+calls through the session store. An omitted `scope` means `session` (the current
+session); `workspace` covers every session of one workspace and `global` every
+workspace of the configured store — a run against one backend never reaches
+another one's data.
+
+`list`/`search` return lightweight hits — `workspace_id`, `session_id`, `seq`,
+`kind` and a bounded `snippet` — instead of whole entries, so a page reaches the
+model whole rather than byte-truncated. The body comes from `read`, which takes
+the hit's `workspace_id` + `session_id` + `seq` and reads exactly that entry. Only
+an omitted `workspace_id` falls back: the current workspace first, then a
+store-wide lookup by session and that exact `seq`, which reports an ambiguity
+error (naming the workspaces) instead of silently picking one.
+
+A page is budgeted by BYTES, not only by `limit`: snippets shrink first and a
+page that still does not fit ends early, so **a page can hold fewer hits than
+`limit` and still carry `next_cursor`** — keep paging until it is null. The cursor
+is a keyset position (`event_time`, `workspace_id`, `session_id`, `seq`) plus a
+digest of the query, never the needle text, so paging neither re-walks nor
+repeats a page. The budget is measured on the whole serialized response; the one
+case it cannot bound is a SINGLE hit whose provenance alone is that big (a
+pathological `workspace_id`), which is returned whole — a response can never be
+smaller than its one hit — and the provider's own head/tail bound applies.
+
+On **Greptime** (and on SQLite, which folds in the same place inside its own
+query) `list`/`search` return LOGICAL entries: superseded physical versions of a
+`(workspace, session, seq)` are resolved onto the newest one, identical payloads
+at the same timestamp fold, and divergent ones are an error. That is a property
+of those backends' history query, not of append mode or of search in general.
+Even there, "no repeat, no skip" holds only within a **fixed snapshot**: a write
+that lands between two pages can still appear behind the cursor. A caller that
+needs a perfectly stable walk must re-read from the start.
+
+`read` returns the entry body (a background completion's `output`, a message's
+text). A body over 8 KiB that is a single persisted field of the CURRENT
+session's entry is served head+tail with a `read_output ref=…` paging the rest;
+any other long body — another session's, or a projection of several fields — is
+returned whole as `text` with a `note`, because `read_output` refs only resolve
+against the session that is running.
+
+A search is bounded by a 60-second timeout on every backend, and the error is
+always explicit — never an empty page. On top of that, **Greptime and JSONL** add
+an explicit candidate scan window (4096 rows): the SQL/JSONL side narrows
+candidates and the exact match is decided afterwards, so the window bounds that
+scan and "search window exhausted, narrow the query" is an error. **SQLite** has
+no candidate window: it filters exactly inside its own query (`instr` over the
+decoded projection) and then applies `LIMIT`, so a search there returns its page
+directly and bounded work is the database's business.
 
 ## Web UI / headless server
 

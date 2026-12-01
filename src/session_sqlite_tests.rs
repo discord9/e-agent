@@ -698,7 +698,6 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             query: Some(needle.into()),
             after: None,
             after_event_time: None,
-            offset: None,
             exact_seq: None,
             limit: 2,
         })
@@ -715,7 +714,6 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             query: Some(needle.into()),
             after: Some((session.workspace_id.clone(), session.session_id.clone(), 6)),
             after_event_time: None,
-            offset: None,
             exact_seq: None,
             limit: 4,
         })
@@ -735,7 +733,6 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             query: Some("42".into()),
             after: None,
             after_event_time: None,
-            offset: None,
             exact_seq: None,
             limit: 4,
         })
@@ -752,7 +749,6 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             query: None,
             after: None,
             after_event_time: None,
-            offset: None,
             exact_seq: Some(9),
             limit: 1,
         })
@@ -818,7 +814,6 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             query: Some("toolneedle".into()),
             after: None,
             after_event_time: None,
-            offset: None,
             exact_seq: None,
             limit: 4,
         })
@@ -838,7 +833,6 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             query: Some(r#""path":"/tmp/x""#.into()),
             after: None,
             after_event_time: None,
-            offset: None,
             exact_seq: None,
             limit: 4,
         })
@@ -859,7 +853,6 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             query: Some("contentonlymarker".into()),
             after: None,
             after_event_time: None,
-            offset: None,
             exact_seq: None,
             limit: 4,
         })
@@ -880,7 +873,6 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             query: Some("reasononly".into()),
             after: None,
             after_event_time: None,
-            offset: None,
             exact_seq: None,
             limit: 4,
         })
@@ -899,7 +891,6 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             query: Some(r#""quoted reasoning""#.into()),
             after: None,
             after_event_time: None,
-            offset: None,
             exact_seq: None,
             limit: 4,
         })
@@ -947,7 +938,6 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             query: Some("toolneedle".into()),
             after: None,
             after_event_time: None,
-            offset: None,
             exact_seq: None,
             limit: 4,
         })
@@ -971,7 +961,6 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             query: Some("not-json".into()),
             after: None,
             after_event_time: None,
-            offset: None,
             exact_seq: None,
             limit: 4,
         })
@@ -992,7 +981,6 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             query: Some("mixedneedle".into()),
             after: None,
             after_event_time: None,
-            offset: None,
             exact_seq: None,
             limit: 4,
         })
@@ -1001,6 +989,143 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
     assert!(
         mixed_match.contains("cannot decode"),
         "the mixed row must match through its decoded good element, got: {mixed_match}"
+    );
+}
+
+/// Append semantics keep every superseded physical version of a
+/// `(workspace, session, seq)`. Selection must return ONE logical entry — the
+/// newest version — so paging can neither repeat nor skip an entry at a page
+/// boundary, whatever the version count.
+#[tokio::test]
+async fn history_query_pages_logical_entries_across_superseded_versions() {
+    async fn page_seqs(session: &SqliteSession, limit: usize) -> Vec<i64> {
+        let mut arguments_after: Option<(String, String, i64)> = None;
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            assert!(pages <= 12, "paging must terminate");
+            let page = session
+                .query_history(&HistoryQuery {
+                    workspace_id: Some(session.workspace_id.clone()),
+                    session_id: Some(session.session_id.clone()),
+                    query: None,
+                    after: arguments_after.clone(),
+                    after_event_time: None,
+                    exact_seq: None,
+                    limit,
+                })
+                .await
+                .unwrap();
+            let Some(last) = page.last() else {
+                break;
+            };
+            for entry in &page {
+                seen.push(entry.seq);
+            }
+            if page.len() < limit {
+                break;
+            }
+            arguments_after = Some((last.workspace_id.clone(), last.session_id.clone(), last.seq));
+        }
+        seen
+    }
+
+    let (_dir, session, _sid) = fresh_session().await;
+    // Six logical entries, each written twice: the second write is the winner.
+    {
+        let conn = session.conn.lock().await;
+        for seq in 0..6i64 {
+            for version in 0..2u8 {
+                let payload = serde_json::to_string(&SessionEntry::Notice {
+                    text: format!("entry {seq} v{version}"),
+                })
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO session_entries (workspace_id,session_id,seq,event_time_us,entry_kind,payload,schema_version,is_error) VALUES (?1,?2,?3,?4,'notice',?5,1,0)",
+                    (
+                        session.workspace_id.as_str(),
+                        session.session_id.as_str(),
+                        seq,
+                        next_event_time_us(),
+                        payload,
+                    ),
+                )
+                .await
+                .unwrap();
+            }
+        }
+    }
+    let expected = vec![5i64, 4, 3, 2, 1, 0];
+    assert_eq!(
+        page_seqs(&session, 4).await,
+        expected,
+        "one page boundary splits the entries, and each appears exactly once"
+    );
+    assert_eq!(
+        page_seqs(&session, 1).await,
+        expected,
+        "a one-entry page still never repeats or skips a logical entry"
+    );
+}
+
+/// A background completion's `output` AND its `label` are searchable through
+/// the SQL projection, exactly like `history::searchable_content` — the child's
+/// final receipt is the only copy of that text in the parent transcript, so a
+/// search that missed it made the conclusion uncitable. A compaction summary
+/// stays out (the entries it summarizes remain individually searchable).
+#[tokio::test]
+async fn history_query_finds_background_completion_output_and_label() {
+    async fn seqs(session: &SqliteSession, query: &str) -> Vec<i64> {
+        session
+            .query_history(&HistoryQuery {
+                workspace_id: Some(session.workspace_id.clone()),
+                session_id: Some(session.session_id.clone()),
+                query: Some(query.to_owned()),
+                after: None,
+                after_event_time: None,
+                exact_seq: None,
+                limit: 4,
+            })
+            .await
+            .unwrap()
+            .iter()
+            .map(|entry| entry.seq)
+            .collect()
+    }
+    let (_dir, session, _sid) = fresh_session().await;
+    session
+        .append(&[
+            SessionEntry::BackgroundCompletion {
+                id: 1,
+                output: "child receipt: fixed in history.rs".into(),
+                label: Some("review the diff".into()),
+                started_at_ms: None,
+                duration_ms: None,
+                exit_code: None,
+                signal: None,
+                status: None,
+                kind: None,
+                cancellation_source: None,
+            },
+            SessionEntry::Compaction {
+                summary: "summarized-conclusion".into(),
+                retained: vec![],
+                current_prompt_at: None,
+                no_current_prompt: true,
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(seqs(&session, "child receipt").await, vec![0]);
+    assert_eq!(
+        seqs(&session, "review the diff").await,
+        vec![0],
+        "the label is part of the searchable projection"
+    );
+    assert!(
+        seqs(&session, "summarized-conclusion").await.is_empty(),
+        "a compaction summary stays out of the search projection"
     );
 }
 
@@ -1020,7 +1145,6 @@ async fn history_query_separates_assistant_content_from_tool_call_name() {
                 query: Some(query.to_owned()),
                 after: None,
                 after_event_time: None,
-                offset: None,
                 exact_seq: None,
                 limit: 4,
             })

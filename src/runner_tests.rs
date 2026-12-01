@@ -11086,16 +11086,8 @@ async fn history_runner_binds_only_its_current_session() {
     let result: Value =
         serde_json::from_str(result.expect("history result must be persisted")).unwrap();
     let entries = result["entries"].as_array().unwrap();
-    assert!(
-        entries
-            .iter()
-            .any(|entry| entry["entry"]["text"] == "current-only")
-    );
-    assert!(
-        !entries
-            .iter()
-            .any(|entry| entry["entry"]["text"] == "other-only")
-    );
+    assert!(entries.iter().any(|hit| hit["snippet"] == "current-only"));
+    assert!(!entries.iter().any(|hit| hit["snippet"] == "other-only"));
 }
 
 /// Blocker 4: the runner binds session links to the persistence root's
@@ -11495,7 +11487,7 @@ async fn history_runner_search_session_scope_finds_marker_older_than_100_entries
     let entries = result["entries"].as_array().unwrap();
     let marker = entries
         .iter()
-        .find(|entry| entry["entry"]["text"] == serde_json::json!("9276 old marker"))
+        .find(|hit| hit["snippet"] == serde_json::json!("9276 old marker"))
         .expect("the marker older than 100 entries must be found");
     assert_eq!(marker["seq"], serde_json::json!(0));
     assert_eq!(marker["session_id"], serde_json::json!("current"));
@@ -11506,10 +11498,12 @@ async fn history_runner_search_session_scope_finds_marker_older_than_100_entries
     // The search also matches the assistant turn that issued it: the call's
     // own arguments carry the query and assistant tool calls are searchable.
     assert_eq!(entries.len(), 2);
-    assert!(entries.iter().any(
-        |entry| entry["entry"]["type"] == serde_json::json!("message")
-            && entry["seq"] != serde_json::json!(0)
-    ));
+    assert!(
+        entries
+            .iter()
+            .any(|hit| hit["kind"] == serde_json::json!("assistant")
+                && hit["seq"] != serde_json::json!(0))
+    );
     assert!(result["next_cursor"].is_null());
 }
 
