@@ -6,34 +6,34 @@ does not yet follow semantic versioning strictly.
 
 ## [Unreleased]
 
-### Changed
-
-- **A link's dot has two axes: what it IS, and what stands in the way** — the
-  `needs` state token is gone. `state` now only answers the lifecycle question
-  (`open`, `draft`, `ready`, `approved`, `merged`, `closed`, `unknown`), and a
-  separate `blocked` flag answers whether a merge conflict (`DIRTY`), a failing
-  check, or a `CHANGES_REQUESTED` review is in the way. The two are reported
-  together, so a combination is shown instead of one token outranking the
-  other: a draft with conflicts stays a grey draft dot and gains an orange
-  ring, an `open` PR whose review asks for changes keeps the hollow blue dot
-  and gains the same ring. The state line leads with its own word now
-  (`草稿 · 合并冲突 · …`, `进行中 · 检查失败 · …`)
-  instead of a bare reason list, and the tooltips say the same thing. A
-  **terminal** link (merged/closed) carries the flag in the data but paints no
-  ring and lists no reason (not the UI words, and not the GitHub tokens that
-  would restate them — no `merge dirty`, no `✗` rollup): nobody has to act on a
-  closed PR. `GET /api/sessions` rows gained the same `blocked` field plus the
-  `blockers` words behind it (both absent when there is nothing in the way,
-  like every other optional field), so the sidebar row and the chip cannot
-  disagree — and the row's tooltip explains its own ring with its own
-  observation instead of borrowing a reason from another one. A link whose
-  watch stopped clears the ring and the reasons on BOTH surfaces, because
-  nobody is refreshing that observation any more. A PR closed while still a
-  draft now reads `closed` rather than `draft`: a terminal state wins over the
-  `isDraft` flag. The `link_ref`/`list_refs` tools report `status` plus a
-  `blocked` word list.
-
 ### Added
+
+- **An external ACP agent can BE a delegated session** — `delegate` gained a
+  `model` argument, and `model: "acp"` (or a `[roles]` entry routed to the
+  reserved `acp` name, `subagent` included) runs the child on the agent
+  configured by `[acp]` (default `agy acp --stdio`) instead of a provider
+  model. `/model acp` is refused — a live session cannot host an external
+  agent — a `read_only` role routed to `acp` is an error, because read-only
+  constrains e-agent's own tools and not an agent process with ambient
+  authority, and the ACP conversation is BOUND to the workspace it was opened
+  in: the session row records it (`sessions.acp_workspace`, written in the same
+  snapshot row as `sessions.acp_session_id`), so a `delegate` resume into
+  another `workspace` is refused before any `session/load`, naming both paths. `main` and
+  `summarizer` cannot be routed to `acp` at all (they run inside this process,
+  with no child session to own the agent), the conversation binding is REQUIRED
+  to be durable (the child's first turn waits for the parent's `sessions` row,
+  and a missing row fails the turn instead of reporting a binding it never
+  wrote), and `PROMPT_TIMEOUT` now covers the REQUEST SEND as well as the
+  reply, so an agent that stops reading its stdin cannot pin a turn. The child is an ordinary delegated session (sidebar row,
+  transcript, child view, `resume`, `send_message`): its first turn runs
+  `session/new` and persists the id in `sessions.acp_session_id`, a later
+  process reopens the same conversation with `session/load`, its
+  `session/update` chunks arrive as `[acp] …` progress lines (a
+  `session/load` replay paints nothing, and the live answer is committed as
+  the assistant message), and a `session/request_permission` becomes one
+  question on the child's own frontend whose options ARE the agent's own — an
+  unanswered or cancelled question sends `cancelled`, so nothing is granted
+  silently. The agent authenticates itself: no OAuth token is read for it.
 
 - **One advisory score for stalls, not eight notices** — the repeat/roll/poll
   detectors now feed a single per-turn score (A/B add 2, the rest add 1); the
@@ -139,6 +139,31 @@ does not yet follow semantic versioning strictly.
   subagent is offered none of the three verbs and never watches anything.
 
 ### Changed
+
+- **A link's dot has two axes: what it IS, and what stands in the way** — the
+  `needs` state token is gone. `state` now only answers the lifecycle question
+  (`open`, `draft`, `ready`, `approved`, `merged`, `closed`, `unknown`), and a
+  separate `blocked` flag answers whether a merge conflict (`DIRTY`), a failing
+  check, or a `CHANGES_REQUESTED` review is in the way. The two are reported
+  together, so a combination is shown instead of one token outranking the
+  other: a draft with conflicts stays a grey draft dot and gains an orange
+  ring, an `open` PR whose review asks for changes keeps the hollow blue dot
+  and gains the same ring. The state line leads with its own word now
+  (`草稿 · 合并冲突 · …`, `进行中 · 检查失败 · …`)
+  instead of a bare reason list, and the tooltips say the same thing. A
+  **terminal** link (merged/closed) carries the flag in the data but paints no
+  ring and lists no reason (not the UI words, and not the GitHub tokens that
+  would restate them — no `merge dirty`, no `✗` rollup): nobody has to act on a
+  closed PR. `GET /api/sessions` rows gained the same `blocked` field plus the
+  `blockers` words behind it (both absent when there is nothing in the way,
+  like every other optional field), so the sidebar row and the chip cannot
+  disagree — and the row's tooltip explains its own ring with its own
+  observation instead of borrowing a reason from another one. A link whose
+  watch stopped clears the ring and the reasons on BOTH surfaces, because
+  nobody is refreshing that observation any more. A PR closed while still a
+  draft now reads `closed` rather than `draft`: a terminal state wins over the
+  `isDraft` flag. The `link_ref`/`list_refs` tools report `status` plus a
+  `blocked` word list.
 
 - **`[sandbox]` hot reloads (live shell policy)** — a winning `[sandbox]`
   edit reaches the next `bash` / background command of an already-running

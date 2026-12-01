@@ -359,6 +359,33 @@ struct Acp {
     danger: bool,
 }
 
+/// Built-in roles that never run as a DELEGATED CHILD, and therefore cannot
+/// hold an external agent: `main` is the session itself, and `summarizer` is an
+/// in-process model call (the desktop pet's per-turn summary). An `AcpModel`
+/// needs a child session — its own workspace, its own transcript row and its
+/// own permission frontend — so routing either role to `acp` is refused by name
+/// instead of running an unaccountable agent process.
+pub const NON_DELEGATE_ROLES: [&str; 2] = ["main", "summarizer"];
+
+/// Why a built-in non-delegate role ([`NON_DELEGATE_ROLES`]) cannot be routed
+/// to the ACP entry.
+fn non_delegate_role_error(role: &str) -> String {
+    format!(
+        "`[roles] {role}` cannot be `{ACP_MODEL}`: an ACP agent only runs as a DELEGATED child \
+         session, which owns its own workspace, transcript row and permission frontend. `{role}` \
+         runs inside this process (no child session), so `delegate` with \
+         `model = \"{ACP_MODEL}\"` (or `[roles] <delegate role> = \"{ACP_MODEL}\"`) is the only \
+         entry"
+    )
+}
+
+/// The reserved model name that routes a DELEGATED subagent to the `[acp]`
+/// agent: `delegate` with `model = "acp"`, or `[roles.<role>] model = "acp"`.
+/// It is deliberately not a `[models]` profile — that profile shape exists for
+/// HTTP wires with a provider endpoint and a credential, while the ACP agent
+/// authenticates itself and is configured once, by `[acp]`.
+pub const ACP_MODEL: &str = "acp";
+
 /// Resolved `[acp]` settings handed to the `acp_prompt` tool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcpConfig {
@@ -711,6 +738,9 @@ impl Config {
             .ok_or_else(|| {
                 anyhow!("config requires `default`, `[roles] main`, or --profile PROFILE")
             })?;
+        if profile == ACP_MODEL {
+            bail!("{}", non_delegate_role_error(crate::roles::MAIN_ROLE));
+        }
         self.resolve_profile(profile)
     }
 
@@ -718,9 +748,41 @@ impl Config {
     /// role is not routed (callers then fall back to the main profile).
     pub fn resolve_role(&self, role: &str) -> anyhow::Result<Option<ResolvedModel>> {
         match self.roles.get(role) {
+            // The reserved `acp` entry is not an HTTP wire: it has no
+            // provider/base_url/credential, so it produces no `ResolvedModel`
+            // (and must not fail the `provider/model` shape check). The
+            // runtime resolvers build its `AcpModel` — see
+            // `acp_roles` and `session_factory::build_runtime_models` — and
+            // this only validates the `[acp]` section it needs.
+            Some(profile) if profile == ACP_MODEL => {
+                if NON_DELEGATE_ROLES.contains(&role) {
+                    bail!("{}", non_delegate_role_error(role));
+                }
+                self.acp().ok_or_else(|| {
+                    anyhow!(
+                        "[roles] {role} routes to `{ACP_MODEL}`, which needs an `[acp]` section \
+                         in the config (the agent program to run)"
+                    )
+                })?;
+                Ok(None)
+            }
             Some(profile) => Ok(Some(self.resolve_profile(profile)?)),
             None => Ok(None),
         }
+    }
+
+    /// The `[roles]` entries routed to the reserved ACP entry, sorted. A role
+    /// naming `acp` has no `ResolvedModel` (it is not an HTTP wire), so the
+    /// session factory builds its `AcpModel` from `[acp]` instead.
+    pub fn acp_roles(&self) -> Vec<String> {
+        let mut roles: Vec<String> = self
+            .roles
+            .iter()
+            .filter(|(_, profile)| profile.as_str() == ACP_MODEL)
+            .map(|(role, _)| role.clone())
+            .collect();
+        roles.sort();
+        roles
     }
 
     /// Resolve every routed role to its model (role name -> resolved model).
@@ -745,6 +807,11 @@ impl Config {
                 profiles.push(role_profile.clone());
             }
         }
+        // `acp` is a DELEGATE entry, never a switchable session model: a
+        // `/model acp` switch would install an ACP agent into a session built
+        // for a provider wire (no store row to continue, no permission
+        // frontend bound), which is exactly the surface this keeps out.
+        profiles.retain(|profile| profile != ACP_MODEL);
         profiles.sort();
         profiles
     }

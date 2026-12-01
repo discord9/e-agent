@@ -167,6 +167,14 @@ pub type RoleModelSource =
 pub type ForkModelSource =
     Arc<dyn Fn(&str) -> Option<(ConfiguredModel, Option<u64>)> + Send + Sync>;
 
+/// Resolve an explicit `model` argument to a live model: a `[models]` profile
+/// name, or the reserved `acp` entry (the external ACP agent from `[acp]`).
+/// Same shape as [`ForkModelSource`] — both are the session factory's one
+/// profile resolver, so a hot-reloaded `[models]`/`[acp]` section applies at
+/// spawn time.
+pub type ExplicitModelSource =
+    Arc<dyn Fn(&str) -> Option<(ConfiguredModel, Option<u64>)> + Send + Sync>;
+
 /// Direct, live-only parent/child agent messaging. Endpoints are bound by a
 /// runner at construction time and are deliberately never reconstructed.
 pub struct SendMessage {
@@ -348,6 +356,15 @@ pub struct Delegate {
     /// constructed directly, e.g. in tests) can only fork on the request
     /// head's model and fails closed otherwise.
     fork_model_source: Option<ForkModelSource>,
+    /// Live resolver for an explicit `model` argument (a `[models]` profile,
+    /// or `acp` = the external ACP agent from `[acp]`). `None` (a Delegate
+    /// constructed directly, e.g. in tests) rejects `model`.
+    explicit_model_source: Option<ExplicitModelSource>,
+    /// Test seam: delay the parent-side `sessions` row write, so a test can
+    /// prove an ACP child's first turn waits for it (and fails loudly when it
+    /// never lands).
+    #[cfg(test)]
+    meta_create_delay: Option<std::time::Duration>,
     /// This tool's OWN background-completion sink (the pattern `Bash` uses):
     /// both delegate spawn paths deliver through it, so a fork's child
     /// delegate can never overwrite the parent's registered sender.
@@ -456,6 +473,9 @@ impl Delegate {
             parent_endpoint: self.parent_endpoint.clone(),
             fork_head: self.fork_head.clone(),
             fork_model_source: self.fork_model_source.clone(),
+            explicit_model_source: self.explicit_model_source.clone(),
+            #[cfg(test)]
+            meta_create_delay: self.meta_create_delay,
             // Inherited, never re-registered: the child delegate is inert
             // (`fork_child` rejects delegation) and its already-set sink is
             // what keeps `Agent::new` from installing one over the parent's.
@@ -501,6 +521,9 @@ impl Delegate {
             parent_endpoint: None,
             fork_head: None,
             fork_model_source: None,
+            explicit_model_source: None,
+            #[cfg(test)]
+            meta_create_delay: None,
             sender: None,
             fork_child: false,
         }
@@ -627,6 +650,21 @@ impl Delegate {
         self
     }
 
+    /// Test seam: delay the parent-side metadata row write (see
+    /// [`spawn_subagent_meta_create`]).
+    #[cfg(test)]
+    pub(crate) fn with_meta_create_delay(mut self, delay: std::time::Duration) -> Self {
+        self.meta_create_delay = Some(delay);
+        self
+    }
+
+    /// Resolve an explicit `model` argument at spawn time (see
+    /// [`ExplicitModelSource`]).
+    pub(crate) fn with_model_source(mut self, source: ExplicitModelSource) -> Self {
+        self.explicit_model_source = Some(source);
+        self
+    }
+
     /// Live session handles, for attach views.
     pub fn sessions(&self) -> Sessions {
         self.sessions.clone()
@@ -635,6 +673,7 @@ impl Delegate {
     #[allow(clippy::too_many_arguments)]
     async fn start_runner(
         model: ConfiguredModel,
+        metadata_ready: Option<tokio::sync::oneshot::Receiver<()>>,
         context_window: Option<u64>,
         workspace: Workspace,
         background: BackgroundTasks,
@@ -648,6 +687,39 @@ impl Delegate {
     ) -> Result<(SessionHandle, crate::runner::SessionTask), String> {
         let model_name = model.display_name().to_owned();
         let resumed = resume.is_some();
+        // The session store is connected before the agent is built: an ACP
+        // model must know the child's workspace, store and session id before
+        // its first turn (that is what makes continuation `session/load` work
+        // across processes), and binding is pure metadata.
+        let store = SessionStore::connect(&persist.backend, &persist.root, &persist.session_id)
+            .await
+            .map_err(|e| format!("subagent failed: {e:#}"))?;
+        let mut model = model;
+        // An ACP agent runs IN this child's workspace and continues THIS
+        // child's ACP conversation: bind the resolved model to it.
+        let asks_user = if let Some(acp) = model.acp_mut() {
+            // The child's first turn waits for the parent's `sessions` row:
+            // the ACP binding write requires it (see `spawn_subagent_meta_create`).
+            if let Some(ready) = metadata_ready {
+                acp.await_metadata_row(ready);
+            }
+            acp.bind(
+                workspace.root().to_path_buf(),
+                store.clone(),
+                persist.root.clone(),
+                &persist.session_id,
+            )
+            .map_err(|error| format!("subagent failed: {error:#}"))?;
+            // The delegated ACP agent's permission requests are the only
+            // questions this child can ask, so it is allowed to park the turn
+            // on one. That matters because these children are attachable
+            // sessions: the question is shown and answered on the child's own
+            // frontend, exactly like a main-session question. It holds no
+            // e-agent tools that ask (its model never calls any).
+            true
+        } else {
+            false
+        };
         let agents_instructions = workspace
             .read_to_string("AGENTS.md")
             .ok()
@@ -723,9 +795,6 @@ impl Delegate {
             agent.set_inherited_prefix(inherited);
             agent.set_older_route(older_route);
         }
-        let store = SessionStore::connect(&persist.backend, &persist.root, &persist.session_id)
-            .await
-            .map_err(|e| format!("subagent failed: {e:#}"))?;
         if resumed_session {
             // Head-only resume: the goal that preceded the newest compaction is
             // not among the loaded rows, so restore its projection explicitly
@@ -766,6 +835,11 @@ impl Delegate {
         // parent's persistence root happens to be repo A.
         let runner = runner.with_link_workspace(link_workspace);
         let runner = runner.with_background_tasks(background.clone());
+        let runner = if asks_user {
+            runner.with_user_input_allowed()
+        } else {
+            runner
+        };
         let runner_task = runner.start(Some(task.task));
         Ok((handle, runner_task))
     }
@@ -1043,6 +1117,10 @@ impl Delegate {
                         Some(meta_parent_session.as_str()),
                         id,
                         Some(meta_label.clone()),
+                        // A btw fork never runs an ACP model (it inherits the
+                        // parent's), so nothing waits for the row.
+                        None,
+                        None,
                     );
                 },
                 move || {
@@ -1118,12 +1196,20 @@ fn spawn_subagent_meta_create(
     parent_session_id: Option<&str>,
     parent_task_id: u64,
     label: Option<String>,
+    // Resolved once the row exists (or the attempt failed): an ACP child's
+    // first turn waits on it, because its binding write REQUIRES the row.
+    ready: Option<tokio::sync::oneshot::Sender<()>>,
+    // Test seam: delay the write so a test can prove the child waits for it.
+    delay: Option<std::time::Duration>,
 ) {
     let role = role.map(str::to_owned);
     let parent_session_id = parent_session_id.map(str::to_owned);
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
             handle.spawn(async move {
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
                 if let Err(error) = store
                     .create_meta(
                         &root,
@@ -1138,9 +1224,16 @@ fn spawn_subagent_meta_create(
                 {
                     tracing::warn!("e-agent: cannot record subagent session metadata: {error:#}");
                 }
+                // Released even on failure: the waiter must not hang, and the
+                // binding write then fails loudly instead.
+                if let Some(ready) = ready {
+                    let _ = ready.send(());
+                }
             });
         }
         Err(_) => {
+            // Dropping `ready` (when present) wakes the waiter, which then
+            // fails on the required binding write.
             tracing::warn!("e-agent: cannot record subagent session metadata: no tokio runtime");
         }
     }
@@ -1314,6 +1407,8 @@ pub async fn spawn_btw_subagent(
     };
     let (handle, runner_task) = Delegate::start_runner(
         model,
+        // A fork inherits the parent's model, never an ACP agent.
+        None,
         context_window,
         workspace,
         background.clone(),
@@ -1424,6 +1519,9 @@ pub async fn spawn_btw_subagent(
                 parent_session_id.as_deref(),
                 id,
                 Some(meta_label),
+                // A btw fork inherits the parent's model, never an ACP agent.
+                None,
+                None,
             );
         },
         move || {
@@ -1501,6 +1599,7 @@ impl Tool for Delegate {
             "role": role_property,
             "label": {"type": "string", "description": "short (≤ 40 chars) human-readable title for the task panel; defaults to the role name or a preview of the task"},
             "resume": {"type": "string", "description": "id of a previous subagent session (sub-…) to continue from; its transcript becomes the starting context"},
+            "model": {"type": "string", "description": "run the subagent on this model instead of the role/default routing: a `[models]` profile name, or `acp` for the external ACP agent configured by `[acp]` (it then runs as a real attached session — same sidebar row, transcript and `send_message`; its permission requests are asked to the user)"},
             "task": {"type": "string", "description": "complete, self-contained instructions for the subagent"}
         });
         if self.fork_head.is_some() {
@@ -1528,7 +1627,15 @@ impl Tool for Delegate {
                         .into(),
                 );
             }
-            const KNOWN: &[&str] = &["task", "role", "label", "resume", "workspace", "fork"];
+            const KNOWN: &[&str] = &[
+                "task",
+                "role",
+                "label",
+                "resume",
+                "workspace",
+                "fork",
+                "model",
+            ];
             for key in args.keys() {
                 if !KNOWN.contains(&key.as_str()) {
                     return Err(format!(
@@ -1563,6 +1670,11 @@ impl Tool for Delegate {
             }
             if arguments.get("resume").is_some() {
                 return Err("`fork` and `resume` are mutually exclusive".into());
+            }
+            if arguments.get("model").is_some() {
+                // A fork runs on the PARENT's current model by construction
+                // (that is what keeps its request prefix byte-identical).
+                return Err("`fork` and `model` are mutually exclusive".into());
             }
             let factory = self
                 .fork_head
@@ -1677,73 +1789,120 @@ impl Tool for Delegate {
         // winning role layer. An unknown role is rejected unless no roles are
         // configured at all; malformed frontmatter is an error (fail closed —
         // the role is not spawned).
-        let (model, context_window, role_prompt, compaction_reminder, read_only, protect_git) =
-            match role.as_deref() {
-                Some(role) => {
-                    let root = self
-                        .roles_root
-                        .as_deref()
-                        .ok_or("roles are not configured (no workspace roles root)")?;
-                    let template = crate::roles::role_template(root, role)
-                        .map_err(|error| format!("cannot read role `{role}`: {error}"))?
-                        .ok_or_else(|| {
-                            let available = crate::roles::available_roles(root);
-                            format!(
-                                "unknown role `{role}` (available: {})",
-                                if available.is_empty() {
-                                    "none".into()
-                                } else {
-                                    available.join(", ")
-                                }
-                            )
-                        })?;
-                    let (model, cw) = match &self.role_model_source {
-                        // Live source (session factory): pick up hot-reloaded
-                        // `[roles]` routing; when the role is not routed, fall
-                        // back to the (equally live) default subagent model.
-                        Some(source) => source(role).unwrap_or_else(|| {
-                            let (model, window) = self.effective_subagent_model();
-                            (model, window)
-                        }),
-                        // Construction-time snapshot (direct Delegate use/tests).
-                        None => {
-                            let (model, window) = self.effective_subagent_model();
-                            (
-                                self.role_models.get(role).cloned().unwrap_or(model),
-                                self.role_context_windows
-                                    .get(role)
-                                    .copied()
-                                    .flatten()
-                                    .or(window),
-                            )
-                        }
-                    };
-                    let compaction_reminder = crate::roles::core_directive(&template.prompt);
-                    (
-                        model,
-                        cw,
-                        Some(template.prompt),
-                        compaction_reminder,
-                        template.read_only,
-                        template.protect_git,
-                    )
-                }
-                None => {
-                    // No role: the live (hot-reloadable) default subagent
-                    // model, falling back to the construction-time snapshot.
-                    let (model, context_window) = self.effective_subagent_model();
-                    (
-                        model,
-                        context_window,
-                        None,
-                        None,
-                        false,
-                        // Keep the historical subagent default (protect
-                        // .git, exactly like the fixer path).
-                        true,
-                    )
-                }
-            };
+        let (
+            mut model,
+            mut context_window,
+            role_prompt,
+            compaction_reminder,
+            read_only,
+            protect_git,
+        ) = match role.as_deref() {
+            Some(role) => {
+                let root = self
+                    .roles_root
+                    .as_deref()
+                    .ok_or("roles are not configured (no workspace roles root)")?;
+                let template = crate::roles::role_template(root, role)
+                    .map_err(|error| format!("cannot read role `{role}`: {error}"))?
+                    .ok_or_else(|| {
+                        let available = crate::roles::available_roles(root);
+                        format!(
+                            "unknown role `{role}` (available: {})",
+                            if available.is_empty() {
+                                "none".into()
+                            } else {
+                                available.join(", ")
+                            }
+                        )
+                    })?;
+                let (model, cw) = match &self.role_model_source {
+                    // Live source (session factory): pick up hot-reloaded
+                    // `[roles]` routing; when the role is not routed, fall
+                    // back to the (equally live) default subagent model.
+                    Some(source) => source(role).unwrap_or_else(|| {
+                        let (model, window) = self.effective_subagent_model();
+                        (model, window)
+                    }),
+                    // Construction-time snapshot (direct Delegate use/tests).
+                    None => {
+                        let (model, window) = self.effective_subagent_model();
+                        (
+                            self.role_models.get(role).cloned().unwrap_or(model),
+                            self.role_context_windows
+                                .get(role)
+                                .copied()
+                                .flatten()
+                                .or(window),
+                        )
+                    }
+                };
+                let compaction_reminder = crate::roles::core_directive(&template.prompt);
+                (
+                    model,
+                    cw,
+                    Some(template.prompt),
+                    compaction_reminder,
+                    template.read_only,
+                    template.protect_git,
+                )
+            }
+            None => {
+                // No role: the live (hot-reloadable) default subagent
+                // model, falling back to the construction-time snapshot.
+                let (model, context_window) = self.effective_subagent_model();
+                (
+                    model,
+                    context_window,
+                    None,
+                    None,
+                    false,
+                    // Keep the historical subagent default (protect
+                    // .git, exactly like the fixer path).
+                    true,
+                )
+            }
+        };
+        // An explicit `model` points the child at a named model instead of the
+        // role/default routing: a `[models]` profile, or `acp` — the external
+        // ACP agent from `[acp]` — which then runs as this child's own session
+        // (same pipeline: sidebar row, transcript, child view, send_message).
+        // It never bypasses the role's prompt/read-only declarations.
+        let explicit_model = arguments
+            .as_object()
+            .and_then(|args| args.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned);
+        if let Some(name) = explicit_model {
+            let source = self
+                .explicit_model_source
+                .as_ref()
+                .ok_or("`model` is unavailable for this delegate (no live model resolver)")?;
+            let (resolved, window) = source(&name).ok_or_else(|| {
+                format!(
+                    "unknown model `{name}`: pass a `[models]` profile name, or `{}` for the \
+                     external ACP agent — which needs an `[acp]` section in the config",
+                    crate::config::ACP_MODEL
+                )
+            })?;
+            model = resolved;
+            context_window = window;
+        }
+        // A read-only role's guarantees are e-agent TOOL guarantees (no
+        // write_file/edit_file, sandboxed bash). They say nothing about an
+        // external agent process, which runs with ambient authority — so the
+        // combination is refused rather than implying a boundary we cannot
+        // enforce.
+        if read_only && model.is_acp() {
+            return Err(format!(
+                "role `{}` is read_only, but `{}` runs an EXTERNAL agent with ambient \
+                 authority: a read-only role constrains e-agent's own file/bash tools and \
+                 cannot sandbox that process — use a role that may write, or a provider model",
+                role.as_deref().unwrap_or("(none)"),
+                crate::config::ACP_MODEL
+            ));
+        }
         let resume = arguments
             .as_object()
             .and_then(|args| args.get("resume"))
@@ -1903,8 +2062,24 @@ impl Tool for Delegate {
         // wrapper's work is released, so a running child is always visible to
         // a fresh automatic Goal turn.
         let goal_registration = self.parent_endpoint.clone();
+        // An ACP child's first turn must not run before the parent has written
+        // its `sessions` row: the conversation binding is REQUIRED to be
+        // durable, and the row is created from the spawn hook below (R3: the
+        // child never self-creates it). The receiver goes into the model, the
+        // sender into that hook.
+        #[cfg(test)]
+        let meta_create_delay = self.meta_create_delay;
+        #[cfg(not(test))]
+        let meta_create_delay = None;
+        let (meta_ready_tx, meta_ready_rx) = if model.is_acp() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let (handle, runner_task) = Self::start_runner(
             model,
+            meta_ready_rx,
             context_window,
             workspace.clone(),
             self.background.clone(),
@@ -1987,6 +2162,8 @@ impl Tool for Delegate {
                     parent_session_id.as_deref(),
                     id,
                     meta_label.clone(),
+                    meta_ready_tx,
+                    meta_create_delay,
                 );
             },
             move || {

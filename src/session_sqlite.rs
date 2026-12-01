@@ -180,6 +180,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     archived INTEGER NULL,
     writer TEXT NULL,
     acp_session_id TEXT NULL,
+    acp_workspace TEXT NULL,
     PRIMARY KEY (workspace_id, session_id, last_active_at)
 )
 "#;
@@ -264,7 +265,8 @@ pub struct SqliteSession {
 
 /// The shared `sessions` metadata projection, in [`row_to_meta`] order.
 const META_COLUMNS: &str = "created_at, last_active_at, model, \"role\", entry_count, \
-     parent_session_id, parent_task_id, title, pinned, archived, writer, acp_session_id";
+     parent_session_id, parent_task_id, title, pinned, archived, writer, acp_session_id, \
+     acp_workspace";
 
 /// The same projection for a database whose `sessions.acp_session_id`
 /// migration failed: `NULL` stands in for the missing column, so the column
@@ -272,7 +274,7 @@ const META_COLUMNS: &str = "created_at, last_active_at, model, \"role\", entry_c
 /// metadata read — is unchanged and only the ACP reuse feature degrades.
 const META_COLUMNS_WITHOUT_ACP: &str = "created_at, last_active_at, model, \"role\", \
      entry_count, parent_session_id, parent_task_id, title, pinned, archived, writer, \
-     NULL AS acp_session_id";
+     NULL AS acp_session_id, NULL AS acp_workspace";
 
 /// Ensure the parent directory of the database file exists before turso
 /// opens it, so a configured `path = "~/.local/share/e-agent/sessions.db"`-style
@@ -603,6 +605,7 @@ impl SqliteSession {
         let mut archived_available = true;
         let mut writer_available = true;
         let mut acp_available = true;
+        let mut acp_workspace_available = true;
         {
             let mut rows = conn
                 .query("PRAGMA table_info(sessions)", ())
@@ -631,7 +634,7 @@ impl SqliteSession {
             // trailing `NULL` as NOT NULL (CREATE TABLE is unaffected —
             // fresh DBs keep nullable columns), so the ALTER must OMIT the
             // constraint; ADD COLUMN defaults to nullable anyway.
-            let migrations: [(&str, &str, &str, &mut bool); 5] = [
+            let migrations: [(&str, &str, &str, &mut bool); 6] = [
                 ("title", "TEXT", "session titles", &mut title_available),
                 (
                     "pinned",
@@ -652,6 +655,12 @@ impl SqliteSession {
                     "ACP session reuse",
                     &mut acp_available,
                 ),
+                (
+                    "acp_workspace",
+                    "TEXT",
+                    "ACP workspace binding",
+                    &mut acp_workspace_available,
+                ),
             ];
             for (name, sql_type, feature, available) in migrations {
                 if columns.iter().any(|c| c == name) {
@@ -668,6 +677,11 @@ impl SqliteSession {
             }
         }
 
+        // One feature, two columns: a database that could not gain
+        // `acp_workspace` treats ACP continuation as unavailable (reads project
+        // NULL for it), so `set_acp_binding` fails loudly instead of writing a
+        // binding that cannot be checked.
+        let acp_available = acp_available && acp_workspace_available;
         {
             let mut rows = conn
                 .query("PRAGMA table_info(running_tasks)", ())
@@ -804,7 +818,8 @@ impl SqliteSession {
             let mut rows = conn
                     .query(
                         "SELECT created_at, last_active_at, model, \"role\", entry_count, \
-                                parent_session_id, parent_task_id, title, pinned, archived, writer, acp_session_id \
+                                parent_session_id, parent_task_id, title, pinned, archived, writer, \
+                                acp_session_id, acp_workspace \
                          FROM sessions \
                          WHERE workspace_id = ?1 AND session_id = ?2 \
                          ORDER BY last_active_at DESC LIMIT 1",
@@ -2620,8 +2635,8 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
                 "INSERT INTO sessions \
                  (workspace_id, session_id, created_at, last_active_at, model, \"role\", \
                   entry_count, parent_session_id, parent_task_id, title, pinned, archived, writer, \
-                  acp_session_id) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                  acp_session_id, acp_workspace) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 (
                     self.workspace_id.as_str(),
                     meta.session_id.as_str(),
@@ -2637,6 +2652,7 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
                     meta.archived.map(|a| if a { 1 } else { 0 }),
                     meta.writer.as_deref(),
                     meta.acp_session_id.as_deref(),
+                    meta.acp_workspace.as_deref(),
                 ),
             )
             .await
@@ -2720,6 +2736,7 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
             pinned: existing.pinned,
             archived: existing.archived,
             acp_session_id: existing.acp_session_id.clone(),
+            acp_workspace: existing.acp_workspace.clone(),
             writer: None, // stamped by insert_meta with the writing process
             label: None,  // label lives in running_tasks, resolved at list time
         }
@@ -2794,8 +2811,9 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
             pinned: None,                    // a fresh session is unpinned until the user pins it
             archived: None, // a fresh session is unarchived until the user archives it
             acp_session_id: None, // no ACP conversation until `acp_prompt` runs
-            writer: None,   // stamped by insert_meta with the writing process
-            label: None,    // label lives in running_tasks, resolved at list time
+            acp_workspace: None,
+            writer: None, // stamped by insert_meta with the writing process
+            label: None,  // label lives in running_tasks, resolved at list time
         };
         self.insert_meta(&mut meta).await?;
         *self.cached_meta.lock().unwrap() = Some(meta);
@@ -3043,15 +3061,21 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
         Ok(out)
     }
 
-    /// The ACP session id this session last used, or `None` when it never
-    /// ran `acp_prompt` (also `None` for a session with no metadata row).
-    /// Reads the newest snapshot row, so a value written by another process
-    /// on the same database file is visible.
-    pub async fn acp_session_id(&self, session_id: &str) -> Result<Option<String>, String> {
-        Ok(self
-            .load_meta_row(session_id)
-            .await?
-            .and_then(|meta| meta.acp_session_id))
+    /// The ACP conversation this session continues (id + the workspace it was
+    /// opened in), or `None` when it never started one (also `None` for a
+    /// session with no metadata row). Reads the newest snapshot row, so a
+    /// value written by another process on the same database is visible.
+    pub async fn acp_binding(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::session_store::AcpBinding>, String> {
+        Ok(self.load_meta_row(session_id).await?.and_then(|meta| {
+            meta.acp_session_id
+                .map(|session_id| crate::session_store::AcpBinding {
+                    session_id,
+                    workspace: meta.acp_workspace,
+                })
+        }))
     }
 
     /// Record (or clear) the ACP session id: appends one full snapshot row
@@ -3065,15 +3089,18 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
     /// success it cannot deliver: the ACP layer treats `Ok` as "the id is
     /// durable" and would resume a conversation that was never recorded, so it
     /// fails loudly instead.
-    pub async fn set_acp_session_id(
+    pub async fn set_acp_binding(
         &self,
         session_id: &str,
         acp_session_id: Option<&str>,
+        acp_workspace: Option<&str>,
+        require_row: bool,
     ) -> Result<(), String> {
         if !self.acp_available {
             return Err(format!(
-                "cannot persist the ACP session id: this database has no `sessions.acp_session_id` \
-                 column (its migration failed), so the id for `{session_id}` was NOT written"
+                "cannot persist the ACP conversation: this database has no \
+                 `sessions.acp_session_id`/`sessions.acp_workspace` columns (their migration \
+                 failed), so the binding for `{session_id}` was NOT written"
             ));
         }
         let meta = if session_id == self.session_id {
@@ -3082,9 +3109,21 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
             self.load_meta_row(session_id).await?
         };
         let Some(mut meta) = meta else {
-            return Ok(());
+            // R3: never self-create. A caller that needs the write to land
+            // fails here instead of reporting a binding it never wrote.
+            return if require_row {
+                Err(format!(
+                    "session `{session_id}` has no sessions-metadata row yet, so its ACP \
+                     conversation cannot be persisted (the parent writes that row at spawn time)"
+                ))
+            } else {
+                Ok(())
+            };
         };
+        // Both values land in ONE snapshot row: the id and the workspace it
+        // was opened in must never be read as a mismatched pair.
         meta.acp_session_id = acp_session_id.map(str::to_owned);
+        meta.acp_workspace = acp_workspace.map(str::to_owned);
         meta.last_active_at = us_to_datetime(next_event_time_us());
         self.insert_meta(&mut meta).await?;
         if session_id == self.session_id {
@@ -3211,8 +3250,9 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
                 pinned: None,         // pre-table sessions are unpinned
                 archived: None,       // pre-table sessions are unarchived
                 acp_session_id: None, // pre-table sessions have no ACP conversation
-                writer: None,         // stamped by insert_meta with the writing process
-                label: None,          // label lives in running_tasks, resolved at list time
+                acp_workspace: None,
+                writer: None, // stamped by insert_meta with the writing process
+                label: None,  // label lives in running_tasks, resolved at list time
             })
             .await?;
         }
@@ -4089,6 +4129,11 @@ fn row_to_meta(row: &turso::Row, session_id: &str) -> Result<SessionMeta, String
             .map_err(|e| format!("cannot query session metadata: {e}"))?
             .as_text()
             .cloned(),
+        acp_workspace: row
+            .get_value(12)
+            .map_err(|e| format!("cannot query session metadata: {e}"))?
+            .as_text()
+            .cloned(),
         label: None, // label lives in running_tasks, resolved at list time
     })
 }
@@ -4183,8 +4228,9 @@ fn meta_from_row_values(row: &turso::Row, session_id: &str) -> Result<SessionMet
         pinned,
         archived,
         // The list projection selects a fixed column set and does not carry
-        // the ACP session id.
+        // the ACP conversation.
         acp_session_id: None,
+        acp_workspace: None,
         writer: row
             .get_value(11)
             .map_err(|e| format!("cannot list session metadata: {e}"))?

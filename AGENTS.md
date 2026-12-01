@@ -123,7 +123,15 @@ result or user correction challenges an assumption.
   current model and reconnects the parent's MCP servers in its own workspace
   (the parent root unless the caller passes a different `workspace`, which then
   gives up byte-identical prefix parity), and it still cannot delegate
-  further or ask the user questions. A same-workspace fork of a main session
+  further or ask the user questions. A child may instead run on the external
+  ACP agent (`delegate` with `model = "acp"`, or a `[roles]` entry routed to
+  the reserved `acp` name; configured by `[acp]`): one
+  `session/load`-able ACP conversation per child, bound to the workspace it was
+  opened in (`sessions.acp_workspace`, refused on a cross-workspace resume), its `session/update`
+  progress forwarded as `AgentEvent::Display` (never during a load replay), and
+  its `session/request_permission` forwarded to the child's own question
+  frontend — that child is the only delegated session allowed to park a turn
+  on a question. A same-workspace fork of a main session
   that exposed `generate_image` omits that main-only tool schema (there is no
   disabled placeholder), so that fork's tool array is not byte-identical. They
   share the parent's unbounded running-task registry so nested background bash

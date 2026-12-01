@@ -883,7 +883,10 @@ fn spec_exposes_no_background_parameter() {
         .keys()
         .map(String::as_str)
         .collect::<Vec<_>>();
-    assert_eq!(keys, ["workspace", "role", "label", "resume", "task"]);
+    assert_eq!(
+        keys,
+        ["workspace", "role", "label", "resume", "model", "task"]
+    );
     let workspace = &spec.parameters["properties"]["workspace"];
     assert_eq!(workspace["type"], "string");
     assert!(
@@ -2044,6 +2047,8 @@ async fn subagent_meta_create_without_label_leaves_title_none() {
         None,
         None,
         1,
+        None,
+        None,
         None,
     );
     let title = subagent_meta_title(&root, &session_id).await;

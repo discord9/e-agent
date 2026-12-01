@@ -2,6 +2,15 @@
 //! ORACLE-STYLE reviewer, so it talks to an external ACP agent (default
 //! `agy acp --stdio`) over newline-delimited JSON-RPC 2.0 on stdin/stdout.
 //!
+//! **This is the ONLY ACP transport.** [`Client`] is the process, the reader
+//! task, the request table and the session lifecycle; a caller either uses it
+//! for one call (`acp_prompt`, below) or holds it for a whole session
+//! ([`crate::acp_model::AcpModel`], the delegated ACP subagent, which turns
+//! one `complete` into `session/prompt` plus the `session/update` chunks it
+//! accumulates). Everything protocol-shaped — `initialize`, `session/new`,
+//! `session/load`, `session/set_model`, `session/request_permission`, the
+//! replay window — lives here, so the two callers cannot drift.
+//!
 //! **One ACP process per call, and all session state lives in the agent.**
 //! Each call spawns `acp`, and the process group is SIGKILLed when the call
 //! finishes OR the turn is cancelled (a cancel drops this future), so no agent
@@ -110,16 +119,28 @@
 //! runs in the `cwd` of the current call, cold (store-hit) reuse included: the
 //! agent is spawned in it and `session/load` is asked for it.
 //!
-//! Non-goals (deliberately not implemented): a session/process pool, streaming
-//! `session/update` notifications to the UI (they are accumulated and returned
-//! as one result), MCP injection (`mcpServers` is always `[]`), a permission UI
-//! of its own (the request reuses the existing `WaitingInput` question
-//! frontends), remembered grants (every request is answered on its own),
-//! `session/close`, `session/cancel`, `session/set_mode`, several prompts
-//! inside one call, and any `session/list` based discovery (it cannot tell two
-//! concurrent e-agent sessions in one workspace apart).
+//! **Progress is a display line, never transcript.** A caller that passes a
+//! display sink (`AcpModel`, i.e. a delegated session) gets `[acp] …`
+//! `AgentEvent::Display` lines while the prompt runs: one per distinct
+//! `toolCallId` (repeat updates only restate a status) and `agent_message_chunk`
+//! text coalesced at a newline or every [`STREAM_TEXT_LIMIT`] characters —
+//! never one line per token. Thought chunks, usage updates and plans stay
+//! silent: they are accumulated content, not progress. A `session/load` replay
+//! is restored history, so nothing the agent replays while the replay window
+//! is open is displayed (or accumulated) as this turn's answer.
+//!
+//! Non-goals (deliberately not implemented): a session/process pool, MCP
+//! injection (`mcpServers` is always `[]`), a permission UI of its own (the
+//! request reuses the existing `WaitingInput` question frontends), remembered
+//! grants (every request is answered on its own), `session/close`,
+//! `session/cancel`, `session/set_mode`, several prompts inside ONE
+//! `acp_prompt` call (the tool spawns, prompts once and exits; a delegated
+//! session keeps its own connection), replaying a loaded conversation into the
+//! UI (e-agent holds its own transcript), and any `session/list` based
+//! discovery (it cannot tell two concurrent e-agent sessions in one workspace
+//! apart).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -131,10 +152,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use super::spec;
-use crate::agent::{Tool, ToolOutput, ToolSpec};
+use crate::agent::{AgentEvent, Tool, ToolOutput, ToolSpec};
 use crate::config::AcpConfig;
 use crate::runner::{AskRefusal, SessionHandle, UserInputRequest, UserOption, UserQuestion};
 use crate::session_store::SessionStore;
@@ -157,6 +178,11 @@ const STDERR_LIMIT: usize = 4 * 1024;
 const TEXT_LIMIT: usize = 64 * 1024;
 /// Cap on a `toolCall` summary quoted in a permission line.
 const SUMMARY_LIMIT: usize = 120;
+/// Cap on the `rawInput.command` quoted in one streamed `tool_call` line.
+const STREAM_COMMAND_LIMIT: usize = 120;
+/// How much `agent_message_chunk` text one display line may carry before it
+/// is emitted without a newline (a shorter line waits for its newline).
+const STREAM_TEXT_LIMIT: usize = 200;
 /// Cap on the `rawInput.command` quoted in a permission question. The human
 /// therefore sees a SUMMARY of the request (title + at most this many command
 /// characters), which is why the identity binds the request — the `toolCall`
@@ -234,7 +260,7 @@ struct Cached {
 }
 
 /// What one call decided to open, resolved before any process spawns.
-enum Open {
+pub(crate) enum Open {
     /// `session/new`.
     New,
     /// `session/load` the id this e-agent session last used.
@@ -242,15 +268,15 @@ enum Open {
 }
 
 /// The decision for one call plus the notice it must leave in the result.
-struct Plan {
-    open: Open,
-    notice: Option<Notice>,
+pub(crate) struct Plan {
+    pub(crate) open: Open,
+    pub(crate) notice: Option<Notice>,
 }
 
 /// A status line the result must carry. Each variant names what happened and
 /// the session now in use.
 #[derive(Clone)]
-enum Notice {
+pub(crate) enum Notice {
     /// The mapped ACP session belongs to another workspace.
     WorkspaceChanged { from: PathBuf, to: PathBuf },
     /// A `session/load` failed, so a new session was started.
@@ -410,8 +436,13 @@ impl AcpPrompt {
             // Unbound (direct `Agent::run`, tests): there is no row to write.
             return Ok(());
         }
+        // No workspace binding: the tool's cwd is per CALL and it keeps that
+        // mapping in-process (a changed `workspace` starts a new conversation,
+        // see `plan`). Only a delegated ACP session records the cwd, because
+        // only it must refuse a cross-workspace `session/load` after a
+        // restart.
         self.store
-            .set_acp_session_id(&self.root, &self.session, Some(session_id))
+            .try_set_acp_binding(&self.root, &self.session, Some(session_id), None)
             .await
             .map_err(|error| {
                 format!(
@@ -431,7 +462,8 @@ impl AcpPrompt {
         cwd: &Path,
         handle: Option<SessionHandle>,
     ) -> Result<String, String> {
-        let client = Client::connect(&self.config, cwd, &plan, handle).await?;
+        // No display sink: `acp_prompt` returns its text as ONE tool result.
+        let client = Client::connect(&self.config, cwd, &plan, handle, None).await?;
         // Remembered BEFORE the prompt: a failed prompt must not orphan a
         // freshly created session id. The write is REQUIRED: if the fresh id
         // cannot be persisted, the old durable id survives and the next turn
@@ -460,8 +492,10 @@ impl AcpPrompt {
     }
 }
 
-/// One live agent process plus its JSON-RPC plumbing.
-struct Client {
+/// One live agent process plus its JSON-RPC plumbing. The `acp_prompt` tool
+/// builds one per call; [`crate::acp_model::AcpModel`] holds one for the
+/// lifetime of a delegated subagent session, so this is the single transport.
+pub(crate) struct Client {
     /// Kills the process group when the client drops: a finished prompt (one
     /// process per call) and a cancelled turn both end the child here.
     _child: KillOnDrop,
@@ -483,13 +517,14 @@ struct Client {
 }
 
 impl Client {
-    async fn connect(
+    pub(crate) async fn connect(
         config: &AcpConfig,
         cwd: &Path,
         plan: &Plan,
         handle: Option<SessionHandle>,
+        display: Option<&mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<Self, String> {
-        let mut client = Self::spawn(config, cwd, plan, handle)?;
+        let mut client = Self::spawn(config, cwd, plan, handle, display)?;
         if let Err(error) = client.handshake(config, cwd, &plan.open).await {
             // The child dies with `client` on this early return.
             return Err(client.describe(error));
@@ -503,6 +538,7 @@ impl Client {
         cwd: &Path,
         plan: &Plan,
         handle: Option<SessionHandle>,
+        display: Option<&mpsc::UnboundedSender<AgentEvent>>,
     ) -> Result<Self, String> {
         let mut command = Command::new(&config.binary);
         command
@@ -540,10 +576,11 @@ impl Client {
             allow_kinds: config.allow_kinds.clone(),
             danger: config.danger,
             handle,
+            display: display.cloned(),
         });
         tokio::spawn(read_loop(shared.clone(), stdout));
         Ok(Self {
-            _child: KillOnDrop(child),
+            _child: KillOnDrop::new(child),
             _cancel: cancel,
             shared,
             agent: ("unknown".into(), String::new()),
@@ -680,7 +717,7 @@ impl Client {
         result.map(|_| ())
     }
 
-    async fn request(
+    pub(crate) async fn request(
         &self,
         method: &str,
         params: Value,
@@ -689,8 +726,46 @@ impl Client {
         self.shared.request(method, params, timeout).await
     }
 
+    /// The ACP session id this connection is bound to (`session/new`, or the
+    /// id a successful `session/load` restored).
+    pub(crate) fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    /// Whether the agent child has exited: its stdout closed, so every request
+    /// on this connection now fails. A caller that keeps the connection across
+    /// turns asks before reusing it, so a child that died BETWEEN turns is
+    /// replaced (and its session `session/load`ed) instead of failing a turn
+    /// first.
+    pub(crate) fn child_gone(&self) -> bool {
+        *self.shared.gone.borrow()
+    }
+
+    /// The status lines of the handshake (`session/load` fell back to a new
+    /// session, …), rendered the way the tool result renders them.
+    pub(crate) fn notices(&self) -> Vec<String> {
+        self.notices
+            .iter()
+            .map(|notice| render_notice(notice, &self.session_id))
+            .collect()
+    }
+
+    /// Start a fresh accumulation window, so one long-lived connection can
+    /// answer several turns without the previous turn's text leaking into the
+    /// next one (a per-call client never needs this).
+    pub(crate) fn reset_turn(&self) {
+        let mut state = self.shared.state.lock().unwrap();
+        *state = State::default();
+    }
+
+    /// The turn's accumulated text and thought text, in arrival order.
+    pub(crate) fn accumulated(&self) -> (String, String) {
+        let state = self.shared.state.lock().unwrap();
+        (state.assistant.clone(), state.thought.clone())
+    }
+
     /// Attach the agent's stderr tail to a model-facing error.
-    fn describe(&self, error: String) -> String {
+    pub(crate) fn describe(&self, error: String) -> String {
         append_stderr(error, &self.stderr)
     }
 
@@ -742,27 +817,42 @@ impl Client {
     }
 }
 
-/// Kills the whole agent process group when dropped: the prompt finished (one
-/// process per call, no reuse) or the turn was cancelled (the tool future was
-/// dropped). Unix spawns the child as its own group leader, so SIGKILL to the
-/// group also ends the agent's grandchildren; Windows degrades to the
-/// top-level process (the bash precedent).
-struct KillOnDrop(Child);
+/// Kills the whole agent process group and reaps the child when dropped: the
+/// prompt finished (one process per call, no reuse), the turn was cancelled
+/// (the tool future was dropped), or a delegated ACP session ended. Unix
+/// spawns the child as its own group leader, so SIGKILL to the group also ends
+/// the agent's grandchildren; Windows degrades to the top-level process (the
+/// bash precedent).
+struct KillOnDrop(Option<Child>);
+
+impl KillOnDrop {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+}
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
         #[cfg(unix)]
+        if let Some(group) = child
+            .id()
+            .and_then(|pid| rustix::process::Pid::from_raw(pid as i32))
         {
-            if let Some(group) = self
-                .0
-                .id()
-                .and_then(|pid| rustix::process::Pid::from_raw(pid as i32))
-            {
-                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-            }
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         }
-        #[cfg(not(unix))]
-        let _ = self.0.start_kill();
+        let _ = child.start_kill();
+        // Reap: dropping a killed `Child` leaves a zombie for the whole
+        // process lifetime, and a long-lived ACP session may be replaced
+        // several times. A drop outside a runtime has nothing to await, so the
+        // OS reaps it at exit instead.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
     }
 }
 
@@ -838,6 +928,10 @@ struct Shared {
     /// The e-agent session handle used to forward a permission request to the
     /// human as a question. `None` keeps the kind-based policy.
     handle: Option<SessionHandle>,
+    /// Where live progress goes (`[acp] …` `AgentEvent::Display` lines). The
+    /// tool leaves this `None`; a delegated ACP *session* sets it, so its
+    /// sidebar/child view shows what the agent is doing while it works.
+    display: Option<mpsc::UnboundedSender<AgentEvent>>,
 }
 
 impl Shared {
@@ -857,15 +951,31 @@ impl Shared {
             },
         );
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        if let Err(error) = self.send(&message).await {
-            self.pending.lock().await.remove(&id);
-            return Err(error);
-        }
-        match tokio::time::timeout(timeout, receiver).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(format!(
-                "acp: the agent closed the connection during `{method}`"
-            )),
+        // ONE deadline for the whole exchange: writing the frame AND waiting
+        // for its reply. A child that stops reading its stdin fills the pipe,
+        // so `send` alone can block forever (a `session/prompt` frame is
+        // routinely larger than the 64 KiB pipe buffer) — timing only the
+        // receiver would leave the turn pinned with no cleanup path. The
+        // deadline drops both futures, so the caller's `client.take()` kills
+        // the wedged process group.
+        let exchange = async {
+            self.send(&message).await?;
+            match receiver.await {
+                Ok(result) => result,
+                Err(_) => Err(format!(
+                    "acp: the agent closed the connection during `{method}`"
+                )),
+            }
+        };
+        match tokio::time::timeout(timeout, exchange).await {
+            Ok(Ok(value)) => Ok(value),
+            // A refused/failed exchange leaves no pending entry behind (the
+            // `child_gone` sweep may already have drained it, which `remove`
+            // tolerates).
+            Ok(Err(error)) => {
+                self.pending.lock().await.remove(&id);
+                Err(error)
+            }
             Err(_) => {
                 self.pending.lock().await.remove(&id);
                 Err(format!(
@@ -1175,17 +1285,39 @@ impl Shared {
             .and_then(|content| content.get("text"))
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let mut state = self.state.lock().unwrap();
-        match kind {
-            "agent_message_chunk" => {
-                state.truncated |= push_bounded(&mut state.assistant, text, TEXT_LIMIT)
+        let lines = {
+            let mut state = self.state.lock().unwrap();
+            match kind {
+                "agent_message_chunk" => {
+                    state.truncated |= push_bounded(&mut state.assistant, text, TEXT_LIMIT);
+                    state.stream_text(text)
+                }
+                // A thought is audit material, not progress: accumulated for
+                // the receipt body fallback, never streamed to the UI.
+                "agent_thought_chunk" => {
+                    state.truncated |= push_bounded(&mut state.thought, text, TEXT_LIMIT);
+                    Vec::new()
+                }
+                // A tool call is progress, once per distinct call: the
+                // updates that follow restate its status.
+                "tool_call" | "tool_call_update" => {
+                    state.ignored += 1;
+                    state.stream_tool_call(update).into_iter().collect()
+                }
+                // usage_update / available_commands_update / plan / …:
+                // counted, not rendered.
+                _ => {
+                    state.ignored += 1;
+                    Vec::new()
+                }
             }
-            "agent_thought_chunk" => {
-                state.truncated |= push_bounded(&mut state.thought, text, TEXT_LIMIT)
+        };
+        // UI-only and best effort: a call with no sink (`acp_prompt`) and a
+        // closed channel both stream nothing rather than failing the turn.
+        if let Some(display) = &self.display {
+            for line in lines {
+                let _ = display.send(AgentEvent::Display(line));
             }
-            // tool_call / tool_call_update / usage_update /
-            // available_commands_update / plan / …: counted, not rendered.
-            _ => state.ignored += 1,
         }
     }
 }
@@ -1197,6 +1329,11 @@ struct State {
     assistant: String,
     /// `agent_thought_chunk` text, kept separate: only a fallback body.
     thought: String,
+    /// `agent_message_chunk` text not yet emitted as a display line: ended by
+    /// its newline or by reaching [`STREAM_TEXT_LIMIT`].
+    pending: String,
+    /// `toolCallId`s already streamed, so a status update is not a new line.
+    streamed_tools: HashSet<String>,
     /// How many non-text updates arrived (tool_call, usage_update, …).
     ignored: usize,
     /// One line per DENIED request: `denied <kind>: <summary>`.
@@ -1205,6 +1342,54 @@ struct State {
     danger_allowed: bool,
     /// A text buffer hit [`TEXT_LIMIT`].
     truncated: bool,
+}
+
+impl State {
+    /// Coalesce one `agent_message_chunk` into display lines: every newline
+    /// ends a line, and a run of [`STREAM_TEXT_LIMIT`] characters without one
+    /// is emitted as a line of its own. Never one line per token, and a blank
+    /// line is not progress (nothing is emitted for it).
+    fn stream_text(&mut self, text: &str) -> Vec<String> {
+        self.pending.push_str(text);
+        let mut lines = Vec::new();
+        loop {
+            // `end` is the byte offset just past the line (the newline
+            // included) or the char boundary of the cap.
+            let end = match self.pending.find('\n') {
+                Some(end) => end + 1,
+                // No newline yet: wait for one until the cap is reached.
+                None if self.pending.chars().count() >= STREAM_TEXT_LIMIT => self
+                    .pending
+                    .char_indices()
+                    .nth(STREAM_TEXT_LIMIT)
+                    .map_or(self.pending.len(), |(cut, _)| cut),
+                None => break,
+            };
+            let line: String = self.pending.drain(..end).collect();
+            if !line.trim().is_empty() {
+                lines.push(format!("[acp] {}", line.trim_end()));
+            }
+        }
+        lines
+    }
+
+    /// One display line per DISTINCT `toolCallId`: `[acp] <title>: <command>`
+    /// (the command cut to [`STREAM_COMMAND_LIMIT`] characters). A repeat
+    /// update for an id already streamed yields nothing.
+    fn stream_tool_call(&mut self, update: &Value) -> Option<String> {
+        let id = text_field(Some(update), "toolCallId")?;
+        if !self.streamed_tools.insert(id.to_owned()) {
+            return None;
+        }
+        let title = text_field(Some(update), "title").unwrap_or(id);
+        Some(match command_of(Some(update)) {
+            Some(command) => format!(
+                "[acp] {title}: {}",
+                truncate_command(command, STREAM_COMMAND_LIMIT)
+            ),
+            None => format!("[acp] {title}"),
+        })
+    }
 }
 
 /// Render one session status line, with the session actually in use.
@@ -1359,14 +1544,14 @@ fn permission_identity(params: Option<&Value>) -> String {
     format!(
         "acp-permission-{:016x}-{}-{}",
         rand::random::<u64>(),
-        id_token(text_field(tool_call, "toolCallId").unwrap_or("unknown")),
+        id_slug(text_field(tool_call, "toolCallId").unwrap_or("unknown")),
         action_digest(params),
     )
 }
 
 /// A bounded, id-safe form of an agent-supplied call id (spaces, `/`, and
 /// non-ASCII become `_`), so a question id stays one readable token.
-fn id_token(raw: &str) -> String {
+fn id_slug(raw: &str) -> String {
     let token: String = raw
         .chars()
         .take(32)
@@ -1466,7 +1651,7 @@ fn tool_call_summary(tool_call: Option<&Value>) -> String {
 fn permission_prompt(tool_call: Option<&Value>) -> String {
     let title = text_field(tool_call, "title").unwrap_or("an unknown tool call");
     match command_of(tool_call) {
-        Some(command) => format!("{title}: {}", truncate_command(command)),
+        Some(command) => format!("{title}: {}", truncate_command(command, COMMAND_LIMIT)),
         None => title.to_owned(),
     }
 }
@@ -1506,8 +1691,8 @@ fn command_of(tool_call: Option<&Value>) -> Option<&str> {
 
 /// Cut a command to [`COMMAND_LIMIT`] CHARACTERS on a char boundary, marking
 /// the cut so a truncated command is never mistaken for the whole one.
-fn truncate_command(command: &str) -> String {
-    match command.char_indices().nth(COMMAND_LIMIT) {
+fn truncate_command(command: &str, limit: usize) -> String {
+    match command.char_indices().nth(limit) {
         Some((cut, _)) => format!("{}…", &command[..cut]),
         None => command.to_owned(),
     }
@@ -1525,4 +1710,4 @@ fn text_field<'a>(object: Option<&'a Value>, name: &str) -> Option<&'a str> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

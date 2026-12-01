@@ -10350,6 +10350,7 @@ model = "deepseek-chat"
             pinned: None,
             archived: None,
             acp_session_id: None,
+            acp_workspace: None,
             writer: None,
             label: None,
         };
@@ -10477,6 +10478,7 @@ model = "deepseek-chat"
             pinned: None,
             archived,
             acp_session_id: None,
+            acp_workspace: None,
             writer: None,
             label: None,
         };
@@ -10625,6 +10627,7 @@ model = "deepseek-chat"
             pinned: None,
             archived: None,
             acp_session_id: None,
+            acp_workspace: None,
             writer: None,
             label: None,
         };
@@ -14674,6 +14677,7 @@ model = "deepseek-chat"
             pinned: None,
             archived: None,
             acp_session_id: None,
+            acp_workspace: None,
             writer: None,
             label: None,
         }

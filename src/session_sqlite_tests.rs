@@ -308,23 +308,22 @@ async fn connect_migrates_legacy_sessions_table_missing_feature_columns() {
     );
     assert_eq!(
         session
-            .acp_session_id("legacy-1")
+            .acp_binding("legacy-1")
             .await
-            .expect("read the migrated acp_session_id"),
+            .expect("read the migrated acp binding"),
         None,
         "the per-session ACP read works on a migrated table"
     );
-    // The ACP id is a nullable per-session column, written like the other
-    // feature columns (one full snapshot row) and read back through the same
-    // path `acp_prompt` uses.
+    // The ACP conversation is two nullable per-session columns written as ONE
+    // snapshot row (id + the workspace it was opened in) and read back through
+    // the same path the delegated ACP session uses.
     session
-        .set_acp_session_id("legacy-1", Some("70bd9ad0-acp"))
+        .set_acp_binding("legacy-1", Some("70bd9ad0-acp"), Some("/tmp/ws-a"), true)
         .await
-        .expect("store the ACP session id on the migrated table");
-    assert_eq!(
-        session.acp_session_id("legacy-1").await.unwrap().as_deref(),
-        Some("70bd9ad0-acp")
-    );
+        .expect("store the ACP binding on the migrated table");
+    let binding = session.acp_binding("legacy-1").await.unwrap().unwrap();
+    assert_eq!(binding.session_id, "70bd9ad0-acp");
+    assert_eq!(binding.workspace.as_deref(), Some("/tmp/ws-a"));
 
     session
         .set_archived("legacy-1", true)
@@ -444,12 +443,12 @@ async fn interrupted_refs_migration_leaves_links_readable_after_reopen() {
     );
 }
 
-/// The `sessions.acp_session_id` migration is the ONE feature column whose
-/// loss the caller must see. When it failed, every write omits the column:
-/// ordinary metadata writes must keep working (degrade that feature only),
-/// while the ACP-specific setter must NOT report success — the ACP layer reads
-/// `Ok` as "the id is durable" and would otherwise resume a conversation that
-/// was never recorded.
+/// The `sessions.acp_session_id`/`acp_workspace` migration is the ONE feature
+/// whose loss the caller must see. When it failed, every write omits the
+/// columns: ordinary metadata writes must keep working (degrade that feature
+/// only), while the ACP-specific setter must NOT report success — the ACP
+/// layer reads `Ok` as "the conversation is durable" and would otherwise
+/// resume a conversation whose cwd it cannot check.
 #[tokio::test]
 async fn acp_session_id_write_fails_loudly_when_its_column_is_unavailable() {
     let (_dir, mut session, sid) = fresh_session().await;
@@ -461,9 +460,9 @@ async fn acp_session_id_write_fails_loudly_when_its_column_is_unavailable() {
     session.acp_available = false;
 
     let error = session
-        .set_acp_session_id(&sid, Some("acp-1"))
+        .set_acp_binding(&sid, Some("acp-1"), Some("/tmp/ws"), true)
         .await
-        .expect_err("a write that cannot persist the id must not report success");
+        .expect_err("a write that cannot persist the binding must not report success");
     assert!(
         error.contains("acp_session_id") && error.contains("NOT written"),
         "the error names the missing column and the lost write: {error}"
@@ -483,10 +482,10 @@ async fn acp_session_id_write_fails_loudly_when_its_column_is_unavailable() {
     assert_eq!(meta.title.as_deref(), Some("still writable"));
     assert_eq!(meta.archived, Some(true));
     // ... and the read path still projects NULL instead of failing.
-    assert_eq!(session.acp_session_id(&sid).await.unwrap(), None);
+    assert_eq!(session.acp_binding(&sid).await.unwrap(), None);
     assert!(
-        meta.acp_session_id.is_none(),
-        "the refused write left no ACP id behind"
+        meta.acp_session_id.is_none() && meta.acp_workspace.is_none(),
+        "the refused write left no ACP conversation behind"
     );
 }
 
@@ -2702,6 +2701,7 @@ fn backfill_meta_snapshot_preserves_immutable_columns() {
         pinned: Some(true),
         archived: Some(true),
         acp_session_id: None,
+        acp_workspace: None,
         writer: None,
         label: None,
     };
@@ -2752,6 +2752,7 @@ fn backfill_meta_snapshot_preserves_immutable_columns() {
         pinned: None,
         archived: None,
         acp_session_id: None,
+        acp_workspace: None,
         writer: None,
         label: None,
     };
@@ -4949,6 +4950,7 @@ impl<'a> SnapshotRow<'a> {
             pinned: self.pinned.map(|flag| flag == 1),
             archived: self.archived.map(|flag| flag == 1),
             acp_session_id: None,
+            acp_workspace: None,
             writer: self.writer.map(str::to_owned),
             label: None,
         }

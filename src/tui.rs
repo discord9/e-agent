@@ -959,6 +959,7 @@ fn handle_model(command: ModelCommand, state: &mut TuiState, handle: &RunnerHand
             let profile_effort = state.model.as_ref().and_then(|model| match &model.kind {
                 crate::model::ConfiguredModelKind::Chat(m) => m.reasoning_effort.as_deref(),
                 crate::model::ConfiguredModelKind::Codex(m) => m.reasoning_effort.as_deref(),
+                crate::model::ConfiguredModelKind::Acp(_) => None,
             });
             let effort = match state.effort_override.as_ref() {
                 Some(crate::session_factory::EffortOverride::Omit) => {
@@ -1450,6 +1451,52 @@ model = "m1"
             "已切换到 p1/m1（已清除 effort 覆盖，使用配置默认）"
         );
         assert_eq!(state.effort_override, None);
+    }
+
+    #[test]
+    fn switching_to_the_acp_entry_is_refused() {
+        // `[roles]` may route a role to `acp`, but a live session can never
+        // switch to it: that needs a session of its own. The rejection is a
+        // real `/model` answer, not merely a hidden autocomplete entry.
+        let temp = tempfile::tempdir().unwrap();
+        let config: crate::config::Config = toml::from_str(
+            r#"default = "p1/m1"
+
+[acp]
+binary = "/bin/true"
+
+[providers.p1]
+base_url = "http://one"
+api_key_env = "PATH"
+[models."p1/m1"]
+model = "m1"
+[roles]
+acp = "acp"
+"#,
+        )
+        .unwrap();
+        let factory = Arc::new(SessionFactory::test_factory_with_config(
+            temp.path().to_path_buf(),
+            Some(config),
+        ));
+        let (handle, _sink, _source) = crate::runner::session_test_channel();
+        let mut state = TuiState {
+            factory: Some(factory),
+            model_name: "p1/m1".into(),
+            ..TuiState::default()
+        };
+
+        handle_model(
+            ModelCommand::Switch(crate::config::ACP_MODEL.into(), None),
+            &mut state,
+            &handle,
+        );
+
+        let line = state.lines.last().unwrap().text.clone();
+        assert!(line.contains("not a switchable session model"), "{line}");
+        assert!(line.contains("delegate"), "{line}");
+        assert_eq!(state.model_name, "p1/m1", "the session keeps its model");
+        assert!(state.model.is_none(), "no model was installed");
     }
 
     #[test]

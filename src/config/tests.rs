@@ -3717,6 +3717,34 @@ writable_paths = ["./p"]
 }
 
 #[test]
+fn the_acp_entry_is_never_a_switchable_session_model() {
+    // `acp` is a delegate entry (and a `[roles]` value), not a model profile:
+    // a `/model acp` switch would install an agent into a session built for a
+    // provider wire, so the autocomplete never offers it.
+    let temp = tempfile::tempdir().unwrap();
+    let path = write_config(
+        temp.path(),
+        r#"
+[acp]
+binary = "acp-stub"
+
+[providers.p1]
+base_url = "http://one"
+
+[models."p1/m1"]
+model = "m1"
+
+[roles]
+# A role may be routed to the ACP entry; that must not make it switchable.
+acp = "acp"
+"#,
+    );
+    let config = Config::from_path(&path).unwrap();
+    assert_eq!(config.model_profiles(), vec!["p1/m1".to_owned()]);
+    assert_eq!(config.acp().unwrap().binary, "acp-stub");
+}
+
+#[test]
 fn parses_acp_section_with_defaults_and_overrides() {
     // Absent section: no `acp_prompt` tool at all (opt-in).
     let temp = tempfile::tempdir().unwrap();

@@ -261,6 +261,49 @@ mutually exclusive with `role` and `resume`, and the parent must have a
 completed turn (a mid-turn compaction is rejected). This is the only case where
 a subagent gets MCP tools.
 
+`model: "acp"` runs the child on an external ACP (Agent Client Protocol) agent
+instead of a provider model: `[acp]` names the program (`binary`/`args`,
+default `agy acp --stdio`). That is the only entry — `delegate` with `model`,
+or `[roles] <role> = "acp"` (which routes a role and, for `subagent`, the
+default subagent). There is no ACP `[models]` profile, `/model acp` is REFUSED
+(not merely hidden: a live session cannot host an external agent, which needs
+its own store row, workspace and permission frontend), and a `read_only` role
+cannot be routed to it — a read-only role constrains e-agent's own file/bash
+tools and says nothing about a process with ambient authority, so the
+combination is an error rather than a boundary nobody enforces. The child is an ordinary
+delegated session in every other respect: it has a sidebar row and its own
+transcript, can be watched in the child view, is continued with `resume` and
+reached with `send_message`. The AGENT holds the conversation, so a turn sends
+only the newest task text: the first turn runs `session/new` and persists the
+returned id in the session row (`sessions.acp_session_id`), and a later process
+reopens the same conversation with `session/load`. Live `session/update`
+chunks reach the child's view as `[acp] …` progress lines, except during a
+`session/load` replay — restored history is not new progress, and e-agent
+already holds that transcript. A `session/request_permission` becomes ONE
+ordinary question on the child's own frontend whose options ARE the agent's own
+(the chosen id goes back verbatim); an unanswered or cancelled question sends
+`cancelled`, so nothing is granted silently and nothing is remembered. The
+agent authenticates itself — e-agent reads no OAuth token for it — and, exactly
+like `acp_prompt`, it runs with `bash`'s ambient authority rather than the
+cap-std file sandbox.
+
+The conversation binding is REQUIRED to be durable: the child's first turn
+waits until the parent has written the child's `sessions` row (the parent
+creates it from the task-spawn hook, and a child never self-creates one), so a
+turn can never report a conversation whose id was never written — if that row
+never lands, the first turn fails with the reason instead.
+
+An ACP conversation belongs to the directory the agent opened it in, so the
+session row records the workspace together with the id
+(`sessions.acp_workspace`): resuming that child in a different `workspace`
+is refused with both paths, before any `session/load` is sent — a load there
+would attach a conversation whose files the new workspace cannot see. (A row
+written before that column existed has no workspace, so the load is attempted
+and the agent's own refusal surfaces as the visible restart notice.) The
+in-process rules are the same shape: `/model acp` is refused, and `main` or
+`summarizer` cannot be routed to `acp` — both run inside this process, with no
+child session to own the agent.
+
 Subagents always run in the background without blocking the main agent; there
 is no foreground mode. The immediate tool result includes both the background
 task number and subagent session ID, and its completion includes that same
@@ -753,6 +796,12 @@ starts.
   ETag/rate-limit handling, and drops merged/closed links. A chip's state stays
   a 60-second in-memory `gh` read (`unknown` whenever that read fails), with no
   status for plain links.
+- An ACP agent is a delegate entry (`model = "acp"`, or a `[roles]` entry
+  routed to `acp`), never a switchable session model: no ACP `[models]`
+  profile, one transport shared with `acp_prompt`, no MCP injection into the
+  agent, no process pool, no remembered permission grants (every request is
+  answered on its own), and no OAuth/token handling — the agent authenticates
+  itself.
 - No cross-forge link canonicalization: only GitHub PR/issue object URLs are
   folded into one row. A GitLab or plain URL keeps the text it was given, so
   two spellings of it remain two links.

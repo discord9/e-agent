@@ -7,8 +7,12 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use tokio::sync::mpsc;
+
+use crate::acp_model::AcpModel;
 use crate::agent::{
-    AssistantMessage, ImagePart, Message, Model, ModelDeltaKind, ToolCall, ToolSpec, Usage, preview,
+    AgentEvent, AssistantMessage, ImagePart, Message, Model, ModelDeltaKind, ToolCall, ToolSpec,
+    Usage, preview,
 };
 use crate::codex::{
     CONNECT_RETRY_ATTEMPTS, CONNECT_RETRY_BASE_BACKOFF_MS, CodexModel, DeltaSink,
@@ -16,12 +20,17 @@ use crate::codex::{
     is_stream_decode_error, retry_backoff_ms,
 };
 
-/// The two concrete model wires e-agent supports. Keeping this enum concrete
+/// The concrete model wires e-agent supports. Keeping this enum concrete
 /// preserves the existing `Model` seam while making delegated clones exact.
 #[derive(Clone)]
 pub enum ConfiguredModelKind {
     Chat(OpenAiModel),
     Codex(CodexModel),
+    /// An external ACP agent process. Cloning gives a fresh, unspawned
+    /// conversation (each model instance owns its own child). Boxed because
+    /// the agent's configuration and store make it far larger than a wire
+    /// model, and most sessions are not ACP.
+    Acp(Box<AcpModel>),
 }
 
 /// A configured model with an optional display name (profile key) for UI
@@ -49,6 +58,34 @@ impl ConfiguredModel {
         }
     }
 
+    /// An external ACP agent as a session's model. Its display name is the
+    /// reserved `acp` entry (never the agent binary), so the child's session
+    /// row and task label say which model it runs on.
+    pub fn acp(model: AcpModel) -> Self {
+        Self {
+            kind: ConfiguredModelKind::Acp(Box::new(model)),
+            display: Some(crate::config::ACP_MODEL.to_owned()),
+        }
+    }
+
+    /// Whether this configuration runs an EXTERNAL ACP agent. Such a model
+    /// needs a session of its own (store row, workspace, permission
+    /// frontend), so callers that would substitute it into an existing
+    /// session refuse instead.
+    pub fn is_acp(&self) -> bool {
+        matches!(self.kind, ConfiguredModelKind::Acp(_))
+    }
+
+    /// The ACP agent inside this configuration, if it is one. A delegate
+    /// binds it to the child's own workspace, store and session id before the
+    /// child spawns, so the same resolved model can serve every child.
+    pub fn acp_mut(&mut self) -> Option<&mut AcpModel> {
+        match &mut self.kind {
+            ConfiguredModelKind::Acp(model) => Some(model.as_mut()),
+            _ => None,
+        }
+    }
+
     /// Full configured profile key, falling back to the wire model name.
     pub fn profile_key(&self) -> String {
         self.display
@@ -73,8 +110,28 @@ impl ConfiguredModel {
 #[async_trait::async_trait]
 impl Model for ConfiguredModel {
     fn set_request_session_id(&mut self, id: &str) {
-        if let ConfiguredModelKind::Chat(model) = &mut self.kind {
-            model.set_request_session_id(id);
+        match &mut self.kind {
+            ConfiguredModelKind::Chat(model) => model.set_request_session_id(id),
+            ConfiguredModelKind::Acp(model) => model.set_request_session_id(id),
+            ConfiguredModelKind::Codex(_) => {}
+        }
+    }
+
+    /// Forwarded to the ACP agent, which asks its permission requests through
+    /// the owning session. The HTTP wires ignore it (`Agent` calls this
+    /// through [`Box<dyn Model>`] here, so a wrapper that dropped it would
+    /// silently disable the permission frontend).
+    fn set_session_handle(&mut self, id: &str, handle: crate::runner::SessionHandle) {
+        if let ConfiguredModelKind::Acp(model) = &mut self.kind {
+            model.set_session_handle(id, handle);
+        }
+    }
+
+    /// Forwarded to the ACP agent, whose live progress is UI-only
+    /// `AgentEvent::Display`. Ignored by the HTTP wires.
+    fn set_event_sender(&mut self, sender: mpsc::UnboundedSender<AgentEvent>) {
+        if let ConfiguredModelKind::Acp(model) = &mut self.kind {
+            model.set_event_sender(sender);
         }
     }
 
@@ -82,6 +139,7 @@ impl Model for ConfiguredModel {
         match &self.kind {
             ConfiguredModelKind::Chat(model) => model.name(),
             ConfiguredModelKind::Codex(model) => model.name(),
+            ConfiguredModelKind::Acp(model) => model.name(),
         }
     }
 
@@ -89,6 +147,7 @@ impl Model for ConfiguredModel {
         match &self.kind {
             ConfiguredModelKind::Chat(model) => model.supports_vision(),
             ConfiguredModelKind::Codex(model) => model.supports_vision(),
+            ConfiguredModelKind::Acp(model) => model.supports_vision(),
         }
     }
     async fn complete(
@@ -100,6 +159,7 @@ impl Model for ConfiguredModel {
         match &mut self.kind {
             ConfiguredModelKind::Chat(model) => model.complete(messages, tools, on_delta).await,
             ConfiguredModelKind::Codex(model) => model.complete(messages, tools, on_delta).await,
+            ConfiguredModelKind::Acp(model) => model.complete(messages, tools, on_delta).await,
         }
     }
 }

@@ -1245,6 +1245,17 @@ pub trait Model: Send {
     /// Bind a stable routing identity for requests belonging to one session.
     fn set_request_session_id(&mut self, _id: &str) {}
 
+    /// Bind the live session that owns this model, the same way
+    /// [`Tool::set_session_handle`] binds tools: a model that drives an
+    /// external agent (see [`crate::acp_model::AcpModel`]) asks its permission
+    /// requests through that session's own question frontend.
+    fn set_session_handle(&mut self, _session_id: &str, _handle: crate::runner::SessionHandle) {}
+
+    /// Bind the session's display sink: live progress that is presentation
+    /// only (never transcript) goes out as [`AgentEvent::Display`], the same
+    /// UI-only channel tools use. Ordinary HTTP models ignore it.
+    fn set_event_sender(&mut self, _sender: mpsc::UnboundedSender<AgentEvent>) {}
+
     #[must_use = "model completion results must be handled"]
     async fn complete(
         &mut self,
@@ -1375,6 +1386,15 @@ pub struct Agent {
     background_sender: mpsc::UnboundedSender<AgentEvent>,
     pending_background: VecDeque<SessionEntry>,
     subscriber: Option<mpsc::UnboundedSender<AgentEvent>>,
+    /// The live session endpoint this agent was bound to
+    /// ([`Self::set_session_handle`]), kept so a runtime model switch can
+    /// re-bind the replacement model. WEAK on purpose: a strong handle here
+    /// would keep the session's command channel open, and that channel
+    /// closing is what ends an idle runner.
+    session_endpoint: Option<(String, crate::runner::WeakSessionHandle)>,
+    /// The session's UI-only progress sink ([`Self::set_event_sender`]), kept
+    /// for the same reason.
+    display_sender: Option<mpsc::UnboundedSender<AgentEvent>>,
     /// Long-lived session sinks (e.g. a TUI view). Unlike
     /// `event_handler` and `subscriber` (per-turn), these survive across
     /// turns and receive every emitted event. Sinks are dropped once their
@@ -1457,6 +1477,8 @@ impl Agent {
             background_sender,
             pending_background: VecDeque::new(),
             subscriber: None,
+            session_endpoint: None,
+            display_sender: None,
             running_background: HashSet::new(),
             session_input_tokens: 0,
             session_output_tokens: 0,
@@ -1539,6 +1561,18 @@ impl Agent {
         if let Some(id) = &self.request_session_id {
             model.set_request_session_id(id);
         }
+        // The session endpoint and the display sink belong to the SESSION, not
+        // to the model object: a runtime switch (web/TUI `/model`) must hand
+        // them to the replacement too, or an ACP model would lose its
+        // permission frontend and its progress sink.
+        if let Some((session, weak)) = &self.session_endpoint
+            && let Some(handle) = weak.upgrade()
+        {
+            model.set_session_handle(session, handle);
+        }
+        if let Some(sender) = &self.display_sender {
+            model.set_event_sender(sender.clone());
+        }
         self.model = model;
         self.context_window = context_window;
         self.last_context_input = None;
@@ -1619,11 +1653,20 @@ impl Agent {
         self.model.supports_vision()
     }
 
-    /// Bind tools to the runner endpoint after that endpoint exists.
+    /// Bind tools (and a model that drives an external agent) to the runner
+    /// endpoint after that endpoint exists.
     pub fn set_session_handle(&mut self, session_id: &str, handle: crate::runner::SessionHandle) {
+        self.session_endpoint = Some((session_id.to_owned(), handle.downgrade()));
+        self.model.set_session_handle(session_id, handle.clone());
         for tool in &mut self.tools {
             tool.set_session_handle(session_id, handle.clone());
         }
+    }
+
+    /// Bind the model's UI-only progress sink (see [`Model::set_event_sender`]).
+    pub fn set_event_sender(&mut self, sender: mpsc::UnboundedSender<AgentEvent>) {
+        self.display_sender = Some(sender.clone());
+        self.model.set_event_sender(sender);
     }
 
     pub fn set_event_handler(&mut self, handler: Box<dyn FnMut(AgentEvent) + Send>) {
