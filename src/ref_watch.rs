@@ -1,0 +1,5852 @@
+//! The PR/issue watcher: a live session's linked open refs are polled every
+//! five minutes, and a real change becomes ONE automatic model turn.
+//!
+//! The transport is the existing durable `SessionEntry::Notice` projection:
+//! the transcript shows a notice (never a user bubble) while the model reads
+//! the same text as a user message. The text starts with a header that says
+//! the message is automatic and ends with the disclaimer, so no provider and
+//! no reader can mistake it for the human speaking.
+//!
+//! Polling is deliberately cheap and quiet:
+//!
+//! - The main PR/issue document is requested with `If-None-Match`; a `304`
+//!   ends that link's poll, so an unchanged link costs exactly one
+//!   conditional request and produces no turn.
+//! - Nested reads (checks, reviews, comments) happen only after a `200`. The
+//!   aggregate review decision is the exception: GitHub publishes it only
+//!   through GraphQL, which carries no validator, so it is one extra request
+//!   per pull request per poll — an approving review with an empty body
+//!   changes nothing else, and a decision reconstructed from individual votes
+//!   is not the decision GitHub applies.
+//! - A `403`/`429` pauses the whole watcher until `X-RateLimit-Reset`.
+//! - The first observation of a link is a SILENT baseline: it records the
+//!   current state and the comment watermark and emits nothing for the past.
+//!   A restart never replays what changed while the process was down.
+//! - An added link's baseline is the ADD-TIME observation of that link in
+//!   that session, captured once and handed over through a PENDING slot the
+//!   add reserves BEFORE its row exists. A link whose baseline is still in
+//!   flight is waited for (bounded, and only during that link's own turn),
+//!   never silently replaced by the watcher's own later read — that is how a
+//!   close right after an add used to vanish. The same slot is what tells a
+//!   fresh add apart from a restart: a restart has no pending add at all.
+//! - A removal invalidates a watch (and the terminal marker) it owned, so an
+//!   unlink → close → re-add never reports a close that happened while the
+//!   link was absent, and an unlink → re-add is watched again. Ownership is
+//!   ONE SESSION's row: unlinking a pull request in another session leaves
+//!   this watcher's baseline untouched.
+//! - Notifications are new activity only: a transition or a new comment or
+//!   review after the baseline. Nothing re-announces a state that was already
+//!   true when the baseline was taken. Comments are matched by ID against a
+//!   whole-second boundary (GitHub stamps seconds, the local clock does not).
+//! - The ONE exception is the unresolved review-thread count, because it is a
+//!   number that can sit still for days: it is announced when it changes (in
+//!   either direction, including to zero) and, while it stays above zero,
+//!   repeated once every thirty minutes so the human is not their own
+//!   reminder. Each link keeps its own clock, and a wake (`👁`) answers with
+//!   the current count instead of waiting for it — but the same count is never
+//!   stated twice in a row, so pressing the button cannot repeat itself.
+//!   A count that cannot be read is `None`, never zero.
+//! - One stored URL is one watch. The store keeps a GitHub link as the OBJECT
+//!   it denotes, so one pull request is one row, one watch, one line.
+//! - A link is dropped as soon as it is MERGED or CLOSED, and a terminal link
+//!   is never polled — or resurrected — again.
+//! - A read that cannot be proven complete — a list that hit a cap, a record
+//!   that cannot be placed in time or identified — is not an observation at
+//!   all: the whole burst is skipped and the next poll retries. GitHub's list
+//!   endpoints are ascending and ignore `sort`/`direction`, so a list is only
+//!   ever read to its end (bounded), never assumed newest-first.
+//! - That retry must not be forever SILENT. A link whose reads can never be
+//!   whole (a list past the caps, a payload this cannot parse) is
+//!   deterministically unreadable, so three consecutive such reads emit ONE
+//!   notice that names the real reason and stop watching that link — the chip
+//!   keeps printing why, and a manual refresh is the one retry it gets.
+//! - Five minutes is a default cadence, not a rule: a frontend "check now"
+//!   wake runs the same tick immediately — same staging, same baselines, same
+//!   notice rules, same cursor advancement. It arrives through the session's
+//!   existing command channel. It is never a way around a rate limit: while a
+//!   `403`/`429` window is in force the watcher issues nothing and reports
+//!   that state (and its reset) instead.
+//!
+//! Everything here is process-local. There is no webhook, no persisted
+//! watcher row, and no second scheduler: the loop is one ordinary detached
+//! task in the session's existing background registry.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use chrono::{DateTime, SecondsFormat, SubsecRound, Utc};
+use futures_util::future::BoxFuture;
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
+
+use crate::link_status::{self, ReviewDecision, THREAD_PAGE, Target};
+use crate::session_store::SessionStore;
+
+/// One poll every five minutes, the cadence the owner asked for.
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// One `gh` call may not hang the watcher for longer than this.
+const GH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// A 403/429 without `X-RateLimit-Reset` still must not become a retry storm.
+const DEFAULT_BACKOFF: Duration = Duration::from_secs(60);
+
+/// How many pages one list read may follow, and how many items it may gather,
+/// before the read is declared INCOMPLETE.
+///
+/// GitHub's list endpoints are ASCENDING and ignore `sort`/`direction` (for
+/// reviews and issue comments the parameters are simply not honoured), so the
+/// only way to know a list is whole is to walk it to its end. These caps bound
+/// one pathological PR: a read that hits either cap answers `None`, which is
+/// never reported as the whole list and never committed, and the next poll
+/// tries again. A list that can *never* be walked within these caps (more than
+/// 5000 reviews, or 5000 comments inside one `since` window) leaves that link
+/// silent rather than reporting partial history — a deliberate trade, because a
+/// partial list cannot tell new activity from old.
+const MAX_PAGES: usize = 50;
+const MAX_ITEMS: usize = 5000;
+
+/// How long an UNCHANGED unresolved-comment count stays quiet before the link
+/// says it again. The number is the point: a change is news once, but three
+/// open comments that nobody resolves are still three open comments half an
+/// hour later, and the human should not have to press "check now" to be told.
+/// Each link keeps its own clock, so two pull requests never share a period.
+const UNRESOLVED_REMINDER: Duration = Duration::from_secs(30 * 60);
+
+/// How many CONSECUTIVE reads that can never be whole a watch tolerates before
+/// it stops polling the link.
+///
+/// A list past [`MAX_PAGES`]/[`MAX_ITEMS`], or a record this cannot parse,
+/// answers the same way on every poll: retrying it forever would leave the
+/// link silently blind for the life of the process, which is a capability loss
+/// nobody was told about. So the third consecutive one emits exactly ONE
+/// notice that states the real reason and drops the link from polling. A
+/// successful observation of any kind resets the count, and a failed read
+/// (`5xx`, timeout, `429`) never adds to it: only deterministic
+/// incompleteness counts.
+const INCOMPLETE_LIMIT: u32 = 3;
+
+/// The exact prefix every automatic message carries. The transcript entry is
+/// a `Notice`; this line makes the same fact explicit to the model.
+pub(crate) const HEADER: &str = "[自动检测 · 非用户消息]";
+
+/// The exact closing line: automatic origin and the action expectation.
+pub(crate) const DISCLAIMER: &str =
+    "——本消息由 PR 监视自动生成，不是用户发言；请据此判断并采取必要行动。";
+
+/// One request to the GitHub CLI. `path` is a REST path with its query; the
+/// ETag, when present, is sent as `If-None-Match`. `query` turns the request
+/// into the `gh api graphql` call GitHub publishes the aggregate review
+/// decision through — the same interface the add-time status path uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Request {
+    pub path: String,
+    pub etag: Option<String>,
+    pub query: Option<String>,
+}
+
+/// One `gh api -i` answer, reduced to what the watcher needs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Reply {
+    pub status: u16,
+    pub etag: Option<String>,
+    /// The `Link` header verbatim; `rel="next"` is where page two lives.
+    pub link: Option<String>,
+    /// Epoch seconds from `X-RateLimit-Reset` (403/429 only).
+    pub reset_at: Option<i64>,
+    pub body: Vec<u8>,
+}
+
+/// The fetch seam: production runs `gh`, tests answer from a fixture.
+pub(crate) type Fetch = dyn Fn(Request) -> BoxFuture<'static, Reply> + Send + Sync;
+
+/// What one explicit "check now" wake did. It is the wake's own answer, not a
+/// new kind of poll: a woken watcher runs the same tick the timer would.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+    /// The watcher polled its links (whatever that poll then found).
+    Polled,
+    /// Nothing to check: this session has no PR/issue link to watch.
+    Nothing,
+    /// A `403`/`429` window is still in force, so nothing was requested.
+    /// `until` is the epoch second it ends at (GitHub's `X-RateLimit-Reset`,
+    /// or this process's own backoff deadline).
+    RateLimited { until: Option<i64> },
+}
+
+/// The answer channel of one wake. `None` means this session has no watcher to
+/// wake (never started, or already ended), which is not the same as "nothing
+/// to check".
+pub type WakeReply = oneshot::Sender<Option<Wake>>;
+
+/// `PR acme/widget#27` / `Issue acme/widget#12`: the message names the
+/// REPOSITORY as well as the number, so two repositories' `#27` can never be
+/// mistaken for each other in one notice.
+fn label(link: &Target) -> String {
+    format!(
+        "{} {}#{}",
+        if link.pr { "PR" } else { "Issue" },
+        link.repo,
+        link.number
+    )
+}
+
+/// Why a read SUCCEEDED but can never be whole. Both cases are deterministic
+/// — the same link answers the same way on every poll — which is exactly what
+/// separates them from a `Failed`/`RateLimited` read that the next poll may
+/// well get.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unwhole {
+    /// A list walked past [`MAX_PAGES`]/[`MAX_ITEMS`]: it cannot be read to its
+    /// end, so no poll can ever be sure it saw the newest item.
+    Cap,
+    /// A record — or a whole document — this cannot parse: a missing or
+    /// non-integer id, a timestamp that is not one, a field of the wrong type.
+    Malformed,
+}
+
+impl Unwhole {
+    /// The reason, as the notice and the chip both print it.
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Cap => "列表超过可读取上限",
+            Self::Malformed => "返回的记录无法解析",
+        }
+    }
+
+    /// The chip's ONE detail line for a stopped link. The state word belongs
+    /// to the dot, so this line has to carry both the reason and what it means
+    /// for the link — never the bare `UNKNOWN` of a read that merely failed.
+    fn detail(self) -> &'static str {
+        match self {
+            Self::Cap => "无法完整读取：列表超过可读取上限（已停止监视）",
+            Self::Malformed => "无法完整读取：返回的记录无法解析（已停止监视）",
+        }
+    }
+}
+
+/// One stopped link: why it stopped, and the ONE retry a manual refresh asks
+/// for.
+#[derive(Default)]
+struct Stop {
+    /// `None` while a manual retry is in flight (nothing to report until its
+    /// answer arrives).
+    reason: Option<Unwhole>,
+    /// Set by a manual refresh; consumed by the next poll of that link.
+    resume: bool,
+}
+
+/// Links a watch STOPPED polling because their reads can never be whole.
+///
+/// Process-local, keyed by the stored URL — the link's identity, the same key
+/// the chip cache uses — because "this list is past the cap" is a fact about
+/// the LINK, not about one session's row. The chip reads [`unreadable`] so a
+/// stopped link never looks merely unobserved, and [`resume`] is what the
+/// per-link retry leaves behind for the watching session to pick up. Nothing
+/// is persisted: a restart re-reads reality.
+fn stops() -> &'static std::sync::Mutex<HashMap<String, Stop>> {
+    static STOPS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Stop>>> =
+        std::sync::OnceLock::new();
+    STOPS.get_or_init(Default::default)
+}
+
+fn locks() -> std::sync::MutexGuard<'static, HashMap<String, Stop>> {
+    stops().lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Record one stopped watch: the link is no longer polled, and the chip
+/// reports the reason until a manual refresh asks for a retry.
+fn stop(key: &str, reason: Unwhole) {
+    locks().insert(
+        key.to_owned(),
+        Stop {
+            reason: Some(reason),
+            resume: false,
+        },
+    );
+}
+
+/// Ask for the ONE retry a stopped link gets: a manual refresh (the per-link
+/// retry endpoint) calls this, and the next poll of that link re-reads it. A
+/// link that is not stopped has nothing to retry, so this is a no-op for it.
+pub(crate) fn resume(key: &str) {
+    if let Some(stop) = locks().get_mut(key) {
+        // The human asked for the retry, so the chip stops claiming the link is
+        // unwatched NOW; the retry's own answer decides what it claims next.
+        stop.reason = None;
+        stop.resume = true;
+    }
+}
+
+/// Consume one manual-refresh request. The watch clears its stopped state and
+/// its count, and the chip stops printing the reason (the retry's own answer
+/// decides what it prints next).
+fn take_resume(key: &str) -> bool {
+    let mut stopped = locks();
+    if stopped.get(key).is_some_and(|stop| stop.resume) {
+        stopped.remove(key);
+        return true;
+    }
+    false
+}
+
+/// The chip's detail line for a link whose watch gave up, or `None` when it is
+/// not stopped. Reuses the existing `state`/`detail` shape: nothing new on the
+/// wire.
+pub(crate) fn unreadable(key: &str) -> Option<&'static str> {
+    locks()
+        .get(key)
+        .and_then(|stop| stop.reason)
+        .map(Unwhole::detail)
+}
+
+/// WHY a link's watch stopped, in words, or `None` when it is not stopped.
+///
+/// [`unreadable`] answers the chip's default (gh-backed) read with ONE whole
+/// detail line. The cache-only read has to carry the same fact in its own
+/// fields instead — it answers from the observation cache, whose `state` may
+/// still be an old `ready`, so a reader that only got the state would paint a
+/// colour for a link nobody is polling any more.
+pub(crate) fn stopped_reason(key: &str) -> Option<&'static str> {
+    locks()
+        .get(key)
+        .and_then(|stop| stop.reason)
+        .map(Unwhole::reason)
+}
+
+/// Forget a stop: the link was unlinked and re-added (a new lifetime starts
+/// with its own count), or a retry was consumed.
+fn forget_stop(key: &str) {
+    locks().remove(key);
+}
+
+/// Test seam: mark one link stopped as if its watch gave up, and clear it
+/// again. The stop table is process-global and keyed by the link's URL, so a
+/// test that uses this must seed its own URL.
+#[cfg(test)]
+pub(crate) fn stop_for_test(kind: &str, url: &str, capped: bool) {
+    if let Some(target) = crate::link_status::target(kind, url) {
+        let reason = if capped {
+            Unwhole::Cap
+        } else {
+            Unwhole::Malformed
+        };
+        stop(target.key(), reason);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn clear_stop_for_test(kind: &str, url: &str) {
+    if let Some(target) = crate::link_status::target(kind, url) {
+        forget_stop(target.key());
+    }
+}
+
+/// The terminal states the watcher stops on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Terminal {
+    Merged,
+    Closed,
+}
+
+/// One observation of a link's meaningful state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Observed {
+    terminal: Option<Terminal>,
+    /// Names of checks currently failing (empty = none).
+    failing: Vec<String>,
+    review: Option<ReviewDecision>,
+    /// Unresolved review threads on the first page, when they were read.
+    /// `None` is "not read, or the read failed" — never `Some(0)`, which would
+    /// claim a clean pull request nobody looked at.
+    unresolved: Option<u32>,
+    /// That page advertised another one, so `unresolved` is a FLOOR (the
+    /// notice prints `N+`), not an exact count.
+    capped: bool,
+}
+
+/// One resource's last successful read: the validator to hand back on the
+/// next request, the document that validator stood for, and the page it
+/// advertised so an unchanged first page still leads to its later pages.
+#[derive(Clone, Debug)]
+struct Resource {
+    etag: Option<String>,
+    doc: Value,
+    next: Option<String>,
+}
+
+/// One `gh` answer: the document and where its next page lives.
+struct Page {
+    doc: Value,
+    next: Option<String>,
+}
+
+/// The one GraphQL answer: GitHub's aggregate review decision AND the first
+/// page of the pull request's review threads. Both live only behind GraphQL,
+/// so they are one request and one document — but two observations, and a
+/// field this cannot read degrades on its own instead of taking the other with
+/// it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Decision {
+    review: Option<ReviewDecision>,
+    /// Unresolved threads on the page, `None` when the list was unreadable.
+    unresolved: Option<u32>,
+    /// The page advertised another one, so `unresolved` is a floor.
+    capped: bool,
+}
+
+/// One poll's staged reads. The PR document says nothing about a check that
+/// failed on the same head SHA, so every independently mutable resource gets
+/// its OWN validator: a `304` may skip parsing that resource only.
+struct Reads<'a> {
+    fetch: &'a Fetch,
+    known: &'a HashMap<String, Resource>,
+    fresh: HashMap<String, Resource>,
+}
+
+impl<'a> Reads<'a> {
+    fn new(fetch: &'a Fetch, known: &'a HashMap<String, Resource>) -> Self {
+        Self {
+            fetch,
+            known,
+            fresh: HashMap::new(),
+        }
+    }
+
+    /// The documents a SUCCESSFUL poll commits. A failed poll drops them, so
+    /// the next poll re-reads from the previous validators instead of
+    /// pretending it saw something it never compared.
+    fn into_fresh(self) -> HashMap<String, Resource> {
+        self.fresh
+    }
+
+    /// One conditional read. `304` reuses the last parsed document for THIS
+    /// path only; a `304` for a resource that was never parsed is a hole in
+    /// the observation, not a confirmation of it.
+    async fn read(&mut self, path: String) -> Result<Page, Step> {
+        let etag = self
+            .known
+            .get(&path)
+            .and_then(|resource| resource.etag.clone());
+        let reply = (self.fetch)(Request {
+            path: path.clone(),
+            etag,
+            query: None,
+        })
+        .await;
+        match reply.status {
+            200 => {
+                // A body that is not JSON at all is a DETERMINISTIC answer to
+                // this path (a proxy interstitial, a broken fixture): reading
+                // it as a transient failure would keep the link silent on
+                // every future poll instead of reporting that it cannot be
+                // read.
+                let doc = serde_json::from_slice::<Value>(&reply.body)
+                    .map_err(|_| Step::Incomplete(Unwhole::Malformed))?;
+                let next = next_page(reply.link.as_deref());
+                self.fresh.insert(
+                    path,
+                    Resource {
+                        etag: reply.etag,
+                        doc: doc.clone(),
+                        next: next.clone(),
+                    },
+                );
+                Ok(Page { doc, next })
+            }
+            304 => {
+                let Some(known) = self.known.get(&path) else {
+                    return Err(Step::Failed);
+                };
+                // The list is unchanged on THIS page, but its own advertised
+                // next page may still have grown: keep following it.
+                let page = Page {
+                    doc: known.doc.clone(),
+                    next: next_page(reply.link.as_deref()).or_else(|| known.next.clone()),
+                };
+                self.fresh.insert(
+                    path,
+                    Resource {
+                        etag: known.etag.clone(),
+                        doc: known.doc.clone(),
+                        next: page.next.clone(),
+                    },
+                );
+                Ok(page)
+            }
+            403 | 429 => Err(Step::RateLimited {
+                reset_at: reply.reset_at,
+            }),
+            _ => Err(Step::Failed),
+        }
+    }
+
+    /// One pull request's AGGREGATE review decision. `reviewDecision` is a
+    /// GraphQL-only field — `repos/{repo}/pulls/{n}` does not carry it — so it
+    /// is read through the interface that does expose it, the same call the
+    /// add-time status path makes. Never reconstructed from individual votes:
+    /// one approval on a branch that needs two is not an approval.
+    ///
+    /// It is staged with the rest of the poll: a decision that could not be
+    /// read is not "no decision", because silence would lose a real approval.
+    ///
+    /// The same document also carries the pull request's `reviewThreads`, so
+    /// the unresolved-comment count costs no second request. That half is a
+    /// separate observation: a thread list this cannot read answers `None`
+    /// (unknown) and never fails the decision that came with it.
+    async fn decision(&mut self, link: &Target) -> Result<Decision, Step> {
+        let Some(query) = decision_query(link) else {
+            return Err(Step::Failed);
+        };
+        let reply = (self.fetch)(Request {
+            path: "graphql".to_owned(),
+            etag: None,
+            query: Some(query),
+        })
+        .await;
+        // GraphQL rate limiting is GitHub's rate limiting: a `403`/`429` here
+        // honours `X-RateLimit-Reset` exactly like a REST read, instead of
+        // becoming a failure the watcher would retry on the normal cadence.
+        match reply.status {
+            200 => {}
+            403 | 429 => {
+                return Err(Step::RateLimited {
+                    reset_at: reply.reset_at,
+                });
+            }
+            _ => return Err(Step::Failed),
+        }
+        let doc = serde_json::from_slice::<Value>(&reply.body)
+            .map_err(|_| Step::Incomplete(Unwhole::Malformed))?;
+        // A `200` can still be a failure: GraphQL reports it in `errors`. That
+        // is a FAILED read, not an unreadable document — the same query may
+        // well answer next time.
+        if doc.get("errors").is_some() {
+            return Err(Step::Failed);
+        }
+        let pr = doc
+            .pointer("/data/repository/pullRequest")
+            .ok_or(Step::Incomplete(Unwhole::Malformed))?;
+        // `null` and `REVIEW_REQUIRED` are GitHub's own "no decision yet"; the
+        // two transition values are decisions. Any OTHER token is a document
+        // this cannot read — failing the read keeps it out of the baseline,
+        // which is what stops an unreadable answer from making the next real
+        // approval look like a second one.
+        let review = match pr
+            .get("reviewDecision")
+            .ok_or(Step::Incomplete(Unwhole::Malformed))?
+        {
+            Value::Null => None,
+            Value::String(token) if ReviewDecision::is_no_decision(token) => None,
+            Value::String(token) => Some(
+                ReviewDecision::from_token(token).ok_or(Step::Incomplete(Unwhole::Malformed))?,
+            ),
+            _ => return Err(Step::Incomplete(Unwhole::Malformed)),
+        };
+        let (unresolved, capped) = match thread_page(pr) {
+            Some(page) => (Some(page.count), page.more),
+            // A thread list this cannot read is UNKNOWN, not empty. The
+            // decision half of the same document is still a real answer, so
+            // this does not fail the poll — it just never claims a count
+            // nobody measured.
+            None => (None, false),
+        };
+        Ok(Decision {
+            review,
+            unresolved,
+            capped,
+        })
+    }
+
+    /// One paginated list, followed to its END. GitHub's lists are ascending
+    /// and cannot be reversed or cut at a watermark from the request side, so
+    /// "the newest item is on page six" is the normal case for a busy PR and
+    /// stopping early would simply lose it.
+    ///
+    /// `items` says where one page's items live. `Err(Step::Incomplete(..))`
+    /// means the walk hit [`MAX_PAGES`] or [`MAX_ITEMS`], or a page that is
+    /// not a list: the read is INCOMPLETE — no commit, no cursor, no
+    /// transition, retry on the next poll. The caps are checked INCLUSIVELY,
+    /// so a list that exactly fills one cannot be told apart from a list with
+    /// one more item behind it: "at the cap" always means nothing committed
+    /// and nothing fired. Returning a truncated list as if it were whole is
+    /// the one thing this must never do.
+    ///
+    /// Incompleteness is DETERMINISTIC, so it is reported as such instead of
+    /// as a failure: a link that can never be read whole must end in one
+    /// stated notice, not in a poll that silently changes nothing forever.
+    async fn walk(&mut self, path: String, items: Items) -> Result<Vec<Value>, Step> {
+        let mut collected = Vec::new();
+        let mut next = Some(path);
+        let mut pages = 0;
+        while let Some(path) = next {
+            if pages >= MAX_PAGES {
+                return Err(Step::Incomplete(Unwhole::Cap));
+            }
+            pages += 1;
+            let page = self.read(path).await?;
+            let array = match items {
+                Items::Whole => page.doc.as_array().cloned(),
+                Items::Under(key) => page.doc.get(key).and_then(Value::as_array).cloned(),
+            };
+            let Some(array) = array else {
+                return Err(Step::Incomplete(Unwhole::Malformed));
+            };
+            collected.extend(array);
+            if collected.len() >= MAX_ITEMS {
+                return Err(Step::Incomplete(Unwhole::Cap));
+            }
+            next = page.next;
+        }
+        if pages >= MAX_PAGES {
+            return Err(Step::Incomplete(Unwhole::Cap));
+        }
+        Ok(collected)
+    }
+}
+
+/// Where one page's items live: the page document itself is the array (every
+/// `list` endpoint), or they sit under a key (`check-runs`, `status`).
+#[derive(Clone, Copy)]
+enum Items {
+    Whole,
+    Under(&'static str),
+}
+
+/// The notes one poll wants to report, plus the dedup ids and the cursor it
+/// must commit for them. Pure: nothing here is visible until the poll ends.
+struct Notes {
+    lines: Vec<String>,
+    /// Ids at or after the live watermark; older ones can never be re-read.
+    seen: Vec<(i64, DateTime<Utc>)>,
+    /// The `since=` cursor this poll leaves behind (comment kinds only).
+    cursor: Option<DateTime<Utc>>,
+}
+
+/// One persisted-in-memory cursor per link. It never leaves the process.
+struct LinkWatch {
+    /// The link this watch polls: its stored URL is the object's identity and
+    /// the label this watch reports under.
+    link: Target,
+    /// The add-time observation this link was added with, while it is still
+    /// in flight. It is claimed without waiting (see `claim_add`) and resolved
+    /// during THIS link's own turn, so a stalled add cannot hold up the links
+    /// that are already being watched.
+    pending: Option<link_status::AddWait>,
+    /// One validator per independently mutable REST resource, keyed by path.
+    resources: HashMap<String, Resource>,
+    prev: Option<Observed>,
+    last_comment_at: Option<DateTime<Utc>>,
+    last_review_comment_at: Option<DateTime<Utc>>,
+    /// The fixed instant this watch began. A review older than it is history
+    /// and can never be news; the reviews list is re-read without a `since=`
+    /// request cursor, so this boundary never moves.
+    review_since: DateTime<Utc>,
+    /// The whole SECOND the baseline was taken in, while its first read is
+    /// still pending. GitHub stamps `created_at` in whole seconds, so a
+    /// comment posted in the same second as the add cannot be told apart from
+    /// one that predates it; those ids are recorded as history (never
+    /// announced) and everything later is matched by ID. Cleared once that
+    /// first read has happened.
+    boundary: Option<DateTime<Utc>>,
+    /// Emitted note ids with their timestamps. This is what makes an
+    /// inclusive `since=` window idempotent when a later poll covers the same
+    /// second, and the timestamp is what lets the set be pruned back to the
+    /// live boundary.
+    seen: HashMap<(NoteKind, i64), DateTime<Utc>>,
+    /// CONSECUTIVE reads that could not be whole. A successful observation of
+    /// any kind resets it, so a one-off cap hit followed by a good read never
+    /// fires; a failed or rate-limited read neither adds to it nor clears it.
+    incomplete: u32,
+    /// Set once this watch stopped polling the link (see [`INCOMPLETE_LIMIT`]).
+    /// Kept here, not only in the process-wide stop map, because this is what
+    /// keeps the link out of every later poll of THIS session.
+    stopped: bool,
+    /// Set while the ONE retry a manual refresh asked for is in flight, so an
+    /// answer that is still incomplete re-stops the watch without a second
+    /// notice and with the count back at one.
+    resumed: bool,
+    /// When this link last said something about unresolved review comments —
+    /// or, if it never has, when it first read the count. The 30-minute
+    /// reminder runs from here, so a link added with threads already open
+    /// waits one whole period before mentioning them.
+    last_unresolved_notice_at: Option<Instant>,
+    /// The count the last notice NAMED. A "check now" answers a count this
+    /// link has not stated yet (an add whose threads were already open) even
+    /// inside the reminder period, and never states one it has stated: two
+    /// presses on one count cannot repeat themselves.
+    announced_unresolved: Option<(u32, bool)>,
+}
+
+impl LinkWatch {
+    fn new(link: Target, pending: Option<link_status::AddWait>, wall: DateTime<Utc>) -> Self {
+        Self {
+            link,
+            pending,
+            resources: HashMap::new(),
+            prev: None,
+            last_comment_at: None,
+            last_review_comment_at: None,
+            review_since: floor_second(wall),
+            boundary: None,
+            seen: HashMap::new(),
+            incomplete: 0,
+            stopped: false,
+            resumed: false,
+            last_unresolved_notice_at: None,
+            announced_unresolved: None,
+        }
+    }
+
+    /// Seed the silent baseline from the ADD-TIME observation of this link in
+    /// this session — never from a later display refresh, which would move
+    /// the baseline past the very change the watcher exists to report. The
+    /// first real poll still compares against it, so a change between the add
+    /// and that poll is news; the add itself is not.
+    fn seed(&mut self, at: DateTime<Utc>, baseline: &link_status::WatchBaseline) {
+        self.prev = Some(Observed {
+            terminal: match baseline.terminal {
+                Some("merged") => Some(Terminal::Merged),
+                Some("closed") => Some(Terminal::Closed),
+                _ => None,
+            },
+            failing: baseline.failing.clone(),
+            review: baseline.review,
+            // The add-time observation already read this very page: the first
+            // poll compares against it instead of reporting the open threads as
+            // a `0 → N` change that happened before the link existed. It is the
+            // FIRST page plus its floor flag, never the chip's total.
+            unresolved: baseline.unresolved,
+            capped: baseline.unresolved_capped,
+        });
+        // Everything before the add observation is history; only later
+        // comments/reviews are news. Whole seconds, because that is the
+        // resolution GitHub reports and the boundary second is handled by ID.
+        let boundary = floor_second(at);
+        self.review_since = boundary;
+        self.last_comment_at = Some(boundary);
+        self.last_review_comment_at = Some(boundary);
+        self.boundary = Some(boundary);
+    }
+
+    fn main_path(&self) -> String {
+        let collection = if self.link.pr { "pulls" } else { "issues" };
+        format!("repos/{}/{collection}/{}", self.link.repo, self.link.number)
+    }
+
+    fn watermark(&self, kind: NoteKind) -> Option<DateTime<Utc>> {
+        match kind {
+            NoteKind::Comment => self.last_comment_at,
+            NoteKind::ReviewComment => self.last_review_comment_at,
+            // Reviews have no `since=` request cursor: the watch-start
+            // boundary is fixed, and every later review id is deduped.
+            NoteKind::Review => Some(self.review_since),
+        }
+    }
+
+    fn set_watermark(&mut self, kind: NoteKind, at: Option<DateTime<Utc>>) {
+        match kind {
+            NoteKind::Comment => self.last_comment_at = at,
+            NoteKind::ReviewComment => self.last_review_comment_at = at,
+            NoteKind::Review => {}
+        }
+    }
+
+    /// One link's poll. Nothing a poll reads is committed until the WHOLE
+    /// observation succeeded, so a `429` on the comments endpoint can never
+    /// consume a review that same poll also failed to deliver: the next poll
+    /// re-reads that review from the unchanged watermark and reports it.
+    async fn poll(&mut self, fetch: &Fetch, tick: Tick, wall: DateTime<Utc>) -> Step {
+        let mut reads = Reads::new(fetch, &self.resources);
+        let main = match reads.read(self.main_path()).await {
+            Ok(page) => page,
+            Err(step) => return step,
+        };
+        let Some(observed) = self.observe(&main.doc) else {
+            // A document whose state is not a token GitHub reports cannot be
+            // read on any poll, so it is incompleteness, not a failure.
+            return Step::Incomplete(Unwhole::Malformed);
+        };
+        // A terminal link is never polled again. During a baseline it is
+        // simply dropped; after a baseline it emits exactly one line.
+        if let Some(terminal) = observed.terminal {
+            let line = if self.prev.is_some() {
+                let previous = self.prev.as_ref().and_then(|prev| prev.terminal);
+                (previous != Some(terminal)).then(|| match terminal {
+                    Terminal::Merged => format!("{} 已合并", label(&self.link)),
+                    Terminal::Closed => format!("{} 已关闭", label(&self.link)),
+                })
+            } else {
+                None
+            };
+            self.commit(reads.into_fresh(), observed, Vec::new(), tick.now);
+            return match line {
+                Some(line) => Step::EmitStop(vec![line]),
+                None => Step::Stop,
+            };
+        }
+
+        let baseline = self.prev.is_none();
+        let mut observed = observed;
+        let mut staged: Vec<(NoteKind, Notes)> = Vec::new();
+        let mut reviewed: Vec<String> = Vec::new();
+        if self.link.pr {
+            let Some(sha) = main.doc.pointer("/head/sha").and_then(Value::as_str) else {
+                return Step::Incomplete(Unwhole::Malformed);
+            };
+            let sha = sha.to_owned();
+            // GitHub's own aggregate decision, read through GraphQL and
+            // staged like every other part of the poll.
+            let decision = match reads.decision(&self.link).await {
+                Ok(decision) => decision,
+                Err(step) => return step,
+            };
+            observed.review = decision.review;
+            observed.unresolved = decision.unresolved;
+            observed.capped = decision.capped;
+            // Checks and statuses are small and both are paginated, so they
+            // are followed to the end: a check that fails on page two is on
+            // the SAME commit, so the PR document cannot vouch for it. A read
+            // that cannot be completed is not an observation at all.
+            let check_runs = match reads
+                .walk(
+                    format!(
+                        "repos/{}/commits/{sha}/check-runs?per_page=100",
+                        self.link.repo
+                    ),
+                    Items::Under("check_runs"),
+                )
+                .await
+            {
+                Ok(items) => items,
+                Err(step) => return step,
+            };
+            let statuses = match reads
+                .walk(
+                    format!("repos/{}/commits/{sha}/status?per_page=100", self.link.repo),
+                    Items::Under("statuses"),
+                )
+                .await
+            {
+                Ok(items) => items,
+                Err(step) => return step,
+            };
+            observed.failing = match failing_checks(&check_runs, &statuses) {
+                Some(failing) => failing,
+                // A check record that is present but unreadable is not "not
+                // failing": it cannot be read on any poll either.
+                None => return Step::Incomplete(Unwhole::Malformed),
+            };
+            // The reviews endpoint has no `since=` cursor and ignores
+            // `sort`/`direction`, so the list is read to its end and history
+            // is filtered here (see `stage_notes`): a review that arrives
+            // while the watcher runs is appended to the LAST page.
+            let reviews = match reads
+                .walk(
+                    format!(
+                        "repos/{}/pulls/{}/reviews?per_page=100",
+                        self.link.repo, self.link.number
+                    ),
+                    Items::Whole,
+                )
+                .await
+            {
+                Ok(items) => items,
+                Err(step) => return step,
+            };
+            let review_notes = match parse_notes(&Value::Array(reviews)) {
+                Ok(notes) => notes,
+                Err(step) => return step,
+            };
+            let notes = self.stage_notes(review_notes, NoteKind::Review);
+            reviewed = notes.lines.clone();
+            staged.push((NoteKind::Review, notes));
+        }
+
+        if baseline {
+            // Nothing before this instant may ever surface as news. The
+            // boundary is a WHOLE SECOND — the resolution GitHub stamps — and
+            // its ids are recorded by the first comment read instead of being
+            // rejected by a fractional local clock.
+            let boundary = floor_second(wall);
+            self.last_comment_at = Some(boundary);
+            self.last_review_comment_at = Some(boundary);
+            self.boundary = Some(boundary);
+            self.commit(reads.into_fresh(), observed, staged, tick.now);
+            return Step::Idle;
+        }
+
+        let mut comments = Vec::new();
+
+        // New issue/conversation comments. The endpoint's own `since=` filter
+        // is the watermark (it is honoured, unlike `sort`/`direction`), so the
+        // answer is ascending and only holds comments newer than the cursor;
+        // the walk still runs to its end so a burst cannot be cut off, and ids
+        // keep an inclusive `since=` window idempotent.
+        if let Some(last) = self.last_comment_at {
+            let path = format!(
+                "repos/{}/issues/{}/comments?since={}&per_page=100",
+                self.link.repo,
+                self.link.number,
+                since(last)
+            );
+            let items = match reads.walk(path, Items::Whole).await {
+                Ok(items) => items,
+                Err(step) => return step,
+            };
+            let notes = match parse_notes(&Value::Array(items)) {
+                Ok(notes) => self.stage_notes(notes, NoteKind::Comment),
+                Err(step) => return step,
+            };
+            comments.extend(notes.lines.iter().cloned());
+            staged.push((NoteKind::Comment, notes));
+        }
+        // Inline review comments on a PR.
+        if self.link.pr
+            && let Some(last) = self.last_review_comment_at
+        {
+            let path = format!(
+                "repos/{}/pulls/{}/comments?since={}&per_page=100",
+                self.link.repo,
+                self.link.number,
+                since(last)
+            );
+            let items = match reads.walk(path, Items::Whole).await {
+                Ok(items) => items,
+                Err(step) => return step,
+            };
+            let notes = match parse_notes(&Value::Array(items)) {
+                Ok(notes) => self.stage_notes(notes, NoteKind::ReviewComment),
+                Err(step) => return step,
+            };
+            comments.extend(notes.lines.iter().cloned());
+            staged.push((NoteKind::ReviewComment, notes));
+        }
+
+        // New reviews (with a body) and comments share one display shape.
+        // Only mention a comment burst when no transition already names the
+        // link; the sample shape stays one transition line + one comment.
+        comments.extend(reviewed);
+        // The transitions are computed HERE, after the last read that can
+        // still fail: a poll that returns early above emits nothing, so it must
+        // also consume nothing — a reminder whose clock was spent by a read the
+        // human never saw would be silently lost.
+        let previous = self.prev.clone().unwrap_or_default();
+        let mut reminder = Reminder {
+            tick,
+            last: &mut self.last_unresolved_notice_at,
+            announced: &mut self.announced_unresolved,
+        };
+        let mut lines = transitions(&self.link, &previous, &observed, &mut reminder);
+        if lines.is_empty() && !comments.is_empty() {
+            lines.push(format!("{} 收到新评论", label(&self.link)));
+        }
+        lines.extend(comments);
+        self.commit(reads.into_fresh(), observed, staged, tick.now);
+        // The baseline second has now been read once: from here on a comment
+        // stamped in it is a real later one, matched by id alone.
+        self.boundary = None;
+        if lines.is_empty() {
+            Step::Idle
+        } else {
+            Step::Emit(lines)
+        }
+    }
+
+    /// Commit one poll: the staged documents, the state they were compared
+    /// against, and the note cursors/dedup ids all move together here.
+    fn commit(
+        &mut self,
+        fresh: HashMap<String, Resource>,
+        observed: Observed,
+        staged: Vec<(NoteKind, Notes)>,
+        at: Instant,
+    ) {
+        self.resources = fresh;
+        // The unresolved count's clock starts when the count was ESTABLISHED,
+        // so a number this link has never announced still comes back after one
+        // whole period. A notice this poll already emitted stamped itself with
+        // its own instant, and keeps it. An unreadable count (`None`, or a
+        // floor of zero) establishes nothing.
+        if unresolved_value(&observed).is_some() {
+            self.last_unresolved_notice_at.get_or_insert(at);
+        }
+        self.prev = Some(observed);
+        for (kind, notes) in staged {
+            for (id, at) in notes.seen {
+                self.seen.insert((kind, id), at);
+            }
+            if notes.cursor.is_some() {
+                self.set_watermark(kind, notes.cursor);
+            }
+        }
+        self.prune();
+    }
+
+    /// Keep dedup ids only within each kind's live `since` boundary: a note
+    /// older than the watermark can never be re-read, so remembering its id
+    /// is pure growth. Reviews have no request cursor, so every review id is
+    /// kept: the full list is re-read on every poll and `seen` alone keeps
+    /// the PR's history silent.
+    fn prune(&mut self) {
+        let comment = self.last_comment_at;
+        let review_comment = self.last_review_comment_at;
+        self.seen.retain(|(kind, _), at| {
+            let since = match kind {
+                NoteKind::Comment => comment,
+                NoteKind::ReviewComment => review_comment,
+                NoteKind::Review => return true,
+            };
+            since.is_none_or(|since| *at >= since)
+        });
+    }
+
+    fn observe(&self, doc: &Value) -> Option<Observed> {
+        if self.link.pr {
+            observe_pr(doc)
+        } else {
+            observe_issue(doc)
+        }
+    }
+
+    /// Notes newer than this kind's watermark and not already emitted, with
+    /// the ids and cursor the commit will record. `lines` carries the display
+    /// form (author + excerpt).
+    fn stage_notes(&self, notes: Vec<Note>, kind: NoteKind) -> Notes {
+        let watermark = self.watermark(kind);
+        let boundary = self.boundary;
+        let mut lines = Vec::new();
+        let mut seen = Vec::new();
+        // Reviews have a fixed history boundary, not a cursor to advance.
+        let mut cursor = if kind == NoteKind::Review {
+            None
+        } else {
+            watermark
+        };
+        for note in notes {
+            if watermark.is_some_and(|since| note.at < since) {
+                continue;
+            }
+            if self.seen.contains_key(&(kind, note.id)) {
+                continue;
+            }
+            seen.push((note.id, note.at));
+            if kind != NoteKind::Review {
+                cursor = Some(cursor.map_or(note.at, |current| current.max(note.at)));
+            }
+            // A note stamped inside the BASELINE second is history: GitHub
+            // stamps whole seconds, so the add's own second cannot be split
+            // into "before" and "after". It is recorded by id (so it can
+            // never surface later) and its LATER siblings in that same second
+            // — which no baseline could have seen — still fire.
+            if boundary.is_some_and(|boundary| note.at <= boundary) {
+                continue;
+            }
+            // A review without a body is already represented by its state
+            // transition (approved / changes requested); an empty excerpt
+            // would be noise.
+            if let Some(line) = comment_line(&note.author, &note.body) {
+                lines.push(line);
+            }
+        }
+        Notes {
+            lines,
+            seen,
+            cursor,
+        }
+    }
+}
+
+enum Step {
+    Idle,
+    Emit(Vec<String>),
+    EmitStop(Vec<String>),
+    Stop,
+    RateLimited {
+        reset_at: Option<i64>,
+    },
+    Failed,
+    /// The read SUCCEEDED but cannot be whole: a list past the caps, or a
+    /// record that cannot be parsed. Deterministic, so it is counted on its
+    /// own — never mixed with a failure the next poll may not hit — and a link
+    /// that keeps answering this way is stopped with one stated notice.
+    Incomplete(Unwhole),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum NoteKind {
+    Comment,
+    ReviewComment,
+    Review,
+}
+
+/// One comment or review comment.
+#[derive(Clone, Debug)]
+struct Note {
+    id: i64,
+    author: String,
+    at: DateTime<Utc>,
+    body: String,
+}
+
+/// The process-local watcher state. One instance per live session.
+#[derive(Default)]
+pub(crate) struct Watcher {
+    /// The session whose links are watched: an add-time baseline belongs to
+    /// one session's add, never to the process.
+    session: String,
+    /// One watch per stored URL, in store order. The store keeps one row per
+    /// GitHub object, so one row is one watch.
+    links: Vec<LinkWatch>,
+    paused_until: Option<Instant>,
+    /// The wall-clock second `paused_until` ends at (GitHub's
+    /// `X-RateLimit-Reset`, or the local backoff's own deadline), so a manual
+    /// wake can name the instant it may not poll before.
+    paused_reset_at: Option<i64>,
+    /// Terminal links that are still linked, by stored URL: a merged ref that
+    /// stays on the list cannot restart a watch, while a re-add after an
+    /// unlink is a genuinely new link.
+    done: HashSet<String>,
+    /// The first sync baselines everything already present (a restart must
+    /// not report the past). Links that appear LATER are adds, and seed from
+    /// THAT session's pending add-time observation instead.
+    started: bool,
+}
+
+impl Watcher {
+    /// One watcher for one session.
+    pub(crate) fn for_session(session: &str) -> Self {
+        Self {
+            session: session.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// Poll every currently linked open PR/issue once. Returns exactly one
+    /// message for the whole burst, or `None` when nothing changed.
+    pub(crate) async fn poll(
+        &mut self,
+        links: &[Target],
+        fetch: &Fetch,
+        now: Instant,
+        wall: DateTime<Utc>,
+    ) -> Option<String> {
+        self.tick(links, fetch, Tick { now, woken: false }, wall)
+            .await
+    }
+
+    /// The same tick, run because a human pressed `👁`. Identical in every
+    /// respect except the unresolved-comment reminder, whose own 30-minute
+    /// period it skips: an explicit ask must answer with the current count
+    /// instead of being told to wait — though only for a count this link has
+    /// not stated yet, so pressing it twice cannot repeat itself.
+    pub(crate) async fn poll_woken(
+        &mut self,
+        links: &[Target],
+        fetch: &Fetch,
+        now: Instant,
+        wall: DateTime<Utc>,
+    ) -> Option<String> {
+        self.tick(links, fetch, Tick { now, woken: true }, wall)
+            .await
+    }
+
+    async fn tick(
+        &mut self,
+        links: &[Target],
+        fetch: &Fetch,
+        tick: Tick,
+        wall: DateTime<Utc>,
+    ) -> Option<String> {
+        // The first poll after start is a RESTART: nothing is replayed from
+        // before it. Every link's own first observation becomes its baseline,
+        // however it changed while the process was down. A link added later
+        // is the only kind that arrives with an observation of its own (the
+        // add-time one), and that is a silent baseline too.
+        let initial = !self.started;
+        self.sync(links, initial, wall);
+        self.started = true;
+        if self.paused_until.is_some_and(|until| tick.now < until) {
+            return None;
+        }
+        // A manual refresh is the ONE retry a stopped link gets: it clears the
+        // stop (and the chip's reason with it) so this poll reads the link
+        // again, with its count back at zero. An answer that is STILL
+        // incomplete re-stops it at one, so the retry never fires a second
+        // notice.
+        for watch in &mut self.links {
+            if watch.stopped && take_resume(watch.link.key()) {
+                watch.stopped = false;
+                watch.resumed = true;
+                watch.incomplete = 0;
+            }
+        }
+        let mut lines = Vec::new();
+        let mut stopped = Vec::new();
+        let mut rate_limited = None;
+        // The links whose baseline is settled are polled FIRST: waiting for a
+        // fresh add's observation must never delay a link that is already
+        // being watched.
+        for watch in self
+            .links
+            .iter_mut()
+            .filter(|watch| watch.pending.is_none() && !watch.stopped)
+        {
+            let step = watch.poll(fetch, tick, wall).await;
+            if let Some(reset_at) = record(step, watch, &mut lines, &mut stopped) {
+                rate_limited = Some(reset_at);
+                break;
+            }
+        }
+        if rate_limited.is_none() {
+            for watch in self
+                .links
+                .iter_mut()
+                .filter(|watch| watch.pending.is_some() && !watch.stopped)
+            {
+                // Only THIS link waits, and only for what is left of its own
+                // deadline: a stalled add falls back to the watcher's own
+                // silent read instead of freezing the poll.
+                if let Some(wait) = watch.pending.take()
+                    && let Some((at, status)) = wait.resolve().await
+                    && let Some(baseline) = &status.watch
+                {
+                    watch.seed(at, baseline);
+                    if baseline.terminal.is_some() {
+                        // Added already terminal: dropped here, never polled.
+                        stopped.push(watch.link.key().to_owned());
+                        continue;
+                    }
+                }
+                let step = watch.poll(fetch, tick, wall).await;
+                if let Some(reset_at) = record(step, watch, &mut lines, &mut stopped) {
+                    rate_limited = Some(reset_at);
+                    break;
+                }
+            }
+        }
+        if let Some(reset_at) = rate_limited {
+            let wait = backoff(reset_at, wall);
+            self.paused_until = Some(tick.now + wait);
+            // The same deadline on the wall clock, so a manual wake can report
+            // the instant it may not poll before.
+            self.paused_reset_at = Some(wall.timestamp() + wait.as_secs() as i64);
+        }
+        for key in stopped {
+            self.done.insert(key);
+        }
+        self.links
+            .retain(|watch| !self.done.contains(watch.link.key()));
+        (!lines.is_empty()).then(|| render(&lines))
+    }
+
+    /// How long the loop may sleep after a poll. A rate-limit window that
+    /// outlives the normal cadence wins.
+    pub(crate) fn next_wait(&self, interval: Duration, now: Instant) -> Duration {
+        match self.paused_until {
+            Some(until) if until > now => (until - now).max(interval),
+            _ => interval,
+        }
+    }
+
+    /// What an explicit "check now" may do right now. `Some` is the state to
+    /// report INSTEAD of polling: a `403`/`429` window that is still in force
+    /// is never bypassed, so the answer names the second it ends at.
+    fn wake_block(&self, now: Instant) -> Option<Wake> {
+        self.paused_until
+            .filter(|until| now < *until)
+            .map(|_| Wake::RateLimited {
+                until: self.paused_reset_at,
+            })
+    }
+
+    /// Keep state for exactly the currently linked links, in store order.
+    ///
+    /// One rule covers restart and add: the first observation of a link is a
+    /// SILENT baseline, never news. A restart has no pending add to inherit,
+    /// so the link is baselined by its own first poll; a link that appears
+    /// while the watcher runs is an ADD and seeds from that session's pending
+    /// add-time observation — claimed here WITHOUT waiting, so the poll can
+    /// visit the links that are ready first. A terminal add is dropped by the
+    /// poll, and only an add — never a later poll — can resurrect it (see
+    /// `done`).
+    fn sync(&mut self, links: &[Target], initial: bool, wall: DateTime<Utc>) {
+        // The store keys one row per stored URL, so every entry here is one
+        // link and one watch: there is no second spelling of an object.
+        let live: HashSet<&str> = links.iter().map(Target::key).collect();
+        // `done` exists to keep a STILL-LINKED merged ref from restarting a
+        // watch, not to remember every ref this process ever finished: a link
+        // that was unlinked since (its token is live) is a new lifetime, and
+        // one that is gone from the list is forgotten together with its token.
+        self.done.retain(|key| {
+            live.contains(key.as_str()) && !link_status::unlinked(&self.session, key)
+        });
+        link_status::retain_unlinks(&self.session, &live);
+        let mut existing: HashMap<String, LinkWatch> = self
+            .links
+            .drain(..)
+            .map(|watch| (watch.link.key().to_owned(), watch))
+            .collect();
+        for link in links {
+            let key = link.key();
+            if self.done.contains(key) {
+                continue;
+            }
+            let watch = match existing.remove(key) {
+                // The link was unlinked since this watch was seeded: its
+                // baseline describes a lifetime that ended, so it is rebuilt
+                // rather than compared (unlink → close → re-add must not
+                // report a close that never happened while linked).
+                Some(watch) if !link_status::unlinked(&self.session, key) => watch,
+                replaced => {
+                    // The new watch consumes the lifetime token: from here on
+                    // its baseline describes the link that is linked NOW. A
+                    // stop belongs to the lifetime it described, so a REBUILT
+                    // watch (unlink → re-add) takes that lifetime's reason with
+                    // it: the new one gets its own count. A brand-new watch
+                    // clears nothing, because a stop another session left is
+                    // that session's to consume.
+                    link_status::consume_unlink(&self.session, key);
+                    if replaced.is_some() {
+                        forget_stop(key);
+                    }
+                    let pending = (!initial)
+                        .then(|| link_status::claim_add(&self.session, link))
+                        .flatten();
+                    LinkWatch::new(link.clone(), pending, wall)
+                }
+            };
+            self.links.push(watch);
+        }
+    }
+}
+
+/// Fold one watch's step into the poll's outputs: the lines to render, the
+/// keys whose watch just finished, and — as `Some(reset_at)` — the rate limit
+/// that pauses the whole watcher.
+///
+/// It also owns the one counter that has to survive a failed poll: consecutive
+/// DETERMINISTIC incompleteness. A successful observation of any kind resets
+/// it; a `Failed`/`RateLimited` read neither adds to it nor clears it.
+fn record(
+    step: Step,
+    watch: &mut LinkWatch,
+    lines: &mut Vec<String>,
+    stopped: &mut Vec<String>,
+) -> Option<Option<i64>> {
+    // Whatever this step is, it spends the retry a manual refresh asked for.
+    let retry = std::mem::take(&mut watch.resumed);
+    match step {
+        Step::Incomplete(reason) => {
+            watch.incomplete += 1;
+            if !retry && watch.incomplete < INCOMPLETE_LIMIT {
+                return None;
+            }
+            // One notice, then the link is never polled again: a read that can
+            // never be whole must not leave the link permanently blind and
+            // silently healthy.
+            watch.stopped = true;
+            stop(watch.link.key(), reason);
+            if !retry {
+                lines.push(format!(
+                    "无法完整读取 {}（{}），已停止监视该链接。",
+                    label(&watch.link),
+                    reason.reason()
+                ));
+            }
+            None
+        }
+        Step::Idle => {
+            watch.incomplete = 0;
+            None
+        }
+        Step::Emit(mut emitted) => {
+            watch.incomplete = 0;
+            lines.append(&mut emitted);
+            None
+        }
+        Step::EmitStop(mut emitted) => {
+            watch.incomplete = 0;
+            lines.append(&mut emitted);
+            stopped.push(watch.link.key().to_owned());
+            None
+        }
+        Step::Stop => {
+            watch.incomplete = 0;
+            stopped.push(watch.link.key().to_owned());
+            None
+        }
+        Step::Failed => None,
+        Step::RateLimited { reset_at } => Some(reset_at),
+    }
+}
+
+/// One whole watcher lifetime. It ends when the session's command endpoint is
+/// gone, and the runner aborts the registry task in every other exit path.
+///
+/// `wake` is the "check now" signal: one wake is ONE ordinary tick of the same
+/// loop, run immediately instead of after `interval`. A wake never runs a
+/// different poll path, and never bypasses a rate limit.
+pub(crate) async fn watch<S>(
+    store: SessionStore,
+    root: PathBuf,
+    session: String,
+    interval: Duration,
+    program: String,
+    mut send: S,
+    mut wake: mpsc::UnboundedReceiver<WakeReply>,
+) -> String
+where
+    S: FnMut(String) -> bool,
+{
+    let fetch: Box<Fetch> = Box::new(gh_fetch(program));
+    let mut watcher = Watcher::for_session(&session);
+    // `Some` while one explicit wake is being served. It is answered before
+    // this tick's poll, so a caller learns whether the watcher may poll at all
+    // — never how long `gh` takes.
+    let mut manual: Option<WakeReply> = None;
+    loop {
+        let wall = Utc::now();
+        let now = Instant::now();
+        // A pause is decided BEFORE the poll: the poll would return early
+        // anyway, and a wake must report the state rather than pretend to
+        // check.
+        let blocked = watcher.wake_block(now);
+        let links = match store.list_refs(&root, &session).await {
+            Ok(refs) => Some(
+                refs.iter()
+                    .filter_map(|reference| link_status::target(&reference.kind, &reference.url))
+                    .collect::<Vec<_>>(),
+            ),
+            Err(error) => {
+                tracing::warn!("PR watcher cannot read session links: {error:#}");
+                None
+            }
+        };
+        // A wake runs the same tick, with the one exception the human asked
+        // for: the unresolved-comment reminder answers NOW instead of waiting
+        // out its own period.
+        let woken = manual.is_some();
+        if let Some(reply) = manual.take() {
+            let _ = reply.send(Some(match blocked {
+                Some(rate_limited) => rate_limited,
+                None if links.as_ref().is_some_and(Vec::is_empty) => Wake::Nothing,
+                None => Wake::Polled,
+            }));
+        }
+        if let Some(links) = &links {
+            let polled = if woken {
+                watcher.poll_woken(links, &fetch, now, wall).await
+            } else {
+                watcher.poll(links, &fetch, now, wall).await
+            };
+            if let Some(text) = polled
+                && !send(text)
+            {
+                return "PR watcher stopped: session ended".into();
+            }
+        }
+        tokio::select! {
+            () = tokio::time::sleep(watcher.next_wait(interval, now)) => {}
+            // An explicit wake shortens the wait to nothing: the loop simply
+            // runs its ordinary tick again.
+            Some(reply) = wake.recv() => manual = Some(reply),
+        }
+    }
+}
+
+/// Start one watcher in the session's existing background registry. The task
+/// delivers no completion event: its only output is the automatic turn.
+///
+/// The returned sender is that watcher's "check now" handle. Dropping it (and
+/// every clone) never stops the watcher — it just stops being wakable.
+pub(crate) fn spawn(
+    background: &crate::tools::BackgroundTasks,
+    store: SessionStore,
+    root: PathBuf,
+    session: String,
+    interval: Duration,
+    program: String,
+    send: impl FnMut(String) -> bool + Send + 'static,
+) -> Result<(u64, mpsc::UnboundedSender<WakeReply>), String> {
+    let (wake, wakes) = mpsc::unbounded_channel();
+    background
+        .spawn_silent("PR watch".into(), move || async move {
+            watch(store, root, session, interval, program, send, wakes).await
+        })
+        .map(|id| (id, wake))
+}
+
+/// Map one REST pull-request document to the state that matters. The REST
+/// document carries the state, whether it merged, and the head SHA — but NOT
+/// the aggregate review decision, which is GraphQL-only and read separately
+/// (`Reads::decision`). Reading it from here would be a fiction.
+fn observe_pr(doc: &Value) -> Option<Observed> {
+    let state = doc.get("state")?.as_str()?.to_ascii_uppercase();
+    let merged = doc.get("merged").and_then(Value::as_bool).unwrap_or(false)
+        || doc
+            .get("merged_at")
+            .and_then(Value::as_str)
+            .is_some_and(|at| !at.is_empty());
+    let terminal = if merged {
+        Some(Terminal::Merged)
+    } else {
+        match state.as_str() {
+            "OPEN" => None,
+            "CLOSED" => Some(Terminal::Closed),
+            _ => return None,
+        }
+    };
+    Some(Observed {
+        terminal,
+        failing: Vec::new(),
+        review: None,
+        // Both live in the GraphQL document, which this mapping never reads.
+        unresolved: None,
+        capped: false,
+    })
+}
+
+/// The one GraphQL read the watcher makes: GitHub's aggregate review
+/// decision for one pull request, plus its first page of review threads — a
+/// second query for the same document would double the cost of every poll for
+/// a number that rides this one for free. Owner, repository, and number are
+/// re-checked here rather than quoted into the query on trust.
+fn decision_query(link: &Target) -> Option<String> {
+    let (owner, name) = link.repo.split_once('/')?;
+    let safe = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let number = link.number.parse::<u64>().ok()?;
+    (safe(owner) && safe(name)).then(|| {
+        format!(
+            "query RefWatchDecision {{ repository(owner: \"{owner}\", name: \"{name}\") \
+             {{ pullRequest(number: {number}) {{ reviewDecision \
+             reviewThreads(first: {THREAD_PAGE}) \
+             {{ pageInfo {{ hasNextPage endCursor }} nodes {{ isResolved }} }} }} }} }}"
+        )
+    })
+}
+
+/// The unresolved half of the decision document: how many of the first page's
+/// threads are open, and whether another page was advertised. `None` is a
+/// document this cannot read — a missing (or `null`) list, a node without a
+/// boolean `isResolved`, a `pageInfo` that does not answer — and the caller
+/// turns that into an UNKNOWN count, never into zero. One page is enough for
+/// the notice: a pull request past it is stated as a floor (`N+`) instead of
+/// costing every poll another request.
+fn thread_page(pr: &Value) -> Option<ThreadPage> {
+    let threads = pr.get("reviewThreads")?;
+    let mut count = 0u32;
+    for node in threads.get("nodes")?.as_array()? {
+        // A node without a boolean `isResolved` makes the page unusable: the
+        // excluded thread could be an unresolved one.
+        if !node.get("isResolved")?.as_bool()? {
+            count = count.saturating_add(1);
+        }
+    }
+    let more = threads.pointer("/pageInfo/hasNextPage")?.as_bool()?;
+    Some(ThreadPage { count, more })
+}
+
+/// One `reviewThreads` page, reduced to what the notice says about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThreadPage {
+    count: u32,
+    more: bool,
+}
+
+/// The count as this watcher COMPARES and PRINTS it: `None` is "not read"
+/// (never `0`), and a page that advertised another one is a floor. Both halves
+/// are ONE PAGE — the page this watcher reads and the page an add-time
+/// observation stores — so the two numbers are commensurable by construction
+/// and no total is ever guessed back into a page.
+fn unresolved_value(observed: &Observed) -> Option<(u32, bool)> {
+    let count = observed.unresolved?;
+    if observed.capped && count == 0 {
+        // "At least zero" is not a clean pull request: the open threads may all
+        // sit behind page one. Unknown, then — never `Some(0)`.
+        return None;
+    }
+    Some((count, observed.capped))
+}
+
+/// A wall-clock instant cut back to a WHOLE SECOND — the resolution GitHub
+/// stamps `created_at` with, and the reason membership is decided by ID.
+fn floor_second(at: DateTime<Utc>) -> DateTime<Utc> {
+    at.trunc_subsecs(0)
+}
+
+fn observe_issue(doc: &Value) -> Option<Observed> {
+    match doc.get("state")?.as_str()?.to_ascii_uppercase().as_str() {
+        "OPEN" => Some(Observed::default()),
+        "CLOSED" => Some(Observed {
+            terminal: Some(Terminal::Closed),
+            ..Observed::default()
+        }),
+        _ => None,
+    }
+}
+
+/// One tick's clock: the monotonic instant every cooldown is measured against,
+/// and whether a human asked for this tick with `👁`.
+#[derive(Clone, Copy, Debug)]
+struct Tick {
+    now: Instant,
+    woken: bool,
+}
+
+/// The unresolved-comment reminder's own memory, handed to [`transitions`] so
+/// the two facts it needs stay one thing: when this link last said something
+/// (or first knew the count) and which count it named.
+struct Reminder<'a> {
+    tick: Tick,
+    last: &'a mut Option<Instant>,
+    announced: &'a mut Option<(u32, bool)>,
+}
+
+/// The lines a change from `previous` to `now` produces. Terminal states win
+/// over everything else (there is no useful "approved" line for a merge).
+fn transitions(
+    link: &Target,
+    previous: &Observed,
+    now: &Observed,
+    reminder: &mut Reminder<'_>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if now.review == Some(ReviewDecision::Changes)
+        && previous.review != Some(ReviewDecision::Changes)
+    {
+        lines.push(format!("{} 要求修改", label(link)));
+    } else if now.review == Some(ReviewDecision::Approved)
+        && previous.review != Some(ReviewDecision::Approved)
+    {
+        lines.push(format!("{} 已批准", label(link)));
+    }
+    // A check that was not failing before and is failing now is the
+    // transition; a still-failing set is not repeated every poll. This also
+    // covers a newly added check failing while another was already red.
+    let newly_failing = now
+        .failing
+        .iter()
+        .filter(|name| !previous.failing.contains(name))
+        .collect::<Vec<_>>();
+    if !newly_failing.is_empty() {
+        lines.push(format!(
+            "{} 检查失败：{}（{} 项）",
+            label(link),
+            newly_failing
+                .iter()
+                .map(|name| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            newly_failing.len()
+        ));
+    }
+    // The unresolved review-thread count is the one number that can sit still
+    // for days, so it is the one notice that REPEATS. It fires when the count
+    // CHANGES — up, down, or to zero, an unknown count becoming a known one
+    // included — and, while it stays above zero, once every
+    // `UNRESOLVED_REMINDER`. A count that could not be read is `None` and says
+    // nothing at all: never a count, never a clearing.
+    //
+    // The value is the DISPLAYED pair `(count, floor)`, so `100+` and `100` are
+    // two different values: establishing a floor and lifting one are each said
+    // once. The same value is never said twice in a row by a `👁` press, even
+    // when the period has run out — a press answers, it does not repeat.
+    let before = unresolved_value(previous);
+    let after = unresolved_value(now);
+    if let Some(count) = after {
+        let changed = before != after;
+        // Whether this poll says anything, which depends on WHO asked:
+        //
+        // - A timer tick reports a change, or a value that has now been true for
+        //   a whole reminder period.
+        // - A `👁` press reports a value this link has never ANNOUNCED — not one
+        //   it merely has not just seen. An unreadable page in between sets the
+        //   last observation to `unknown` without stating anything, so the press
+        //   must not treat the count it already stated as news again; and a
+        //   value never stated is answered even though the period has not run
+        //   out. Zero is a value like any other: `当前无未解决评论` is an answer.
+        let send = if reminder.tick.woken {
+            *reminder.announced != Some(count)
+        } else {
+            changed
+                || (count.0 > 0
+                    && reminder.last.is_some_and(|at| {
+                        reminder.tick.now.saturating_duration_since(at) >= UNRESOLVED_REMINDER
+                    }))
+        };
+        // The WORDING is about what was measured, never about which tick asked:
+        // "已清零" needs a count that was read as a positive number before, so
+        // an unknown count that reads zero is simply the first count — stated
+        // neutrally, with no claim about a past.
+        let said = send.then(|| {
+            if count.0 > 0 {
+                let floor = if count.1 { "+" } else { "" };
+                format!("{} 有 {}{floor} 条未解决评论", label(link), count.0)
+            } else if matches!(before, Some((known, _)) if known > 0) {
+                format!("{} 未解决评论已清零", label(link))
+            } else {
+                format!("{} 当前无未解决评论", label(link))
+            }
+        });
+        if let Some(line) = said {
+            lines.push(line);
+            *reminder.last = Some(reminder.tick.now);
+            *reminder.announced = Some(count);
+        }
+    }
+    lines
+}
+
+/// The sample shape: header + first event on line one, details after it, and
+/// the disclaimer as the final line.
+fn render(lines: &[String]) -> String {
+    let mut text = format!("{HEADER} {}", lines[0]);
+    for line in &lines[1..] {
+        text.push('\n');
+        text.push_str(line);
+    }
+    text.push('\n');
+    text.push_str(DISCLAIMER);
+    text
+}
+
+/// One-line excerpt: whitespace collapsed, bounded, Chinese quotes kept in
+/// the caller's `author · "…"` shape.
+fn comment_line(author: &str, body: &str) -> Option<String> {
+    let body = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if body.is_empty() {
+        return None;
+    }
+    let mut excerpt: String = body.chars().take(100).collect();
+    if body.chars().count() > 100 {
+        excerpt.push('…');
+    }
+    Some(format!("{} · \"{excerpt}\"", author.trim()))
+}
+
+fn since(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// The failing check names from `check-runs` and legacy commit statuses, in
+/// API order and de-duplicated. Anything not completed counts as pending,
+/// not failing — the same conservative split as `link_status`. `None` is a
+/// record the watcher cannot READ: a field that is present but of the wrong
+/// type is not "pending" and not "gone", and treating it as either loses a
+/// failure or re-announces it later.
+fn failing_checks(check_runs: &[Value], statuses: &[Value]) -> Option<Vec<String>> {
+    let mut names: Vec<String> = Vec::new();
+    let mut push = |name: &str| {
+        if !name.is_empty() && !names.iter().any(|seen| seen == name) {
+            names.push(name.to_owned());
+        }
+    };
+    for run in check_runs {
+        if !field(run, "status")?.eq_ignore_ascii_case("COMPLETED") {
+            continue;
+        }
+        if matches!(
+            field(run, "conclusion")?.to_ascii_uppercase().as_str(),
+            "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "STALE"
+        ) {
+            push(&field(run, "name")?);
+        }
+    }
+    for context in statuses {
+        if matches!(
+            field(context, "state")?.to_ascii_uppercase().as_str(),
+            "ERROR" | "FAILURE"
+        ) {
+            push(&field(context, "context")?);
+        }
+    }
+    Some(names)
+}
+
+/// One string field of a check record: `""` when absent (an unfinished run
+/// reports no conclusion), `None` when it is present but not a string.
+fn field(item: &Value, name: &str) -> Option<String> {
+    match item.get(name) {
+        None => Some(String::new()),
+        Some(Value::String(raw)) => Some(raw.clone()),
+        Some(_) => None,
+    }
+}
+
+/// One page of notes, VALIDATED. An item the watcher cannot identify (a
+/// missing or non-integer id) or cannot place in time (a timestamp that is
+/// absent or unparseable) is not absent activity: dropping it would put it
+/// behind a cursor that can never re-read it, and an id of `0` would bypass
+/// dedupe and be announced forever. Such a page fails the whole staged read
+/// instead — the same path as an incomplete page — and the next poll retries.
+///
+/// Every one of those is DETERMINISTIC: the same payload answers the same way
+/// on every poll, so it is reported as incompleteness (and eventually stops
+/// the watch with a stated reason) rather than as a failure that would retry
+/// silently forever.
+fn parse_notes(value: &Value) -> Result<Vec<Note>, Step> {
+    let mut notes = Vec::new();
+    for item in value
+        .as_array()
+        .ok_or(Step::Incomplete(Unwhole::Malformed))?
+    {
+        let id = item
+            .get("id")
+            .and_then(Value::as_i64)
+            .filter(|id| *id > 0)
+            .ok_or(Step::Incomplete(Unwhole::Malformed))?;
+        let raw = item
+            .get("created_at")
+            .or_else(|| item.get("submitted_at"))
+            .and_then(Value::as_str)
+            .ok_or(Step::Incomplete(Unwhole::Malformed))?;
+        let at = DateTime::parse_from_rfc3339(raw)
+            .map_err(|_| Step::Incomplete(Unwhole::Malformed))?
+            .with_timezone(&Utc);
+        let body = match item.get("body") {
+            None => String::new(),
+            Some(Value::String(body)) => body.clone(),
+            Some(_) => return Err(Step::Incomplete(Unwhole::Malformed)),
+        };
+        notes.push(Note {
+            id,
+            author: item
+                .pointer("/user/login")
+                .and_then(Value::as_str)
+                .unwrap_or("ghost")
+                .to_owned(),
+            at,
+            body,
+        });
+    }
+    notes.sort_by_key(|note| (note.at, note.id));
+    Ok(notes)
+}
+
+fn backoff(reset_at: Option<i64>, wall: DateTime<Utc>) -> Duration {
+    let Some(reset_at) = reset_at else {
+        return DEFAULT_BACKOFF;
+    };
+    let seconds = (reset_at - wall.timestamp()).max(1) as u64;
+    Duration::from_secs(seconds)
+}
+
+/// Production fetcher: `gh api -i`, which prints the status line and headers
+/// even for a 304 (where it exits non-zero but the answer is still useful).
+fn gh_fetch(program: String) -> impl Fn(Request) -> BoxFuture<'static, Reply> + Send + Sync {
+    move |request| {
+        let program = program.clone();
+        Box::pin(async move { gh_get(&program, request).await })
+    }
+}
+
+/// The one `gh api` invocation both the watcher and the chip's thread read
+/// use: same command line, same header parsing, same timeout.
+pub(crate) async fn gh_get(program: &str, request: Request) -> Reply {
+    let mut command = tokio::process::Command::new(program);
+    // The watcher is cancelled by aborting its task; without this the `gh`
+    // child would keep running after the session is gone.
+    command.kill_on_drop(true);
+    command
+        .arg("api")
+        .arg("-i")
+        .arg("--hostname")
+        .arg("github.com");
+    match &request.query {
+        // A GraphQL read is a POST: `-f` supplies the body, and the answer
+        // carries no ETag to revalidate, so none is sent.
+        Some(query) => {
+            command.arg("-f").arg(format!("query={query}"));
+        }
+        None => {
+            command.arg("--method").arg("GET");
+        }
+    }
+    command.arg("-H").arg("Accept: application/vnd.github+json");
+    if let Some(etag) = &request.etag {
+        command.arg("-H").arg(format!("If-None-Match: {etag}"));
+    }
+    command.arg(&request.path);
+    let Ok(Ok(output)) = tokio::time::timeout(GH_TIMEOUT, command.output()).await else {
+        return Reply::default();
+    };
+    parse_gh_output(&output.stdout)
+}
+
+fn parse_gh_output(bytes: &[u8]) -> Reply {
+    let text = String::from_utf8_lossy(bytes);
+    let (head, body) = match text.find("\r\n\r\n") {
+        Some(index) => (&text[..index], &text[index + 4..]),
+        None => match text.find("\n\n") {
+            Some(index) => (&text[..index], &text[index + 2..]),
+            None => (&text[..], ""),
+        },
+    };
+    let mut reply = Reply {
+        body: body.as_bytes().to_vec(),
+        ..Reply::default()
+    };
+    for line in head.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("HTTP/") {
+            reply.status = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|code| code.parse().ok())
+                .unwrap_or(0);
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        match name.trim().to_ascii_lowercase().as_str() {
+            "etag" => reply.etag = Some(value.trim().to_owned()),
+            "link" => reply.link = Some(value.trim().to_owned()),
+            "x-ratelimit-reset" => reply.reset_at = value.trim().parse().ok(),
+            _ => {}
+        }
+    }
+    reply
+}
+
+/// The `rel="next"` target of a `Link` header, as a `gh api` path. `gh`
+/// accepts the absolute URL too, but a path keeps the request log (and the
+/// test seam) readable.
+fn next_page(link: Option<&str>) -> Option<String> {
+    for entry in link?.split(',') {
+        let entry = entry.trim();
+        if !entry.contains("rel=\"next\"") {
+            continue;
+        }
+        let rest = entry.strip_prefix('<')?;
+        let end = rest.find('>')?;
+        let target = &rest[..end];
+        return Some(
+            target
+                .strip_prefix("https://api.github.com/")
+                .unwrap_or(target)
+                .to_owned(),
+        );
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    fn link(pr: bool, number: u64) -> Target {
+        link_in("acme/widget", pr, number)
+    }
+
+    /// A link in any repository. A test that UNLINKS (which leaves a lifetime
+    /// token on its own session's link) uses its own repository so it cannot
+    /// disturb a test watching `acme/widget`, nor one of two sessions watching
+    /// the same fixture.
+    fn link_in(repo: &str, pr: bool, number: u64) -> Target {
+        let (kind, action) = if pr {
+            ("pr", "pull")
+        } else {
+            ("issue", "issues")
+        };
+        crate::link_status::target(
+            kind,
+            &format!("https://github.com/{repo}/{action}/{number}"),
+        )
+        .expect("a watcher test link is a GitHub PR/issue")
+    }
+
+    fn at(seconds: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_700_000_000 + seconds, 0).unwrap()
+    }
+
+    /// A whole second plus a fraction: the local clock, which GitHub never
+    /// reports and a watermark must never be compared against.
+    fn at_sub(seconds: i64, nanos: u32) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_700_000_000 + seconds, nanos).unwrap()
+    }
+
+    /// A REST `repos/{repo}/pulls/{n}` document, shaped like the real one:
+    /// state, `merged`, `draft`, `head.sha` — and NO `reviewDecision`, which
+    /// GitHub publishes only through GraphQL. A fixture that invented that
+    /// field would let the watcher pass a test by reading something GitHub
+    /// never sends.
+    fn pr_body(state: &str, merged: bool, sha: &str) -> Value {
+        json!({
+            "state": state,
+            "merged": merged,
+            "draft": false,
+            "head": {"sha": sha},
+        })
+    }
+
+    fn checks(items: &[(&str, &str)]) -> Value {
+        json!({
+            "total_count": items.len(),
+            "check_runs": items.iter().map(|(name, conclusion)| json!({
+                "__typename": "CheckRun",
+                "name": name,
+                "status": "COMPLETED",
+                "conclusion": conclusion,
+            })).collect::<Vec<_>>()
+        })
+    }
+
+    fn no_statuses() -> Value {
+        json!({"state": "success", "statuses": []})
+    }
+
+    fn statuses(items: &[(&str, &str)]) -> Value {
+        json!({
+            "state": "failure",
+            "statuses": items.iter().map(|(context, state)| json!({
+                "context": context,
+                "state": state,
+            })).collect::<Vec<_>>()
+        })
+    }
+
+    /// The reviews endpoint answers ASCENDING by `submitted_at` and ignores
+    /// `sort`/`direction`, so the fixture always answers in that order: a
+    /// fixture that reversed it would model a response GitHub never sends.
+    fn reviews(items: &[(i64, &str, &str, &str, &str)]) -> Value {
+        let mut rows = items.to_vec();
+        rows.sort_by(|a, b| a.3.cmp(b.3).then(a.0.cmp(&b.0)));
+        json!(
+            rows.iter()
+                .map(|(id, author, state, at, body)| json!({
+                    "id": id,
+                    "user": {"login": author},
+                    "state": state,
+                    "submitted_at": at,
+                    "body": body,
+                }))
+                .collect::<Vec<_>>()
+        )
+    }
+
+    fn comments(items: &[(i64, &str, &str, &str)]) -> Value {
+        json!(
+            items
+                .iter()
+                .map(|(id, author, at, body)| json!({
+                    "id": id,
+                    "user": {"login": author},
+                    "created_at": at,
+                    "body": body,
+                }))
+                .collect::<Vec<_>>()
+        )
+    }
+
+    /// A tiny ETag-aware GitHub: responses are served per path (the full
+    /// path with its query first, then its prefix so one `set` covers every
+    /// page), and a request carrying the stored ETag answers 304. Every
+    /// request is recorded so a test can assert the conditional
+    /// short-circuit.
+    type ForcedReply = Arc<StdMutex<Option<(u16, Option<i64>)>>>;
+    /// One endpoint's 429 answer, with the reset it carried.
+    type LimitedReply = Arc<StdMutex<Option<(String, Option<i64>)>>>;
+
+    #[derive(Clone, Default)]
+    struct FakeGh {
+        responses: Arc<StdMutex<HashMap<String, (String, Value)>>>,
+        /// `Link` headers by path, for paginated lists.
+        links: Arc<StdMutex<HashMap<String, String>>>,
+        requests: Arc<StdMutex<Vec<Request>>>,
+        /// When set, every request answers this status (rate-limit tests).
+        forced: ForcedReply,
+        /// Answers 429 (with this `X-RateLimit-Reset`) for exactly this path
+        /// — a rate limit that hits ONE endpoint mid-poll.
+        limited: LimitedReply,
+        /// Answers 500 for exactly this path — a non-rate-limit failure that
+        /// must not consume anything the poll read before it.
+        broken: Arc<StdMutex<Option<String>>>,
+        /// 304 answers, so a test can prove a resource was revalidated.
+        not_modified: Arc<StdMutex<usize>>,
+    }
+
+    impl FakeGh {
+        fn set(&self, key: &str, etag: &str, body: Value) {
+            self.responses
+                .lock()
+                .unwrap()
+                .insert(key.into(), (etag.into(), body));
+        }
+
+        /// Answer the watcher's one GraphQL read with GitHub's aggregate
+        /// review decision and a thread page with nothing open on it. `None`
+        /// is GitHub's own `null` — no decision (`REVIEW_REQUIRED`), never a
+        /// guess. The `reviewThreads` field is always there because GitHub's
+        /// answer always has it: a fixture without it would let this code pass
+        /// by reading a document that never arrives.
+        fn decision(&self, review: Option<&str>) {
+            self.threads(review, 0, false);
+        }
+
+        /// Answer that same read with `open` unresolved review threads on its
+        /// first page — and, when `more`, another page advertised, which makes
+        /// the count a FLOOR. Every fixture carries the `reviewThreads` field,
+        /// because GitHub's answer always does.
+        fn threads(&self, review: Option<&str>, open: usize, more: bool) {
+            let nodes = (0..open)
+                .map(|_| json!({"isResolved": false}))
+                .collect::<Vec<_>>();
+            self.set(
+                "graphql",
+                "graphql-v1",
+                json!({"data": {"repository": {"pullRequest": {
+                    "reviewDecision": review,
+                    "reviewThreads": {
+                        "pageInfo": {"hasNextPage": more, "endCursor": "CURSOR"},
+                        "nodes": nodes,
+                    },
+                }}}}),
+            );
+        }
+
+        /// Serve `path` with a `rel="next"` page at `next`.
+        fn link(&self, path: &str, next: &str) {
+            self.links.lock().unwrap().insert(
+                path.into(),
+                format!("<https://api.github.com/{next}>; rel=\"next\""),
+            );
+        }
+
+        fn requests(&self) -> Vec<Request> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn not_modified(&self) -> usize {
+            *self.not_modified.lock().unwrap()
+        }
+
+        fn fetch(&self) -> Box<Fetch> {
+            let fake = self.clone();
+            Box::new(move |request| {
+                let fake = fake.clone();
+                Box::pin(async move {
+                    fake.requests.lock().unwrap().push(request.clone());
+                    if let Some((status, reset_at)) = *fake.forced.lock().unwrap() {
+                        return Reply {
+                            status,
+                            reset_at,
+                            ..Reply::default()
+                        };
+                    }
+                    if let Some((path, reset_at)) = fake.limited.lock().unwrap().clone()
+                        && path == request.path
+                    {
+                        return Reply {
+                            status: 429,
+                            reset_at,
+                            ..Reply::default()
+                        };
+                    }
+                    if fake.broken.lock().unwrap().as_deref() == Some(request.path.as_str()) {
+                        return Reply {
+                            status: 500,
+                            ..Reply::default()
+                        };
+                    }
+                    let base = request.path.split('?').next().unwrap_or_default();
+                    let served = {
+                        let responses = fake.responses.lock().unwrap();
+                        responses
+                            .get(&request.path)
+                            .or_else(|| responses.get(base))
+                            .cloned()
+                    };
+                    let Some((etag, body)) = served else {
+                        return Reply {
+                            status: 404,
+                            ..Reply::default()
+                        };
+                    };
+                    let link = {
+                        let links = fake.links.lock().unwrap();
+                        links
+                            .get(&request.path)
+                            .or_else(|| links.get(base))
+                            .cloned()
+                    };
+                    if request.etag.as_deref() == Some(etag.as_str()) {
+                        *fake.not_modified.lock().unwrap() += 1;
+                        return Reply {
+                            status: 304,
+                            etag: Some(etag),
+                            link,
+                            ..Reply::default()
+                        };
+                    }
+                    Reply {
+                        status: 200,
+                        etag: Some(etag),
+                        link,
+                        body: serde_json::to_vec(&body).unwrap(),
+                        ..Reply::default()
+                    }
+                })
+            })
+        }
+    }
+
+    /// One open pull request with two green checks, no reviews, and no
+    /// aggregate decision, in any repository.
+    fn seed_pr(fake: &FakeGh, repo: &str, number: u64, sha: &str) {
+        fake.set(
+            &format!("repos/{repo}/pulls/{number}"),
+            "pr-v1",
+            pr_body("OPEN", false, sha),
+        );
+        fake.set(
+            &format!("repos/{repo}/commits/{sha}/check-runs"),
+            "checks-v1",
+            checks(&[("build", "SUCCESS"), ("test", "SUCCESS")]),
+        );
+        fake.set(
+            &format!("repos/{repo}/commits/{sha}/status"),
+            "status-v1",
+            no_statuses(),
+        );
+        fake.set(
+            &format!("repos/{repo}/pulls/{number}/reviews"),
+            "reviews-v1",
+            reviews(&[]),
+        );
+        fake.set(
+            &format!("repos/{repo}/issues/{number}/comments"),
+            "comments-v1",
+            comments(&[]),
+        );
+        fake.set(
+            &format!("repos/{repo}/pulls/{number}/comments"),
+            "review-comments-v1",
+            comments(&[]),
+        );
+        fake.decision(None);
+    }
+
+    fn seed_green(fake: &FakeGh, sha: &str) {
+        seed_pr(fake, "acme/widget", 27, sha);
+    }
+
+    #[tokio::test]
+    async fn a_transition_turns_into_one_exact_message_and_an_unchanged_poll_is_silent() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        // Baseline: no turn, but the state was observed.
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+        let after_baseline = fake.requests().len();
+
+        // An unchanged poll only REVALIDATES: every independently mutable
+        // resource carries its own ETag, so each request is conditional and
+        // a 304 skips that resource's parsing. Nothing changed, so no turn.
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+                .await,
+            None
+        );
+        let requests = fake.requests();
+        assert!(requests.len() > after_baseline);
+        for request in &requests[after_baseline..] {
+            // Comment lists are conditioned by their `since=` watermark;
+            // every other REST resource revalidates with If-None-Match. The
+            // one exception is the GraphQL decision read, which carries no
+            // validator: GitHub publishes `reviewDecision` nowhere else, so
+            // it is re-read on every poll.
+            assert!(
+                request.etag.is_some()
+                    || request.path.contains("?since=")
+                    || request.query.is_some(),
+                "an unchanged poll only sends conditional reads plus the one \
+                 decision read: {request:?}"
+            );
+        }
+
+        // Checks turn red: one message, header on line one, disclaimer last.
+        fake.set(
+            "repos/acme/widget/pulls/27",
+            "pr-v2",
+            pr_body("OPEN", false, "abc123"),
+        );
+        fake.set(
+            "repos/acme/widget/commits/abc123/check-runs",
+            "checks-v2",
+            checks(&[("build", "FAILURE"), ("test", "FAILURE")]),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+            .await
+            .expect("a transition is one turn");
+        assert!(message.starts_with(HEADER), "{message}");
+        assert!(
+            message.contains("PR acme/widget#27 检查失败：build, test（2 项）"),
+            "{message}"
+        );
+        assert!(message.ends_with(DISCLAIMER), "{message}");
+
+        // The same observed state never fires again.
+        assert_eq!(
+            watcher.poll(&[link], &*fetch, Instant::now(), at(3)).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_comment_names_its_author_and_a_one_line_excerpt() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+        // A comment bumps the PR document (GitHub's own updated_at does this)
+        // and is fetched once through the `since=` watermark.
+        fake.set(
+            "repos/acme/widget/pulls/27",
+            "pr-v2",
+            pr_body("OPEN", false, "abc123"),
+        );
+        fake.set(
+            "repos/acme/widget/issues/27/comments",
+            "comments-v2",
+            comments(&[(
+                1,
+                "discord9",
+                "2023-11-14T22:13:21Z",
+                "这版先别合，测试挂了\r\n多跑一遍",
+            )]),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+            .await
+            .expect("a new comment is one turn");
+        assert!(message.starts_with(HEADER), "{message}");
+        assert!(
+            message.contains(
+                "PR acme/widget#27 收到新评论\ndiscord9 · \"这版先别合，测试挂了 多跑一遍\""
+            ),
+            "{message}"
+        );
+        // The same comment id is not announced twice.
+        fake.set(
+            "repos/acme/widget/pulls/27",
+            "pr-v3",
+            pr_body("OPEN", false, "abc123"),
+        );
+        assert_eq!(
+            watcher.poll(&[link], &*fetch, Instant::now(), at(2)).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn changes_in_one_poll_coalesce_into_one_message() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        fake.set(
+            "repos/acme/widget/issues/9",
+            "issue-v1",
+            json!({"state": "OPEN"}),
+        );
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let pr = link(true, 27);
+        let issue = link(false, 9);
+        assert_eq!(
+            watcher
+                .poll(&[pr.clone(), issue.clone()], &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+        fake.set(
+            "repos/acme/widget/pulls/27",
+            "pr-v2",
+            pr_body("OPEN", true, "abc123"),
+        );
+        fake.set(
+            "repos/acme/widget/issues/9",
+            "issue-v2",
+            json!({"state": "CLOSED"}),
+        );
+        let message = watcher
+            .poll(&[pr, issue], &*fetch, Instant::now(), at(1))
+            .await
+            .expect("one burst is one turn");
+        assert!(message.contains("PR acme/widget#27 已合并"), "{message}");
+        assert!(message.contains("Issue acme/widget#9 已关闭"), "{message}");
+        // Both lines live in the same message, not two messages.
+        assert_eq!(
+            message
+                .lines()
+                .filter(|line| line.starts_with(HEADER))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn merging_or_closing_stops_future_polls() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        fake.set(
+            "repos/acme/widget/issues/9",
+            "issue-v1",
+            json!({"state": "OPEN"}),
+        );
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let pr = link(true, 27);
+        let issue = link(false, 9);
+        assert_eq!(
+            watcher
+                .poll(&[pr.clone(), issue.clone()], &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+        fake.set(
+            "repos/acme/widget/pulls/27",
+            "pr-v2",
+            pr_body("CLOSED", false, "abc123"),
+        );
+        fake.set(
+            "repos/acme/widget/issues/9",
+            "issue-v2",
+            json!({"state": "CLOSED"}),
+        );
+        let message = watcher
+            .poll(&[pr.clone(), issue.clone()], &*fetch, Instant::now(), at(1))
+            .await
+            .unwrap();
+        assert!(message.contains("PR acme/widget#27 已关闭"), "{message}");
+        let calls = fake.requests().len();
+        // Both links are no longer watched: even a changed answer is never
+        // requested again.
+        fake.set(
+            "repos/acme/widget/pulls/27",
+            "pr-v9",
+            pr_body("OPEN", false, "abc123"),
+        );
+        assert_eq!(
+            watcher
+                .poll(&[pr, issue], &*fetch, Instant::now(), at(2))
+                .await,
+            None
+        );
+        assert_eq!(fake.requests().len(), calls);
+    }
+
+    #[tokio::test]
+    async fn an_added_link_baselines_from_its_add_time_observation_silently() {
+        use crate::link_status::{OPEN, READY, seed_baseline_for_test, status_for_test};
+
+        let added = crate::link_status::target("pr", "https://github.com/acme/widget/pull/77")
+            .expect("a GitHub PR target");
+        // The first sync of a session has no add-time observation: the
+        // existing link is baselined by its own first poll.
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("add-77");
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+
+        // Add #77 while the watcher is live: the status prewarm observed it
+        // as OPEN with no failures and no open threads (the add-time read
+        // covers every dimension the watcher compares, so an unchanged first
+        // poll has nothing to say). The watcher's built-in poll (now) sees
+        // that as its baseline, so the add itself emits nothing.
+        seed_baseline_for_test(
+            "add-77",
+            "pr",
+            &added.url,
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(0, false),
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&added), &*fetch, Instant::now(), at(1))
+                .await,
+            None
+        );
+
+        // The first transition after the add (checks red now) is one turn.
+        fake.set(
+            "repos/acme/widget/pulls/77",
+            "pr-v1",
+            pr_body("OPEN", false, "abc123"),
+        );
+        fake.set(
+            "repos/acme/widget/commits/abc123/check-runs",
+            "checks-v1",
+            checks(&[("build", "FAILURE")]),
+        );
+        fake.set(
+            "repos/acme/widget/commits/abc123/status",
+            "status-v1",
+            no_statuses(),
+        );
+        fake.set(
+            "repos/acme/widget/pulls/77/reviews",
+            "reviews-v1",
+            reviews(&[(
+                1,
+                "alice",
+                "COMMENTED",
+                "2023-11-14T22:13:18Z",
+                "添加之前的旧评审",
+            )]),
+        );
+        fake.set(
+            "repos/acme/widget/issues/77/comments",
+            "comments-v1",
+            comments(&[]),
+        );
+        fake.set(
+            "repos/acme/widget/pulls/77/comments",
+            "review-comments-v1",
+            comments(&[]),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&added), &*fetch, Instant::now(), at(2))
+            .await
+            .expect("the first later transition is one turn");
+        assert!(
+            message.contains("PR acme/widget#77 检查失败：build（1 项）"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("添加之前的旧评审"),
+            "a review older than the add observation stays silent: {message}"
+        );
+
+        // A second add whose cached observation already IS the current state
+        // is a pure baseline: no turn.
+        let stable = crate::link_status::target("pr", "https://github.com/acme/widget/pull/78")
+            .expect("a GitHub PR target");
+        let fake2 = FakeGh::default();
+        fake2.set(
+            "repos/acme/widget/pulls/78",
+            "pr-v1",
+            pr_body("OPEN", false, "def456"),
+        );
+        fake2.set(
+            "repos/acme/widget/commits/def456/check-runs",
+            "checks-v1",
+            checks(&[("build", "FAILURE")]),
+        );
+        fake2.set(
+            "repos/acme/widget/commits/def456/status",
+            "status-v1",
+            no_statuses(),
+        );
+        fake2.set(
+            "repos/acme/widget/pulls/78/reviews",
+            "reviews-v1",
+            reviews(&[]),
+        );
+        fake2.set(
+            "repos/acme/widget/issues/78/comments",
+            "comments-v1",
+            comments(&[]),
+        );
+        fake2.set(
+            "repos/acme/widget/pulls/78/comments",
+            "review-comments-v1",
+            comments(&[]),
+        );
+        fake2.decision(None);
+        seed_baseline_for_test(
+            "add-78",
+            "pr",
+            &stable.url,
+            status_for_test(OPEN, None, vec!["build".into()], None).with_unresolved_page(0, false),
+        );
+        let fetch2 = fake2.fetch();
+        let mut watcher2 = Watcher::for_session("add-78");
+        assert_eq!(
+            watcher2.poll(&[], &*fetch2, Instant::now(), at(0)).await,
+            None
+        );
+        assert_eq!(
+            watcher2
+                .poll(
+                    std::slice::from_ref(&stable),
+                    &*fetch2,
+                    Instant::now(),
+                    at(1)
+                )
+                .await,
+            None,
+            "adding a link whose cached state is unchanged is silent"
+        );
+        // The seeded baseline is real: a later green state is not a trigger
+        // (only failures are), but a NEW failing name is.
+        fake2.set(
+            "repos/acme/widget/commits/def456/check-runs",
+            "checks-v2",
+            checks(&[("build", "FAILURE"), ("test", "FAILURE")]),
+        );
+        let message = watcher2
+            .poll(
+                std::slice::from_ref(&stable),
+                &*fetch2,
+                Instant::now(),
+                at(2),
+            )
+            .await
+            .expect("a newly failing check after the add is one turn");
+        assert!(message.contains("检查失败：test（1 项）"), "{message}");
+        let _ = READY;
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_backs_off_until_the_reset_instant() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        *fake.forced.lock().unwrap() = Some((429, Some(1_700_000_061)));
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let started = Instant::now();
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, started, at(0))
+                .await,
+            None
+        );
+        assert_eq!(
+            fake.requests().len(),
+            1,
+            "one rejected request, no nested work"
+        );
+        assert_eq!(
+            watcher.next_wait(POLL_INTERVAL, started),
+            POLL_INTERVAL,
+            "a reset inside the normal cadence does not extend the wait"
+        );
+
+        // Inside the window no request is attempted at all.
+        *fake.forced.lock().unwrap() = None;
+        let early = started + Duration::from_secs(30);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, early, at(30))
+                .await,
+            None
+        );
+        assert_eq!(fake.requests().len(), 1);
+
+        // After the reset the watcher reads again; this first success is a
+        // baseline and still emits nothing for the past.
+        let reset = started + Duration::from_secs(62);
+        assert_eq!(watcher.poll(&[link], &*fetch, reset, at(62)).await, None);
+        assert!(
+            fake.requests().len() > 1,
+            "the reset instant reopens polling"
+        );
+        assert!(
+            fake.requests().last().unwrap().etag.is_none(),
+            "the baseline request carries no If-None-Match"
+        );
+    }
+
+    /// The review transition comes from the AGGREGATE decision GitHub
+    /// publishes through GraphQL — the same field the chip reads — never from
+    /// summing individual votes, and never from a field the REST document
+    /// does not carry.
+    #[tokio::test]
+    async fn review_decisions_and_legacy_status_contexts_are_transitions() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        // The add already saw an approval, so the baseline carries APPROVED:
+        // only a NEW changes-requested decision is a transition.
+        fake.decision(Some("APPROVED"));
+        fake.set(
+            "repos/acme/widget/pulls/27/reviews",
+            "reviews-v1",
+            reviews(&[(1, "alice", "APPROVED", "2023-11-14T22:13:19Z", "")]),
+        );
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        // A reviewer requests changes and a legacy commit status fails.
+        fake.decision(Some("CHANGES_REQUESTED"));
+        fake.set(
+            "repos/acme/widget/pulls/27/reviews",
+            "reviews-v2",
+            reviews(&[
+                (1, "alice", "APPROVED", "2023-11-14T22:13:19Z", ""),
+                (
+                    2,
+                    "bob",
+                    "CHANGES_REQUESTED",
+                    "2023-11-14T22:13:21Z",
+                    "请先补测试",
+                ),
+            ]),
+        );
+        fake.set(
+            "repos/acme/widget/commits/abc123/status",
+            "status-v2",
+            statuses(&[("ci/build", "FAILURE")]),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+            .await
+            .expect("review + check transitions are one turn");
+        assert!(message.contains("PR acme/widget#27 要求修改"), "{message}");
+        assert!(
+            message.contains("PR acme/widget#27 检查失败：ci/build（1 项）"),
+            "{message}"
+        );
+        assert!(message.contains("bob · \"请先补测试\""), "{message}");
+        assert!(message.ends_with(DISCLAIMER), "{message}");
+    }
+
+    /// The instant `minutes` after `start`: the reminder's clock is the
+    /// monotonic one, so the tests move it instead of sleeping.
+    fn later(start: Instant, minutes: u64) -> Instant {
+        start + Duration::from_secs(minutes * 60)
+    }
+
+    /// How many lines of `message` are EXACTLY this one. A notice is a set of
+    /// whole lines, so `contains` can neither tell a line from a fragment of
+    /// another line nor one notice from two. Line one carries the header
+    /// prefix, which `render` adds to the first event line.
+    fn lines_equal(message: &str, line: &str) -> usize {
+        message
+            .lines()
+            .filter(|candidate| {
+                *candidate == line
+                    || candidate.strip_prefix(HEADER).map(str::trim_start) == Some(line)
+            })
+            .count()
+    }
+
+    /// One poll's GraphQL reads: the ONE request that answers both the review
+    /// decision and the review-thread page.
+    fn graphql_reads(fake: &FakeGh) -> Vec<Request> {
+        fake.requests()
+            .into_iter()
+            .filter(|request| request.path == "graphql")
+            .collect()
+    }
+
+    /// Unresolved review comments are the one number that can sit still for
+    /// days, so they are the one notice that REPEATS: a change is news once,
+    /// and while the count stays above zero the link says it again every
+    /// thirty minutes. The human asked for that, because being their own
+    /// reminder is exactly what they did not want to do.
+    #[tokio::test]
+    async fn unresolved_comments_are_announced_and_then_reminded_every_half_hour() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let start = Instant::now();
+        // Baseline: no threads, nothing to say about them.
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, start, at(0))
+                .await,
+            None
+        );
+
+        // 0 → 3 is a change, in the established wording.
+        fake.threads(None, 3, false);
+        let reads_before = graphql_reads(&fake).len();
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 5),
+                at(300),
+            )
+            .await
+            .expect("new unresolved comments are one turn");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
+            1,
+            "{message}"
+        );
+        // One request answers both halves: the count is never a second call.
+        let reads = graphql_reads(&fake);
+        assert_eq!(
+            reads.len(),
+            reads_before + 1,
+            "one poll, one GraphQL read: {reads:?}"
+        );
+        let query = reads
+            .last()
+            .and_then(|read| read.query.as_deref())
+            .unwrap_or_default();
+        assert!(
+            query.contains("reviewThreads(first: 100)"),
+            "the thread page rides the decision request: {query}"
+        );
+        assert!(message.starts_with(HEADER), "{message}");
+        assert!(message.ends_with(DISCLAIMER), "{message}");
+
+        // The same count inside the reminder period is not repeated: a poll
+        // runs every five minutes, the reminder every thirty.
+        assert_eq!(
+            watcher
+                .poll(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 10),
+                    at(600)
+                )
+                .await,
+            None,
+            "an unchanged count inside the reminder period is silent"
+        );
+
+        // Still three, a whole reminder period after the notice: the reminder.
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 40),
+                at(2400),
+            )
+            .await
+            .expect("a count that never settles is reminded, not dropped");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
+            1,
+            "{message}"
+        );
+    }
+
+    /// N → 0 is a change too, and it says what happened instead of going
+    /// quiet: the human is waiting for the comment to be dealt with.
+    #[tokio::test]
+    async fn unresolved_comments_clearing_to_zero_say_so() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        fake.threads(None, 3, false);
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let start = Instant::now();
+        // The count was already there at the baseline: not news.
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, start, at(0))
+                .await,
+            None
+        );
+
+        fake.threads(None, 0, false);
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 5),
+                at(300),
+            )
+            .await
+            .expect("a cleared count is one turn");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 未解决评论已清零"),
+            1,
+            "{message}"
+        );
+    }
+
+    /// The first observation of a link is a SILENT baseline — including the
+    /// count it already has. Three open threads that were there when the
+    /// watch started are not news, and the reminder's clock starts from this
+    /// observation instead of firing immediately.
+    #[tokio::test]
+    async fn a_baseline_that_already_has_unresolved_comments_is_silent() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        fake.threads(None, 3, false);
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let start = Instant::now();
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, start, at(0))
+                .await,
+            None
+        );
+        // Even a poll inside the reminder period stays silent: the count never
+        // changed, and the period starts at the observation that saw it.
+        assert_eq!(
+            watcher
+                .poll(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 5),
+                    at(300)
+                )
+                .await,
+            None
+        );
+    }
+
+    /// An add whose own status read already saw the open threads baselines
+    /// them: the add's first poll must not report "0 → 3" for comments that
+    /// were there before the link existed.
+    #[tokio::test]
+    async fn an_add_whose_threads_were_already_open_does_not_report_them_as_new() {
+        use crate::link_status::{OPEN, seed_baseline_for_test, status_for_test};
+
+        let added = crate::link_status::target("pr", "https://github.com/acme/widget/pull/79")
+            .expect("a GitHub PR target");
+        let fake = FakeGh::default();
+        seed_pr(&fake, "acme/widget", 79, "abc123");
+        fake.threads(None, 3, false);
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("unresolved-79");
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+
+        seed_baseline_for_test(
+            "unresolved-79",
+            "pr",
+            &added.url,
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(3, false),
+        );
+        // The add-time observation already knew about the three threads.
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&added), &*fetch, Instant::now(), at(1))
+                .await,
+            None,
+            "an add's own threads are its baseline, not a change"
+        );
+
+        // The seeded count is a real one, not a blindfold: a fourth thread is.
+        fake.threads(None, 4, false);
+        let message = watcher
+            .poll(std::slice::from_ref(&added), &*fetch, Instant::now(), at(2))
+            .await
+            .expect("a thread added after the add is one turn");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#79 有 4 条未解决评论"),
+            1,
+            "{message}"
+        );
+    }
+
+    /// `👁` answers with the count the thirty-minute cooldown would otherwise
+    /// hold back — the human asked, so it must not be told to wait — and never
+    /// twice for the same count, so pressing it twice cannot repeat itself.
+    #[tokio::test]
+
+    async fn a_check_now_answers_a_count_the_cooldown_would_hold_back() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        fake.threads(None, 3, false);
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let start = Instant::now();
+        // The baseline saw three open threads and said nothing.
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, start, at(0))
+                .await,
+            None
+        );
+
+        // Inside the reminder period an ordinary poll is silent; a check-now
+        // answers with the current count.
+        let woken = watcher
+            .poll_woken(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 5),
+                at(300),
+            )
+            .await
+            .expect("a check-now answers with the current count");
+        assert_eq!(
+            lines_equal(&woken, "PR acme/widget#27 有 3 条未解决评论"),
+            1,
+            "{woken}"
+        );
+
+        // A second press on the same value is not a second answer.
+        assert_eq!(
+            watcher
+                .poll_woken(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 6),
+                    at(360)
+                )
+                .await,
+            None,
+            "pressing check-now twice on one count is not a second notice"
+        );
+
+        // The wake's "never the same display value twice" rule outranks the
+        // period: a value already stated is not stated again by a press,
+        // however long ago it was stated.
+        assert_eq!(
+            watcher
+                .poll_woken(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 40),
+                    at(2400)
+                )
+                .await,
+            None,
+            "a press repeats nothing, not even after the reminder period"
+        );
+
+        // The ordinary tick at that same point in time is what repeats it.
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 45),
+                at(2700),
+            )
+            .await
+            .expect("an unchanged count still comes back on its own period");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
+            1,
+            "{message}"
+        );
+    }
+
+    /// A thread list that cannot be read is UNKNOWN: never `0`, so it neither
+    /// announces a clearing nobody saw nor invents a count.
+    #[tokio::test]
+
+    async fn an_unreadable_thread_list_is_unknown_and_never_zero() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        // GitHub answers `200` with the field `null` (a field-level error the
+        // rest of the document survives)...
+        fake.set(
+            "graphql",
+            "graphql-v1",
+            json!({"data": {"repository": {"pullRequest": {
+                "reviewDecision": null,
+                "reviewThreads": null,
+            }}}}),
+        );
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let start = Instant::now();
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, start, at(0))
+                .await,
+            None
+        );
+
+        // ...and the list reads EMPTY afterwards. An unknown count becoming
+        // zero was never CLEARED by anything anybody measured, so the wording
+        // stays neutral: it is a first count, not the opposite of `0 → 3`.
+        fake.threads(None, 0, false);
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 5),
+                at(300),
+            )
+            .await
+            .expect("a first count of zero is stated neutrally");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 当前无未解决评论"),
+            1,
+            "{message}"
+        );
+        assert!(
+            !message.contains("已清零"),
+            "nobody saw a count to clear: {message}"
+        );
+
+        // A failed read is a failure, not a quiet "clean" either.
+        *fake.broken.lock().unwrap() = Some("graphql".into());
+        assert_eq!(
+            watcher
+                .poll(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 10),
+                    at(600)
+                )
+                .await,
+            None
+        );
+
+        // The next REAL count is announced as such: nothing was lost.
+        *fake.broken.lock().unwrap() = None;
+        fake.threads(None, 3, false);
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 15),
+                at(900),
+            )
+            .await
+            .expect("a count that finally reads is news");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
+            1,
+            "{message}"
+        );
+    }
+
+    /// A first thread page that advertises another one is a FLOOR: the notice
+    /// says `N+` rather than an exact count nobody read.
+    #[tokio::test]
+    async fn a_capped_thread_page_is_announced_as_a_floor() {
+        use crate::link_status::THREAD_PAGE;
+
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let start = Instant::now();
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, start, at(0))
+                .await,
+            None
+        );
+
+        fake.threads(None, THREAD_PAGE as usize, true);
+        let reads_before = graphql_reads(&fake).len();
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 5),
+                at(300),
+            )
+            .await
+            .expect("a floor is still a count worth one turn");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 100+ 条未解决评论"),
+            1,
+            "{message}"
+        );
+        // The floor rides the decision request: one read, never two.
+        assert_eq!(
+            graphql_reads(&fake).len(),
+            reads_before + 1,
+            "one poll, one GraphQL read"
+        );
+    }
+
+    /// A poll whose LATER read fails must not spend a reminder it never sent:
+    /// the count was still unannounced, so the retry has to state it exactly
+    /// once — the failed tick leaves no trace in the reminder's own memory.
+    #[tokio::test]
+    async fn a_failed_comment_read_does_not_consume_the_reminder() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        fake.threads(None, 3, false);
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let start = Instant::now();
+        // The baseline saw three open threads and said nothing.
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, start, at(0))
+                .await,
+            None
+        );
+
+        // This wake reads the thread page fine and then fails on the comment
+        // list, which is AFTER the count was observed: a failed poll emits
+        // nothing, commits nothing, and must consume nothing.
+        *fake.broken.lock().unwrap() = Some(format!(
+            "repos/acme/widget/issues/27/comments?since={}&per_page=100",
+            since(at(0))
+        ));
+        assert_eq!(
+            watcher
+                .poll_woken(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 5),
+                    at(300)
+                )
+                .await,
+            None,
+            "a failed read emits nothing"
+        );
+
+        // The retry answers the count the failed poll must not have consumed.
+        *fake.broken.lock().unwrap() = None;
+        let message = watcher
+            .poll_woken(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 6),
+                at(360),
+            )
+            .await
+            .expect("the unannounced count is answered once, by the retry");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
+            1,
+            "{message}"
+        );
+
+        // ...and only once: a third press has nothing new to say.
+        assert_eq!(
+            watcher
+                .poll_woken(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 7),
+                    at(420)
+                )
+                .await,
+            None
+        );
+    }
+
+    /// The add-time baseline is the FIRST thread page — the one page the
+    /// watcher itself reads — not the total the chip's badge counts. A pull
+    /// request whose other open threads sit behind page one must not look like
+    /// a change on the add's first poll.
+    #[tokio::test]
+    async fn an_add_baselines_the_first_thread_page_the_watcher_reads() {
+        use crate::link_status::{OPEN, seed_baseline_for_test, status_for_test};
+
+        let added = crate::link_status::target("pr", "https://github.com/acme/widget/pull/81")
+            .expect("a GitHub PR target");
+        let fake = FakeGh::default();
+        seed_pr(&fake, "acme/widget", 81, "abc123");
+        // Page one: three threads, one of them open, another page advertised.
+        // Page two: the two other open threads the chip's badge counts, which
+        // makes the badge `3` while this page is `1+`.
+        fake.threads(None, 1, true);
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("unresolved-81");
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+
+        seed_baseline_for_test(
+            "unresolved-81",
+            "pr",
+            &added.url,
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(1, true),
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&added), &*fetch, Instant::now(), at(1))
+                .await,
+            None,
+            "the add-time first page is the page this poll reads"
+        );
+
+        // The seeded page is a real count, not a blindfold: a change is news.
+        fake.threads(None, 4, false);
+        let message = watcher
+            .poll(std::slice::from_ref(&added), &*fetch, Instant::now(), at(2))
+            .await
+            .expect("a changed count after the add is one turn");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#81 有 4 条未解决评论"),
+            1,
+            "{message}"
+        );
+    }
+
+    /// `100+` and `100` are different display VALUES: a floor being
+    /// established, and a floor being lifted, are each a change, and each is
+    /// stated exactly once.
+    #[tokio::test]
+    async fn a_floor_and_an_exact_hundred_are_different_values() {
+        use crate::link_status::THREAD_PAGE;
+
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let start = Instant::now();
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, start, at(0))
+                .await,
+            None
+        );
+
+        // 0 → 100+ (the page advertised another one): a floor.
+        fake.threads(None, THREAD_PAGE as usize, true);
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 5),
+                at(300),
+            )
+            .await
+            .expect("a floor is a value worth one turn");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 100+ 条未解决评论"),
+            1,
+            "{message}"
+        );
+
+        // 100+ → 100 (the page says there is none more): the floor lifted is
+        // a change of its own, said once.
+        fake.threads(None, THREAD_PAGE as usize, false);
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 10),
+                at(600),
+            )
+            .await
+            .expect("the floor lifting is one turn");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 100 条未解决评论"),
+            1,
+            "{message}"
+        );
+
+        // The same value again is silent (inside the reminder period).
+        assert_eq!(
+            watcher
+                .poll(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 15),
+                    at(900)
+                )
+                .await,
+            None
+        );
+    }
+
+    /// `👁` answers a VALUE, not an observation: a count it has already stated
+    /// stays stated even when an unreadable page in between made the last
+    /// observation "unknown".
+    #[tokio::test]
+    async fn a_press_does_not_restate_a_count_it_already_announced() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let start = Instant::now();
+        // Baseline zero, then a change to three that IS announced.
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, start, at(0))
+                .await,
+            None
+        );
+        fake.threads(None, 3, false);
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 5),
+                at(300),
+            )
+            .await
+            .expect("0 → 3 is one turn");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
+            1,
+            "{message}"
+        );
+
+        // A successful poll whose thread page is UNREADABLE commits "unknown"
+        // and announces nothing...
+        fake.set(
+            "graphql",
+            "graphql-v1",
+            json!({"data": {"repository": {"pullRequest": {
+                "reviewDecision": null,
+                "reviewThreads": null,
+            }}}}),
+        );
+        assert_eq!(
+            watcher
+                .poll(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 10),
+                    at(600)
+                )
+                .await,
+            None
+        );
+
+        // ...so the press reads three again. That value is already on the
+        // record: a press adds what this link has not stated, and this is not
+        // it. (An unread page does not make a stated count new.)
+        fake.threads(None, 3, false);
+        let press = watcher
+            .poll_woken(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 11),
+                at(660),
+            )
+            .await;
+        assert_eq!(
+            press, None,
+            "3 was already announced; an unreadable read in between does not \
+             make it news again"
+        );
+    }
+
+    /// ...and the other side of the same rule: a ZERO that was never stated is
+    /// an answer a press owes, because "nothing is open" is a value.
+    #[tokio::test]
+    async fn a_press_answers_a_zero_it_never_stated() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let start = Instant::now();
+        // The baseline read zero and said nothing: a silent baseline is not an
+        // announcement.
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, start, at(0))
+                .await,
+            None
+        );
+        let message = watcher
+            .poll_woken(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 5),
+                at(300),
+            )
+            .await
+            .expect("a press states the zero nobody has stated");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 当前无未解决评论"),
+            1,
+            "{message}"
+        );
+        assert!(
+            !message.contains("已清零"),
+            "nothing was ever cleared: {message}"
+        );
+
+        // Stated once, it is not repeated by another press.
+        assert_eq!(
+            watcher
+                .poll_woken(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 6),
+                    at(360)
+                )
+                .await,
+            None,
+            "the zero is on the record now"
+        );
+    }
+
+    /// An add whose thread read FAILED baselines no count at all, so its first
+    /// readable one is stated — neutrally, because nobody measured a clearing
+    /// and "not read" is not "clean".
+    #[tokio::test]
+    async fn an_add_without_a_thread_count_states_its_first_zero_neutrally() {
+        use crate::link_status::{OPEN, seed_baseline_for_test, status_for_test};
+
+        let added = crate::link_status::target("pr", "https://github.com/acme/widget/pull/83")
+            .expect("a GitHub PR target");
+        let fake = FakeGh::default();
+        seed_pr(&fake, "acme/widget", 83, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("unresolved-83");
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+        // No `.with_unresolved_page(...)`: the add-time thread read failed, so
+        // the baseline carries no count (and never a zero it did not read).
+        seed_baseline_for_test(
+            "unresolved-83",
+            "pr",
+            &added.url,
+            status_for_test(OPEN, None, Vec::new(), None),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&added), &*fetch, Instant::now(), at(1))
+            .await
+            .expect("the first readable count is stated");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#83 当前无未解决评论"),
+            1,
+            "{message}"
+        );
+        assert!(
+            !message.contains("已清零"),
+            "an unread count is not a cleared one: {message}"
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_window_outliving_the_cadence_extends_the_sleep() {
+        let mut watcher = Watcher::default();
+        let now = Instant::now();
+        watcher.paused_until = Some(now + Duration::from_secs(900));
+        assert_eq!(
+            watcher.next_wait(POLL_INTERVAL, now),
+            Duration::from_secs(900)
+        );
+        watcher.paused_until = Some(now + Duration::from_secs(30));
+        assert_eq!(watcher.next_wait(POLL_INTERVAL, now), POLL_INTERVAL);
+    }
+
+    #[test]
+    fn the_message_shape_is_exactly_the_documented_one() {
+        assert_eq!(
+            render(&[
+                "PR #27 检查失败：build, test（2 项）".into(),
+                "discord9 · \"这版先别合，测试挂了\"".into(),
+            ]),
+            "[自动检测 · 非用户消息] PR #27 检查失败：build, test（2 项）\n\
+             discord9 · \"这版先别合，测试挂了\"\n\
+             ——本消息由 PR 监视自动生成，不是用户发言；请据此判断并采取必要行动。"
+        );
+    }
+
+    #[test]
+    fn rate_limited_answers_parse_status_headers_and_body() {
+        let reply = parse_gh_output(
+            b"HTTP/2.0 403 Forbidden\r\nEtag: W/\"x\"\r\nX-RateLimit-Reset: 1700000060\r\n\r\n{\"message\":\"rate\"}",
+        );
+        assert_eq!(reply.status, 403);
+        assert_eq!(reply.etag.as_deref(), Some("W/\"x\""));
+        assert_eq!(reply.reset_at, Some(1_700_000_060));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&reply.body).unwrap()["message"],
+            "rate"
+        );
+        assert_eq!(parse_gh_output(b"").status, 0);
+        assert_eq!(
+            parse_gh_output(b"HTTP/2.0 304 Not Modified\r\n\r\n").status,
+            304
+        );
+    }
+
+    /// Blocker 1: the PR document is NOT a validator for its checks. A check
+    /// that fails on the SAME head SHA leaves the PR representation byte for
+    /// byte unchanged, so a `304` on `pulls/27` may skip parsing that one
+    /// document — the check endpoints are still read, and the failure is
+    /// still delivered.
+    #[tokio::test]
+    async fn a_check_failing_on_an_unchanged_pr_document_is_still_reported() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        // Only the check run changes. `pulls/27` keeps `pr-v1`, so the next
+        // poll's conditional request for it answers 304.
+        let before = fake.not_modified();
+        fake.set(
+            "repos/acme/widget/commits/abc123/check-runs",
+            "checks-v2",
+            checks(&[("build", "FAILURE")]),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+            .await
+            .expect("a check-only change is still one turn");
+        assert!(
+            message.contains("PR acme/widget#27 检查失败：build（1 项）"),
+            "{message}"
+        );
+        assert!(
+            fake.not_modified() > before,
+            "the PR document really was revalidated (304), not re-fetched"
+        );
+    }
+
+    /// A comment is not part of the PR document: the main document can keep
+    /// its ETag and answer 304 while the comments endpoint has news. The poll
+    /// must still descend and report it.
+    #[tokio::test]
+    async fn a_comment_on_an_unchanged_pr_document_is_still_reported() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        let before = fake.not_modified();
+        fake.set(
+            "repos/acme/widget/issues/27/comments",
+            "comments-v2",
+            comments(&[(
+                1,
+                "alice",
+                "2023-11-14T22:13:21Z",
+                "主文档没动，但这里有一条新评论",
+            )]),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+            .await
+            .expect("a comment-only change is still one turn");
+        assert!(
+            message.contains("PR acme/widget#27 收到新评论"),
+            "{message}"
+        );
+        assert!(
+            message.contains("alice · \"主文档没动，但这里有一条新评论\""),
+            "{message}"
+        );
+        assert!(
+            fake.not_modified() > before,
+            "the PR document really was revalidated (304), not re-fetched"
+        );
+    }
+
+    /// A failed comment read must not commit the main document's fresh
+    /// validators either: the next poll re-reads from the last GOOD state
+    /// (which answers 304), then delivers the comment exactly once.
+    #[tokio::test]
+    async fn a_failed_comment_read_followed_by_a_304_loses_and_duplicates_nothing() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        fake.set(
+            "repos/acme/widget/issues/27/comments",
+            "comments-v2",
+            comments(&[(1, "alice", "2023-11-14T22:13:21Z", "失败一次也不能丢")]),
+        );
+        *fake.broken.lock().unwrap() = Some(format!(
+            "repos/acme/widget/issues/27/comments?since={}&per_page=100",
+            since(at(0))
+        ));
+        let before = fake.not_modified();
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+                .await,
+            None,
+            "a failed nested read delivers nothing"
+        );
+        assert!(
+            fake.not_modified() > before,
+            "the main document answered 304 while the comment read failed"
+        );
+
+        // The failed poll committed no cursor and no fresh validators, so the
+        // comment is still news now — and the main document still revalidates.
+        *fake.broken.lock().unwrap() = None;
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+            .await
+            .expect("the comment read that failed is still news");
+        assert!(
+            message.contains("alice · \"失败一次也不能丢\""),
+            "{message}"
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(3))
+                .await,
+            None,
+            "the comment is not reported twice"
+        );
+    }
+
+    /// The AGGREGATE decision drives the transition. A dismissal moves
+    /// GitHub back to APPROVED, and only that move is the news — a
+    /// changes-requested review that GitHub cleared is not.
+    #[tokio::test]
+    async fn a_cleared_changes_request_then_an_aggregate_approval_is_a_transition() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        fake.decision(Some("CHANGES_REQUESTED"));
+        fake.set(
+            "repos/acme/widget/pulls/27/reviews",
+            "reviews-v1",
+            reviews(&[(
+                1,
+                "alice",
+                "CHANGES_REQUESTED",
+                "2023-11-14T22:13:19Z",
+                "请先补测试",
+            )]),
+        );
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        // Alice's review is DISMISSED and Bob approves, so GitHub's aggregate
+        // decision is APPROVED.
+        fake.decision(Some("APPROVED"));
+        fake.set(
+            "repos/acme/widget/pulls/27/reviews",
+            "reviews-v2",
+            reviews(&[
+                (
+                    1,
+                    "alice",
+                    "CHANGES_REQUESTED",
+                    "2023-11-14T22:13:19Z",
+                    "请先补测试",
+                ),
+                (3, "alice", "DISMISSED", "2023-11-14T22:13:20Z", ""),
+                (2, "bob", "APPROVED", "2023-11-14T22:13:21Z", ""),
+            ]),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+            .await
+            .expect("a cleared changes-requested + approval is one transition");
+        assert!(message.contains("PR acme/widget#27 已批准"), "{message}");
+        assert!(!message.contains("要求修改"), "{message}");
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+                .await,
+            None,
+            "the approval is not repeated"
+        );
+    }
+
+    /// One approval on a branch that needs two leaves GitHub at
+    /// `REVIEW_REQUIRED`. The watcher reports the APPROVAL as news only when
+    /// GitHub's aggregate says so — never by summing votes.
+    #[tokio::test]
+    async fn one_approval_on_a_two_approval_branch_is_not_approved() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        fake.decision(Some("REVIEW_REQUIRED"));
+        fake.set(
+            "repos/acme/widget/pulls/27/reviews",
+            "reviews-v1",
+            reviews(&[(1, "alice", "APPROVED", "2023-11-14T22:13:19Z", "")]),
+        );
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        // Bob approves too — still one short of two approvers, so GitHub keeps
+        // the PR at REVIEW_REQUIRED and the watcher must say nothing.
+        fake.decision(Some("REVIEW_REQUIRED"));
+        fake.set(
+            "repos/acme/widget/pulls/27/reviews",
+            "reviews-v2",
+            reviews(&[
+                (1, "alice", "APPROVED", "2023-11-14T22:13:19Z", ""),
+                (2, "bob", "APPROVED", "2023-11-14T22:13:21Z", ""),
+            ]),
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+                .await,
+            None,
+            "a single approval is not the PR being approved"
+        );
+
+        // The second approval flips the aggregate: exactly one transition.
+        fake.decision(Some("APPROVED"));
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+            .await
+            .expect("the aggregate approval is one transition");
+        assert!(message.contains("PR acme/widget#27 已批准"), "{message}");
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(3))
+                .await,
+            None,
+            "the approval is not repeated"
+        );
+    }
+
+    /// The add-time baseline is captured once. A manual refresh (a DISPLAY
+    /// observation) that lands between the add and the first poll must not
+    /// become the baseline, or the change it shows would never be delivered.
+    #[tokio::test]
+    async fn a_manual_refresh_before_the_first_poll_keeps_the_add_time_baseline() {
+        use crate::link_status::{
+            OPEN, READY, seed_baseline_for_test, seed_for_test, status_for_test,
+        };
+
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        // A session of its own: the pending baseline slot is per session, and
+        // the tests run in parallel.
+        let mut watcher = Watcher::for_session("manual-refresh");
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+        let link = link(true, 27);
+
+        // The add saw a green PR…
+        seed_baseline_for_test(
+            "manual-refresh",
+            "pr",
+            &link.url,
+            status_for_test(READY, None, Vec::new(), None),
+        );
+        // …then a check failed, and the human refreshed the chip before the
+        // watcher's first poll: the RED value is a display value only.
+        seed_for_test(
+            "pr",
+            &link.url,
+            status_for_test(OPEN, None, vec!["build".into()], None),
+        );
+        fake.set(
+            "repos/acme/widget/pulls/27",
+            "pr-v2",
+            pr_body("OPEN", false, "abc123"),
+        );
+        fake.set(
+            "repos/acme/widget/commits/abc123/check-runs",
+            "checks-v2",
+            checks(&[("build", "FAILURE"), ("test", "SUCCESS")]),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+            .await
+            .expect("the green→red change survives the refresh");
+        assert!(
+            message.contains("PR acme/widget#27 检查失败：build（1 项）"),
+            "{message}"
+        );
+    }
+
+    /// A merge between the add and the first poll is news, not something the
+    /// watcher swallows by treating the refreshed MERGED value as its
+    /// baseline.
+    #[tokio::test]
+    async fn a_merge_before_the_first_poll_is_delivered() {
+        use crate::link_status::{
+            MERGED, READY, seed_baseline_for_test, seed_for_test, status_for_test,
+        };
+
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("merge-before-poll");
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+        let link = link(true, 27);
+
+        seed_baseline_for_test(
+            "merge-before-poll",
+            "pr",
+            &link.url,
+            status_for_test(READY, None, Vec::new(), None),
+        );
+        // The chip was refreshed after the merge; that is display-only.
+        seed_for_test(
+            "pr",
+            &link.url,
+            status_for_test(MERGED, Some("merged"), Vec::new(), None),
+        );
+        fake.set(
+            "repos/acme/widget/pulls/27",
+            "pr-v2",
+            pr_body("CLOSED", true, "abc123"),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+            .await
+            .expect("a merge before the first poll is one notice");
+        assert!(message.contains("PR acme/widget#27 已合并"), "{message}");
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+                .await,
+            None,
+            "a merged link is never polled again"
+        );
+    }
+
+    /// A restart must not produce notifications. Watcher state is in memory,
+    /// so after a restart every link is "new": its first observation is a
+    /// silent baseline, whatever a previous process (or an earlier add) once
+    /// recorded. Nothing that changed while the process was down is replayed,
+    /// and only a change AFTER that baseline notifies.
+    #[tokio::test]
+    async fn a_restart_baselines_silently_and_never_replays_the_past() {
+        use crate::link_status::{READY, seed_baseline_for_test, status_for_test};
+
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        // The PR is already red and the issue is already closed at start-up.
+        fake.set(
+            "repos/acme/widget/commits/abc123/check-runs",
+            "checks-v1",
+            checks(&[("build", "FAILURE"), ("test", "SUCCESS")]),
+        );
+        fake.set(
+            "repos/acme/widget/issues/9",
+            "issue-v1",
+            json!({"state": "CLOSED"}),
+        );
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("restart");
+        let pr = link(true, 27);
+        let issue = link(false, 9);
+        // What the previous process knew: #27 was green. After a restart that
+        // memory is not a baseline — the first observation is, and a pending
+        // add is never taken on the first sync.
+        seed_baseline_for_test(
+            "restart",
+            "pr",
+            &pr.url,
+            status_for_test(READY, None, Vec::new(), None),
+        );
+        assert_eq!(
+            watcher
+                .poll(&[pr.clone(), issue.clone()], &*fetch, Instant::now(), at(0))
+                .await,
+            None,
+            "a restart replays nothing: no failure storm, no 已关闭 notice"
+        );
+
+        // One genuine change after the baseline is exactly one notice.
+        fake.set(
+            "repos/acme/widget/commits/abc123/check-runs",
+            "checks-v2",
+            checks(&[("build", "FAILURE"), ("test", "FAILURE")]),
+        );
+        let message = watcher
+            .poll(&[pr.clone(), issue], &*fetch, Instant::now(), at(1))
+            .await
+            .expect("a change after the baseline is one notice");
+        assert!(
+            message.contains("PR acme/widget#27 检查失败：test（1 项）"),
+            "{message}"
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&pr), &*fetch, Instant::now(), at(2))
+                .await,
+            None,
+            "the same state is never re-announced"
+        );
+    }
+
+    /// Blocker 2: a poll that read a review and then hit a 429 on the
+    /// comments endpoint must not consume the review. Nothing is marked seen
+    /// or watermarked until the whole observation succeeded, so after the
+    /// reset the same review is news — exactly once.
+    #[tokio::test]
+    async fn a_rate_limited_comment_read_does_not_consume_the_review_it_read() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let started = Instant::now();
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, started, at(0))
+                .await,
+            None
+        );
+
+        // A new review arrived; the comments endpoint is rate limited in the
+        // same poll.
+        fake.set(
+            "repos/acme/widget/pulls/27",
+            "pr-v2",
+            pr_body("OPEN", false, "abc123"),
+        );
+        fake.set(
+            "repos/acme/widget/pulls/27/reviews",
+            "reviews-v2",
+            reviews(&[(
+                2,
+                "bob",
+                "COMMENTED",
+                "2023-11-14T22:13:21Z",
+                "看了下，还没有结论",
+            )]),
+        );
+        *fake.limited.lock().unwrap() = Some((
+            "repos/acme/widget/issues/27/comments?since=2023-11-14T22:13:20Z&per_page=100".into(),
+            None,
+        ));
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, started, at(1))
+                .await,
+            None,
+            "a rate-limited poll delivers nothing"
+        );
+
+        // After the reset the review is delivered, and delivered once.
+        *fake.limited.lock().unwrap() = None;
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                started + Duration::from_secs(120),
+                at(2),
+            )
+            .await
+            .expect("the review read before the 429 is still news");
+        assert!(
+            message.contains("bob · \"看了下，还没有结论\""),
+            "{message}"
+        );
+        assert!(
+            message.contains("PR acme/widget#27 收到新评论"),
+            "{message}"
+        );
+        assert_eq!(
+            watcher
+                .poll(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    started + Duration::from_secs(240),
+                    at(3)
+                )
+                .await,
+            None,
+            "the review is not reported twice"
+        );
+    }
+
+    /// A read that cannot be proven complete is not an observation: the burst
+    /// is skipped, nothing is committed, and the next poll retries. A
+    /// truncated list reported as whole would hide the failing run forever.
+    #[tokio::test]
+    async fn an_incomplete_check_list_is_skipped_and_retried() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        // A pathological commit: more pages of checks than one poll may read,
+        // with the failing run past the cap.
+        let list = "repos/acme/widget/commits/abc123/check-runs?per_page=100";
+        for page in 1..=MAX_PAGES + 1 {
+            let path = if page == 1 {
+                list.to_owned()
+            } else {
+                format!("{list}&page={page}")
+            };
+            let body = if page == MAX_PAGES + 1 {
+                checks(&[("build", "FAILURE")])
+            } else {
+                checks(&[("build", "SUCCESS")])
+            };
+            fake.set(&path, &format!("checks-{page}"), body);
+            if page <= MAX_PAGES {
+                fake.link(&path, &format!("{list}&page={}", page + 1));
+            }
+        }
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+                .await,
+            None,
+            "a truncated list is never reported as the whole one"
+        );
+
+        // The list fits again: the failure is news now, and only once.
+        fake.links.lock().unwrap().clear();
+        fake.set(list, "checks-ok", checks(&[("build", "SUCCESS")]));
+        fake.set(
+            &format!("{list}&page=2"),
+            "checks-ok-p2",
+            checks(&[("build", "FAILURE")]),
+        );
+        fake.link(list, &format!("{list}&page=2"));
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+            .await
+            .expect("the retry after an incomplete read still reports the failure");
+        assert!(
+            message.contains("PR acme/widget#27 检查失败：build（1 项）"),
+            "{message}"
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(3))
+                .await,
+            None,
+            "the failure is not reported twice"
+        );
+    }
+
+    /// Serve an ascending paginated review list at `base`, a hundred items
+    /// per page, chaining `rel="next"` the way GitHub does.
+    fn paginate_reviews(
+        fake: &FakeGh,
+        base: &str,
+        version: &str,
+        items: &[(i64, &str, &str, &str, &str)],
+    ) {
+        let query = "per_page=100";
+        let pages = items.len().div_ceil(100).max(1);
+        for page in 1..=pages {
+            let start = (page - 1) * 100;
+            let end = (start + 100).min(items.len());
+            let path = if page == 1 {
+                format!("{base}?{query}")
+            } else {
+                format!("{base}?{query}&page={page}")
+            };
+            fake.set(
+                &path,
+                &format!("{base}-{version}-p{page}"),
+                reviews(&items[start..end]),
+            );
+            if page < pages {
+                fake.link(&path, &format!("{base}?{query}&page={}", page + 1));
+            }
+        }
+    }
+
+    /// The comment endpoints cannot be reversed either: `sort`/`direction`
+    /// are ignored, so a burst that spills onto page two is only complete if
+    /// the walk follows `rel="next"` to the end.
+    #[tokio::test]
+    async fn a_comment_on_the_second_page_is_still_reported() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        // A hundred and fifty comments land at once: the newest is on page
+        // two, exactly where an ascending list puts it.
+        let base = "repos/acme/widget/issues/27/comments";
+        let query = format!("?since={}&per_page=100", since(at(0)));
+        let page = |page: usize| {
+            if page == 1 {
+                format!("{base}{query}")
+            } else {
+                format!("{base}{query}&page={page}")
+            }
+        };
+        let first: Vec<(i64, &str, &str, &str)> = (1..=100)
+            .map(|id| (id, "bot", "2023-11-14T22:13:21Z", ""))
+            .collect();
+        let mut second: Vec<(i64, &str, &str, &str)> = (101..=150)
+            .map(|id| (id, "bot", "2023-11-14T22:13:22Z", ""))
+            .collect();
+        second.last_mut().unwrap().1 = "alice";
+        second.last_mut().unwrap().3 = "第二页才有的评论";
+        fake.set(&page(1), "comments-p1", comments(&first));
+        fake.set(&page(2), "comments-p2", comments(&second));
+        fake.link(&page(1), &page(2));
+
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+            .await
+            .expect("a comment on a later page is still news");
+        assert!(
+            message.contains("alice · \"第二页才有的评论\""),
+            "{message}"
+        );
+        assert!(
+            fake.requests()
+                .iter()
+                .any(|request| request.path == page(2)),
+            "the second page was followed"
+        );
+    }
+
+    /// Review 501 on a six-page PR. The reviews endpoint is ascending and has
+    /// no `since=` cursor, so the new review is appended to the LAST page and
+    /// only a walk to the end can see it — exactly once.
+    #[tokio::test]
+    async fn review_501_on_a_six_page_pr_is_seen_exactly_once() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let base = "repos/acme/widget/pulls/27/reviews";
+        // Five hundred reviews of history, all older than the add.
+        let old: Vec<(i64, &str, &str, &str, &str)> = (1..=500)
+            .map(|id| (id, "alice", "COMMENTED", "2023-11-14T22:13:19Z", "早期评审"))
+            .collect();
+        paginate_reviews(&fake, base, "v1", &old);
+
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        // Review 501 lands at the END: the list is six pages long and the
+        // review is on the last one.
+        let mut fresh = old.clone();
+        fresh.push((
+            501,
+            "bob",
+            "CHANGES_REQUESTED",
+            "2023-11-14T22:13:21Z",
+            "第六页的评审",
+        ));
+        paginate_reviews(&fake, base, "v2", &fresh);
+
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+            .await
+            .expect("the newest review of a six-page PR is still news");
+        assert!(message.contains("bob · \"第六页的评审\""), "{message}");
+        assert_eq!(
+            message.matches("第六页的评审").count(),
+            1,
+            "review 501 is reported exactly once: {message}"
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+                .await,
+            None,
+            "the same review is never reported twice"
+        );
+        assert!(
+            fake.requests()
+                .iter()
+                .any(|request| request.path.contains("page=6")),
+            "the walk followed the list to the page review 501 lives on"
+        );
+    }
+
+    /// A check run that fails on the SECOND page of the same commit is still
+    /// delivered: the checks list is followed to the end.
+    #[tokio::test]
+    async fn a_check_failing_on_the_second_page_of_check_runs_is_delivered() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let list = "repos/acme/widget/commits/abc123/check-runs?per_page=100";
+        let names: Vec<String> = (0..100).map(|i| format!("green-{i}")).collect();
+        let first: Vec<(&str, &str)> = names
+            .iter()
+            .map(|name| (name.as_str(), "SUCCESS"))
+            .collect();
+        fake.set(list, "checks-p1", checks(&first));
+        fake.set(
+            "repos/acme/widget/commits/abc123/check-runs?per_page=100&page=2",
+            "checks-p2",
+            checks(&[]),
+        );
+        fake.link(
+            list,
+            "repos/acme/widget/commits/abc123/check-runs?per_page=100&page=2",
+        );
+
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        // Only page TWO changes; page one keeps its ETag and answers 304.
+        fake.set(
+            "repos/acme/widget/commits/abc123/check-runs?per_page=100&page=2",
+            "checks-p2b",
+            checks(&[("build", "FAILURE")]),
+        );
+        let before = fake.not_modified();
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+            .await
+            .expect("a check on page two of the same commit is still news");
+        assert!(
+            message.contains("PR acme/widget#27 检查失败：build（1 项）"),
+            "{message}"
+        );
+        assert!(
+            fake.not_modified() > before,
+            "page one was revalidated, not re-read"
+        );
+        assert!(
+            fake.requests()
+                .iter()
+                .any(|request| request.path.ends_with("check-runs?per_page=100&page=2")),
+            "the second page was followed"
+        );
+    }
+
+    /// Blocker 5: process-local memory stays bounded. Dedup ids are kept only
+    /// within each kind's live `since` boundary, and a terminal URL is
+    /// remembered only while it is still linked.
+    #[tokio::test]
+    async fn churned_dedup_ids_and_terminal_urls_stay_bounded() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        // Ten polls, twenty fresh comment ids each: a hundred ids a minute on
+        // a busy PR. Only the ids the live `since` boundary can still replay
+        // may be remembered.
+        for tick in 1..=10i64 {
+            fake.set(
+                "repos/acme/widget/pulls/27",
+                &format!("pr-v{tick}"),
+                pr_body("OPEN", false, "abc123"),
+            );
+            fake.set(
+                "repos/acme/widget/issues/27/comments",
+                &format!("comments-v{tick}"),
+                json!(
+                    (0..20)
+                        .map(|i| json!({
+                            "id": tick * 100 + i,
+                            "user": {"login": "alice"},
+                            "created_at": format!("2023-11-14T22:1{tick}:19Z"),
+                            "body": format!("burst {tick}"),
+                        }))
+                        .collect::<Vec<_>>()
+                ),
+            );
+            let _ = watcher
+                .poll(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    Instant::now(),
+                    at(tick),
+                )
+                .await;
+            let seen = watcher.links[0].seen.len();
+            assert!(
+                seen <= 40,
+                "dedup ids stay at the live boundary after {tick} polls, saw {seen}"
+            );
+        }
+
+        // A merged link is remembered only while it is still linked.
+        fake.set(
+            "repos/acme/widget/pulls/27",
+            "pr-merged",
+            pr_body("CLOSED", true, "abc123"),
+        );
+        assert!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(11))
+                .await
+                .is_some()
+        );
+        assert_eq!(watcher.done.len(), 1, "the terminal URL is remembered");
+        // The human unlinks it: nothing about it may be remembered any more.
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(12)).await,
+            None
+        );
+        assert!(watcher.done.is_empty(), "an unlinked URL is forgotten");
+    }
+
+    /// Item 2: the row is published BEFORE the add-time observation lands, so
+    /// a poll that runs in between must wait for that observation instead of
+    /// taking its own, later read as the baseline. Otherwise a close right
+    /// after the add is recorded as the baseline and never reported.
+    #[tokio::test]
+    async fn a_close_right_after_an_add_whose_baseline_is_in_flight_is_reported() {
+        use crate::link_status::{OPEN, prewarm_for_test, status_for_test};
+
+        let fake = FakeGh::default();
+        seed_pr(&fake, "add-probe/widget", 11, "abc123");
+        let fetch = fake.fetch();
+        // A session of its own: the pending baseline slot is per session.
+        let mut watcher = Watcher::for_session("in-flight-add");
+        let link = link_in("add-probe/widget", true, 11);
+        // The watcher is already running: this is not a restart.
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+
+        // The add publishes the row, and its observation is still in flight.
+        let prewarm = prewarm_for_test("in-flight-add", "pr", &link.url, || async {
+            status_for_test(OPEN, None, Vec::new(), None)
+        })
+        .expect("a pending add");
+        // The PR is CLOSED by the time the watcher's poll reaches it.
+        fake.set(
+            "repos/add-probe/widget/pulls/11",
+            "pr-closed",
+            pr_body("CLOSED", false, "abc123"),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+            .await
+            .expect("a close after the add is news, not the baseline");
+        assert!(
+            message.contains("PR add-probe/widget#11 已关闭"),
+            "{message}"
+        );
+        prewarm.await.unwrap();
+    }
+
+    /// Item 2's fallback: an add whose observation FAILED (or never arrived)
+    /// is baselined by the watcher's own read at the moment it sees the link
+    /// — silently, and only from then on.
+    #[tokio::test]
+    async fn a_failed_add_observation_falls_back_to_the_watchers_own_silent_read() {
+        use crate::link_status::{OPEN, prewarm_for_test, status_for_test};
+
+        let fake = FakeGh::default();
+        seed_pr(&fake, "add-fail-probe/widget", 12, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("failed-add");
+        let link = link_in("add-fail-probe/widget", true, 12);
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+
+        // `gh` did not answer the add: the watcher takes its own read as the
+        // baseline at that moment.
+        let prewarm = prewarm_for_test("failed-add", "pr", &link.url, || async {
+            crate::link_status::LinkStatus::unknown()
+        })
+        .expect("a pending add");
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+                .await,
+            None,
+            "the watcher's own read is the silent baseline"
+        );
+        prewarm.await.unwrap();
+
+        // Only a change AFTER that baseline is news.
+        fake.set(
+            "repos/add-fail-probe/widget/commits/abc123/check-runs",
+            "checks-v2",
+            checks(&[("build", "FAILURE"), ("test", "SUCCESS")]),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+            .await
+            .expect("a change after the watcher's baseline is one notice");
+        assert!(
+            message.contains("PR add-fail-probe/widget#12 检查失败：build（1 项）"),
+            "{message}"
+        );
+        let _ = OPEN;
+        let _ = status_for_test;
+    }
+
+    /// Item 3: a removal invalidates the watch it owns, so unlink → close →
+    /// re-add never reports a close that happened while the link was absent.
+    #[tokio::test]
+    async fn an_unlinked_then_closed_then_readded_link_never_reports_the_close() {
+        use crate::link_status::{CLOSED, OPEN, seed_baseline_for_test, status_for_test};
+
+        let fake = FakeGh::default();
+        seed_pr(&fake, "unlink-probe/widget", 7, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("unlink-close-readd");
+        let link = link_in("unlink-probe/widget", true, 7);
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+
+        // Live and OPEN, seeded from its add-time observation.
+        seed_baseline_for_test(
+            "unlink-close-readd",
+            "pr",
+            &link.url,
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(0, false),
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+                .await,
+            None
+        );
+
+        // Unlinked, then CLOSED while absent, and only then re-added.
+        crate::link_status::forget("unlink-close-readd", "pr", &link.url);
+        fake.set(
+            "repos/unlink-probe/widget/pulls/7",
+            "pr-closed",
+            pr_body("CLOSED", false, "abc123"),
+        );
+        seed_baseline_for_test(
+            "unlink-close-readd",
+            "pr",
+            &link.url,
+            status_for_test(CLOSED, Some("closed"), Vec::new(), None),
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+                .await,
+            None,
+            "a close that happened while the link was unlinked is not news"
+        );
+    }
+
+    /// Item 3: a terminal URL that is unlinked and re-added is watched again —
+    /// the terminal marker belongs to the lifetime that ended.
+    #[tokio::test]
+    async fn an_unlinked_terminal_link_that_is_readded_is_watched_again() {
+        use crate::link_status::{MERGED, OPEN, seed_baseline_for_test, status_for_test};
+
+        let fake = FakeGh::default();
+        seed_pr(&fake, "readd-probe/widget", 9, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("terminal-readd");
+        let link = link_in("readd-probe/widget", true, 9);
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+
+        // Added already MERGED: a terminal add is dropped, never polled.
+        fake.set(
+            "repos/readd-probe/widget/pulls/9",
+            "pr-merged",
+            pr_body("CLOSED", true, "abc123"),
+        );
+        seed_baseline_for_test(
+            "terminal-readd",
+            "pr",
+            &link.url,
+            status_for_test(MERGED, Some("merged"), Vec::new(), None),
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+                .await,
+            None
+        );
+        assert_eq!(watcher.done.len(), 1, "the terminal object is remembered");
+
+        // The human unlinks it and re-adds it after a reopen. This is a NEW
+        // link: it must be watched again.
+        crate::link_status::forget("terminal-readd", "pr", &link.url);
+        fake.set(
+            "repos/readd-probe/widget/pulls/9",
+            "pr-open",
+            pr_body("OPEN", false, "abc123"),
+        );
+        seed_baseline_for_test(
+            "terminal-readd",
+            "pr",
+            &link.url,
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(0, false),
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+                .await,
+            None,
+            "the re-add is a silent baseline"
+        );
+        fake.set(
+            "repos/readd-probe/widget/commits/abc123/check-runs",
+            "checks-v2",
+            checks(&[("build", "FAILURE"), ("test", "SUCCESS")]),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(3))
+            .await
+            .expect("a re-added link is watched again");
+        assert!(
+            message.contains("PR readd-probe/widget#9 检查失败：build（1 项）"),
+            "{message}"
+        );
+    }
+
+    /// Item 12: an unlink is one session's row. Two sessions watch ONE pull
+    /// request and one of them unlinks it; the other's watch must keep
+    /// comparing against its own baseline. A process-wide lifetime would
+    /// rebuild it silently on the next sync and swallow a failure nobody in
+    /// that session unlinked.
+    #[tokio::test]
+    async fn an_unlink_in_one_session_does_not_rebaseline_the_other() {
+        use crate::link_status::{READY, seed_baseline_for_test, status_for_test};
+
+        let fake = FakeGh::default();
+        seed_pr(&fake, "scope-probe/widget", 11, "abc123");
+        let fetch = fake.fetch();
+        let link = link_in("scope-probe/widget", true, 11);
+        let mut unlinked = Watcher::for_session("scope-a");
+        let mut kept = Watcher::for_session("scope-b");
+        for watcher in [&mut unlinked, &mut kept] {
+            assert_eq!(
+                watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+                None,
+                "a restart with no links is silent"
+            );
+        }
+        // Both sessions added it while live, each with its own (green)
+        // add-time observation.
+        for session in ["scope-a", "scope-b"] {
+            seed_baseline_for_test(
+                session,
+                "pr",
+                &link.url,
+                status_for_test(READY, None, Vec::new(), None).with_unresolved_page(0, false),
+            );
+        }
+        for watcher in [&mut unlinked, &mut kept] {
+            assert_eq!(
+                watcher
+                    .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+                    .await,
+                None,
+                "the add itself is never news"
+            );
+        }
+
+        // Session A unlinks the PR, so its next poll sees no links at all.
+        crate::link_status::forget("scope-a", "pr", &link.url);
+        assert_eq!(
+            unlinked.poll(&[], &*fetch, Instant::now(), at(2)).await,
+            None
+        );
+
+        // B never unlinked it: its baseline still describes a live link, so
+        // the failure is reported to B.
+        fake.set(
+            "repos/scope-probe/widget/commits/abc123/check-runs",
+            "checks-v2",
+            checks(&[("build", "FAILURE")]),
+        );
+        let message = kept
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(3))
+            .await
+            .expect("B's link was never unlinked, so its baseline is still its own");
+        assert!(
+            message.contains("PR scope-probe/widget#11 检查失败：build（1 项）"),
+            "{message}"
+        );
+    }
+
+    /// Item 4: an approving review with an EMPTY body changes nothing the REST
+    /// pull document carries, so the notice can only come from GitHub's own
+    /// aggregate decision — read through GraphQL, the interface that exposes
+    /// it. Counting individual reviews is not an option.
+    #[tokio::test]
+    async fn an_approving_review_with_no_body_is_one_notice() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        // Alice approves with no text. `pulls/27` keeps its ETag, the review
+        // list gains an entry with an empty body — and only the aggregate
+        // decision actually moves.
+        fake.set(
+            "repos/acme/widget/pulls/27/reviews",
+            "reviews-v2",
+            reviews(&[(1, "alice", "APPROVED", "2023-11-14T22:13:21Z", "")]),
+        );
+        fake.decision(Some("APPROVED"));
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+            .await
+            .expect("a bodyless approval is one notice");
+        assert!(message.contains("PR acme/widget#27 已批准"), "{message}");
+        assert!(
+            !message.contains("收到新评论"),
+            "an empty review has no excerpt: {message}"
+        );
+        assert!(
+            fake.requests()
+                .iter()
+                .any(|request| request.query.is_some()),
+            "the decision was read through GraphQL, not from the REST document"
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+                .await,
+            None,
+            "the approval is not repeated"
+        );
+    }
+
+    /// Item 4's fixture honesty: GitHub's REST pull document carries NO
+    /// `reviewDecision`. A stray field there is not the decision, and a test
+    /// that only passes because a fixture invents one is worth less than no
+    /// test at all.
+    #[tokio::test]
+    async fn a_review_decision_on_the_rest_document_is_not_the_decision() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        let mut invented = pr_body("OPEN", false, "abc123");
+        invented["reviewDecision"] = json!("APPROVED");
+        fake.set("repos/acme/widget/pulls/27", "pr-v2", invented);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+                .await,
+            None,
+            "a field REST does not publish cannot become a notice"
+        );
+    }
+
+    /// Item 5: an item with an unusable timestamp must fail the staged read.
+    /// Dropping it and committing the later cursor buries it behind the
+    /// watermark forever.
+    #[tokio::test]
+    async fn an_unparseable_timestamp_fails_the_read_instead_of_losing_the_later_one() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        fake.set(
+            "repos/acme/widget/issues/27/comments",
+            "comments-v2",
+            comments(&[
+                (1, "alice", "not-a-timestamp", "坏掉的那条"),
+                (2, "bob", "2023-11-14T22:13:26Z", "后到的那条"),
+            ]),
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+                .await,
+            None,
+            "a page the watcher cannot read is not an observation"
+        );
+
+        // The same two comments, both well formed: nothing was lost behind a
+        // cursor the failed poll never committed.
+        fake.set(
+            "repos/acme/widget/issues/27/comments",
+            "comments-v3",
+            comments(&[
+                (1, "alice", "2023-11-14T22:13:25Z", "坏掉的那条"),
+                (2, "bob", "2023-11-14T22:13:26Z", "后到的那条"),
+            ]),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+            .await
+            .expect("the retry delivers both comments");
+        assert!(message.contains("坏掉的那条"), "{message}");
+        assert!(message.contains("后到的那条"), "{message}");
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(3))
+                .await,
+            None,
+            "neither comment is reported twice"
+        );
+    }
+
+    /// Item 5: an id the watcher cannot read used to become `0`, which
+    /// bypasses dedupe and is announced on every poll.
+    #[tokio::test]
+    async fn a_comment_without_an_id_is_not_announced_again_and_again() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        fake.set(
+            "repos/acme/widget/issues/27/comments",
+            "comments-v2",
+            json!([{"user": {"login": "alice"}, "created_at": "2023-11-14T22:13:25Z", "body": "没有 id"}]),
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+                .await,
+            None,
+            "an item with no id cannot be deduped, so it is not activity"
+        );
+
+        fake.set(
+            "repos/acme/widget/issues/27/comments",
+            "comments-v3",
+            comments(&[(1, "alice", "2023-11-14T22:13:25Z", "没有 id 的评论")]),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+            .await
+            .expect("the readable version of the comment is one notice");
+        assert_eq!(message.matches("没有 id 的评论").count(), 1, "{message}");
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(3))
+                .await,
+            None,
+            "the comment is reported once, not on every poll"
+        );
+    }
+
+    /// Item 5: a check record whose payload cannot be read is not "not
+    /// failing". Reading it as such drops a failure and then re-announces it
+    /// when the payload comes back.
+    #[tokio::test]
+    async fn a_check_payload_that_cannot_be_read_is_not_a_cleared_failure() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        fake.set(
+            "repos/acme/widget/commits/abc123/check-runs",
+            "checks-red",
+            checks(&[("build", "FAILURE"), ("test", "SUCCESS")]),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+            .await
+            .expect("the failing check is one notice");
+        assert!(
+            message.contains("PR acme/widget#27 检查失败：build（1 项）"),
+            "{message}"
+        );
+
+        // The same check rendered as an object: unreadable, not "gone".
+        fake.set(
+            "repos/acme/widget/commits/abc123/check-runs",
+            "checks-broken",
+            json!({"check_runs": [
+                {"name": "build", "status": "COMPLETED", "conclusion": {}},
+                {"name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}
+            ]}),
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+                .await,
+            None,
+            "an unreadable check record is not a cleared failure"
+        );
+
+        // The payload is back and unchanged: the failure is NOT re-announced.
+        fake.set(
+            "repos/acme/widget/commits/abc123/check-runs",
+            "checks-red-again",
+            checks(&[("build", "FAILURE"), ("test", "SUCCESS")]),
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(3))
+                .await,
+            None,
+            "a still-failing check is never re-announced"
+        );
+    }
+
+    /// Item 6: the baseline is taken at a fractional local instant, but GitHub
+    /// stamps whole seconds. Membership must be decided by ID against a
+    /// whole-second boundary: a comment from BEFORE the add in that second is
+    /// history, and a NEW one in that same second is news.
+    #[tokio::test]
+    async fn a_comment_in_the_add_second_fires_once_it_is_new() {
+        use crate::link_status::{OPEN, seed_baseline_at_for_test, status_for_test};
+
+        let fake = FakeGh::default();
+        seed_pr(&fake, "same-second/widget", 3, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("same-second");
+        let link = link_in("same-second/widget", true, 3);
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+
+        // The add happened at 22:13:20.800 — inside the second GitHub reports
+        // as `2023-11-14T22:13:20Z`.
+        seed_baseline_at_for_test(
+            "same-second",
+            "pr",
+            &link.url,
+            at_sub(0, 800_000_000),
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(0, false),
+        );
+        // A comment that was already there when the link was added.
+        fake.set(
+            "repos/same-second/widget/issues/3/comments",
+            "comments-boundary",
+            comments(&[(1, "alice", "2023-11-14T22:13:20Z", "加之前就有的评论")]),
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+                .await,
+            None,
+            "a comment from before the add is history"
+        );
+
+        // A NEW comment, in the SAME second (GitHub still says 22:13:20Z).
+        fake.set(
+            "repos/same-second/widget/issues/3/comments",
+            "comments-same-second",
+            comments(&[
+                (1, "alice", "2023-11-14T22:13:20Z", "加之前就有的评论"),
+                (2, "bob", "2023-11-14T22:13:20Z", "加之后马上来的评论"),
+            ]),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+            .await
+            .expect("a same-second comment after the add is news");
+        assert!(
+            message.contains("bob · \"加之后马上来的评论\""),
+            "{message}"
+        );
+        assert!(
+            !message.contains("加之前就有的评论"),
+            "the pre-add comment never fires: {message}"
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(3))
+                .await,
+            None,
+            "the same-second comment is reported once"
+        );
+    }
+
+    /// Item B (first-observation ordering): an add reserves its baseline slot
+    /// BEFORE its row exists, so a watcher that scans while the add is still
+    /// in flight finds the reservation. It waits for that observation — and
+    /// only during this link's own turn — so a close that lands before the
+    /// watcher's own read is reported exactly once, and the add itself is not.
+    #[tokio::test]
+    async fn a_close_during_an_add_is_reported_once_and_the_add_itself_never_is() {
+        use crate::link_status::{OPEN, prewarm_for_test, status_for_test};
+
+        let fake = FakeGh::default();
+        seed_pr(&fake, "close-probe/widget", 41, "abc123");
+        let fetch = fake.fetch();
+        // A session of its own: the pending baseline slot is per session.
+        let mut watcher = Watcher::for_session("close-probe");
+        let link = link_in("close-probe/widget", true, 41);
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None,
+            "the watcher is already running: an add is not a restart"
+        );
+
+        // The add's observation is still in flight and it observed the PR
+        // OPEN — exactly what the row looked like when it was inserted.
+        let prewarm = prewarm_for_test("close-probe", "pr", &link.url, || async {
+            status_for_test(OPEN, None, Vec::new(), None)
+        })
+        .expect("a pending add");
+        // The PR is CLOSED before the watcher takes its own read.
+        fake.set(
+            "repos/close-probe/widget/pulls/41",
+            "pr-closed",
+            pr_body("CLOSED", false, "abc123"),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+            .await
+            .expect("the add is the baseline; the close after it is news");
+        assert!(
+            message.contains("PR close-probe/widget#41 已关闭"),
+            "{message}"
+        );
+        assert_eq!(
+            message.matches("已关闭").count(),
+            1,
+            "exactly one line for the one close: {message}"
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+                .await,
+            None,
+            "the close is reported once, never again"
+        );
+        prewarm.await.unwrap();
+    }
+
+    /// Item C: a `403`/`429` on the GraphQL decision read IS GitHub's rate
+    /// limit. It honours `X-RateLimit-Reset` instead of becoming a failure the
+    /// watcher retries on the normal cadence.
+    #[tokio::test]
+    async fn a_graphql_rate_limit_honours_its_reset() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let started = Instant::now();
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, started, at(0))
+                .await,
+            None
+        );
+
+        // The decision read is rate limited, and the reset is an hour out.
+        *fake.limited.lock().unwrap() = Some(("graphql".into(), Some(1_700_003_600)));
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, started, at(1))
+                .await,
+            None
+        );
+        assert_eq!(
+            fake.requests().last().map(|request| request.path.as_str()),
+            Some("graphql"),
+            "the GraphQL read is the one that was rejected"
+        );
+        assert!(
+            watcher.next_wait(POLL_INTERVAL, started + Duration::from_secs(60)) > POLL_INTERVAL,
+            "the reset instant extends the sleep past the normal cadence"
+        );
+
+        // Inside that window nothing is attempted at all.
+        *fake.limited.lock().unwrap() = None;
+        let before = fake.requests().len();
+        assert_eq!(
+            watcher
+                .poll(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    started + Duration::from_secs(60),
+                    at(60),
+                )
+                .await,
+            None
+        );
+        assert_eq!(
+            fake.requests().len(),
+            before,
+            "a rate-limited GraphQL read pauses the watcher instead of retrying"
+        );
+    }
+
+    /// Item D: a `reviewDecision` this code cannot read is a FAILED read, not
+    /// "no decision". Committing `None` for it would turn the very next valid
+    /// `APPROVED` into a second approval of a PR that was approved all along.
+    #[tokio::test]
+    async fn an_unreadable_decision_is_not_a_second_approval() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        // A token GitHub does not publish in that enum.
+        fake.decision(Some("BOGUS"));
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        // The same PR, already approved: the first READABLE observation is the
+        // baseline, so nothing is announced.
+        fake.decision(Some("APPROVED"));
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+                .await,
+            None,
+            "an unreadable decision left no baseline for a real one to beat"
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+                .await,
+            None,
+            "the steady state stays silent: no second approval"
+        );
+
+        // `REVIEW_REQUIRED` is GitHub's own "no decision", and the transition
+        // after it is still news.
+        fake.decision(Some("REVIEW_REQUIRED"));
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(3))
+                .await,
+            None
+        );
+        fake.decision(Some("CHANGES_REQUESTED"));
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(4))
+            .await
+            .expect("a real decision after the baseline is news");
+        assert!(message.contains("PR acme/widget#27 要求修改"), "{message}");
+    }
+
+    /// Item E: a fresh add's observation must not hold the poll hostage. The
+    /// links that are already watched are polled FIRST; only the add whose
+    /// baseline is pending waits, and only for what is left of its own
+    /// deadline.
+    #[tokio::test]
+    async fn a_stalled_add_does_not_delay_an_already_watched_link() {
+        use crate::link_status::{OPEN, prewarm_for_test, status_for_test};
+
+        let fake = FakeGh::default();
+        seed_pr(&fake, "poll-first/widget", 51, "abc123");
+        seed_pr(&fake, "poll-first-fresh/widget", 52, "abc123");
+        let watched = link_in("poll-first/widget", true, 51);
+        let fresh = link_in("poll-first-fresh/widget", true, 52);
+        let mut watcher = Watcher::for_session("poll-first");
+        assert_eq!(
+            watcher
+                .poll(
+                    std::slice::from_ref(&watched),
+                    &*fake.fetch(),
+                    Instant::now(),
+                    at(0)
+                )
+                .await,
+            None,
+            "the watched link is baselined first"
+        );
+
+        // A failure lands on the link that is ALREADY watched.
+        fake.set(
+            "repos/poll-first/widget/commits/abc123/check-runs",
+            "checks-v2",
+            checks(&[("build", "FAILURE")]),
+        );
+        // The fresh add's observation is still in flight.
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let open = gate.clone();
+        let prewarm = prewarm_for_test("poll-first", "pr", &fresh.url, move || async move {
+            open.notified().await;
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(0, false)
+        })
+        .expect("a pending add");
+
+        // The baseline poll above already asked for this link's checks: only
+        // a request logged AFTER this point proves the new poll ran.
+        fake.requests.lock().unwrap().clear();
+        let task_fake = fake.clone();
+        let polling = tokio::spawn(async move {
+            let fetch = task_fake.fetch();
+            let links = vec![watched, fresh];
+            watcher.poll(&links, &*fetch, Instant::now(), at(1)).await
+        });
+
+        // The already-watched link is read WHILE the add still hangs: this is
+        // the head-of-line blocking the pending baseline used to cause.
+        let read = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if fake.requests().iter().any(|request| {
+                    request
+                        .path
+                        .starts_with("repos/poll-first/widget/commits/abc123/check-runs")
+                }) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(
+            read.expect("the watched link is polled without waiting for the add"),
+            "the watched link's reads happen before the add's baseline arrives"
+        );
+
+        gate.notify_one();
+        let message = polling
+            .await
+            .unwrap()
+            .expect("the failure on the watched link is one notice");
+        assert!(
+            message.contains("PR poll-first/widget#51 检查失败：build（1 项）"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("#52"),
+            "the fresh add is a silent baseline: {message}"
+        );
+        prewarm.await.unwrap();
+    }
+
+    /// Item F: a removal token is a LIFETIME, not a tombstone. A run of
+    /// add/remove cycles must not grow the process-local bookkeeping.
+    #[tokio::test]
+    async fn add_and_remove_cycles_leave_no_bookkeeping_behind() {
+        use crate::link_status::{MERGED, OPEN, seed_baseline_for_test, status_for_test};
+
+        let fake = FakeGh::default();
+        seed_pr(&fake, "cycle-probe/widget", 61, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("cycle-probe");
+        let link = link_in("cycle-probe/widget", true, 61);
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+        for tick in 1..=20i64 {
+            // Every fifth add is already terminal: a terminal add is dropped
+            // into the `done` marker instead of a watch, and that marker must
+            // be released with the link too.
+            let merged = tick % 5 == 0;
+            seed_baseline_for_test(
+                "cycle-probe",
+                "pr",
+                &link.url,
+                if merged {
+                    status_for_test(MERGED, Some("merged"), Vec::new(), None)
+                } else {
+                    status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(0, false)
+                },
+            );
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        Instant::now(),
+                        at(tick * 2)
+                    )
+                    .await,
+                None
+            );
+            assert_eq!(watcher.links.len(), usize::from(!merged));
+            assert_eq!(watcher.done.len(), usize::from(merged));
+            crate::link_status::forget("cycle-probe", "pr", &link.url);
+            assert_eq!(
+                watcher
+                    .poll(&[], &*fetch, Instant::now(), at(tick * 2 + 1))
+                    .await,
+                None
+            );
+            assert!(watcher.links.is_empty(), "an unlinked link is not kept");
+            assert!(watcher.done.is_empty(), "no terminal marker survives it");
+            assert_eq!(
+                crate::link_status::bookkeeping_for_test("cycle-probe"),
+                (0, 0),
+                "cycle {tick} left a pending add or a removal token behind"
+            );
+        }
+    }
+
+    /// Item 9: a list that exactly fills the cap cannot be told apart from a
+    /// list with one more item behind it, so "at the cap" commits nothing and
+    /// fires nothing.
+    #[tokio::test]
+    async fn a_list_that_exactly_fills_the_cap_commits_nothing() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        // Exactly MAX_PAGES pages of exactly 100 checks: MAX_ITEMS items, no
+        // `rel="next"` after the last one, and the failing run on that page.
+        let list = "repos/acme/widget/commits/abc123/check-runs?per_page=100";
+        for page in 1..=MAX_PAGES {
+            let path = if page == 1 {
+                list.to_owned()
+            } else {
+                format!("{list}&page={page}")
+            };
+            let mut names: Vec<String> = (0..99).map(|i| format!("green-{page}-{i}")).collect();
+            let mut conclusions: Vec<&str> = vec!["SUCCESS"; 99];
+            if page == MAX_PAGES {
+                names.push("build".to_owned());
+                conclusions.push("FAILURE");
+            } else {
+                names.push(format!("green-{page}-last"));
+                conclusions.push("SUCCESS");
+            }
+            let items: Vec<(&str, &str)> =
+                names.iter().map(String::as_str).zip(conclusions).collect();
+            fake.set(&path, &format!("checks-{page}"), checks(&items));
+            if page < MAX_PAGES {
+                fake.link(&path, &format!("{list}&page={}", page + 1));
+            }
+        }
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+                .await,
+            None,
+            "a list at the cap is never reported as the whole one"
+        );
+
+        // A list that fits: the failure is news now, which proves the at-cap
+        // read committed no state at all.
+        fake.links.lock().unwrap().clear();
+        fake.set(list, "checks-fits", checks(&[("build", "FAILURE")]));
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(2))
+            .await
+            .expect("the retry after an at-cap read still reports the failure");
+        assert!(
+            message.contains("PR acme/widget#27 检查失败：build（1 项）"),
+            "{message}"
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(3))
+                .await,
+            None,
+            "the failure is not reported twice"
+        );
+    }
+
+    /// A `rel="next"` that points at ITSELF: this list can never be walked to
+    /// its end, so every poll hits [`MAX_PAGES`] and no observation can ever
+    /// be whole — the permanent version of an incomplete read.
+    fn never_ends(fake: &FakeGh, base: &str) {
+        fake.link(base, base);
+    }
+
+    /// The defect: a list that can never be read completely used to make every
+    /// poll "incomplete" — nothing committed, nothing fired, forever. The link
+    /// looked healthy and was permanently blind. Three consecutive
+    /// deterministic incompleteness observations now emit exactly ONE notice
+    /// that names the link, the REAL reason and the stop, and the link is never
+    /// asked of `gh` again.
+    #[tokio::test]
+    async fn a_link_that_can_never_be_read_whole_stops_with_one_notice() {
+        let fake = FakeGh::default();
+        seed_pr(&fake, "acme/capped", 7, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("capped");
+        let link = link_in("acme/capped", true, 7);
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None,
+            "the baseline is silent"
+        );
+
+        // Every page of the reviews list advertises ITSELF as the next one.
+        let list = "repos/acme/capped/pulls/7/reviews?per_page=100";
+        fake.set(list, "reviews-v2", reviews(&[]));
+        never_ends(&fake, list);
+
+        // Two incomplete reads are still silent re-reads, not news.
+        for tick in 1..=2 {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        Instant::now(),
+                        at(tick)
+                    )
+                    .await,
+                None,
+                "incomplete read {tick} commits and fires nothing"
+            );
+        }
+        assert!(
+            crate::ref_watch::unreadable(&link.url).is_none(),
+            "two incomplete reads are not a stop yet"
+        );
+
+        // The THIRD is exactly one notice: header, link, reason, and stop.
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(3))
+            .await
+            .expect("three consecutive incomplete reads are one notice");
+        assert!(message.starts_with(HEADER), "{message}");
+        assert_eq!(message.matches(HEADER).count(), 1, "{message}");
+        assert!(
+            message.starts_with(&format!(
+                "{HEADER} 无法完整读取 PR acme/capped#7（列表超过可读取上限），已停止监视该链接。"
+            )),
+            "{message}"
+        );
+        assert!(message.contains("已停止监视该链接"), "{message}");
+        assert!(message.ends_with(DISCLAIMER), "{message}");
+
+        // And the link is NEVER polled again: not one more `gh` request.
+        let after_notice = fake.requests().len();
+        for tick in 4..=8 {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        Instant::now(),
+                        at(tick)
+                    )
+                    .await,
+                None,
+                "a stopped link never fires again"
+            );
+        }
+        assert_eq!(
+            fake.requests().len(),
+            after_notice,
+            "a stopped link is never asked of `gh` again this process"
+        );
+
+        // The chip has to say WHY. `unknown` alone would look merely
+        // unobserved, which is the silent capability loss this fixes.
+        assert_eq!(
+            crate::ref_watch::unreadable(&link.url),
+            Some("无法完整读取：列表超过可读取上限（已停止监视）")
+        );
+        let status = crate::link_status::status(
+            crate::link_status::cache(),
+            &link,
+            std::time::Instant::now(),
+        )
+        .await;
+        assert_eq!(status.state, crate::link_status::UNKNOWN);
+        assert_eq!(
+            status.detail,
+            "无法完整读取：列表超过可读取上限（已停止监视）"
+        );
+        assert_ne!(status.detail, "UNKNOWN", "not the merely-unobserved word");
+    }
+
+    /// A successful observation of ANY kind resets the count: a one-off cap hit
+    /// followed by a good read must never fire.
+    #[tokio::test]
+    async fn a_good_read_resets_the_incomplete_count() {
+        let fake = FakeGh::default();
+        seed_pr(&fake, "acme/reset", 5, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("reset");
+        let link = link_in("acme/reset", true, 5);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        let list = "repos/acme/reset/pulls/5/reviews?per_page=100";
+        fake.set(list, "reviews-v2", reviews(&[]));
+        never_ends(&fake, list);
+        for tick in 1..=2 {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        Instant::now(),
+                        at(tick)
+                    )
+                    .await,
+                None
+            );
+        }
+
+        // The list is walkable again: a good read of any kind resets the count.
+        fake.links.lock().unwrap().clear();
+        fake.set(list, "reviews-v3", reviews(&[]));
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(3))
+                .await,
+            None,
+            "a good read is silent"
+        );
+        assert_eq!(watcher.links[0].incomplete, 0, "the count started over");
+
+        // Two MORE incomplete reads must stay below the threshold: had the
+        // count survived the good read, the second one would be the third.
+        never_ends(&fake, list);
+        for tick in 4..=5 {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        Instant::now(),
+                        at(tick)
+                    )
+                    .await,
+                None,
+                "poll {tick} is below the threshold"
+            );
+        }
+        assert!(
+            crate::ref_watch::unreadable(&link.url).is_none(),
+            "no stop, and no notice, after a good read"
+        );
+    }
+
+    /// A `5xx` (and by the same rule a timeout or a `429`) is NOT
+    /// deterministic incompleteness: it must never count toward the stop, so a
+    /// link that fails three times and then answers is still watched.
+    #[tokio::test]
+    async fn failed_reads_never_count_toward_the_stop() {
+        let fake = FakeGh::default();
+        seed_pr(&fake, "acme/flaky", 9, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("flaky");
+        let link = link_in("acme/flaky", true, 9);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        *fake.broken.lock().unwrap() = Some("repos/acme/flaky/pulls/9".into());
+        let before = fake.requests().len();
+        for tick in 1..=3 {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        Instant::now(),
+                        at(tick)
+                    )
+                    .await,
+                None,
+                "a 5xx is not a notice"
+            );
+        }
+        assert!(
+            fake.requests().len() > before,
+            "the link was really retried"
+        );
+        assert_eq!(watcher.links[0].incomplete, 0, "failures are not counted");
+        assert!(
+            crate::ref_watch::unreadable(&link.url).is_none(),
+            "a failing link is still watched"
+        );
+
+        // Still polled: the next read answers, and its transition is news.
+        *fake.broken.lock().unwrap() = None;
+        fake.set(
+            "repos/acme/flaky/commits/abc123/check-runs",
+            "checks-red",
+            checks(&[("build", "FAILURE"), ("test", "SUCCESS")]),
+        );
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(4))
+            .await
+            .expect("three 5xx do not stop a watched link");
+        assert!(
+            message.contains("PR acme/flaky#9 检查失败：build（1 项）"),
+            "{message}"
+        );
+    }
+
+    /// A record that cannot be PARSED is deterministic too: it reaches the same
+    /// single notice, stating the malformed reason instead of the cap.
+    #[tokio::test]
+    async fn a_malformed_record_stops_with_the_same_single_notice() {
+        let fake = FakeGh::default();
+        seed_pr(&fake, "acme/malformed", 3, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("malformed");
+        let link = link_in("acme/malformed", true, 3);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        // A review whose id is not a number: the page can never be read, and
+        // the payload is the same on every poll.
+        fake.set(
+            "repos/acme/malformed/pulls/3/reviews",
+            "reviews-bad",
+            json!([{
+                "id": "not-a-number",
+                "user": {"login": "alice"},
+                "state": "APPROVED",
+                "submitted_at": "2023-11-14T22:13:21Z",
+                "body": "",
+            }]),
+        );
+        for tick in 1..=2 {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        Instant::now(),
+                        at(tick)
+                    )
+                    .await,
+                None
+            );
+        }
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(3))
+            .await
+            .expect("a permanently malformed payload is one notice");
+        assert!(
+            message.contains(
+                "无法完整读取 PR acme/malformed#3（返回的记录无法解析），已停止监视该链接。"
+            ),
+            "{message}"
+        );
+        assert!(message.ends_with(DISCLAIMER), "{message}");
+
+        let after_notice = fake.requests().len();
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(4))
+                .await,
+            None
+        );
+        assert_eq!(fake.requests().len(), after_notice, "stopped for good");
+    }
+
+    /// A manual refresh is the ONE retry a stopped link gets: it clears the
+    /// stop and the chip's reason, re-reads the link once, and a still
+    /// incomplete answer puts it back into the stopped state with the count at
+    /// one — never a second notice.
+    #[tokio::test]
+    async fn a_manual_refresh_retries_a_stopped_link_exactly_once() {
+        let fake = FakeGh::default();
+        seed_pr(&fake, "acme/retry", 11, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("retry");
+        let link = link_in("acme/retry", true, 11);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        let list = "repos/acme/retry/pulls/11/reviews?per_page=100";
+        fake.set(list, "reviews-v2", reviews(&[]));
+        never_ends(&fake, list);
+        for tick in 1..=3 {
+            let _ = watcher
+                .poll(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    Instant::now(),
+                    at(tick),
+                )
+                .await;
+        }
+        assert!(
+            crate::ref_watch::unreadable(&link.url).is_some(),
+            "the link is stopped"
+        );
+        let stopped_at = fake.requests().len();
+
+        // The per-link retry. `link_status::refresh` leaves exactly this
+        // request for the watching session.
+        crate::ref_watch::resume(link.key());
+        assert_eq!(
+            crate::ref_watch::unreadable(&link.url),
+            None,
+            "the retry clears the chip's reason"
+        );
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(4))
+                .await,
+            None,
+            "the retry is one more read, not a notice"
+        );
+        assert!(
+            fake.requests().len() > stopped_at,
+            "the retry really re-read the link"
+        );
+        assert_eq!(
+            watcher.links[0].incomplete, 1,
+            "still incomplete: the count resumes at one, it does not fire"
+        );
+        assert!(
+            crate::ref_watch::unreadable(&link.url).is_some(),
+            "still incomplete: the link is stopped again"
+        );
+
+        // Stopped again means no further requests, and no second notice.
+        let after_retry = fake.requests().len();
+        for tick in 5..=7 {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        Instant::now(),
+                        at(tick)
+                    )
+                    .await,
+                None
+            );
+        }
+        assert_eq!(
+            fake.requests().len(),
+            after_retry,
+            "a retry that failed does not restart normal polling"
+        );
+
+        // A second retry is allowed and is equally silent: the count is never
+        // allowed to accumulate into a notice the user did not ask for.
+        crate::ref_watch::resume(link.key());
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(8))
+                .await,
+            None,
+            "a second retry never fires a second notice"
+        );
+    }
+}

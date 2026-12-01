@@ -6,6 +6,33 @@ does not yet follow semantic versioning strictly.
 
 ## [Unreleased]
 
+### Changed
+
+- **A link's dot has two axes: what it IS, and what stands in the way** — the
+  `needs` state token is gone. `state` now only answers the lifecycle question
+  (`open`, `draft`, `ready`, `approved`, `merged`, `closed`, `unknown`), and a
+  separate `blocked` flag answers whether a merge conflict (`DIRTY`), a failing
+  check, or a `CHANGES_REQUESTED` review is in the way. The two are reported
+  together, so a combination is shown instead of one token outranking the
+  other: a draft with conflicts stays a grey draft dot and gains an orange
+  ring, an `open` PR whose review asks for changes keeps the hollow blue dot
+  and gains the same ring. The state line leads with its own word now
+  (`草稿 · 合并冲突 · …`, `进行中 · 检查失败 · …`)
+  instead of a bare reason list, and the tooltips say the same thing. A
+  **terminal** link (merged/closed) carries the flag in the data but paints no
+  ring and lists no reason (not the UI words, and not the GitHub tokens that
+  would restate them — no `merge dirty`, no `✗` rollup): nobody has to act on a
+  closed PR. `GET /api/sessions` rows gained the same `blocked` field plus the
+  `blockers` words behind it (both absent when there is nothing in the way,
+  like every other optional field), so the sidebar row and the chip cannot
+  disagree — and the row's tooltip explains its own ring with its own
+  observation instead of borrowing a reason from another one. A link whose
+  watch stopped clears the ring and the reasons on BOTH surfaces, because
+  nobody is refreshing that observation any more. A PR closed while still a
+  draft now reads `closed` rather than `draft`: a terminal state wins over the
+  `isDraft` flag. The `link_ref`/`list_refs` tools report `status` plus a
+  `blocked` word list.
+
 ### Added
 
 - **An external ACP agent can BE a delegated session** — `delegate` gained a
@@ -48,9 +75,7 @@ does not yet follow semantic versioning strictly.
   draft now reads `closed` rather than `draft`: a terminal state wins over the
   `isDraft` flag. The `link_ref`/`list_refs` tools report `status` plus a
   `blocked` word list.
-
-### Added
-
+ 
 - **One advisory score for stalls, not eight notices** — the repeat/roll/poll
   detectors now feed a single per-turn score (A/B add 2, the rest add 1); the
   score decays by one whenever a tool result changes, and one advice notice goes
