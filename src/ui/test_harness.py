@@ -1028,7 +1028,7 @@ async function main(){
         !!refsLine && !String(refsLine.textContent).includes("example.org")
         && refItems.length === 4);
       focusedChk("the tooltip carries the full number and the existing state wording",
-        !!refItems[0] && refItems[0].title === "#21 READY · 未解决评论 3"
+        !!refItems[0] && refItems[0].title === "#21 可合 · 未解决评论 3"
         && !!refsLine && String(refsLine.title).includes("#20")
         && refItems[1].title === "#20",
         "item0=" + JSON.stringify(refItems[0] && refItems[0].title)
@@ -1039,8 +1039,8 @@ async function main(){
         !!refItems[3] && refItems[3].title === "#19",
         "item3=" + JSON.stringify(refItems[3] && refItems[3].title));
       // 同一链接、记忆是另一次观测（ready）而这次是 draft：也不能采用。
-      focusedChk("a memo observed in another state is not used either",
-        !!refItems[2] && refItems[2].title === "#12",
+      focusedChk("a memo observed in another state is not used, but the row still names its own state",
+        !!refItems[2] && refItems[2].title === "#12 草稿",
         "item2=" + JSON.stringify(refItems[2] && refItems[2].title));
       // 共同前缀压缩：第一个写全，之后和紧邻的上一个比，≥2 位才省。
       focusedChk("[10723, 10724] renders ●10723●…4 (single U+2026)",
@@ -1230,11 +1230,26 @@ async function main(){
       focusedChk("the clock seam is optional (gjs has no performance)",
         Number.isFinite(sidebarRefNow()) && sidebarRefNow() > 0,
         "now=" + sidebarRefNow());
-      focusedChk("refreshSidebarRefTitles rewrites the SAME node's tooltip (#48 MERGED)",
-        !!sigTipItem && sigTipItem.isConnected
-        && sigTipTitleA === "#48 READY" && sigTipItem.title === "#48 MERGED",
-        "before=" + JSON.stringify(sigTipTitleA)
-        + " after=" + JSON.stringify(sigTipItem && sigTipItem.title));
+      state.lastList = [sbRow("sid-tip", "同一链接", [sigTipRef])];
+      renderSidebarTree(true);
+      const tipItemNow = (() => {
+        const row = sbRowFor("同一链接");
+        return row ? row.querySelector(".tree-ref") : null;
+      })();
+      const tipTitleNow = tipItemNow ? tipItemNow.title : null;
+      refreshSidebarRefTitles();
+      focusedChk("a memo line no longer rewrites the row's own state word",
+        !!tipItemNow && tipTitleNow === "#48 可合" && tipItemNow.title === "#48 可合",
+        "before=" + JSON.stringify(tipTitleNow)
+        + " after=" + JSON.stringify(tipItemNow && tipItemNow.title));
+      sigTipRef.blockers = ["检查失败"];
+      state.workspaceLists[sbWs.id] = state.lastList;
+      refreshSidebarRefTitles();
+      focusedChk("refreshSidebarRefTitles rewrites the SAME node's tooltip",
+        !!tipItemNow && tipItemNow.isConnected
+        && tipItemNow.title === "#48 可合 · 检查失败",
+        "after blockers=" + JSON.stringify(tipItemNow && tipItemNow.title));
+
       state.lastList = sbLastList;
       renderSidebarTree(true);
       state.lastList = [sbRow("sid-parent", "父会话", [sbRef(21)]),

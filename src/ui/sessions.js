@@ -1737,6 +1737,18 @@ function chatRefUnresolvedText(status) {
 
 /* 状态词（`草稿` / `进行中` / `可合` / `已批准` / `已合并` / `已关闭` / `未知`）：
    状态行的第一段。后端的行永远以状态词开头，原因排在它后面。 */
+/* 状态 token 的中文词，和 Rust 的 `word()` 同一份措辞。侧边栏只拿得到 token，
+   所以它必须能自己说出状态词，不能等 memo。 */
+const CHAT_REF_STATE_WORDS = {
+  open: "进行中",
+  draft: "草稿",
+  ready: "可合",
+  approved: "已批准",
+  merged: "已合并",
+  closed: "已关闭",
+  unknown: "未知",
+};
+
 function chatRefStatusWord(status) {
   const line = String((status && (status.state_line || status.detail)) || "");
   return line.split(" · ")[0].trim();
@@ -4368,7 +4380,9 @@ function sidebarRefTip(wsId, sessionId, ref) {
   if (!number) return "";
   const memo = ref.state ? memoChatRefStatus(wsId, ref.url) : undefined;
   const known = memo && memo.state === ref.state ? memo : undefined;
-  const word = known ? chatRefStatusWord(known) : "";
+  // 状态词来自这一行自己的 `state`，不依赖 memo：否则列表有状态、memo 没命中时
+  // tooltip 会只剩一个编号。
+  const word = CHAT_REF_STATE_WORDS[ref.state] || "";
   let tip = "#" + number + (word ? " " + word : "");
   // 原因只来自**这一行自己的那次观测**：服务端把同一条 last-known 的
   // `blockers` 放在 refs[] 里（和 `state`、`blocked` 同一份），这里只读它。
