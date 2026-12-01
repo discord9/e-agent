@@ -14,7 +14,7 @@ does not yet follow semantic versioning strictly.
   out when it reaches 3. A seventh signal catches a call that returns the same
   result three times anywhere in the last twelve calls, so a loop that interleaves
   other work is no longer invisible. Nothing ends a turn: the only terminal path
-  remains the unchanged-snapshot guard. A ninth signal counts the same call
+  remains the unchanged-snapshot guard. An eighth signal counts the same call
   returning five times anywhere in one turn, so a loop that interleaves dozens
   of other calls is not invisible either. Replay of 3,975 real turns (124,832
   calls): 10 reminders from the original detectors, 50 with the twelve-call

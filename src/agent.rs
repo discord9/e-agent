@@ -62,9 +62,10 @@ pub(crate) const WAIT_TALK_NOTICE: &str = "Your reasoning keeps saying you will 
 /// arguments were changed to.
 pub(crate) const SAME_ERROR_NOTICE: &str = "The same error came back again: a different path or argument does not change the reason, so retrying with another input cannot succeed. Act on the error, or stop and report it.";
 
-/// Detector G: the same call appeared at least three times in the last twelve
-/// calls, with other calls in between. Unlike A, the repeats are not adjacent,
-/// so the text names the window rather than "the identical call before it".
+/// Detectors G and H: the same call returned the same result at least three
+/// times — within the last twelve calls (G) or anywhere in the turn (H). Unlike
+/// A, the repeats need not be adjacent, so the text claims only what both
+/// signals observed and names no window.
 pub(crate) const WINDOW_REPEAT_NOTICE: &str = "This tool call has returned the same result at least three times. Use the result already in context unless you have a reason to expect it to have changed.";
 
 impl poll_score::Notice {
