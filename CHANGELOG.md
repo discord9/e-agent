@@ -16,6 +16,29 @@ does not yet follow semantic versioning strictly.
   other work is no longer invisible. Nothing ends a turn: the only terminal path
   remains the unchanged-snapshot guard. Replay of 3,975 real turns (124,832 calls)
   fires 50 reminders (1.26%); turning the window signal off leaves 10.
+- **Unresolved review comments are watched — and re-stated every 30 minutes** —
+  the PR watcher now reads `reviewThreads` through the GraphQL request it
+  already makes for the review decision (no extra request, no new scheduler,
+  no persisted state). A change in the count — `0 → 3`, `3 → 5`, `3 → 0`, or an
+  unknown count becoming a known one — is one notice
+  (`PR owner/repo#27 有 3 条未解决评论`); while the count stays above zero the
+  link says it again every thirty minutes, each link on its own clock, so
+  nobody has to nag about it by hand. Zero has two wordings: a count that was
+  READ as positive and is zero now is `PR owner/repo#27 未解决评论已清零`, while
+  an unknown count that reads zero is the neutral
+  `PR owner/repo#27 当前无未解决评论` — nobody measured a clearing, so none is
+  claimed. `👁` answers with a display value that differs from the last
+  value this link announced — `当前无未解决评论` included — instead of waiting
+  out that period, and never restates that last announced value, not even after
+  the period has run out; an unreadable read in between therefore cannot make a
+  stated count look new, and pressing the button twice cannot repeat itself. A count past the
+  first page prints as `3+`, and `3+` / `3` are different values, each stated
+  once; a count that cannot be read stays `None` — never `0`, so a failed read
+  cannot report a pull request as clean. A link added while its threads were
+  already open baselines them from the add-time status observation — that same
+  FIRST page, never the chip's total across pages — so the add itself is not
+  reported as `0 → N`. A poll that fails after the count was read emits nothing
+  and consumes nothing: the reminder is only spent when it is actually sent.
 - **"Check now" for session links (`👁`)** — the web UI's link header gains a
   third icon cell right after `↻`: it wakes the session's PR/issue **watcher**
   (`POST /api/sessions/{id}/refs/watch`, through the existing steering command

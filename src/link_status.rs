@@ -6,6 +6,18 @@
 //! trusting whatever it saw before. There is no background polling — the HTTP
 //! layer asks when a frontend opens or explicitly refreshes a session's links.
 //!
+//! Two readers, two rules. The CHIP asks "may I answer from cache?" and only
+//! a [`CACHE_TTL`]-fresh observation may ([`cached`]). The SIDEBAR asks "what
+//! was this link last seen to be?" and gets that last known state plus its
+//! age ([`last_known_state`]) — a colour does not disappear because the
+//! observation got old, it only gets older, and the age is what says so.
+//!
+//! "Not holding an observation" is a weaker claim than "never observed": an
+//! entry is process-local, so it also goes away when [`MAX_KNOWN`] evicts it,
+//! when the process restarts, or when another session removes the same URL
+//! ([`forget`] clears one entry per link, shared by every session). Both
+//! readers answer `None` in exactly those cases.
+//!
 //! Every failure (no `gh`, no network, a rate limit, a non-GitHub URL, an
 //! unparseable answer) maps to `unknown`. Nothing here guesses: an `unknown`
 //! link keeps its row, its label, and its place in the list.
@@ -22,14 +34,23 @@ use serde_json::Value;
 
 /// How long one fetched status is reused: long enough to collapse a session
 /// open plus an explicit refresh into one call, short enough that a stale
-/// chip cannot outlive the human's patience.
+/// chip cannot outlive the human's patience. This is the CHIP window only —
+/// an observation past it is not thrown away, because the sidebar still shows
+/// it as the last known state (see [`last_known_state`]).
 pub(crate) const CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// How many observations the cache keeps. Because entries now outlive
+/// [`CACHE_TTL`], time can no longer bound the map; a capacity does. Past this
+/// the OLDEST observation is evicted, so a long-lived process keeps the links
+/// it has recently seen (and every link of a normal session list) instead of
+/// one entry per link it ever read.
+const MAX_KNOWN: usize = 2048;
 
 /// One `gh` call may not hang a request for longer than this.
 const GH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How many review threads one page of `reviewThreads` asks for.
-const THREAD_PAGE: u32 = 100;
+pub(crate) const THREAD_PAGE: u32 = 100;
 
 /// How many thread pages ONE observation may follow. A pull request with more
 /// than `THREAD_PAGE * MAX_THREAD_PAGES` (500) review threads stops here, and
@@ -114,6 +135,15 @@ pub(crate) struct WatchBaseline {
     pub failing: Vec<String>,
     /// The normalized review decision, if one exists.
     pub review: Option<ReviewDecision>,
+    /// Unresolved review threads on the FIRST page of `reviewThreads`, when it
+    /// was read — the same one page the watcher itself reads, never the total
+    /// across pages (that number would look like a change on the first poll).
+    /// `None` is "not read, or the read failed" — NEVER `Some(0)`, which would
+    /// make a link added with open threads report them as a `0 → 3` change.
+    pub unresolved: Option<u32>,
+    /// GitHub advertised another thread page, so `unresolved` is a FLOOR
+    /// (`3+`) — the exact shape the watcher's own read has.
+    pub unresolved_capped: bool,
 }
 
 /// One link's status: the state token the chip's dot paints, the single
@@ -166,6 +196,27 @@ pub(crate) struct LinkStatus {
     /// an exact count.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unresolved_capped: bool,
+    /// How old this observation was when the answer was built, in seconds.
+    /// Set by the CACHE-ONLY read only (the chip's heartbeat), and taken from
+    /// the same entry and the same age rule the session list gives the
+    /// sidebar row for the same link — the two surfaces cannot quote
+    /// different ages for one observation. `None` means "this answer is not
+    /// about an old observation" (a fresh `gh` read, an `unknown`), never
+    /// "zero seconds ago".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_age_secs: Option<u64>,
+    /// `Some("stopped")` when this link's WATCHER gave up: its reads can never
+    /// be whole, so the `state` beside it may be an old answer nobody is
+    /// refreshing. The stop table is separate memory state (see `ref_watch`),
+    /// not part of the observation, so this is filled in per ANSWER by the
+    /// cache-only read — the mode that would otherwise repaint a stopped link
+    /// as the `ready` it used to be.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watching: Option<&'static str>,
+    /// Why the watch stopped, in words, for `watching == "stopped"`. Never set
+    /// without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Internal only: the same observation in the shape the PR watcher
     /// compares against. Never serialized.
     #[serde(skip)]
@@ -200,6 +251,9 @@ impl LinkStatus {
             failing: Vec::new(),
             unresolved: None,
             unresolved_capped: false,
+            state_age_secs: None,
+            watching: None,
+            reason: None,
             watch: None,
         }
     }
@@ -219,6 +273,9 @@ impl LinkStatus {
             failing: Vec::new(),
             unresolved: None,
             unresolved_capped: false,
+            state_age_secs: None,
+            watching: None,
+            reason: None,
             watch: None,
         }
     }
@@ -243,6 +300,9 @@ impl LinkStatus {
             failing: Vec::new(),
             unresolved: None,
             unresolved_capped: false,
+            state_age_secs: None,
+            watching: None,
+            reason: None,
             watch: None,
         }
     }
@@ -418,6 +478,17 @@ async fn gh_status_with(program: &str, target: &Target) -> LinkStatus {
         let threads = unresolved_threads(program, target).await;
         status.unresolved = threads.unresolved;
         status.unresolved_capped = threads.capped;
+        // The watcher baselines the SAME read — but only the part it will
+        // compare against: the FIRST page, with its own floor flag. The badge's
+        // total is a different number (it sums every page), so a link added
+        // with three open threads would otherwise look like a change on its
+        // first poll.
+        if let Some(watch) = &mut status.watch {
+            (watch.unresolved, watch.unresolved_capped) = match threads.first {
+                Some((unresolved, more)) => (Some(unresolved), more),
+                None => (None, false),
+            };
+        }
         status
     } else {
         // An issue has no review threads: nothing to read, so nothing is
@@ -430,10 +501,16 @@ async fn gh_status_with(program: &str, target: &Target) -> LinkStatus {
 /// read, or the read failed" — the chip paints nothing rather than `0`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Threads {
+    /// Every page the walk reached: what the chip's badge counts.
     unresolved: Option<u32>,
-    /// The read hit [`MAX_THREAD_PAGES`] with another page advertised, so
+    /// The walk hit [`MAX_THREAD_PAGES`] with another page advertised, so
     /// `unresolved` is a floor.
     capped: bool,
+    /// The FIRST page exactly as the watcher reads it — its own unresolved
+    /// count and whether it advertised another page. The watcher compares one
+    /// page, so its baseline must be that page: the total above would look
+    /// like a change on the link's first poll.
+    first: Option<(u32, bool)>,
 }
 
 /// One page of `reviewThreads`: how many threads in it are unresolved, and
@@ -477,10 +554,14 @@ fn thread_page(doc: &Value) -> Option<ThreadPage> {
 /// last page; a walk that stops at the cap reports a FLOOR.
 async fn unresolved_threads(program: &str, target: &Target) -> Threads {
     let mut total = 0u32;
+    let mut first: Option<(u32, bool)> = None;
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_THREAD_PAGES {
         let Some(query) = threads_query(target, cursor.as_deref()) else {
-            return Threads::default();
+            return Threads {
+                first,
+                ..Threads::default()
+            };
         };
         // The exact same `gh api graphql` plumbing (and the same HTTP-status
         // reading) the watcher's aggregate-review read uses: one command line,
@@ -498,21 +579,31 @@ async fn unresolved_threads(program: &str, target: &Target) -> Threads {
         // cache stores the `unknown` answer and the next explicit ask is a TTL
         // away, so a rate-limited repository cannot become a retry storm.
         if reply.status != 200 {
-            return Threads::default();
+            return Threads {
+                first,
+                ..Threads::default()
+            };
         }
         let Some(page) = serde_json::from_slice::<Value>(&reply.body)
             .ok()
             .as_ref()
             .and_then(thread_page)
         else {
-            return Threads::default();
+            return Threads {
+                first,
+                ..Threads::default()
+            };
         };
+        if first.is_none() {
+            first = Some((page.unresolved, page.next.is_some()));
+        }
         total = total.saturating_add(page.unresolved);
         match page.next {
             None => {
                 return Threads {
                     unresolved: Some(total),
                     capped: false,
+                    first,
                 };
             }
             Some(next) => cursor = Some(next),
@@ -522,6 +613,7 @@ async fn unresolved_threads(program: &str, target: &Target) -> Threads {
     Threads {
         unresolved: Some(total),
         capped: true,
+        first,
     }
 }
 
@@ -685,6 +777,10 @@ fn pr_status(json: &Value) -> LinkStatus {
         },
         failing: names,
         review,
+        // The threads are a SECOND, staged read this mapping never sees: the
+        // caller that makes it fills the baseline's half in with the count.
+        unresolved: None,
+        unresolved_capped: false,
     });
     status
 }
@@ -708,6 +804,9 @@ fn issue_status(json: &Value) -> LinkStatus {
         terminal: (state == CLOSED).then_some("closed"),
         failing: Vec::new(),
         review: None,
+        // An issue has no review threads: nothing to read, nothing claimed.
+        unresolved: None,
+        unresolved_capped: false,
     });
     status
 }
@@ -831,7 +930,19 @@ fn short_sha(sha: &str) -> Option<String> {
     (!sha.is_empty()).then(|| sha.chars().take(7).collect())
 }
 
-/// The 60-second in-memory cache. Nothing here reaches the session store.
+/// How old one stored observation is. ONE rule for every reader: a chip and
+/// the sidebar row beside it describe the same cache entry, so they must not
+/// be able to disagree about its age by a second or by a rounding step.
+fn known_age(fetched_at: Instant, now: Instant) -> u64 {
+    now.saturating_duration_since(fetched_at).as_secs()
+}
+
+/// The in-memory cache. Two READINGS, one map: "may I answer from the
+/// 60-second window?" ([`Self::fresh`], the chip opening a session) and "what
+/// was this link last seen to be, and how long ago?" ([`Self::last_known`] for
+/// the sidebar row, [`Self::last_known_full`] for the chip's cache-only
+/// heartbeat — one entry, one age, so the two cannot disagree). Nothing here
+/// reaches the session store.
 #[derive(Default)]
 pub(crate) struct StatusCache {
     entries: Mutex<HashMap<String, (Instant, LinkStatus)>>,
@@ -859,11 +970,63 @@ impl StatusCache {
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        // An expired window can never be served again, so it is dropped here
-        // instead of being kept for the life of the process: the cache stays
-        // bounded by the links read within one TTL.
-        entries.retain(|_, (fetched_at, _)| now.saturating_duration_since(*fetched_at) < CACHE_TTL);
         entries.insert(key.to_owned(), (now, status));
+        // An expired window still has a READER (the sidebar's last known
+        // state), so it is NOT dropped on time any more. What bounds the map
+        // is a capacity: past `MAX_KNOWN` the oldest observation goes. That
+        // (and `forget`, and a restart) is the whole list of ways an
+        // observation disappears — `None` from `last_known` never means
+        // "nobody ever looked".
+        while entries.len() > MAX_KNOWN {
+            let oldest = entries
+                .iter()
+                .min_by_key(|(_, (fetched_at, _))| *fetched_at)
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(key) => {
+                    entries.remove(&key);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// The LAST KNOWN observation of one link, however old, with how long ago
+    /// it was taken. This is explicitly NOT a freshness check: the answer may
+    /// be hours old, so every caller must carry the age to the reader (the
+    /// sidebar prints "· 3 分钟前", or "上次观测 · N 分钟前" past five
+    /// minutes). A caller that needs "may I answer from cache?" uses
+    /// [`Self::fresh`] instead.
+    ///
+    /// `None` is "this map holds no entry right now" — evicted by
+    /// [`MAX_KNOWN`], dropped by [`Self::forget`] (possibly from another
+    /// session's removal of the same URL), or never seen by this process
+    /// since it started. It is not a statement about the link itself.
+    fn last_known(&self, key: &str, now: Instant) -> Option<(&'static str, u64)> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let (fetched_at, status) = entries.get(key)?;
+        Some((status.state, known_age(*fetched_at, now)))
+    }
+
+    /// The WHOLE last known observation of one link with its age: the same
+    /// entry, and the same age rule, as [`Self::last_known`]. The chip's
+    /// cache-only heartbeat needs the detail line, the failing checks and the
+    /// counts as well as the colour, and it must not quote a different age
+    /// than the sidebar row beside it quotes for the same link — so both
+    /// readers come through here rather than keeping two clocks.
+    ///
+    /// Like [`Self::last_known`], `None` is "no entry in this process right
+    /// now", never a claim about the link.
+    fn last_known_full(&self, key: &str, now: Instant) -> Option<(LinkStatus, u64)> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let (fetched_at, status) = entries.get(key)?;
+        Some((status.clone(), known_age(*fetched_at, now)))
     }
 
     fn forget(&self, key: &str) {
@@ -1124,11 +1287,61 @@ pub(crate) fn cached(target: &Target) -> Option<LinkStatus> {
     cache().fresh(target.key(), Instant::now())
 }
 
-/// The state token for one stored link, only when a fresh observation exists.
+/// The state token for one stored link, only when a FRESH observation exists.
 /// Plain links (and non-GitHub URLs) have no target and therefore no status.
+/// A list that paints the last known colour wants [`last_known_state`]; this
+/// one is the chip's "may I answer without asking `gh`?" question.
 pub(crate) fn cached_state(kind: &str, url: &str) -> Option<&'static str> {
     let target = target(kind, url)?;
     cached(&target).map(|status| status.state)
+}
+
+/// The LAST KNOWN state of one stored link and how many seconds ago it was
+/// observed — for the session list, which paints the sidebar's dot.
+///
+/// This is the last observation, so it MAY be stale: the state outlives the
+/// [`CACHE_TTL`] chip window instead of degrading to the muted `unknown` ring
+/// 60 s after the link was last checked. The age is therefore not optional
+/// decoration — every caller MUST carry it to the reader (the sidebar prints
+/// "· 3 分钟前" past a minute), and a surface that cannot show an age must
+/// use [`cached`]/[`cached_state`] instead.
+///
+/// `None` means "this process is not holding an observation for this link
+/// right now", which is NOT the same claim as "nobody ever looked": a link
+/// this process DID observe answers `None` after the entry was evicted by
+/// [`MAX_KNOWN`], after a restart, or after another session's
+/// [`forget`] dropped the same URL (the cache is one entry per link, shared
+/// by every session). The sidebar paints its empty ring for `None`; that ring
+/// has always meant "no state to show", never "this link is unknown upstream".
+pub(crate) fn last_known_state(kind: &str, url: &str) -> Option<(&'static str, u64)> {
+    let target = target(kind, url)?;
+    cache().last_known(target.key(), Instant::now())
+}
+
+/// The same last known observation as [`last_known_state`], but WHOLE: the
+/// detail line, the failing checks, the diff size and the unresolved count as
+/// well as the state token, plus the identical age.
+///
+/// This is the chip's cache-only read. It exists because the chip and the
+/// sidebar must describe ONE fact: a frontend that asked only
+/// [`last_known_state`] could repaint the dot while its popover still showed
+/// the previous state word, checks and comment count — the same two-truths bug
+/// one layer down. Nothing here asks `gh`.
+pub(crate) fn last_known_status(kind: &str, url: &str) -> Option<(LinkStatus, u64)> {
+    let target = target(kind, url)?;
+    cache().last_known_full(target.key(), Instant::now())
+}
+
+/// The wire token for a watch that gave up: the cache-only read reports it
+/// next to the (possibly stale) `state` it is refusing to present as live.
+pub(crate) const WATCHING_STOPPED: &str = "stopped";
+
+/// Why this link's WATCHER stopped polling it, in words; `None` while it is
+/// still watched (or was never watched). A pure memory read, exactly like
+/// [`last_known_status`] — no `gh`.
+pub(crate) fn watch_stopped(kind: &str, url: &str) -> Option<&'static str> {
+    let target = target(kind, url)?;
+    crate::ref_watch::stopped_reason(target.key())
 }
 
 /// Claim the add-time baseline of one link in one session WITHOUT waiting for
@@ -1414,6 +1627,17 @@ pub(crate) fn seed_for_test(kind: &str, url: &str, status: LinkStatus) {
     cache().store(target.key(), Instant::now(), status);
 }
 
+/// The same observation, stamped with an EXPLICIT fetch instant: the only way
+/// a test can look at a cache entry that is past [`CACHE_TTL`] without
+/// sleeping for a minute. `stored_at` in the past is an old observation.
+#[cfg(test)]
+pub(crate) fn seed_at_for_test(kind: &str, url: &str, stored_at: Instant, status: LinkStatus) {
+    let Some(target) = target(kind, url) else {
+        return;
+    };
+    cache().store(target.key(), stored_at, status);
+}
+
 /// Record an add-time baseline without a fetch, the way `prewarm` does for a
 /// session that added the link: the slot is announced and answered at once.
 #[cfg(test)]
@@ -1497,8 +1721,28 @@ pub(crate) fn status_for_test(
         terminal,
         failing,
         review: review.and_then(ReviewDecision::from_token),
+        unresolved: None,
+        unresolved_capped: false,
     });
     status
+}
+
+#[cfg(test)]
+impl LinkStatus {
+    /// The same observation with the FIRST `reviewThreads` page, for the
+    /// watcher tests that need an add-time baseline which already saw
+    /// unresolved comments. `more` is the floor flag the page advertised. Both
+    /// halves are written: the chip's badge and the watcher's baseline are one
+    /// observation, never two numbers.
+    pub(crate) fn with_unresolved_page(mut self, unresolved: u32, more: bool) -> Self {
+        self.unresolved = Some(unresolved);
+        self.unresolved_capped = more;
+        if let Some(watch) = &mut self.watch {
+            watch.unresolved = Some(unresolved);
+            watch.unresolved_capped = more;
+        }
+        self
+    }
 }
 
 #[cfg(test)]
@@ -2359,6 +2603,20 @@ mod tests {
             !status.unresolved_capped,
             "the last page said there is none more"
         );
+        // The badge counts EVERY page, but the watcher reads only the first
+        // one — so the baseline must be that page (`1`, with more advertised),
+        // never the `3` the badge shows: a total would look like a change on
+        // the add's first poll.
+        let watch = status.watch.as_ref().expect("a PR has a baseline");
+        assert_eq!(
+            watch.unresolved,
+            Some(1),
+            "the watcher baselines the FIRST thread page, not the badge total"
+        );
+        assert!(
+            watch.unresolved_capped,
+            "page one advertised another page, so that count is a floor"
+        );
         // The rest of the observation is untouched by the second read.
         assert_eq!(status.state, READY);
         assert!(status.state_line.contains("review approved"));
@@ -2516,6 +2774,97 @@ mod tests {
         );
         // A plain link can never have a status.
         assert_eq!(cached_state("link", "https://example.org/x"), None);
+    }
+
+    /// The sidebar regression: a link observed once and never re-checked kept
+    /// its colour for exactly [`CACHE_TTL`] and then went grey, because the
+    /// list endpoint read the chip's fresh-only cache. The chip window may
+    /// still expire — that is what `fresh` is for — but the LIST's last known
+    /// state must keep answering, with the age that says how old it is.
+    #[test]
+    fn last_known_state_survives_the_chip_window_with_its_age() {
+        let url = "https://github.com/ttl-probe/widget/pull/51";
+        let target = target_of("pr", url);
+        // A cold cache is "never observed", not "observed long ago".
+        assert_eq!(last_known_state("pr", url), None, "a cold cache is silent");
+
+        // Stored 300 s ago: far past the 60 s chip window.
+        let stored_at = Instant::now()
+            .checked_sub(Duration::from_secs(300))
+            .expect("this machine has been up for more than 300 s");
+        seed_at_for_test(
+            "pr",
+            url,
+            stored_at,
+            status_for_test(READY, None, Vec::new(), None),
+        );
+
+        assert!(
+            cache().fresh(target.key(), Instant::now()).is_none(),
+            "the chip window has expired — this is the 60 s cliff"
+        );
+        assert_eq!(cached_state("pr", url), None, "the chip path stays strict");
+
+        let (state, age) =
+            last_known_state("pr", url).expect("the last known state is still there");
+        assert_eq!(
+            state, READY,
+            "the colour does not disappear because the observation got old"
+        );
+        assert!((300..360).contains(&age), "the age is reported: {age}");
+
+        // The age arithmetic itself, with no clock involved: an entry stored
+        // 185 s before `now` is 185 s old.
+        let cache = StatusCache::default();
+        let now = Instant::now();
+        cache.store(
+            "owner/repo#1 (pr)",
+            now,
+            status_for_test(NEEDS, None, Vec::new(), None),
+        );
+        assert_eq!(
+            cache.last_known("owner/repo#1 (pr)", now + Duration::from_secs(185)),
+            Some((NEEDS, 185))
+        );
+        assert_eq!(
+            cache.last_known("owner/repo#2 (pr)", now),
+            None,
+            "a link nobody observed has no state, however long the process ran"
+        );
+    }
+
+    /// The chip's cache-only read and the sidebar's list read are ONE fact:
+    /// the same entry, the same state and the same age. Without this the chip
+    /// could repaint its dot from a newer answer while its popover still
+    /// printed the previous state word, checks and comment count.
+    #[test]
+    fn the_full_last_known_observation_carries_the_sidebar_s_age() {
+        let cache = StatusCache::default();
+        let now = Instant::now();
+        let mut status = status_for_test(NEEDS, None, Vec::new(), None);
+        status.failing = vec!["build".to_owned()];
+        status.unresolved = Some(2);
+        cache.store("owner/repo#7 (pr)", now, status);
+        let later = now + Duration::from_secs(185);
+
+        assert_eq!(
+            cache.last_known("owner/repo#7 (pr)", later),
+            Some((NEEDS, 185)),
+            "the sidebar's reader"
+        );
+        let (full, age) = cache
+            .last_known_full("owner/repo#7 (pr)", later)
+            .expect("the same entry answers the chip's cache-only read");
+        assert_eq!((full.state, age), (NEEDS, 185), "same state, same age");
+        // The whole observation travels: a dot repainted from a new answer
+        // must not sit above a popover printing an older one.
+        assert_eq!(full.failing, ["build"], "the failing checks travel");
+        assert_eq!(full.unresolved, Some(2), "the comment count travels");
+        assert_eq!(
+            cache.last_known_full("owner/repo#8 (pr)", later),
+            None,
+            "no observation is no answer for either reader — never an age of 0"
+        );
     }
 
     /// The add-time baseline is captured ONCE: a later display refresh (the
@@ -2840,6 +3189,8 @@ mod tests {
                 terminal: Some("merged"),
                 failing: Vec::new(),
                 review: Some(ReviewDecision::Approved),
+                unresolved: None,
+                unresolved_capped: false,
             }
         );
         // Without `mergedAt` the state alone still says merged.
@@ -2848,30 +3199,59 @@ mod tests {
     }
 
     /// Blocker 5: a long-lived process must not accumulate one entry per link
-    /// it ever read. An expired window is evicted on the next store, and an
-    /// add-time baseline nobody can use is dropped on the next put.
+    /// it ever read. An observation is no longer evicted on time (the sidebar
+    /// reads it as the last known state), so the bound is a CAPACITY: past
+    /// `MAX_KNOWN` the oldest entry goes. An add-time baseline nobody can use
+    /// is still dropped on the next put.
     #[tokio::test]
     async fn churned_cache_and_baselines_stay_bounded() {
         let cache = StatusCache::default();
         let now = Instant::now();
+        let url = |number: u32| format!("https://github.com/acme/widget/pull/{number}");
         for number in 1..=200 {
-            let target = target_of(
-                "pr",
-                &format!("https://github.com/acme/widget/pull/{number}"),
-            );
+            let target = target_of("pr", &url(number));
             cache.store(target.key(), now, LinkStatus::unknown());
         }
         assert_eq!(cache.entries.lock().unwrap().len(), 200);
 
-        // One TTL later every one of those windows is unusable: storing a new
-        // observation evicts them instead of keeping them forever.
+        // One TTL later those windows are unusable for the CHIP, but they are
+        // still the last known state the sidebar paints: they stay.
         let later = now + CACHE_TTL + Duration::from_secs(1);
-        cache.store("acme/widget#1 (pr)", later, LinkStatus::unknown());
+        let first = target_of("pr", &url(1));
+        cache.store(first.key(), later, LinkStatus::unknown());
         assert_eq!(
             cache.entries.lock().unwrap().len(),
-            1,
-            "expired cache windows are evicted"
+            200,
+            "an expired window is kept as the last known state"
         );
+        assert!(
+            cache.fresh(first.key(), later + CACHE_TTL).is_none(),
+            "the chip window still expires"
+        );
+
+        // The bound is `MAX_KNOWN` entries, evicting the OLDEST first, so the
+        // entries just written survive and the oldest churn does not.
+        for number in 0..MAX_KNOWN {
+            cache.store(
+                &format!("churn#{number}"),
+                // +1 ms so no churn entry ties with `first` (which is
+                // stamped exactly at `later`) and eviction is deterministic.
+                later + Duration::from_millis(number as u64 + 1),
+                LinkStatus::unknown(),
+            );
+        }
+        {
+            let entries = cache.entries.lock().unwrap();
+            assert_eq!(entries.len(), MAX_KNOWN, "the cache stays bounded");
+            assert!(
+                !entries.contains_key(first.key()),
+                "the oldest observations are the ones evicted"
+            );
+            assert!(
+                entries.contains_key(&format!("churn#{}", MAX_KNOWN - 1)),
+                "the newest observation survives its own insert"
+            );
+        }
 
         let baselines = AddBaselines::default();
         let (answer, pending) = tokio::sync::watch::channel(None);

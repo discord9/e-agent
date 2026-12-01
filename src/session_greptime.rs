@@ -3067,6 +3067,43 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
             .collect())
     }
 
+    /// Every link of the WORKSPACE as `(session_id, url, kind)` in
+    /// per-session URL order — ONE statement for the whole session list
+    /// ([`crate::session_store::SessionStore::all_refs`]), never one query
+    /// per session. The tuple order is the ONE `all_refs` destructures and
+    /// the one the SQLite backend answers with: url before kind, so a reader
+    /// can never bind `kind` to a URL field (the columns are read in SELECT
+    /// order — `session_id, ref_url, kind`).
+    ///
+    /// `GROUP BY` collapses same-url rows merge lag may leave visible, the
+    /// same way the per-session read does. Rows whose `kind` differs (an old
+    /// time-indexed row next to a freshly added one) still group into two
+    /// rows for one URL; that is left alone because the sidebar dedupes by
+    /// URL, so the user sees one link either way.
+    pub async fn all_session_refs(&self) -> Result<Vec<(String, String, String)>> {
+        let rows = self
+            .client
+            .query(
+                "SELECT session_id, ref_url, kind FROM session_refs \
+                 WHERE workspace_id = $1 \
+                 GROUP BY session_id, ref_url, kind \
+                 ORDER BY session_id, ref_url",
+                &[&self.workspace_id],
+            )
+            .await
+            .context("cannot load session links")?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get::<_, String>(0),
+                    row.get::<_, String>(1),
+                    row.get::<_, String>(2),
+                )
+            })
+            .collect())
+    }
+
     /// Candidate `(session, url)` links for one GitHub object number: the cheap
     /// `LIKE` half of the search only
     /// ([`crate::session_store::ref_url_number_suffix`]). It never decides —
@@ -3755,6 +3792,77 @@ mod tests {
         }
         for (owner, url) in lookalikes {
             session.remove_session_ref(owner, url).await.unwrap();
+        }
+    }
+
+    /// The sidebar's ONE batched link read against a live database (skipped
+    /// without `GREPTIME_PG`): every link must reach the response with the URL
+    /// on the URL field, the kind on the kind field and the label derived from
+    /// both. The read's `(session_id, url, kind)` tuple is the shape
+    /// `SessionStore::all_refs` destructures, so a backend that answered
+    /// `(session_id, kind, url)` would show up HERE as `pr` labelled
+    /// `https://…` — which is exactly the confusion this pins down.
+    #[tokio::test]
+    async fn all_refs_binds_url_kind_and_label_for_every_link() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let wid = derive_workspace_id(Path::new(&format!(
+            "/tmp/e-agent-test-allrefs-{}",
+            crate::session::new_id()
+        )));
+        let sid = format!("test-gt-allrefs-{}", crate::session::new_id());
+        let other = format!("test-gt-allrefs-b-{}", crate::session::new_id());
+        let session =
+            std::sync::Arc::new(GreptimeSession::connect(&conn, &wid, &sid).await.unwrap());
+        let store = crate::session_store::SessionStore::Greptime {
+            session: session.clone(),
+            conn: conn.clone(),
+        };
+        let root = Path::new("/tmp");
+        let issue = "https://github.com/acme/widget/issues/30";
+        let pr = "https://github.com/acme/widget/pull/31";
+        let plain = "https://example.com/docs/y";
+        session.add_session_ref(&sid, "pr", pr).await.unwrap();
+        session.add_session_ref(&sid, "issue", issue).await.unwrap();
+        session
+            .add_session_ref(&other, "link", plain)
+            .await
+            .unwrap();
+
+        let links = store.all_refs(root).await.unwrap();
+        let mine = links.get(&sid).expect("the session's links are in the map");
+        // Per-session URL order: `…/issues/30` sorts before `…/pull/31`.
+        assert_eq!(
+            mine.iter()
+                .map(|link| (link.url.as_str(), link.kind.as_str(), link.label.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (issue, "issue", "acme/widget#30"),
+                (pr, "pr", "acme/widget#31")
+            ],
+            "url and kind must land on their own fields; the label derives from them"
+        );
+        let theirs = links.get(&other).expect("the other session is in the map");
+        assert_eq!(theirs.len(), 1);
+        assert_eq!(
+            (
+                theirs[0].url.as_str(),
+                theirs[0].kind.as_str(),
+                theirs[0].label.as_str()
+            ),
+            (plain, "link", "example.com/docs/y"),
+            "a non-GitHub link keeps the whole label (never a bare number)"
+        );
+
+        for (target, url) in [
+            (sid.as_str(), issue),
+            (sid.as_str(), pr),
+            (other.as_str(), plain),
+        ] {
+            session.remove_session_ref(target, url).await.unwrap();
         }
     }
 

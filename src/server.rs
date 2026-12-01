@@ -29,7 +29,7 @@
 //! | GET    | `/api/sessions/{id}/refs`         | PR/issue links (`supported: false` on JSONL) |
 //! | POST   | `/api/sessions/{id}/refs`         | add one PR/issue link             |
 //! | DELETE | `/api/sessions/{id}/refs`         | remove one PR/issue link          |
-//! | GET    | `/api/sessions/{id}/refs/status`  | chip states + detail lines, `gh`-backed, 60 s cache |
+//! | GET    | `/api/sessions/{id}/refs/status`  | chip states + detail lines, `gh`-backed, 60 s cache; `?cache_only=1` = the list's last-known read, never `gh` |
 //! | POST   | `/api/sessions/{id}/refs/watch`   | "check now": wake the PR watcher for one ordinary poll |
 //! | GET    | `/api/refs/search`                | sessions of this workspace linking PR/issue `number` (sidebar filter) |
 //! | GET    | `/api/tasks`                        | running background tasks, all sessions |
@@ -156,6 +156,8 @@ pub async fn run(factory: SessionFactory, host: &str, port: u16) -> anyhow::Resu
         meta_store: SessionStore::Jsonl,
         summaries: Arc::new(Mutex::new(HashMap::new())),
         summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+        #[cfg(feature = "sqlite")]
+        list_read_store: tokio::sync::OnceCell::new(),
         shutdown: watch::channel(()).0,
     });
     eprintln!(
@@ -245,7 +247,8 @@ pub struct AppState {
     pub registry: Arc<SessionRegistry>,
     pub token: String,
     /// Test-only compatibility field for direct router unit fixtures. Production
-    /// handlers always obtain the configured backend through `meta_store()`.
+    /// handlers always obtain the configured backend through `meta_store()` (and
+    /// the list request's read phases through `list_store()`).
     #[cfg(test)]
     pub meta_store: SessionStore,
     /// session_id -> (总结文本, 生成时间戳): written at the end of every
@@ -256,6 +259,16 @@ pub struct AppState {
     /// session_id -> in-flight on-demand generation (desktop pet click on a
     /// cold cache): prevents duplicate generation calls.
     pub summary_pending: Arc<SummaryPending>,
+    /// The store `GET /api/sessions` reads through, opened on the first list
+    /// poll and reused for the rest of the server's life. SQLite's `connect`
+    /// is not a cheap handle — it runs the DDL/migrations and folds every
+    /// stored link URL of the WHOLE database (no workspace predicate) onto its
+    /// canonical form — so the 2 s sidebar poll must not pay it for each of its
+    /// three read phases (historical list, subagent labels, links). ONLY the
+    /// list request's read phase uses this; every other handler keeps
+    /// [`meta_store`]'s per-request connect.
+    #[cfg(feature = "sqlite")]
+    pub list_read_store: tokio::sync::OnceCell<SessionStore>,
     /// 服务器 shutdown 信号（方案 B）：Ctrl-C 时 `send(())`，SSE 流
     /// (`forward_events`) 收到后立即自关闭，连接随之关闭，graceful drain
     /// 毫秒级完成——`SHUTDOWN_DRAIN_TIMEOUT` 硬截止线因此只是兜底。
@@ -263,10 +276,40 @@ pub struct AppState {
     pub shutdown: watch::Sender<()>,
 }
 
+/// The store the configured backend is reached through, opened fresh for every
+/// call that asks for it. Callers that must not pay that open per read (the
+/// session LIST's read phases) go through [`list_store`] instead.
 async fn meta_store(state: &AppState) -> anyhow::Result<SessionStore> {
     match state.factory.backend() {
         crate::config::SessionBackend::Jsonl => Ok(SessionStore::Jsonl),
         _ => SessionStore::connect_meta(state.factory.backend(), state.factory.root()).await,
+    }
+}
+
+/// The store a session LIST request reads through: the server's ONE lazily
+/// opened, workspace-bound store for backends whose `connect` is expensive.
+///
+/// SQLite's `connect` runs the DDL/migrations and folds every stored link URL
+/// of the WHOLE database (no workspace predicate) onto its canonical form, so
+/// a 2 s sidebar poll that connected per read phase (historical list, subagent
+/// labels, links) put a whole-database `session_refs` scan on the hot path.
+/// The list request opens it once and reuses it.
+///
+/// JSONL is a stateless marker and Greptime keeps its per-request ephemeral
+/// client (a shared one reintroduces the head-of-line queue `list_sessions`
+/// deliberately avoids), so both answer exactly what `meta_store` answers.
+async fn list_store(state: &AppState) -> anyhow::Result<SessionStore> {
+    match state.factory.backend() {
+        crate::config::SessionBackend::Jsonl => Ok(SessionStore::Jsonl),
+        #[cfg(feature = "sqlite")]
+        crate::config::SessionBackend::Sqlite { .. } => Ok(state
+            .list_read_store
+            .get_or_try_init(|| async {
+                SessionStore::connect_meta(state.factory.backend(), state.factory.root()).await
+            })
+            .await?
+            .clone()),
+        _ => meta_store(state).await,
     }
 }
 
@@ -703,6 +746,45 @@ pub struct SessionMeta {
     /// this session; the frontend falls back to the session id. Filled by
     /// `list_sessions` after the merge; `None` everywhere else.
     pub label: Option<String>,
+    /// This session's PR/issue links, in stored order, for the sidebar's
+    /// one-line refs row. Filled by `list_sessions` from ONE workspace-wide
+    /// batched read; every other endpoint (and every JSONL backend) answers
+    /// `[]`.
+    #[serde(default)]
+    pub refs: Vec<SessionRefRow>,
+}
+
+/// One stored PR/issue link as `GET /api/sessions` shows it: enough for the
+/// sidebar to print `#21 #20` without a per-session request.
+///
+/// `short` is the compact form the sidebar prints (the object number for a
+/// GitHub pull request or issue, the full label for any other link — a bare
+/// number there would name nothing). `state` is the chip's state token and
+/// comes ONLY from the in-memory status cache: the list endpoint never asks
+/// `gh`, or a 2 s sidebar poll would become a GitHub fan-out. It is the LAST
+/// KNOWN observation, not a fresh one — a link checked minutes ago keeps the
+/// colour it was last seen to have — and `state_age_secs` is how old that
+/// observation was when the answer was built — the frontend converts it to a
+/// local instant and keeps counting (see `sessions.js` sidebarRefAge), because
+/// a relative number that only arrives with the next poll would freeze on
+/// screen. A link with no observation on hand has no `state` at all; the
+/// sidebar still draws a dot (the muted `unknown` ring) so numbers never run
+/// together.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct SessionRefRow {
+    pub url: String,
+    pub label: String,
+    pub short: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Seconds since `state` was observed, measured when THIS response was
+    /// built. It is not a string to display as-is: the frontend turns it into
+    /// a local observation instant and recomputes the age while rendering, so
+    /// a relative value that only arrives with every other poll cannot freeze
+    /// on screen. Never `None` while `state` is `Some`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_age_secs: Option<u64>,
 }
 
 async fn session_meta(id: &str, session: &LiveSession, root: &std::path::Path) -> SessionMeta {
@@ -744,6 +826,9 @@ async fn session_meta(id: &str, session: &LiveSession, root: &std::path::Path) -
         // The label lives in running_tasks; `list_sessions` fills it for
         // subagent items after the merge.
         label: None,
+        // Links live in the `session_refs` row table; `list_sessions` fills
+        // this from one batched read after the merge.
+        refs: Vec::new(),
     }
 }
 
@@ -893,6 +978,8 @@ fn merge_session_metas(
                     archived: meta.archived,
                     // Label lives in running_tasks; `list_sessions` fills it.
                     label: None,
+                    // Links are filled by `list_sessions` from the batched read.
+                    refs: Vec::new(),
                 });
             }
         }
@@ -943,6 +1030,7 @@ struct ListSessionsTiming {
     list_meta_ms: u128,
     labels_ms: u128,
     child_scan_ms: u128,
+    refs_ms: u128,
     merge_ms: u128,
     connect_ms: u128,
     total_ms: u128,
@@ -1375,6 +1463,57 @@ fn apply_list_sessions_exclude(merged: &mut Vec<SessionMeta>, exclude: Option<&s
     }
 }
 
+/// The sidebar's compact form of one link: `#21` for a GitHub pull request or
+/// issue — the number is the identity a human reads in a branch name — and the
+/// derived label (`host/path`, `host/owner/repo#21`) for anything else, because
+/// a bare number there would name no object.
+fn session_ref_short(link: &crate::session_store::SessionRef) -> String {
+    crate::link_status::target(&link.kind, &link.url)
+        .map(|target| format!("#{}", target.number))
+        .unwrap_or_else(|| link.label.clone())
+}
+
+/// Attach each session's links to its list row, in stored order, ALL of them:
+/// a session links a handful (each one is a deliberate "link this PR" action),
+/// so the row is never truncated. `links` is the ONE workspace-wide batched
+/// read ([`SessionStore::all_refs`]): every `state` token comes from the
+/// in-memory chip cache only — nothing here asks `gh`, so a list poll can never
+/// become a GitHub fan-out. The token is the LAST KNOWN observation, not a
+/// fresh one: the sidebar keeps the colour a link was last seen to have
+/// instead of dropping it once the 60 s chip window closes, and
+/// `state_age_secs` carries how old that observation was when this answer was
+/// built, so the reader is never told a stale colour is a live one: the
+/// frontend keeps the instant and redraws the age itself ("· 3 分钟前", and
+/// "上次观测 · N 分钟前" past five minutes). A link this process holds no
+/// observation for has no `state`, and the sidebar paints the muted ring
+/// instead of inventing one.
+fn apply_session_refs(
+    merged: &mut [SessionMeta],
+    links: HashMap<String, Vec<crate::session_store::SessionRef>>,
+) {
+    for meta in merged {
+        let Some(rows) = links.get(&meta.id) else {
+            continue;
+        };
+        meta.refs = rows
+            .iter()
+            .map(|link| {
+                let known = crate::link_status::last_known_state(&link.kind, &link.url);
+                SessionRefRow {
+                    url: link.url.clone(),
+                    label: link.label.clone(),
+                    short: session_ref_short(link),
+                    kind: link.kind.clone(),
+                    state: known.map(|(state, _)| state.to_owned()),
+                    // Never an age without a state: both come from the same
+                    // observation (and a `None` state is the empty ring).
+                    state_age_secs: known.map(|(_, age_secs)| age_secs),
+                }
+            })
+            .collect();
+    }
+}
+
 async fn list_sessions(
     State(state): State<Arc<AppState>>,
     Query(query): Query<ListSessionsQuery>,
@@ -1468,13 +1607,13 @@ async fn list_sessions(
                         "ephemeral Greptime sessions read connection unavailable"
                     ))
                 } else {
-                    let store = meta_store(&state).await?;
+                    let store = list_store(&state).await?;
                     store.list_meta_with_diagnostics(root, sidebar_filter).await
                 }
             }
             #[cfg(not(feature = "greptime"))]
             {
-                let store = meta_store(&state).await?;
+                let store = list_store(&state).await?;
                 store.list_meta_with_diagnostics(root, sidebar_filter).await
             }
         },
@@ -1514,7 +1653,7 @@ async fn list_sessions(
             ))
         } else {
             async {
-                let store = meta_store(&state).await?;
+                let store = list_store(&state).await?;
                 store.all_subagent_labels(root).await
             }
             .await
@@ -1522,7 +1661,7 @@ async fn list_sessions(
         #[cfg(not(feature = "greptime"))]
         {
             async {
-                let store = meta_store(&state).await?;
+                let store = list_store(&state).await?;
                 store.all_subagent_labels(root).await
             }
             .await
@@ -1534,7 +1673,7 @@ async fn list_sessions(
             for meta in &merged {
                 if meta.parent_session_id.is_some() {
                     match async {
-                        let store = meta_store(&state).await?;
+                        let store = list_store(&state).await?;
                         store.label_for_subagent(root, &meta.id).await
                     }
                     .await
@@ -1587,7 +1726,7 @@ async fn list_sessions(
         }
     }
     timing.child_scan_ms = phase_start.elapsed().as_millis();
-    let phase_start = std::time::Instant::now();
+    let merge_start = std::time::Instant::now();
     for meta in &mut merged {
         if meta.parent_session_id.is_none() {
             continue;
@@ -1612,6 +1751,46 @@ async fn list_sessions(
             apply_subagent_label(meta, label.clone());
         }
     }
+    timing.merge_ms = merge_start.elapsed().as_millis();
+    let phase_start = std::time::Instant::now();
+    // The sidebar row's PR/issue line: ONE batched read for the whole
+    // workspace (never one query per session), cache-only for its state
+    // tokens. It reads through the request's already-open store — the read
+    // makes no `connect` of its own. A failed read costs the rows their refs
+    // line and marks the request degraded — it never fails the session list
+    // itself, which is the navigation the user needs most.
+    let refs_result = {
+        #[cfg(feature = "greptime")]
+        if let Some(store) = request_read_store.as_ref() {
+            store.all_refs(root).await
+        } else if request_read_failed {
+            Err(anyhow!(
+                "ephemeral Greptime sessions read connection unavailable"
+            ))
+        } else {
+            async {
+                let store = list_store(&state).await?;
+                store.all_refs(root).await
+            }
+            .await
+        }
+        #[cfg(not(feature = "greptime"))]
+        {
+            async {
+                let store = list_store(&state).await?;
+                store.all_refs(root).await
+            }
+            .await
+        }
+    };
+    match refs_result {
+        Ok(links) => apply_session_refs(&mut merged, links),
+        Err(error) => {
+            tracing::warn!("e-agent: cannot list session links: {error:#}");
+            degraded = true;
+        }
+    }
+    timing.refs_ms = phase_start.elapsed().as_millis();
     // `?exclude=archived_children` (the 2s sidebar poll) runs AFTER the
     // handle backfill above: a live child looks inactive until its real
     // status is merged in, and must survive the filter. The backend already
@@ -1623,7 +1802,6 @@ async fn list_sessions(
     if !sidebar {
         apply_list_sessions_exclude(&mut merged, query.exclude.as_deref());
     }
-    timing.merge_ms = phase_start.elapsed().as_millis();
     let serialization_start = std::time::Instant::now();
     let body = if sidebar {
         // Read the summary cache BEFORE `compact_sidebar` consumes the merged
@@ -1696,6 +1874,7 @@ fn list_sessions_slow_event(
         list_meta_ms = timing.list_meta_ms,
         labels_ms = timing.labels_ms,
         child_scan_ms = timing.child_scan_ms,
+        refs_ms = timing.refs_ms,
         merge_ms = timing.merge_ms,
         live_count,
         historical_count,
@@ -2463,15 +2642,34 @@ struct SessionLinkStatusView {
 /// cache. Nothing is persisted and nothing polls: the frontend asks when it
 /// opens a session and when it refreshes the link list.
 ///
+/// Two modes, one map:
+///  - default — the chip's own query. A fresh entry answers, otherwise exactly
+///    one `gh` call per link happens (`refresh=1` forces that call).
+///  - `cache_only=1` — the SIDEBAR'S reader (the same
+///    [`crate::link_status::last_known_status`] the session list paints, age
+///    included) and nothing else: no `gh`, ever. `state_age_secs` says how old
+///    the observation is, so the frontend can print the age instead of
+///    presenting a stale colour as a live one; `watching`/`reason` carry the
+///    watcher's stop state, which outranks that stale state.
+///
 /// A link GitHub cannot be asked about (another forge, a plain link, a fetch
 /// that failed) stays listed: a PR/issue reports `unknown`, and a plain link
-/// has no status entry at all.
+/// has no status entry at all. A link this process has never observed has no
+/// entry in `cache_only` mode either — no state and no age, never an invented
+/// `0`.
 #[derive(Deserialize, Default)]
 struct LinkStatusQuery {
     /// `refresh=1` bypasses the 60-second chip cache; it is only used by the
     /// explicit per-link retry and the header's refresh-all action.
     #[serde(default)]
     refresh: Option<String>,
+    /// `cache_only=1` answers from the observations this process already
+    /// holds and never runs `gh` (the chip's 2 s heartbeat; see
+    /// `fetchChatRefStatuses(id, {cacheOnly:true})` in `sessions.js`). It wins
+    /// over `refresh` — a cache-only read has nothing to force — while `url`
+    /// still limits which links are read.
+    #[serde(default)]
+    cache_only: Option<String>,
     /// Limit a refresh to one stored URL (the popover retry).
     #[serde(default)]
     url: Option<String>,
@@ -2494,10 +2692,19 @@ async fn session_link_statuses(
         .list_refs(state.factory.root(), &id)
         .await
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    let refresh = query
-        .refresh
-        .as_deref()
-        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    // `1`/`true` mean on; absent, `0` and anything else mean off (the old
+    // spelling of the same flag keeps working).
+    let flag_on = |value: &Option<String>| {
+        value
+            .as_deref()
+            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    };
+    let refresh = flag_on(&query.refresh);
+    // `cache_only=1`: answer from what this process already observed, exactly
+    // as the session list does, and never ask `gh`. This is the chip's 2 s
+    // heartbeat — the tick that keeps it honest with the sidebar row beside
+    // it — so a cache miss is NOT a reason to fetch.
+    let cache_only = flag_on(&query.cache_only);
     let now = std::time::Instant::now();
     // One fetch per distinct stored URL, even if a backend ever returns the
     // same identity twice. A per-link retry only looks at that URL.
@@ -2507,6 +2714,40 @@ async fn session_link_statuses(
             continue;
         }
         if !seen.insert(link.url.clone()) {
+            continue;
+        }
+        if cache_only {
+            // The sidebar's reader, verbatim: the last known observation and
+            // its age, no `gh` anywhere near it. A link this process holds no
+            // observation for stays ABSENT (no state, no age) — the sidebar
+            // paints its empty ring for it, and a made-up `0` here would
+            // claim an observation nobody made. A plain link never has one.
+            //
+            // The watcher's stop state rides along, in its own fields: the
+            // cached `state` of a stopped link may be an old `ready`, and this
+            // is the ONLY read the chip gets every 2 seconds, so a stop that
+            // lived only in the default (gh-backed) answer would be erased by
+            // the next tick.
+            let stopped = crate::link_status::watch_stopped(&link.kind, &link.url);
+            match crate::link_status::last_known_status(&link.kind, &link.url) {
+                Some((mut status, age)) => {
+                    status.state_age_secs = Some(age);
+                    status.watching = stopped.map(|_| crate::link_status::WATCHING_STOPPED);
+                    status.reason = stopped.map(str::to_owned);
+                    statuses.insert(link.url.clone(), status);
+                }
+                // A stopped link with no observation in this process is still
+                // reported: dropping the entry would let the next whole-table
+                // replacement forget that the watch gave up.
+                None => {
+                    if let Some(reason) = stopped {
+                        let mut status = crate::link_status::LinkStatus::unreadable(reason);
+                        status.watching = Some(crate::link_status::WATCHING_STOPPED);
+                        status.reason = Some(reason.to_owned());
+                        statuses.insert(link.url.clone(), status);
+                    }
+                }
+            }
             continue;
         }
         match crate::link_status::target(&link.kind, &link.url) {
@@ -4804,6 +5045,7 @@ mod tests {
     use super::*;
     use crate::agent::Tool;
     use crate::config::SandboxPolicy;
+    use crate::session_store::{RefReadCounts, take_ref_read_counts};
     use crate::tools::TaskDisplayMeta;
 
     fn test_state_dir() -> PathBuf {
@@ -4835,6 +5077,7 @@ mod tests {
             pinned: Some(pinned),
             archived: Some(archived),
             label: None,
+            refs: Vec::new(),
         }
     }
 
@@ -5258,6 +5501,8 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         }));
         // Preflight: answered without auth, 204 + CORS headers.
@@ -5321,6 +5566,8 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         }));
         // 未认证也带 no-store：401 同样不该被浏览器缓存复用。
@@ -6163,6 +6410,8 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -6257,6 +6506,8 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state.clone());
@@ -6340,6 +6591,8 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         })
     }
@@ -6505,6 +6758,8 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -6638,6 +6893,8 @@ subagent = "deepseek/high"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -6677,6 +6934,8 @@ subagent = "deepseek/high"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         }));
         let empty = no_config_app
@@ -6754,6 +7013,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -7660,6 +7921,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         }));
         let response = app
@@ -7719,6 +7982,8 @@ model = "deepseek-chat"
             meta_store,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         })
     }
@@ -7738,6 +8003,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let (id, session) = live_session("jsonl-refs");
@@ -7857,6 +8124,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -8304,6 +8573,12 @@ model = "deepseek-chat"
         // ...and it carries NO diff size: `additions`/`deletions`/`changed_files`
         // are absent, never a placeholder `0` that would read as "+0 / −0".
         let unread = &view["statuses"]["https://gitlab.com/acme/widget/pull/3"];
+        // The default query is a fresh observation, not the sidebar's
+        // last-known read: it carries no age (only `?cache_only=1` does).
+        assert!(
+            unread.get("state_age_secs").is_none(),
+            "the gh-backed answer claims no age: {unread}"
+        );
         for field in ["additions", "deletions", "changed_files"] {
             assert!(
                 unread.get(field).is_none(),
@@ -8403,6 +8678,242 @@ model = "deepseek-chat"
         // (`detail`/`state_line` unchanged — no `+1234 / −567` glued on).
         assert_eq!(seen["detail"], "可合", "the line is unchanged: {seen}");
         assert_eq!(seen["state_line"], "可合", "the line is unchanged: {seen}");
+    }
+
+    /// The chip's 2-second heartbeat reads the SIDEBAR'S cache — the same
+    /// `last_known_status` the session list paints, with the same age — and
+    /// runs no `gh`. The old shape of this bug was two clients holding two
+    /// answers: the list kept up with the cache while the chip kept the state
+    /// it read once when the session opened.
+    ///
+    /// `NoGhGuard` is the tripwire: any path that reaches the command seam
+    /// panics, so "never asks `gh`" is enforced here, not merely intended.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn refs_status_cache_only_answers_from_the_cache_without_gh() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        store
+            .create_meta(
+                state.factory.root(),
+                "cache-only",
+                Some("m"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let observed = "https://github.com/cache-only-probe/widget/pull/71";
+        let never_observed = "https://github.com/cache-only-probe/widget/pull/72";
+        let plain = "https://example.org/docs/cache-only";
+        for (kind, url) in [("pr", observed), ("pr", never_observed), ("link", plain)] {
+            store
+                .add_ref(state.factory.root(), "cache-only", kind, url)
+                .await
+                .unwrap();
+        }
+        // 185 s old: three chip windows past, so the DEFAULT read would have
+        // to run `gh` (and the age is what tells the reader it is old).
+        let stored_at = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(185))
+            .expect("this machine has been up for more than 185 s");
+        let mut seeded = cached_ready_status();
+        seeded.unresolved = Some(3);
+        seeded.failing = vec!["build".to_owned()];
+        crate::link_status::seed_at_for_test("pr", observed, stored_at, seeded);
+
+        let app = router(state);
+        let _no_gh = crate::link_status::NoGhGuard::arm();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/cache-only/refs/status?cache_only=1")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(view["supported"], true);
+        let statuses = view["statuses"]
+            .as_object()
+            .expect("statuses is an object")
+            .clone();
+
+        let row = &view["statuses"][observed];
+        assert_eq!(
+            row["state"],
+            crate::link_status::READY,
+            "the sidebar's colour, served to the chip: {row}"
+        );
+        let age = row["state_age_secs"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("the age travels with the state: {row}"));
+        assert!((185..=186).contains(&age), "185 s is a real age: {age}");
+        // ONE fact: the list's reader answers the same state and the same age.
+        let (sidebar_state, sidebar_age) =
+            crate::link_status::last_known_state("pr", observed).expect("observed once");
+        assert_eq!(row["state"], sidebar_state, "same state as the sidebar row");
+        assert!(
+            age.abs_diff(sidebar_age) <= 1,
+            "same age as the sidebar row: chip {age} vs list {sidebar_age}"
+        );
+        // The WHOLE observation travels, or the chip's popover would keep
+        // printing an older answer than its own dot.
+        assert_eq!(row["state_line"], "READY", "the state word: {row}");
+        assert_eq!(row["unresolved"], 3, "the comment count: {row}");
+        assert_eq!(row["failing"][0], "build", "the failing checks: {row}");
+
+        // Never observed: no state AND no age — an invented `0` would claim an
+        // observation nobody made.
+        assert!(
+            !statuses.contains_key(never_observed),
+            "a link nobody observed has no status entry: {view}"
+        );
+        // A plain link never has a status, in either mode.
+        assert!(
+            !statuses.contains_key(plain),
+            "a plain link has no status entry: {view}"
+        );
+        assert_eq!(statuses.len(), 1, "exactly the observed PR: {view}");
+    }
+
+    /// The chip's heartbeat REPLACES its whole status table every 2 s, so the
+    /// cache-only answer has to carry the WATCHER's stop state: the cached
+    /// `state` of a stopped link can still be an old `ready`, and a stop that
+    /// lived only in the default (gh-backed) answer would be erased by the
+    /// next tick — the chip would go back to painting a link nobody polls.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn refs_status_cache_only_carries_a_stopped_watch_and_its_reason() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        store
+            .create_meta(
+                state.factory.root(),
+                "watch-stopped",
+                Some("m"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let observed = "https://github.com/watch-stopped-probe/widget/pull/81";
+        let never = "https://github.com/watch-stopped-probe/widget/pull/82";
+        for url in [observed, never] {
+            store
+                .add_ref(state.factory.root(), "watch-stopped", "pr", url)
+                .await
+                .unwrap();
+        }
+        // The stop table is process-global: clear it even when an assertion
+        // fails, so a sibling test never sees this fixture's stop.
+        struct ClearStops([&'static str; 2]);
+        impl Drop for ClearStops {
+            fn drop(&mut self) {
+                for url in self.0 {
+                    crate::ref_watch::clear_stop_for_test("pr", url);
+                }
+            }
+        }
+        let _clear = ClearStops([observed, never]);
+        // A fresh READY: exactly the colour the chip would keep painting.
+        crate::link_status::seed_for_test("pr", observed, cached_ready_status());
+        // The watcher gave up on both links: one has an observation, one never
+        // got one.
+        crate::ref_watch::stop_for_test("pr", observed, true);
+        crate::ref_watch::stop_for_test("pr", never, false);
+
+        let app = router(state);
+        let call = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .header(header::AUTHORIZATION, "Bearer sekrit")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+
+        let _no_gh = crate::link_status::NoGhGuard::arm();
+        let view = call("/api/sessions/watch-stopped/refs/status?cache_only=1").await;
+        let row = &view["statuses"][observed];
+        assert_eq!(
+            row["state"],
+            crate::link_status::READY,
+            "the cached colour is still reported beside it: {row}"
+        );
+        assert_eq!(
+            row["watching"],
+            crate::link_status::WATCHING_STOPPED,
+            "the stop state rides along, so the heartbeat cannot erase it: {row}"
+        );
+        assert_eq!(row["reason"], "列表超过可读取上限", "{row}");
+        // Same fact as the chip's default read, which words it as ONE line.
+        let key = crate::link_status::target("pr", observed)
+            .expect("a GitHub target")
+            .key()
+            .to_owned();
+        let default_line = crate::ref_watch::unreadable(&key).expect("the watch is stopped");
+        assert!(
+            default_line.contains(row["reason"].as_str().unwrap_or_default()),
+            "both reads name the same reason: {default_line} vs {row}"
+        );
+
+        // A stopped link this process never observed is still reported: an
+        // absent entry would let the next whole-table replacement forget it.
+        let cold = &view["statuses"][never];
+        assert_eq!(cold["watching"], "stopped", "{view}");
+        assert_eq!(cold["reason"], "返回的记录无法解析", "{view}");
+        assert!(
+            cold.get("state_age_secs").is_none(),
+            "no observation, no age: {cold}"
+        );
+
+        // A cleared stop (the one retry the per-link button asks for) is not
+        // claimed any more, and the never-observed link is absent again.
+        for url in [observed, never] {
+            crate::ref_watch::clear_stop_for_test("pr", url);
+        }
+        let after = call("/api/sessions/watch-stopped/refs/status?cache_only=1").await;
+        assert!(
+            after["statuses"][observed].get("watching").is_none(),
+            "a retried watch stops claiming it is stopped: {after}"
+        );
+        assert!(
+            after["statuses"]
+                .as_object()
+                .is_some_and(|rows| { !rows.contains_key(never) }),
+            "and a link with no observation and no stop stays absent: {after}"
+        );
     }
 
     /// A session whose links CAN be added and whose numbers CAN be resolved:
@@ -8975,6 +9486,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -9069,6 +9582,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         })
     }
@@ -9201,6 +9716,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -9704,6 +10221,7 @@ model = "deepseek-chat"
             pinned: None,
             archived: None,
             label: None,
+            refs: Vec::new(),
         };
         let history = |id: &str, created: i64, count: i64, title: Option<&str>| HistoryMeta {
             session_id: id.to_owned(),
@@ -9830,6 +10348,7 @@ model = "deepseek-chat"
             pinned: None,
             archived: None,
             label: None,
+            refs: Vec::new(),
         };
         let history = |id: &str, created: i64, count: i64, archived: Option<bool>| HistoryMeta {
             session_id: id.to_owned(),
@@ -9919,6 +10438,7 @@ model = "deepseek-chat"
             pinned: None,
             archived: None,
             label: None,
+            refs: Vec::new(),
         };
         let mut live = meta(false);
         apply_subagent_label(&mut live, Some("delegate task".into()));
@@ -10095,6 +10615,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         state.registry.insert(parent_id, parent);
@@ -10231,6 +10753,7 @@ model = "deepseek-chat"
             pinned,
             archived,
             label: None,
+            refs: Vec::new(),
         };
         // Archived unpinned (main or child) → excluded.
         assert!(sidebar_excluded(&meta(Some(true), None, None, true)));
@@ -10303,6 +10826,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -10338,6 +10863,437 @@ model = "deepseek-chat"
             listed_ids(&body).len(),
             4,
             "unknown exclude values keep the full list"
+        );
+    }
+
+    /// A `ready` observation as the chip cache holds it — enough for the list
+    /// row's `state` token, with no fetch anywhere near it.
+    fn cached_ready_status() -> crate::link_status::LinkStatus {
+        crate::link_status::LinkStatus {
+            state: crate::link_status::READY,
+            detail: "READY".to_owned(),
+            state_line: "READY".to_owned(),
+            title: None,
+            head: None,
+            additions: None,
+            deletions: None,
+            changed_files: None,
+            failing: Vec::new(),
+            unresolved: None,
+            unresolved_capped: false,
+            state_age_secs: None,
+            watching: None,
+            reason: None,
+            watch: None,
+        }
+    }
+
+    /// The list path shares ONE store; every other path still opens its own.
+    /// Renaming a historical session goes through `meta_store`, which connects
+    /// twice (existence check + the store that writes) and therefore re-runs
+    /// SQLite's whole-database link-URL normalization each time — proof that
+    /// the list store is not a process-wide cache in disguise. Two `meta_store`
+    /// calls also answer two DIFFERENT session handles.
+    #[tokio::test]
+    #[cfg(feature = "sqlite")]
+    async fn non_list_paths_still_open_their_own_connection() {
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let backend = crate::config::SessionBackend::Sqlite { path: None };
+        let state = rooted_state(
+            crate::session_factory::SessionFactory::test_factory_with_backend(
+                root.clone(),
+                backend.clone(),
+            ),
+        );
+        SessionStore::connect_meta(&backend, &root)
+            .await
+            .unwrap()
+            .create_meta(
+                &root,
+                "rename-me",
+                Some("test-model"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let _ = take_ref_read_counts();
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/rename-me/title")
+                    .method("PUT")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"title":"renamed"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            take_ref_read_counts().connect_scan,
+            2,
+            "the rename's two metadata lookups connect on their own: a \
+             non-list path must not be served by the list's store"
+        );
+
+        let first = meta_store(&state).await.unwrap();
+        let second = meta_store(&state).await.unwrap();
+        let (SessionStore::Sqlite { session: a, .. }, SessionStore::Sqlite { session: b, .. }) =
+            (&first, &second)
+        else {
+            panic!("a SQLite backend answers SQLite stores");
+        };
+        assert!(
+            !std::sync::Arc::ptr_eq(a, b),
+            "two meta_store calls must not share one connection"
+        );
+    }
+
+    /// `GET /api/sessions` carries every session's links for the sidebar's
+    /// one-line refs row: stored order, one entry per link with its `short`
+    /// form, `[]` for a session with none, and `state` ONLY where the chip
+    /// cache holds a fresh observation (a link nobody looked at prints its
+    /// number alone).
+    ///
+    /// The cost is measured, not inferred from rows that look right: ONE
+    /// whole-workspace link read, NO single-session read, and — the point of
+    /// [`list_store`] reusing the server's one list store — no `connect`, hence
+    /// no whole-database link-URL normalization scan. The first request pays
+    /// that one-time open (documented: "metadata storage is opened lazily by
+    /// request handlers"), so the measurement starts after it.
+    #[tokio::test]
+    #[cfg(feature = "sqlite")]
+    async fn list_sessions_carries_refs_from_one_batched_read() {
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let backend = crate::config::SessionBackend::Sqlite { path: None };
+        let state = rooted_state(
+            crate::session_factory::SessionFactory::test_factory_with_backend(
+                root.clone(),
+                backend.clone(),
+            ),
+        );
+        let store = SessionStore::connect_meta(&backend, &root).await.unwrap();
+        for id in ["links-two", "links-none"] {
+            store
+                .create_meta(&root, id, Some("test-model"), None, None, None, None)
+                .await
+                .unwrap();
+        }
+        let observed = "https://github.com/sidebar-refs-test/widget/pull/21";
+        store
+            .add_ref(&root, "links-two", "pr", observed)
+            .await
+            .unwrap();
+        store
+            .add_ref(
+                &root,
+                "links-two",
+                "issue",
+                "https://github.com/sidebar-refs-test/widget/issues/20",
+            )
+            .await
+            .unwrap();
+        // A cached observation feeds the dot; the issue has none.
+        crate::link_status::seed_for_test("pr", observed, cached_ready_status());
+
+        let app = router(state);
+        let get = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .header(header::AUTHORIZATION, "Bearer sekrit")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Vec<serde_json::Value>>(&body).unwrap()
+            }
+        };
+
+        // Open the (memoized) store and warm the short-TTL list cache: the
+        // first poll is the documented one-time connect. Everything the poll
+        // below pays is what every later 2 s tick pays.
+        let _ = get("/api/sessions").await;
+        let _ = take_ref_read_counts();
+        let rows = get("/api/sessions").await;
+        let row = |id: &str| -> serde_json::Value {
+            rows.iter()
+                .find(|row| row.get("id").and_then(|value| value.as_str()) == Some(id))
+                .and_then(|row| row.get("refs"))
+                .cloned()
+                .unwrap_or_else(|| panic!("{id} is listed with refs"))
+        };
+
+        let two = row("links-two");
+        let refs = two.as_array().expect("refs is an array");
+        assert_eq!(refs.len(), 2, "two links, two entries: {two}");
+        assert_eq!(refs[0]["short"], "#21");
+        assert_eq!(refs[0]["label"], "sidebar-refs-test/widget#21");
+        assert_eq!(refs[0]["kind"], "pr");
+        assert_eq!(refs[0]["url"], observed);
+        assert_eq!(
+            refs[0]["state"], "ready",
+            "the cached observation is the dot"
+        );
+        assert!(
+            refs[0]["state_age_secs"].as_u64().is_some(),
+            "the age of that observation goes out with it: {two}"
+        );
+        assert_eq!(refs[1]["short"], "#20", "stored order is kept");
+        assert_eq!(refs[1]["kind"], "issue");
+        assert!(
+            refs[1].get("state").is_none(),
+            "no cached observation omits `state` instead of inventing one: {two}"
+        );
+        assert_eq!(
+            row("links-none").as_array().map(Vec::len),
+            Some(0),
+            "a session with no link answers []"
+        );
+        assert_eq!(
+            take_ref_read_counts(),
+            RefReadCounts {
+                workspace: 1,
+                session: 0,
+                connect_scan: 0,
+            },
+            "one workspace read / no per-session read / no connect-time \
+             normalization scan: a session list must not re-open the database"
+        );
+
+        // No visible cap and no overflow count on the wire: the row carries
+        // EVERY link, because the sidebar lists them all (wrapping when they
+        // do not fit). A cap here would silently hide links.
+        for n in 60..72 {
+            store
+                .add_ref(
+                    &root,
+                    "links-many",
+                    "pr",
+                    &format!("https://github.com/sidebar-refs-test/widget/pull/{n}"),
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .create_meta(
+                &root,
+                "links-many",
+                Some("test-model"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        // Fixture counts cleared again: `add_ref` reads the session's list
+        // twice (existence check + the list it returns), and none of that is
+        // the poll.
+        let _ = take_ref_read_counts();
+        let rows = get("/api/sessions").await;
+        let many = rows
+            .iter()
+            .find(|row| row.get("id").and_then(|value| value.as_str()) == Some("links-many"))
+            .and_then(|row| row.get("refs"))
+            .and_then(|value| value.as_array())
+            .map(Vec::len);
+        assert_eq!(many, Some(12), "every link is listed, none is capped");
+        assert_eq!(
+            take_ref_read_counts(),
+            RefReadCounts {
+                workspace: 1,
+                session: 0,
+                connect_scan: 0,
+            },
+            "the next poll is still ONE read for all three sessions and no connect"
+        );
+    }
+
+    /// The sidebar regression: a link keeps the colour it was last seen to
+    /// have. The list endpoint used to read the chip's fresh-only cache, so
+    /// every dot in the sidebar went grey 60 s after the session was opened —
+    /// while the chip on top kept its colour (it holds its own response) — and
+    /// the row came back with NO `state` at all even though nothing had
+    /// actually happened to the link. An observation past `CACHE_TTL` must
+    /// still reach the list, WITH its age, and a link nobody observed must
+    /// still answer no state at all.
+    #[tokio::test]
+    async fn list_sessions_keeps_an_expired_state_with_its_age() {
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let backend = crate::config::SessionBackend::Sqlite { path: None };
+        let state = rooted_state(
+            crate::session_factory::SessionFactory::test_factory_with_backend(
+                root.clone(),
+                backend.clone(),
+            ),
+        );
+        let store = SessionStore::connect_meta(&backend, &root).await.unwrap();
+        store
+            .create_meta(
+                &root,
+                "ttl-refs",
+                Some("test-model"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let observed = "https://github.com/ttl-refs-test/widget/pull/61";
+        let never_observed = "https://github.com/ttl-refs-test/widget/pull/62";
+        store
+            .add_ref(&root, "ttl-refs", "pr", observed)
+            .await
+            .unwrap();
+        store
+            .add_ref(&root, "ttl-refs", "pr", never_observed)
+            .await
+            .unwrap();
+        // 185 s ago: three chip windows past, and exactly the shape the
+        // sidebar used to drop ("· 3 分钟前" once the frontend reads the age).
+        let stored_at = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(185))
+            .expect("this machine has been up for more than 185 s");
+        crate::link_status::seed_at_for_test("pr", observed, stored_at, cached_ready_status());
+        assert_eq!(
+            crate::link_status::cached_state("pr", observed),
+            None,
+            "the chip path has expired: this is what made the sidebar go grey"
+        );
+
+        let app = router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let rows = serde_json::from_slice::<Vec<serde_json::Value>>(&body).unwrap();
+        let refs = rows
+            .iter()
+            .find(|row| row.get("id").and_then(|v| v.as_str()) == Some("ttl-refs"))
+            .and_then(|row| row.get("refs"))
+            .and_then(|value| value.as_array())
+            .cloned()
+            .unwrap_or_else(|| panic!("ttl-refs is listed with its two refs: {body:?}"));
+
+        assert_eq!(refs.len(), 2, "both links are listed: {refs:?}");
+        let old = refs
+            .iter()
+            .find(|row| row.get("url").and_then(|v| v.as_str()) == Some(observed))
+            .expect("the observed link is listed");
+        assert_eq!(
+            old["state"], "ready",
+            "an expired observation still paints the dot: {old}"
+        );
+        let age = old["state_age_secs"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("the age travels with the state: {old}"));
+        assert!(
+            age >= 60,
+            "the reader is told the state is older than the chip window: {age}"
+        );
+        assert!(age < 300, "the age is a real age, not a sentinel: {age}");
+
+        let cold = refs
+            .iter()
+            .find(|row| row.get("url").and_then(|v| v.as_str()) == Some(never_observed))
+            .expect("the never-observed link is listed");
+        assert!(
+            cold.get("state").is_none(),
+            "a link nobody observed has no state (the empty grey ring): {cold}"
+        );
+        assert!(
+            cold.get("state_age_secs").is_none(),
+            "and therefore no age either: {cold}"
+        );
+    }
+
+    /// The JSONL backend has no ref table, so the list answers `refs: []` for
+    /// every row — the honest answer, not an error that would cost the user
+    /// their session list.
+    #[tokio::test]
+    async fn list_sessions_jsonl_answers_empty_refs() {
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let store = SessionStore::Jsonl;
+        for id in ["jsonl-a", "jsonl-b"] {
+            store
+                .create_meta(&root, id, Some("test-model"), None, None, None, None)
+                .await
+                .unwrap();
+        }
+        // No refs table at all: the list must not count as a link read in
+        // any shape — not a batch read, not a single-session read, and
+        // certainly no connect-time scan.
+        let _ = take_ref_read_counts();
+        let response = router(rooted_state(
+            crate::session_factory::SessionFactory::test_factory(root),
+        ))
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions")
+                .header(header::AUTHORIZATION, "Bearer sekrit")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(
+                row["refs"].as_array().map(Vec::len),
+                Some(0),
+                "JSONL answers [] per row, not an error: {row}"
+            );
+        }
+        assert_eq!(
+            take_ref_read_counts(),
+            RefReadCounts::default(),
+            "JSONL has no ref table: the honest empty answer reads nothing"
         );
     }
 
@@ -10389,6 +11345,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let response = router(state)
@@ -10477,6 +11435,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         summary_put(
@@ -10584,6 +11544,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         // More live main roots than the compact window keeps.
@@ -10759,6 +11721,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -11236,6 +12200,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         let app = router(state);
@@ -11330,6 +12296,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
         (state, root)
@@ -13470,6 +14438,8 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         })
     }

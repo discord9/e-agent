@@ -468,6 +468,10 @@ async function switchWorkspace(id, epoch) {
   // "wsId:s.id" 前缀，跨 ws 不冲突。保留后侧边栏 busy dot 与 subagent 展开状态
   // 在切换瞬间不消失，等 pollTasks/pollSessions 刷新。
   state.sessionId = null;
+  // 链接状态同样属于旧 workspace 的旧会话：不清掉的话，下一个 2 秒心跳会把
+  // 旧会话的 id 发到新服务器（那是别人的会话）。语义与 closeSession 里的
+  // clearChatRefs 一致 —— 会话没了，胶囊条也一起收掉。
+  clearChatRefs();
   state.sessionUsage = null;   // 累计用量不跨 workspace 携带
   state.lastUsage = null;      // live Usage 缓存同样不跨 workspace 携带
   state.lastList = (state.workspaceLists[ws.id] !== undefined) ? state.workspaceLists[ws.id] : [];

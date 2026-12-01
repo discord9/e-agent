@@ -537,6 +537,10 @@
     background: transparent;
     box-shadow: inset 0 0 0 1px var(--base0);
   }
+  /* 观测已经超过 5 分钟：颜色（结论）照旧，只把点调淡一点，说明它有年头了；
+     tooltip 写「上次观测 · N 分钟前」。绝不退回上面的空心灰环——那是在说
+     「查不到」，另一件事。 */
+  .chat-ref-dot.stale { opacity: 0.55; }
   /* 触屏：徽章只有 10px 字号，点偏就落到旁边的 `<a>` 上直接跳走。把它的点击
      热区横向扩到 24px（字号不变，左右负外边距抵掉布局增量），纵向用满 chip 的
      内容高度 —— 22px 的固定行高是上限，24px 高在这个行高里放不下。
@@ -2235,6 +2239,32 @@
   .tree-row:hover .tree-activity,
   .tree-row.current .tree-activity,
   .tree-activity:hover { color: var(--base02); }
+  /* 会话行的 PR/issue 行：每个链接 = 6px 状态点 + 纯数字（`●47●23`），点紧贴
+     数字，条目之间没有分隔字符。不设可见上限、不截断：一排装不下就自然换行。
+     换行只能用 flex wrap——条目之间没有空格就没有断行点，`white-space: normal`
+     单独给不出换行位置。 */
+  .tree-refs {
+    display: flex;
+    flex-wrap: wrap;
+    margin: 1px 0 0;
+    padding: 0;
+    font-size: 11px;
+    line-height: 1.35;
+    color: var(--base01);
+    white-space: normal;
+    max-width: 100%;
+  }
+  /* 一条链接不拆开：点与数字是一个整体，断行只发生在两条之间。 */
+  .tree-refs .tree-ref {
+    display: inline-flex;
+    align-items: center;
+  }
+  .tree-refs .tree-ref-dot {
+    display: inline-block;
+    vertical-align: middle;
+  }
+  .tree-row:hover .tree-refs,
+  .tree-row.current .tree-refs { color: var(--base02); }
   .tree-group { color: var(--base01); }
   /* 「+N 个更早的会话」按钮 */
   .tree-more {
