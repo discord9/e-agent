@@ -221,6 +221,7 @@ fn replay(episode: &Episode) -> Replayed {
         // argument.
         let started = call.background_started
             || (call.name == "bash"
+                && !call.error
                 && call
                     .args
                     .get("background")

@@ -159,6 +159,10 @@ struct MinedTurn {
     rounds: usize,
     /// Rounds that issued more than one call.
     batched_rounds: usize,
+    /// `BACKGROUND_REMINDER` batches where at least one call could not be
+    /// identified as a launch from its own arguments/result. The episode is
+    /// still usable, but its `background_started` flags are an approximation.
+    uncertain_background_batches: usize,
     /// Assistant messages that carried reasoning text.
     reasoning_messages: usize,
     completions: usize,
@@ -206,7 +210,7 @@ impl MinedTurn {
         let note = format!(
             "{file}:{lines}; {} round(s), {} batched; {} reasoning message(s); \
              {} completion(s); dropped {} synthetic, {} unanswered call(s); \
-             kept {} guard-answered slot(s)",
+             kept {} guard-answered slot(s); {} mixed/uncertain background batch(es)",
             self.rounds,
             self.batched_rounds,
             self.reasoning_messages,
@@ -214,6 +218,7 @@ impl MinedTurn {
             self.synthetic,
             self.unanswered,
             self.guard_answered,
+            self.uncertain_background_batches,
         );
         let calls: Vec<Value> = self
             .calls
@@ -406,8 +411,32 @@ fn mine_session(text: &str) -> (Vec<MinedTurn>, usize) {
                 // and must keep counting as waiting.
                 if text == BACKGROUND_REMINDER {
                     let batch = turn.batch_start.min(turn.calls.len());
+                    let mut saw_launch = false;
+                    let mut saw_other = false;
                     for call in &mut turn.calls[batch..] {
-                        call.background_started = true;
+                        // Only the call itself can say it launched background
+                        // work: its `background: true` argument or the
+                        // "started background task …" receipt. A read in the
+                        // same mixed batch must not inherit the flag.
+                        let arg_launch = !call.error
+                            && call
+                                .args
+                                .get("background")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                        let receipt = call
+                            .result
+                            .as_deref()
+                            .is_some_and(|result| result.contains("started background task"));
+                        if arg_launch || receipt {
+                            call.background_started = true;
+                            saw_launch = true;
+                        } else {
+                            saw_other = true;
+                        }
+                    }
+                    if saw_other || !saw_launch {
+                        turn.uncertain_background_batches += 1;
                     }
                 }
             }
@@ -487,6 +516,8 @@ struct Tally {
     turns_with_reasoning: usize,
     calls: usize,
     batched_rounds: usize,
+    /// Reminder batches whose launch calls could not all be identified.
+    uncertain_background_batches: usize,
     /// Emitted calls that carry a recorded result, and emitted calls that do
     /// not (`"result": null` — never a substitute).
     with_result: usize,
@@ -536,6 +567,10 @@ impl Tally {
         println!(
             "  calls that failed (\"error\": true): {}",
             self.error_calls
+        );
+        println!(
+            "  mixed/uncertain background batches: {} (background_started only on identifiable calls)",
+            self.uncertain_background_batches
         );
         println!(
             "  dropped calls: {} synthetic, {} unanswered; kept {} guard-answered slot(s)",
@@ -610,6 +645,7 @@ fn mine_real_sessions_when_opted_in() {
             tally.turns += 1;
             tally.calls += turn.calls.len();
             tally.batched_rounds += turn.batched_rounds;
+            tally.uncertain_background_batches += turn.uncertain_background_batches;
             for call in &turn.calls {
                 match &call.result {
                     Some(text) => {
@@ -862,9 +898,11 @@ mod extraction_tests {
         assert_eq!(bad, 0, "every fixture line is a SessionEntry");
         assert_eq!(turns.len(), 7, "one episode per turn that ran a tool round");
 
-        // Turn 1: the control turn, with the batch-level background flag.
+        // Turn 1: the reminder names no identifiable launch, so no call
+        // inherits the flag and the mixed batch is reported as uncertain.
         assert_eq!(turns[0].calls.len(), 2);
-        assert!(turns[0].calls.iter().all(|call| call.background_started));
+        assert!(!turns[0].calls.iter().any(|call| call.background_started));
+        assert_eq!(turns[0].uncertain_background_batches, 1);
         assert_eq!(turns[0].reasoning_messages, 0);
 
         // Turn 2: the completion is consumed by the round after it.
@@ -979,8 +1017,51 @@ mod extraction_tests {
             calls[1].background_started,
             "the launching round is the one the reminder belongs to"
         );
+        assert_eq!(
+            turns[0].uncertain_background_batches, 0,
+            "a single identifiable launch is not uncertain"
+        );
         // The event reference: round index per call.
         assert_eq!((calls[0].round, calls[1].round), (1, 2));
+    }
+
+    /// A mixed batch marks only the call that itself launched background work;
+    /// the read beside it stays a normal observation and the batch is flagged
+    /// as uncertain.
+    #[test]
+    fn a_mixed_background_batch_marks_only_the_launch() {
+        let entries = vec![
+            prompt("build and read"),
+            round(
+                None,
+                &[
+                    ("bash", r#"{"command":"cargo build","background":true}"#),
+                    ("read_file", r#"{"path":"a.txt"}"#),
+                ],
+            ),
+            result(
+                "call_0",
+                "bash",
+                "started background task 1: cargo build",
+                false,
+            ),
+            result("call_1", "read_file", "hello", false),
+            SessionEntry::Notice {
+                text: BACKGROUND_REMINDER.to_owned(),
+            },
+        ];
+
+        let (turns, bad) = mine_session(&session_text(&entries));
+        assert_eq!(bad, 0, "every fixture line is a SessionEntry");
+        assert_eq!(turns.len(), 1);
+        let calls = &turns[0].calls;
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].background_started, "the launch is identifiable");
+        assert!(
+            !calls[1].background_started,
+            "the read did not launch anything"
+        );
+        assert_eq!(turns[0].uncertain_background_batches, 1);
     }
 
     /// A result too long to record is cited by digest, never pasted as a

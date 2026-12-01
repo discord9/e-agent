@@ -153,6 +153,95 @@ fn g_skips_repeated_writes_unless_the_write_failed() {
     assert_eq!(watch.hits(), [Notice::Window]);
 }
 
+/// A successful side effect is real work: it resets C/D/E/F's streak state,
+/// so failures/wait commands on either side do not add up. The score, window,
+/// and latch are untouched.
+#[test]
+fn a_successful_side_effect_resets_wait_and_failure_streaks() {
+    // F: two identical read failures, a successful edit, then one more.
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    let error = "read failed: No such file or directory (os error 2)";
+    assert_eq!(
+        failed(&mut watch, "read_file", r#"{"path":"a.rs"}"#, error),
+        None
+    );
+    assert_eq!(
+        failed(&mut watch, "read_file", r#"{"path":"b.rs"}"#, error),
+        None
+    );
+    assert_eq!(
+        call(
+            &mut watch,
+            "edit_file",
+            r#"{"path":"c.rs","old":"x","new":"y"}"#,
+            "edited c.rs"
+        ),
+        None
+    );
+    assert_eq!(
+        failed(&mut watch, "read_file", r#"{"path":"d.rs"}"#, error),
+        None
+    );
+    assert!(
+        !watch.hits().contains(&Notice::SameError),
+        "the edit reset F: {:?}",
+        watch.hits()
+    );
+
+    // D: date, a successful edit, echo, date. Without the reset the third
+    // no-op would be D's third hit.
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    assert_eq!(bash(&mut watch, "date", "20:15"), None);
+    assert_eq!(
+        call(
+            &mut watch,
+            "edit_file",
+            r#"{"path":"d.rs","old":"x","new":"y"}"#,
+            "edited d.rs"
+        ),
+        None
+    );
+    assert_eq!(bash(&mut watch, "echo noop", "noop"), None);
+    assert_eq!(bash(&mut watch, "date", "20:16"), None);
+    assert!(
+        !watch.hits().contains(&Notice::Noop),
+        "the edit reset D: {:?}",
+        watch.hits()
+    );
+}
+
+/// A hit belongs to the step that produced it: a following successful write
+/// must not carry the previous A hit into its own `hits()`.
+#[test]
+fn a_hit_is_not_attributed_to_a_following_successful_write() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    let a = r#"{"path":"a.rs"}"#;
+    assert_eq!(call(&mut watch, "read_file", a, "same"), None);
+    assert_eq!(call(&mut watch, "read_file", a, "same"), None);
+    assert!(
+        watch.hits().contains(&Notice::Repeat),
+        "the second read is A's hit: {:?}",
+        watch.hits()
+    );
+    assert_eq!(
+        call(
+            &mut watch,
+            "write_file",
+            r#"{"path":"x.txt","content":"y"}"#,
+            "wrote x.txt"
+        ),
+        None
+    );
+    assert!(
+        watch.hits().is_empty(),
+        "the write must not inherit A's hit: {:?}",
+        watch.hits()
+    );
+}
+
 /// A guard answer truncates A/B's adjacency: `read → guard → read` is not a
 /// repeat, because the reads are not consecutive.
 #[test]

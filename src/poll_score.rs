@@ -417,10 +417,17 @@ impl PollWatch {
         background_started: bool,
         failed: bool,
     ) -> Option<Notice> {
+        // Each result entry owns this step's hit list; a side-effect call that
+        // returns early must not leave the previous step's A hit visible.
+        #[cfg(test)]
+        self.hits.clear();
         self.note_result(result);
         let parsed: Option<Value> = serde_json::from_str(arguments).ok();
         if !failed && (background_started || side_effect_tool(tool, parsed.as_ref())) {
             self.note_unobserved_call();
+            // A successful side effect IS real work: it ends C/D/E/F streaks
+            // (but leaves the score, window, and latch alone).
+            self.reset_work_state();
             return None;
         }
         self.observe(tool, arguments, result, background_started, failed)
@@ -428,10 +435,26 @@ impl PollWatch {
 
     /// One committed guard answer: it decays the score like any result, but
     /// the detectors never observe it and its window slot matches nothing. It
-    /// also truncates A/B's adjacency.
+    /// also truncates A/B's adjacency. A guard answer is not real work, so the
+    /// shell-wait/failure streaks are left alone.
     pub fn note_guard_result(&mut self, result: &str) {
+        #[cfg(test)]
+        self.hits.clear();
         self.note_result(result);
         self.note_unobserved_call();
+    }
+
+    /// Real work ends the shell-wait and failure streaks. It does NOT touch
+    /// the score, the G window, or the once-per-turn latch: those are separate
+    /// state, and a successful side effect can still be part of a thrashing
+    /// turn.
+    fn reset_work_state(&mut self) {
+        self.sleeps = 0;
+        self.noops = 0;
+        self.waits = 0;
+        self.wait_activity = false;
+        self.error = None;
+        self.errors = 0;
     }
 
     /// The turn's current score, for the replay harness and its tests.
@@ -621,12 +644,7 @@ impl PollWatch {
         // C, D: shell-only waiting. `sleep` is a no-op too, so both counters
         // accrue on it; C just fires first.
         if worked {
-            self.sleeps = 0;
-            self.noops = 0;
-            self.waits = 0;
-            self.wait_activity = false;
-            self.error = None;
-            self.errors = 0;
+            self.reset_work_state();
         }
         // A launch returns immediately: `bash background: true` with a `sleep`
         // inside is not a blocking wait, so it never feeds C.
