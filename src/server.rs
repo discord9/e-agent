@@ -781,11 +781,21 @@ pub struct SessionRefRow {
     /// The same observation's blocker axis: a merge conflict, a failing check,
     /// or a review asking for changes. `state` says what the link is, this
     /// says what stands in the way — the sidebar draws the combination (grey
-    /// draft + a ring, green ready + a ring), never one instead of the other.
+    /// draft + a ring, blue open + a ring), never one instead of the other.
     /// Absent from the JSON when false, so a row with nothing in the way keeps
-    /// the exact shape every backend already answered.
+    /// the exact shape every backend already answered. A link whose WATCH
+    /// STOPPED carries `false`: nobody is refreshing that observation, so its
+    /// ring would claim a blocker this row can no longer vouch for.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked: bool,
+    /// The blocker WORDS of the very same observation (`合并冲突` / `检查失败` /
+    /// `评审要求修改`), for the row's tooltip. They come from this row's own
+    /// `last_known` entry — never from another surface's cached line — so the
+    /// tooltip cannot explain the ring with a reason that belongs to a
+    /// different observation. Empty (and absent) when nothing is blocked, and
+    /// for a stopped watch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blockers: Vec<String>,
     /// Seconds since `state` was observed, measured when THIS response was
     /// built. It is not a string to display as-is: the frontend turns it into
     /// a local observation instant and recomputes the age while rendering, so
@@ -1507,20 +1517,34 @@ fn apply_session_refs(
             .iter()
             .map(|link| {
                 let known = crate::link_status::last_known_state(&link.kind, &link.url);
+                // A STOPPED watch is not refreshed any more, so its ring and its
+                // reasons would describe an observation nobody maintains — the
+                // chip already drops both (see `chatRefVisibleStatus`), and the
+                // row that survives a whole-table replacement must drop them
+                // too, or the two views disagree about the same link.
+                let live = crate::link_status::watch_stopped(&link.kind, &link.url).is_none();
                 SessionRefRow {
                     url: link.url.clone(),
                     label: link.label.clone(),
                     short: session_ref_short(link),
                     kind: link.kind.clone(),
-                    state: known.map(|(state, _, _)| state.to_owned()),
+                    state: known.as_ref().map(|known| known.state.to_owned()),
                     // The SECOND axis of the same observation: the sidebar row
                     // paints the state dot plus the blocker ring exactly like
                     // the chip, so one answer cannot carry a ring the other
                     // does not.
-                    blocked: known.is_some_and(|(_, blocked, _)| blocked),
+                    blocked: live && known.as_ref().is_some_and(|known| known.blocked),
+                    blockers: match (&known, live) {
+                        (Some(known), true) => known
+                            .blockers
+                            .iter()
+                            .map(|word| (*word).to_owned())
+                            .collect(),
+                        _ => Vec::new(),
+                    },
                     // Never an age without a state: both come from the same
                     // observation (and a `None` state is the empty ring).
-                    state_age_secs: known.map(|(_, _, age_secs)| age_secs),
+                    state_age_secs: known.map(|known| known.age_secs),
                 }
             })
             .collect();
@@ -5092,6 +5116,83 @@ mod tests {
             label: None,
             refs: Vec::new(),
         }
+    }
+
+    /// The sidebar row paints the SAME two axes the chip does, read from ONE
+    /// last-known observation — and drops both the ring and the reasons when
+    /// that link's watch STOPPED, exactly like the chip's
+    /// `chatRefVisibleStatus`. A row that kept the orange ring would claim a
+    /// blocker nobody is refreshing any more, and the row's tooltip would
+    /// explain it with a reason that belongs to the same dead observation.
+    #[test]
+    fn a_stopped_watch_clears_the_sidebar_row_s_ring_and_its_reasons() {
+        use crate::link_status::{BLOCKER_WORDS, OPEN, seed_for_test, status_for_test};
+
+        let live = "https://github.com/stopped-row-test/widget/pull/61";
+        let stopped = "https://github.com/stopped-row-test/widget/pull/62";
+        let mut blocked = status_for_test(OPEN, None, vec!["build".into()], None);
+        blocked.blocked = true;
+        blocked.blockers = vec![BLOCKER_WORDS[1]];
+        seed_for_test("pr", live, blocked.clone());
+        seed_for_test("pr", stopped, blocked);
+
+        let links = || {
+            let mut map = HashMap::new();
+            map.insert(
+                "stopped-row".to_owned(),
+                [live, stopped]
+                    .iter()
+                    .enumerate()
+                    .map(|(at, url)| crate::session_store::SessionRef {
+                        kind: "pr".to_owned(),
+                        url: (*url).to_owned(),
+                        label: format!("stopped-row-test/widget#6{at}"),
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            map
+        };
+        let mut rows = vec![sample_meta("stopped-row", None, true, false, false)];
+        apply_session_refs(&mut rows, links());
+
+        let refs = &rows[0].refs;
+        assert_eq!(refs.len(), 2, "both links are listed");
+        assert_eq!(
+            refs[0].state.as_deref(),
+            Some(OPEN),
+            "the lifecycle token comes from the observation"
+        );
+        assert!(refs[0].blocked, "and the second axis with it");
+        assert_eq!(
+            refs[0].blockers,
+            [BLOCKER_WORDS[1]],
+            "the reason is the SAME observation's, ready for the tooltip"
+        );
+        assert_eq!(refs[1].blockers, [BLOCKER_WORDS[1]]);
+
+        // The watcher gives up on the second link: nothing is refreshing that
+        // observation any more, so its ring and its reason go away. The state
+        // stays — it is still the last thing this process saw.
+        crate::ref_watch::stop_for_test("pr", stopped, true);
+        apply_session_refs(&mut rows, links());
+        let refs = &rows[0].refs;
+        assert!(refs[0].blocked, "the live link keeps its ring");
+        assert_eq!(refs[0].blockers, [BLOCKER_WORDS[1]]);
+        assert_eq!(
+            refs[1].state.as_deref(),
+            Some(OPEN),
+            "a stopped watch still reports what it last saw"
+        );
+        assert!(!refs[1].blocked, "but it paints no ring");
+        assert!(
+            refs[1].blockers.is_empty(),
+            "and it explains nothing with a stale reason"
+        );
+        // On the wire, "no ring, no reason" is the ABSENCE of both fields.
+        let wire = serde_json::to_value(&refs[1]).expect("a serializable row");
+        assert!(wire.get("blocked").is_none(), "{wire}");
+        assert!(wire.get("blockers").is_none(), "{wire}");
+        assert_eq!(wire["state"], OPEN, "{wire}");
     }
 
     #[test]
@@ -8775,12 +8876,12 @@ model = "deepseek-chat"
             .unwrap_or_else(|| panic!("the age travels with the state: {row}"));
         assert!((185..=186).contains(&age), "185 s is a real age: {age}");
         // ONE fact: the list's reader answers the same state and the same age.
-        let (sidebar_state, _sidebar_blocked, sidebar_age) =
-            crate::link_status::last_known_state("pr", observed).expect("observed once");
-        assert_eq!(row["state"], sidebar_state, "same state as the sidebar row");
+        let sidebar = crate::link_status::last_known_state("pr", observed).expect("observed once");
+        assert_eq!(row["state"], sidebar.state, "same state as the sidebar row");
         assert!(
-            age.abs_diff(sidebar_age) <= 1,
-            "same age as the sidebar row: chip {age} vs list {sidebar_age}"
+            age.abs_diff(sidebar.age_secs) <= 1,
+            "same age as the sidebar row: chip {age} vs list {}",
+            sidebar.age_secs
         );
         // The WHOLE observation travels, or the chip's popover would keep
         // printing an older answer than its own dot.

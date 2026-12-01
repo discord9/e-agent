@@ -1651,9 +1651,10 @@ async function main(){
             const closedBlocked = axisChip("closed", true);
             focusedChk("…and a closed one neither",
               closedBlocked.cls === "chat-ref-dot closed", "cls=" + closedBlocked.cls);
-            const readyBlocked = axisChip("ready", true);
-            focusedChk("ready + blocked is the same green dot with a ring (no state swap)",
-              readyBlocked.cls === "chat-ref-dot ready blocked", "cls=" + readyBlocked.cls);
+            const approvedBlocked = axisChip("approved", true);
+            focusedChk("approved + blocked stays the same blue dot, only the ring is added",
+              approvedBlocked.cls === "chat-ref-dot approved blocked",
+              "cls=" + approvedBlocked.cls);
             focusedChk("no blocker, no ring",
               axisChip("draft", false).cls === "chat-ref-dot draft"
               && axisChip("open", false).cls === "chat-ref-dot open");
@@ -1669,6 +1670,26 @@ async function main(){
               !!axisTreeDot
               && String(axisTreeDot.className) === "tree-ref-dot chat-ref-dot draft blocked",
               "sidebar=" + (axisTreeDot && String(axisTreeDot.className)));
+            // tooltip 的原因必须来自**这一行**（refs[].blockers），而不是 memo
+            // 里另一次观测的 state_line：环和解释必须是同一份观测，否则一个
+            // 「检查失败」的环会配上一句「合并冲突」。
+            const tipUrl = "https://github.com/acme/widget/pull/95";
+            rememberChatRefStatus("axis-ws3", tipUrl,
+              {state:"open", blocked:true, state_line:"进行中 · 合并冲突 · checks 3✓"});
+            const tipRef = {kind:"pr", url:tipUrl, label:"acme/widget#95", short:"#95",
+              state:"open", blocked:true, blockers:["检查失败"]};
+            const tipText = sidebarRefTip("axis-ws3", "axis-sid3", tipRef);
+            focusedChk("the sidebar tooltip takes its reason from THIS row's observation",
+              tipText === "#95 进行中 · 检查失败" && !tipText.includes("合并冲突"),
+              "tip=" + JSON.stringify(tipText));
+            // 没有 blockers 就只写状态词：绝不从 memo 的行里借一个原因过来。
+            const bareUrl = "https://github.com/acme/widget/pull/96";
+            rememberChatRefStatus("axis-ws3", bareUrl,
+              {state:"open", blocked:true, state_line:"进行中 · 合并冲突 · checks 3✓"});
+            const bareText = sidebarRefTip("axis-ws3", "axis-sid3",
+              {kind:"pr", url:bareUrl, label:"acme/widget#96", short:"#96", state:"open"});
+            focusedChk("a row without blockers says only the state word",
+              bareText === "#96 进行中", "tip=" + JSON.stringify(bareText));
             const axisMerged = buildSidebarRefs({id:"axis-sid2", refs:[
               {kind:"pr", url:"https://github.com/acme/widget/pull/94",
                label:"acme/widget#94", short:"#94", state:"merged", blocked:true}]}, "axis-ws2");
@@ -2747,7 +2768,22 @@ async function main(){
             const stoppedCalls = [];
             const stoppedStub = (url, opts = {}) => {
               const text = String(url);
-              if (/\/api\/sessions(\?|$)/.test(text)) return liveStub(url, opts);
+              if (/\/api\/sessions(\?|$)/.test(text)) {
+                // 服务端对**已停止监视**的链接不再给 `blocked`/`blockers`（那一份
+                // 观测没人再刷新了），所以侧边栏这一行也没有橙环、没有原因——和
+                // 胶囊把 `blocked` 清掉是同一个答案。
+                return resp(200, {
+                  partial: true,
+                  totals: { roots: 1, archived: 0, historical_children: 0, all: 1 },
+                  child_counts: {}, summaries: {},
+                  sessions: [{ id: "refs-live", title: "同一条链接", model: "kimi",
+                    status: "Idle", busy: false, active: true,
+                    created_at: "2024-01-01T00:00:00Z",
+                    last_active_at: "2024-01-01T00:00:00Z", entry_count: 3,
+                    refs: [Object.assign(liveRef(),
+                      { state: "open", state_age_secs: 95 })] }],
+                }, opts.signal);
+              }
               if (text.includes("/refs/status")) {
                 stoppedCalls.push(text);
                 return resp(200, JSON.stringify({ supported: true, statuses: {
@@ -2797,6 +2833,17 @@ async function main(){
               stoppedCalls.length >= 2 && liveDot() === "chat-ref-dot unknown"
               && /已停止监视/.test(livePop()),
               "calls=" + stoppedCalls.length + " dot=" + liveDot() + " pop=" + livePop());
+            const stoppedTreeDot = (() => {
+              const items = elsById["sidebarTree"].querySelectorAll(".tree-ref");
+              const item = items.find((candidate) => String(candidate.__refUrl || "") === liveUrl)
+                || items[0] || null;
+              const dot = item ? item.querySelector(".chat-ref-dot") : null;
+              return dot ? String(dot.className) : null;
+            })();
+            focusedChk("a stopped watch drops the sidebar's ring too (one link, one answer)",
+              stoppedTreeDot === "tree-ref-dot chat-ref-dot open"
+              && !String(stoppedTreeDot).includes("blocked"),
+              "sidebar=" + stoppedTreeDot + " chip=" + liveDot());
 
             /* ---- 心跳不换节点：浮层里正在聚焦的链接/按钮仍是同一个节点 ----
                整块 `textContent = ""` 重建会把 `<a>`/按钮一起换掉，键盘用户每

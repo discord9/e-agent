@@ -372,7 +372,7 @@ The `/api` surface (JSON except for the SSE endpoint):
 | GET | `/api/tasks` | running background tasks, all sessions |
 | DELETE | `/api/sessions/{id}/tasks/{task_id}` | cancel one background task |
 | GET | `/api/sessions/{id}/tasks/{task_id}/output` | full output of a running bash task |
-| GET | `/api/sessions/{id}/refs/status` | per-link chip state + one-line detail, `gh`-backed, 60-second memory cache; `?cache_only=1` answers the last known observation (state + `state_age_secs`, plus `watching: "stopped"` and its `reason` when the watcher gave up) without ever asking `gh`, which is what the 2-second heartbeat reads |
+| GET | `/api/sessions/{id}/refs/status` | per-link chip state + one-line detail, `gh`-backed, 60-second memory cache; `?cache_only=1` answers the last known observation (state + `blocked` + `state_age_secs`, plus `watching: "stopped"` and its `reason` when the watcher gave up) without ever asking `gh`, which is what the 2-second heartbeat reads |
 | POST | `/api/sessions/{id}/refs/watch` | "check now": wake the live session's PR watcher for one ordinary poll (202 `woken` / `nothing` / `rate-limited`, 409 when there is no watcher) |
 | GET | `/api/refs/search?number=29` | ids of this workspace's sessions whose stored link IS PR/issue 29 (`…/pull/29` or `…/issues/29`); `supported: false` on JSONL — the sidebar filter's number union |
 
@@ -430,8 +430,9 @@ The dot has **two independent axes**, and both are drawn at once:
 | absent | nothing in the way |
 
 The two combine instead of one replacing the other: a draft with conflicts is a
-grey dot with an orange ring, a ready PR whose review asks for changes is a
-green dot with an orange ring, and so on. There is no "needs you" *state* —
+grey dot with an orange ring, an `open` PR whose review asks for changes is the
+hollow blue dot with an orange ring, an `approved` PR with a failing check is a
+solid blue dot with the same ring, and so on. There is no "needs you" *state* —
 `state` answers what the link is and `blocked` answers whether it wants
 something from you. A **terminal** link (merged, closed) never paints the ring
 and never lists a reason, even when GitHub still reports `DIRTY` for it: a

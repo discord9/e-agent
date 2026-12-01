@@ -1742,9 +1742,10 @@ function chatRefStatusWord(status) {
   return line.split(" · ")[0].trim();
 }
 
-/* 状态行里出现的原因词：冲突 / 失败检查 / 要求修改。行由后端写、两个视图只是
-   读回来，所以措辞只有一份。终态（已合并/已关闭）的行里后端本来就不写这些
-   词，于是「终态不显示 blocked 原因」不用前端再判一次。 */
+/* 胶囊状态行里出现的原因词：冲突 / 失败检查 / 要求修改。
+   **只给胶囊用**（hover 文案、浮层）：胶囊拿到的 status 就是那一次观测本身，
+   所以从它自己的行里读原因是安全的。侧边栏不能用这个——那里只有一份 refs[]
+   行，原因跟着那一行走（`ref.blockers`），绝不从 memo 的旧行里猜。 */
 const CHAT_REF_BLOCKER_WORDS = ["合并冲突", "检查失败", "评审要求修改"];
 function chatRefStatusBlockers(status) {
   const line = String((status && (status.state_line || status.detail)) || "");
@@ -4367,11 +4368,13 @@ function sidebarRefTip(wsId, sessionId, ref) {
   if (!number) return "";
   const memo = ref.state ? memoChatRefStatus(wsId, ref.url) : undefined;
   const known = memo && memo.state === ref.state ? memo : undefined;
-  const knownLine = known && (known.state_line || known.detail);
-  const word = knownLine ? chatRefStatusWord(known) : "";
+  const word = known ? chatRefStatusWord(known) : "";
   let tip = "#" + number + (word ? " " + word : "");
-  // 原因跟在状态词后面（`#23 草稿 合并冲突`）：只说状态等于把原因藏起来。
-  for (const blocker of knownLine ? chatRefStatusBlockers(known) : []) {
+  // 原因只来自**这一行自己的那次观测**：服务端把同一条 last-known 的
+  // `blockers` 放在 refs[] 里（和 `state`、`blocked` 同一份），这里只读它。
+  // memo 只负责把 state 换成状态词；从别处的 state_line 里猜原因会把另一次
+  // 观测的原因配到这一行的环上，那是两处互相矛盾的真相。
+  for (const blocker of Array.isArray(ref.blockers) ? ref.blockers : []) {
     tip += " · " + blocker;
   }
   const unresolved = chatRefUnresolvedText(known);

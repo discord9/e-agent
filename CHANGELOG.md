@@ -15,20 +15,37 @@ does not yet follow semantic versioning strictly.
   check, or a `CHANGES_REQUESTED` review is in the way. The two are reported
   together, so a combination is shown instead of one token outranking the
   other: a draft with conflicts stays a grey draft dot and gains an orange
-  ring, a `ready` PR whose review asks for changes stays green and gains the
-  same ring. The state line leads with its own word now
-  (`草稿 · 合并冲突 · …`, `进行中 · 检查失败 · …`, `已批准 · 评审要求修改 · …`)
+  ring, an `open` PR whose review asks for changes keeps the hollow blue dot
+  and gains the same ring. The state line leads with its own word now
+  (`草稿 · 合并冲突 · …`, `进行中 · 检查失败 · …`)
   instead of a bare reason list, and the tooltips say the same thing. A
   **terminal** link (merged/closed) carries the flag in the data but paints no
-  ring and lists no reason: nobody has to act on a closed PR. `GET
-  /api/sessions` rows gained the same `blocked` field (absent when false, like
-  every other optional field), so the sidebar row and the chip cannot
-  disagree. The `link_ref`/`list_refs` tools report `status` plus a `blocked`
-  word list. A link whose watch stopped clears the ring with the rest of the
-  stale observation rather than leaving an orange ring nobody maintains.
+  ring and lists no reason (not the UI words, and not the GitHub tokens that
+  would restate them — no `merge dirty`, no `✗` rollup): nobody has to act on a
+  closed PR. `GET /api/sessions` rows gained the same `blocked` field plus the
+  `blockers` words behind it (both absent when there is nothing in the way,
+  like every other optional field), so the sidebar row and the chip cannot
+  disagree — and the row's tooltip explains its own ring with its own
+  observation instead of borrowing a reason from another one. A link whose
+  watch stopped clears the ring and the reasons on BOTH surfaces, because
+  nobody is refreshing that observation any more. A PR closed while still a
+  draft now reads `closed` rather than `draft`: a terminal state wins over the
+  `isDraft` flag. The `link_ref`/`list_refs` tools report `status` plus a
+  `blocked` word list.
 
 ### Added
 
+- **One advisory score for stalls, not eight notices** — the repeat/roll/poll
+  detectors now feed a single per-turn score (A/B add 2, the rest add 1); the
+  score decays by one whenever a tool result changes, and one advice notice goes
+  out when it reaches 3. A seventh signal catches a call that returns the same
+  result three times anywhere in the last twelve calls, so a loop that interleaves
+  other work is no longer invisible. Nothing ends a turn: the only terminal path
+  remains the unchanged-snapshot guard. An eighth signal counts the same call
+  returning five times anywhere in one turn, so a loop that interleaves dozens
+  of other calls is not invisible either. Replay of 3,975 real turns (124,832
+  calls): 10 reminders from the original detectors, 50 with the twelve-call
+  window, 35 with the whole-turn count, 57 with all of them (1.43%).
 - **Unresolved review comments are watched — and re-stated every 30 minutes** —
   the PR watcher now reads `reviewThreads` through the GraphQL request it
   already makes for the review decision (no extra request, no new scheduler,

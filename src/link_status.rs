@@ -749,12 +749,16 @@ fn pr_status(json: &Value) -> LinkStatus {
     // The lifecycle, with no blocker in the ladder: a draft is a draft whether
     // it conflicts or not, and a blocked non-draft is still OPEN/READY/… —
     // `blocked` carries what stands in the way.
-    let state = if draft {
-        DRAFT
-    } else if merged {
+    //
+    // A TERMINAL state wins over `isDraft`: `gh` keeps reporting `isDraft: true`
+    // on a PR that was closed while still a draft, and a closed PR is closed —
+    // not work in progress somebody is still writing.
+    let state = if merged {
         MERGED
     } else if !is_open {
         CLOSED
+    } else if draft {
+        DRAFT
     } else if settled && merge.as_deref() == Some("CLEAN") {
         READY
     } else if review == Some(ReviewDecision::Approved) {
@@ -772,7 +776,8 @@ fn pr_status(json: &Value) -> LinkStatus {
     // about its merge state. The `blocked` AXIS stays exactly as GitHub
     // reported it — the two surfaces that decide how to show a terminal link
     // are the line here and the frontend's dot, not a rewritten observation.
-    let reasons = blocked && !is_terminal(state);
+    let terminal = is_terminal(state);
+    let reasons = blocked && !terminal;
     let mut blockers = Vec::new();
     if reasons {
         for (hit, reason) in [
@@ -786,21 +791,27 @@ fn pr_status(json: &Value) -> LinkStatus {
             }
         }
     }
-    // A token that only restates a rendered reason is gone; one that carries
-    // something the reason does not (`merge behind`, an approval) stays.
-    if let Some(merge) = merge.filter(|_| !(reasons && conflict)) {
+    // A token that only restates a blocker is gone; one that carries something
+    // the blocker does not (`merge behind`, `merge clean`, an approval) stays.
+    // A TERMINAL link drops the blocker tokens too, not just the words: a
+    // `merge dirty` or a `review changes requested` on a merged PR would be a
+    // reason nobody can act on, printed in GitHub's jargon.
+    if let Some(merge) = merge.filter(|_| !conflict) {
         parts.push(format!("merge {}", merge.to_ascii_lowercase()));
     }
     if let Some(review) = review_token
         .filter(|review| !review.is_empty())
-        .filter(|_| !(reasons && changes_requested))
+        .filter(|_| !changes_requested)
     {
         parts.push(format!(
             "review {}",
             review.to_ascii_lowercase().replace('_', " ")
         ));
     }
-    if let Some(checks) = checks {
+    // The check rollup is data on a live link; on a terminal one a `3✓/1✗`
+    // would be the last blocker still talking, so only an all-green rollup is
+    // printed there.
+    if let Some(checks) = checks.filter(|_| !(terminal && failing)) {
         parts.push(checks.label());
     }
     if let Some(head) = text("headRefOid").and_then(short_sha) {
@@ -1066,15 +1077,21 @@ impl StatusCache {
     /// [`MAX_KNOWN`], dropped by [`Self::forget`] (possibly from another
     /// session's removal of the same URL), or never seen by this process
     /// since it started. It is not a statement about the link itself.
-    /// The last observation as `(state, blocked, age)`: one lock, one entry,
-    /// so the two axes a row paints can never come from different answers.
-    fn last_known(&self, key: &str, now: Instant) -> Option<(&'static str, bool, u64)> {
+    /// The last observation as a whole [`LastKnown`]: one lock, one entry, so
+    /// the two axes a row paints and the words it explains them with can never
+    /// come from different answers.
+    fn last_known(&self, key: &str, now: Instant) -> Option<LastKnown> {
         let entries = self
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let (fetched_at, status) = entries.get(key)?;
-        Some((status.state, status.blocked, known_age(*fetched_at, now)))
+        Some(LastKnown {
+            state: status.state,
+            blocked: status.blocked,
+            blockers: status.blockers.clone(),
+            age_secs: known_age(*fetched_at, now),
+        })
     }
 
     /// The WHOLE last known observation of one link with its age: the same
@@ -1392,13 +1409,33 @@ pub(crate) fn cached_status(kind: &str, url: &str) -> Option<LinkStatus> {
 /// [`forget`] dropped the same URL (the cache is one entry per link, shared
 /// by every session). The sidebar paints its empty ring for `None`; that ring
 /// has always meant "no state to show", never "this link is unknown upstream".
-/// The same observation carries BOTH axes: the state token AND whether that
-/// observation was blocked, because the sidebar row paints the same
-/// combination the chip does. A row that carried only the state would have to
-/// drop the ring the chip shows for the very same link.
-pub(crate) fn last_known_state(kind: &str, url: &str) -> Option<(&'static str, bool, u64)> {
+/// The same observation carries BOTH axes AND the words behind them, because
+/// the sidebar row paints the same combination the chip does: the state, the
+/// ring, and — in its tooltip — the reasons. All of it comes back as ONE
+/// [`LastKnown`], so a row can never pair a fresh state with an older reason.
+pub(crate) fn last_known_state(kind: &str, url: &str) -> Option<LastKnown> {
     let target = target(kind, url)?;
     cache().last_known(target.key(), Instant::now())
+}
+
+/// One link's last observation, as the session list needs it.
+///
+/// It is a value rather than a tuple because the row paints three things that
+/// MUST agree — the state dot, the blocker ring and the reason words in its
+/// tooltip — plus the age that says how old all of it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LastKnown {
+    /// The lifecycle token ([`DRAFT`], [`OPEN`], …).
+    pub state: &'static str,
+    /// Whether THIS observation was blocked (a conflict, a failing check, or a
+    /// review asking for changes).
+    pub blocked: bool,
+    /// The blocker words this observation actually hit, in [`BLOCKER_WORDS`]
+    /// order — the SAME list the state line and the `link_ref` tool print.
+    /// Empty when nothing is blocked, and always empty for a terminal link.
+    pub blockers: Vec<&'static str>,
+    /// Seconds since the observation was made, at the moment it was read.
+    pub age_secs: u64,
 }
 
 /// The same last known observation as [`last_known_state`], but WHOLE: the
@@ -1957,9 +1994,12 @@ mod tests {
         // when only the review is asking for changes.
         assert_eq!(open(None, Some("DIRTY"), green_checks()), OPEN);
         assert_eq!(open(None, Some("CLEAN"), mixed_checks()), OPEN);
+        // A review asking for changes comes with `mergeStateStatus = BLOCKED`
+        // upstream, never `CLEAN`: the PR is in flight, and the blocker is the
+        // other axis.
         assert_eq!(
-            open(Some("CHANGES_REQUESTED"), Some("CLEAN"), green_checks()),
-            READY
+            open(Some("CHANGES_REQUESTED"), Some("BLOCKED"), green_checks()),
+            OPEN
         );
         // Grey: a draft, blocked or not — work in progress keeps its own word.
         let draft = |merge| {
@@ -2079,10 +2119,8 @@ mod tests {
             );
             assert_eq!(
                 terminal.state_line,
-                format!(
-                    "{} · merge dirty · checks 3✓ · head 255e5c0",
-                    word(expected)
-                )
+                format!("{} · checks 3✓ · head 255e5c0", word(expected)),
+                "a terminal line says nothing about blockers"
             );
             let wire = serde_json::to_value(&terminal).expect("a serializable status");
             assert_eq!(wire["blocked"], json!(true), "{wire}");
@@ -2138,6 +2176,113 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    /// A terminal link is not asking for anything, so its line says NOTHING
+    /// about blockers — not the UI's words, and not the GitHub tokens that
+    /// would restate them (`merge dirty`, `review changes requested`, a `✗`
+    /// count). What is left is what a reader can still act on: the state, the
+    /// head, and an all-green rollup.
+    #[test]
+    fn a_terminal_line_says_nothing_about_blockers() {
+        let done = |merged_at: Option<&str>, merge: Option<&str>, checks: Value| {
+            pr_status(&pr_fixture(
+                "CLOSED",
+                false,
+                merged_at,
+                Some("CHANGES_REQUESTED"),
+                merge,
+                checks,
+            ))
+        };
+        // Every blocker at once: conflict, two failing checks, a review asking
+        // for changes.
+        let merged = done(
+            Some("2026-01-02T03:04:05Z"),
+            Some("DIRTY"),
+            named_failing_checks(),
+        );
+        assert_eq!(merged.state, MERGED);
+        assert!(
+            merged.blocked,
+            "the data layer still records what GitHub said"
+        );
+        assert!(merged.blockers.is_empty(), "but nothing is listed");
+        assert_eq!(merged.state_line, "已合并 · head 255e5c0");
+        for absent in [
+            "合并冲突",
+            "检查失败",
+            "评审要求修改",
+            "merge dirty",
+            "review changes requested",
+            "✗",
+            "build",
+            "test",
+        ] {
+            assert!(
+                !merged.state_line.contains(absent),
+                "{absent} must not survive on a terminal line: {}",
+                merged.state_line
+            );
+        }
+        // Closed without merging: the same silence.
+        let closed = done(None, Some("DIRTY"), named_failing_checks());
+        assert_eq!(closed.state, CLOSED);
+        assert_eq!(closed.state_line, "已关闭 · head 255e5c0");
+        assert!(!closed.state_line.contains("merge dirty"), "{closed:?}");
+        // Non-blocking information is NOT thrown away: a clean merge state and
+        // an all-green rollup still say what they say.
+        let clean = pr_status(&pr_fixture(
+            "CLOSED",
+            false,
+            Some("2026-01-02T03:04:05Z"),
+            None,
+            Some("CLEAN"),
+            green_checks(),
+        ));
+        assert!(!clean.blocked, "nothing is in the way here");
+        assert_eq!(
+            clean.state_line,
+            "已合并 · merge clean · checks 3✓ · head 255e5c0"
+        );
+    }
+
+    /// `gh` keeps `isDraft: true` on a PR that was closed (or merged) while
+    /// still a draft. Closed is closed: a terminal state wins over the flag,
+    /// because nothing about that PR is work in progress any more.
+    #[test]
+    fn a_terminal_state_wins_over_the_draft_flag() {
+        let closed_draft = pr_status(&pr_fixture(
+            "CLOSED",
+            true,
+            None,
+            None,
+            Some("DIRTY"),
+            green_checks(),
+        ));
+        assert_eq!(closed_draft.state, CLOSED, "{}", closed_draft.state_line);
+        let merged_draft = pr_status(&pr_fixture(
+            "CLOSED",
+            true,
+            Some("2026-01-02T03:04:05Z"),
+            None,
+            None,
+            json!([]),
+        ));
+        assert_eq!(merged_draft.state, MERGED);
+        // An OPEN draft is still a draft: the flag only loses to a terminal.
+        assert_eq!(
+            pr_status(&pr_fixture(
+                "OPEN",
+                true,
+                None,
+                None,
+                Some("CLEAN"),
+                green_checks()
+            ))
+            .state,
+            DRAFT
+        );
     }
 
     #[test]
@@ -2294,14 +2439,13 @@ mod tests {
             "{}",
             failed.state_line
         );
-        // Changes requested likewise drops the token it restates — and the
-        // state is the green `可合`, because the PR itself is ready: only the
-        // review stands in the way, which is exactly what the second axis is
-        // for.
-        let changes = blocked(Some("CHANGES_REQUESTED"), Some("CLEAN"), green_checks());
+        // Changes requested likewise drops the token it restates. The state is
+        // the in-flight `进行中`: GitHub reports `mergeStateStatus = BLOCKED`
+        // for a review asking for changes, so only the second axis says WHY.
+        let changes = blocked(Some("CHANGES_REQUESTED"), Some("BLOCKED"), green_checks());
         assert_eq!(
             changes,
-            "可合 · 评审要求修改 · merge clean · checks 3✓ · head 255e5c0"
+            "进行中 · 评审要求修改 · merge blocked · checks 3✓ · head 255e5c0"
         );
         assert!(!changes.contains("review changes requested"), "{changes}");
         // `merge behind` is not a restatement of any reason, so it stays.
@@ -3063,14 +3207,21 @@ mod tests {
         );
         assert_eq!(cached_state("pr", url), None, "the chip path stays strict");
 
-        let (state, blocked, age) =
-            last_known_state("pr", url).expect("the last known state is still there");
+        let known = last_known_state("pr", url).expect("the last known state is still there");
         assert_eq!(
-            state, READY,
+            known.state, READY,
             "the colour does not disappear because the observation got old"
         );
-        assert!(!blocked, "and neither axis is invented on the way out");
-        assert!((300..360).contains(&age), "the age is reported: {age}");
+        assert!(
+            !known.blocked,
+            "and neither axis is invented on the way out"
+        );
+        assert!(known.blockers.is_empty(), "nor a reason");
+        assert!(
+            (300..360).contains(&known.age_secs),
+            "the age is reported: {}",
+            known.age_secs
+        );
 
         // The age arithmetic itself, with no clock involved: an entry stored
         // 185 s before `now` is 185 s old.
@@ -3078,11 +3229,20 @@ mod tests {
         let now = Instant::now();
         let mut blocked = status_for_test(OPEN, None, Vec::new(), None);
         blocked.blocked = true;
+        blocked.blockers = vec![BLOCKER_WORDS[1]];
         cache.store("owner/repo#1 (pr)", now, blocked);
+        let known = cache
+            .last_known("owner/repo#1 (pr)", now + Duration::from_secs(185))
+            .expect("observed once");
         assert_eq!(
-            cache.last_known("owner/repo#1 (pr)", now + Duration::from_secs(185)),
-            Some((OPEN, true, 185)),
-            "the state and the blocker axis are one answer, never two reads"
+            (known.state, known.blocked, known.age_secs),
+            (OPEN, true, 185),
+            "the state, the blocker axis and the age are one answer, never three reads"
+        );
+        assert_eq!(
+            known.blockers,
+            vec![BLOCKER_WORDS[1]],
+            "and the REASON comes from that same entry, in the row that paints the ring"
         );
         assert_eq!(
             cache.last_known("owner/repo#2 (pr)", now),
@@ -3108,9 +3268,11 @@ mod tests {
         let later = now + Duration::from_secs(185);
 
         assert_eq!(
-            cache.last_known("owner/repo#7 (pr)", later),
-            Some((OPEN, true, 185)),
-            "the sidebar's reader"
+            cache
+                .last_known("owner/repo#7 (pr)", later)
+                .map(|known| { (known.state, known.blocked, known.blockers, known.age_secs) }),
+            Some((OPEN, true, vec![BLOCKER_WORDS[1]], 185)),
+            "the sidebar's reader: both axes, the reason and the age"
         );
         let (full, age) = cache
             .last_known_full("owner/repo#7 (pr)", later)
