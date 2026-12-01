@@ -19,7 +19,6 @@
 | 发消息 | POST /api/sessions/{id}/prompt | 202 Accepted；随后 SSE 有事件（`text` 或 `prompt` 字段皆可） | 🖐（需模型） |
 | 取消 turn | POST /api/sessions/{id}/cancel | 202 | 🖐 |
 | compact | POST /api/sessions/{id}/compact | 202；会话可继续（压缩 delta 只进 handler，不刷滚动条） | 🖐 |
-| 删除会话 | DELETE /api/sessions/{id} | 204（NO_CONTENT）；列表消失、transcript 保留 | 🤖 |
 | fork | CLI `--fork <id> --at N` | 新 `fork-…` 会话（N 为 1-based turn 边界） | 🖐 |
 | btw | POST /api/sessions/{id}/btw | 201 + `btw-…` id；F2/任务面板可见；可 attach 继续对话 | 🖐（**曾 500，回归重点**）|
 | undo | POST /api/sessions/{id}/undo + TUI `/undo` | 200 文件回滚（`{"ok":true,"message":"已撤销…"}`）；空栈 409 中文报错 | 🤖/🖐 |

@@ -261,6 +261,26 @@ mutually exclusive with `role` and `resume`, and the parent must have a
 completed turn (a mid-turn compaction is rejected). This is the only case where
 a subagent gets MCP tools.
 
+`model: "acp"` runs the child on an external ACP (Agent Client Protocol) agent
+instead of a provider model: `[acp]` names the program (`binary`/`args`,
+default `agy acp --stdio`) and `model: "acp"` is the only entry — there is no
+ACP `[models]` profile and `/model` never offers it. The child is an ordinary
+delegated session in every other respect: it has a sidebar row and its own
+transcript, can be watched in the child view, is continued with `resume` and
+reached with `send_message`. The AGENT holds the conversation, so a turn sends
+only the newest task text: the first turn runs `session/new` and persists the
+returned id in the session row (`sessions.acp_session_id`), and a later process
+reopens the same conversation with `session/load`. Live `session/update`
+chunks reach the child's view as `[acp] …` progress lines, except during a
+`session/load` replay — restored history is not new progress, and e-agent
+already holds that transcript. A `session/request_permission` becomes ONE
+ordinary question on the child's own frontend whose options ARE the agent's own
+(the chosen id goes back verbatim); an unanswered or cancelled question sends
+`cancelled`, so nothing is granted silently and nothing is remembered. The
+agent authenticates itself — e-agent reads no OAuth token for it — and, exactly
+like `acp_prompt`, it runs with `bash`'s ambient authority rather than the
+cap-std file sandbox.
+
 Subagents always run in the background without blocking the main agent; there
 is no foreground mode. The immediate tool result includes both the background
 task number and subagent session ID, and its completion includes that same
@@ -351,7 +371,8 @@ The `/api` surface (JSON except for the SSE endpoint):
 | GET | `/api/sessions/{id}/events` | SSE: snapshot, then live events |
 | GET | `/api/sessions/{id}/history` | segmented history (head or older) |
 | GET | `/api/sessions/{id}/summary` | per-turn summary cache (desktop pet) |
-| POST | `/api/sessions/{id}/prompt` | queue a prompt |
+| POST | `/api/sessions/{id}/prompt` | queue a prompt; with `call_id`, answer the waiting question |
+
 | POST | `/api/sessions/{id}/btw` | fork into a persistent subagent |
 | GET | `/api/sessions/{id}/fork-candidates` | turn boundaries to fork at |
 | POST | `/api/sessions/{id}/fork` | fork at a turn boundary into a `fork-…` session |
@@ -371,6 +392,188 @@ The `/api` surface (JSON except for the SSE endpoint):
 | GET | `/api/tasks` | running background tasks, all sessions |
 | DELETE | `/api/sessions/{id}/tasks/{task_id}` | cancel one background task |
 | GET | `/api/sessions/{id}/tasks/{task_id}/output` | full output of a running bash task |
+| GET | `/api/sessions/{id}/refs/status` | per-link chip state + one-line detail, `gh`-backed, 60-second memory cache; `?cache_only=1` answers the last known observation (state + `blocked` + `state_age_secs`, plus `watching: "stopped"` and its `reason` when the watcher gave up) without ever asking `gh`, which is what the 2-second heartbeat reads |
+| POST | `/api/sessions/{id}/refs/watch` | "check now": wake the live session's PR watcher for one ordinary poll (202 `woken` / `nothing` / `rate-limited`, 409 when there is no watcher) |
+| GET | `/api/refs/search?number=29` | ids of this workspace's sessions whose stored link IS PR/issue 29 (`…/pull/29` or `…/issues/29`); `supported: false` on JSONL — the sidebar filter's number union |
+
+Answering a waiting question posts `{"text", "call_id"}`. `request_user_input`
+options are suggestions — the human may always answer in their own words — while an
+ACP permission answer must be exactly one of the offered ids.
+
+### Session links
+
+A session can hold pull-request, issue, and plain links (`link_ref`,
+`list_refs`, `unlink_ref`; SQLite/Greptime backends only, and MAIN SESSION ONLY
+— a subagent is offered none of the three and never watches anything, because
+it exists to finish one delegated task and must not start turns of its own).
+A link is named ONE way — `ref`: a number (`27` or `#27`, and no other
+spelling: a prefix may not declare a kind) or a full URL. No input states a
+kind: a number is resolved against the session's git `origin`/`repo` and GitHub
+decides whether it is a pull request or an issue (one repository shares one
+number space, and only a pull request carries GitHub's `pull_request` field).
+When GitHub cannot answer — the number exists nowhere, or the lookup cannot run
+— the add is an error and NOTHING is stored: a guessed kind would file a row, a
+chip and a watch against the wrong object, so pass the full URL instead. A
+URL's path decides (`/pull/N` → pull request, `/issues/N` → issue) and every
+other URL is a plain link. The web editor's single input takes the same forms,
+and a link is removed by the exact URL `list_refs` returned (never by number).
+A
+GitHub PR/issue link is stored as the OBJECT it denotes: the URL is
+canonicalized on the way in (`https://github.com/Owner/Repo/pull/27#discussion`
+→ `https://github.com/owner/repo/pull/27`, `/pulls/` → `/pull/`, an issue keeps
+`/issues/`), so one pull request is one row however it was typed, and adding
+another spelling of a linked object is an idempotent no-op that returns the
+existing row. Every other URL is stored exactly as given. Existing databases are
+normalized once on open (a fragment and a differently-cased duplicate collapse
+into one row, earliest position kept). In
+the web UI each link is a chip: the label stays the full identity
+(`owner/repo#27`), shortened to `#27` when the link lives in the session's own
+repository — that session's
+`origin` already names it — and the chip carries at most one small state dot:
+
+The dot has **two independent axes**, and both are drawn at once:
+
+| Dot shape | `state` — what the link IS |
+|-----------|----------------------------|
+| green, solid | ready: open, merge clean, every check settled and green (or no checks) |
+| blue, solid | approved, but not green yet (pending checks, `BEHIND`, a merge state GitHub cannot compute) |
+| blue, hollow ring | open, in flight |
+| grey, solid | draft |
+| purple, solid | merged |
+| dark red, solid | closed without merging |
+| grey, hollow ring | the lookup was attempted and failed (`unknown`) |
+| *(none)* | never observed, or a plain link; nothing was looked up |
+
+| Orange outline | `blocked` — what stands in the way |
+|----------------|-------------------------------------|
+| present | a merge conflict (`DIRTY`), a failing check, or a review requesting changes |
+| absent | nothing in the way |
+
+The two combine instead of one replacing the other: a draft with conflicts is a
+grey dot with an orange ring, an `open` PR whose review asks for changes is the
+hollow blue dot with an orange ring, an `approved` PR with a failing check is a
+solid blue dot with the same ring, and so on. There is no "needs you" *state* —
+`state` answers what the link is and `blocked` answers whether it wants
+something from you. A **terminal** link (merged, closed) never paints the ring
+and never lists a reason, even when GitHub still reports `DIRTY` for it: a
+closed PR is not asking for anything. A chip also carries a small
+count badge when the pull request has **unresolved review comments** (`3`, or
+`3+` when the count stopped at the 500-thread cap); a link whose count was never
+read shows no badge — "not read" is not "none". Hovering or focusing a chip
+opens a real popover (a native `title` tooltip cannot hold links): the label and
+the title are the new-tab link to the PR/issue, followed by the state line
+`state · merge · review · checks · head`, the diff size `+1,234 / −567 · 12 个文件`
+when it was read, the failing check names when a check is failing, and the
+unresolved-comment count. There is no separate "open" row: the title is the
+entry. A plain link's popover is its label, which is the link. Escape
+closes it; moving away closes after a short grace so the pointer can travel
+into it; focusing the chip and tabbing enters its links. The expanded editor
+row is the same clickable link. A plain link has no dot and no status.
+
+Statuses are read from the `gh` CLI, cached in memory for 60 seconds per
+(repo, number), and never written to the session store. They are read when a
+frontend opens a session's links, when a link is added (one immediate,
+non-blocking fetch), and when the user explicitly retries one link or refreshes
+all links in the header. A failed observation is `unknown` (muted ring); a link
+this process never observed has no dot at all. The dot is not a button — the
+chip's click still opens the link. A failed link's popover offers `重试`, a
+never-observed one offers `查询状态`, and the header's `↻` refreshes every link
+of the session, all without starting a model turn. A plain link has no status.
+The `👁` next to `↻` is a different action: it wakes the **watcher** (see
+below) for one ordinary poll now — not a chip refresh. Its feedback is the
+existing transient banner, and a session with no watcher (subagent, closed)
+answers 409 instead of pretending.
+
+The tools (`list_refs`, `link_ref`, `unlink_ref`) report a `status` token only
+when the in-memory cache already holds an observation: a cache miss omits the
+field (no placeholder, no `gh` call from the tool), a failed observation is
+`"unknown"`, and a successful one is the lifecycle token (`open`, `draft`,
+`ready`, `approved`, `merged`, `closed`). The second axis rides beside it as
+`blocked` — a list of the blocker words (`["合并冲突"]`, `["检查失败"]`, …),
+absent when nothing is in the way — so a caller never has to read the token to
+find out whether the link wants something. A plain link never has a status
+field.
+
+#### PR/issue watcher
+
+While a session is live, its linked open PRs and issues are also watched
+independently of the web UI: one hidden task in the session's existing
+background registry polls every five minutes. Each independently mutable
+resource revalidates with its own `If-None-Match` (the PR document, check runs,
+commit statuses, reviews), while comment lists are bounded by
+`issues/{n}/comments?since=` / review-comment watermarks. An unchanged poll
+therefore sends only conditional reads for those REST resources — plus ONE
+unconditional request per pull request, the GraphQL read of GitHub's aggregate
+`reviewDecision` and of the first page of its `reviewThreads` (neither is
+exposed by a REST resource, neither answer carries a validator, and one
+document answers both). It produces nothing to report: a `304` on a
+resource and an unchanged answer to that one request are both "no change", and
+a change reads the nested resources it needs. A `403`/`429` pauses the whole
+watcher until `X-RateLimit-Reset`.
+
+Five minutes is the default cadence, not a rule: a frontend "check now" (`👁`)
+waking the session — one `POST /api/sessions/{id}/refs/watch` — makes the SAME
+loop run its ordinary tick immediately (same staging, baselines, notice rules
+and cursors; only the unresolved-comment reminder's own thirty-minute period is
+skipped, because the human asked), through the session's existing command
+channel. It is never a way around a rate limit: while a `403`/`429` window is in
+force the wake issues no request and reports the reset instead.
+
+Only transitions become a turn: checks going from all-passing (or pending) to
+failing, a review decision becoming changes-requested or approved, a merge, a
+close, and new comments/reviews. An unchanged state produces nothing — the
+unresolved-count reminder below is the one deliberate exception, and even that
+never states the same display value twice in a row: it repeats on its period,
+not on every read. Several changes found in one poll coalesce into one message. Merged and closed links are dropped and never polled again.
+The first observation of a link (including every restart) is a silent
+baseline: the watcher records current state and the comment watermark, so it
+never reports the past. Adding a link while the session is live uses the same
+add-time status observation as that baseline: the immediate add fetch is
+silent, the add itself never produces a turn, and the first transition after
+the add does.
+
+The unresolved review-thread count is the ONE thing that is also repeated,
+because it is a number that can sit still for days: a change — `0 → N`, `N → M`,
+`N → 0` — is one notice, and while the count stays above zero the link states it
+again every thirty minutes, each link on its own clock, so the human is not
+their own reminder. Three shapes say it:
+
+```text
+PR owner/repo#27 有 3 条未解决评论
+PR owner/repo#27 当前无未解决评论
+PR owner/repo#27 未解决评论已清零
+```
+
+The third claims a clearing, so it is used only when a count was READ as a
+positive number before; an unknown count that reads zero is the neutral first
+count instead. A count that ran past the first page of `reviewThreads` is a
+floor and prints `3+` (the threads are read once per poll, never paged: the
+notice does not cost a second request), and `3+` and `3` are two different
+display values, so each is stated once. A count that could not be read is never
+stated at all — "not read" is not `0`, so a failing read cannot report a pull
+request as clean. The add-time baseline of a link is that same FIRST page, never
+the chip's total across pages: the two answer different questions and comparing
+them would invent a change. `👁` answers with a value that differs from the last
+value this link announced — `当前无未解决评论` included — instead of waiting
+out that half hour, and never restates that last announced value, not even
+after the period has run out: a press answers, it does not repeat, so an
+unreadable read in between cannot make an already stated count look new.
+
+The message is delivered through the existing durable `Notice` projection, so
+the transcript renders a dim notice rather than a user bubble, while the model
+sees the same text as a user-shaped message:
+
+```text
+[自动检测 · 非用户消息] PR owner/repo#27 检查失败：build, test（2 项）
+discord9 · "这版先别合，测试挂了"
+——本消息由 PR 监视自动生成，不是用户发言；请据此判断并采取必要行动。
+```
+
+There is no gate or confirmation: the notice is committed durably, arms one
+ordinary model turn, and the model acts under its normal rules. The watcher
+holds no persisted state, shares the session's lifetime (runner drop, session
+teardown/delete, and process exit all abort it), and never impersonates the
+human in the notice, a bubble, or `send_message`.
 
 ## MCP (local servers)
 
@@ -518,5 +721,19 @@ starts.
   background waits.
 - MCP is local stdio servers only; no remote HTTP/SSE, OAuth, resources,
   prompts, or server restart.
+- Session links have no webhooks, no dedicated scheduler or process, and no
+  persisted watcher state. The watcher is one task in the session's existing
+  background registry, polls only open PR/issue links every five minutes with
+  ETag/rate-limit handling, and drops merged/closed links. A chip's state stays
+  a 60-second in-memory `gh` read (`unknown` whenever that read fails), with no
+  status for plain links.
+- An ACP agent is a delegate entry (`model = "acp"`), never a switchable
+  session model: no ACP `[models]` profile, one transport shared with
+  `acp_prompt`, no MCP injection into the agent, no process pool, no
+  remembered permission grants (every request is answered on its own), and no
+  OAuth/token handling — the agent authenticates itself.
+- No cross-forge link canonicalization: only GitHub PR/issue object URLs are
+  folded into one row. A GitLab or plain URL keeps the text it was given, so
+  two spellings of it remain two links.
 - The web server has no multi-user model: one token, one workspace per process.
 - Windows support is narrower than Linux (see the sandbox notes above).

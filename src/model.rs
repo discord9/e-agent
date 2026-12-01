@@ -24,8 +24,10 @@ pub enum ConfiguredModelKind {
     Chat(OpenAiModel),
     Codex(CodexModel),
     /// An external ACP agent process. Cloning gives a fresh, unspawned
-    /// conversation (each model instance owns its own child).
-    Acp(AcpModel),
+    /// conversation (each model instance owns its own child). Boxed because
+    /// the agent's configuration and store make it far larger than a wire
+    /// model, and most sessions are not ACP.
+    Acp(Box<AcpModel>),
 }
 
 /// A configured model with an optional display name (profile key) for UI
@@ -53,10 +55,23 @@ impl ConfiguredModel {
         }
     }
 
+    /// An external ACP agent as a session's model. Its display name is the
+    /// reserved `acp` entry (never the agent binary), so the child's session
+    /// row and task label say which model it runs on.
     pub fn acp(model: AcpModel) -> Self {
         Self {
-            kind: ConfiguredModelKind::Acp(model),
-            display: None,
+            kind: ConfiguredModelKind::Acp(Box::new(model)),
+            display: Some(crate::config::ACP_MODEL.to_owned()),
+        }
+    }
+
+    /// The ACP agent inside this configuration, if it is one. A delegate
+    /// binds it to the child's own workspace, store and session id before the
+    /// child spawns, so the same resolved model can serve every child.
+    pub fn acp_mut(&mut self) -> Option<&mut AcpModel> {
+        match &mut self.kind {
+            ConfiguredModelKind::Acp(model) => Some(model.as_mut()),
+            _ => None,
         }
     }
 

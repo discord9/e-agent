@@ -310,8 +310,8 @@ say "F: web POST /api/sessions child returned HTTP 201 despite stale inbound row
 pg "DELETE FROM running_tasks WHERE workspace_id='$WORKSPACE' AND session_id='$CHILD_ID' AND task_id=$OWN_TASK"
 pg "DELETE FROM running_tasks WHERE workspace_id='$WORKSPACE' AND session_id='$PARENT' AND task_id=$INBOUND_TASK"
 [[ "$(pg "SELECT count(*) FROM running_tasks WHERE workspace_id='$WORKSPACE' AND (session_id='$CHILD_ID' AND task_id=$OWN_TASK OR session_id='$PARENT' AND task_id=$INBOUND_TASK)")" == 0 ]] || fail "exact fixture rows remain"
-curl -fsS "${AUTH[@]}" -X DELETE "$BASE/api/sessions/$CHILD_ID" >/dev/null
-curl -fsS "${AUTH[@]}" -X DELETE "$BASE/api/sessions/$PARENT" >/dev/null
+# `sessions` is an append-only audit log (no delete endpoint), so this
+# run's metadata rows stay behind in the isolated test workspace.
 [[ "$(pg "SELECT count(*) FROM running_tasks WHERE workspace_id='$WORKSPACE'")" == 0 ]] || fail "isolated workspace still has running_tasks rows"
 KEEP_ARTIFACTS=0
 say "PASS: stale-owner Greptime delegate/web resume E2E; exact fixture rows cleared"

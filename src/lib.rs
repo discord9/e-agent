@@ -1,15 +1,17 @@
-pub mod acp_client;
 pub mod acp_model;
 pub mod agent;
 pub mod codex;
 pub mod codex_auth;
 pub mod config;
 pub mod delegate;
+pub mod link_status;
 pub mod markdown;
 pub mod mcp;
 pub mod model;
 pub mod output_receipt;
+mod poll_score;
 pub mod quota;
+pub mod ref_watch;
 pub mod roles;
 pub mod runner;
 pub mod server;

@@ -1730,72 +1730,6 @@ fn reports_missing_model_and_provider() {
 }
 
 #[test]
-fn resolves_acp_profile_without_model_provider_or_credentials() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = write_config(
-        temp.path(),
-        r#"
-[models."acp/stub"]
-kind = "acp"
-command = "acp-stub"
-args = ["--stdio"]
-"#,
-    );
-    let resolved = Config::from_path(&path)
-        .unwrap()
-        .resolve(Some("acp/stub"))
-        .unwrap();
-    assert_eq!(resolved.auth, AuthMode::Acp);
-    assert_eq!(resolved.command.as_deref(), Some("acp-stub"));
-    assert_eq!(resolved.args, ["--stdio"]);
-    // An ACP agent authenticates itself: no provider endpoint/key is needed.
-    assert!(resolved.base_url.is_empty());
-    assert!(resolved.api_key.is_empty());
-    assert_eq!(resolved.display, "acp/stub");
-}
-
-#[test]
-fn acp_profile_without_command_is_a_config_error_naming_the_profile() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = write_config(
-        temp.path(),
-        r#"
-[models."acp/stub"]
-kind = "acp"
-"#,
-    );
-    let error = Config::from_path(&path)
-        .unwrap()
-        .resolve(Some("acp/stub"))
-        .unwrap_err();
-    let text = format!("{error:#}");
-    assert!(text.contains("model profile `acp/stub`"), "{text}");
-    assert!(text.contains("`command`"), "{text}");
-}
-
-#[test]
-fn unknown_profile_kind_is_a_config_error_naming_the_profile() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = write_config(
-        temp.path(),
-        r#"
-[providers.p1]
-base_url = "http://one"
-[models."p1/m1"]
-model = "m1"
-kind = "telepathy"
-"#,
-    );
-    let error = Config::from_path(&path)
-        .unwrap()
-        .resolve(Some("p1/m1"))
-        .unwrap_err();
-    assert!(
-        format!("{error:#}").contains("model profile `p1/m1` has unsupported kind `telepathy`")
-    );
-}
-
-#[test]
 fn resolves_keyless_local_provider_without_credentials() {
     let temp = tempfile::tempdir().unwrap();
     let path = write_config(
@@ -3780,4 +3714,126 @@ writable_paths = ["./p"]
         .0,
         "unknown"
     );
+}
+
+#[test]
+fn the_acp_entry_is_never_a_switchable_session_model() {
+    // `acp` is a delegate entry (and a `[roles]` value), not a model profile:
+    // a `/model acp` switch would install an agent into a session built for a
+    // provider wire, so the autocomplete never offers it.
+    let temp = tempfile::tempdir().unwrap();
+    let path = write_config(
+        temp.path(),
+        r#"
+[acp]
+binary = "acp-stub"
+
+[providers.p1]
+base_url = "http://one"
+
+[models."p1/m1"]
+model = "m1"
+
+[roles]
+# A role may be routed to the ACP entry; that must not make it switchable.
+acp = "acp"
+"#,
+    );
+    let config = Config::from_path(&path).unwrap();
+    assert_eq!(config.model_profiles(), vec!["p1/m1".to_owned()]);
+    assert_eq!(config.acp().unwrap().binary, "acp-stub");
+}
+
+#[test]
+fn parses_acp_section_with_defaults_and_overrides() {
+    // Absent section: no `acp_prompt` tool at all (opt-in).
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("key"), "key").unwrap();
+    let base = r#"
+default = "kimi/k3"
+[providers.kimi]
+base_url = "https://test.test/v1"
+api_key_file = "key"
+[models."kimi/k3"]
+model = "k3"
+"#;
+    let path = write_config(temp.path(), base);
+    let config = Config::from_path(&path).unwrap();
+    assert_eq!(config.acp(), None);
+
+    // An empty `[acp]` table is the opt-in with every default.
+    let path = write_config(temp.path(), &format!("{base}[acp]\n"));
+    let config = Config::from_path(&path).unwrap();
+    assert_eq!(
+        config.acp(),
+        Some(AcpConfig {
+            binary: DEFAULT_ACP_BINARY.to_owned(),
+            args: DEFAULT_ACP_ARGS
+                .iter()
+                .map(|arg| (*arg).to_owned())
+                .collect(),
+            model: None,
+            allow_kinds: DEFAULT_ACP_ALLOW_KINDS
+                .iter()
+                .map(|kind| (*kind).to_owned())
+                .collect(),
+            danger: false,
+        })
+    );
+
+    // Explicit values win; a blank model means "leave the agent's model",
+    // and kinds are normalized because they are matched verbatim.
+    let path = write_config(
+        temp.path(),
+        &format!(
+            "{base}[acp]\nbinary = \"/opt/other-acp\"\nargs = [\"serve\"]\nmodel = \"  \"\nallow_kinds = [\"Read\", \" \"]\ndanger = true\n"
+        ),
+    );
+    let config = Config::from_path(&path).unwrap();
+    assert_eq!(
+        config.acp(),
+        Some(AcpConfig {
+            binary: "/opt/other-acp".into(),
+            args: vec!["serve".into()],
+            model: None,
+            allow_kinds: vec!["read".into()],
+            danger: true,
+        })
+    );
+
+    // `allow_kinds = []` is an explicit "deny every kind".
+    let path = write_config(temp.path(), &format!("{base}[acp]\nallow_kinds = []\n"));
+    let config = Config::from_path(&path).unwrap();
+    assert_eq!(config.acp().unwrap().allow_kinds, Vec::<String>::new());
+
+    // A misspelled key is refused instead of silently ignored.
+    let path = write_config(temp.path(), &format!("{base}[acp]\ndangerous = true\n"));
+    assert!(Config::from_path(&path).is_err());
+}
+
+#[test]
+fn a_project_acp_section_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("key"), "key").unwrap();
+    let path = write_config(
+        temp.path(),
+        r#"
+default = "kimi/k3"
+[providers.kimi]
+base_url = "https://test.test/v1"
+api_key_file = "key"
+[models."kimi/k3"]
+model = "k3"
+"#,
+    );
+    let config = Config::from_path(&path).unwrap();
+    // `[acp]` names a program to spawn, so a project layer may not carry it.
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(project.join(".e-agent")).unwrap();
+    std::fs::write(
+        project.join(".e-agent/config.toml"),
+        "[acp]\nbinary = \"/bin/false\"\n",
+    )
+    .unwrap();
+    assert!(config.merged_with_project(&project).is_err());
 }

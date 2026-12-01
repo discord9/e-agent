@@ -8,6 +8,101 @@ does not yet follow semantic versioning strictly.
 
 ### Added
 
+- **An external ACP agent can BE a delegated session** — `delegate` gained a
+  `model` argument, and `model: "acp"` runs the child on the agent configured
+  by `[acp]` (default `agy acp --stdio`) instead of a provider model. The child
+  is an ordinary delegated session (sidebar row, transcript, child view,
+  `resume`, `send_message`): its first turn runs `session/new` and persists the
+  id in `sessions.acp_session_id`, a later process reopens the same
+  conversation with `session/load`, its `session/update` chunks arrive as
+  `[acp] …` progress lines (a `session/load` replay paints nothing, and the
+  live answer is committed as the assistant message), and a
+  `session/request_permission` becomes one question on the child's own
+  frontend whose options ARE the agent's own — an unanswered or cancelled
+  question sends `cancelled`, so nothing is granted silently. The agent
+  authenticates itself: no OAuth token is read for it.
+
+### Changed
+
+- **A link's dot has two axes: what it IS, and what stands in the way** — the
+  `needs` state token is gone. `state` now only answers the lifecycle question
+  (`open`, `draft`, `ready`, `approved`, `merged`, `closed`, `unknown`), and a
+  separate `blocked` flag answers whether a merge conflict (`DIRTY`), a failing
+  check, or a `CHANGES_REQUESTED` review is in the way. The two are reported
+  together, so a combination is shown instead of one token outranking the
+  other: a draft with conflicts stays a grey draft dot and gains an orange
+  ring, an `open` PR whose review asks for changes keeps the hollow blue dot
+  and gains the same ring. The state line leads with its own word now
+  (`草稿 · 合并冲突 · …`, `进行中 · 检查失败 · …`)
+  instead of a bare reason list, and the tooltips say the same thing. A
+  **terminal** link (merged/closed) carries the flag in the data but paints no
+  ring and lists no reason (not the UI words, and not the GitHub tokens that
+  would restate them — no `merge dirty`, no `✗` rollup): nobody has to act on a
+  closed PR. `GET /api/sessions` rows gained the same `blocked` field plus the
+  `blockers` words behind it (both absent when there is nothing in the way,
+  like every other optional field), so the sidebar row and the chip cannot
+  disagree — and the row's tooltip explains its own ring with its own
+  observation instead of borrowing a reason from another one. A link whose
+  watch stopped clears the ring and the reasons on BOTH surfaces, because
+  nobody is refreshing that observation any more. A PR closed while still a
+  draft now reads `closed` rather than `draft`: a terminal state wins over the
+  `isDraft` flag. The `link_ref`/`list_refs` tools report `status` plus a
+  `blocked` word list.
+
+### Added
+
+- **One advisory score for stalls, not eight notices** — the repeat/roll/poll
+  detectors now feed a single per-turn score (A/B add 2, the rest add 1); the
+  score decays by one whenever a tool result changes, and one advice notice goes
+  out when it reaches 3. A seventh signal catches a call that returns the same
+  result three times anywhere in the last twelve calls, so a loop that interleaves
+  other work is no longer invisible. Nothing ends a turn: the only terminal path
+  remains the unchanged-snapshot guard. An eighth signal counts the same call
+  returning five times anywhere in one turn, so a loop that interleaves dozens
+  of other calls is not invisible either. Replay of 3,975 real turns (124,832
+  calls): 10 reminders from the original detectors, 50 with the twelve-call
+  window, 35 with the whole-turn count, 57 with all of them (1.43%).
+- **Unresolved review comments are watched — and re-stated every 30 minutes** —
+  the PR watcher now reads `reviewThreads` through the GraphQL request it
+  already makes for the review decision (no extra request, no new scheduler,
+  no persisted state). A change in the count — `0 → 3`, `3 → 5`, `3 → 0`, or an
+  unknown count becoming a known one — is one notice
+  (`PR owner/repo#27 有 3 条未解决评论`); while the count stays above zero the
+  link says it again every thirty minutes, each link on its own clock, so
+  nobody has to nag about it by hand. Zero has two wordings: a count that was
+  READ as positive and is zero now is `PR owner/repo#27 未解决评论已清零`, while
+  an unknown count that reads zero is the neutral
+  `PR owner/repo#27 当前无未解决评论` — nobody measured a clearing, so none is
+  claimed. `👁` answers with a display value that differs from the last
+  value this link announced — `当前无未解决评论` included — instead of waiting
+  out that period, and never restates that last announced value, not even after
+  the period has run out; an unreadable read in between therefore cannot make a
+  stated count look new, and pressing the button twice cannot repeat itself. A count past the
+  first page prints as `3+`, and `3+` / `3` are different values, each stated
+  once; a count that cannot be read stays `None` — never `0`, so a failed read
+  cannot report a pull request as clean. A link added while its threads were
+  already open baselines them from the add-time status observation — that same
+  FIRST page, never the chip's total across pages — so the add itself is not
+  reported as `0 → N`. A poll that fails after the count was read emits nothing
+  and consumes nothing: the reminder is only spent when it is actually sent.
+- **"Check now" for session links (`👁`)** — the web UI's link header gains a
+  third icon cell right after `↻`: it wakes the session's PR/issue **watcher**
+  (`POST /api/sessions/{id}/refs/watch`, through the existing steering command
+  channel) so it runs one ordinary poll immediately instead of waiting out the
+  five-minute cadence — same staging, baselines, notice rules and cursors, so a
+  real change is still exactly one notice. `↻` keeps meaning "re-read the chip
+  states". The endpoint answers 202 with what the wake did (`woken`,
+  `nothing`, `rate-limited` + `until`) and 409 when the session is not live or
+  has no watcher; a rate limit is never bypassed (a paused watcher issues no
+  request and reports the reset instead). No new config key, no persisted
+  state, no extra scheduler.
+- **Link chips show failing checks and unresolved comments** — hovering a
+  session link now lists the failing check names and the number of unresolved
+  review comments; the chip itself carries a small count badge (`3`, or `3+`
+  when the count stopped at the 500-thread cap). The count comes from GitHub's
+  `reviewThreads`, is cached with the rest of the chip state (60 s), and is
+  **absent** — never `0` — when the read failed, because "not read" and "none"
+  are different answers.
 - **配置热重载 (config hot reload)** — the headless server and the TUI now
   poll the config files (`config.toml` + project `.e-agent/config.toml`)
   and, on a valid change, atomically swap the effective config: edited
@@ -37,6 +132,27 @@ does not yet follow semantic versioning strictly.
   streams self-close on the shutdown signal so in-flight requests finish in
   milliseconds, and the process force-exits at the deadline instead of
   waiting on a hung connection; a second Ctrl-C still kills it outright.
+- **Session links and the PR/issue watcher** — a session can hold
+  pull-request, issue, and plain links (`link_ref`, `unlink_ref`,
+  `list_refs`, and the web UI's chips; SQLite/Greptime backends). A linked
+  open PR/issue is watched while the session is live: one hidden background
+  task revalidates it every five minutes and turns a REAL transition —
+  checks going failing, a review decision becoming changes-requested or
+  approved, a merge, a close, a new comment or review — into ONE dim notice
+  that starts exactly one model turn. What a user can rely on: the add
+  itself is never news and the add-time observation is the baseline (a later
+  chip refresh cannot move it, so a failure between the add and the first
+  poll is still reported); a restart replays nothing from before it; a burst
+  of changes in one poll is one message; a merged/closed link is never polled
+  again; two URLs that name one pull request (`#27` and
+  `#27#discussion_r1`) report one object once; an unlink ends that link's
+  baseline, so unlink → close → re-add never announces a close that happened
+  while it was unlinked; and a merge or close is delivered even when its
+  baseline observation was still in flight. Runs of unchanged polls cost one
+  conditional read per resource plus one unconditional GraphQL request per
+  pull request (GitHub publishes the aggregate review decision without a
+  validator), and produce no turn. Watchers stay MAIN SESSION ONLY: a
+  subagent is offered none of the three verbs and never watches anything.
 
 ### Changed
 
@@ -55,6 +171,15 @@ does not yet follow semantic versioning strictly.
   `[sandbox]` edit is rejected by the reload there and needs a restart.
   File-tool roots and `run_rust`'s forced policy stay startup-fixed (a process
   restart).
+- **Links are one session's state** — a link row is keyed by workspace +
+  session + URL and needs no `sessions` metadata row, so adding one over the
+  HTTP API no longer 404s for an id that has none (an id created by another
+  client, a store copied to a new root); the number form still refuses an id
+  with no live session, because there is no workspace whose `origin` could be
+  read. Unlinking a PR in one session leaves every other session's watch of
+  the same PR exactly as it was: the lifetime a watch compares itself against
+  is per session now, so one session's unlink cannot silently re-baseline
+  another's.
 - **Sandbox `/tmp` is the host's real `/tmp` again** — bubblewrap bash no
   longer mounts a private `/tmp` tmpfs, and the delegated-subagent
   read-only `/tmp` remount is gone: inside the sandbox `/tmp` is the host
@@ -76,6 +201,21 @@ does not yet follow semantic versioning strictly.
   never the scan — so matches older than 100 entries are found and paginated.
   Explicit foreign scopes, ID validation, and the existing empty/not-found
   behavior are unchanged.
+- **Watcher correctness (session links)** — the watcher now has a single
+  observation contract, so a few classes of missed or duplicated notice are
+  gone. Lists are read the way GitHub actually orders them (ascending,
+  paginated to the end, with an incomplete page treated as a failed read
+  instead of a short list), so a comment on page six of a busy PR is found;
+  a `304` only ever says "unchanged since the document we already parsed", so
+  a check or review that changed while a nested read failed is retried and
+  reported exactly once; and a review decision comes from GitHub's own
+  aggregate `reviewDecision` (and only from the document that actually
+  carries it), never from counting individual votes.
+- **Interrupted `session_refs` migration** — the one-time rebuild that made
+  the URL the link identity now runs as ONE transaction. Previously a crash
+  between its statements could leave every link in the old table while the
+  new-key table looked migrated, so those links were never read again; now an
+  interruption rolls back and the next start retries the whole rebuild.
 
 ## [0.1.1] — 2026-08-04
 

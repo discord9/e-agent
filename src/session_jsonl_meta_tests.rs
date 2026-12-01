@@ -717,43 +717,6 @@ async fn sidebar_filter_keeps_pinned_roots_and_live_children() {
 }
 
 // ----------------------------------------------------------------------
-// delete
-// ----------------------------------------------------------------------
-
-#[tokio::test]
-async fn delete_meta_hides_from_list_keeps_transcript() {
-    let temp = tempfile::tempdir().unwrap();
-    let store = SessionStore::Jsonl;
-    let sid = format!("meta-del-{}", crate::session::new_id());
-    Session::append(temp.path(), &sid, &entries()).unwrap();
-    store
-        .create_meta(
-            temp.path(),
-            &sid,
-            Some("gpt-x"),
-            Some("main"),
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(store.list_meta(temp.path()).await.unwrap().len(), 1);
-
-    store.delete_meta(temp.path(), &sid).await.unwrap();
-    assert!(
-        store.list_meta(temp.path()).await.unwrap().is_empty(),
-        "deleted session vanishes from the list"
-    );
-    assert!(!sidecar(temp.path(), &sid).exists());
-    // The transcript survives → resume still works.
-    assert_eq!(Session::load(temp.path(), &sid).unwrap().entries, entries());
-
-    // Idempotent: deleting a missing sidecar is Ok (zero-row DELETE).
-    store.delete_meta(temp.path(), &sid).await.unwrap();
-}
-
-// ----------------------------------------------------------------------
 // list scan rules
 // ----------------------------------------------------------------------
 
@@ -1011,5 +974,5 @@ async fn invalid_session_names_are_rejected() {
             .await
             .is_err()
     );
-    assert!(store.delete_meta(temp.path(), "").await.is_err());
+    assert!(store.set_title(temp.path(), "", Some("x")).await.is_err());
 }
