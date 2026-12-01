@@ -28,11 +28,16 @@ pub const HISTORY_SNIPPET_CHARS: usize = 200;
 /// Floor the page budget shrinks a snippet to before the page itself is cut
 /// short: a hit must always show some of the text it matched.
 const HISTORY_SNIPPET_MIN_CHARS: usize = 96;
-/// Byte budget for one WHOLE tool response — the outer object, every hit and
-/// `next_cursor` — comfortably under the 12 KiB provider copy bound. It is
-/// measured on the final serialized body, so a long cursor or a caller's long
-/// query can never eat the budget unnoticed. A longer page ends early and
-/// continues on its cursor.
+/// Target size of one WHOLE tool response — the outer object, every hit and
+/// `next_cursor` — comfortably under the 12 KiB provider copy bound.
+///
+/// It is measured on the final serialized body, so the outer object, the cursor
+/// and a caller's long query all count against it and a page that does not fit
+/// ends early on its cursor. The one thing it cannot bound is a SINGLE hit whose
+/// own provenance is already that big: a pathological `workspace_id` (a very
+/// long path, or one whose characters escape to 3-6 bytes in JSON) is returned
+/// as-is — a response can never be smaller than its one hit — and the provider's
+/// own head/tail bound then applies. Real ids are far below that.
 const HISTORY_RESPONSE_BYTES: usize = 9 * 1024;
 /// One `read` body budget in BYTES before it is served as an explicit
 /// `read_output ref=…` hint instead. `read` exists to hand back the body, so
@@ -553,11 +558,13 @@ fn read_body(entry: &SessionEntry) -> (String, Option<FieldId>) {
 }
 
 /// Render one page's response: lightweight hits plus the continuation cursor,
-/// inside [`HISTORY_RESPONSE_BYTES`]. The budget is measured on the FINAL
+/// aiming at [`HISTORY_RESPONSE_BYTES`]. The budget is measured on the FINAL
 /// serialized body, so the outer object and the cursor are paid for too. The
 /// snippet shrinks first (down to a floor that still shows the match) and only
 /// then does the page end early — a cut page keeps the cursor of its last
-/// RENDERED hit, so nothing is dropped or repeated.
+/// RENDERED hit, so nothing is dropped or repeated. The single-hit case is the
+/// documented exception: a hit whose provenance alone exceeds the budget is
+/// returned whole rather than mangled.
 fn render_page(
     page: &[HistoryEntry],
     query: Option<&str>,
@@ -2711,5 +2718,121 @@ mod tests {
             "the snippet is verbatim around the match, got: {snippet}"
         );
         assert!(snippet.starts_with('…'), "{snippet}");
+    }
+
+    /// A REAL cursor is bound to the query that produced it: reusing it for a
+    /// different search is rejected instead of silently paging another needle.
+    #[tokio::test]
+    async fn a_real_cursor_rejects_a_different_query() {
+        let temp = tempfile::tempdir().unwrap();
+        let entries = (0..6)
+            .map(|index| notice(&format!("needle {index} and haystack {index}")))
+            .collect::<Vec<_>>();
+        SessionStore::Jsonl
+            .append(temp.path(), "cursor", &entries)
+            .await
+            .unwrap();
+        let first: Value = serde_json::from_str(
+            &execute(
+                &SessionStore::Jsonl,
+                temp.path(),
+                "cursor",
+                &json!({"action":"search","query":"needle","limit":2}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+        // Same cursor, same scope, DIFFERENT query.
+        let error = execute(
+            &SessionStore::Jsonl,
+            temp.path(),
+            "cursor",
+            &json!({"action":"search","query":"haystack","limit":2,"cursor":cursor}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.contains("does not match this request"),
+            "a cursor from another query must be rejected, got: {error}"
+        );
+        // The original query keeps working with its own cursor.
+        let next: Value = serde_json::from_str(
+            &execute(
+                &SessionStore::Jsonl,
+                temp.path(),
+                "cursor",
+                &json!({"action":"search","query":"needle","limit":2,"cursor":cursor}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(next["entries"].as_array().unwrap().len(), 2);
+    }
+
+    /// The page budget bounds the WHOLE response for realistic ids — including a
+    /// long workspace path — and the documented exception is a single hit whose
+    /// own provenance alone exceeds it (a response can never be smaller than its
+    /// one hit).
+    #[tokio::test]
+    async fn the_page_budget_handles_a_long_workspace_path() {
+        // A real (if unlikely) deep workspace path.
+        let long_workspace = format!("/tmp/{}/workspace", "d".repeat(180));
+        let page = (0..40)
+            .map(|index| HistoryEntry {
+                workspace_id: long_workspace.clone(),
+                session_id: "s".repeat(40),
+                seq: index,
+                event_time: None,
+                entry: notice(&format!("needle {index} {}", "x".repeat(400))),
+            })
+            .collect::<Vec<_>>();
+        let cursor_for = |rendered: &[HistoryEntry]| {
+            rendered.last().map(|entry| {
+                serde_json::to_string(&Cursor {
+                    action: "search".into(),
+                    scope: Scope::Workspace,
+                    workspace_id: Some(long_workspace.clone()),
+                    session_id: None,
+                    query_hash: query_digest(Some("needle")),
+                    after_workspace: entry.workspace_id.clone(),
+                    after_session: entry.session_id.clone(),
+                    after_seq: entry.seq,
+                    after_event_time: None,
+                })
+                .expect("cursor serializes")
+            })
+        };
+        let body = render_page(&page, Some("needle"), true, &cursor_for);
+        assert!(
+            body.len() <= HISTORY_RESPONSE_BYTES,
+            "a long-but-real path still fits the budget: {} bytes",
+            body.len()
+        );
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert!(value["next_cursor"].is_string());
+        assert!(!value["entries"].as_array().unwrap().is_empty());
+
+        // The documented boundary: one hit whose provenance alone blows the
+        // budget is returned whole rather than mangled.
+        let huge = HistoryEntry {
+            workspace_id: "w".repeat(HISTORY_RESPONSE_BYTES + 1024),
+            session_id: "s".into(),
+            seq: 0,
+            event_time: None,
+            entry: notice("needle"),
+        };
+        let body = render_page(std::slice::from_ref(&huge), Some("needle"), false, &|_| {
+            None
+        });
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            value["entries"].as_array().unwrap().len(),
+            1,
+            "the single oversized hit is still returned, with its snippet"
+        );
+        assert!(value["entries"][0]["snippet"].is_string());
     }
 }

@@ -788,26 +788,24 @@ impl GreptimeSession {
     /// exhausted.
     const HISTORY_CANDIDATE_PAGE: i64 = 64;
 
-    /// Exact-seq reads fold to the NEWEST physical version per workspace, so the
-    /// fetch must be generous enough to reach a second workspace through a few
-    /// superseded versions of the first. The caller only reads the first rows.
-    const HISTORY_EXACT_ROWS: i64 = 64;
-
     /// Direct logical-record history search.
     ///
     /// Two invariants define the semantics:
     ///
-    /// - **One row per logical entry.** Append mode keeps every superseded
-    ///   physical version of a `(workspace, session, seq)`. Every row that
-    ///   would be RETURNED is checked against a newer version of its own group
-    ///   (one point lookup on the `(workspace, session)` primary key + time
-    ///   index), and a superseded one is dropped. So results are logical
-    ///   entries — the newest version — and a page boundary can neither repeat
-    ///   nor skip one, however many versions exist. The check is per returned
-    ///   row on purpose: folding in SQL (`NOT EXISTS`/`DISTINCT ON` over the
-    ///   whole scope) cost 2x on the first page, and folding only inside the
-    ///   keyset window is WRONG for a group that straddles the cursor (it would
-    ///   crown the older version).
+    /// - **One row per logical entry, decided before it counts.** Append mode
+    ///   keeps every superseded physical version of a `(workspace, session,
+    ///   seq)`, and an idempotent retry can leave several rows at the SAME
+    ///   maximum `event_time`. Every row that would be RETURNED is first
+    ///   resolved against its own group with the load path's rule
+    ///   ([`dedup_raw_located`] via [`Self::resolve_logical_entry`]): identical
+    ///   payloads at the newest timestamp fold into one entry, divergent ones are
+    ///   an error (fail closed), older versions are dropped. Only a confirmed
+    ///   winner is counted toward `limit`, so a superseded version that happens
+    ///   to match can neither duplicate an entry nor cost an extra empty page.
+    ///   The resolution is per candidate row on purpose: folding in SQL
+    ///   (`NOT EXISTS`/`DISTINCT ON` over the whole scope) cost 2x on the first
+    ///   page, and folding only inside the keyset window is WRONG for a group
+    ///   that straddles the cursor (it would crown the older version).
     /// - **Candidates are a superset, never a subset.** The predicate is the
     ///   JSON-escaped longest non-empty needle line PLUS the fixed `\uXXXX` /
     ///   `\/` patterns, so a payload written as `"\u0041BC"` is still a
@@ -816,7 +814,9 @@ impl GreptimeSession {
     ///
     /// Paging is keyset-only on `(event_time, workspace_id, session_id, seq)`,
     /// in both session and session-less scope: a continuation never re-walks the
-    /// rows it already returned (no `OFFSET`). One scan is bounded by
+    /// rows it already returned (no `OFFSET`). "No repeat, no skip" holds for a
+    /// FIXED SNAPSHOT: a concurrent append between two pages can still land a
+    /// newer version of an entry behind the cursor. One scan is bounded by
     /// [`HISTORY_SCAN_MAX_ROWS`]; hitting that bound is
     /// [`HistoryWindowExhausted`], never a short page. Malformed payloads stay
     /// unsearchable; the exact-seq read path keeps its decode error.
@@ -826,35 +826,25 @@ impl GreptimeSession {
         let limit = query.limit as i64;
         if let (Some(session), Some(seq)) = (session, query.exact_seq) {
             // Exact logical lookup: `seq` is part of the SQL, so this can never
-            // return a different entry. With `workspace_id = None` it yields one
-            // row per matching workspace (newest version first) — the caller
-            // reports an ambiguous hit instead of silently taking the first.
+            // return a different entry. `DISTINCT ON (workspace_id)` picks the
+            // NEWEST physical version of the entry in each workspace BEFORE any
+            // row is decoded or counted, so (a) no number of superseded versions
+            // can hide a second workspace from the two-row ambiguity window, and
+            // (b) a stale bad payload in an older version can never mask the
+            // good winner. With `workspace_id = None` the caller gets one winner
+            // per matching workspace and reports the ambiguity itself.
             let rows = self
                 .client
                 .query(
-                    "SELECT workspace_id,session_id,seq,event_time,payload FROM session_entries \
+                    "SELECT DISTINCT ON (workspace_id) workspace_id,session_id,seq,event_time,payload \
+                     FROM session_entries \
                      WHERE ($1::string IS NULL OR workspace_id=$1::string) AND session_id=$2::string AND seq=$3::bigint \
                      ORDER BY workspace_id ASC, event_time DESC LIMIT $4::bigint",
-                    &[&workspace, &session, &seq, &Self::HISTORY_EXACT_ROWS],
+                    &[&workspace, &session, &seq, &limit.max(1)],
                 )
                 .await
                 .context("cannot query session history")?;
-            let mut out: Vec<HistoryEntry> = Vec::new();
-            for row in rows {
-                let found = decode_history_row(&row)?;
-                if out
-                    .last()
-                    .is_some_and(|known| known.workspace_id == found.workspace_id)
-                {
-                    // A superseded version of the entry above it.
-                    continue;
-                }
-                out.push(found);
-                if out.len() as i64 >= limit.max(1) {
-                    break;
-                }
-            }
-            return Ok(out);
+            return rows.iter().map(decode_history_row).collect();
         }
         let needle = query.query.as_deref();
         // One fixed candidate: the JSON-escaped longest non-empty needle line
@@ -938,20 +928,27 @@ ORDER BY e.event_time DESC,e.workspace_id DESC,e.session_id DESC,e.seq DESC LIMI
                         continue;
                     }
                 }
-                // Logical-entry semantics: a superseded version is never
-                // returned, and the check is a point lookup on this row's own
-                // group (see the fn doc).
-                let row_workspace: String = row.get("workspace_id");
-                let row_session: String = row.get("session_id");
-                let row_seq: i64 = row.get("seq");
-                let row_event_time: chrono::NaiveDateTime = row.get("event_time");
-                if !self
-                    .is_newest_version(&row_workspace, &row_session, row_seq, row_event_time)
+                // Logical-entry semantics: resolve this row's own group FIRST
+                // (superceded versions and divergent duplicates are decided
+                // there) and only a confirmed winner counts as a result.
+                let Some(entry) = self
+                    .resolve_logical_entry(
+                        row.get("workspace_id"),
+                        row.get("session_id"),
+                        row.get("seq"),
+                        row.get("event_time"),
+                    )
                     .await?
-                {
+                else {
                     continue;
-                }
-                out.push(decode_history_row(&row)?);
+                };
+                out.push(HistoryEntry {
+                    workspace_id: row.get("workspace_id"),
+                    session_id: row.get("session_id"),
+                    seq: row.get("seq"),
+                    event_time: Some(row.get("event_time")),
+                    entry,
+                });
             }
             if fetched < page as usize || out.len() as i64 >= limit {
                 break;
@@ -3460,28 +3457,51 @@ ORDER BY e.event_time DESC,e.workspace_id DESC,e.session_id DESC,e.seq DESC LIMI
         Ok(labels)
     }
 
-    /// True when `(workspace, session, seq, event_time)` is the NEWEST physical
-    /// version of that logical entry. Append mode keeps every superseded
-    /// version of a `(workspace, session, seq)`; this point lookup — primary key
-    /// and time index, `LIMIT 1` — is what makes a search return logical
-    /// entries without folding the whole scope in SQL.
-    async fn is_newest_version(
+    /// The LOGICAL entry for `(workspace_id, session_id, seq)` as of the row at
+    /// `event_time`: `Some(entry)` when that row is the newest physical version,
+    /// `None` when it is superseded.
+    ///
+    /// Append mode keeps every superseded version, and an idempotent retry can
+    /// leave SEVERAL rows at the same maximum `event_time`. This resolves the
+    /// group with the load path's own rule ([`dedup_raw_located`]): identical
+    /// payloads at the newest timestamp fold into one entry, divergent ones are
+    /// an error (fail closed). That is what keeps a page cut inside a tied group
+    /// from returning the same entry twice, and it decides the version BEFORE
+    /// anything is decoded, so a stale bad payload cannot mask the winner.
+    async fn resolve_logical_entry(
         &self,
         workspace_id: &str,
         session_id: &str,
         seq: i64,
         event_time: chrono::NaiveDateTime,
-    ) -> Result<bool> {
+    ) -> Result<Option<SessionEntry>> {
         let rows = self
             .client
             .query(
-                "SELECT 1 FROM session_entries WHERE workspace_id=$1::string AND session_id=$2::string \
-                 AND seq=$3::bigint AND event_time>$4::timestamp(9) LIMIT 1",
+                "SELECT seq,event_time,payload FROM session_entries \
+                 WHERE workspace_id=$1::string AND session_id=$2::string AND seq=$3::bigint \
+                 AND event_time>=$4::timestamp(9) ORDER BY event_time ASC",
                 &[&workspace_id, &session_id, &seq, &event_time],
             )
             .await
             .context("cannot verify the history entry version")?;
-        Ok(rows.is_empty())
+        let raw = rows
+            .iter()
+            .map(|row| {
+                let seq: i64 = row.get("seq");
+                let event_time: chrono::NaiveDateTime = row.get("event_time");
+                let payload: String = row.get("payload");
+                (seq, event_time, payload)
+            })
+            .collect::<Vec<_>>();
+        let folded = dedup_raw_located(&raw, session_id, workspace_id, "event_time")
+            .map_err(anyhow::Error::msg)?;
+        // `dedup_raw_located` returns one row per seq, oldest first, already
+        // folded onto its maximum `event_time`.
+        let Some((_, newest, entry, _)) = folded.into_iter().last() else {
+            return Ok(None);
+        };
+        Ok((newest == event_time).then_some(entry))
     }
 }
 
@@ -5966,6 +5986,377 @@ mod tests {
         assert!(selected_bad.to_string().contains("cannot decode"));
     }
 
+    /// A store-wide exact read must reach the SECOND workspace even when the
+    /// first one carries dozens of superseded versions: winners are resolved in
+    /// SQL (`DISTINCT ON (workspace_id)`), so the two-row ambiguity window can
+    /// never be filled up by one workspace's history.
+    #[tokio::test]
+    async fn history_exact_read_sees_every_workspace_through_many_versions() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let first = format!("{}-a", workspace_id());
+        let second = format!("{}-b", workspace_id());
+        let sid = format!("test-gt-history-amb-{}", crate::session::new_id());
+        let session = GreptimeSession::connect(&conn, &first, &sid).await.unwrap();
+        // The FIRST workspace gets 70 superseded versions of seq 0 …
+        for version in 0..70i64 {
+            session
+                .client
+                .execute(
+                    "INSERT INTO session_entries (workspace_id,session_id,seq,event_time,entry_kind,payload,schema_version,is_error) VALUES ($1,$2,0,$3,'notice',$4,1,false)",
+                    &[
+                        &first,
+                        &sid,
+                        &us_to_datetime(1_000_000 + version),
+                        &serde_json::to_string(&SessionEntry::Notice {
+                            text: format!("old {version}"),
+                        })
+                        .unwrap(),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        // … plus the winner, and the SECOND workspace holds the same seq once.
+        for (workspace, text) in [(&first, "first winner"), (&second, "second winner")] {
+            session
+                .client
+                .execute(
+                    "INSERT INTO session_entries (workspace_id,session_id,seq,event_time,entry_kind,payload,schema_version,is_error) VALUES ($1,$2,0,$3,'notice',$4,1,false)",
+                    &[
+                        workspace,
+                        &sid,
+                        &us_to_datetime(next_event_time_us()),
+                        &serde_json::to_string(&SessionEntry::Notice {
+                            text: (*text).to_owned(),
+                        })
+                        .unwrap(),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+
+        let store_wide = session
+            .query_history(&HistoryQuery {
+                workspace_id: None,
+                session_id: Some(sid.clone()),
+                query: None,
+                after: None,
+                after_event_time: None,
+                exact_seq: Some(0),
+                limit: 2,
+            })
+            .await
+            .unwrap();
+        let mut workspaces = store_wide
+            .iter()
+            .map(|entry| entry.workspace_id.clone())
+            .collect::<Vec<_>>();
+        workspaces.sort();
+        assert_eq!(
+            workspaces,
+            vec![first.clone(), second.clone()],
+            "both workspaces must be visible, so the caller can report the ambiguity"
+        );
+        // And each of them is that workspace's NEWEST version, not an old one.
+        for entry in &store_wide {
+            let SessionEntry::Notice { text } = &entry.entry else {
+                panic!("expected a notice");
+            };
+            assert!(
+                text.ends_with("winner"),
+                "a superseded version must never win: {text}"
+            );
+        }
+        // Naming the workspace selects exactly its own winner.
+        let scoped = session
+            .query_history(&HistoryQuery {
+                workspace_id: Some(second.clone()),
+                session_id: Some(sid.clone()),
+                query: None,
+                after: None,
+                after_event_time: None,
+                exact_seq: Some(0),
+                limit: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].workspace_id, second);
+    }
+
+    /// An exact read decides the WINNER before anything is decoded: a stale bad
+    /// payload in an older version of the same seq must not mask the good one.
+    #[tokio::test]
+    async fn history_exact_read_ignores_a_stale_bad_payload() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let wid = workspace_id();
+        let sid = format!("test-gt-history-bad-old-{}", crate::session::new_id());
+        let session = GreptimeSession::connect(&conn, &wid, &sid).await.unwrap();
+        session
+            .client
+            .execute(
+                "INSERT INTO session_entries (workspace_id,session_id,seq,event_time,entry_kind,payload,schema_version,is_error) VALUES ($1,$2,0,$3,'notice',$4,1,false)",
+                &[&wid, &sid, &us_to_datetime(1_000_000), &"not json"],
+            )
+            .await
+            .unwrap();
+        session
+            .client
+            .execute(
+                "INSERT INTO session_entries (workspace_id,session_id,seq,event_time,entry_kind,payload,schema_version,is_error) VALUES ($1,$2,0,$3,'notice',$4,1,false)",
+                &[
+                    &wid,
+                    &sid,
+                    &us_to_datetime(next_event_time_us()),
+                    &serde_json::to_string(&SessionEntry::Notice {
+                        text: "good winner".into(),
+                    })
+                    .unwrap(),
+                ],
+            )
+            .await
+            .unwrap();
+        let found = session
+            .query_history(&HistoryQuery {
+                workspace_id: Some(wid.clone()),
+                session_id: Some(sid.clone()),
+                query: None,
+                after: None,
+                after_event_time: None,
+                exact_seq: Some(0),
+                limit: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1, "the good winner must be readable");
+        let SessionEntry::Notice { text } = &found[0].entry else {
+            panic!("expected a notice");
+        };
+        assert_eq!(text, "good winner");
+    }
+
+    /// A superseded version can MATCH while its winner does not. It must be
+    /// dropped before it counts, so paging never ends with a trailing empty
+    /// page (the old code counted such a row toward `limit+1`).
+    #[tokio::test]
+    async fn history_search_does_not_count_a_superseded_match() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let wid = workspace_id();
+        let sid = format!("test-gt-history-lastold-{}", crate::session::new_id());
+        let session = GreptimeSession::connect(&conn, &wid, &sid).await.unwrap();
+        // seq 0 and 1: newest versions match the needle.
+        for seq in 0..2i64 {
+            session
+                .client
+                .execute(
+                    "INSERT INTO session_entries (workspace_id,session_id,seq,event_time,entry_kind,payload,schema_version,is_error) VALUES ($1,$2,$3,$4,'notice',$5,1,false)",
+                    &[
+                        &wid,
+                        &sid,
+                        &seq,
+                        &us_to_datetime(next_event_time_us()),
+                        &serde_json::to_string(&SessionEntry::Notice {
+                            text: format!("needle {seq}"),
+                        })
+                        .unwrap(),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        // seq 2: the OLD version matches, the newest one does not.
+        session
+            .client
+            .execute(
+                "INSERT INTO session_entries (workspace_id,session_id,seq,event_time,entry_kind,payload,schema_version,is_error) VALUES ($1,$2,2,$3,'notice',$4,1,false)",
+                &[
+                    &wid,
+                    &sid,
+                    &us_to_datetime(1_000_000),
+                    &serde_json::to_string(&SessionEntry::Notice {
+                        text: "needle stale".into(),
+                    })
+                    .unwrap(),
+                ],
+            )
+            .await
+            .unwrap();
+        session
+            .client
+            .execute(
+                "INSERT INTO session_entries (workspace_id,session_id,seq,event_time,entry_kind,payload,schema_version,is_error) VALUES ($1,$2,2,$3,'notice',$4,1,false)",
+                &[
+                    &wid,
+                    &sid,
+                    &us_to_datetime(next_event_time_us()),
+                    &serde_json::to_string(&SessionEntry::Notice {
+                        text: "rewritten without the marker".into(),
+                    })
+                    .unwrap(),
+                ],
+            )
+            .await
+            .unwrap();
+
+        let mut after: Option<(String, String, i64)> = None;
+        let mut after_time = None;
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            assert!(pages <= 6, "paging must terminate");
+            let page = session
+                .query_history(&HistoryQuery {
+                    workspace_id: Some(wid.clone()),
+                    session_id: Some(sid.clone()),
+                    query: Some("needle".into()),
+                    after: after.clone(),
+                    after_event_time: after_time,
+                    exact_seq: None,
+                    limit: 1,
+                })
+                .await
+                .unwrap();
+            assert!(
+                !page.is_empty(),
+                "page {pages} is empty: a superseded match must not cost an extra page"
+            );
+            let last = page.last().expect("non-empty page");
+            seen.extend(page.iter().map(|entry| entry.seq));
+            if seen == vec![1, 0] {
+                break;
+            }
+            after = Some((last.workspace_id.clone(), last.session_id.clone(), last.seq));
+            after_time = last.event_time;
+        }
+        assert_eq!(
+            seen,
+            vec![1, 0],
+            "only newest versions count; the stale match at seq 2 never appears"
+        );
+    }
+
+    /// Rows tied on the whole `(workspace, session, seq, event_time)` key: an
+    /// idempotent retry folds into ONE logical entry (never a duplicate across a
+    /// `limit=1` page boundary), and DIVERGENT payloads at that key fail closed
+    /// with the load path's own rule instead of silently picking one.
+    #[tokio::test]
+    async fn history_search_folds_tied_four_tuple_rows() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let wid = workspace_id();
+        let same_sid = format!("test-gt-history-tied-{}", crate::session::new_id());
+        let same = GreptimeSession::connect(&conn, &wid, &same_sid)
+            .await
+            .unwrap();
+        let tied = us_to_datetime(next_event_time_us());
+        for seq in 0..3i64 {
+            // Two IDENTICAL rows at the same timestamp: an idempotent retry.
+            for _ in 0..2 {
+                same.client
+                    .execute(
+                        "INSERT INTO session_entries (workspace_id,session_id,seq,event_time,entry_kind,payload,schema_version,is_error) VALUES ($1,$2,$3,$4,'notice',$5,1,false)",
+                        &[
+                            &wid,
+                            &same_sid,
+                            &seq,
+                            &tied,
+                            &serde_json::to_string(&SessionEntry::Notice {
+                                text: format!("tied {seq}"),
+                            })
+                            .unwrap(),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let mut after: Option<(String, String, i64)> = None;
+        let mut after_time = None;
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            let page = same
+                .query_history(&HistoryQuery {
+                    workspace_id: Some(wid.clone()),
+                    session_id: Some(same_sid.clone()),
+                    query: None,
+                    after: after.clone(),
+                    after_event_time: after_time,
+                    exact_seq: None,
+                    limit: 1,
+                })
+                .await
+                .unwrap();
+            let Some(last) = page.last() else { break };
+            seen.extend(page.iter().map(|entry| entry.seq));
+            after = Some((last.workspace_id.clone(), last.session_id.clone(), last.seq));
+            after_time = last.event_time;
+        }
+        assert_eq!(
+            seen,
+            vec![2, 1, 0],
+            "identical tied rows fold to one entry and a one-row page never repeats"
+        );
+
+        // Divergent payloads at the very same key: fail closed.
+        let divergent_sid = format!("test-gt-history-div-{}", crate::session::new_id());
+        let divergent = GreptimeSession::connect(&conn, &wid, &divergent_sid)
+            .await
+            .unwrap();
+        let tied = us_to_datetime(next_event_time_us());
+        for text in ["variant a", "variant b"] {
+            divergent
+                .client
+                .execute(
+                    "INSERT INTO session_entries (workspace_id,session_id,seq,event_time,entry_kind,payload,schema_version,is_error) VALUES ($1,$2,0,$3,'notice',$4,1,false)",
+                    &[
+                        &wid,
+                        &divergent_sid,
+                        &tied,
+                        &serde_json::to_string(&SessionEntry::Notice {
+                            text: text.to_owned(),
+                        })
+                        .unwrap(),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        let error = divergent
+            .query_history(&HistoryQuery {
+                workspace_id: Some(wid),
+                session_id: Some(divergent_sid),
+                query: None,
+                after: None,
+                after_event_time: None,
+                exact_seq: None,
+                limit: 4,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("divergent physical duplicates"),
+            "a tied key with different payloads must fail closed: {error}"
+        );
+    }
+
     /// `exact_seq` is enforced IN SQL: without the workspace it must still
     /// return only that seq (one row per matching workspace), never "the newest
     /// row of the session" — which is what a read used to get back.
@@ -6169,6 +6560,43 @@ mod tests {
             found.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
             vec![0],
             "an ASCII needle must still match its \\uXXXX spelling"
+        );
+
+        // The oracle's exact case: the stored payload holds `\u0041BC` and the
+        // needle is the bare `ABC`. A dedicated session keeps the assertion
+        // independent of everything else in the shared workspace.
+        let bare_sid = format!("test-gt-history-alt-bare-{}", crate::session::new_id());
+        let bare = GreptimeSession::connect(&conn, &wid, &bare_sid)
+            .await
+            .unwrap();
+        bare.client
+            .execute(
+                "INSERT INTO session_entries (workspace_id,session_id,seq,event_time,entry_kind,payload,schema_version,is_error) VALUES ($1,$2,0,$3,'message',$4,1,false)",
+                &[
+                    &wid,
+                    &bare_sid,
+                    &us_to_datetime(next_event_time_us()),
+                    &r#"{"type":"message","message":{"User":{"content":"\u0041BC"}}}"#,
+                ],
+            )
+            .await
+            .unwrap();
+        let bare_found = bare
+            .query_history(&HistoryQuery {
+                workspace_id: Some(wid.clone()),
+                session_id: Some(bare_sid.clone()),
+                query: Some("ABC".into()),
+                after: None,
+                after_event_time: None,
+                exact_seq: None,
+                limit: 4,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            bare_found.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![0],
+            "a payload written as \\u0041BC must match the plain needle ABC"
         );
     }
 

@@ -335,9 +335,17 @@ page that still does not fit ends early, so **a page can hold fewer hits than
 `limit` and still carry `next_cursor`** — keep paging until it is null. The cursor
 is a keyset position (`event_time`, `workspace_id`, `session_id`, `seq`) plus a
 digest of the query, never the needle text, so paging neither re-walks nor
-repeats a page. Append mode keeps superseded physical versions of an entry, so a
-search folds each `(workspace, session, seq)` onto its newest version: results
-are LOGICAL entries, and a page boundary can neither repeat nor skip one.
+repeats a page. The budget is measured on the whole serialized response; the one
+case it cannot bound is a SINGLE hit whose provenance alone is that big (a
+pathological `workspace_id`), which is returned whole — a response can never be
+smaller than its one hit — and the provider's own head/tail bound applies.
+
+Append mode keeps superseded physical versions of an entry, so a search resolves
+each `(workspace, session, seq)` onto its newest version (identical payloads at
+the same timestamp fold, divergent ones are an error): results are LOGICAL
+entries, and within a **fixed snapshot** a page boundary can neither repeat nor
+skip one. A write that lands between two pages can still appear behind the
+cursor — the guarantee is about one consistent view, not about a moving log.
 
 `read` returns the entry body (a background completion's `output`, a message's
 text). A body over 8 KiB that is a single persisted field of the CURRENT
