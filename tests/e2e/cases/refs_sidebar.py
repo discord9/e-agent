@@ -137,18 +137,26 @@ async def run_refs_sidebar(c):
             and "ready" in (classes[0] or "") and "open" in (classes[1] or "")
             and "blocked" in (classes[1] or "")
             and "approved" in (classes[2] or ""), str(classes))
-    fills = [await dots.nth(i).evaluate(
-        "el => { const s = getComputedStyle(el); return s.backgroundColor + '|' + s.opacity; }")
+    # 两轴：填充 = 芯（实心/空心），第二轴 = 橙环。open 是空心（透明背景 +
+    # 1px 蓝边），ready/approved 是实心；open + blocked 还要有 #d97706 的外环。
+    styles = [await dots.nth(i).evaluate(
+        "el => { const s = getComputedStyle(el); return s.backgroundColor + '|' + s.opacity + '|' + s.borderTopColor + '|' + s.outlineColor + '|' + s.outlineStyle; }")
         for i in range(n_dots)]
-    c.check("三颗点真的上了色（背景不透明、不是 unknown 的空心环）",
-            all(not f.startswith("rgba(0, 0, 0, 0)") for f in fills), str(fills))
+    bg = [f.split("|")[0] for f in styles]
+    c.check("ready/approved 实心、open 空心（透明背景 + 蓝边）—— 都不是 unknown 的灰环",
+            bg[0] == "rgb(133, 153, 0)" and bg[2] != "rgba(0, 0, 0, 0)"
+            and bg[1] == "rgba(0, 0, 0, 0)" and styles[1].split("|")[2] == "rgb(38, 139, 210)",
+            str(styles))
+    c.check("open + blocked 画一圈 #d97706 的外环",
+            styles[1].split("|")[3] == "rgb(217, 119, 6)" and styles[1].split("|")[4] == "solid",
+            str(styles))
     c.check("超过 5 分钟那颗点带 stale 类（颜色保留、只是调淡）",
             n_dots == 3 and "stale" in (classes[2] or "")
             and "stale" not in (classes[0] or "") and "stale" not in (classes[1] or ""),
             str(classes))
-    c.check("stale 只降透明度，不换颜色（仍是实心状态色）",
-            n_dots == 3 and all(not f.split("|")[0].startswith("rgba(0, 0, 0, 0)") for f in fills)
-            and float(fills[2].split("|")[1]) < float(fills[1].split("|")[1]), str(fills))
+    c.check("stale 只降透明度，不换颜色",
+            float(styles[2].split("|")[1]) < float(styles[1].split("|")[1])
+            and bg[2] == "rgb(38, 139, 210)", str(styles))
 
     items = line.locator(".tree-ref")
     tips = [await items.nth(i).get_attribute("title") for i in range(await items.count())]
