@@ -18,23 +18,20 @@ const SNAPSHOT: &str = "1 background task(s) running:\n#1: build (bash)";
 /// The same list after `#1` finished: the poll DID learn something.
 const FINISHED: &str = "No background tasks running.";
 
-/// One finished call, no background task started, no failure. The result is
-/// fed to the progress decay first, exactly as the runner does.
+/// One finished call, no background task started, no failure: the same
+/// unified entry the runner uses (decay + observe / None slot).
 fn call(watch: &mut PollWatch, tool: &str, arguments: &str, result: &str) -> Option<Notice> {
-    watch.note_result(result);
-    watch.observe(tool, arguments, result, false, false)
+    watch.note_tool_result(tool, arguments, result, false, false)
 }
 
 /// One finished call that FAILED, no background task started.
 fn failed(watch: &mut PollWatch, tool: &str, arguments: &str, result: &str) -> Option<Notice> {
-    watch.note_result(result);
-    watch.observe(tool, arguments, result, false, true)
+    watch.note_tool_result(tool, arguments, result, false, true)
 }
 
 /// One `bash` call that launched a background task.
 fn bash_launch(watch: &mut PollWatch, command: &str, result: &str) -> Option<Notice> {
-    watch.note_result(result);
-    watch.observe(
+    watch.note_tool_result(
         "bash",
         &json!({ "command": command, "background": true }).to_string(),
         result,
@@ -154,6 +151,47 @@ fn g_skips_repeated_writes_unless_the_write_failed() {
     assert_eq!(failed(&mut watch, "write_file", write, error), None);
     assert_eq!(watch.score(), WINDOW_POINTS);
     assert_eq!(watch.hits(), [Notice::Window]);
+}
+
+/// A guard answer truncates A/B's adjacency: `read → guard → read` is not a
+/// repeat, because the reads are not consecutive.
+#[test]
+fn a_guard_answer_truncates_a_and_b_chains() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    let a = r#"{"path":"a.rs"}"#;
+    assert_eq!(call(&mut watch, "read_file", a, "same"), None);
+    watch.note_guard_result("guard reminder");
+    assert_eq!(call(&mut watch, "read_file", a, "same"), None);
+    assert!(
+        !watch.hits().contains(&Notice::Repeat),
+        "a guard answer broke adjacency: {:?}",
+        watch.hits()
+    );
+}
+
+/// Intercepted reads (`get_goal`) are ordinary evidence, not side effects:
+/// three identical snapshots feed A and G.
+#[test]
+fn intercepted_reads_are_observed() {
+    let mut watch = PollWatch::default();
+    watch.start_turn();
+    let snapshot = "No goal is set.";
+    assert_eq!(
+        watch.note_tool_result("get_goal", "{}", snapshot, false, false),
+        None
+    );
+    assert_eq!(
+        watch.note_tool_result("get_goal", "{}", snapshot, false, false),
+        None
+    );
+    assert!(watch.hits().contains(&Notice::Repeat), "{:?}", watch.hits());
+    assert_eq!(
+        watch.note_tool_result("get_goal", "{}", snapshot, false, false),
+        Some(Notice::Window)
+    );
+    assert_eq!(watch.score(), REPEAT_POINTS + WINDOW_POINTS);
+    assert!(watch.hits().contains(&Notice::Window));
 }
 
 /// A successful side-effecting call still advances the G window (it occupies
@@ -278,6 +316,31 @@ fn g_skips_successful_send_message_and_background_launches() {
     );
     assert_eq!(watch.score(), 0, "a successful launch is not a G poll");
     assert!(watch.hits().is_empty());
+
+    // link_ref / unlink_ref are side effects too; a FAILED one participates.
+    let link = r#"{"url":"https://example.test/pr/1"}"#;
+    for tool in ["link_ref", "unlink_ref"] {
+        let mut watch = PollWatch::default();
+        watch.start_turn();
+        assert_eq!(call(&mut watch, tool, link, "linked"), None);
+        assert_eq!(call(&mut watch, "read_file", other, "other"), None);
+        assert_eq!(call(&mut watch, tool, link, "linked"), None);
+        assert_eq!(call(&mut watch, "read_file", other, "other"), None);
+        assert_eq!(call(&mut watch, tool, link, "linked"), None);
+        assert_eq!(watch.score(), 0, "a successful {tool} is not a G poll");
+        assert!(watch.hits().is_empty());
+
+        let mut watch = PollWatch::default();
+        watch.start_turn();
+        let error = "link failed: not found";
+        assert_eq!(failed(&mut watch, tool, link, error), None);
+        assert_eq!(failed(&mut watch, tool, link, error), None);
+        assert!(
+            watch.hits().contains(&Notice::Repeat),
+            "a failed {tool} participates: {:?}",
+            watch.hits()
+        );
+    }
 }
 
 /// Three byte-identical `git status --short` calls are A's repeat, never B's
@@ -1420,6 +1483,43 @@ async fn runner_emits_one_scored_notice_as_an_event_on_the_next_request() {
         .rposition(|message| matches!(message, Message::Tool { .. }))
         .expect("tool results in the second request");
     assert_eq!(positions, vec![last_tool + 1], "{request:?}");
+}
+
+/// Intercepted calls are part of the scored call sequence: two identical
+/// reads, twelve intercepted `get_goal` calls, then the same read must not be
+/// G's third occurrence. (The twelve get_goal calls here are real, distinct
+/// error results, so they advance the window without matching each other.)
+#[tokio::test]
+async fn intercepted_calls_advance_the_window_so_reads_do_not_repeat() {
+    let arguments = r#"{"path":"a.rs"}"#;
+    let mut calls = vec![
+        tool_call("r1", "read_file", arguments),
+        tool_call("r2", "read_file", arguments),
+    ];
+    for index in 0..12 {
+        calls.push(tool_call(
+            &format!("g{index}"),
+            "get_goal",
+            &format!(r#"{{"unknown_{index}":true}}"#),
+        ));
+    }
+    calls.push(tool_call("r3", "read_file", arguments));
+    let model = ScriptedModel {
+        replies: vec![assistant(calls, None), answer("done")],
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (entries, _) = run_turn(
+        Box::new(model),
+        vec![FixedTool::ok("read_file", "same")],
+        None,
+    )
+    .await;
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| matches!(entry, SessionEntry::Notice { .. })),
+        "the reads are separated by twelve intercepted calls: {entries:?}"
+    );
 }
 
 /// The evidence a notice carries is a reference to the events — round index,

@@ -134,8 +134,12 @@ struct MinedCall {
     error: bool,
     completion: bool,
     background_started: bool,
-    /// False when the detectors never observed the call (synthetic,
-    /// guard-answered, or never answered); such a call is not written.
+    /// The shipped poll guard answered this call. The call is still written:
+    /// the replay must model it as one decay + a `None` window slot + an A/B
+    /// truncation, exactly like the runner.
+    guard_answered: bool,
+    /// False when the call is a synthetic placeholder or never got a result;
+    /// such a call is not written.
     keep: bool,
 }
 
@@ -201,14 +205,15 @@ impl MinedTurn {
         };
         let note = format!(
             "{file}:{lines}; {} round(s), {} batched; {} reasoning message(s); \
-             {} completion(s); dropped {} synthetic, {} guard-answered, {} unanswered call(s)",
+             {} completion(s); dropped {} synthetic, {} unanswered call(s); \
+             kept {} guard-answered slot(s)",
             self.rounds,
             self.batched_rounds,
             self.reasoning_messages,
             self.completions,
             self.synthetic,
-            self.guard_answered,
             self.unanswered,
+            self.guard_answered,
         );
         let calls: Vec<Value> = self
             .calls
@@ -243,6 +248,9 @@ impl MinedTurn {
                 }
                 if call.background_started {
                     object.insert("background_started".to_owned(), Value::Bool(true));
+                }
+                if call.guard_answered {
+                    object.insert("guard_answered".to_owned(), Value::Bool(true));
                 }
                 if let Some((sha256, chars)) = digest {
                     // Too long to paste: reference the event by digest and
@@ -335,6 +343,7 @@ fn mine_session(text: &str) -> (Vec<MinedTurn>, usize) {
                         error: false,
                         completion: position == 0 && std::mem::take(&mut pending_completion),
                         background_started: false,
+                        guard_answered: false,
                         keep: true,
                     });
                     turn.reasoning.push(reasoning.clone());
@@ -375,7 +384,11 @@ fn mine_session(text: &str) -> (Vec<MinedTurn>, usize) {
                 }
                 if is_error && guard_answered(&content) {
                     turn.guard_answered += 1;
-                    turn.calls[call_index].keep = false;
+                    // Keep it: the guard result is a real committed result
+                    // (decay + None slot + A/B truncation), not a dropped call.
+                    turn.calls[call_index].guard_answered = true;
+                    turn.calls[call_index].error = is_error;
+                    turn.calls[call_index].result = Some(content);
                     continue;
                 }
                 turn.calls[call_index].error = is_error;
@@ -525,8 +538,8 @@ impl Tally {
             self.error_calls
         );
         println!(
-            "  dropped calls: {} synthetic, {} guard-answered, {} unanswered",
-            self.dropped.0, self.dropped.1, self.dropped.2
+            "  dropped calls: {} synthetic, {} unanswered; kept {} guard-answered slot(s)",
+            self.dropped.0, self.dropped.2, self.dropped.1
         );
         let hits: Vec<String> = self
             .hits
@@ -862,14 +875,17 @@ mod extraction_tests {
         );
         assert_eq!(turns[1].completions, 1);
 
-        // Turn 7: nothing was observed, and every drop is accounted for.
-        let dropped = &turns[6];
-        assert!(dropped.calls.is_empty(), "no unobserved call is written");
+        // Turn 7: the guard answer is kept as a real result (decay + None
+        // slot + A/B truncation); only the synthetic and unanswered calls are
+        // dropped.
+        let guarded = &turns[6];
+        assert_eq!(guarded.calls.len(), 1, "the guard answer is written");
+        assert!(guarded.calls[0].guard_answered);
         assert_eq!(
             (
-                dropped.synthetic,
-                dropped.guard_answered,
-                dropped.unanswered
+                guarded.synthetic,
+                guarded.guard_answered,
+                guarded.unanswered
             ),
             (1, 1, 1)
         );
@@ -893,6 +909,11 @@ mod extraction_tests {
             let end = episode["seq_end"].as_u64().expect("seq_end");
             assert!(start >= 1 && end >= start, "{start}..{end}");
         }
+        assert_eq!(
+            corpus[6]["calls"][0]["guard_answered"],
+            Value::Bool(true),
+            "the guard answer keeps its marker in the corpus"
+        );
 
         // The replay this corpus feeds must show one firing per detector on
         // the matching turn, and silence elsewhere.

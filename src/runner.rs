@@ -8,7 +8,7 @@ use crate::{
         tool_error_content,
     },
     model::{ImageRejection, image_rejection},
-    poll_score::PollWatch,
+    poll_score::{Notice, PollWatch},
     session_store::{LocatedKey, SessionStore},
 };
 
@@ -2589,12 +2589,15 @@ impl SessionRunner {
         &mut self,
         call: &ToolCall,
         result: Result<ToolOutput, String>,
+        notice: &mut Option<Notice>,
+        cite: &mut Option<(String, String)>,
     ) -> anyhow::Result<Steering> {
         let (tool_text, images) = match &result {
             Ok(output) => (output.content.clone(), output.images.clone()),
             Err(error) => (error.clone(), Vec::new()),
         };
         let is_error = result.is_err();
+        let score_text = tool_text.clone();
         let event_images = images.clone();
         let entry = Message::Tool {
             call_id: call.id.clone(),
@@ -2606,6 +2609,7 @@ impl SessionRunner {
         }
         .into();
         self.commit(entry).await?;
+        self.score_tool_result(call, &result, &score_text, notice, cite);
         self.shared
             .lock()
             .unwrap()
@@ -2623,6 +2627,39 @@ impl SessionRunner {
                 .emit_presentation(AgentEvent::Display("turn cancelled".into()));
         }
         Ok(steering)
+    }
+
+    /// Score one committed real tool result exactly once. Every path — an
+    /// ordinary execution, a guard answer, an intercepted call, and
+    /// `finish_intercepted_tool` — goes through here, so the decay and the
+    /// detector/G window see the same sequence the model sees.
+    fn score_tool_result(
+        &mut self,
+        call: &ToolCall,
+        result: &Result<ToolOutput, String>,
+        text: &str,
+        notice: &mut Option<Notice>,
+        cite: &mut Option<(String, String)>,
+    ) {
+        if poll_guard_fired(result) {
+            // The guard answered: decay like any result, occupy a None window
+            // slot, and truncate A/B's adjacency.
+            self.poll_watch.note_guard_result(text);
+            return;
+        }
+        let started = result
+            .as_ref()
+            .is_ok_and(|output| output.background_started);
+        if let Some(crossed) = self.poll_watch.note_tool_result(
+            &call.name,
+            &call.arguments,
+            text,
+            started,
+            result.is_err(),
+        ) {
+            *notice = Some(crossed);
+            *cite = Some((call.name.clone(), call.arguments.clone()));
+        }
     }
 
     fn begin_waiting_input(&mut self, request: UserInputRequest) {
@@ -4199,7 +4236,15 @@ impl SessionRunner {
                         // normal tool error and the loop continues.
                         if !self.shared.lock().unwrap().user_input_allowed {
                             let result = Err(USER_INPUT_UNAVAILABLE.to_owned());
-                            match self.finish_intercepted_tool(&call, result).await {
+                            match self
+                                .finish_intercepted_tool(
+                                    &call,
+                                    result,
+                                    &mut poll_notice,
+                                    &mut poll_cite,
+                                )
+                                .await
+                            {
                                 Ok(Steering::None) => {}
                                 Ok(steering) => {
                                     if self.release_after_preempt(steering) {
@@ -4238,6 +4283,14 @@ impl SessionRunner {
                                     .await;
                                     return;
                                 }
+                                let failed = Err(error.clone());
+                                self.score_tool_result(
+                                    &call,
+                                    &failed,
+                                    &error,
+                                    &mut poll_notice,
+                                    &mut poll_cite,
+                                );
                                 self.shared
                                     .lock()
                                     .unwrap()
@@ -4267,7 +4320,12 @@ impl SessionRunner {
                                 call.id
                             );
                             match self
-                                .finish_intercepted_tool(&call, Ok(ToolOutput::text(receipt)))
+                                .finish_intercepted_tool(
+                                    &call,
+                                    Ok(ToolOutput::text(receipt)),
+                                    &mut poll_notice,
+                                    &mut poll_cite,
+                                )
                                 .await
                             {
                                 Ok(Steering::None) => {}
@@ -4324,6 +4382,14 @@ impl SessionRunner {
                                 }
                                 self.clear_waiting_input(SessionStatus::Busy);
                                 human_required_continuation = true;
+                                let answered = Ok(ToolOutput::text(content.clone()));
+                                self.score_tool_result(
+                                    &call,
+                                    &answered,
+                                    &content,
+                                    &mut poll_notice,
+                                    &mut poll_cite,
+                                );
                                 self.shared
                                     .lock()
                                     .unwrap()
@@ -4368,7 +4434,15 @@ impl SessionRunner {
                     }
                     if call.name == "get_context_usage" {
                         let result = self.execute_context_usage(&call);
-                        match self.finish_intercepted_tool(&call, result).await {
+                        match self
+                            .finish_intercepted_tool(
+                                &call,
+                                result,
+                                &mut poll_notice,
+                                &mut poll_cite,
+                            )
+                            .await
+                        {
                             Ok(Steering::None) => {}
                             Ok(steering) => {
                                 if self.release_after_preempt(steering) {
@@ -4403,7 +4477,15 @@ impl SessionRunner {
                         if result.is_ok() && request_compaction_allowed {
                             requested_compaction = true;
                         }
-                        match self.finish_intercepted_tool(&call, result).await {
+                        match self
+                            .finish_intercepted_tool(
+                                &call,
+                                result,
+                                &mut poll_notice,
+                                &mut poll_cite,
+                            )
+                            .await
+                        {
                             Ok(Steering::None) => {}
                             Ok(steering) => {
                                 if self.release_after_preempt(steering) {
@@ -4427,7 +4509,15 @@ impl SessionRunner {
                     // plain tool cannot reach. They never create goals.
                     if call.name == "get_goal" || call.name == "update_goal" {
                         let result = self.execute_goal_tool(&call).await;
-                        match self.finish_intercepted_tool(&call, result).await {
+                        match self
+                            .finish_intercepted_tool(
+                                &call,
+                                result,
+                                &mut poll_notice,
+                                &mut poll_cite,
+                            )
+                            .await
+                        {
                             Ok(Steering::None) => {}
                             Ok(steering) => {
                                 if self.release_after_preempt(steering) {
@@ -4565,9 +4655,6 @@ impl SessionRunner {
                         Err(error) => (tool_error_content(error).to_owned(), Vec::new()),
                     };
                     let is_error = result.is_err();
-                    // A result that differs from the previous call's result is
-                    // progress: it takes one point off the turn's score.
-                    self.poll_watch.note_result(&tool_text);
                     let entry = Message::Tool {
                         call_id: call.id.clone(),
                         name: call.name.clone(),
@@ -4586,31 +4673,17 @@ impl SessionRunner {
                         self.terminate(SessionResult::Failed(error), pending).await;
                         return;
                     }
-                    // Wait detectors A-D/F see the committed result text,
-                    // exactly what the model sees. A result the shipped
-                    // `get_background_tasks` snapshot guard already answered is
-                    // NOT observed: that guard owns repeated polling, so one
-                    // repetition never produces two advisories in one request.
-                    if !poll_guard_fired(&result) {
-                        let started = result
-                            .as_ref()
-                            .is_ok_and(|output| output.background_started);
-                        if let Some(notice) = self.poll_watch.observe(
-                            &call.name,
-                            &call.arguments,
-                            &tool_text,
-                            started,
-                            is_error,
-                        ) {
-                            poll_notice = Some(notice);
-                            poll_cite = Some((call.name.clone(), call.arguments.clone()));
-                        }
-                    } else {
-                        // The guard answered this call, so the detectors never
-                        // see it; it still occupies its G window slot (it
-                        // matches no fingerprint).
-                        self.poll_watch.note_unobserved_call();
-                    }
+                    // Every committed real result is scored exactly once,
+                    // through the same entry as intercepted/guard results:
+                    // decay + observe, or decay + a None window slot for a
+                    // successful side effect / guard answer.
+                    self.score_tool_result(
+                        &call,
+                        &result,
+                        &tool_text,
+                        &mut poll_notice,
+                        &mut poll_cite,
+                    );
                     self.sync_background_projection().await;
                     self.shared
                         .lock()

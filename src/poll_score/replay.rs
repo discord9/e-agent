@@ -22,7 +22,9 @@
 //! by index), and the round's finished tool calls ([`PollWatch::note_result`]
 //! for the progress decay, then [`PollWatch::observe`], with
 //! `"background_started": true` forwarding
-//! [`crate::agent::ToolOutput::background_started`]). A call without `result`
+//! [`crate::agent::ToolOutput::background_started`]). A guard-answered call
+//! (`"guard_answered": true`) is one decay + a `None` window slot + an A/B
+//! truncation, never an observe and never dropped. A call without `result`
 //! returns its own canonical arguments, so identical calls return identical
 //! text and different calls different text — what a poll-like tool does — and a
 //! call whose result was too long to record carries `"result_sha256"` instead
@@ -123,6 +125,11 @@ struct EpisodeCall {
     /// failures, so a corpus that wants F must say which calls failed.
     #[serde(default)]
     error: bool,
+    /// The shipped poll guard answered this call. It is still a real committed
+    /// result: the replay decays the score, pushes a `None` window slot, and
+    /// truncates A/B, exactly like the runner's `note_guard_result`.
+    #[serde(default)]
+    guard_answered: bool,
 }
 
 /// One detector hit inside a replayed turn.
@@ -219,9 +226,15 @@ fn replay(episode: &Episode) -> Replayed {
                     .get("background")
                     .and_then(Value::as_bool)
                     .unwrap_or(false));
-        watch.note_result(&result);
-        let notice = watch.observe(&call.name, &arguments, &result, started, call.error);
-        replayed.record(&watch, index, notice);
+        if call.guard_answered {
+            // Guard answer: one decay + a None slot + A/B truncation. It is
+            // neither dropped nor fed to observe, matching the runner.
+            watch.note_guard_result(&result);
+        } else {
+            let notice =
+                watch.note_tool_result(&call.name, &arguments, &result, started, call.error);
+            replayed.record(&watch, index, notice);
+        }
         replayed.scores.push(watch.score());
         replayed.final_score = watch.score();
     }
@@ -693,6 +706,47 @@ fn the_window_repeat_real_episode_crosses_when_present() {
         replayed.reminder.is_some(),
         "the window repeats must cross NOTICE_AT: final score {}, hits {:?}",
         replayed.final_score,
+        replayed.hits
+    );
+}
+
+/// A guard-answered call is a real committed result: one decay, a `None`
+/// window slot, and an A/B truncation — never dropped (which would let the
+/// third read cross) and never a normal observe.
+#[test]
+fn a_guard_answer_decays_and_occupies_a_slot() {
+    let episode: Episode = serde_json::from_value(serde_json::json!({
+        "id": "guard",
+        "calls": [
+            {"name": "read_file", "args": {"path": "a.rs"}, "result": "same"},
+            {"name": "read_file", "args": {"path": "a.rs"}, "result": "same"},
+            {
+                "name": "get_background_tasks",
+                "args": {},
+                "result": "guard reminder",
+                "error": true,
+                "guard_answered": true
+            },
+            {"name": "read_file", "args": {"path": "a.rs"}, "result": "same"}
+        ]
+    }))
+    .expect("guard episode parses");
+    let replayed = replay(&episode);
+    assert_eq!(
+        replayed.scores,
+        vec![0, 2, 1, 1],
+        "the guard result decays 2 -> 1, then the final read decays to 0 + G"
+    );
+    assert!(
+        replayed.reminder.is_none(),
+        "a dropped guard would make the final read the third occurrence and cross"
+    );
+    assert!(
+        !replayed
+            .hits
+            .iter()
+            .any(|hit| hit.call == 3 && hit.signal == "A"),
+        "the guard truncated A at the final read: {:?}",
         replayed.hits
     );
 }

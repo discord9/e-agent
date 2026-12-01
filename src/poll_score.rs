@@ -384,13 +384,54 @@ impl PollWatch {
         self.errors = 0;
     }
 
-    /// One call the detectors never observe (the shipped poll guard answered
-    /// it): it still occupies a G window slot, but matches no fingerprint.
+    /// One committed call the detectors never observe: a successful
+    /// side-effect tool, a background launch, or a result the shipped poll
+    /// guard answered. It occupies a G window slot but matches no fingerprint,
+    /// and it breaks A/B's adjacency: the calls on either side are not
+    /// "consecutive" any more.
     pub fn note_unobserved_call(&mut self) {
         self.window.push_back(None);
         while self.window.len() >= WINDOW {
             self.window.pop_front();
         }
+        self.previous = None;
+        self.repeats = 0;
+        self.shape = None;
+        self.shapes = 0;
+    }
+
+    /// One committed real tool result, scored exactly once. Every runner path
+    /// (ordinary execution, guard, intercepted/finish_intercepted) calls this
+    /// or [`Self::note_guard_result`]; the replay harness uses the same entry.
+    ///
+    /// A successful side-effecting call (`side_effect_tool`, or any call that
+    /// launched background work) does not enter the detectors: it decays the
+    /// score and occupies a `None` window slot. A FAILED call is ordinary
+    /// evidence and is observed. Read-only tools, `bash`, and failures reach
+    /// [`Self::observe`].
+    pub fn note_tool_result(
+        &mut self,
+        tool: &str,
+        arguments: &str,
+        result: &str,
+        background_started: bool,
+        failed: bool,
+    ) -> Option<Notice> {
+        self.note_result(result);
+        let parsed: Option<Value> = serde_json::from_str(arguments).ok();
+        if !failed && (background_started || side_effect_tool(tool, parsed.as_ref())) {
+            self.note_unobserved_call();
+            return None;
+        }
+        self.observe(tool, arguments, result, background_started, failed)
+    }
+
+    /// One committed guard answer: it decays the score like any result, but
+    /// the detectors never observe it and its window slot matches nothing. It
+    /// also truncates A/B's adjacency.
+    pub fn note_guard_result(&mut self, result: &str) {
+        self.note_result(result);
+        self.note_unobserved_call();
     }
 
     /// The turn's current score, for the replay harness and its tests.
@@ -500,24 +541,21 @@ impl PollWatch {
 
         // G: the same call need not be ADJACENT to be redundant. Count this
         // fingerprint in the last WINDOW calls (the stored WINDOW - 1 plus the
-        // current one). A successful side-effecting call, a background launch,
-        // and a failed write are all calls that advance the window without
-        // matching: they occupy a slot (`None`), so the window is always the
-        // last WINDOW CALLS, not the last WINDOW non-skipped ones. A FAILED
-        // side-effecting call still participates: it changed nothing.
-        let g_skipped = !failed && (g_mutating_tool(tool, parsed.as_ref()) || background_started);
-        let g_hit = !g_skipped
-            && self
-                .window
-                .iter()
-                .flatten()
-                .filter(|call| {
-                    call.tool == tool && call.arguments == canonical && call.digest == result_digest
-                })
-                .count()
-                + 1
-                >= WINDOW_AT;
-        self.window.push_back((!g_skipped).then(|| Call {
+        // current one). Successful side-effecting calls and guard answers never
+        // reach here: they occupy a `None` slot in `note_unobserved_call`, so
+        // the window is always the last WINDOW CALLS. A FAILED side-effecting
+        // call does reach here and participates.
+        let g_hit = self
+            .window
+            .iter()
+            .flatten()
+            .filter(|call| {
+                call.tool == tool && call.arguments == canonical && call.digest == result_digest
+            })
+            .count()
+            + 1
+            >= WINDOW_AT;
+        self.window.push_back(Some(Call {
             tool: tool.to_owned(),
             arguments: canonical.clone(),
             digest: result_digest.clone(),
@@ -680,13 +718,13 @@ fn mutating_tool(tool: &str) -> bool {
     matches!(tool, "write_file" | "edit_file")
 }
 
-/// Detector G's skip set: tools whose SUCCESS changes something (a file, a
-/// task, a goal, another session). The same successful call repeated is a side
-/// effect, not a poll; a FAILED call changed nothing and stays visible to G
-/// (the caller only skips when `failed` is false). `notes` writes only when
-/// its action says so; a background launch is handled by `background_started`
-/// at the call site.
-fn g_mutating_tool(tool: &str, arguments: Option<&Value>) -> bool {
+/// Tools whose SUCCESS is a side effect (a file, a task, a goal, a link,
+/// another session): the result decays the score and occupies a `None` window
+/// slot, but is never matched by a detector. A FAILED call changed nothing and
+/// is observed normally. `notes` writes only when its action says so; a
+/// successful background launch is handled by `background_started` at the
+/// call site.
+fn side_effect_tool(tool: &str, arguments: Option<&Value>) -> bool {
     mutating_tool(tool)
         || matches!(
             tool,
@@ -702,6 +740,10 @@ fn g_mutating_tool(tool: &str, arguments: Option<&Value>) -> bool {
                 | "update_goal"
                 | "cancel_background_task"
                 | "delegate"
+                | "link_ref"
+                | "unlink_ref"
+                | "request_compaction"
+                | "request_user_input"
         )
         || (tool == "notes"
             && arguments
