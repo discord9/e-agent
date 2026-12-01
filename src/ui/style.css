@@ -528,7 +528,9 @@
     background: transparent;
     box-shadow: inset 0 0 0 1.5px var(--blue);
   }
-  .chat-ref-dot.needs { background: var(--orange); }       /* 冲突/红检查/要求改 */
+  /* 需要你：真正的橙（#d97706），不是 Solarized 那个偏红的砖橙 #cb4b16——
+     后者和 closed 的红 #c5221f 在 6px 上分不开。 */
+  .chat-ref-dot.needs { background: #d97706; }               /* 冲突/红检查/要求改 */
   .chat-ref-dot.draft { background: var(--base1); }        /* 草稿：灰 */
   .chat-ref-dot.merged { background: var(--violet); }      /* 已合并：紫 */
   .chat-ref-dot.closed { background: var(--status-red); }  /* 关了没合：暗红 */
