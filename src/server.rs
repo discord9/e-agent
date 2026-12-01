@@ -778,6 +778,14 @@ pub struct SessionRefRow {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// The same observation's blocker axis: a merge conflict, a failing check,
+    /// or a review asking for changes. `state` says what the link is, this
+    /// says what stands in the way — the sidebar draws the combination (grey
+    /// draft + a ring, green ready + a ring), never one instead of the other.
+    /// Absent from the JSON when false, so a row with nothing in the way keeps
+    /// the exact shape every backend already answered.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
     /// Seconds since `state` was observed, measured when THIS response was
     /// built. It is not a string to display as-is: the frontend turns it into
     /// a local observation instant and recomputes the age while rendering, so
@@ -1504,10 +1512,15 @@ fn apply_session_refs(
                     label: link.label.clone(),
                     short: session_ref_short(link),
                     kind: link.kind.clone(),
-                    state: known.map(|(state, _)| state.to_owned()),
+                    state: known.map(|(state, _, _)| state.to_owned()),
+                    // The SECOND axis of the same observation: the sidebar row
+                    // paints the state dot plus the blocker ring exactly like
+                    // the chip, so one answer cannot carry a ring the other
+                    // does not.
+                    blocked: known.is_some_and(|(_, blocked, _)| blocked),
                     // Never an age without a state: both come from the same
                     // observation (and a `None` state is the empty ring).
-                    state_age_secs: known.map(|(_, age_secs)| age_secs),
+                    state_age_secs: known.map(|(_, _, age_secs)| age_secs),
                 }
             })
             .collect();
@@ -8762,7 +8775,7 @@ model = "deepseek-chat"
             .unwrap_or_else(|| panic!("the age travels with the state: {row}"));
         assert!((185..=186).contains(&age), "185 s is a real age: {age}");
         // ONE fact: the list's reader answers the same state and the same age.
-        let (sidebar_state, sidebar_age) =
+        let (sidebar_state, _sidebar_blocked, sidebar_age) =
             crate::link_status::last_known_state("pr", observed).expect("observed once");
         assert_eq!(row["state"], sidebar_state, "same state as the sidebar row");
         assert!(
@@ -10871,6 +10884,8 @@ model = "deepseek-chat"
     fn cached_ready_status() -> crate::link_status::LinkStatus {
         crate::link_status::LinkStatus {
             state: crate::link_status::READY,
+            blocked: false,
+            blockers: Vec::new(),
             detail: "READY".to_owned(),
             state_line: "READY".to_owned(),
             title: None,

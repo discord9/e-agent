@@ -58,31 +58,45 @@ pub(crate) const THREAD_PAGE: u32 = 100;
 /// failed read: the answers collected so far are still true ones.
 const MAX_THREAD_PAGES: usize = 5;
 
-/// The state tokens. A token is BOTH the colour class the chip's dot paints
-/// and the source of the word the detail line prints. `unknown` paints no dot
-/// at all — the chip never shows a placeholder word.
+/// The state tokens — the LIFECYCLE axis. A token is BOTH the colour class the
+/// chip's dot paints and the source of the word the detail line prints.
+/// `unknown` paints no dot at all — the chip never shows a placeholder word.
+///
+/// There is no "needs you" token: whether a blocker stands in the way is a
+/// SECOND axis ([`LinkStatus::blocked`]), so every token here answers "what is
+/// this link", never "does it want something from me".
 pub(crate) const DRAFT: &str = "draft";
 pub(crate) const READY: &str = "ready";
 pub(crate) const APPROVED: &str = "approved";
 pub(crate) const OPEN: &str = "open";
-pub(crate) const NEEDS: &str = "needs";
 pub(crate) const MERGED: &str = "merged";
 pub(crate) const CLOSED: &str = "closed";
 pub(crate) const UNKNOWN: &str = "unknown";
 
+/// The three blocker words, in the owner's precedence: a conflict blocks the
+/// merge outright, then a failing check, then a review asking for changes.
+/// Both the state line and the tools' `blocked` list read THIS array, so the
+/// words cannot drift apart.
+pub(crate) const BLOCKER_WORDS: [&str; 3] = ["合并冲突", "检查失败", "评审要求修改"];
+
+/// Whether a state is TERMINAL (merged / closed). A terminal link can still
+/// report `blocked` — GitHub keeps saying `DIRTY` about a closed PR — but the
+/// reasons are not what a reader has to act on any more, so neither the line
+/// nor the dot's ring shows them.
+pub(crate) fn is_terminal(state: &str) -> bool {
+    state == MERGED || state == CLOSED
+}
+
 /// The word the detail line prints for a token: the chip only has room for a
-/// dot, so the word has to explain the colour. `needs` prints NO word at all —
-/// the orange dot already says "needs you", and the reasons that follow ARE
-/// the content — so it answers the empty string and [`LinkStatus::new`] drops
-/// it instead of printing a dangling separator.
+/// dot, so the word has to explain the colour. EVERY token has a word now —
+/// there is no "state with no word" left, because `needs` is not a state.
 fn word(state: &str) -> &'static str {
     // The line is read by a human, so it says the state in words instead of a
-    // colour legend. `NEEDS` has no word of its own: the reasons follow.
+    // colour legend; the blockers, when there are any, follow it.
     match state {
         READY => "可合",
         APPROVED => "已批准",
         OPEN => "进行中",
-        NEEDS => "",
         DRAFT => "草稿",
         MERGED => "已合并",
         CLOSED => "已关闭",
@@ -153,15 +167,36 @@ pub(crate) struct WatchBaseline {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct LinkStatus {
     pub state: &'static str,
+    /// A blocker GitHub reports, INDEPENDENT of [`Self::state`]: a merge
+    /// conflict (`mergeStateStatus = DIRTY`), any failing check, or a
+    /// `CHANGES_REQUESTED` review — whichever of the three holds.
+    ///
+    /// It is a SECOND axis, not a competing state token. `state` answers
+    /// "what is this link", `blocked` answers "what stands in the way", and
+    /// the two travel together so a frontend can show the combination
+    /// (a draft is `draft` AND `blocked`, not one instead of the other).
+    /// Absent from the JSON when false: a status with nothing in the way
+    /// gains no field, and every pre-existing answer keeps its exact shape.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub blocked: bool,
     /// `state · merge · review · checks · head · title` (the historical
-    /// one-line tooltip/expanded-row text). A `NEEDS` line opens with its
-    /// reasons (`合并冲突` / `检查失败` / `评审要求修改`), never with the state
-    /// word: the dot already says that much.
+    /// one-line tooltip/expanded-row text). EVERY line opens with its state
+    /// word; a blocked link then names its blockers
+    /// ([`Self::blockers`]: `合并冲突` / `检查失败` / `评审要求修改`) right after
+    /// it — `草稿 · 合并冲突 · …`, `进行中 · 检查失败 · …`. A TERMINAL link
+    /// lists no reason at all: merged is merged.
     pub detail: String,
     /// The same line WITHOUT the title and without the diff size: the popover
     /// shows the title as its own (link) row, the PR's `additions`/`deletions`/
     /// `changed_files` as a separate diff row, and this as the state line.
     pub state_line: String,
+    /// The blocker words this observation actually hit, in
+    /// [`BLOCKER_WORDS`] order — empty when nothing is in the way. It is the
+    /// SAME list [`Self::state_line`] prints (one place builds both) and the
+    /// list the `link_ref` tool shows, so a caller never has to parse the line
+    /// back apart. Internal: the wire carries [`Self::blocked`] plus the line.
+    #[serde(skip)]
+    pub(crate) blockers: Vec<&'static str>,
     /// The PR/issue title exactly as GitHub returned it (`None` when absent).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -224,15 +259,15 @@ pub(crate) struct LinkStatus {
 }
 
 impl LinkStatus {
-    /// The state word first — except for `needs`, whose word is empty — then
-    /// only the dimensions that were actually obtained, never a placeholder
-    /// for a field `gh` did not answer.
+    /// The state word first — every token has one — then the blocker words the
+    /// caller already pushed into `parts`, then only the dimensions that were
+    /// actually obtained, never a placeholder for a field `gh` did not answer.
     fn new(state: &'static str, parts: Vec<String>, title: Option<String>) -> Self {
         let mut line = vec![word(state).to_owned()];
         line.extend(parts);
-        // An empty state word is no dimension: a `needs` line leads with its
-        // reasons, and dropping the empty piece keeps `join` from opening the
-        // line with a separator.
+        // An empty piece is no dimension (a name nobody read, a token that was
+        // dropped): keeping it out of `join` is what stops a dangling
+        // separator from opening or doubling the line.
         line.retain(|part| !part.is_empty());
         let state_line = line.join(" · ");
         let detail = match &title {
@@ -241,9 +276,11 @@ impl LinkStatus {
         };
         Self {
             state,
+            blocked: false,
             detail,
             state_line,
             title,
+            blockers: Vec::new(),
             head: None,
             additions: None,
             deletions: None,
@@ -263,9 +300,11 @@ impl LinkStatus {
     pub(crate) fn unknown() -> Self {
         Self {
             state: UNKNOWN,
+            blocked: false,
             detail: word(UNKNOWN).to_owned(),
             state_line: word(UNKNOWN).to_owned(),
             title: None,
+            blockers: Vec::new(),
             head: None,
             additions: None,
             deletions: None,
@@ -290,9 +329,11 @@ impl LinkStatus {
     pub(crate) fn unreadable(detail: &str) -> Self {
         Self {
             state: UNKNOWN,
+            blocked: false,
             detail: detail.to_owned(),
             state_line: detail.to_owned(),
             title: None,
+            blockers: Vec::new(),
             head: None,
             additions: None,
             deletions: None,
@@ -654,19 +695,26 @@ fn threads_query(target: &Target, cursor: Option<&str>) -> Option<String> {
 
 /// Map one `gh pr view --json …` document.
 ///
-/// A draft is DRAFT first: its conflicts and failing checks are expected work in
-/// progress, not something the reader has to act on. Then the blockers, in the
-/// owner's precedence: a merge conflict (`DIRTY`), any failing check, or a
-/// `CHANGES_REQUESTED` review is NEEDS; then the terminal MERGED/CLOSED; then
-/// green READY — OPEN, merge CLEAN, no failing or pending check (or no checks at
-/// all), and no changes requested — and only then blue APPROVED for a review
-/// that is approved while the PR is not green yet (pending checks, BEHIND, a
-/// merge state GitHub cannot compute). Everything else open is OPEN (in flight).
-/// A state GitHub does not report is `unknown` rather than an interpretation.
+/// Two INDEPENDENT answers, both always reported. [`LinkStatus::state`] is the
+/// lifecycle — a draft, an approval, ready to merge, merged, closed, in flight
+/// — and [`LinkStatus::blocked`] says whether a blocker stands in the way (a
+/// merge conflict `DIRTY`, a failing check, or a `CHANGES_REQUESTED` review).
+/// Neither outranks the other: a draft with a conflict is `draft` + `blocked`,
+/// and a frontend shows both instead of one replacing the other.
 ///
-/// A `NEEDS` line names its blocker(s) in the UI's language, ahead of the raw
-/// tokens, so the chip never hides which of the three it is — and no state
-/// word precedes them, because the orange dot already says "needs you".
+/// The ladder is therefore about the link alone, blockers or not: a draft is
+/// DRAFT; then the terminal MERGED/CLOSED; then green READY — OPEN, merge
+/// CLEAN, no failing or pending check (or no checks at all) — and only then
+/// APPROVED for a review that is approved while the PR is not green yet
+/// (pending checks, BEHIND, a merge state GitHub cannot compute). Everything
+/// else open is OPEN (in flight). A state GitHub does not report is `unknown`
+/// rather than an interpretation.
+///
+/// The line prints the state word first, then the blocker words (in
+/// [`BLOCKER_WORDS`] order) when there are any: `草稿 · 合并冲突 · …`,
+/// `进行中 · 检查失败 · …`. A TERMINAL link never lists them — a merged or
+/// closed PR is not asking for anything, even when GitHub still says `DIRTY`
+/// about it — so `blocked` may be true where the line stays silent.
 fn pr_status(json: &Value) -> LinkStatus {
     let text = |name: &str| json.get(name).and_then(Value::as_str);
     let draft = json
@@ -695,10 +743,14 @@ fn pr_status(json: &Value) -> LinkStatus {
         .is_none_or(|c| c.failed == 0 && c.pending == 0);
     let conflict = merge.as_deref() == Some("DIRTY");
     let changes_requested = review == Some(ReviewDecision::Changes);
+    // The second axis, reported beside the state: any of the three blockers
+    // GitHub knows about, in no particular order — the reasons below name them.
+    let blocked = conflict || failing || changes_requested;
+    // The lifecycle, with no blocker in the ladder: a draft is a draft whether
+    // it conflicts or not, and a blocked non-draft is still OPEN/READY/… —
+    // `blocked` carries what stands in the way.
     let state = if draft {
         DRAFT
-    } else if conflict || failing || changes_requested {
-        NEEDS
     } else if merged {
         MERGED
     } else if !is_open {
@@ -711,30 +763,37 @@ fn pr_status(json: &Value) -> LinkStatus {
         OPEN
     };
     let mut parts = Vec::new();
-    // A bare state word never said WHAT is needed, and `merge dirty` is GitHub
-    // jargon three different blockers had to share. The line leads with the
-    // reason in the UI's language: conflict first (it blocks the merge
-    // outright), then a failing check, then a review asking for changes.
-    let needs = state == NEEDS;
-    if needs {
-        for (blocked, reason) in [
-            (conflict, "合并冲突"),
-            (failing, "检查失败"),
-            (changes_requested, "评审要求修改"),
+    // A bare state word never said WHAT is in the way, and `merge dirty` is
+    // GitHub jargon three different blockers had to share. The words come in
+    // the UI's language, in the owner's precedence (conflict first: it blocks
+    // the merge outright), right after the state word.
+    //
+    // A terminal link lists none: merged is merged, whatever GitHub still says
+    // about its merge state. The `blocked` AXIS stays exactly as GitHub
+    // reported it — the two surfaces that decide how to show a terminal link
+    // are the line here and the frontend's dot, not a rewritten observation.
+    let reasons = blocked && !is_terminal(state);
+    let mut blockers = Vec::new();
+    if reasons {
+        for (hit, reason) in [
+            (conflict, BLOCKER_WORDS[0]),
+            (failing, BLOCKER_WORDS[1]),
+            (changes_requested, BLOCKER_WORDS[2]),
         ] {
-            if blocked {
+            if hit {
                 parts.push(reason.to_owned());
+                blockers.push(reason);
             }
         }
     }
     // A token that only restates a rendered reason is gone; one that carries
     // something the reason does not (`merge behind`, an approval) stays.
-    if let Some(merge) = merge.filter(|_| !(needs && conflict)) {
+    if let Some(merge) = merge.filter(|_| !(reasons && conflict)) {
         parts.push(format!("merge {}", merge.to_ascii_lowercase()));
     }
     if let Some(review) = review_token
         .filter(|review| !review.is_empty())
-        .filter(|_| !(needs && changes_requested))
+        .filter(|_| !(reasons && changes_requested))
     {
         parts.push(format!(
             "review {}",
@@ -752,6 +811,10 @@ fn pr_status(json: &Value) -> LinkStatus {
         .filter(|title| !title.is_empty())
         .map(str::to_owned);
     let mut status = LinkStatus::new(state, parts, title);
+    // The state and the blocker are reported together: the frontend shows the
+    // combination, it never has to infer one from the other.
+    status.blocked = blocked;
+    status.blockers = blockers;
     status.head = text("headRefOid")
         .map(str::trim)
         .filter(|head| !head.is_empty())
@@ -1003,13 +1066,15 @@ impl StatusCache {
     /// [`MAX_KNOWN`], dropped by [`Self::forget`] (possibly from another
     /// session's removal of the same URL), or never seen by this process
     /// since it started. It is not a statement about the link itself.
-    fn last_known(&self, key: &str, now: Instant) -> Option<(&'static str, u64)> {
+    /// The last observation as `(state, blocked, age)`: one lock, one entry,
+    /// so the two axes a row paints can never come from different answers.
+    fn last_known(&self, key: &str, now: Instant) -> Option<(&'static str, bool, u64)> {
         let entries = self
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let (fetched_at, status) = entries.get(key)?;
-        Some((status.state, known_age(*fetched_at, now)))
+        Some((status.state, status.blocked, known_age(*fetched_at, now)))
     }
 
     /// The WHOLE last known observation of one link with its age: the same
@@ -1292,9 +1357,22 @@ pub(crate) fn cached(target: &Target) -> Option<LinkStatus> {
 /// Plain links (and non-GitHub URLs) have no target and therefore no status.
 /// A list that paints the last known colour wants [`last_known_state`]; this
 /// one is the chip's "may I answer without asking `gh`?" question.
+///
+/// Test-only shorthand since the `link_ref` tool needs the blocker words as
+/// well as the token: production reads [`cached_status`] and takes both axes
+/// from ONE entry.
+#[cfg(test)]
 pub(crate) fn cached_state(kind: &str, url: &str) -> Option<&'static str> {
+    cached_status(kind, url).map(|status| status.state)
+}
+
+/// The whole FRESH observation for one stored link — the state token, the
+/// blocker words and the names of the failing checks. Same window and same
+/// `None` as [`cached_state`]; the `link_ref` tool prints the blockers beside
+/// the state word, so it needs more than the token.
+pub(crate) fn cached_status(kind: &str, url: &str) -> Option<LinkStatus> {
     let target = target(kind, url)?;
-    cached(&target).map(|status| status.state)
+    cached(&target)
 }
 
 /// The LAST KNOWN state of one stored link and how many seconds ago it was
@@ -1314,7 +1392,11 @@ pub(crate) fn cached_state(kind: &str, url: &str) -> Option<&'static str> {
 /// [`forget`] dropped the same URL (the cache is one entry per link, shared
 /// by every session). The sidebar paints its empty ring for `None`; that ring
 /// has always meant "no state to show", never "this link is unknown upstream".
-pub(crate) fn last_known_state(kind: &str, url: &str) -> Option<(&'static str, u64)> {
+/// The same observation carries BOTH axes: the state token AND whether that
+/// observation was blocked, because the sidebar row paints the same
+/// combination the chip does. A row that carried only the state would have to
+/// drop the ring the chip shows for the very same link.
+pub(crate) fn last_known_state(kind: &str, url: &str) -> Option<(&'static str, bool, u64)> {
     let target = target(kind, url)?;
     cache().last_known(target.key(), Instant::now())
 }
@@ -1870,15 +1952,16 @@ mod tests {
         // Blue too: open and in flight (awaiting review, merge state unknown).
         assert_eq!(open(None, Some("BLOCKED"), green_checks()), OPEN);
         assert_eq!(open(None, None, green_checks()), OPEN);
-        // Orange: blockers win — a conflict, a failing check, or a review
-        // that asks for changes.
-        assert_eq!(open(None, Some("DIRTY"), green_checks()), NEEDS);
-        assert_eq!(open(None, Some("CLEAN"), mixed_checks()), NEEDS);
+        // There is no orange STATE any more: a blocker is the second axis, so
+        // the state stays what the link is — open in flight, or even ready
+        // when only the review is asking for changes.
+        assert_eq!(open(None, Some("DIRTY"), green_checks()), OPEN);
+        assert_eq!(open(None, Some("CLEAN"), mixed_checks()), OPEN);
         assert_eq!(
             open(Some("CHANGES_REQUESTED"), Some("CLEAN"), green_checks()),
-            NEEDS
+            READY
         );
-        // Grey: a draft, unless a blocker outranks it.
+        // Grey: a draft, blocked or not — work in progress keeps its own word.
         let draft = |merge| {
             pr_status(&pr_fixture(
                 "OPEN",
@@ -1921,6 +2004,142 @@ mod tests {
         assert_eq!(issue_status(&json!({})).state, UNKNOWN);
     }
 
+    /// `state` and `blocked` are two answers, and both are always reported:
+    /// the state says what the link IS, `blocked` says what stands in the way.
+    /// A blocked draft therefore keeps `draft` (work in progress is not a
+    /// request for the reader) while `blocked` says why, so a frontend can
+    /// paint the combination instead of one token outranking the other.
+    #[test]
+    fn a_blocker_travels_beside_the_state_instead_of_replacing_the_draft() {
+        let pr = |draft: bool, review: Option<&str>, merge: Option<&str>, checks: Value| {
+            pr_status(&pr_fixture("OPEN", draft, None, review, merge, checks))
+        };
+
+        // draft + DIRTY: still a draft, and the blocker is reported with it.
+        let draft_conflict = pr(true, None, Some("DIRTY"), green_checks());
+        assert_eq!(draft_conflict.state, DRAFT);
+        assert!(draft_conflict.blocked);
+        // The word stays `草稿` and the reasons follow it: not just "草稿".
+        assert_eq!(
+            draft_conflict.state_line,
+            "草稿 · 合并冲突 · checks 3✓ · head 255e5c0"
+        );
+        assert_eq!(
+            draft_conflict.detail,
+            "草稿 · 合并冲突 · checks 3✓ · head 255e5c0 · One identity for a link"
+        );
+        // A non-draft with the same blocker keeps the lifecycle token — the
+        // PR is open and in flight — and `blocked` says what is in the way.
+        let open_conflict = pr(false, None, Some("DIRTY"), green_checks());
+        assert_eq!(open_conflict.state, OPEN);
+        assert!(open_conflict.blocked);
+        assert_eq!(
+            open_conflict.state_line,
+            "进行中 · 合并冲突 · checks 3✓ · head 255e5c0"
+        );
+
+        // Each of the three blockers counts on its own, draft or not.
+        for blocked in [
+            pr(true, None, Some("CLEAN"), mixed_checks()),
+            pr(
+                true,
+                Some("CHANGES_REQUESTED"),
+                Some("CLEAN"),
+                green_checks(),
+            ),
+            pr(false, None, Some("CLEAN"), mixed_checks()),
+            pr(
+                false,
+                Some("CHANGES_REQUESTED"),
+                Some("CLEAN"),
+                green_checks(),
+            ),
+        ] {
+            assert!(blocked.blocked, "{}", blocked.state_line);
+        }
+        // Terminal: the AXIS still reports what GitHub says — a closed or
+        // merged PR can keep answering `DIRTY` — but neither the line nor the
+        // dot's ring shows it. `blocked` is data; "a merged PR is not asking
+        // you for anything" is the presentation rule built on top of it.
+        for (merged_at, expected) in [(Some("2026-01-02T03:04:05Z"), MERGED), (None, CLOSED)] {
+            let terminal = pr_status(&pr_fixture(
+                "CLOSED",
+                false,
+                merged_at,
+                None,
+                Some("DIRTY"),
+                green_checks(),
+            ));
+            assert_eq!(terminal.state, expected);
+            assert!(terminal.blocked, "the data layer keeps the axis");
+            assert!(
+                terminal.blockers.is_empty(),
+                "a terminal line lists no reason: {}",
+                terminal.state_line
+            );
+            assert_eq!(
+                terminal.state_line,
+                format!(
+                    "{} · merge dirty · checks 3✓ · head 255e5c0",
+                    word(expected)
+                )
+            );
+            let wire = serde_json::to_value(&terminal).expect("a serializable status");
+            assert_eq!(wire["blocked"], json!(true), "{wire}");
+        }
+
+        let draft_failed = pr(true, None, Some("CLEAN"), mixed_checks());
+        assert_eq!(draft_failed.state, DRAFT);
+        assert_eq!(
+            draft_failed.state_line,
+            "草稿 · 检查失败 · merge clean · checks 3✓/1✗/1 pending · head 255e5c0"
+        );
+
+        // Nothing in the way: the field is false, and the JSON path every
+        // other answer already had gains no key at all.
+        let draft_clean = pr(true, None, Some("CLEAN"), green_checks());
+        assert_eq!(draft_clean.state, DRAFT);
+        assert!(!draft_clean.blocked);
+        assert_eq!(
+            draft_clean.state_line,
+            "草稿 · merge clean · checks 3✓ · head 255e5c0"
+        );
+        let clean_json = serde_json::to_value(&draft_clean).expect("a serializable status");
+        assert!(
+            clean_json.get("blocked").is_none(),
+            "a status with nothing in the way gains no field: {clean_json}"
+        );
+        assert_eq!(clean_json["state"], DRAFT);
+        let blocked_json = serde_json::to_value(&draft_conflict).expect("a serializable status");
+        assert_eq!(blocked_json["blocked"], json!(true), "{blocked_json}");
+        assert_eq!(blocked_json["state"], DRAFT);
+        // The other states are unchanged and unblocked: the second axis adds
+        // nothing where no blocker was reported.
+        for open in [
+            pr(false, None, Some("CLEAN"), green_checks()),
+            pr(false, Some("APPROVED"), None, pending_checks()),
+            pr(false, None, None, green_checks()),
+        ] {
+            assert!(
+                matches!(open.state, READY | APPROVED | OPEN),
+                "{}",
+                open.state
+            );
+            assert!(!open.blocked, "{}", open.state);
+        }
+        // A status nobody observed is not blocked either (and says so in JSON
+        // by saying nothing).
+        for unobserved in [LinkStatus::unknown(), LinkStatus::unreadable("无法读取")] {
+            assert!(!unobserved.blocked);
+            assert!(
+                serde_json::to_value(&unobserved)
+                    .expect("a serializable status")
+                    .get("blocked")
+                    .is_none()
+            );
+        }
+    }
+
     #[test]
     fn the_detail_line_carries_state_merge_review_checks_head_and_title() {
         assert_eq!(
@@ -1933,7 +2152,7 @@ mod tests {
                 mixed_checks()
             ))
             .detail,
-            "检查失败 · merge clean · review approved · \
+            "已批准 · 检查失败 · merge clean · review approved · \
              checks 3✓/1✗/1 pending · head 255e5c0 · One identity for a link"
         );
         // Only what was obtained: an issue has no merge, review, checks, or head.
@@ -1951,7 +2170,7 @@ mod tests {
         ));
         assert_eq!(
             pr.state_line,
-            "检查失败 · merge clean · review approved · \
+            "已批准 · 检查失败 · merge clean · review approved · \
              checks 3✓/1✗/1 pending · head 255e5c0"
         );
         assert_eq!(pr.title.as_deref(), Some("One identity for a link"));
@@ -2031,15 +2250,16 @@ mod tests {
         );
     }
 
-    /// A `needs` line must say WHAT is needed: the owner's chip was red while
-    /// the line read `merge dirty` — GitHub jargon that never named the
-    /// blocker, and one word shared by three different blockers. The reasons
-    /// lead; the state word is not printed at all (the dot says it).
+    /// A blocked line must say WHAT is in the way: the owner's chip was red
+    /// while the line read `merge dirty` — GitHub jargon that never named the
+    /// blocker, and one word shared by three different blockers. The state word
+    /// leads (it says what the link IS), the blocker words follow it, and the
+    /// `merge`/`review` token each restates is dropped.
     #[test]
-    fn a_needs_line_leads_with_its_reason() {
-        let needs = |review: Option<&str>, merge: Option<&str>, checks: Value| {
+    fn a_blocked_line_names_its_blockers_after_the_state_word() {
+        let blocked = |review: Option<&str>, merge: Option<&str>, checks: Value| {
             let status = pr_status(&pr_fixture("OPEN", false, None, review, merge, checks));
-            assert_eq!(status.state, NEEDS, "{}", status.state_line);
+            assert!(status.blocked, "{}", status.state_line);
             // The popover builds its rows from the SAME observation: detail is
             // `state_line` plus the title, never a second opinion.
             assert_eq!(
@@ -2048,12 +2268,12 @@ mod tests {
             );
             status.state_line
         };
-        // A conflict leads, and the `merge dirty` token restating it is gone.
-        // `head` always stays.
-        let conflict = needs(None, Some("DIRTY"), green_checks());
+        // The state word leads, the conflict follows, and the `merge dirty`
+        // token restating it is gone. `head` always stays.
+        let conflict = blocked(None, Some("DIRTY"), green_checks());
         assert!(conflict.contains("合并冲突"), "{conflict}");
         assert!(!conflict.contains("merge dirty"), "{conflict}");
-        assert_eq!(conflict, "合并冲突 · checks 3✓ · head 255e5c0");
+        assert_eq!(conflict, "进行中 · 合并冲突 · checks 3✓ · head 255e5c0");
         // A failing check is the reason; its NAMES stay in the `failing` field
         // (the popover's own `检查失败 …` row), not in this line.
         let failed = pr_status(&pr_fixture(
@@ -2066,7 +2286,7 @@ mod tests {
         ));
         assert_eq!(
             failed.state_line,
-            "检查失败 · merge clean · checks 1✓/2✗ · head 255e5c0"
+            "进行中 · 检查失败 · merge clean · checks 1✓/2✗ · head 255e5c0"
         );
         assert_eq!(failed.failing, ["build", "test"]);
         assert!(
@@ -2074,29 +2294,32 @@ mod tests {
             "{}",
             failed.state_line
         );
-        // Changes requested likewise drops the token it restates.
-        let changes = needs(Some("CHANGES_REQUESTED"), Some("CLEAN"), green_checks());
+        // Changes requested likewise drops the token it restates — and the
+        // state is the green `可合`, because the PR itself is ready: only the
+        // review stands in the way, which is exactly what the second axis is
+        // for.
+        let changes = blocked(Some("CHANGES_REQUESTED"), Some("CLEAN"), green_checks());
         assert_eq!(
             changes,
-            "评审要求修改 · merge clean · checks 3✓ · head 255e5c0"
+            "可合 · 评审要求修改 · merge clean · checks 3✓ · head 255e5c0"
         );
         assert!(!changes.contains("review changes requested"), "{changes}");
         // `merge behind` is not a restatement of any reason, so it stays.
-        let behind = needs(None, Some("BEHIND"), named_failing_checks());
+        let behind = blocked(None, Some("BEHIND"), named_failing_checks());
         assert_eq!(
             behind,
-            "检查失败 · merge behind · checks 1✓/2✗ · head 255e5c0"
+            "进行中 · 检查失败 · merge behind · checks 1✓/2✗ · head 255e5c0"
         );
         // All three: conflict first (it blocks the merge outright), then the
         // failing check, then the review.
-        let all = needs(
+        let all = blocked(
             Some("CHANGES_REQUESTED"),
             Some("DIRTY"),
             named_failing_checks(),
         );
         assert_eq!(
             all,
-            "合并冲突 · 检查失败 · 评审要求修改 · \
+            "进行中 · 合并冲突 · 检查失败 · 评审要求修改 · \
              checks 1✓/2✗ · head 255e5c0"
         );
         let at = |reason: &str| all.find(reason).unwrap_or_else(|| panic!("{reason}"));
@@ -2104,10 +2327,11 @@ mod tests {
         assert!(at("检查失败") < at("评审要求修改"));
     }
 
-    /// The orange dot is the ONLY "needs you" the chip says: no state's line
-    /// repeats those words, in any of the shapes a status can take.
+    /// Every line LEADS with its state word — a blocker never replaces it, it
+    /// follows — and no line says "needs you": that vocabulary died with the
+    /// `needs` token.
     #[test]
-    fn no_state_line_prints_the_words_needs_you() {
+    fn every_state_line_leads_with_the_state_word_and_no_line_says_needs() {
         let statuses = [
             pr_status(&pr_fixture(
                 "OPEN",
@@ -2161,20 +2385,51 @@ mod tests {
             LinkStatus::unknown(),
         ];
         // Every state the palette can paint, so the assertion below really is
-        // "for any state" and not for the one shape that was convenient.
+        // "for any state" and not for the one shape that was convenient. A
+        // blocked status (the fourth) paints the same token as its unblocked
+        // sibling: the blocker is the other axis.
         assert_eq!(
             statuses
                 .iter()
                 .map(|status| status.state)
                 .collect::<Vec<_>>(),
-            [READY, APPROVED, OPEN, NEEDS, DRAFT, MERGED, CLOSED, UNKNOWN]
+            [READY, APPROVED, OPEN, OPEN, DRAFT, MERGED, CLOSED, UNKNOWN]
         );
         for status in &statuses {
             assert!(
-                !status.state_line.contains("NEEDS YOU") && !status.detail.contains("NEEDS YOU"),
+                // The word the dot's colour stands for comes first, every time.
+                status.state_line.starts_with(word(status.state)),
+                "{}: {}",
+                status.state,
+                status.state_line
+            );
+            assert!(
+                !status.state_line.to_ascii_uppercase().contains("NEEDS"),
                 "{}: {}",
                 status.state,
                 status.detail
+            );
+            assert!(
+                !status.detail.to_ascii_uppercase().contains("NEEDS"),
+                "{}: {}",
+                status.state,
+                status.detail
+            );
+        }
+        // The blocked ones are blocked, and the terminal ones are not painted
+        // as a request for anything.
+        assert_eq!(
+            statuses.iter().filter(|status| status.blocked).count(),
+            1,
+            "only the CHANGES_REQUESTED + DIRTY fixture is blocked; the states \
+             themselves are the seven lifecycle tokens, unchanged by it"
+        );
+        for terminal in &statuses[5..7] {
+            assert!(
+                !is_terminal(terminal.state) || terminal.blockers.is_empty(),
+                "{}: {}",
+                terminal.state,
+                terminal.state_line
             );
         }
     }
@@ -2191,9 +2446,10 @@ mod tests {
             status.watch.expect("a watched PR").failing,
             Vec::<String>::new()
         );
-        // Not orange: no `检查失败` reason, no `✗`, and the state is the
-        // in-flight `open` of a PR whose only blocker is its review.
-        assert_ne!(status.state, NEEDS);
+        // Nothing in the way: no `检查失败` blocker word, no `✗`, and the
+        // state is the in-flight `open` of a PR whose only open question is
+        // its review.
+        assert!(!status.blocked, "{}", status.state_line);
         assert_eq!(status.state, OPEN);
         assert_eq!(
             status.state_line,
@@ -2235,7 +2491,7 @@ mod tests {
             Some("CLEAN"),
             rollup,
         ));
-        assert_ne!(status.state, NEEDS);
+        assert!(!status.blocked, "{}", status.state_line);
         assert_eq!(status.state, READY);
         assert!(status.failing.is_empty());
     }
@@ -2262,10 +2518,11 @@ mod tests {
             Some("BLOCKED"),
             rollup,
         ));
-        assert_eq!(status.state, NEEDS);
+        assert_eq!(status.state, OPEN);
+        assert!(status.blocked);
         assert_eq!(
             status.state_line,
-            "检查失败 · merge blocked · review review required · \
+            "进行中 · 检查失败 · merge blocked · review review required · \
              checks 4✓/1✗ · head 255e5c0"
         );
         assert_eq!(status.failing, ["build"]);
@@ -2294,7 +2551,7 @@ mod tests {
                 Some("CLEAN"),
                 rollup,
             ));
-            assert_ne!(status.state, NEEDS, "{conclusion}");
+            assert!(!status.blocked, "{conclusion}");
             assert_eq!(status.state, READY, "{conclusion}");
             assert_eq!(
                 status.state_line, "可合 · merge clean · checks 1✓ · head 255e5c0",
@@ -2806,26 +3063,26 @@ mod tests {
         );
         assert_eq!(cached_state("pr", url), None, "the chip path stays strict");
 
-        let (state, age) =
+        let (state, blocked, age) =
             last_known_state("pr", url).expect("the last known state is still there");
         assert_eq!(
             state, READY,
             "the colour does not disappear because the observation got old"
         );
+        assert!(!blocked, "and neither axis is invented on the way out");
         assert!((300..360).contains(&age), "the age is reported: {age}");
 
         // The age arithmetic itself, with no clock involved: an entry stored
         // 185 s before `now` is 185 s old.
         let cache = StatusCache::default();
         let now = Instant::now();
-        cache.store(
-            "owner/repo#1 (pr)",
-            now,
-            status_for_test(NEEDS, None, Vec::new(), None),
-        );
+        let mut blocked = status_for_test(OPEN, None, Vec::new(), None);
+        blocked.blocked = true;
+        cache.store("owner/repo#1 (pr)", now, blocked);
         assert_eq!(
             cache.last_known("owner/repo#1 (pr)", now + Duration::from_secs(185)),
-            Some((NEEDS, 185))
+            Some((OPEN, true, 185)),
+            "the state and the blocker axis are one answer, never two reads"
         );
         assert_eq!(
             cache.last_known("owner/repo#2 (pr)", now),
@@ -2842,7 +3099,9 @@ mod tests {
     fn the_full_last_known_observation_carries_the_sidebar_s_age() {
         let cache = StatusCache::default();
         let now = Instant::now();
-        let mut status = status_for_test(NEEDS, None, Vec::new(), None);
+        let mut status = status_for_test(OPEN, None, Vec::new(), None);
+        status.blocked = true;
+        status.blockers = vec![BLOCKER_WORDS[1]];
         status.failing = vec!["build".to_owned()];
         status.unresolved = Some(2);
         cache.store("owner/repo#7 (pr)", now, status);
@@ -2850,13 +3109,17 @@ mod tests {
 
         assert_eq!(
             cache.last_known("owner/repo#7 (pr)", later),
-            Some((NEEDS, 185)),
+            Some((OPEN, true, 185)),
             "the sidebar's reader"
         );
         let (full, age) = cache
             .last_known_full("owner/repo#7 (pr)", later)
             .expect("the same entry answers the chip's cache-only read");
-        assert_eq!((full.state, age), (NEEDS, 185), "same state, same age");
+        assert_eq!(
+            (full.state, full.blocked, age),
+            (OPEN, true, 185),
+            "same state, same blocker axis, same age"
+        );
         // The whole observation travels: a dot repainted from a new answer
         // must not sit above a popover printing an older one.
         assert_eq!(full.failing, ["build"], "the failing checks travel");
@@ -2892,10 +3155,10 @@ mod tests {
         // A manual refresh (or an add from another session) stores the CHIP
         // value only: this session's baseline still says green.
         status_force(cache(), &target, Instant::now(), || async {
-            status_for_test(NEEDS, None, vec!["build".into()], None)
+            status_for_test(OPEN, None, vec!["build".into()], None)
         })
         .await;
-        assert_eq!(cached_state("pr", url), Some(NEEDS));
+        assert_eq!(cached_state("pr", url), Some(OPEN));
         assert_eq!(
             take_add("s1", &target)
                 .await

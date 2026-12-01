@@ -509,38 +509,53 @@
   .chat-ref-chip.pr { border-color: var(--green); }
   .chat-ref-chip.issue { border-color: var(--blue); }
   .chat-ref-chip.link { border-color: var(--yellow); }
-  /* 链接状态：chip 上只允许一个小圆点（颜色即状态），文字细节只进 tooltip
-     / 展开行，绝不挤占 `owner/repo#N` 和 `×` 的位置。实心点 = 已经有结论的
-     状态；空环 = 还没结论（open 蓝环、unknown 灰环）—— 6px 下靠色相区分，
-     不靠环的粗细。 */
+  /* 链接状态点：chip 上只允许一个 6px 的点，文字细节只进 tooltip / 展开行，
+     绝不挤占 `owner/repo#N` 和 `×` 的位置。
+     点表达两根正交的轴：
+       · 形状/颜色 = `state`（这是什么：草稿/进行中/可合/已批准/已合并/已关闭）
+       · 橙色外环 = `blocked`（有什么挡着：冲突/失败检查/要求修改）
+     所以草稿+冲突 = 灰实心点 + 橙环、可合+要求修改 = 绿实心点 + 橙环，两根
+     轴同时可见，谁也不吃掉谁。1px 边框画在 6px 之内（border-box），因此每个
+     状态都有一致的直径；外环用 outline（不占布局、不改行高）。 */
   .chat-ref-dot {
     width: 6px;
     height: 6px;
+    box-sizing: border-box;
+    border: 1px solid transparent;
     border-radius: 50%;
     background: var(--base1);
     flex: none;
   }
-  .chat-ref-dot.ready { background: var(--green); }        /* 可以合了 */
-  .chat-ref-dot.approved { background: var(--blue); }      /* 已批但还没绿：实心蓝 */
-  /* 开着、在推进：**空心的蓝环**。和 approved 的实心蓝一眼能分开，也和
-     unknown 的空心灰环靠色相（蓝 vs 灰）分开，不只是环宽不同。 */
+  .chat-ref-dot.ready { background: var(--green); }        /* 可以合了：绿实心 */
+  .chat-ref-dot.draft { background: var(--base1); }        /* 草稿：灰实心 */
+  .chat-ref-dot.merged { background: var(--violet); }      /* 已合并：紫实心 */
+  .chat-ref-dot.closed { background: var(--status-red); }  /* 关了没合：暗红实心 */
+  /* 空心（1px 边框）= 还没有结论：open 蓝环、unknown 灰环。6px 下靠色相
+     （蓝 vs 灰）区分，不靠环的粗细。 */
   .chat-ref-dot.open {
     background: transparent;
-    box-shadow: inset 0 0 0 1.5px var(--blue);
+    border-color: var(--blue);
   }
-  .chat-ref-dot.needs { background: var(--orange); }       /* 冲突/红检查/要求改 */
-  .chat-ref-dot.draft { background: var(--base1); }        /* 草稿：灰 */
-  .chat-ref-dot.merged { background: var(--violet); }      /* 已合并：紫 */
-  .chat-ref-dot.closed { background: var(--status-red); }  /* 关了没合：暗红 */
   /* 查过但失败：空心灰环，和「从未查过」（无点）区分开。 */
   .chat-ref-dot.unknown {
     background: transparent;
-    box-shadow: inset 0 0 0 1px var(--base0);
+    border-color: var(--base0);
+  }
+  /* 已批准但还没绿：实心蓝（和 ready 的绿靠色相分开）。填充只保留两档——空心
+     （open/unknown：还没有结论）和实心（有结论）。6px 上「半满」说明不了自己，
+     而 approved 本来就是一个短暂的过渡态。 */
+  .chat-ref-dot.approved { background: var(--blue); }
+  /* 有东西挡着：橙色外环（1px，offset 0 紧贴 6px 的边）。outline 不参与布局，
+     行高与 chip 间距一个像素都不动。终态（merged/closed）不画：合并完的链接
+     不再需要谁去处理它，见 sessions.js 的 chatRefDotClass。 */
+  .chat-ref-dot.blocked {
+    outline: 1px solid #d97706;
+    outline-offset: 0;
   }
   /* 观测已经超过 5 分钟：颜色（结论）照旧，只把点调淡一点，说明它有年头了；
      tooltip 写「上次观测 · N 分钟前」。绝不退回上面的空心灰环——那是在说
      「查不到」，另一件事。 */
-  .chat-ref-dot.stale { opacity: 0.55; }
+  .chat-ref-dot.stale { opacity: .55; }
   /* 触屏：徽章只有 10px 字号，点偏就落到旁边的 `<a>` 上直接跳走。把它的点击
      热区横向扩到 24px（字号不变，左右负外边距抵掉布局增量），纵向用满 chip 的
      内容高度 —— 22px 的固定行高是上限，24px 高在这个行高里放不下。
@@ -2262,6 +2277,9 @@
   .tree-refs .tree-ref-dot {
     display: inline-block;
     vertical-align: middle;
+    /* blocked 的 1px outline 会向右外扩 1px：用 1px 外边距抵消，于是「有环」
+       和「没环」的编号起始位置完全一致。外边距不参与行高，行高不动。 */
+    margin-right: 1px;
   }
   .tree-row:hover .tree-refs,
   .tree-row.current .tree-refs { color: var(--base02); }

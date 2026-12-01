@@ -2463,7 +2463,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_added_link_baselines_from_its_add_time_observation_silently() {
-        use crate::link_status::{NEEDS, OPEN, READY, seed_baseline_for_test, status_for_test};
+        use crate::link_status::{OPEN, READY, seed_baseline_for_test, status_for_test};
 
         let added = crate::link_status::target("pr", "https://github.com/acme/widget/pull/77")
             .expect("a GitHub PR target");
@@ -2586,7 +2586,7 @@ mod tests {
             "add-78",
             "pr",
             &stable.url,
-            status_for_test(NEEDS, None, vec!["build".into()], None).with_unresolved_page(0, false),
+            status_for_test(OPEN, None, vec!["build".into()], None).with_unresolved_page(0, false),
         );
         let fetch2 = fake2.fetch();
         let mut watcher2 = Watcher::for_session("add-78");
@@ -3857,7 +3857,7 @@ mod tests {
     #[tokio::test]
     async fn a_manual_refresh_before_the_first_poll_keeps_the_add_time_baseline() {
         use crate::link_status::{
-            NEEDS, READY, seed_baseline_for_test, seed_for_test, status_for_test,
+            OPEN, READY, seed_baseline_for_test, seed_for_test, status_for_test,
         };
 
         let fake = FakeGh::default();
@@ -3884,7 +3884,7 @@ mod tests {
         seed_for_test(
             "pr",
             &link.url,
-            status_for_test(NEEDS, None, vec!["build".into()], None),
+            status_for_test(OPEN, None, vec!["build".into()], None),
         );
         fake.set(
             "repos/acme/widget/pulls/27",

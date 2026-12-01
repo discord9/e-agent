@@ -2,7 +2,7 @@
 """侧边栏链接行用例：状态点是「最后一次已知状态」，年龄按渲染时刻现算。
 
   * refs_sidebar_marks —— 列表行 `refs[]` 带 `state` + `state_age_secs`：
-      - 三个 GitHub PR 渲染 `●47●23●31`，每颗点都有颜色类（ready / needs /
+      - 三个 GitHub PR 渲染 `●47●23●31`，每颗点都有状态类（ready / open+blocked /
         approved，不是 unknown 空心灰环）；普通 link（非 PR/issue）不画点；
       - 观测 185 秒那条 tooltip 含「3 分钟前」，且**不含**「上次观测」；
       - 观测 5 秒那条不写分钟数（60 秒内不写，避免每 2 秒变字）；
@@ -39,14 +39,19 @@ def S(id_, title, refs=None, parent=None, active=True, entry_count=2):
     return d
 
 
-def REF(number, state, age, kind="pr"):
-    return {"url": "https://github.com/acme/widget/pull/%d" % number,
-            "label": "acme/widget#%d" % number, "short": "#%d" % number,
-            "kind": kind, "state": state, "state_age_secs": age}
+def REF(number, state, age, kind="pr", blocked=False):
+    row = {"url": "https://github.com/acme/widget/pull/%d" % number,
+           "label": "acme/widget#%d" % number, "short": "#%d" % number,
+           "kind": kind, "state": state, "state_age_secs": age}
+    # 第二根轴：`blocked` 为 true 时点外面多一圈橙环（false 由服务端省略）。
+    if blocked:
+        row["blocked"] = True
+    return row
 
 
 # 观测年龄：185 秒（3 分钟前）、5 秒（不写）、400 秒（超过 5 分钟 → stale）。
-MARKS = [REF(47, "ready", 185), REF(23, "needs", 5), REF(31, "approved", 400),
+MARKS = [REF(47, "ready", 185), REF(23, "open", 5, blocked=True),
+         REF(31, "approved", 400),
          # 普通链接：非 PR/issue，不进这一行（没有编号、也没有点）。
          {"url": "https://gitlab.example.com/acme/widget/-/merge_requests/9",
           "label": "gitlab.example.com/acme/widget#9", "short": "acme/widget#9",
@@ -59,11 +64,11 @@ MARKS = [REF(47, "ready", 185), REF(23, "needs", 5), REF(31, "approved", 400),
 TIMED = [REF(32, "open", 5)]
 CROSSING = [REF(33, "ready", 5)]
 SAMEDUP = [REF(32, "open", 5)]   # 和 TIMED 完全同 URL，另一条行
-# 状态会变的那一行：权威全量给 READY/400s（老且 stale），紧凑窗口改成 NEEDS/5s，
-# 再下一轮窗口把它整个省略——它必须保持 NEEDS（用它自己的观测时刻），
-# 不能退回底本里的 READY。
+# 状态会变的那一行：权威全量给 READY/400s（老且 stale），紧凑窗口改成
+# OPEN+blocked/5s，再下一轮窗口把它整个省略——它必须保持 OPEN+blocked（用它
+# 自己的观测时刻），不能退回底本里的 READY。
 FLAKY_READY = [REF(34, "ready", 400)]
-FLAKY_NEEDS = [REF(34, "needs", 5)]
+FLAKY_OPEN = [REF(34, "open", 5, blocked=True)]
 
 SESSIONS = [
     S("refs-marks", "带链接的会话", refs=MARKS),
@@ -82,10 +87,10 @@ async def run_refs_sidebar(c):
     #   1) authoritative：裸数组（权威全量）→ 建立全量底本，每条链接都带
     #      自己的 state_age_secs。
     #   2) window-a：紧凑响应带回「翻分钟的会话」「同链接的会话」（年龄都变老）
-    #      和「改状态的会话」（state READY→NEEDS）；「计时的会话」不再被返回
+    #      和「改状态的会话」（state READY→OPEN+blocked）；「计时的会话」不再被返回
     #      （它的观测时刻必须保留、继续变老），哪怕「同链接的会话」返回的是
     #      **同一个 URL**——共用 URL 做键就会把它的年龄顶成 70 秒。
-    #   3) window-b：紧凑响应把「改状态的会话」整个省略：它必须还是 NEEDS
+    #   3) window-b：紧凑响应把「改状态的会话」整个省略：它必须还是 OPEN+blocked
     #      （窗口行写回了全量底本），而不是退回底本里的 READY。
     phase = {"value": "authoritative"}
     clock = {"t": 1000}
@@ -98,7 +103,7 @@ async def run_refs_sidebar(c):
             S("refs-sameurl", "同链接的会话", refs=[REF(32, "open", 70)]),
         ]
         if phase["value"] == "window-a":
-            rows.append(S("refs-flaky", "改状态的会话", refs=FLAKY_NEEDS))
+            rows.append(S("refs-flaky", "改状态的会话", refs=FLAKY_OPEN))
         return {"partial": True, "totals": TOTALS, "child_counts": {}, "summaries": {},
                 "sessions": rows}
 
@@ -129,7 +134,8 @@ async def run_refs_sidebar(c):
     classes = [await dots.nth(i).get_attribute("class") for i in range(n_dots)]
     c.check("三颗点都带状态颜色类且都不是 unknown",
             n_dots == 3 and all(cls and "unknown" not in cls for cls in classes)
-            and "ready" in (classes[0] or "") and "needs" in (classes[1] or "")
+            and "ready" in (classes[0] or "") and "open" in (classes[1] or "")
+            and "blocked" in (classes[1] or "")
             and "approved" in (classes[2] or ""), str(classes))
     fills = [await dots.nth(i).evaluate(
         "el => { const s = getComputedStyle(el); return s.backgroundColor + '|' + s.opacity; }")
@@ -185,7 +191,7 @@ async def run_refs_sidebar(c):
 
     # 时钟推进 120 秒 + 切到紧凑轮询：「计时的会话」不再被返回，
     # 「翻分钟的会话」age 5→70，「同链接的会话」（同一个 #32 URL）也被返回成 70，
-    # 「改状态的会话」READY→NEEDS。
+    # 「改状态的会话」READY→OPEN+blocked。
     clock["t"] = 1120
     await c.page.evaluate("window.__eagentT = 1120; true")
     phase["value"] = "window-a"
@@ -208,7 +214,8 @@ async def run_refs_sidebar(c):
         && (timed.title || '').includes('2 分钟前')
         && (crossing.title || '').includes('1 分钟前')
         && (same.title || '').includes('1 分钟前')
-        && (flakyDot.className || '').includes('needs')
+        && (flakyDot.className || '').includes('open')
+        && (flakyDot.className || '').includes('blocked')
         && !(flakyDot.className || '').includes('stale');
     }""", timeout=15000)
     c.check("紧凑轮询没返回的链接：年龄自己长大（2 分钟前），不是冻结的 5 秒",
@@ -235,7 +242,7 @@ async def run_refs_sidebar(c):
             str(await c.ev("window.__kept && window.__kept.length")))
 
     # ---- 第三阶段：紧凑响应把「改状态的会话」整个省略 ----
-    # 它的 refs 已经写回全量底本（NEEDS/5s），所以这里必须还是 NEEDS，年龄按它
+    # 它的 refs 已经写回全量底本（OPEN+blocked/5s），所以这里必须还是它，年龄按它
     # 自己的观测时刻算（2 秒后 ≈ 7 秒：不写分钟数，也不 stale），而不是退回底本
     # 里的 READY/400s。
     clock["t"] = 1122
@@ -247,15 +254,17 @@ async def run_refs_sidebar(c):
       const dot = row && row.querySelector('.tree-ref-dot');
       const item = row && row.querySelector('.tree-ref');
       if (!dot || !item) return false;
-      return (dot.className || '').includes('needs')
+      return (dot.className || '').includes('open')
+        && (dot.className || '').includes('blocked')
         && !(dot.className || '').includes('ready')
         && !(dot.className || '').includes('stale')
         && !(item.title || '').includes('分钟前');
     }""", timeout=15000)
     flaky_class = await flaky_dot.get_attribute("class")
     flaky_title = await flaky_ref.get_attribute("title")
-    c.check("紧凑窗口改过的状态写回了全量底本：该行退出窗口后仍是 needs（不是 ready）",
-            "needs" in (flaky_class or "") and "ready" not in (flaky_class or ""),
+    c.check("紧凑窗口改过的状态写回了全量底本：该行退出窗口后仍是 open+blocked（不是 ready）",
+            "open" in (flaky_class or "") and "blocked" in (flaky_class or "")
+            and "ready" not in (flaky_class or ""),
             str(flaky_class))
     c.check("…并且用它自己的观测时刻（≈7 秒：无分钟数、不再 stale）",
             "分钟前" not in (flaky_title or "") and "stale" not in (flaky_class or ""),

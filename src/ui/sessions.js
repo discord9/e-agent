@@ -245,7 +245,7 @@ function mergePolledSessions(detailRows, windowRows) {
 
 /* 紧凑窗口带回的行是这一行**最新的** refs：就地写回全量底本。
    否则下一轮它退出窗口时，合并会拿底本里的旧 ref 配上新的观测时刻——一次
-   READY/400s → NEEDS/5s 的变化会退回「READY / 7s」（状态是旧的，时间是新的，
+   READY/400s → OPEN+blocked/5s 的变化会退回「READY / 7s」（状态是旧的，时间新的，
    两处互相矛盾）。只写真正被返回的行：紧凑响应不代表其它行变了。 */
 function foldWindowRowsIntoBaseline(baseline, windowRows) {
   if (!Array.isArray(baseline) || !Array.isArray(windowRows)) return;
@@ -1212,7 +1212,7 @@ function applyChatRefStatus(st, url) {
       dot.setAttribute("aria-hidden", "true");
       chip.insertBefore(dot, chip.firstChild);
     }
-    dot.className = "chat-ref-dot " + status.state;
+    dot.className = chatRefDotClass(status.state, status, chatRefStatusStale(status));
   } else if (dot) {
     dot.remove();
   }
@@ -1622,7 +1622,10 @@ function syncChatRefPopoverContent(popover, ref, status, st) {
     }
     // 状态行只印计数；popover 这一行给出失败检查的名字（服务端没读到就没有
     // 这个字段，这里也就没有这一行）。
-    const failing = Array.isArray(status.failing) ? status.failing : [];
+    // 终态不列原因：已合并/已关闭的链接不再需要谁去处理，失败检查的名字也在
+    // 此列（它和状态行里的原因词是同一件事的两个粒度）。
+    const failing = CHAT_REF_TERMINAL_STATES[status.state]
+      ? [] : (Array.isArray(status.failing) ? status.failing : []);
     if (failing.length) {
       row("failing", (node) => { node.textContent = "检查失败 " + failing.join(", "); });
     }
@@ -1732,6 +1735,42 @@ function chatRefUnresolvedText(status) {
   return count > 99 ? "99+" : String(count);
 }
 
+/* 状态词（`草稿` / `进行中` / `可合` / `已批准` / `已合并` / `已关闭` / `未知`）：
+   状态行的第一段。后端的行永远以状态词开头，原因排在它后面。 */
+function chatRefStatusWord(status) {
+  const line = String((status && (status.state_line || status.detail)) || "");
+  return line.split(" · ")[0].trim();
+}
+
+/* 状态行里出现的原因词：冲突 / 失败检查 / 要求修改。行由后端写、两个视图只是
+   读回来，所以措辞只有一份。终态（已合并/已关闭）的行里后端本来就不写这些
+   词，于是「终态不显示 blocked 原因」不用前端再判一次。 */
+const CHAT_REF_BLOCKER_WORDS = ["合并冲突", "检查失败", "评审要求修改"];
+function chatRefStatusBlockers(status) {
+  const line = String((status && (status.state_line || status.detail)) || "");
+  return CHAT_REF_BLOCKER_WORDS.filter((word) => line.includes(word));
+}
+
+/* 终态：已经结束的链接不再需要谁去处理，所以不画 blocked 外环。 */
+const CHAT_REF_TERMINAL_STATES = { merged: true, closed: true };
+
+/* 状态点的类名，**两个视图共用这一个函数**（胶囊与侧边栏因此不可能漂移）：
+     chat-ref-dot <state> [blocked] [stale]
+   `state` 是「这是什么」，`blocked` 是「有什么挡着」——两根正交的轴，可以同时
+   出现（草稿+冲突 = `draft blocked`）。终态不画环。 */
+function chatRefDotClass(state, status, stale) {
+  let cls = "chat-ref-dot " + state;
+  if (status && status.blocked && !CHAT_REF_TERMINAL_STATES[state]) cls += " blocked";
+  if (stale) cls += " stale";
+  return cls;
+}
+
+/* 胶囊的点也有年龄：超过 5 分钟就加 `stale`（与侧边栏同一个阈值、同一种做法）。
+   胶囊通常每 2 秒心跳一次，所以这条主要在「监视已停止」或旧答案上生效。 */
+function chatRefStatusStale(status) {
+  return !!status && Number(status.state_age_secs) > 300;
+}
+
 /* 观测年龄的文案 —— 两个视图共用同一句话：一分钟内不写（心跳每 2 秒一次，
    多一个字只是噪音）；超过五分钟写「上次观测」。颜色不因过期降级，年龄才是
    那句说明：侧边栏行与胶囊的 hover 都从这里读，措辞不会各自漂移。 */
@@ -1753,6 +1792,10 @@ function chatRefVisibleStatus(status) {
   const reason = String(status.reason || status.state_line || status.detail || "无法完整读取");
   return Object.assign({}, status, {
     state: "unknown",
+    // 停止监视之后，那次观测的「有什么挡着」也不再代表现在：留着一个橙色旧环
+    // 等于说「还有一个待处理的原因」，而没人再去看它了。和 failing/unresolved
+    // 一起清掉，两条路径（默认 gh、缓存答案）画同一件事。
+    blocked: false,
     detail: reason,
     state_line: reason,
     // 停止之后那次观测的数字不再代表「现在」：默认路径对停止的链接也不给这些
@@ -1766,18 +1809,21 @@ function chatRefVisibleStatus(status) {
   });
 }
 
-/* 胶囊的 hover 文案：状态词 + 未解决评论 + 观测年龄（`state_age_secs` 由服务端
-   的同一次缓存答案给出，和侧边栏那一行是同一个数字）。没有状态就没有文案：
-   「从未观测过」不是一种可以说出口的状态。监视已停止的链接只说原因：点已经
-   灰了，再叠一个状态词只会说两件事。 */
+/* 胶囊的 hover 文案：状态词 + 原因（`草稿 · 合并冲突`）+ 未解决评论 + 观测年龄
+   （`state_age_secs` 由服务端的同一次缓存答案给出，和侧边栏那一行是同一个数字）。
+   只说状态词等于把「有冲突」藏起来；终态的行里没有原因词，所以终态自然只报状态。
+   没有状态就没有文案：「从未观测过」不是一种可以说出口的状态。监视已停止的链接
+   只说原因：点已经灰了、环也撤了，再叠一个状态词只会说两件事。 */
 function chatRefChipTitle(status) {
   if (!status || !status.state) return "";
   if (status.watching === "stopped") {
     return "已停止监视：" + String(status.reason || status.state_line || "无法完整读取");
   }
   const parts = [];
-  const word = String(status.state_line || status.detail || "").split(" · ")[0].trim();
+  // 状态词 + 原因：`草稿 · 合并冲突`。只说「草稿」等于把「有冲突」藏起来。
+  const word = chatRefStatusWord(status);
   if (word) parts.push(word);
+  for (const blocker of chatRefStatusBlockers(status)) parts.push(blocker);
   const unresolved = chatRefUnresolvedText(status);
   if (unresolved) parts.push("未解决评论 " + unresolved);
   const age = refAgeText(Number(status.state_age_secs));
@@ -1816,7 +1862,8 @@ function buildChatRefChip(ref, st) {
   // "looked and failed" is different from "never looked", which paints no
   // dot at all. Plain links have no observation.
   if (status && status.state) {
-    const dot = el("span", "chat-ref-dot " + status.state);
+    const dot = el("span", chatRefDotClass(
+      status.state, status, chatRefStatusStale(status)));
     dot.setAttribute("aria-hidden", "true");
     chip.append(dot);
   }
@@ -4321,8 +4368,12 @@ function sidebarRefTip(wsId, sessionId, ref) {
   const memo = ref.state ? memoChatRefStatus(wsId, ref.url) : undefined;
   const known = memo && memo.state === ref.state ? memo : undefined;
   const knownLine = known && (known.state_line || known.detail);
-  const word = knownLine ? String(knownLine).split(" · ")[0].trim() : "";
+  const word = knownLine ? chatRefStatusWord(known) : "";
   let tip = "#" + number + (word ? " " + word : "");
+  // 原因跟在状态词后面（`#23 草稿 合并冲突`）：只说状态等于把原因藏起来。
+  for (const blocker of knownLine ? chatRefStatusBlockers(known) : []) {
+    tip += " · " + blocker;
+  }
   const unresolved = chatRefUnresolvedText(known);
   if (unresolved) tip += " · 未解决评论 " + unresolved;
   // 颜色不因过期而降级，年龄只写进 tooltip（措辞与胶囊的 hover 同一份，
@@ -4346,7 +4397,10 @@ function refreshSidebarRefTitles() {
     if (!ref) continue;   // 这一行已经不在了：等下一次重建收尾
     item.title = sidebarRefTip(item.__refWs, item.__refSid, ref);
     if (item.__dot) {
-      item.__dot.classList.toggle("stale", sidebarRefStale(item.__refWs, item.__refSid, ref));
+      // 整串重写而不是 toggle 单个类：这一拍 `blocked` 也可能变了（冲突被
+      // 解决、检查转绿），只改 `stale` 会留下一个过时的橙环。
+      item.__dot.className = "tree-ref-dot " + chatRefDotClass(
+        ref.state || "unknown", ref, sidebarRefStale(item.__refWs, item.__refSid, ref));
     }
   }
   for (const line of tree.querySelectorAll(".tree-refs")) {
@@ -4385,10 +4439,11 @@ function buildSidebarRefs(s, wsId) {
     const drawn = shared >= 2 && number.length > shared ? "\u2026" + number.slice(shared) : number;
     prev = number;
     const item = el("span", "tree-ref");
-    // 没观测过也有一颗空心灰环：编号从不单独出现，也不冒充某种状态。
-    const dot = el("span", "tree-ref-dot chat-ref-dot " + (ref.state || "unknown"));
+    // 没观测过也有一颗空心灰环：编号从不单独出现，也不冒充某种状态。类名和
+    // 胶囊走同一个 chatRefDotClass（state + blocked + stale），两处不会漂移。
+    const dot = el("span", "tree-ref-dot " + chatRefDotClass(
+      ref.state || "unknown", ref, sidebarRefStale(wsId, s.id, ref)));
     dot.setAttribute("aria-hidden", "true");
-    if (sidebarRefStale(wsId, s.id, ref)) dot.classList.add("stale");
     item.append(dot, el("span", "tree-ref-n", drawn));
     // tooltip：完整编号 + 与本次 `state` 一致的那次观测的状态文案（见
     // sidebarRefTip —— 陈旧记忆不会配着灰环冒充 READY）。
