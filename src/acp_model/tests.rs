@@ -1388,7 +1388,7 @@ async fn a_prompt_that_blocks_the_pipe_times_out_and_kills_the_child() {
     let huge = "x".repeat(256 * 1024);
     let started = tokio::time::Instant::now();
     let outcome = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+        std::time::Duration::from_secs(3),
         model.complete(&user_turn(&huge), &[], None),
     )
     .await;
@@ -1402,7 +1402,7 @@ async fn a_prompt_that_blocks_the_pipe_times_out_and_kills_the_child() {
     };
     assert!(text.contains("timed out"), "{text}");
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(10),
+        started.elapsed() < std::time::Duration::from_secs(1),
         "the deadline covers send + reply, elapsed={:?}",
         started.elapsed()
     );
@@ -1410,4 +1410,145 @@ async fn a_prompt_that_blocks_the_pipe_times_out_and_kills_the_child() {
         model.session_id().is_none(),
         "the wedged child is dropped (kill + reap), so the next turn reopens"
     );
+}
+
+/// The parent writes the child's `sessions` row AFTER starting it (R3), so the
+/// first turn must not run before that row exists: the conversation binding is
+/// required to be durable, and a session with no row cannot hold it.
+#[tokio::test]
+async fn the_first_turn_cannot_succeed_without_a_durable_binding() {
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("frames.log");
+    let root = Workspace::new(temp.path()).unwrap().root().to_path_buf();
+    // A store bound to a session whose metadata row does NOT exist (the parent
+    // never got to write it), with the readiness signal already spent.
+    let store = SessionStore::Jsonl;
+    let mut model = AcpModel::new(stub_config(STUB, &log, "ok"), root.clone());
+    model
+        .bind(root.clone(), store.clone(), root.clone(), "sub-no-row")
+        .expect("bind");
+    let (ready, waiting) = tokio::sync::oneshot::channel();
+    model.await_metadata_row(waiting);
+    // The parent's row write "failed"/never landed: the signal resolves anyway
+    // (that is what keeps the child from hanging) and the turn must FAIL.
+    drop(ready);
+
+    let error = model
+        .complete(&user_turn("first"), &[], None)
+        .await
+        .expect_err("a turn without a durable binding must not report success");
+    let text = format!("{error:#}");
+    assert!(text.contains("no sessions-metadata row"), "{text}");
+    // The agent was never asked: no prompt went out before the row existed.
+    let frames = logged_frames(&log);
+    assert_eq!(count(&frames, "session/prompt"), 0, "{frames:?}");
+}
+
+/// ...and the normal order works: once the row lands (even late), the turn runs
+/// and the (id, workspace) binding is durable BEFORE the prompt.
+#[tokio::test]
+async fn a_late_metadata_row_still_yields_a_durable_binding_before_the_prompt() {
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("frames.log");
+    let root = Workspace::new(temp.path()).unwrap().root().to_path_buf();
+    let store = SessionStore::Jsonl;
+    let mut model = AcpModel::new(stub_config(STUB, &log, "ok"), root.clone());
+    model
+        .bind(root.clone(), store.clone(), root.clone(), "sub-late-row")
+        .expect("bind");
+    let (ready, waiting) = tokio::sync::oneshot::channel();
+    model.await_metadata_row(waiting);
+    // The parent creates the row 100 ms later, then signals — exactly the
+    // order the delegate's spawn hook has (it writes the row from the hook).
+    let writer_store = store.clone();
+    let writer_root = root.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        writer_store
+            .create_meta(
+                &writer_root,
+                "sub-late-row",
+                Some("acp"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let _ = ready.send(());
+    });
+
+    let answer = complete(&mut model, "first").await;
+    assert_eq!(answer.content.as_deref(), Some("alpha beta"));
+    let binding = store
+        .acp_binding(&root, "sub-late-row")
+        .await
+        .unwrap()
+        .expect("the binding is durable");
+    assert_eq!(binding.session_id, "sess-new-1");
+    assert_eq!(
+        binding.workspace.as_deref(),
+        Some(
+            std::fs::canonicalize(&root)
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+    // One prompt, and it went out after the row existed (the stub only ever
+    // answers prompts, so the answer above proves the ordering held).
+    assert_eq!(count(&logged_frames(&log), "session/prompt"), 1);
+}
+
+/// The delegate path, with the parent's row write deliberately delayed: the
+/// child's first turn waits for it, so the binding is durable by the time the
+/// answer comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delayed_parent_row_write_still_binds_before_the_first_answer() {
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("frames.log");
+    let root = Workspace::new(temp.path()).unwrap().root().to_path_buf();
+    let (delegate, mut completions) = acp_delegate(&root, NO_ASK_STUB, &log).await;
+    let delegate = delegate.with_meta_create_delay(std::time::Duration::from_millis(300));
+
+    delegate
+        .execute(serde_json::json!({
+            "model": "acp",
+            "workspace": ".",
+            "task": "first",
+            "label": "slow row",
+        }))
+        .await
+        .expect("the ACP child is spawned");
+    let completion = tokio::time::timeout(std::time::Duration::from_secs(20), completions.recv())
+        .await
+        .expect("the child finished despite the delayed row")
+        .expect("the completion channel stays open");
+    let text = match completion {
+        crate::agent::AgentEvent::BackgroundCompleted { output, .. } => output,
+        other => panic!("expected BackgroundCompleted, got {other:?}"),
+    };
+    let child_id = text
+        .split("subagent session: ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("the completion names the child session")
+        .to_owned();
+    let binding = SessionStore::Jsonl
+        .acp_binding(&root, &child_id)
+        .await
+        .unwrap()
+        .expect("the binding landed even though the parent's row was late");
+    assert_eq!(binding.session_id, "sess-new-1");
+    assert_eq!(
+        binding.workspace.as_deref(),
+        Some(
+            std::fs::canonicalize(&root)
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+    assert_eq!(count(&logged_frames(&log), "session/prompt"), 1);
 }

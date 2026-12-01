@@ -360,6 +360,11 @@ pub struct Delegate {
     /// or `acp` = the external ACP agent from `[acp]`). `None` (a Delegate
     /// constructed directly, e.g. in tests) rejects `model`.
     explicit_model_source: Option<ExplicitModelSource>,
+    /// Test seam: delay the parent-side `sessions` row write, so a test can
+    /// prove an ACP child's first turn waits for it (and fails loudly when it
+    /// never lands).
+    #[cfg(test)]
+    meta_create_delay: Option<std::time::Duration>,
     /// This tool's OWN background-completion sink (the pattern `Bash` uses):
     /// both delegate spawn paths deliver through it, so a fork's child
     /// delegate can never overwrite the parent's registered sender.
@@ -469,6 +474,8 @@ impl Delegate {
             fork_head: self.fork_head.clone(),
             fork_model_source: self.fork_model_source.clone(),
             explicit_model_source: self.explicit_model_source.clone(),
+            #[cfg(test)]
+            meta_create_delay: self.meta_create_delay,
             // Inherited, never re-registered: the child delegate is inert
             // (`fork_child` rejects delegation) and its already-set sink is
             // what keeps `Agent::new` from installing one over the parent's.
@@ -515,6 +522,8 @@ impl Delegate {
             fork_head: None,
             fork_model_source: None,
             explicit_model_source: None,
+            #[cfg(test)]
+            meta_create_delay: None,
             sender: None,
             fork_child: false,
         }
@@ -641,6 +650,14 @@ impl Delegate {
         self
     }
 
+    /// Test seam: delay the parent-side metadata row write (see
+    /// [`spawn_subagent_meta_create`]).
+    #[cfg(test)]
+    pub(crate) fn with_meta_create_delay(mut self, delay: std::time::Duration) -> Self {
+        self.meta_create_delay = Some(delay);
+        self
+    }
+
     /// Resolve an explicit `model` argument at spawn time (see
     /// [`ExplicitModelSource`]).
     pub(crate) fn with_model_source(mut self, source: ExplicitModelSource) -> Self {
@@ -656,6 +673,7 @@ impl Delegate {
     #[allow(clippy::too_many_arguments)]
     async fn start_runner(
         model: ConfiguredModel,
+        metadata_ready: Option<tokio::sync::oneshot::Receiver<()>>,
         context_window: Option<u64>,
         workspace: Workspace,
         background: BackgroundTasks,
@@ -680,6 +698,11 @@ impl Delegate {
         // An ACP agent runs IN this child's workspace and continues THIS
         // child's ACP conversation: bind the resolved model to it.
         let asks_user = if let Some(acp) = model.acp_mut() {
+            // The child's first turn waits for the parent's `sessions` row:
+            // the ACP binding write requires it (see `spawn_subagent_meta_create`).
+            if let Some(ready) = metadata_ready {
+                acp.await_metadata_row(ready);
+            }
             acp.bind(
                 workspace.root().to_path_buf(),
                 store.clone(),
@@ -1094,6 +1117,10 @@ impl Delegate {
                         Some(meta_parent_session.as_str()),
                         id,
                         Some(meta_label.clone()),
+                        // A btw fork never runs an ACP model (it inherits the
+                        // parent's), so nothing waits for the row.
+                        None,
+                        None,
                     );
                 },
                 move || {
@@ -1169,12 +1196,20 @@ fn spawn_subagent_meta_create(
     parent_session_id: Option<&str>,
     parent_task_id: u64,
     label: Option<String>,
+    // Resolved once the row exists (or the attempt failed): an ACP child's
+    // first turn waits on it, because its binding write REQUIRES the row.
+    ready: Option<tokio::sync::oneshot::Sender<()>>,
+    // Test seam: delay the write so a test can prove the child waits for it.
+    delay: Option<std::time::Duration>,
 ) {
     let role = role.map(str::to_owned);
     let parent_session_id = parent_session_id.map(str::to_owned);
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
             handle.spawn(async move {
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
                 if let Err(error) = store
                     .create_meta(
                         &root,
@@ -1189,9 +1224,16 @@ fn spawn_subagent_meta_create(
                 {
                     tracing::warn!("e-agent: cannot record subagent session metadata: {error:#}");
                 }
+                // Released even on failure: the waiter must not hang, and the
+                // binding write then fails loudly instead.
+                if let Some(ready) = ready {
+                    let _ = ready.send(());
+                }
             });
         }
         Err(_) => {
+            // Dropping `ready` (when present) wakes the waiter, which then
+            // fails on the required binding write.
             tracing::warn!("e-agent: cannot record subagent session metadata: no tokio runtime");
         }
     }
@@ -1365,6 +1407,8 @@ pub async fn spawn_btw_subagent(
     };
     let (handle, runner_task) = Delegate::start_runner(
         model,
+        // A fork inherits the parent's model, never an ACP agent.
+        None,
         context_window,
         workspace,
         background.clone(),
@@ -1475,6 +1519,9 @@ pub async fn spawn_btw_subagent(
                 parent_session_id.as_deref(),
                 id,
                 Some(meta_label),
+                // A btw fork inherits the parent's model, never an ACP agent.
+                None,
+                None,
             );
         },
         move || {
@@ -2015,8 +2062,24 @@ impl Tool for Delegate {
         // wrapper's work is released, so a running child is always visible to
         // a fresh automatic Goal turn.
         let goal_registration = self.parent_endpoint.clone();
+        // An ACP child's first turn must not run before the parent has written
+        // its `sessions` row: the conversation binding is REQUIRED to be
+        // durable, and the row is created from the spawn hook below (R3: the
+        // child never self-creates it). The receiver goes into the model, the
+        // sender into that hook.
+        #[cfg(test)]
+        let meta_create_delay = self.meta_create_delay;
+        #[cfg(not(test))]
+        let meta_create_delay = None;
+        let (meta_ready_tx, meta_ready_rx) = if model.is_acp() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let (handle, runner_task) = Self::start_runner(
             model,
+            meta_ready_rx,
             context_window,
             workspace.clone(),
             self.background.clone(),
@@ -2099,6 +2162,8 @@ impl Tool for Delegate {
                     parent_session_id.as_deref(),
                     id,
                     meta_label.clone(),
+                    meta_ready_tx,
+                    meta_create_delay,
                 );
             },
             move || {

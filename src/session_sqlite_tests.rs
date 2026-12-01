@@ -318,7 +318,7 @@ async fn connect_migrates_legacy_sessions_table_missing_feature_columns() {
     // snapshot row (id + the workspace it was opened in) and read back through
     // the same path the delegated ACP session uses.
     session
-        .set_acp_binding("legacy-1", Some("70bd9ad0-acp"), Some("/tmp/ws-a"))
+        .set_acp_binding("legacy-1", Some("70bd9ad0-acp"), Some("/tmp/ws-a"), true)
         .await
         .expect("store the ACP binding on the migrated table");
     let binding = session.acp_binding("legacy-1").await.unwrap().unwrap();
@@ -460,7 +460,7 @@ async fn acp_session_id_write_fails_loudly_when_its_column_is_unavailable() {
     session.acp_available = false;
 
     let error = session
-        .set_acp_binding(&sid, Some("acp-1"), Some("/tmp/ws"))
+        .set_acp_binding(&sid, Some("acp-1"), Some("/tmp/ws"), true)
         .await
         .expect_err("a write that cannot persist the binding must not report success");
     assert!(

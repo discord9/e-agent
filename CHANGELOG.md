@@ -20,9 +20,11 @@ does not yet follow semantic versioning strictly.
   snapshot row as `sessions.acp_session_id`), so a `delegate` resume into
   another `workspace` is refused before any `session/load`, naming both paths. `main` and
   `summarizer` cannot be routed to `acp` at all (they run inside this process,
-  with no child session to own the agent), and `PROMPT_TIMEOUT` now covers the
-  REQUEST SEND as well as the reply, so an agent that stops reading its stdin
-  cannot pin a turn. The child is an ordinary delegated session (sidebar row,
+  with no child session to own the agent), the conversation binding is REQUIRED
+  to be durable (the child's first turn waits for the parent's `sessions` row,
+  and a missing row fails the turn instead of reporting a binding it never
+  wrote), and `PROMPT_TIMEOUT` now covers the REQUEST SEND as well as the
+  reply, so an agent that stops reading its stdin cannot pin a turn. The child is an ordinary delegated session (sidebar row,
   transcript, child view, `resume`, `send_message`): its first turn runs
   `session/new` and persists the id in `sessions.acp_session_id`, a later
   process reopens the same conversation with `session/load`, its

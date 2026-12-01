@@ -20,7 +20,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::agent::{AgentEvent, AssistantMessage, Message, Model, ModelDeltaKind, ToolSpec, Usage};
 use crate::config::AcpConfig;
@@ -70,6 +70,13 @@ pub struct AcpModel {
     /// Where progress lines go (`AgentEvent::Display`). `None` (a model built
     /// outside a runner) streams nothing.
     display: Option<mpsc::UnboundedSender<AgentEvent>>,
+    /// Resolved once the parent has written this session's `sessions` row.
+    /// The parent starts the child FIRST and creates that row from the task
+    /// spawn hook, so the first turn must not race it: the binding write
+    /// requires the row (`set_acp_binding` fails without it), and a turn that
+    /// ran before the row existed would report a conversation it never
+    /// recorded.
+    metadata_ready: Option<oneshot::Receiver<()>>,
     /// Ceiling for one `session/prompt` (production: [`PROMPT_TIMEOUT`]).
     timeout: std::time::Duration,
     /// The workspace the live conversation was opened in. `None` until a
@@ -89,6 +96,7 @@ impl AcpModel {
             session: String::new(),
             handle: None,
             display: None,
+            metadata_ready: None,
             timeout: PROMPT_TIMEOUT,
             opened_in: None,
         }
@@ -136,6 +144,14 @@ impl AcpModel {
         Ok(())
     }
 
+    /// Wait for this signal before the first turn: it resolves once the parent's
+    /// `sessions` row exists, which is what makes the binding write durable.
+    /// A dropped sender (no runtime, spawn refused) resolves it too, so the
+    /// turn then fails on the binding write instead of hanging.
+    pub(crate) fn await_metadata_row(&mut self, ready: oneshot::Receiver<()>) {
+        self.metadata_ready = Some(ready);
+    }
+
     /// The ACP session this model is bound to, once a handshake ran. Test-only
     /// (and diagnostic) view of the continuation the model chose.
     #[cfg(test)]
@@ -171,6 +187,12 @@ impl AcpModel {
     /// the client falls back visibly to `session/new`), or `session/new` when
     /// there is none.
     async fn connect(&mut self) -> anyhow::Result<()> {
+        // The first turn waits for the parent's metadata row (see
+        // `await_metadata_row`): opening the conversation before that row
+        // exists would leave the binding unwritable.
+        if let Some(ready) = self.metadata_ready.take() {
+            let _ = ready.await;
+        }
         if self.client.is_some() {
             // A child that exited between turns is DEAD, not reusable: the
             // next prompt would just fail. Detect it here (the reader flips

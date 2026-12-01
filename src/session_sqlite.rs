@@ -3088,6 +3088,7 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
         session_id: &str,
         acp_session_id: Option<&str>,
         acp_workspace: Option<&str>,
+        require_row: bool,
     ) -> Result<(), String> {
         if !self.acp_available {
             return Err(format!(
@@ -3102,7 +3103,16 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
             self.load_meta_row(session_id).await?
         };
         let Some(mut meta) = meta else {
-            return Ok(());
+            // R3: never self-create. A caller that needs the write to land
+            // fails here instead of reporting a binding it never wrote.
+            return if require_row {
+                Err(format!(
+                    "session `{session_id}` has no sessions-metadata row yet, so its ACP \
+                     conversation cannot be persisted (the parent writes that row at spawn time)"
+                ))
+            } else {
+                Ok(())
+            };
         };
         // Both values land in ONE snapshot row: the id and the workspace it
         // was opened in must never be read as a mismatched pair.

@@ -442,7 +442,7 @@ impl AcpPrompt {
         // only it must refuse a cross-workspace `session/load` after a
         // restart.
         self.store
-            .set_acp_binding(&self.root, &self.session, Some(session_id), None)
+            .try_set_acp_binding(&self.root, &self.session, Some(session_id), None)
             .await
             .map_err(|error| {
                 format!(

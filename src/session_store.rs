@@ -4043,16 +4043,57 @@ impl SessionStore {
             .map(|binding| binding.session_id))
     }
 
-    /// Record (or clear) the ACP session id on the session's metadata row:
-    /// appends one full snapshot row, exactly like [`Self::set_title`]. Never
-    /// self-creates (R3): a session with no metadata row is a no-op `Ok`.
-    /// A backend that cannot persist the value — SQLite without its
-    /// `sessions.acp_session_id`/`acp_workspace` columns — fails instead of
-    /// reporting a write that did not happen: the id and the workspace it was
-    /// opened in land in ONE snapshot row, so they can never be read as a
-    /// mismatched pair.
+    /// Record (or clear) the ACP conversation on the session's metadata row:
+    /// appends one full snapshot row, exactly like [`Self::set_title`]. The id
+    /// and the workspace it was opened in land in ONE row, so they can never
+    /// be read as a mismatched pair.
+    ///
+    /// A session with NO metadata row yet is an ERROR, not a silent `Ok`: a
+    /// delegated ACP session treats this call as "the conversation is durable",
+    /// and the parent writes that row at spawn time (R3 — the child never
+    /// self-creates it). A missing row therefore means the write did not
+    /// happen, and the caller must fail the turn instead of promising a
+    /// continuation the next process cannot find.
     #[allow(unused_variables)]
     pub async fn set_acp_binding(
+        &self,
+        root: &Path,
+        session: &str,
+        acp_session_id: Option<&str>,
+        acp_workspace: Option<&str>,
+    ) -> Result<()> {
+        counted_write(match self {
+            SessionStore::Jsonl => jsonl_update_meta_required(root, session, |meta| {
+                meta.acp_session_id = acp_session_id.map(str::to_owned);
+                meta.acp_workspace = acp_workspace.map(str::to_owned);
+            }),
+            #[cfg(feature = "greptime")]
+            SessionStore::Greptime {
+                session: greptime_session,
+                ..
+            } => {
+                greptime_session
+                    .set_acp_binding(session, acp_session_id, acp_workspace, true)
+                    .await
+            }
+            #[cfg(feature = "sqlite")]
+            SessionStore::Sqlite {
+                session: sqlite_session,
+                ..
+            } => sqlite_session
+                .lock()
+                .await
+                .set_acp_binding(session, acp_session_id, acp_workspace, true)
+                .await
+                .map_err(anyhow::Error::msg),
+        })
+    }
+
+    /// [`Self::set_acp_binding`] for a caller whose reuse is IN-PROCESS only
+    /// (`acp_prompt` keeps its cwd mapping itself): a session with no metadata
+    /// row is a harmless no-op instead of an error.
+    #[allow(unused_variables)]
+    pub async fn try_set_acp_binding(
         &self,
         root: &Path,
         session: &str,
@@ -4070,7 +4111,7 @@ impl SessionStore {
                 ..
             } => {
                 greptime_session
-                    .set_acp_binding(session, acp_session_id, acp_workspace)
+                    .set_acp_binding(session, acp_session_id, acp_workspace, false)
                     .await
             }
             #[cfg(feature = "sqlite")]
@@ -4080,7 +4121,7 @@ impl SessionStore {
             } => sqlite_session
                 .lock()
                 .await
-                .set_acp_binding(session, acp_session_id, acp_workspace)
+                .set_acp_binding(session, acp_session_id, acp_workspace, false)
                 .await
                 .map_err(anyhow::Error::msg),
         })
@@ -4937,8 +4978,36 @@ fn jsonl_update_meta(
     session: &str,
     mutate: impl FnOnce(&mut SessionMeta),
 ) -> anyhow::Result<()> {
+    jsonl_update_meta_inner(root, session, mutate, false)
+}
+
+/// [`jsonl_update_meta`] for a write that MUST be durable: a session with no
+/// metadata row is an error, never a no-op (the caller would otherwise report
+/// a binding it never wrote).
+fn jsonl_update_meta_required(
+    root: &Path,
+    session: &str,
+    mutate: impl FnOnce(&mut SessionMeta),
+) -> anyhow::Result<()> {
+    jsonl_update_meta_inner(root, session, mutate, true)
+}
+
+fn jsonl_update_meta_inner(
+    root: &Path,
+    session: &str,
+    mutate: impl FnOnce(&mut SessionMeta),
+    require_row: bool,
+) -> anyhow::Result<()> {
     let Some(mut meta) = jsonl_read_meta_snapshot(root, session)? else {
-        return Ok(()); // R3: never self-create
+        // R3: never self-create. A caller that needs the write to land fails
+        // here instead of reporting success.
+        if require_row {
+            anyhow::bail!(
+                "session `{session}` has no sessions-metadata row yet, so its ACP conversation \
+                 cannot be persisted (the parent writes that row at spawn time)"
+            );
+        }
+        return Ok(());
     };
     mutate(&mut meta);
     meta.last_active_at = chrono::Utc::now().naive_utc();

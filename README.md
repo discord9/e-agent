@@ -287,6 +287,12 @@ agent authenticates itself — e-agent reads no OAuth token for it — and, exac
 like `acp_prompt`, it runs with `bash`'s ambient authority rather than the
 cap-std file sandbox.
 
+The conversation binding is REQUIRED to be durable: the child's first turn
+waits until the parent has written the child's `sessions` row (the parent
+creates it from the task-spawn hook, and a child never self-creates one), so a
+turn can never report a conversation whose id was never written — if that row
+never lands, the first turn fails with the reason instead.
+
 An ACP conversation belongs to the directory the agent opened it in, so the
 session row records the workspace together with the id
 (`sessions.acp_workspace`): resuming that child in a different `workspace`

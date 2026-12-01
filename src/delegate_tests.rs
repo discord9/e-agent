@@ -2048,6 +2048,8 @@ async fn subagent_meta_create_without_label_leaves_title_none() {
         None,
         1,
         None,
+        None,
+        None,
     );
     let title = subagent_meta_title(&root, &session_id).await;
     assert_eq!(title, None, "no label ⇒ no title (session stays unnamed)");
