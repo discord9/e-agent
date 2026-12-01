@@ -8,6 +8,14 @@ does not yet follow semantic versioning strictly.
 
 ### Added
 
+- **One advisory score for stalls, not eight notices** — the repeat/roll/poll
+  detectors now feed a single per-turn score (A/B add 2, the rest add 1); the
+  score decays by one whenever a tool result changes, and one advice notice goes
+  out when it reaches 3. A seventh signal catches a call that returns the same
+  result three times anywhere in the last twelve calls, so a loop that interleaves
+  other work is no longer invisible. Nothing ends a turn: the only terminal path
+  remains the unchanged-snapshot guard. Replay of 3,975 real turns (124,832 calls)
+  fires 50 reminders (1.26%); turning the window signal off leaves 10.
 - **"Check now" for session links (`👁`)** — the web UI's link header gains a
   third icon cell right after `↻`: it wakes the session's PR/issue **watcher**
   (`POST /api/sessions/{id}/refs/watch`, through the existing steering command
