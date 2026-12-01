@@ -28,7 +28,7 @@ use async_trait::async_trait;
 ///
 /// `session/new` ids are numbered from the log, so one log file yields
 /// distinct ids across calls (`sess-new-1`, `sess-new-2`, …).
-const STUB: &str = r#"
+pub(crate) const STUB: &str = r#"
 log="$1"
 loadmode="$2"
 tag="$3"
@@ -165,7 +165,7 @@ done
 /// Replays more restored history than [`TEXT_LIMIT`] allows as
 /// `agent_message_chunk`s on `session/load`, then answers the load and streams
 /// the real answer on the prompt.
-const REPLAY_STUB: &str = r#"
+pub(crate) const REPLAY_STUB: &str = r#"
 log="$1"
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
@@ -419,12 +419,12 @@ while IFS= read -r line; do
 done
 "#;
 
-fn stub_config(script: &str, log: &Path, load: &str) -> AcpConfig {
+pub(crate) fn stub_config(script: &str, log: &Path, load: &str) -> AcpConfig {
     tagged_config(script, log, load, "new")
 }
 
 /// Same stub, with a tag so two tools using separate logs get distinct ids.
-fn tagged_config(script: &str, log: &Path, load: &str, tag: &str) -> AcpConfig {
+pub(crate) fn tagged_config(script: &str, log: &Path, load: &str, tag: &str) -> AcpConfig {
     AcpConfig {
         binary: "/bin/bash".into(),
         args: vec![
@@ -465,14 +465,14 @@ async fn tool_with(root: &Path, config: AcpConfig, session: &str) -> Box<dyn Too
 }
 
 /// The stored ACP session id for `session`.
-async fn stored(root: &Path, session: &str) -> Option<String> {
+pub(crate) async fn stored(root: &Path, session: &str) -> Option<String> {
     SessionStore::Jsonl
         .acp_session_id(root, session)
         .await
         .expect("read the stored ACP session id")
 }
 
-fn logged_frames(log: &Path) -> Vec<String> {
+pub(crate) fn logged_frames(log: &Path) -> Vec<String> {
     std::fs::read_to_string(log)
         .expect("the stub wrote its frame log")
         .lines()
@@ -481,11 +481,11 @@ fn logged_frames(log: &Path) -> Vec<String> {
 }
 
 /// The stub's frame log so far: an empty string until the stub writes it.
-fn log_text(log: &Path) -> String {
+pub(crate) fn log_text(log: &Path) -> String {
     std::fs::read_to_string(log).unwrap_or_default()
 }
 
-fn count(frames: &[String], needle: &str) -> usize {
+pub(crate) fn count(frames: &[String], needle: &str) -> usize {
     frames.iter().filter(|frame| frame.contains(needle)).count()
 }
 
@@ -1078,7 +1078,7 @@ impl Model for AcpCallModel {
 /// Wait for the next blocking question the runner surfaces. The request the
 /// test just answered (`after`) can still be the published status for a
 /// moment, so it is skipped instead of being read twice.
-async fn next_question(
+pub(crate) async fn next_question(
     status: &mut tokio::sync::watch::Receiver<SessionStatus>,
     after: &str,
 ) -> UserInputRequest {
@@ -1097,7 +1097,9 @@ async fn next_question(
 }
 
 /// Wait for the runner to finalize.
-async fn finished(status: &mut tokio::sync::watch::Receiver<SessionStatus>) -> SessionResult {
+pub(crate) async fn finished(
+    status: &mut tokio::sync::watch::Receiver<SessionStatus>,
+) -> SessionResult {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             if let SessionStatus::Finished(result) = &*status.borrow() {
@@ -1398,7 +1400,7 @@ async fn a_child_that_exits_with_a_permission_pending_fails_the_call() {
     emitter.allow_user_input();
     // A frontend exists, so the request becomes a question — and the test
     // never answers it: only the child's death can resolve the wait.
-    let client = Client::connect(&config, &root, &open_new(), Some(handle))
+    let client = Client::connect(&config, &root, &open_new(), Some(handle), None)
         .await
         .expect("the stub completes the handshake");
 
@@ -2086,7 +2088,7 @@ async fn an_abandoned_load_ends_its_replay_region_before_the_fallback_runs() {
     let config = stub_config(LOAD_TIMEOUT_STUB, &log, "ok");
     let cwd = root.display().to_string();
     let mut client =
-        Client::spawn(&config, &root, &open_new(), None).expect("the stub agent must start");
+        Client::spawn(&config, &root, &open_new(), None, None).expect("the stub agent must start");
     client
         .handshake(&config, &root, &Open::New)
         .await
