@@ -196,6 +196,15 @@ pub(crate) struct LinkStatus {
     /// an exact count.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unresolved_capped: bool,
+    /// How old this observation was when the answer was built, in seconds.
+    /// Set by the CACHE-ONLY read only (the chip's heartbeat), and taken from
+    /// the same entry and the same age rule the session list gives the
+    /// sidebar row for the same link — the two surfaces cannot quote
+    /// different ages for one observation. `None` means "this answer is not
+    /// about an old observation" (a fresh `gh` read, an `unknown`), never
+    /// "zero seconds ago".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_age_secs: Option<u64>,
     /// Internal only: the same observation in the shape the PR watcher
     /// compares against. Never serialized.
     #[serde(skip)]
@@ -230,6 +239,7 @@ impl LinkStatus {
             failing: Vec::new(),
             unresolved: None,
             unresolved_capped: false,
+            state_age_secs: None,
             watch: None,
         }
     }
@@ -249,6 +259,7 @@ impl LinkStatus {
             failing: Vec::new(),
             unresolved: None,
             unresolved_capped: false,
+            state_age_secs: None,
             watch: None,
         }
     }
@@ -273,6 +284,7 @@ impl LinkStatus {
             failing: Vec::new(),
             unresolved: None,
             unresolved_capped: false,
+            state_age_secs: None,
             watch: None,
         }
     }
@@ -900,10 +912,19 @@ fn short_sha(sha: &str) -> Option<String> {
     (!sha.is_empty()).then(|| sha.chars().take(7).collect())
 }
 
-/// The in-memory cache. Two readers, one map: the chip asks [`Self::fresh`]
-/// (the 60-second window) and the sidebar asks [`Self::last_known`] (the last
-/// observation, however old, with its age). Nothing here reaches the session
-/// store.
+/// How old one stored observation is. ONE rule for every reader: a chip and
+/// the sidebar row beside it describe the same cache entry, so they must not
+/// be able to disagree about its age by a second or by a rounding step.
+fn known_age(fetched_at: Instant, now: Instant) -> u64 {
+    now.saturating_duration_since(fetched_at).as_secs()
+}
+
+/// The in-memory cache. Two READINGS, one map: "may I answer from the
+/// 60-second window?" ([`Self::fresh`], the chip opening a session) and "what
+/// was this link last seen to be, and how long ago?" ([`Self::last_known`] for
+/// the sidebar row, [`Self::last_known_full`] for the chip's cache-only
+/// heartbeat — one entry, one age, so the two cannot disagree). Nothing here
+/// reaches the session store.
 #[derive(Default)]
 pub(crate) struct StatusCache {
     entries: Mutex<HashMap<String, (Instant, LinkStatus)>>,
@@ -969,10 +990,25 @@ impl StatusCache {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let (fetched_at, status) = entries.get(key)?;
-        Some((
-            status.state,
-            now.saturating_duration_since(*fetched_at).as_secs(),
-        ))
+        Some((status.state, known_age(*fetched_at, now)))
+    }
+
+    /// The WHOLE last known observation of one link with its age: the same
+    /// entry, and the same age rule, as [`Self::last_known`]. The chip's
+    /// cache-only heartbeat needs the detail line, the failing checks and the
+    /// counts as well as the colour, and it must not quote a different age
+    /// than the sidebar row beside it quotes for the same link — so both
+    /// readers come through here rather than keeping two clocks.
+    ///
+    /// Like [`Self::last_known`], `None` is "no entry in this process right
+    /// now", never a claim about the link.
+    fn last_known_full(&self, key: &str, now: Instant) -> Option<(LinkStatus, u64)> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let (fetched_at, status) = entries.get(key)?;
+        Some((status.clone(), known_age(*fetched_at, now)))
     }
 
     fn forget(&self, key: &str) {
@@ -1243,7 +1279,7 @@ pub(crate) fn cached_state(kind: &str, url: &str) -> Option<&'static str> {
 }
 
 /// The LAST KNOWN state of one stored link and how many seconds ago it was
-/// observed — for the session LIST only, which paints the sidebar's dot.
+/// observed — for the session list, which paints the sidebar's dot.
 ///
 /// This is the last observation, so it MAY be stale: the state outlives the
 /// [`CACHE_TTL`] chip window instead of degrading to the muted `unknown` ring
@@ -1262,6 +1298,20 @@ pub(crate) fn cached_state(kind: &str, url: &str) -> Option<&'static str> {
 pub(crate) fn last_known_state(kind: &str, url: &str) -> Option<(&'static str, u64)> {
     let target = target(kind, url)?;
     cache().last_known(target.key(), Instant::now())
+}
+
+/// The same last known observation as [`last_known_state`], but WHOLE: the
+/// detail line, the failing checks, the diff size and the unresolved count as
+/// well as the state token, plus the identical age.
+///
+/// This is the chip's cache-only read. It exists because the chip and the
+/// sidebar must describe ONE fact: a frontend that asked only
+/// [`last_known_state`] could repaint the dot while its popover still showed
+/// the previous state word, checks and comment count — the same two-truths bug
+/// one layer down. Nothing here asks `gh`.
+pub(crate) fn last_known_status(kind: &str, url: &str) -> Option<(LinkStatus, u64)> {
+    let target = target(kind, url)?;
+    cache().last_known_full(target.key(), Instant::now())
 }
 
 /// Claim the add-time baseline of one link in one session WITHOUT waiting for
@@ -2750,6 +2800,40 @@ mod tests {
             cache.last_known("owner/repo#2 (pr)", now),
             None,
             "a link nobody observed has no state, however long the process ran"
+        );
+    }
+
+    /// The chip's cache-only read and the sidebar's list read are ONE fact:
+    /// the same entry, the same state and the same age. Without this the chip
+    /// could repaint its dot from a newer answer while its popover still
+    /// printed the previous state word, checks and comment count.
+    #[test]
+    fn the_full_last_known_observation_carries_the_sidebar_s_age() {
+        let cache = StatusCache::default();
+        let now = Instant::now();
+        let mut status = status_for_test(NEEDS, None, Vec::new(), None);
+        status.failing = vec!["build".to_owned()];
+        status.unresolved = Some(2);
+        cache.store("owner/repo#7 (pr)", now, status);
+        let later = now + Duration::from_secs(185);
+
+        assert_eq!(
+            cache.last_known("owner/repo#7 (pr)", later),
+            Some((NEEDS, 185)),
+            "the sidebar's reader"
+        );
+        let (full, age) = cache
+            .last_known_full("owner/repo#7 (pr)", later)
+            .expect("the same entry answers the chip's cache-only read");
+        assert_eq!((full.state, age), (NEEDS, 185), "same state, same age");
+        // The whole observation travels: a dot repainted from a new answer
+        // must not sit above a popover printing an older one.
+        assert_eq!(full.failing, ["build"], "the failing checks travel");
+        assert_eq!(full.unresolved, Some(2), "the comment count travels");
+        assert_eq!(
+            cache.last_known_full("owner/repo#8 (pr)", later),
+            None,
+            "no observation is no answer for either reader — never an age of 0"
         );
     }
 

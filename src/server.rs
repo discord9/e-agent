@@ -29,7 +29,7 @@
 //! | GET    | `/api/sessions/{id}/refs`         | PR/issue links (`supported: false` on JSONL) |
 //! | POST   | `/api/sessions/{id}/refs`         | add one PR/issue link             |
 //! | DELETE | `/api/sessions/{id}/refs`         | remove one PR/issue link          |
-//! | GET    | `/api/sessions/{id}/refs/status`  | chip states + detail lines, `gh`-backed, 60 s cache |
+//! | GET    | `/api/sessions/{id}/refs/status`  | chip states + detail lines, `gh`-backed, 60 s cache; `?cache_only=1` = the list's last-known read, never `gh` |
 //! | POST   | `/api/sessions/{id}/refs/watch`   | "check now": wake the PR watcher for one ordinary poll |
 //! | GET    | `/api/refs/search`                | sessions of this workspace linking PR/issue `number` (sidebar filter) |
 //! | GET    | `/api/tasks`                        | running background tasks, all sessions |
@@ -2642,15 +2642,33 @@ struct SessionLinkStatusView {
 /// cache. Nothing is persisted and nothing polls: the frontend asks when it
 /// opens a session and when it refreshes the link list.
 ///
+/// Two modes, one map:
+///  - default — the chip's own query. A fresh entry answers, otherwise exactly
+///    one `gh` call per link happens (`refresh=1` forces that call).
+///  - `cache_only=1` — the SIDEBAR'S reader (the same
+///    [`crate::link_status::last_known_status`] the session list paints, age
+///    included) and nothing else: no `gh`, ever. `state_age_secs` says how old
+///    the observation is, so the frontend can print the age instead of
+///    presenting a stale colour as a live one.
+///
 /// A link GitHub cannot be asked about (another forge, a plain link, a fetch
 /// that failed) stays listed: a PR/issue reports `unknown`, and a plain link
-/// has no status entry at all.
+/// has no status entry at all. A link this process has never observed has no
+/// entry in `cache_only` mode either — no state and no age, never an invented
+/// `0`.
 #[derive(Deserialize, Default)]
 struct LinkStatusQuery {
     /// `refresh=1` bypasses the 60-second chip cache; it is only used by the
     /// explicit per-link retry and the header's refresh-all action.
     #[serde(default)]
     refresh: Option<String>,
+    /// `cache_only=1` answers from the observations this process already
+    /// holds and never runs `gh` (the chip's 2 s heartbeat; see
+    /// `fetchChatRefStatuses(id, {cacheOnly:true})` in `sessions.js`). It wins
+    /// over `refresh` — a cache-only read has nothing to force — while `url`
+    /// still limits which links are read.
+    #[serde(default)]
+    cache_only: Option<String>,
     /// Limit a refresh to one stored URL (the popover retry).
     #[serde(default)]
     url: Option<String>,
@@ -2673,10 +2691,19 @@ async fn session_link_statuses(
         .list_refs(state.factory.root(), &id)
         .await
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    let refresh = query
-        .refresh
-        .as_deref()
-        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    // `1`/`true` mean on; absent, `0` and anything else mean off (the old
+    // spelling of the same flag keeps working).
+    let flag_on = |value: &Option<String>| {
+        value
+            .as_deref()
+            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+    };
+    let refresh = flag_on(&query.refresh);
+    // `cache_only=1`: answer from what this process already observed, exactly
+    // as the session list does, and never ask `gh`. This is the chip's 2 s
+    // heartbeat — the tick that keeps it honest with the sidebar row beside
+    // it — so a cache miss is NOT a reason to fetch.
+    let cache_only = flag_on(&query.cache_only);
     let now = std::time::Instant::now();
     // One fetch per distinct stored URL, even if a backend ever returns the
     // same identity twice. A per-link retry only looks at that URL.
@@ -2686,6 +2713,20 @@ async fn session_link_statuses(
             continue;
         }
         if !seen.insert(link.url.clone()) {
+            continue;
+        }
+        if cache_only {
+            // The sidebar's reader, verbatim: the last known observation and
+            // its age, no `gh` anywhere near it. A link this process holds no
+            // observation for stays ABSENT (no state, no age) — the sidebar
+            // paints its empty ring for it, and a made-up `0` here would
+            // claim an observation nobody made. A plain link never has one.
+            if let Some((mut status, age)) =
+                crate::link_status::last_known_status(&link.kind, &link.url)
+            {
+                status.state_age_secs = Some(age);
+                statuses.insert(link.url.clone(), status);
+            }
             continue;
         }
         match crate::link_status::target(&link.kind, &link.url) {
@@ -8511,6 +8552,12 @@ model = "deepseek-chat"
         // ...and it carries NO diff size: `additions`/`deletions`/`changed_files`
         // are absent, never a placeholder `0` that would read as "+0 / −0".
         let unread = &view["statuses"]["https://gitlab.com/acme/widget/pull/3"];
+        // The default query is a fresh observation, not the sidebar's
+        // last-known read: it carries no age (only `?cache_only=1` does).
+        assert!(
+            unread.get("state_age_secs").is_none(),
+            "the gh-backed answer claims no age: {unread}"
+        );
         for field in ["additions", "deletions", "changed_files"] {
             assert!(
                 unread.get(field).is_none(),
@@ -8610,6 +8657,115 @@ model = "deepseek-chat"
         // (`detail`/`state_line` unchanged — no `+1234 / −567` glued on).
         assert_eq!(seen["detail"], "可合", "the line is unchanged: {seen}");
         assert_eq!(seen["state_line"], "可合", "the line is unchanged: {seen}");
+    }
+
+    /// The chip's 2-second heartbeat reads the SIDEBAR'S cache — the same
+    /// `last_known_status` the session list paints, with the same age — and
+    /// runs no `gh`. The old shape of this bug was two clients holding two
+    /// answers: the list kept up with the cache while the chip kept the state
+    /// it read once when the session opened.
+    ///
+    /// `NoGhGuard` is the tripwire: any path that reaches the command seam
+    /// panics, so "never asks `gh`" is enforced here, not merely intended.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn refs_status_cache_only_answers_from_the_cache_without_gh() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        store
+            .create_meta(
+                state.factory.root(),
+                "cache-only",
+                Some("m"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let observed = "https://github.com/cache-only-probe/widget/pull/71";
+        let never_observed = "https://github.com/cache-only-probe/widget/pull/72";
+        let plain = "https://example.org/docs/cache-only";
+        for (kind, url) in [("pr", observed), ("pr", never_observed), ("link", plain)] {
+            store
+                .add_ref(state.factory.root(), "cache-only", kind, url)
+                .await
+                .unwrap();
+        }
+        // 185 s old: three chip windows past, so the DEFAULT read would have
+        // to run `gh` (and the age is what tells the reader it is old).
+        let stored_at = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(185))
+            .expect("this machine has been up for more than 185 s");
+        let mut seeded = cached_ready_status();
+        seeded.unresolved = Some(3);
+        seeded.failing = vec!["build".to_owned()];
+        crate::link_status::seed_at_for_test("pr", observed, stored_at, seeded);
+
+        let app = router(state);
+        let _no_gh = crate::link_status::NoGhGuard::arm();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/cache-only/refs/status?cache_only=1")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(view["supported"], true);
+        let statuses = view["statuses"]
+            .as_object()
+            .expect("statuses is an object")
+            .clone();
+
+        let row = &view["statuses"][observed];
+        assert_eq!(
+            row["state"],
+            crate::link_status::READY,
+            "the sidebar's colour, served to the chip: {row}"
+        );
+        let age = row["state_age_secs"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("the age travels with the state: {row}"));
+        assert!((185..=186).contains(&age), "185 s is a real age: {age}");
+        // ONE fact: the list's reader answers the same state and the same age.
+        let (sidebar_state, sidebar_age) =
+            crate::link_status::last_known_state("pr", observed).expect("observed once");
+        assert_eq!(row["state"], sidebar_state, "same state as the sidebar row");
+        assert!(
+            age.abs_diff(sidebar_age) <= 1,
+            "same age as the sidebar row: chip {age} vs list {sidebar_age}"
+        );
+        // The WHOLE observation travels, or the chip's popover would keep
+        // printing an older answer than its own dot.
+        assert_eq!(row["state_line"], "READY", "the state word: {row}");
+        assert_eq!(row["unresolved"], 3, "the comment count: {row}");
+        assert_eq!(row["failing"][0], "build", "the failing checks: {row}");
+
+        // Never observed: no state AND no age — an invented `0` would claim an
+        // observation nobody made.
+        assert!(
+            !statuses.contains_key(never_observed),
+            "a link nobody observed has no status entry: {view}"
+        );
+        // A plain link never has a status, in either mode.
+        assert!(
+            !statuses.contains_key(plain),
+            "a plain link has no status entry: {view}"
+        );
+        assert_eq!(statuses.len(), 1, "exactly the observed PR: {view}");
     }
 
     /// A session whose links CAN be added and whose numbers CAN be resolved:
@@ -10577,6 +10733,7 @@ model = "deepseek-chat"
             failing: Vec::new(),
             unresolved: None,
             unresolved_capped: false,
+            state_age_secs: None,
             watch: None,
         }
     }

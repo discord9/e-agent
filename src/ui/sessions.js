@@ -1102,18 +1102,36 @@ async function fetchChatRefs(id) {
    服务端按链接缓存 60 秒，前端不轮询 GitHub。请求本身失败时保留已有状态：
    只有「服务端问了 GitHub 但没拿到」才显示 unknown，问不到不冒充。 */
 /** Query for the status endpoint: an explicit refresh bypasses the 60 s
-    cache; a URL limits the refresh to one link (the popover retry). */
+    cache; `cacheOnly` asks for the sidebar's own reader (`?cache_only=1`, the
+    last known observation plus its age, never `gh`); a URL limits the refresh
+    to one link (the popover retry). */
 function chatRefStatusQuery(opts) {
   const params = [];
   if (opts && opts.refresh) params.push("refresh=1");
+  if (opts && opts.cacheOnly) params.push("cache_only=1");
   if (opts && opts.url) params.push("url=" + encodeURIComponent(opts.url));
   return params.length ? "?" + params.join("&") : "";
+}
+
+/* 心跳一拍：胶囊读**同一份**服务端缓存（`cache_only=1`），和侧边栏那次
+   /api/sessions 是同一个 2 秒 tick（pollRound）。此前胶囊只在打开会话时读
+   一次、把答案存进前端，于是缓存更新后侧边栏先变、胶囊停在旧值 —— 两个视图
+   各自缓存，没有共用同一个事实。这里不新建定时器：轮询停，它就不跑。
+   会话切走/关闭后 state.sessionRefs 换掉，迟到的响应据此丢弃（见
+   fetchChatRefStatuses 的守卫）；上一拍还没回来时不叠加下一次。 */
+function refreshChatRefStatusesFromCache() {
+  const st = state.sessionRefs;
+  if (!st || typeof st.id !== "string" || st.supported !== true) return;
+  if (st.syncing) return;
+  void fetchChatRefStatuses(st.id, { cacheOnly: true });
 }
 
 async function fetchChatRefStatuses(id, opts) {
   const st = state.sessionRefs;
   if (!st || st.id !== id || st.supported !== true) return;
   const wsId = state.workspace.id;
+  const cacheOnly = !!(opts && opts.cacheOnly);
+  if (cacheOnly) st.syncing = true;
   try {
     const res = await api(
       "/api/sessions/" + encodeURIComponent(id) + "/refs/status" + chatRefStatusQuery(opts),
@@ -1136,14 +1154,34 @@ async function fetchChatRefStatuses(id, opts) {
     }
     st.statuses = next;
     rememberChatRefStatuses(wsId, next);
+    if (cacheOnly) {
+      // 后台心跳：同一次响应就地更新**全部**三处 —— 点颜色、hover 年龄、
+      // 浮层详情（状态词 / checks / merge / 评论数）。不重建胶囊条：重建会
+      // 关掉正开着的浮层、把正在打字的焦点踢出去，而这里只是同步一个答案。
+      applyChatRefStatuses(st);
+      return;
+    }
     renderChatRefs();
   } catch (_e) {
     // 状态是附加信息：读不到就没有小圆点，链接本身照常可用。
+  } finally {
+    if (cacheOnly && state.sessionRefs === st) st.syncing = false;
   }
 }
 
-/* Rebuild one chip's dot and popover content from the current status map.
-   Used by the per-link retry so the open popover survives the update. */
+/* 心跳的落点：每个链接，就地。没有状态（从未观测过）的链接连点一起收掉，
+   绝不保留上一拍的结论。 */
+function applyChatRefStatuses(st) {
+  for (const ref of st.refs || []) {
+    if (ref && typeof ref.url === "string") applyChatRefStatus(st, ref.url);
+  }
+}
+
+/* Rebuild one chip's dot, hover title and popover content from the current
+   status map. Used by the per-link retry and by the 2 s cache heartbeat so the
+   open popover survives the update — and so the three surfaces always quote
+   the ONE status the server just handed out (a dot repainted from a new answer
+   over a popover still printing the old one would be two truths again). */
 function applyChatRefStatus(st, url) {
   const host = els.chatRefs;
   if (!host) return;
@@ -1165,6 +1203,7 @@ function applyChatRefStatus(st, url) {
     dot.remove();
   }
   syncChatRefBadge(chip, status);
+  chip.title = chatRefChipTitle(status);
   const popover = chip.querySelector(".chat-ref-popover");
   if (popover) {
     appendChatRefPopoverContent(popover, ref, status, st);
@@ -1618,6 +1657,29 @@ function chatRefUnresolvedText(status) {
   return count > 99 ? "99+" : String(count);
 }
 
+/* 观测年龄的文案 —— 两个视图共用同一句话：一分钟内不写（心跳每 2 秒一次，
+   多一个字只是噪音）；超过五分钟写「上次观测」。颜色不因过期降级，年龄才是
+   那句说明：侧边栏行与胶囊的 hover 都从这里读，措辞不会各自漂移。 */
+function refAgeText(age) {
+  if (!Number.isFinite(age) || age <= 60) return "";
+  return (age > 300 ? "上次观测 · " : "") + Math.floor(age / 60) + " 分钟前";
+}
+
+/* 胶囊的 hover 文案：状态词 + 未解决评论 + 观测年龄（`state_age_secs` 由服务端
+   的同一次缓存答案给出，和侧边栏那一行是同一个数字）。没有状态就没有文案：
+   「从未观测过」不是一种可以说出口的状态。 */
+function chatRefChipTitle(status) {
+  if (!status || !status.state) return "";
+  const parts = [];
+  const word = String(status.state_line || status.detail || "").split(" · ")[0].trim();
+  if (word) parts.push(word);
+  const unresolved = chatRefUnresolvedText(status);
+  if (unresolved) parts.push("未解决评论 " + unresolved);
+  const age = refAgeText(Number(status.state_age_secs));
+  if (age) parts.push(age);
+  return parts.join(" · ");
+}
+
 /* Chip 上的未解决评论徽章：只在真的读到且 > 0 时存在（retry 后原地重建）。 */
 function syncChatRefBadge(chip, status) {
   const text = chatRefUnresolvedText(status);
@@ -1642,6 +1704,9 @@ function buildChatRefChip(ref, st) {
   const kindClass = ref.kind === "issue" ? "issue" : (ref.kind === "link" ? "link" : "pr");
   const chip = el("span", "chat-ref-chip " + kindClass);
   chip.setAttribute("data-ref-url", ref.url);
+  // hover 文案（状态词 + 评论数 + 观测年龄）跟着这一份状态走：心跳在
+  // applyChatRefStatus 里原地改写同一个 title，不靠重建胶囊条。
+  chip.title = chatRefChipTitle(status);
   // A dot is painted for every OBSERVED state, including `unknown` (muted):
   // "looked and failed" is different from "never looked", which paints no
   // dot at all. Plain links have no observation.
@@ -3098,6 +3163,10 @@ function pollRound() {
   // tick independently: per-workspace gates share that peer's request while
   // healthy workspaces make their next refresh on time.
   void runPollRound();
+  // 同一个 tick，同一个事实：打开的会话里那排胶囊也读服务端的同一份缓存
+  // （`cache_only=1`，不跑 gh）。侧边栏与胶囊因此最多差这一拍，而不是各存
+  // 一份答案、谁先更新谁先变。
+  refreshChatRefStatusesFromCache();
   if (gen === state.pollGen && state.pollTimer === null && shouldPollSessions()) {
     state.pollTimer = setTimeout(pollRound, POLL_INTERVAL_MS);
   }
@@ -4151,13 +4220,10 @@ function sidebarRefTip(wsId, sessionId, ref) {
   let tip = "#" + number + (word ? " " + word : "");
   const unresolved = chatRefUnresolvedText(known);
   if (unresolved) tip += " · 未解决评论 " + unresolved;
-  // 颜色不因过期而降级，年龄只写进 tooltip。
-  const age = sidebarRefAge(wsId, sessionId, ref);
-  if (ref.state && Number.isFinite(age) && age > 300) {
-    tip += " · 上次观测 · " + Math.floor(age / 60) + " 分钟前";
-  } else if (ref.state && Number.isFinite(age) && age > 60) {
-    tip += " · " + Math.floor(age / 60) + " 分钟前";
-  }
+  // 颜色不因过期而降级，年龄只写进 tooltip（措辞与胶囊的 hover 同一份，
+  // 见 refAgeText）。
+  const age = ref.state ? refAgeText(sidebarRefAge(wsId, sessionId, ref)) : "";
+  if (age) tip += " · " + age;
   return tip;
 }
 

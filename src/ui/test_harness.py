@@ -2526,6 +2526,154 @@ async function main(){
           } catch (e) {
             focusedChk("session-switch dot memo assertions", false, String(e && e.stack || e));
           }
+
+          /* ---- 胶囊与侧边栏读同一份服务端缓存（同一个 2 秒心跳）-------------
+             回归：侧边栏每 2 秒读 /api/sessions 的 refs[].state（服务端的
+             last_known 缓存），胶囊却只在打开会话时读一次 /refs/status、把答案
+             存在前端 —— 缓存一更新，侧边栏先变，胶囊停在旧值（两份事实）。
+             现在胶囊挂在**同一个** tick 上读 `cache_only=1`，用同一次响应更新
+             点颜色、hover 年龄与浮层文案（状态词 / checks / merge / 评论数）。 */
+          try {
+            const liveUrl = "https://github.com/acme/widget/pull/47";
+            const liveWs = { id: "refs-live-ws", name: "Live", url: "", token: "" };
+            const liveRef = () => ({ kind: "pr", url: liveUrl, label: "acme/widget#47", short: "#47" });
+            const savedLive = {
+              workspaces: state.workspaces, workspace: state.workspace, token: state.token,
+              sessionId: state.sessionId, refs: state.sessionRefs, lastList: state.lastList,
+              lists: state.workspaceLists, errors: state.workspaceErrors,
+              sidebarOpen: state.sidebar.open, showAll: new Set(state.sidebar.showAllWs),
+              pollTimer: state.pollTimer, pollGen: state.pollGen,
+            };
+            const liveHost = elsById["chatRefs"];
+            const liveChip = () => [...liveHost.querySelectorAll(".chat-ref-chip")]
+              .find((c) => c.getAttribute("data-ref-url") === liveUrl) || null;
+            const liveDot = () => {
+              const chip = liveChip();
+              const dot = chip ? chip.querySelector(".chat-ref-dot") : null;
+              return dot ? String(dot.className) : null;
+            };
+            const livePop = () => (liveChip() ? liveChip().querySelectorAll(".chat-ref-popover-state") : [])
+              .map((row) => String(row.textContent)).join(" | ");
+            state.workspaces = [liveWs];
+            state.workspace = liveWs;
+            state.token = "";
+            state.workspaceErrors = {};
+            state.workspaceLists = {};
+            state.sessionId = "refs-live";
+            state.sidebar.open = true;
+            state.sidebar.showAllWs = new Set([liveWs.id]);
+            // 打开会话的那一刻：胶囊拿到的是 READY。
+            state.sessionRefs = {
+              id: "refs-live", supported: true, refs: [liveRef()],
+              statuses: { [liveUrl]: {
+                state: "ready", detail: "READY · merge clean · One identity for a link",
+                state_line: "READY · merge clean", title: "One identity for a link",
+                unresolved: 3, state_age_secs: 90,
+              } },
+              editorOpen: false, draft: "", error: "", busy: false,
+              retrying: "", refreshing: false, checking: false,
+            };
+            renderChatRefs();
+            focusedChk("before the flip the chip shows the READY observation",
+              liveDot() === "chat-ref-dot ready" && /READY/.test(livePop()),
+              "dot=" + liveDot() + " pop=" + livePop());
+
+            const liveRealFetch = globalThis.fetch;
+            const statusCalls = [];
+            const listCalls = [];
+            const liveStub = (url, opts = {}) => {
+              const text = String(url);
+              if (/\/api\/sessions(\?|$)/.test(text)) {
+                listCalls.push(text);
+                // 服务端的 last_known 缓存已经更新：这一轮列表说 needs。
+                return resp(200, {
+                  partial: true,
+                  totals: { roots: 1, archived: 0, historical_children: 0, all: 1 },
+                  child_counts: {}, summaries: {},
+                  sessions: [{ id: "refs-live", title: "同一条链接", model: "kimi",
+                    status: "Idle", busy: false, active: true,
+                    created_at: "2024-01-01T00:00:00Z",
+                    last_active_at: "2024-01-01T00:00:00Z", entry_count: 3,
+                    refs: [Object.assign(liveRef(), { state: "needs", state_age_secs: 95 })] }],
+                }, opts.signal);
+              }
+              if (text.includes("/refs/status")) {
+                statusCalls.push(text);
+                return resp(200, JSON.stringify({ supported: true, statuses: {
+                  [liveUrl]: {
+                    state: "needs",
+                    detail: "合并冲突 · 检查失败 build · One identity for a link",
+                    state_line: "合并冲突 · 检查失败 build",
+                    title: "One identity for a link", failing: ["build"], unresolved: 2,
+                    state_age_secs: 95,
+                  },
+                } }), opts.signal);
+              }
+              return liveRealFetch(url, opts);
+            };
+            try {
+              globalThis.fetch = liveStub;
+              pollRound();            // 就是那个 2 秒心跳（不是新定时器）
+              await flush();
+              await flush();
+            } finally {
+              globalThis.fetch = liveRealFetch;
+              stopPolling();
+            }
+            focusedChk("one heartbeat later the chip's dot follows the shared cache",
+              liveDot() === "chat-ref-dot needs", "dot=" + liveDot());
+            focusedChk("…and the SAME response rewrote the detail text (word / checks / comments)",
+              /合并冲突/.test(livePop()) && /检查失败 build/.test(livePop())
+              && /未解决评论 2/.test(livePop()) && !/READY/.test(livePop()),
+              "pop=" + livePop());
+            focusedChk("…and the hover age came from that same status, not a second read",
+              /分钟前/.test(String(liveChip().title)) && /合并冲突/.test(String(liveChip().title)),
+              "title=" + String(liveChip() && liveChip().title));
+            focusedChk("the heartbeat asks for the cache only — never the gh-backed status path",
+              statusCalls.length >= 1 && statusCalls.every((u) => u.includes("cache_only=1")),
+              "calls=" + JSON.stringify(statusCalls));
+            const liveTreeDot = (() => {
+              const items = elsById["sidebarTree"].querySelectorAll(".tree-ref");
+              const item = items.find((candidate) => String(candidate.__refUrl || "") === liveUrl)
+                || items[0] || null;
+              const dot = item ? item.querySelector(".chat-ref-dot") : null;
+              return dot ? String(dot.className) : null;
+            })();
+            focusedChk("after one tick the sidebar row and the chip agree",
+              listCalls.length >= 1 && liveTreeDot === "tree-ref-dot chat-ref-dot needs",
+              "sidebar=" + liveTreeDot + " chip=" + liveDot());
+
+            // 会话切走 / 关掉：状态同步必须停下（沿用 state.sessionRefs 的生命周期检查）。
+            const stoppedAt = statusCalls.length;
+            state.sessionId = "refs-gone";
+            clearChatRefs();
+            try {
+              globalThis.fetch = liveStub;
+              pollRound();
+              await flush();
+            } finally {
+              globalThis.fetch = liveRealFetch;
+              stopPolling();
+            }
+            focusedChk("no open session = no chip status read at all",
+              statusCalls.length === stoppedAt,
+              "extra=" + JSON.stringify(statusCalls.slice(stoppedAt)));
+            state.workspaces = savedLive.workspaces;
+            state.workspace = savedLive.workspace;
+            state.token = savedLive.token;
+            state.sessionId = savedLive.sessionId;
+            state.sessionRefs = savedLive.refs;
+            state.lastList = savedLive.lastList;
+            state.workspaceLists = savedLive.lists;
+            state.workspaceErrors = savedLive.errors;
+            state.sidebar.open = savedLive.sidebarOpen;
+            state.sidebar.showAllWs = savedLive.showAll;
+            state.pollTimer = savedLive.pollTimer;
+            state.pollGen = savedLive.pollGen;
+            renderChatRefs();
+          } catch (e) {
+            focusedChk("chip heartbeat cache sync", false, String(e && e.stack || e));
+          }
           console.log(focusedFail===0 ? "ALL PASS" : focusedFail+" FAILURES");
           imports.system.exit(0);
         });
