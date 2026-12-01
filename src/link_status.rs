@@ -654,14 +654,15 @@ fn threads_query(target: &Target, cursor: Option<&str>) -> Option<String> {
 
 /// Map one `gh pr view --json …` document.
 ///
-/// Blockers win, in the owner's precedence: a merge conflict (`DIRTY`), any
-/// failing check, or a `CHANGES_REQUESTED` review is NEEDS; then DRAFT;
-/// then the terminal MERGED/CLOSED; then green READY — OPEN, merge CLEAN, no
-/// failing or pending check (or no checks at all), and no changes requested —
-/// and only then blue APPROVED for a review that is approved while the PR is
-/// not green yet (pending checks, BEHIND, a merge state GitHub cannot compute).
-/// Everything else open is OPEN (in flight). A state GitHub does not report is
-/// `unknown` rather than an interpretation.
+/// A draft is DRAFT first: its conflicts and failing checks are expected work in
+/// progress, not something the reader has to act on. Then the blockers, in the
+/// owner's precedence: a merge conflict (`DIRTY`), any failing check, or a
+/// `CHANGES_REQUESTED` review is NEEDS; then the terminal MERGED/CLOSED; then
+/// green READY — OPEN, merge CLEAN, no failing or pending check (or no checks at
+/// all), and no changes requested — and only then blue APPROVED for a review
+/// that is approved while the PR is not green yet (pending checks, BEHIND, a
+/// merge state GitHub cannot compute). Everything else open is OPEN (in flight).
+/// A state GitHub does not report is `unknown` rather than an interpretation.
 ///
 /// A `NEEDS` line names its blocker(s) in the UI's language, ahead of the raw
 /// tokens, so the chip never hides which of the three it is — and no state
@@ -694,10 +695,10 @@ fn pr_status(json: &Value) -> LinkStatus {
         .is_none_or(|c| c.failed == 0 && c.pending == 0);
     let conflict = merge.as_deref() == Some("DIRTY");
     let changes_requested = review == Some(ReviewDecision::Changes);
-    let state = if conflict || failing || changes_requested {
-        NEEDS
-    } else if draft {
+    let state = if draft {
         DRAFT
+    } else if conflict || failing || changes_requested {
+        NEEDS
     } else if merged {
         MERGED
     } else if !is_open {
@@ -1890,7 +1891,7 @@ mod tests {
             .state
         };
         assert_eq!(draft("CLEAN"), DRAFT);
-        assert_eq!(draft("DIRTY"), NEEDS);
+        assert_eq!(draft("DIRTY"), DRAFT);
         // Purple / dark red: terminal states.
         let terminal = |merged_at, checks| {
             pr_status(&pr_fixture("CLOSED", false, merged_at, None, None, checks)).state
