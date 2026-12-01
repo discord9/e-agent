@@ -702,8 +702,8 @@ fn threads_query(target: &Target, cursor: Option<&str>) -> Option<String> {
 /// Neither outranks the other: a draft with a conflict is `draft` + `blocked`,
 /// and a frontend shows both instead of one replacing the other.
 ///
-/// The ladder is therefore about the link alone, blockers or not: a draft is
-/// DRAFT; then the terminal MERGED/CLOSED; then green READY — OPEN, merge
+/// The ladder is therefore about the link alone, blockers or not: the terminal
+/// MERGED/CLOSED win first; then a draft is DRAFT; then green READY — OPEN, merge
 /// CLEAN, no failing or pending check (or no checks at all) — and only then
 /// APPROVED for a review that is approved while the PR is not green yet
 /// (pending checks, BEHIND, a merge state GitHub cannot compute). Everything
@@ -808,9 +808,10 @@ fn pr_status(json: &Value) -> LinkStatus {
             review.to_ascii_lowercase().replace('_', " ")
         ));
     }
-    // The check rollup is data on a live link; on a terminal one a `3✓/1✗`
-    // would be the last blocker still talking, so only an all-green rollup is
-    // printed there.
+    // The check rollup is data on a live link; on a terminal one a rollup with
+    // any failure would be the last blocker still talking, so a terminal line
+    // drops it whenever something failed (a clean or pending rollup still
+    // prints).
     if let Some(checks) = checks.filter(|_| !(terminal && failing)) {
         parts.push(checks.label());
     }
