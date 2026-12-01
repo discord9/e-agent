@@ -345,10 +345,11 @@ impl Summary {
                         expect.scores, replayed.scores
                     ));
                 }
-                if expect.reminder != (replayed.reminders == 1) {
+                let wanted = usize::from(expect.reminder);
+                if replayed.reminders != wanted {
                     problems.push(format!(
-                        "reminder want {} got {} ({})",
-                        expect.reminder, replayed.reminders, reminder
+                        "reminder want {wanted} got {} ({})",
+                        replayed.reminders, reminder
                     ));
                 }
                 if problems.is_empty() {

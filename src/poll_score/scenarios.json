@@ -27,8 +27,8 @@
   {
     "id": "S2",
     "label": "positive",
-    "variant": "B",
-    "note": "crossing: A (+2) on the second identical poll, then B (+2) and G (+1) on the third reach 5; one reminder, named by B",
+    "variant": "G",
+    "note": "crossing: A (+2) on the second identical poll, then G (+1) on the third reach 3; B stays out because the arguments never change; one reminder, named by G",
     "calls": [
       {
         "name": "get_background_tasks",
@@ -50,7 +50,7 @@
       "scores": [
         0,
         2,
-        5
+        3
       ],
       "reminder": true
     }
@@ -59,7 +59,7 @@
     "id": "S3",
     "label": "positive",
     "variant": "C",
-    "note": "one per turn: the second identical sleep hits A (+2) and C (+1) and crosses at 3; the third adds B (+2), D (+1) and G (+1) to 7 but the latch sends no second reminder",
+    "note": "one per turn: the second identical sleep hits A (+2) and C (+1) and crosses at 3; the third adds D (+1) and G (+1) to 5 (B stays out: identical arguments) but the latch sends no second reminder",
     "calls": [
       {
         "name": "bash",
@@ -87,7 +87,7 @@
       "scores": [
         0,
         3,
-        7
+        5
       ],
       "reminder": true
     }

@@ -4605,6 +4605,11 @@ impl SessionRunner {
                             poll_notice = Some(notice);
                             poll_cite = Some((call.name.clone(), call.arguments.clone()));
                         }
+                    } else {
+                        // The guard answered this call, so the detectors never
+                        // see it; it still occupies its G window slot (it
+                        // matches no fingerprint).
+                        self.poll_watch.note_unobserved_call();
                     }
                     self.sync_background_projection().await;
                     self.shared

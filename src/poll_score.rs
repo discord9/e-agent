@@ -22,8 +22,9 @@
 //! multiply one signal's points. G is the exception to "one hit": it fires on
 //! every call from the third occurrence of its fingerprint in the window, so
 //! a long non-adjacent poll can cross on its own. The hitting signal that
-//! pushes the score over the threshold names the one notice's text; G has no
-//! text of its own and reuses the repeat text.
+//! pushes the score over the threshold names the one notice's text; G has its
+//! own text because "the identical call before it" would be false for a
+//! repeat with other calls in between.
 //!
 //! ## The window (G)
 //!
@@ -266,9 +267,8 @@ pub enum Notice {
     /// arguments — retrying with another input changed nothing.
     SameError,
     /// G: the same call (tool, canonical arguments, identical result) appeared
-    /// WINDOW_AT times in the last WINDOW calls, without being adjacent.
-    /// It has no notice text of its own: a crossing it causes reuses the
-    /// repeat text ([`crate::agent::REPEAT_CALL_NOTICE`]).
+    /// WINDOW_AT times in the last WINDOW calls, without being adjacent. Its
+    /// text names the window, not "the identical call before it".
     Window,
 }
 
@@ -282,11 +282,13 @@ pub struct PollWatch {
     /// A: the previous call and how many times it has just repeated.
     previous: Option<Call>,
     repeats: u32,
-    /// G: the fingerprints of the last `WINDOW - 1` observed calls, oldest
-    /// first. Mutating calls (unless failed) never enter it. The window is a
-    /// property of the call sequence, like A/B's chains, so it survives a
-    /// turn boundary; `invalidate` drops it with the rest.
-    window: std::collections::VecDeque<Call>,
+    /// G: the last `WINDOW - 1` calls, oldest first. `None` is a call G
+    /// cannot match (a successful side-effecting tool, a background launch, or
+    /// a result the shipped poll guard answered): it still occupies a window
+    /// slot, so the window always advances by one per call. The window is a
+    /// property of the call sequence, like A/B's chains, so it survives a turn
+    /// boundary; `invalidate` drops it with the rest.
+    window: std::collections::VecDeque<Option<Call>>,
     /// B: the previous shape (command and result) and how many consecutive
     /// calls share it.
     shape: Option<Shape>,
@@ -338,12 +340,18 @@ impl PollWatch {
         self.round
     }
 
-    /// Drop ALL state: the chains cite rounds of the context, and the context
-    /// that held them is gone. Called after a compaction and when the session
-    /// switches to another model, so a notice can never cite rounds that no
-    /// longer exist or claim a repeat across a rewritten history.
+    /// Drop the evidence state: the chains cite rounds of the context, and the
+    /// context that held them is gone. Called after a compaction and when the
+    /// session switches to another model, so a notice can never cite rounds
+    /// that no longer exist or claim a repeat across a rewritten history.
+    ///
+    /// The once-per-turn latch is NOT evidence: it belongs to the turn, and a
+    /// compaction or model switch inside that turn must not earn a second
+    /// notice. Only [`Self::start_turn`] unlocks it.
     pub fn invalidate(&mut self) {
+        let armed = self.armed;
         *self = Self::default();
+        self.armed = armed;
     }
 
     /// A new turn: the per-turn counters and the arming latch start over. The
@@ -374,6 +382,15 @@ impl PollWatch {
         self.wait_activity = false;
         self.error = None;
         self.errors = 0;
+    }
+
+    /// One call the detectors never observe (the shipped poll guard answered
+    /// it): it still occupies a G window slot, but matches no fingerprint.
+    pub fn note_unobserved_call(&mut self) {
+        self.window.push_back(None);
+        while self.window.len() >= WINDOW {
+            self.window.pop_front();
+        }
     }
 
     /// The turn's current score, for the replay harness and its tests.
@@ -483,31 +500,32 @@ impl PollWatch {
 
         // G: the same call need not be ADJACENT to be redundant. Count this
         // fingerprint in the last WINDOW calls (the stored WINDOW - 1 plus the
-        // current one). Mutating tools are skipped unless the call FAILED: a
-        // repeated write is a side effect, while a failed write changed
-        // nothing. The window is updated even when G does not fire.
-        let g_skipped = !failed && g_mutating_tool(tool, parsed.as_ref());
+        // current one). A successful side-effecting call, a background launch,
+        // and a failed write are all calls that advance the window without
+        // matching: they occupy a slot (`None`), so the window is always the
+        // last WINDOW CALLS, not the last WINDOW non-skipped ones. A FAILED
+        // side-effecting call still participates: it changed nothing.
+        let g_skipped = !failed && (g_mutating_tool(tool, parsed.as_ref()) || background_started);
         let g_hit = !g_skipped
             && self
                 .window
                 .iter()
+                .flatten()
                 .filter(|call| {
                     call.tool == tool && call.arguments == canonical && call.digest == result_digest
                 })
                 .count()
                 + 1
                 >= WINDOW_AT;
-        if !g_skipped {
-            self.window.push_back(Call {
-                tool: tool.to_owned(),
-                arguments: canonical.clone(),
-                digest: result_digest.clone(),
-            });
-            // Keep WINDOW - 1 past calls, so this call plus them is the
-            // WINDOW-call window the count above used.
-            while self.window.len() >= WINDOW {
-                self.window.pop_front();
-            }
+        self.window.push_back((!g_skipped).then(|| Call {
+            tool: tool.to_owned(),
+            arguments: canonical.clone(),
+            digest: result_digest.clone(),
+        }));
+        // Keep WINDOW - 1 past calls, so this call plus them is the
+        // WINDOW-call window the count above used.
+        while self.window.len() >= WINDOW {
+            self.window.pop_front();
         }
 
         // Wait counters need a higher bar than the shape chain: a real shell
@@ -530,6 +548,14 @@ impl PollWatch {
         } else {
             0
         };
+        // B compares ORDERED calls: the current call may join the shape chain
+        // only when its canonical arguments actually changed. Three byte-
+        // identical calls are A's repeat, never "differ only by an incrementing
+        // number".
+        let arguments_changed = self
+            .previous
+            .as_ref()
+            .is_none_or(|previous| previous.arguments != canonical);
         self.previous = Some(Call {
             tool: tool.to_owned(),
             arguments: canonical,
@@ -546,7 +572,8 @@ impl PollWatch {
             command: command.map(shape_of).unwrap_or_default(),
             result: result_fingerprint(result, &result_digest),
         });
-        self.shapes = if side_effect || shape.is_none() || self.shape != shape {
+        self.shapes = if side_effect || shape.is_none() || self.shape != shape || !arguments_changed
+        {
             1
         } else {
             self.shapes.saturating_add(1)
@@ -653,10 +680,12 @@ fn mutating_tool(tool: &str) -> bool {
     matches!(tool, "write_file" | "edit_file")
 }
 
-/// Detector G's skip set: tools whose success writes something. The same write
-/// repeated is a side effect, not a poll; a FAILED write changed nothing and
-/// stays visible to G (the caller only skips when `failed` is false).
-/// `notes` writes only when its action says so.
+/// Detector G's skip set: tools whose SUCCESS changes something (a file, a
+/// task, a goal, another session). The same successful call repeated is a side
+/// effect, not a poll; a FAILED call changed nothing and stays visible to G
+/// (the caller only skips when `failed` is false). `notes` writes only when
+/// its action says so; a background launch is handled by `background_started`
+/// at the call site.
 fn g_mutating_tool(tool: &str, arguments: Option<&Value>) -> bool {
     mutating_tool(tool)
         || matches!(
@@ -669,6 +698,10 @@ fn g_mutating_tool(tool: &str, arguments: Option<&Value>) -> bool {
                 | "move_file"
                 | "remove_file"
                 | "generate_image"
+                | "send_message"
+                | "update_goal"
+                | "cancel_background_task"
+                | "delegate"
         )
         || (tool == "notes"
             && arguments

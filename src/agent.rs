@@ -62,6 +62,11 @@ pub(crate) const WAIT_TALK_NOTICE: &str = "Your reasoning keeps saying you will 
 /// arguments were changed to.
 pub(crate) const SAME_ERROR_NOTICE: &str = "The same error came back again: a different path or argument does not change the reason, so retrying with another input cannot succeed. Act on the error, or stop and report it.";
 
+/// Detector G: the same call appeared at least three times in the last twelve
+/// calls, with other calls in between. Unlike A, the repeats are not adjacent,
+/// so the text names the window rather than "the identical call before it".
+pub(crate) const WINDOW_REPEAT_NOTICE: &str = "This tool call returned the same result at least three times within the last 12 calls. Use the result already in context unless you have a reason to expect it to have changed.";
+
 impl poll_score::Notice {
     /// The constant text for what this detector actually observed.
     pub(crate) fn text(self) -> &'static str {
@@ -71,10 +76,7 @@ impl poll_score::Notice {
             poll_score::Notice::Sleep | poll_score::Notice::Noop => WAIT_COMMAND_NOTICE,
             poll_score::Notice::WaitTalk => WAIT_TALK_NOTICE,
             poll_score::Notice::SameError => SAME_ERROR_NOTICE,
-            // G has no text of its own ("no separate notice"): a crossing it
-            // causes reuses the repeat text, which is the same observation —
-            // this call returned exactly what an earlier identical call did.
-            poll_score::Notice::Window => REPEAT_CALL_NOTICE,
+            poll_score::Notice::Window => WINDOW_REPEAT_NOTICE,
         }
     }
 
