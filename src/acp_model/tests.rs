@@ -174,7 +174,12 @@ async fn a_failed_load_starts_over_and_persists_the_fresh_id() {
         .await
         .unwrap();
     store
-        .set_acp_session_id(&root, "sub-acp", Some("sess-gone"))
+        .set_acp_binding(
+            &root,
+            "sub-acp",
+            Some("sess-gone"),
+            Some(&root.to_string_lossy()),
+        )
         .await
         .unwrap();
     let mut model = AcpModel::new(stub_config(STUB, &log, "fail"), root.clone());
@@ -1193,5 +1198,216 @@ async fn a_switched_model_is_rebound_to_the_session() {
     assert!(
         displays.iter().any(|line| line == "[acp] first line"),
         "the switched-in model received the display sink: {displays:?}"
+    );
+}
+
+/// Handshakes, then stops reading stdin while staying alive: the next frame the
+/// client writes fills the pipe and the WRITE blocks, not just the reply.
+const STALLED_STDIN_STUB: &str = r#"
+log="$1"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2)
+  printf '%s\n' "$line" >> "$log"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"stub-acp","version":"1.0.0"},"authMethods":[]}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-stalled-1"}}\n' "$id"
+      break
+      ;;
+  esac
+done
+# Never read stdin again: the client's next (large) frame blocks in write().
+sleep 60
+"#;
+
+/// A resume in ANOTHER workspace must be refused before `session/load` goes
+/// out — the persisted binding carries the workspace the agent opened the
+/// conversation in, so a fresh model (the real resume path, no in-process
+/// history) can prove the mismatch.
+#[tokio::test]
+async fn a_resume_into_another_workspace_is_refused_before_session_load() {
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("frames.log");
+    let here = temp.path().join("here");
+    let elsewhere = temp.path().join("elsewhere");
+    std::fs::create_dir_all(&here).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let store = SessionStore::Jsonl;
+    store
+        .create_meta(temp.path(), "sub-acp", Some("acp"), None, None, None, None)
+        .await
+        .unwrap();
+    let config = stub_config(STUB, &log, "ok");
+
+    // Workspace A: open the conversation and persist (id, workspace) together.
+    let mut model = AcpModel::new(config.clone(), here.clone());
+    model
+        .bind(
+            here.clone(),
+            store.clone(),
+            temp.path().to_path_buf(),
+            "sub-acp",
+        )
+        .expect("bind");
+    complete(&mut model, "first").await;
+    let binding = store
+        .acp_binding(temp.path(), "sub-acp")
+        .await
+        .unwrap()
+        .expect("the conversation is durable");
+    assert_eq!(binding.session_id, "sess-new-1");
+    let here_canonical = std::fs::canonicalize(&here).unwrap();
+    assert_eq!(
+        binding.workspace.as_deref(),
+        Some(here_canonical.to_string_lossy().as_ref()),
+        "the workspace is recorded WITH the id"
+    );
+
+    // A NEW process resumed into B: a fresh model has no in-process history,
+    // so only the durable binding can catch this.
+    let mut resumed = AcpModel::new(config, elsewhere.clone());
+    resumed
+        .bind(
+            elsewhere.clone(),
+            store.clone(),
+            temp.path().to_path_buf(),
+            "sub-acp",
+        )
+        .expect("bind");
+    let error = resumed
+        .complete(&user_turn("second"), &[], None)
+        .await
+        .expect_err("a cross-workspace resume must be refused");
+    let text = format!("{error:#}");
+    assert!(text.contains("sess-new-1"), "{text}");
+    assert!(text.contains("bound to its working directory"), "{text}");
+    assert!(
+        text.contains(&here_canonical.display().to_string()),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            &std::fs::canonicalize(&elsewhere)
+                .unwrap()
+                .display()
+                .to_string()
+        ),
+        "{text}"
+    );
+
+    // Nothing was sent for workspace B: no load, no new session, no prompt.
+    let frames = logged_frames(&log);
+    assert_eq!(count(&frames, "session/load"), 0, "{frames:?}");
+    assert_eq!(count(&frames, "session/new"), 1, "{frames:?}");
+    assert_eq!(count(&frames, "session/prompt"), 1, "{frames:?}");
+}
+
+/// The REAL delegate resume: child spawned in `a`, then resumed with
+/// `workspace: "b"`. The refusal is durable (the resumed runner builds a fresh
+/// model), and it lands in the child's own transcript instead of attaching a
+/// conversation from the other directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delegate_resume_into_another_workspace_never_loads_the_conversation() {
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("frames.log");
+    let root = Workspace::new(temp.path()).unwrap().root().to_path_buf();
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::create_dir_all(root.join("b")).unwrap();
+    let (delegate, mut completions) = acp_delegate(&root, NO_ASK_STUB, &log).await;
+
+    delegate
+        .execute(serde_json::json!({
+            "model": "acp",
+            "workspace": "a",
+            "task": "first",
+            "label": "a",
+        }))
+        .await
+        .expect("the ACP child is spawned in a");
+    let first = tokio::time::timeout(std::time::Duration::from_secs(20), completions.recv())
+        .await
+        .expect("the first child finished")
+        .expect("the completion channel stays open");
+    let first = match first {
+        crate::agent::AgentEvent::BackgroundCompleted { output, .. } => output,
+        other => panic!("expected BackgroundCompleted, got {other:?}"),
+    };
+    let child_id = first
+        .split("subagent session: ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("the completion names the child session")
+        .to_owned();
+
+    // Resume the SAME child in a DIFFERENT workspace.
+    delegate
+        .execute(serde_json::json!({
+            "model": "acp",
+            "resume": child_id,
+            "workspace": "b",
+            "task": "second",
+        }))
+        .await
+        .expect("the resume is admitted (the failure belongs to the turn)");
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(20), completions.recv())
+        .await
+        .expect("the resumed child reported back");
+
+    let entries = SessionStore::Jsonl
+        .load(&root, &child_id)
+        .await
+        .unwrap()
+        .entries;
+    let stored = format!("{entries:?}");
+    let here_a = std::fs::canonicalize(root.join("a")).unwrap();
+    let here_b = std::fs::canonicalize(root.join("b")).unwrap();
+    assert!(
+        stored.contains("bound to its working directory"),
+        "the child's transcript carries the refusal: {stored}"
+    );
+    assert!(stored.contains(&here_a.display().to_string()), "{stored}");
+    assert!(stored.contains(&here_b.display().to_string()), "{stored}");
+    // The other workspace never touched the agent: one new conversation only.
+    let frames = logged_frames(&log);
+    assert_eq!(count(&frames, "session/load"), 0, "{frames:?}");
+    assert_eq!(count(&frames, "session/new"), 1, "{frames:?}");
+    assert_eq!(count(&frames, "session/prompt"), 1, "{frames:?}");
+}
+
+#[tokio::test]
+async fn a_prompt_that_blocks_the_pipe_times_out_and_kills_the_child() {
+    let temp = tempfile::tempdir().unwrap();
+    let log = temp.path().join("frames.log");
+    let root = Workspace::new(temp.path()).unwrap().root().to_path_buf();
+    let mut model = AcpModel::new(stub_config(STALLED_STDIN_STUB, &log, "ok"), root)
+        .with_prompt_timeout(std::time::Duration::from_millis(400));
+    // Larger than any pipe buffer: the client's write() blocks once the child
+    // stops reading, so the deadline has to cover the SEND.
+    let huge = "x".repeat(256 * 1024);
+    let started = tokio::time::Instant::now();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        model.complete(&user_turn(&huge), &[], None),
+    )
+    .await;
+    let text = match outcome {
+        Ok(Err(error)) => format!("{error:#}"),
+        Ok(Ok(_)) => panic!("a stalled stdin must not produce an answer"),
+        Err(_) => panic!(
+            "the turn never returned: a deadline that covers only the REPLY cannot \
+             release a blocked WRITE"
+        ),
+    };
+    assert!(text.contains("timed out"), "{text}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "the deadline covers send + reply, elapsed={:?}",
+        started.elapsed()
+    );
+    assert!(
+        model.session_id().is_none(),
+        "the wedged child is dropped (kill + reap), so the next turn reopens"
     );
 }

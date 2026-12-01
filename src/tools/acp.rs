@@ -436,8 +436,13 @@ impl AcpPrompt {
             // Unbound (direct `Agent::run`, tests): there is no row to write.
             return Ok(());
         }
+        // No workspace binding: the tool's cwd is per CALL and it keeps that
+        // mapping in-process (a changed `workspace` starts a new conversation,
+        // see `plan`). Only a delegated ACP session records the cwd, because
+        // only it must refuse a cross-workspace `session/load` after a
+        // restart.
         self.store
-            .set_acp_session_id(&self.root, &self.session, Some(session_id))
+            .set_acp_binding(&self.root, &self.session, Some(session_id), None)
             .await
             .map_err(|error| {
                 format!(
@@ -946,15 +951,31 @@ impl Shared {
             },
         );
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        if let Err(error) = self.send(&message).await {
-            self.pending.lock().await.remove(&id);
-            return Err(error);
-        }
-        match tokio::time::timeout(timeout, receiver).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(format!(
-                "acp: the agent closed the connection during `{method}`"
-            )),
+        // ONE deadline for the whole exchange: writing the frame AND waiting
+        // for its reply. A child that stops reading its stdin fills the pipe,
+        // so `send` alone can block forever (a `session/prompt` frame is
+        // routinely larger than the 64 KiB pipe buffer) — timing only the
+        // receiver would leave the turn pinned with no cleanup path. The
+        // deadline drops both futures, so the caller's `client.take()` kills
+        // the wedged process group.
+        let exchange = async {
+            self.send(&message).await?;
+            match receiver.await {
+                Ok(result) => result,
+                Err(_) => Err(format!(
+                    "acp: the agent closed the connection during `{method}`"
+                )),
+            }
+        };
+        match tokio::time::timeout(timeout, exchange).await {
+            Ok(Ok(value)) => Ok(value),
+            // A refused/failed exchange leaves no pending entry behind (the
+            // `child_gone` sweep may already have drained it, which `remove`
+            // tolerates).
+            Ok(Err(error)) => {
+                self.pending.lock().await.remove(&id);
+                Err(error)
+            }
             Err(_) => {
                 self.pending.lock().await.remove(&id);
                 Err(format!(

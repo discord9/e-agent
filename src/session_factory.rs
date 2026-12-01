@@ -5125,6 +5125,68 @@ fixer = "acp"
     }
 
     #[test]
+    fn a_non_delegate_role_cannot_be_routed_to_the_agent() {
+        // `summarizer` runs inside this process (the desktop pet's per-turn
+        // summary): no child session, no transcript row, no permission
+        // frontend. Routing it to `acp` would run an unaccountable agent.
+        let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let _xdg = Xdg::new(temp.path());
+        let config_path = Xdg::config_path(temp.path());
+        write(
+            &config_path,
+            &acp_config(temp.path(), "summarizer = \"acp\""),
+        );
+        let error =
+            match SessionFactory::new(temp.path().to_path_buf(), None, None, None, false, false) {
+                Ok(_) => panic!("startup must refuse a non-delegate role on `acp`"),
+                Err(error) => format!("{error:#}"),
+            };
+        assert!(error.contains("summarizer"), "{error}");
+        assert!(error.contains("DELEGATED child"), "{error}");
+
+        // `main` is the session itself, never a delegated child either.
+        write(
+            &Xdg::config_path(temp.path()),
+            &acp_config(temp.path(), "main = \"acp\""),
+        );
+        let error =
+            match SessionFactory::new(temp.path().to_path_buf(), None, None, None, false, false) {
+                Ok(_) => panic!("startup must refuse `[roles] main = \"acp\"`"),
+                Err(error) => format!("{error:#}"),
+            };
+        assert!(error.contains("`[roles] main`"), "{error}");
+
+        // HOT RELOAD: the same routing is rejected and the previous config —
+        // which routes a DELEGATE role to the agent — keeps running.
+        write(
+            &Xdg::config_path(temp.path()),
+            &acp_config(temp.path(), "fixer = \"acp\""),
+        );
+        let factory =
+            SessionFactory::new(temp.path().to_path_buf(), None, None, None, false, false)
+                .expect("a delegate role on `acp` still starts");
+        write(
+            &Xdg::config_path(temp.path()),
+            &acp_config(temp.path(), "summarizer = \"acp\""),
+        );
+        match factory.reload_config() {
+            ReloadResult::Rejected(reason) => {
+                assert!(reason.contains("summarizer"), "{reason}");
+            }
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+        let (fixer, _) =
+            factory.role_models_resolver()("fixer").expect("the previous routing still applies");
+        assert!(fixer.is_acp());
+        let summarizer = factory.summarizer_model();
+        assert!(
+            !summarizer.is_acp(),
+            "the summarizer stayed on its provider model"
+        );
+    }
+
+    #[test]
     fn the_acp_entry_cannot_be_switched_to_at_runtime() {
         let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
         let temp = tempfile::tempdir().unwrap();

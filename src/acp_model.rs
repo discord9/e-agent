@@ -17,7 +17,7 @@
 //! `complete` into `session/prompt` plus the `session/update` progress the
 //! client streams.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail};
 use tokio::sync::mpsc;
@@ -39,13 +39,15 @@ use crate::tools::acp::{Client, Open, Plan};
 /// conversation with `session/load`, so a subagent resumed in a new process
 /// continues where it left off.
 ///
-/// **An ACP conversation is bound to its cwd.** `sessions.acp_session_id`
-/// records the id and NOT the workspace it was opened in, so a resume into a
-/// different workspace cannot be detected before the agent answers: the client
-/// asks `session/load` and, when the agent refuses (a session it does not know
-/// in that cwd), starts a new conversation and says so in a display line —
-/// never a silent attach. Inside one model instance a cwd CHANGE is refused
-/// outright (see [`Self::bind`]), because there the mismatch is provable.
+/// **An ACP conversation is bound to its cwd.** The durable row records the
+/// id TOGETHER with the canonical workspace it was opened in
+/// (`sessions.acp_session_id` + `sessions.acp_workspace`, one snapshot row), so
+/// a resume that resolves to a different workspace is refused BEFORE
+/// `session/load` is sent — the error names both paths and says what to do.
+/// A row written before that column existed carries no workspace: the load is
+/// then attempted and the agent's own refusal surfaces as the visible
+/// `session/load` fallback, never a silent attach. Inside one model instance a
+/// cwd change is refused outright too (see [`Self::bind`]).
 pub struct AcpModel {
     /// The `[acp]` agent to run (`binary` + `args`), taken from the config at
     /// resolution time so a hot reload applies to the next spawned child.
@@ -183,12 +185,33 @@ impl AcpModel {
         }
         let stored = match (&self.store, &self.root) {
             (Some(store), Some(root)) if !self.session.is_empty() => store
-                .acp_session_id(root, &self.session)
+                .acp_binding(root, &self.session)
                 .await
-                .context("cannot read the stored ACP session id")?,
+                .context("cannot read the stored ACP conversation")?,
             _ => None,
         };
+        // An ACP session belongs to the directory the agent opened it in. The
+        // durable binding records that directory, so a resume into a different
+        // workspace must be refused HERE — sending `session/load` would attach
+        // a conversation whose files this workspace cannot see (and on an agent
+        // that accepts the load, do it silently).
+        if let Some(binding) = &stored
+            && let Some(opened_in) = &binding.workspace
+        {
+            let here = canonical(&self.cwd);
+            if Path::new(opened_in) != here {
+                bail!(
+                    "the ACP conversation {} was opened in {opened_in}, but this session runs in \
+                     {}: an ACP session is bound to its working directory, so it is not resumed \
+                     across workspaces — delegate with the original `workspace`, or start a \
+                     fresh subagent",
+                    binding.session_id,
+                    here.display(),
+                );
+            }
+        }
         let plan = match stored
+            .map(|binding| binding.session_id)
             .map(|id| id.trim().to_owned())
             .filter(|id| !id.is_empty())
         {
@@ -224,9 +247,11 @@ impl AcpModel {
         Ok(())
     }
 
-    /// Persist the ACP session id this subagent now continues. Required, not
-    /// best effort: a stale row would make the NEXT process resume a different
-    /// conversation while the answer claims this one.
+    /// Persist the ACP conversation this subagent now continues: the id AND
+    /// the canonical workspace it was opened in, in ONE row update. Required,
+    /// not best effort — a stale row would make the NEXT process resume a
+    /// different conversation while the answer claims this one, and a missing
+    /// workspace would make a cross-workspace resume undetectable.
     async fn remember(&self, session_id: &str) -> anyhow::Result<()> {
         let (Some(store), Some(root)) = (&self.store, &self.root) else {
             return Ok(());
@@ -234,12 +259,19 @@ impl AcpModel {
         if self.session.is_empty() {
             return Ok(());
         }
+        let workspace = canonical(&self.cwd);
         store
-            .set_acp_session_id(root, &self.session, Some(session_id))
+            .set_acp_binding(
+                root,
+                &self.session,
+                Some(session_id),
+                Some(&workspace.to_string_lossy()),
+            )
             .await
             .with_context(|| {
                 format!(
-                    "cannot persist ACP session id {session_id} for session {}",
+                    "cannot persist ACP conversation {session_id} ({}) for session {}",
+                    workspace.display(),
                     self.session
                 )
             })
@@ -367,6 +399,14 @@ fn trace_child_replaced() {
         target: "e_agent",
         "ACP agent exited between turns; reopening its session with `session/load`"
     );
+}
+
+/// The canonical form of a workspace path, used for BOTH sides of the cwd
+/// comparison (what gets persisted, and what a later turn resolves). A path
+/// that no longer exists falls back to itself: the comparison then simply
+/// fails closed.
+fn canonical(path: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// ACP is stateful: the agent holds the conversation, so a turn sends only the

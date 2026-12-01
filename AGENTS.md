@@ -126,7 +126,8 @@ result or user correction challenges an assumption.
   further or ask the user questions. A child may instead run on the external
   ACP agent (`delegate` with `model = "acp"`, or a `[roles]` entry routed to
   the reserved `acp` name; configured by `[acp]`): one
-  `session/load`-able ACP conversation per child, its `session/update`
+  `session/load`-able ACP conversation per child, bound to the workspace it was
+  opened in (`sessions.acp_workspace`, refused on a cross-workspace resume), its `session/update`
   progress forwarded as `AgentEvent::Display` (never during a load replay), and
   its `session/request_permission` forwarded to the child's own question
   frontend — that child is the only delegated session allowed to park a turn

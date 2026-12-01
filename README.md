@@ -287,6 +287,17 @@ agent authenticates itself — e-agent reads no OAuth token for it — and, exac
 like `acp_prompt`, it runs with `bash`'s ambient authority rather than the
 cap-std file sandbox.
 
+An ACP conversation belongs to the directory the agent opened it in, so the
+session row records the workspace together with the id
+(`sessions.acp_workspace`): resuming that child in a different `workspace`
+is refused with both paths, before any `session/load` is sent — a load there
+would attach a conversation whose files the new workspace cannot see. (A row
+written before that column existed has no workspace, so the load is attempted
+and the agent's own refusal surfaces as the visible restart notice.) The
+in-process rules are the same shape: `/model acp` is refused, and `main` or
+`summarizer` cannot be routed to `acp` — both run inside this process, with no
+child session to own the agent.
+
 Subagents always run in the background without blocking the main agent; there
 is no foreground mode. The immediate tool result includes both the background
 task number and subagent session ID, and its completion includes that same

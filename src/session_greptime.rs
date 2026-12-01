@@ -145,6 +145,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     archived BOOLEAN NULL,
     writer STRING NULL,
     acp_session_id STRING NULL,
+    acp_workspace STRING NULL,
     entry_count BIGINT NOT NULL DEFAULT 0,
     parent_session_id STRING NULL,
     parent_task_id BIGINT NULL,
@@ -414,6 +415,7 @@ impl GreptimeSession {
         let mut archived_available = true;
         let mut writer_available = true;
         let mut acp_available = true;
+        let mut acp_workspace_available = true;
         let columns: Vec<String> = client
             .query(
                 "SELECT column_name FROM information_schema.columns \
@@ -483,6 +485,24 @@ impl GreptimeSession {
                     acp_available = false;
                     tracing::warn!(
                         "e-agent: cannot add sessions.acp_session_id column (ACP session reuse \
+                         unavailable): {error:#}"
+                    );
+                }
+            }
+        }
+        if !columns.iter().any(|c| c == "acp_workspace") {
+            match client
+                .execute(
+                    "ALTER TABLE sessions ADD COLUMN acp_workspace STRING NULL",
+                    &[],
+                )
+                .await
+            {
+                Ok(_) => {}
+                Err(error) => {
+                    acp_workspace_available = false;
+                    tracing::warn!(
+                        "e-agent: cannot add sessions.acp_workspace column (ACP workspace binding \
                          unavailable): {error:#}"
                     );
                 }
@@ -617,11 +637,12 @@ impl GreptimeSession {
             && archived_available
             && writer_available
             && acp_available
+            && acp_workspace_available
         {
             let meta_row = client
                     .query_opt(
                         "SELECT created_at, last_active_at, model, \"role\", entry_count, \
-                            parent_session_id, parent_task_id, title, pinned, archived, writer, acp_session_id \
+                            parent_session_id, parent_task_id, title, pinned, archived, writer, acp_session_id, acp_workspace \
                      FROM sessions \
                      WHERE workspace_id = $1 AND session_id = $2 \
                      ORDER BY last_active_at DESC LIMIT 1",
@@ -642,6 +663,7 @@ impl GreptimeSession {
                 pinned: row.get("pinned"),
                 archived: row.get("archived"),
                 acp_session_id: row.get("acp_session_id"),
+                acp_workspace: row.get("acp_workspace"),
                 writer: row.get("writer"),
                 label: None, // label lives in running_tasks, resolved at list time
             })
@@ -2370,7 +2392,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
             .client
             .query_opt(
                 "SELECT created_at, last_active_at, model, \"role\", entry_count, \
-                        parent_session_id, parent_task_id, title, pinned, archived, writer, acp_session_id \
+                        parent_session_id, parent_task_id, title, pinned, archived, writer, acp_session_id, acp_workspace \
                  FROM sessions \
                  WHERE workspace_id = $1 AND session_id = $2 \
                  ORDER BY last_active_at DESC LIMIT 1",
@@ -2391,6 +2413,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
             pinned: row.get("pinned"),
             archived: row.get("archived"),
             acp_session_id: row.get("acp_session_id"),
+            acp_workspace: row.get("acp_workspace"),
             writer: row.get("writer"),
             label: None, // label lives in running_tasks, resolved at list time
         }))
@@ -2408,8 +2431,8 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
                 "INSERT INTO sessions \
                  (workspace_id, session_id, created_at, last_active_at, model, \"role\", \
                   entry_count, parent_session_id, parent_task_id, title, pinned, archived, writer, \
-                  acp_session_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                  acp_session_id, acp_workspace) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
                 &[
                     &self.workspace_id,
                     &meta.session_id,
@@ -2425,6 +2448,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
                     &meta.archived,
                     &meta.writer,
                     &meta.acp_session_id,
+                    &meta.acp_workspace,
                 ],
             )
             .await
@@ -2484,6 +2508,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
             parent_task_id: parent_task_id.or(existing.parent_task_id),
             title: existing.title.clone(),
             acp_session_id: existing.acp_session_id.clone(),
+            acp_workspace: existing.acp_workspace.clone(),
             pinned: existing.pinned,
             archived: existing.archived,
             writer: None, // stamped by insert_meta with the writing process
@@ -2558,7 +2583,8 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
             parent_task_id,
             title: title.map(str::to_owned), // a fresh session may be named at creation (subagent label)
             acp_session_id: None,            // no ACP conversation until `acp_prompt` runs
-            pinned: None,                    // a fresh session is unpinned until the user pins it
+            acp_workspace: None,
+            pinned: None,   // a fresh session is unpinned until the user pins it
             archived: None, // a fresh session is unarchived until the user archives it
             writer: None,   // stamped by insert_meta with the writing process
             label: None,    // label lives in running_tasks, resolved at list time
@@ -2626,21 +2652,28 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
 
     /// The ACP session id this session last used, or `None` when it never
     /// ran `acp_prompt` (also `None` for a session with no metadata row).
-    pub async fn acp_session_id(&self, session_id: &str) -> Result<Option<String>> {
-        Ok(self
-            .load_meta_row(session_id)
-            .await?
-            .and_then(|meta| meta.acp_session_id))
+    pub async fn acp_binding(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::session_store::AcpBinding>> {
+        Ok(self.load_meta_row(session_id).await?.and_then(|meta| {
+            meta.acp_session_id
+                .map(|session_id| crate::session_store::AcpBinding {
+                    session_id,
+                    workspace: meta.acp_workspace,
+                })
+        }))
     }
 
     /// Record (or clear) the ACP session id: appends one full snapshot row
     /// with the new value and a fresh `last_active_at`, exactly like
     /// [`Self::set_title`]. Never self-creates (R3): a session with no
     /// metadata row is a no-op `Ok`.
-    pub async fn set_acp_session_id(
+    pub async fn set_acp_binding(
         &self,
         session_id: &str,
         acp_session_id: Option<&str>,
+        acp_workspace: Option<&str>,
     ) -> Result<()> {
         let meta = if session_id == self.session_id {
             self.effective_meta().await?
@@ -2650,7 +2683,10 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
         let Some(mut meta) = meta else {
             return Ok(());
         };
+        // One snapshot row carries both halves, so the id and the workspace it
+        // was opened in can never be read as a mismatched pair.
         meta.acp_session_id = acp_session_id.map(str::to_owned);
+        meta.acp_workspace = acp_workspace.map(str::to_owned);
         meta.last_active_at = us_to_datetime(next_event_time_us());
         self.insert_meta(&mut meta).await?;
         if session_id == self.session_id {
@@ -2862,6 +2898,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
                 // The list projection aggregates a fixed column set and does
                 // not carry the ACP session id.
                 acp_session_id: None,
+                acp_workspace: None,
                 writer: row.get("writer"),
                 label: None, // label lives in running_tasks, resolved at list time
             })
@@ -2887,7 +2924,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
             .client
             .query(
                 "SELECT created_at, last_active_at, model, \"role\", entry_count, \
-                        parent_session_id, parent_task_id, title, pinned, archived, writer, acp_session_id \
+                        parent_session_id, parent_task_id, title, pinned, archived, writer, acp_session_id, acp_workspace \
                  FROM sessions \
                  WHERE workspace_id = $1 AND session_id = $2 \
                  ORDER BY last_active_at ASC",
@@ -2910,6 +2947,7 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
                 pinned: row.get("pinned"),
                 archived: row.get("archived"),
                 acp_session_id: row.get("acp_session_id"),
+                acp_workspace: row.get("acp_workspace"),
                 writer: row.get("writer"),
                 label: None, // label lives in running_tasks, resolved at list time
             })
@@ -2966,8 +3004,9 @@ ORDER BY event_time DESC LIMIT $3::bigint OFFSET $4::bigint"#
                 pinned: None,         // pre-table sessions are unpinned
                 archived: None,       // pre-table sessions are unarchived
                 acp_session_id: None, // pre-table sessions have no ACP conversation
-                writer: None,         // stamped by insert_meta with the writing process
-                label: None,          // label lives in running_tasks, resolved at list time
+                acp_workspace: None,
+                writer: None, // stamped by insert_meta with the writing process
+                label: None,  // label lives in running_tasks, resolved at list time
             })
             .await?;
         }
@@ -7285,6 +7324,7 @@ mod tests {
             pinned: Some(true),
             archived: Some(true),
             acp_session_id: None,
+            acp_workspace: None,
             writer: None,
             label: None,
         };
@@ -7342,6 +7382,7 @@ mod tests {
             pinned: None,
             archived: None,
             acp_session_id: None,
+            acp_workspace: None,
             writer: None,
             label: None,
         };

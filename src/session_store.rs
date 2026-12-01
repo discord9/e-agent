@@ -857,6 +857,21 @@ pub struct LocatedHistoryPage {
 /// here. The JSONL backend stores the same snapshots in a per-session
 /// sidecar file (`.meta.jsonl`), one line per snapshot.
 ///
+/// One ACP conversation a session continues: the agent's session id, plus the
+/// workspace (canonical absolute path) it was opened in when the writer
+/// recorded one.
+///
+/// The workspace is what makes a resume into a DIFFERENT directory refusable
+/// before `session/load` is sent: an ACP session is bound to its cwd. Older
+/// rows (and `acp_prompt`, which keeps its cwd in-process) carry `None`, which
+/// means "unknown": the client then sends the load and lets the agent refuse
+/// it visibly instead of pretending the conversation continued.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpBinding {
+    pub session_id: String,
+    pub workspace: Option<String>,
+}
+
 /// `Serialize`/`Deserialize` exist for the JSONL backend's per-session
 /// sidecar (`.meta.jsonl`): one complete snapshot per line, mirroring one
 /// audit-table row. The field layout is exactly the table columns, so a
@@ -891,6 +906,14 @@ pub struct SessionMeta {
     /// per-session read does.
     #[serde(default)]
     pub acp_session_id: Option<String>,
+    /// The workspace (canonical absolute path) the ACP conversation above was
+    /// OPENED in. An ACP session is bound to its working directory, so a
+    /// resume that resolves to a different workspace must be refused before
+    /// `session/load` goes out — and the id alone cannot prove it. `None` for
+    /// every session that never recorded one (all rows written before this
+    /// column existed, and `acp_prompt`, which tracks its cwd in-process).
+    #[serde(default)]
+    pub acp_workspace: Option<String>,
     /// Writer process identity of this snapshot row
     /// (`pid@hostname#nonce`, see [`process_identity`]): the process whose
     /// insert appended the row (the audit table / sidecar records every
@@ -3974,21 +3997,30 @@ impl SessionStore {
         })
     }
 
-    /// The ACP session id this e-agent session last used, or `None` when it
-    /// never ran `acp_prompt`. The backend reads the newest metadata snapshot
-    /// for the session, so the value survives a restart (and is visible to
-    /// another process sharing the same database file).
+    /// The ACP conversation this e-agent session continues, or `None` when it
+    /// never started one. Carries the WORKSPACE the agent opened it in, so a
+    /// resume into a different directory is refusable before `session/load`:
+    /// an ACP session belongs to its cwd, and the id alone cannot say which.
+    /// The backend reads the newest metadata snapshot, so the binding survives
+    /// a restart (and is visible to another process sharing one database).
     #[allow(unused_variables)]
-    pub async fn acp_session_id(&self, root: &Path, session: &str) -> Result<Option<String>> {
+    pub async fn acp_binding(
+        &self,
+        root: &Path,
+        session: &str,
+    ) -> Result<Option<crate::session_store::AcpBinding>> {
         match self {
-            SessionStore::Jsonl => {
-                Ok(jsonl_read_meta_snapshot(root, session)?.and_then(|meta| meta.acp_session_id))
-            }
+            SessionStore::Jsonl => Ok(jsonl_read_meta_snapshot(root, session)?.and_then(|meta| {
+                meta.acp_session_id.map(|session_id| AcpBinding {
+                    session_id,
+                    workspace: meta.acp_workspace,
+                })
+            })),
             #[cfg(feature = "greptime")]
             SessionStore::Greptime {
                 session: greptime_session,
                 ..
-            } => greptime_session.acp_session_id(session).await,
+            } => greptime_session.acp_binding(session).await,
             #[cfg(feature = "sqlite")]
             SessionStore::Sqlite {
                 session: sqlite_session,
@@ -3996,28 +4028,41 @@ impl SessionStore {
             } => sqlite_session
                 .lock()
                 .await
-                .acp_session_id(session)
+                .acp_binding(session)
                 .await
                 .map_err(anyhow::Error::msg),
         }
+    }
+
+    /// The ACP session id this e-agent session last used, or `None` when it
+    /// never started one (the id-only view of [`Self::acp_binding`]).
+    pub async fn acp_session_id(&self, root: &Path, session: &str) -> Result<Option<String>> {
+        Ok(self
+            .acp_binding(root, session)
+            .await?
+            .map(|binding| binding.session_id))
     }
 
     /// Record (or clear) the ACP session id on the session's metadata row:
     /// appends one full snapshot row, exactly like [`Self::set_title`]. Never
     /// self-creates (R3): a session with no metadata row is a no-op `Ok`.
     /// A backend that cannot persist the value — SQLite without its
-    /// `sessions.acp_session_id` column — fails instead of reporting a write
-    /// that did not happen.
+    /// `sessions.acp_session_id`/`acp_workspace` columns — fails instead of
+    /// reporting a write that did not happen: the id and the workspace it was
+    /// opened in land in ONE snapshot row, so they can never be read as a
+    /// mismatched pair.
     #[allow(unused_variables)]
-    pub async fn set_acp_session_id(
+    pub async fn set_acp_binding(
         &self,
         root: &Path,
         session: &str,
         acp_session_id: Option<&str>,
+        acp_workspace: Option<&str>,
     ) -> Result<()> {
         counted_write(match self {
             SessionStore::Jsonl => jsonl_update_meta(root, session, |meta| {
-                meta.acp_session_id = acp_session_id.map(str::to_owned)
+                meta.acp_session_id = acp_session_id.map(str::to_owned);
+                meta.acp_workspace = acp_workspace.map(str::to_owned);
             }),
             #[cfg(feature = "greptime")]
             SessionStore::Greptime {
@@ -4025,7 +4070,7 @@ impl SessionStore {
                 ..
             } => {
                 greptime_session
-                    .set_acp_session_id(session, acp_session_id)
+                    .set_acp_binding(session, acp_session_id, acp_workspace)
                     .await
             }
             #[cfg(feature = "sqlite")]
@@ -4035,7 +4080,7 @@ impl SessionStore {
             } => sqlite_session
                 .lock()
                 .await
-                .set_acp_session_id(session, acp_session_id)
+                .set_acp_binding(session, acp_session_id, acp_workspace)
                 .await
                 .map_err(anyhow::Error::msg),
         })
@@ -4852,6 +4897,7 @@ fn jsonl_create_meta(
                 pinned: existing.pinned,
                 archived: existing.archived,
                 acp_session_id: existing.acp_session_id.clone(),
+                acp_workspace: existing.acp_workspace.clone(),
                 writer: None, // stamped by jsonl_append_meta_snapshot with the writing process
                 label: None, // label lives in running_tasks / background records, resolved at list time
             };
@@ -4873,6 +4919,7 @@ fn jsonl_create_meta(
         pinned: None,                    // a fresh session is unpinned until the user pins it
         archived: None,                  // a fresh session is unarchived until the user archives it
         acp_session_id: None,            // no ACP conversation until `acp_prompt` runs
+        acp_workspace: None,             // …and no workspace binding either
         writer: None, // stamped by jsonl_append_meta_snapshot with the writing process
         label: None,  // label lives in running_tasks / background records, resolved at list time
     };
@@ -5030,6 +5077,7 @@ fn jsonl_backfill_sessions(root: &Path) -> anyhow::Result<()> {
             pinned: None,         // pre-sidecar sessions are unpinned
             archived: None,       // pre-sidecar sessions are unarchived
             acp_session_id: None, // pre-sidecar sessions have no ACP conversation
+            acp_workspace: None,  // …and no workspace binding either
             writer: None,         // stamped by jsonl_append_meta_snapshot with the writing process
             label: None, // label lives in running_tasks / background records, resolved at list time
         };

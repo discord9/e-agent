@@ -13,9 +13,16 @@ does not yet follow semantic versioning strictly.
   reserved `acp` name, `subagent` included) runs the child on the agent
   configured by `[acp]` (default `agy acp --stdio`) instead of a provider
   model. `/model acp` is refused — a live session cannot host an external
-  agent — and a `read_only` role routed to `acp` is an error, because
-  read-only constrains e-agent's own tools, not an agent process with ambient
-  authority. The child is an ordinary delegated session (sidebar row,
+  agent — a `read_only` role routed to `acp` is an error, because read-only
+  constrains e-agent's own tools and not an agent process with ambient
+  authority, and the ACP conversation is BOUND to the workspace it was opened
+  in: the session row records it (`sessions.acp_workspace`, written in the same
+  snapshot row as `sessions.acp_session_id`), so a `delegate` resume into
+  another `workspace` is refused before any `session/load`, naming both paths. `main` and
+  `summarizer` cannot be routed to `acp` at all (they run inside this process,
+  with no child session to own the agent), and `PROMPT_TIMEOUT` now covers the
+  REQUEST SEND as well as the reply, so an agent that stops reading its stdin
+  cannot pin a turn. The child is an ordinary delegated session (sidebar row,
   transcript, child view, `resume`, `send_message`): its first turn runs
   `session/new` and persists the id in `sessions.acp_session_id`, a later
   process reopens the same conversation with `session/load`, its
