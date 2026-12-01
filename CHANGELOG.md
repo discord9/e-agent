@@ -8,6 +8,17 @@ does not yet follow semantic versioning strictly.
 
 ### Added
 
+- **One advisory score for stalls, not eight notices** — the repeat/roll/poll
+  detectors now feed a single per-turn score (A/B add 2, the rest add 1); the
+  score decays by one whenever a tool result changes, and one advice notice goes
+  out when it reaches 3. A seventh signal catches a call that returns the same
+  result three times anywhere in the last twelve calls, so a loop that interleaves
+  other work is no longer invisible. Nothing ends a turn: the only terminal path
+  remains the unchanged-snapshot guard. An eighth signal counts the same call
+  returning five times anywhere in one turn, so a loop that interleaves dozens
+  of other calls is not invisible either. Replay of 3,975 real turns (124,832
+  calls): 10 reminders from the original detectors, 50 with the twelve-call
+  window, 35 with the whole-turn count, 57 with all of them (1.43%).
 - **Unresolved review comments are watched — and re-stated every 30 minutes** —
   the PR watcher now reads `reviewThreads` through the GraphQL request it
   already makes for the review decision (no extra request, no new scheduler,

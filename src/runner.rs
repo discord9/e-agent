@@ -4,9 +4,11 @@ use crate::{
     agent::{
         Agent, AgentEvent, BACKGROUND_REMINDER, CancellationSource, CompactionOutput, GoalStatus,
         ImagePart, Message, Model, POLL_GUARD_TERMINATION_NOTICE, RoundOutput, SessionEntry,
-        ToolCall, ToolOutput, ToolSpec, is_poll_guard_terminate, tool_error_content,
+        ToolCall, ToolOutput, ToolSpec, is_poll_guard_terminate, poll_guard_fired,
+        tool_error_content,
     },
     model::{ImageRejection, image_rejection},
+    poll_score::{Notice, PollWatch},
     session_store::{LocatedKey, SessionStore},
 };
 
@@ -1604,6 +1606,12 @@ pub struct SessionRunner {
     before_goal_notice_drain: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     before_read_only_tool: Option<Box<dyn FnOnce() + Send>>,
+    /// Wait-thrash detectors behind the advisory notices: consecutive-call
+    /// chains, per-turn wait counters, and the round being cited. Pure session
+    /// state — never persisted, never reconstructed from history — and dropped
+    /// by [`PollWatch::invalidate`] when the rounds it cites stop existing
+    /// (compaction) or the session moves to another model.
+    poll_watch: PollWatch,
 }
 
 impl Drop for SessionRunner {
@@ -1920,6 +1928,7 @@ impl SessionRunner {
                 maintenance_resume: false,
                 pending_regular_reaction: false,
                 goal_notice_unconsumed: false,
+                poll_watch: PollWatch::default(),
                 goal_continuation_remaining: None,
                 goal_continuation_usage_unavailable: false,
                 goal_continuation_armed: false,
@@ -2580,12 +2589,15 @@ impl SessionRunner {
         &mut self,
         call: &ToolCall,
         result: Result<ToolOutput, String>,
+        notice: &mut Option<Notice>,
+        cite: &mut Option<(String, String)>,
     ) -> anyhow::Result<Steering> {
         let (tool_text, images) = match &result {
             Ok(output) => (output.content.clone(), output.images.clone()),
             Err(error) => (error.clone(), Vec::new()),
         };
         let is_error = result.is_err();
+        let score_text = tool_text.clone();
         let event_images = images.clone();
         let entry = Message::Tool {
             call_id: call.id.clone(),
@@ -2597,6 +2609,7 @@ impl SessionRunner {
         }
         .into();
         self.commit(entry).await?;
+        self.score_tool_result(call, &result, &score_text, notice, cite);
         self.shared
             .lock()
             .unwrap()
@@ -2614,6 +2627,39 @@ impl SessionRunner {
                 .emit_presentation(AgentEvent::Display("turn cancelled".into()));
         }
         Ok(steering)
+    }
+
+    /// Score one committed real tool result exactly once. Every path — an
+    /// ordinary execution, a guard answer, an intercepted call, and
+    /// `finish_intercepted_tool` — goes through here, so the decay and the
+    /// detector/G window see the same sequence the model sees.
+    fn score_tool_result(
+        &mut self,
+        call: &ToolCall,
+        result: &Result<ToolOutput, String>,
+        text: &str,
+        notice: &mut Option<Notice>,
+        cite: &mut Option<(String, String)>,
+    ) {
+        if poll_guard_fired(result) {
+            // The guard answered: decay like any result, occupy a None window
+            // slot, and truncate A/B's adjacency.
+            self.poll_watch.note_guard_result(text);
+            return;
+        }
+        let started = result
+            .as_ref()
+            .is_ok_and(|output| output.background_started);
+        if let Some(crossed) = self.poll_watch.note_tool_result(
+            &call.name,
+            &call.arguments,
+            text,
+            started,
+            result.is_err(),
+        ) {
+            *notice = Some(crossed);
+            *cite = Some((call.name.clone(), call.arguments.clone()));
+        }
     }
 
     fn begin_waiting_input(&mut self, request: UserInputRequest) {
@@ -2954,6 +3000,9 @@ impl SessionRunner {
                 // Instant, not queued: the new model applies to the next
                 // model call (a call already in flight keeps its model).
                 self.agent.set_model(model, context_window);
+                // A different model sees a different context: the rounds the
+                // wait detectors were citing no longer exist for it.
+                self.poll_watch.invalidate();
                 // The live routing identity a fork child must inherit; the
                 // request head captured at build time is stale from here on.
                 self.shared.lock().unwrap().live_model = Some((profile, context_window));
@@ -3087,6 +3136,13 @@ impl SessionRunner {
                 &entry,
                 SessionEntry::Notice { .. } | SessionEntry::BackgroundCompletion { .. }
             );
+            if child_id.is_some() {
+                // Waiting produced something: a second sleep/no-op after a
+                // completion is legitimate pacing for the NEXT task, so the
+                // per-turn wait counters start over (the cross-call chains do
+                // not: the calls themselves did not change).
+                self.poll_watch.background_completed();
+            }
             self.agent.apply_entry_located(entry, location);
             let mut shared = self.shared.lock().unwrap();
             shared.set_history_boundary(self.agent.history().len());
@@ -3192,6 +3248,10 @@ impl SessionRunner {
                     context_window,
                 } => {
                     self.agent.set_model(model, context_window);
+                    // A different model sees a different context: the rounds
+                    // the detectors were citing no longer exist for it, so
+                    // nothing may be carried across the switch.
+                    self.poll_watch.invalidate();
                     self.shared.lock().unwrap().live_model = Some((profile, context_window));
                 }
                 other => deferred.push(other),
@@ -3322,6 +3382,11 @@ impl SessionRunner {
                         return OperationFlow::Finished;
                     }
                 };
+                // The rounds the wait detectors cite were just replaced by the
+                // compaction summary: drop the chains, counters and latch so a
+                // notice can never refer to rounds that no longer exist in
+                // context (nor claim a repeat across a rewritten history).
+                self.poll_watch.invalidate();
                 // Publish the complete projection only after durable commit. Streaming
                 // deltas were sent live-only while the operation was in flight.
                 self.shared.lock().unwrap().emit_durable(projection);
@@ -3852,6 +3917,10 @@ impl SessionRunner {
             // never reset it.
             if !resume_turn {
                 self.agent.start_turn();
+                // A true turn starts the per-turn wait counters and the
+                // once-per-turn notice latch over; the cross-call repeat/shape
+                // chains deliberately do not reset here.
+                self.poll_watch.start_turn();
             }
             let specs = self.agent.tool_specs();
             // A valid answer is human-owned work required to complete the
@@ -3902,6 +3971,8 @@ impl SessionRunner {
                     self.pending_regular_reaction = false;
                 }
                 self.prepare_web_attach();
+                // One round per provider request: the index a notice cites.
+                let poll_round = self.poll_watch.begin_round();
                 let waited =
                     await_round(&mut self.agent, &specs, &mut self.commands, &self.shared).await;
                 let round = match waited.outcome {
@@ -3986,6 +4057,9 @@ impl SessionRunner {
                 }
                 let calls = assistant.tool_calls.clone();
                 let content = assistant.content.clone();
+                // Detector E needs this round's reasoning; captured before the
+                // assistant entry is committed (the message moves into it).
+                let reasoning = assistant.reasoning.clone();
                 if calls.is_empty() {
                     self.last_answer = content.clone();
                 }
@@ -4135,6 +4209,15 @@ impl SessionRunner {
                 // commit_backgrounds safe point.
                 let mut poll_terminate = false;
                 let mut requested_compaction = false;
+                // The wait detectors' armed notice for THIS sibling batch. A
+                // message with no tool calls ends the turn (checked above), so
+                // only rounds that keep working reach here: detector E's
+                // wait-talk has something to advise on.
+                let mut poll_notice = self.poll_watch.reasoning(reasoning.as_deref());
+                // The call a notice cites, when a tool call armed it (detector
+                // E cites its round only). Never the result: the notice names
+                // the event, it does not paste an excerpt of tool output.
+                let mut poll_cite: Option<(String, String)> = None;
                 // One do-not-wait reminder per sibling batch, however many
                 // calls started background work (coalesced below).
                 let mut background_started = false;
@@ -4153,7 +4236,15 @@ impl SessionRunner {
                         // normal tool error and the loop continues.
                         if !self.shared.lock().unwrap().user_input_allowed {
                             let result = Err(USER_INPUT_UNAVAILABLE.to_owned());
-                            match self.finish_intercepted_tool(&call, result).await {
+                            match self
+                                .finish_intercepted_tool(
+                                    &call,
+                                    result,
+                                    &mut poll_notice,
+                                    &mut poll_cite,
+                                )
+                                .await
+                            {
                                 Ok(Steering::None) => {}
                                 Ok(steering) => {
                                     if self.release_after_preempt(steering) {
@@ -4192,6 +4283,14 @@ impl SessionRunner {
                                     .await;
                                     return;
                                 }
+                                let failed = Err(error.clone());
+                                self.score_tool_result(
+                                    &call,
+                                    &failed,
+                                    &error,
+                                    &mut poll_notice,
+                                    &mut poll_cite,
+                                );
                                 self.shared
                                     .lock()
                                     .unwrap()
@@ -4221,7 +4320,12 @@ impl SessionRunner {
                                 call.id
                             );
                             match self
-                                .finish_intercepted_tool(&call, Ok(ToolOutput::text(receipt)))
+                                .finish_intercepted_tool(
+                                    &call,
+                                    Ok(ToolOutput::text(receipt)),
+                                    &mut poll_notice,
+                                    &mut poll_cite,
+                                )
                                 .await
                             {
                                 Ok(Steering::None) => {}
@@ -4278,6 +4382,14 @@ impl SessionRunner {
                                 }
                                 self.clear_waiting_input(SessionStatus::Busy);
                                 human_required_continuation = true;
+                                let answered = Ok(ToolOutput::text(content.clone()));
+                                self.score_tool_result(
+                                    &call,
+                                    &answered,
+                                    &content,
+                                    &mut poll_notice,
+                                    &mut poll_cite,
+                                );
                                 self.shared
                                     .lock()
                                     .unwrap()
@@ -4322,7 +4434,15 @@ impl SessionRunner {
                     }
                     if call.name == "get_context_usage" {
                         let result = self.execute_context_usage(&call);
-                        match self.finish_intercepted_tool(&call, result).await {
+                        match self
+                            .finish_intercepted_tool(
+                                &call,
+                                result,
+                                &mut poll_notice,
+                                &mut poll_cite,
+                            )
+                            .await
+                        {
                             Ok(Steering::None) => {}
                             Ok(steering) => {
                                 if self.release_after_preempt(steering) {
@@ -4357,7 +4477,15 @@ impl SessionRunner {
                         if result.is_ok() && request_compaction_allowed {
                             requested_compaction = true;
                         }
-                        match self.finish_intercepted_tool(&call, result).await {
+                        match self
+                            .finish_intercepted_tool(
+                                &call,
+                                result,
+                                &mut poll_notice,
+                                &mut poll_cite,
+                            )
+                            .await
+                        {
                             Ok(Steering::None) => {}
                             Ok(steering) => {
                                 if self.release_after_preempt(steering) {
@@ -4381,7 +4509,15 @@ impl SessionRunner {
                     // plain tool cannot reach. They never create goals.
                     if call.name == "get_goal" || call.name == "update_goal" {
                         let result = self.execute_goal_tool(&call).await;
-                        match self.finish_intercepted_tool(&call, result).await {
+                        match self
+                            .finish_intercepted_tool(
+                                &call,
+                                result,
+                                &mut poll_notice,
+                                &mut poll_cite,
+                            )
+                            .await
+                        {
                             Ok(Steering::None) => {}
                             Ok(steering) => {
                                 if self.release_after_preempt(steering) {
@@ -4537,6 +4673,17 @@ impl SessionRunner {
                         self.terminate(SessionResult::Failed(error), pending).await;
                         return;
                     }
+                    // Every committed real result is scored exactly once,
+                    // through the same entry as intercepted/guard results:
+                    // decay + observe, or decay + a None window slot for a
+                    // successful side effect / guard answer.
+                    self.score_tool_result(
+                        &call,
+                        &result,
+                        &tool_text,
+                        &mut poll_notice,
+                        &mut poll_cite,
+                    );
                     self.sync_background_projection().await;
                     self.shared
                         .lock()
@@ -4580,6 +4727,30 @@ impl SessionRunner {
                     self.terminate(SessionResult::Failed(format!("{error:#}")), Vec::new())
                         .await;
                     return;
+                }
+                // A detector armed ONE advisory for this turn: durable now, so
+                // the NEXT provider request of this same turn carries it right
+                // after the real tool results. It is a session event on the one
+                // fanout path (`commit` -> `emit_durable`), never a side
+                // channel, never a tool error, never a turn end. When the
+                // shipped poll guard terminated this turn it already answered
+                // the repetition, so the detector stays silent.
+                if let Some(notice) = poll_notice
+                    && !poll_terminate
+                {
+                    let text = match &poll_cite {
+                        Some((tool, arguments)) => {
+                            notice.cited_text(poll_round, Some((tool, arguments)))
+                        }
+                        // Detector E observed the round's reasoning: cite the
+                        // round, never a tool result.
+                        None => notice.cited_text(poll_round, None),
+                    };
+                    if let Err(error) = self.commit(SessionEntry::Notice { text }).await {
+                        self.terminate(SessionResult::Failed(format!("{error:#}")), Vec::new())
+                            .await;
+                        return;
+                    }
                 }
                 // The assistant's full tool-result batch is durably
                 // committed: drain + durably commit any background
