@@ -142,7 +142,7 @@ const els = {
   chatBusy: $("chatBusy"), chatSessionId: $("chatSessionId"), chatRefs: $("chatRefs"),
   chatStatus: $("chatStatus"), usageInfo: $("usageInfo"),
   messages: $("messages"), promptInput: $("promptInput"), queueBar: $("queueBar"),
-  goalBar: $("goalBar"),
+  goalBar: $("goalBar"), goalPanel: $("goalPanel"),
   waitingInputPanel: $("waitingInputPanel"), waitingInputQuestions: $("waitingInputQuestions"),
   waitingInputStatus: $("waitingInputStatus"), waitingInputError: $("waitingInputError"),
   pendingQuestionsPanel: $("pendingQuestionsPanel"), pendingQuestionsList: $("pendingQuestionsList"),

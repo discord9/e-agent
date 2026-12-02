@@ -130,7 +130,12 @@
       <span class="tasks-toggle-chevron"></span>
     </div>
     <div id="composerTasks" class="composer-tasks" hidden></div>
-    <div id="goalBar" class="goal-bar" hidden></div>
+    <!-- GoalBar：单行只读投影，点击 / Enter / Space 切换下方展开面板（面板
+         内容 = 同一份 goal 快照全文：objective、progress、blocked_reason、
+         全部 success_criteria、全部 evidence、底行 id·rev·status）。
+         bar 本身永远是一行（宽度/位置/文案不变），面板是它的下一个兄弟节点。 -->
+    <div id="goalBar" class="goal-bar" role="button" tabindex="0" aria-expanded="false" hidden></div>
+    <div id="goalPanel" class="goal-panel" hidden></div>
     <div id="queueBar" class="queue-bar" hidden></div>
     <!-- 斜杠命令补全菜单：输入框上方浮出（absolute 定位在 composer 内），
          输入 / 且是命令起始时弹出，↑↓ 选择、Enter/Tab 填入、Esc 关闭 -->

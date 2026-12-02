@@ -289,7 +289,7 @@ const elsById={};
 for(const id of ["topActions","backParentBtn","connState","banner","bannerText","bannerClose","tokenInput","tokenToggle","chatView","chatEmpty",
   "chatBusy","chatSessionId","chatRefs","chatStatus",
   "usageInfo","messages","promptInput","sendBtn","cancelBtn","compactBtn",
-  "queueBar","goalBar","waitingInputPanel","waitingInputQuestions","waitingInputStatus","waitingInputError",
+  "queueBar","goalBar","goalPanel","waitingInputPanel","waitingInputQuestions","waitingInputStatus","waitingInputError",
   "pendingQuestionsPanel","pendingQuestionsList","promptLabel","slashMenu","jumpBottomBtn","composerMeta","sidebarBtn","sidebarOverlay","sidebar",
   "sidebarCloseBtn","sidebarFilter","sidebarFilterHint","sidebarTree","tasksToggleBar","composerTasks","forkMenu",
   "workspaceSelect","workspaceAddBtn","workspaceRemoveBtn","workspaceEditor",
@@ -12125,6 +12125,99 @@ async function main(){
     state.tasks.composerOpen = false; state.tasks.finishedCollapsed = true;
     lastTasksSig = fcSave.sig; lastTasksRenderedSig = fcSave.renderedSig;
     state.workspaces = fcSave.ws; state.workspace = fcSave.workspace; state.token = fcSave.token;
+
+    /* ---- GoalBar 展开面板：点击 / Enter / Space 切换；重绘（SSE、GET /goal）
+       只换内容不关面板；goal 清空 / 换会话收起。bar 的单行文案不因展开而变，
+       面板里是同一份快照的全文：objective → progress → blocked_reason →
+       全部 criteria → 全部 evidence → 底行 id·rev·status。 ---- */
+    const goalFull = {
+      id: "g-harness", revision: 7, objective: "让网页端看到 goal 全量内容",
+      success_criteria: ["点开能看见 progress", "点开能看见 evidence", "再点收起", "第三条也要显示"],
+      status: "blocked", progress: "第 3 步：画展开面板\n第二行进度也要保留",
+      evidence: ["gjs harness 通过", "e2e 通过"], blocked_reason: "等 goal_sse 抖动修复",
+    };
+    const goalBarEl = elsById["goalBar"], goalPanelEl = elsById["goalPanel"];
+    const goalClick = () => goalBarEl._listeners["click"][0]({});
+    const goalKey = (key) => { for (const fn of goalBarEl._listeners["keydown"] || [])
+      fn({ key, preventDefault(){} }); };
+    renderGoalBar(goalFull);
+    const goalLine = "🎯 [blocked] 让网页端看到 goal 全量内容"
+      + " · 点开能看见 progress；点开能看见 evidence (rev 7)";
+    chk("goal bar keeps its single line (width/position/text) when renderable",
+        goalBarEl.hidden === false && goalBarEl.textContent === goalLine, goalBarEl.textContent);
+    chk("goal panel starts collapsed", goalPanelEl.hidden === true
+        && goalBarEl.getAttribute("aria-expanded") === "false",
+        "panel.hidden=" + goalPanelEl.hidden + " aria=" + goalBarEl.getAttribute("aria-expanded"));
+    goalClick();
+    chk("click expands the goal panel without touching the bar line",
+        goalPanelEl.hidden === false && goalBarEl.getAttribute("aria-expanded") === "true"
+        && goalBarEl.textContent === goalLine,
+        "hidden=" + goalPanelEl.hidden + " bar=" + goalBarEl.textContent);
+    let goalPanelText = goalPanelEl.textContent;
+    chk("expanded panel shows progress full text",
+        goalPanelText.includes("第 3 步：画展开面板\n第二行进度也要保留"), goalPanelText);
+    chk("expanded panel shows blocked_reason in the status-red row",
+        goalPanelText.includes("等 goal_sse 抖动修复")
+        && goalPanelEl.querySelector(".goal-panel-blocked") !== null, goalPanelText);
+    chk("expanded panel shows every success criterion",
+        goalPanelText.includes("第三条也要显示") && goalPanelText.includes("再点收起"), goalPanelText);
+    chk("expanded panel shows every evidence entry",
+        goalPanelText.includes("gjs harness 通过") && goalPanelText.includes("e2e 通过"), goalPanelText);
+    chk("expanded panel footer is id · rev · status",
+        goalPanelEl.querySelector(".goal-panel-foot").textContent === "g-harness · rev 7 · blocked",
+        goalPanelEl.querySelector(".goal-panel-foot").textContent);
+    // SSE GoalUpdated：展开中的面板内容跟着换，面板不关；bar 单行同步刷新
+    //（真实会话此时 initSource 已是 history/snapshot；初始渲染前的 live 事件
+    //  本来就会被丢弃，这里显式置成「渲染已完成」再喂事件，测完还原）。
+    const goalInitSource = state.initSource;
+    state.initSource = "history";
+    handleSSEBlock("event: GoalUpdated\ndata: " + JSON.stringify({ goal: Object.assign({}, goalFull,
+      { revision: 8, status: "active", progress: "第 4 步：SSE 推来的新进度",
+        blocked_reason: null }) }) + "\n\n",
+      state.sessionId, state.workspace.id, sessionOpenEpoch);
+    state.initSource = goalInitSource;
+    goalPanelText = goalPanelEl.textContent;
+    chk("SSE GoalUpdated updates the open panel and keeps it open",
+        goalPanelEl.hidden === false
+        && goalPanelText.includes("第 4 步：SSE 推来的新进度")
+        && !goalPanelText.includes("第 3 步：画展开面板")
+        && goalPanelText.includes("g-harness · rev 8 · active")
+        && !goalPanelText.includes("受阻"),      // blocked_reason 清空 → 这一行消失
+        goalPanelText);
+    chk("SSE GoalUpdated repaints the bar line too",
+        goalBarEl.textContent === "🎯 [active] 让网页端看到 goal 全量内容"
+          + " · 点开能看见 progress；点开能看见 evidence (rev 8)", goalBarEl.textContent);
+    goalClick();
+    chk("second click collapses the panel",
+        goalPanelEl.hidden === true && goalBarEl.getAttribute("aria-expanded") === "false",
+        "hidden=" + goalPanelEl.hidden);
+    goalKey("Enter");
+    const enterOpened = goalPanelEl.hidden === false;
+    goalKey(" ");
+    chk("Enter and Space toggle the panel like a click",
+        enterOpened && goalPanelEl.hidden === true, "enterOpened=" + enterOpened);
+    goalKey("Escape");
+    chk("other keys leave the panel alone", goalPanelEl.hidden === true, "");
+    goalClick();                                  // 展开
+    renderGoalBar(goalFull);                      // GET /goal 重绘
+    chk("repaint while open keeps the panel open with fresh content",
+        goalPanelEl.hidden === false && goalPanelEl.textContent.includes("第 3 步：画展开面板"),
+        goalPanelEl.textContent);
+    renderGoalBar(null);                          // 换会话 / goal 被清空
+    chk("renderGoalBar(null) collapses and clears bar + panel",
+        goalPanelEl.hidden === true && goalPanelEl.textContent === ""
+        && goalBarEl.hidden === true && goalBarEl.getAttribute("aria-expanded") === "false",
+        "panel.hidden=" + goalPanelEl.hidden + " text=" + JSON.stringify(goalPanelEl.textContent)
+        + " bar.hidden=" + goalBarEl.hidden);
+    renderGoalBar({ id: "g-min", revision: 1, objective: "只有目标", success_criteria: ["唯一标准"],
+      status: "active", progress: "", evidence: [], blocked_reason: null });
+    goalClick();
+    goalPanelText = goalPanelEl.textContent;
+    chk("empty progress / blocked_reason / evidence rows are omitted",
+        goalPanelText.includes("只有目标") && goalPanelText.includes("唯一标准")
+        && !goalPanelText.includes("进度") && !goalPanelText.includes("受阻")
+        && !goalPanelText.includes("证据"), goalPanelText);
+    renderGoalBar(null);                          // 收尾：把 bar/panel 归位
   } catch(e){ console.log("MAIN ERROR:", String(e), "STACK:", e && e.stack); fail++; }
 
   console.log(fail===0 ? "ALL PASS" : fail+" FAILURES");

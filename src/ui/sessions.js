@@ -3225,7 +3225,82 @@ async function compactSession() {
  * GET /api/sessions/{id}/goal（会话切换/恢复初始化、/goal 操作后刷新）。
  * 人类变更只有一条持久化路径：/goal 命令 → POST /goal → SessionHandle
  * 命令 → runner 持久化 → SSE；本函数从不本地臆造状态。
+ *
+ * bar 单行形态（宽度/位置/文案）不变；点击 bar 展开它的下一个兄弟节点
+ * #goalPanel，把同一份快照里「一行塞不下的」全部内容显示出来。展开状态
+ * 只存在于 DOM（panel.hidden + bar 的 aria-expanded）上，所以 SSE/GET 的
+ * 每次重绘只换内容、不关面板；换会话或 goal 被清空（renderGoalBar(null)）
+ * 才收起。所有文本都走 textContent：goal 内容是 agent 写的，不当 HTML。
  * ===================================================================*/
+function goalPanelRow(label, text) {
+  const row = document.createElement("div");
+  row.className = "goal-panel-row";
+  const head = document.createElement("div");
+  head.className = "goal-panel-label";
+  head.textContent = label;
+  const body = document.createElement("div");
+  body.textContent = text;
+  row.append(head, body);
+  return row;
+}
+
+/* 列表项（success_criteria / evidence）：label 一次，条目各占一行。 */
+function goalPanelList(label, items) {
+  const row = document.createElement("div");
+  row.className = "goal-panel-row";
+  const head = document.createElement("div");
+  head.className = "goal-panel-label";
+  head.textContent = label;
+  row.append(head);
+  for (const item of items) {
+    const line = document.createElement("div");
+    line.className = "goal-panel-item";
+    line.textContent = "· " + item;
+    row.append(line);
+  }
+  return row;
+}
+
+function setGoalPanelOpen(open) {
+  const bar = els.goalBar, panel = els.goalPanel;
+  if (!bar || !panel) return;
+  const next = !!open && !bar.hidden;
+  panel.hidden = !next;
+  bar.classList.toggle("open", next);
+  bar.setAttribute("aria-expanded", next ? "true" : "false");
+}
+
+function toggleGoalPanel() {
+  setGoalPanelOpen(!!(els.goalPanel && els.goalPanel.hidden));
+}
+
+function renderGoalPanel(goal) {
+  const panel = els.goalPanel;
+  if (!panel) return;
+  const text = (v) => (typeof v === "string" ? v.trim() : "");
+  const items = (a) => (Array.isArray(a) ? a.map((x) => text(x)).filter(Boolean) : []);
+  const rows = [];
+  const objective = text(goal.objective);
+  if (objective) rows.push(goalPanelRow("目标", objective));
+  const progress = text(goal.progress);
+  if (progress) rows.push(goalPanelRow("进度", progress));   // agent 最近一次 progress 全文
+  const blocked = text(goal.blocked_reason);
+  if (blocked) {
+    const row = goalPanelRow("受阻", blocked);
+    row.classList.add("goal-panel-blocked");   // 复用 --status-red，不新增颜色
+    rows.push(row);
+  }
+  const criteria = items(goal.success_criteria);
+  if (criteria.length) rows.push(goalPanelList("验收标准", criteria));
+  const evidence = items(goal.evidence);      // 完成时才有
+  if (evidence.length) rows.push(goalPanelList("证据", evidence));
+  const foot = document.createElement("div");
+  foot.className = "goal-panel-foot";
+  foot.textContent = (goal.id || "?") + " · rev " + (goal.revision == null ? "?" : goal.revision)
+    + " · " + (goal.status || "?");
+  panel.replaceChildren(...rows, foot);
+}
+
 function renderGoalBar(goal) {
   const bar = els.goalBar;
   if (!bar) return;
@@ -3233,6 +3308,8 @@ function renderGoalBar(goal) {
     bar.hidden = true;
     bar.textContent = "";
     bar.title = "";
+    setGoalPanelOpen(false);                  // goal 清空 / 换会话：面板必须收起
+    if (els.goalPanel) els.goalPanel.textContent = "";
     return;
   }
   const criteria = (Array.isArray(goal.success_criteria) && goal.success_criteria.length)
@@ -3241,6 +3318,18 @@ function renderGoalBar(goal) {
     + " (rev " + (goal.revision == null ? "?" : goal.revision) + ")";
   bar.title = "goal " + (goal.id || "");
   bar.hidden = false;
+  renderGoalPanel(goal);                      // 面板内容跟着重绘；开/关状态不在这里改
+}
+
+/* bar 的交互（点击 / Enter / Space 切换面板；keydown 只认这两个键，
+   Space 要 preventDefault，否则页面跟着滚动）。 */
+if (els.goalBar) {
+  els.goalBar.addEventListener("click", () => toggleGoalPanel());
+  els.goalBar.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter" && ev.key !== " " && ev.key !== "Spacebar") return;
+    ev.preventDefault();
+    toggleGoalPanel();
+  });
 }
 
 async function fetchGoal(id, wsId, epoch) {
