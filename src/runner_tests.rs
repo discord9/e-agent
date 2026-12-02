@@ -8761,7 +8761,7 @@ fn gated_bash_command(temp: &std::path::Path) -> String {
 
 #[cfg(unix)]
 async fn wait_for_path(path: &std::path::Path) {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
         while !path.exists() {
             tokio::task::yield_now().await;
         }
@@ -10879,13 +10879,19 @@ async fn wait_for_notify(notify: &Notify, label: &str) {
 }
 
 async fn wait_for_log_event(handle: &SessionHandle, expected: impl Fn(&AgentEvent) -> bool) {
-    for _ in 0..400 {
-        if handle.snapshot().iter().any(&expected) {
-            return;
+    // The bound is a guard against hanging the suite, not the expected wait:
+    // a loaded machine can take far longer than the old fixed 2 s window to
+    // produce the event.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if handle.snapshot().iter().any(&expected) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    panic!("goal event not found in time");
+    })
+    .await
+    .expect("expected session event did not arrive within 30s");
 }
 
 #[test]
@@ -18268,14 +18274,20 @@ async fn calls_reached(calls: &Mutex<Vec<Vec<Message>>>, expected: usize) {
     }
 }
 
-/// `calls_reached` as a proof obligation: fails after 5s instead of hanging
-/// the suite.
+/// `calls_reached` as a proof obligation: fails after a generous upper bound
+/// (never the expected wait) instead of hanging the suite.
 async fn wait_for_calls(calls: &Mutex<Vec<Vec<Message>>>, expected: usize) {
     tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(30),
         calls_reached(calls, expected),
     )
     .await
+    .inspect_err(|_| {
+        eprintln!(
+            "provider calls seen: {} (wanted {expected})",
+            calls.lock().unwrap().len()
+        );
+    })
     .expect("timed out waiting for provider calls");
 }
 

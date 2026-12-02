@@ -2603,24 +2603,30 @@ async fn unsandboxed_background_shell_dies_with_parent() {
         marker_fd: None,
     };
 
-    let marker_ready = tokio::time::timeout(Duration::from_secs(5), async {
+    // The event is "the pid is published", not "the file exists": the shell's
+    // `echo $$ > marker` creates the file before it writes into it, so a reader
+    // that stops at existence can parse an empty file. Poll the CONTENT until
+    // it is a pid, bounded by a generous upper bound instead of a 5 s
+    // expectation that a loaded machine can miss.
+    let marker_pid: i32 = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if marker.is_file() {
-                break;
+            if let Some(pid) = std::fs::read_to_string(&marker)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+                .filter(|pid| *pid > 0)
+            {
+                break pid;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await;
-    assert!(
-        marker_ready.is_ok(),
-        "helper did not publish the top-level process pid"
-    );
-    let marker_pid: i32 = std::fs::read_to_string(&marker)
-        .expect("top-level pid marker disappeared")
-        .trim()
-        .parse()
-        .expect("top-level pid marker was not numeric");
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "helper did not publish a parseable top-level pid within 30s (marker: {:?})",
+            std::fs::read_to_string(&marker)
+        )
+    });
     let marker_fd = rustix::process::pidfd_open(
         rustix::process::Pid::from_raw(marker_pid).expect("invalid marker pid"),
         rustix::process::PidfdFlags::empty(),
@@ -3421,9 +3427,18 @@ async fn foreground_zero_threshold_adopts_immediately_and_delivers_output_once()
     // at zero, timeout necessarily beats shell startup, so adoption must win.
     let temp = tempfile::tempdir().unwrap();
     let wrapper = temp.path().join("zero-threshold-shell");
+    // The shell parks on a gate file instead of sleeping for 0.1 s: the zero
+    // threshold can only lose the adoption race to a child that has already
+    // EXITED, and a loaded machine can delay the executor's first poll of the
+    // timeout past any fixed sleep. Parked, the child cannot exit until the
+    // test releases it — after the adoption receipt has been observed.
+    let gate = temp.path().join("zero-threshold-gate");
     let shell = write_shell_wrapper(
         &wrapper,
-        "printf fast; /bin/sleep 0.1; exec /bin/bash \"$@\"",
+        &format!(
+            "printf fast; i=0; while [ ! -f '{}' ] && [ $i -lt 3000 ]; do /bin/sleep 0.01; i=$((i+1)); done; exec /bin/bash \"$@\"",
+            gate.display()
+        ),
     );
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
     let background = BackgroundTasks::new(None, SandboxPolicy::fixed(None));
@@ -3450,11 +3465,14 @@ async fn foreground_zero_threshold_adopts_immediately_and_delivers_output_once()
     let receipt = adopted.content;
     assert!(receipt.contains("foreground threshold"));
     assert!(receipt.contains("started background task"));
+    // Release the parked shell: its completion is the next event, so wait for
+    // it (bounded) instead of assuming it arrives inside a short sleep.
+    std::fs::write(&gate, "").unwrap();
     let AgentEvent::BackgroundCompleted { output, .. } =
-        tokio::time::timeout(Duration::from_secs(5), events.recv())
+        tokio::time::timeout(Duration::from_secs(30), events.recv())
             .await
-            .unwrap()
-            .unwrap()
+            .expect("adopted task never published its completion")
+            .expect("completion channel closed")
     else {
         panic!("expected completion")
     };
@@ -3469,9 +3487,11 @@ async fn foreground_zero_threshold_adopts_immediately_and_delivers_output_once()
 
 #[cfg(unix)]
 async fn wait_for_path(path: &Path) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // Bounded by a generous upper bound, and sleeping instead of spinning so a
+    // loaded machine is not asked to schedule a busy waiter.
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !path.exists() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -3596,6 +3616,67 @@ fn background_bash(
     // Registry-origin work therefore uses the same test receiver.
     bash.background.set_event_sender(sender);
     (bash, receiver)
+}
+
+/// Upper bound for "a real background command reached this state". It bounds
+/// the wait; it is never the expected duration.
+const BACKGROUND_EVENT_BOUND: Duration = Duration::from_secs(30);
+
+/// Wait until task `id`'s spooled output contains `needle`. The task's output
+/// growing is the event; a fixed sleep only guesses when it happened.
+async fn wait_for_background_output(background: &BackgroundTasks, id: u64, needle: &[u8]) {
+    tokio::time::timeout(BACKGROUND_EVENT_BOUND, async {
+        loop {
+            if let Some(bytes) = background.output(id)
+                && bytes.windows(needle.len()).any(|window| window == needle)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "background task {id} never spooled {:?} (spool: {:?})",
+            String::from_utf8_lossy(needle),
+            background
+                .output(id)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        )
+    });
+}
+
+/// Wait until no background task is registered any more: a cancelled task
+/// leaves the registry before its completion event is emitted, so this is the
+/// ordering-safe point to start the next task.
+async fn wait_for_no_running_background_task(background: &BackgroundTasks) {
+    tokio::time::timeout(BACKGROUND_EVENT_BOUND, async {
+        while !background.all_running_ids().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cancelled background task stayed registered");
+}
+
+/// Wait for the completion event OF task `id`, ignoring any completion that
+/// belongs to an earlier task.
+async fn wait_for_background_completion(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    id: u64,
+) {
+    tokio::time::timeout(BACKGROUND_EVENT_BOUND, async {
+        loop {
+            match events.recv().await {
+                Some(AgentEvent::BackgroundCompleted { id: done, .. }) if done == id => return,
+                Some(_) => continue,
+                None => panic!("completion channel closed before task {id} completed"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("background task {id} never published its completion"));
 }
 
 fn sandbox() -> Option<crate::config::Sandbox> {
@@ -3901,12 +3982,27 @@ async fn background_cmdline(background: &BackgroundTasks, id: u64) -> Vec<String
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let pid = pid.unwrap_or_else(|| panic!("task {id} never reported a process group"));
-    let raw = std::fs::read(format!("/proc/{pid}/cmdline"))
-        .unwrap_or_else(|error| panic!("cannot read /proc/{pid}/cmdline: {error}"));
-    raw.split(|byte| *byte == 0)
-        .filter(|part| !part.is_empty())
-        .map(|part| String::from_utf8_lossy(part).into_owned())
-        .collect()
+    // The registry records the process id when it spawns, BEFORE the child
+    // execs bwrap: in that window /proc/<pid>/cmdline is still the test
+    // binary's argv (and empty right after fork), so one read can observe the
+    // parent's command line. The event to wait for is the exec itself.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let args: Vec<String> = std::fs::read(format!("/proc/{pid}/cmdline"))
+            .unwrap_or_default()
+            .split(|byte| *byte == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect();
+        if args.first().is_some_and(|arg| arg.ends_with("bwrap")) {
+            return args;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "task {id} never exec'd bwrap within 30s (pid {pid} argv: {args:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]
@@ -7186,29 +7282,41 @@ async fn subagent_poll_guard_completion_resets_and_output_growth_does_not() {
     let output = tool.execute(json!({})).await.unwrap().content;
     assert!(output.starts_with("1 background task(s) running:"));
 
-    // Let the task's spool grow (echo two lands ~0.2s after start): the ID
+    // Wait for the task's spool to GROW (that is the event; a fixed sleep can
+    // return before `echo two` has been captured on a loaded machine): the ID
     // set is unchanged, so output growth must NOT reset — the 2nd poll is
     // still the POLL_ERROR.
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert!(
-        background
-            .output(1)
-            .is_some_and(|bytes| bytes.windows(3).any(|window| window == b"two")),
-        "background task output must grow for the non-reset proof"
-    );
+    wait_for_background_output(&background, 1, b"two").await;
     let warning = tool.execute(json!({})).await.unwrap_err();
     assert!(warning.starts_with("1 background task(s) running:"));
     assert!(warning.contains("#1: "));
     assert!(warning.contains(crate::agent::POLL_GUARD_ERROR));
 
     // A task COMPLETING changes the ID set → reset (normal poll again).
-    // A fresh SHORT task gives a fresh snapshot {2}; after it completes the
-    // observed set is empty — different from {2}, so the next poll resets.
+    // A fresh task gives a fresh snapshot; after it completes the observed
+    // set is empty — different from {2}, so the next poll resets.
     background.cancel_with_source(1, crate::agent::CancellationSource::System);
-    let _ = tokio::time::timeout(Duration::from_millis(100), receiver.recv()).await;
-    bash.execute(json!({"command": "sleep 0.1", "background": true}))
-        .await
-        .unwrap();
+    // The cancelled task leaves the registry BEFORE its completion event is
+    // emitted, so waiting for the registry is the ordering-safe drain: no
+    // completion of task 1 can be mistaken for task 2's below.
+    wait_for_no_running_background_task(&background).await;
+    // A parked command keeps task 2 running until this test releases it, so
+    // the snapshot poll cannot race a fast exit.
+    let gate = temp.path().join("gate");
+    bash.execute(json!({
+        "command": format!(
+            "while [ ! -f '{}' ]; do /bin/sleep 0.01; done",
+            gate.display()
+        ),
+        "background": true
+    }))
+    .await
+    .unwrap();
+    let gated_id = background
+        .running()
+        .last()
+        .map(|task| task.id)
+        .expect("gated task registered");
     assert!(
         tool.execute(json!({}))
             .await
@@ -7216,7 +7324,9 @@ async fn subagent_poll_guard_completion_resets_and_output_growth_does_not() {
             .content
             .starts_with("1 background task(s) running:")
     );
-    let _ = tokio::time::timeout(Duration::from_secs(2), receiver.recv()).await;
+    // Release it and wait for ITS completion, not for any completion.
+    std::fs::write(&gate, "").unwrap();
+    wait_for_background_completion(&mut receiver, gated_id).await;
     assert_eq!(
         tool.execute(json!({})).await.unwrap().content,
         "No background tasks running."
