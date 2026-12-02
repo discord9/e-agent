@@ -115,10 +115,15 @@ async def run_sidebar_tree(c):
     await c.page.wait_for_function("() => state.sessionId === 'sub-a1-cccc'")
     c.check("A Idle 存活 subagent 点击直接打开（不 POST resume）",
             c.records["create"] == [], str(c.records["create"]))
-    # inactive 历史行点击：先 POST resume 再打开（重绘后历史组默认收起，重新展开）。
-    await a_node.locator(".tree-hist-row button.tree-toggle").click()
-    await c.page.wait_for_timeout(200)
-    await a_node.locator(".tree-row-child.tree-hist", has_text="任务A-2").locator(".tree-id").click()
+    # inactive 历史行点击：先 POST resume 再打开。历史组的展开态记在
+    # state.sidebar.expanded 里（重绘后仍保持展开），所以这里不能盲目 toggle：
+    # 那恰恰会把它收起来，子行变 hidden → click 永远等不到 visible。
+    hist_toggle = a_node.locator(".tree-hist-row button.tree-toggle")
+    if "open" not in (await hist_toggle.get_attribute("class") or ""):
+        await hist_toggle.click()
+    hist_a2 = a_node.locator(".tree-row-child.tree-hist", has_text="任务A-2").locator(".tree-id")
+    await hist_a2.wait_for(state="visible")
+    await hist_a2.click()
     await c.page.wait_for_function("() => state.sessionId === 'sub-a2-dddd'")
     c.check("A inactive subagent 点击先 POST resume 再打开",
             c.records["create"] == ['{"id":"sub-a2-dddd"}'], str(c.records["create"]))
@@ -331,6 +336,30 @@ async def run_sidebar_persist(c):
     c.check("刷新后：保持关闭", await c.ev("!state.sidebar.open"), "")
 
 
+async def reveal_row_actions(row):
+    """展开行内默认收起的操作按钮（pin / archive）后再点它。
+
+    style.css「侧边栏操作按钮」一节：.tree-row .pin-btn/.archive-btn 默认
+    width:0 + opacity:0，只有行 :hover / :focus-within 才展开（不用
+    display:none，以保留键盘 Tab 可达）。Playwright 的 actionability 是「先
+    判 visible、再移动鼠标」，所以直接 click 收起态按钮只会一路报
+    「element is not visible」直到超时——必须先 hover 行让按钮展开。
+    """
+    await row.hover()
+
+
+async def ensure_group_open(toggle, row):
+    """确保折叠分组（归档 / 历史子会话）已展开，并等组内目标行可见。
+
+    分组展开态持久在 state.sidebar.expanded（内存态）里，重绘后仍保持
+    展开——所以盲目 toggle 只会把它收起来，组内行变 hidden，后续
+    click/hover 就只能一路等 visible 直到超时。
+    """
+    if "open" not in (await toggle.get_attribute("class") or ""):
+        await toggle.click()
+    await row.wait_for(state="visible")
+
+
 async def run_sidebar_actions(c):
     """列表页移除后的功能迁移：所有会话操作都从侧边栏完成。"""
     pinned = {"main-pinned": True, "main-normal": False, "main-legacy": False}
@@ -412,14 +441,16 @@ async def run_sidebar_actions(c):
 
     # archive：归档组可展开并恢复；普通会话可归档。
     archive_header = c.page.locator("#sidebarTree .tree-archive-row .tree-toggle").first
-    await archive_header.click()
     archived_row = c.page.locator("#sidebarTree .tree-row.archived", has_text="归档会话").first
+    await ensure_group_open(archive_header, archived_row)
     c.check("sidebar actions：归档分组内行可见", await archived_row.count() == 1, "")
+    await reveal_row_actions(archived_row)      # 行内按钮收起态：先 hover 展开
     await archived_row.locator(".archive-btn").click()
     await c.page.wait_for_timeout(300)
     c.check("sidebar actions：archive PUT false",
             c.records["archive"][-1][1] == '{"archived":false}', str(c.records["archive"]))
     normal_row = c.page.locator("#sidebarTree .tree-row", has_text="普通会话").first
+    await reveal_row_actions(normal_row)
     await normal_row.locator(".archive-btn").click()
     await c.page.wait_for_timeout(300)
     c.check("sidebar actions：archive PUT true",
@@ -427,12 +458,17 @@ async def run_sidebar_actions(c):
 
     # 旧 server 降级提示不崩。
     c.pin_status = 404
-    await c.page.locator("#sidebarTree .tree-row", has_text="归档会话").first.locator(".pin-btn").click()
+    archived_pin_row = c.page.locator("#sidebarTree .tree-row", has_text="归档会话").first
+    await reveal_row_actions(archived_pin_row)
+    await archived_pin_row.locator(".pin-btn").click()
     await c.page.wait_for_timeout(300)
     c.check("sidebar actions：旧 server pin 404 提示", "服务器不支持置顶" in await c.ev("els.banner.textContent"), "")
     c.archive_status = 404
-    await c.page.locator("#sidebarTree .tree-archive-row .tree-toggle").first.click()
-    await c.page.locator("#sidebarTree .tree-row.archived", has_text="普通会话").first.locator(".archive-btn").click()
+    archived_normal = c.page.locator("#sidebarTree .tree-row.archived", has_text="普通会话").first
+    await ensure_group_open(c.page.locator("#sidebarTree .tree-archive-row .tree-toggle").first,
+                            archived_normal)
+    await reveal_row_actions(archived_normal)
+    await archived_normal.locator(".archive-btn").click()
     await c.page.wait_for_timeout(300)
     c.check("sidebar actions：旧 server archive 404 提示", "服务器不支持归档" in await c.ev("els.banner.textContent"), "")
 

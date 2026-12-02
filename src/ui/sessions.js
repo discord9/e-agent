@@ -2965,10 +2965,12 @@ async function sendPrompt() {
     // 查看：GET 只读拉取并显示（不 POST /prompt、不本地猜状态）；带
     // stale guard —— 期间切换会话/workspace 则丢弃结果，banner 不报旧状态
     const sid = state.sessionId, wid = state.workspace.id, ep = sessionOpenEpoch;
-    fetchGoal(sid, wid, ep).then((rendered) => {
+    fetchGoal(sid, wid, ep).then(() => {
       if (state.sessionId !== sid || state.workspace.id !== wid || sessionOpenEpoch !== ep) return;
       const bar = els.goalBar;
-      if (rendered && bar && !bar.hidden) setBanner("当前 goal：" + bar.textContent);
+      // rendered=false 可能是「GET 期间来了更新的 GoalUpdated」——此时 bar
+      // 已是事件后的真实状态，banner 必须照它说，不能退回「无 goal」。
+      if (bar && !bar.hidden) setBanner("当前 goal：" + bar.textContent);
       else setBanner("当前无 goal（创建：/goal set <目标>）");
     });
     return;
@@ -3121,6 +3123,15 @@ function renderGoalBar(goal) {
   bar.hidden = false;
 }
 
+/* goal 事件序号：每应用一条 SSE GoalUpdated（含 resync 重放与 snapshot 里的
+   goal_updated）就递增。GET /goal 是「请求发出那一刻」的只读快照，而
+   GoalUpdated 是 runner 持久化之后的唯一扇出——若某次 GET 在途期间出现了
+   goal 事件，那次响应必然比事件旧（典型症状：GET 回 {"goal": null} 把 SSE
+   刚设好的 goal 覆盖成「无 goal」，GoalBar 凭空消失）。fetchGoal 在请求前后
+   比对序号，重叠的响应直接丢弃。 */
+let goalEventSeq = 0;
+function noteGoalEvent() { goalEventSeq++; }
+
 async function fetchGoal(id, wsId, epoch) {
   // Stale guard: capture the (session, workspace, epoch) triple and verify
   // it AFTER every await — a delayed response from an old session must
@@ -3129,13 +3140,16 @@ async function fetchGoal(id, wsId, epoch) {
   if (!sid) return false;
   const wid = (wsId !== undefined) ? wsId : state.workspace.id;
   const ep = (epoch !== undefined) ? epoch : sessionOpenEpoch;
+  const seq = goalEventSeq;
   try {
     const res = await api("/api/sessions/" + encodeURIComponent(sid) + "/goal");
     if (!res.ok) return false;
+    if (seq !== goalEventSeq) return false;   // 期间有更新的 goal 事件：本快照已陈旧
     if (state.sessionId !== sid || state.workspace.id !== wid || ep !== sessionOpenEpoch) {
       return false;   // 会话/workspace/代次已变：丢弃陈旧响应
     }
     const data = await res.json();
+    if (seq !== goalEventSeq) return false;
     if (state.sessionId !== sid || state.workspace.id !== wid || ep !== sessionOpenEpoch) {
       return false;
     }

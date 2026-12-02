@@ -1537,7 +1537,13 @@
 
   /* ---------- 输入区 ---------- */
   .composer {
-    flex: 0 0 auto;
+    /* 软键盘弹出后 --app-height 变小：composer 必须能收缩（0 1 auto），否则
+       「需要你的回答」面板 + 输入框 + 按钮的固定高度之和超过可视高度，发送
+       按钮被挤出 --app-height 之外（真实手机上就是被键盘盖住、点不到）。
+       收缩只由可滚动的问题列表吸收，输入框与按钮保持完整高度（见下方
+       .composer > #promptInput / .composer-foot 的 flex 0 0 auto）。 */
+    flex: 0 1 auto;
+    min-height: 0;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -1658,7 +1664,22 @@
     max-height: 30vh; /* fallback when --app-height is unavailable */
     max-height: min(30vh, calc(var(--app-height, 100dvh) * 0.3));
     overflow-y: auto;
+    flex: 0 1 auto;    /* 键盘收缩只由这里吸收（见下） */
+    min-height: 0;
   }
+  /* 键盘收缩链：面板本身是 flex 列，标题/状态/错误行固定高度，只有可滚动
+     的问题列表随 --app-height 收缩（桌面高度充裕时不收缩，布局不变）。 */
+  #waitingInputPanel {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  #waitingInputPanel > .waiting-input-head,
+  #waitingInputPanel > .waiting-input-status,
+  #waitingInputPanel > .waiting-input-error { flex: 0 0 auto; }
+  /* composer 内的固定件：收缩永远不落在输入框和发送/取消按钮上 */
+  .composer > #promptInput,
+  .composer > .composer-foot { flex: 0 0 auto; }
   .waiting-input-question { font-size: 14px; line-height: 1.5; white-space: pre-wrap; }
   #waitingInputPanel:not([hidden]) ~ #promptInput {
     max-height: min(160px, calc(var(--app-height, 100dvh) * 0.12));

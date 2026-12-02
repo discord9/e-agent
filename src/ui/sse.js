@@ -556,7 +556,7 @@ function handleSSEBlock(block, id, wsId, epoch) {
           snapshotGoal = ev.data.goal;   // null = cleared
         }
       }
-      if (snapshotGoal !== undefined) renderGoalBar(snapshotGoal);
+      if (snapshotGoal !== undefined) { noteGoalEvent(); renderGoalBar(snapshotGoal); }
     }
     return;
   }
@@ -728,9 +728,11 @@ function applyLiveEvent(name, payload) {
       break;
     case "GoalUpdated": {
       // goal 快照/墓碑：刷新 GoalBar + 一行 notice（与历史 goal_updated
-      // 渲染一致；不当作普通用户消息）。
+      // 渲染一致；不当作普通用户消息）。noteGoalEvent 让在途的 GET /goal
+      // 响应作废（它比这条已提交的事件旧）。
       const p = (payload && typeof payload === "object") ? payload : {};
       const goal = p.goal || null;
+      noteGoalEvent();
       renderGoalBar(goal);
       appendNotice(goal
         ? "goal [" + (goal.status || "?") + "] " + (goal.objective || "")
