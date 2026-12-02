@@ -27,9 +27,10 @@ does not yet follow semantic versioning strictly.
   dot and the line can never disagree — because one REST read has no checks and
   no review decision, so `ready`/`approved` cannot exist here. A layer whose
   `state`, `draft` or `merged_at` cannot be read (a token GitHub does not use, a
-  missing boolean, a merge time that is neither `null` nor a timestamp, an open
-  layer carrying one) makes the whole stack `unknown` instead of claiming a
-  merge or a close nobody saw. A
+  missing boolean, a merge time that is neither `null` nor an RFC 3339
+  timestamp — any other non-blank string is not a merge time, an open layer
+  carrying one) makes the whole stack `unknown` instead of claiming a merge or a
+  close nobody saw. A
   layer closed without being merged is the one blocker this document can show,
   with its own word `层已关闭`. `GET /refs/status` carries a stack's `layers`
   (`[{number, state, draft, title, head_ref}]`, bottom → top — both extra

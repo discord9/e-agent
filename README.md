@@ -527,9 +527,9 @@ else `open`. That layer is also the one the detail row names (`底层 #10803
 草稿`), so the dot and the line are one answer and cannot disagree: a stack
 whose next layer is a draft is `draft` even when the layers below it already
 merged. An unreadable layer — a `state` that is not a pull request token, a
-missing `draft`, a `merged_at` that is neither an explicit `null` nor a
-timestamp — makes the whole stack `unknown` rather than claiming a merge (or a
-close) nobody saw, and an open layer carrying a merge time is a document
+missing `draft`, a `merged_at` that is neither an explicit `null` nor an
+RFC 3339 timestamp — makes the whole stack `unknown` rather than claiming a
+merge (or a close) nobody saw, and an open layer carrying a merge time is a document
 contradicting itself, so it is `unknown` too. There is no `ready`/`approved`
 for a stack: one REST read has no checks and no review decision, and neither is
 invented. The one blocker a stack documents is its own word — `层已关闭`, a

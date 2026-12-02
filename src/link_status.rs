@@ -1085,8 +1085,9 @@ fn text(value: &Value, name: &str) -> Option<String> {
 /// cannot read: a missing or non-array `pull_requests`, an entry without a
 /// numeric `number`, one whose `state` is not a pull request token or whose
 /// `draft` is not a boolean, or one whose `merged_at` is neither an explicit
-/// `null` nor a timestamp — an unread layer makes the whole stack `unknown`,
-/// never `closed`-and-not-merged.
+/// `null` nor an RFC 3339 timestamp (a bare "not-a-date" is NOT a merge time) —
+/// an unread layer makes the whole stack `unknown`, never
+/// `closed`-and-not-merged and never `merged`.
 fn stack_layers(json: &Value) -> Option<Vec<StackLayer>> {
     let mut layers = Vec::new();
     for entry in json.get("pull_requests")?.as_array()? {
@@ -1103,13 +1104,16 @@ fn stack_layers(json: &Value) -> Option<Vec<StackLayer>> {
         // `merged_at` is the ONLY merge signal REST gives a layer — a merged PR
         // reports `state: "closed"` — so it is read as a THREE-valued answer,
         // never as `unwrap_or(false)`: an explicit `null` means "not merged"
-        // (which is what makes a closed layer a blocker), while a field that is
-        // missing, blank, or not a timestamp is NOT READ, and one unreadable
-        // layer makes the whole stack `unknown` rather than claiming a merge
-        // nobody saw — or a close nobody can confirm.
+        // (which is what makes a closed layer a blocker), a real RFC 3339
+        // timestamp means merged, and a field that is missing, blank, or NOT
+        // parseable as that timestamp is NOT READ — any non-blank string is not
+        // a merge time (the same `DateTime::parse_from_rfc3339` the watcher
+        // reads GitHub's `created_at` with). One unreadable layer makes the
+        // whole stack `unknown` rather than claiming a merge nobody saw — or a
+        // close nobody can confirm.
         let merged = match entry.get("merged_at") {
             Some(Value::Null) => false,
-            Some(Value::String(at)) if !at.trim().is_empty() => true,
+            Some(Value::String(at)) if DateTime::parse_from_rfc3339(at.trim()).is_ok() => true,
             _ => return None,
         };
         if open && merged {
@@ -3344,10 +3348,12 @@ mod tests {
     }
 
     /// `merged_at` is THREE-valued, and the third answer is "cannot tell": a
-    /// closed layer whose merge time is missing, blank, or not a string makes
-    /// the WHOLE stack `unknown`. Believing an unreadable field would report a
-    /// closed layer as "closed without merging" — a blocker nobody saw — and an
-    /// open layer that also carries a merge time is a document contradicting
+    /// closed layer whose merge time is missing, blank, not a string, or not an
+    /// RFC 3339 timestamp (`not-a-date`) makes the WHOLE stack `unknown` — ANY
+    /// non-blank string is not a merge time. Believing an unreadable field would
+    /// report a closed layer as "closed without merging" (a blocker nobody saw)
+    /// or, worse, call the whole stack `merged` on the strength of a typo, and
+    /// an open layer that also carries a merge time is a document contradicting
     /// itself, while a state token this does not know must never be classified
     /// from the merge time alone.
     #[test]
@@ -3369,6 +3375,12 @@ mod tests {
             layer(json!({"state": "closed", "merged_at": {"at": "x"}})),
             layer(json!({"state": "closed", "merged_at": ["x"]})),
             layer(json!({"state": "closed", "merged_at": false})),
+            // A string that is not a timestamp is not a merge time: `merged`
+            // for the whole stack on the strength of a typo is the failure this
+            // answer exists to prevent.
+            layer(json!({"state": "closed", "merged_at": "not-a-date"})),
+            layer(json!({"state": "closed", "merged_at": "2026-11-24"})),
+            layer(json!({"state": "closed", "merged_at": "2026-11-24T22:39:52"})),
             // A state GitHub does not use for a pull request, reachable only
             // if the merge time were trusted first.
             layer(json!({"state": "locked", "merged_at": "2026-11-24T22:39:52Z"})),
@@ -3393,6 +3405,11 @@ mod tests {
         ));
         assert_eq!(merged.state, MERGED);
         assert!(!merged.blocked);
+        // A timestamp with an offset (not just `Z`) is a timestamp too.
+        let offset = stack_status(&layer(
+            json!({"state": "closed", "merged_at": "2026-08-04T19:47:12+08:00"}),
+        ));
+        assert_eq!(offset.state, MERGED);
     }
 
     /// A document this cannot read is `unknown` — no dot, no layers, no claim.
