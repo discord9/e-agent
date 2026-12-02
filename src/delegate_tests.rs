@@ -6065,3 +6065,109 @@ async fn btw_fork_past_the_threshold_never_reminds_the_parent() {
         "the btw fork is still running after the threshold"
     );
 }
+
+/// End to end: `delegate(fork: true)` is a one-shot delegated task too, so a
+/// fork still running past the threshold reminds its parent exactly once — with
+/// no role in the text, because a fork runs without one.
+#[tokio::test(start_paused = true)]
+async fn fork_running_past_the_threshold_notifies_the_parent_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    seed_fork_parent(&root, "parent");
+    // A provider that accepts the connection and never answers: the fork is
+    // stuck in its first model call.
+    let head = chat_model(hanging_model().await, "stuck-model");
+    let mut delegate = forking_delegate(&root, &fork_record(&root, "parent"), head);
+    let (sender, mut completions) = tokio::sync::mpsc::unbounded_channel();
+    delegate.set_event_sender(sender);
+    let parent_handle = live_parent_endpoint();
+    delegate.set_session_handle("parent", parent_handle.clone());
+    let session_id = delegate
+        .execute(json!({
+            "task": "forked work",
+            "fork": true,
+            "label": "forked-slow",
+            "workspace": root.display().to_string()
+        }))
+        .await
+        .expect("the fork spawns")
+        .content;
+    assert!(
+        session_id.starts_with("sub-"),
+        "fork session id, got {session_id}"
+    );
+
+    let notices = notices_after(&mut completions, DELEGATE_STALL_THRESHOLD).await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(
+        notices[0],
+        format!(
+            "subagent forked-slow (session {session_id}, role none) has been running for 30 \
+             minutes without finishing; it may be stuck on a background task of its own. Check \
+             its transcript or cancel it from the task panel."
+        )
+    );
+    assert!(
+        notices_after(&mut completions, DELEGATE_STALL_THRESHOLD)
+            .await
+            .is_empty(),
+        "one reminder, never a cadence"
+    );
+}
+
+/// The reminder tracks the CHILD RUNNER's life, not the wrapper's cleanup: a
+/// child that answers inside the threshold never reminds its parent even when
+/// its cleanup (background teardown + the terminal task projection) is still
+/// running past the deadline. The gate below holds exactly that cleanup, after
+/// the disarm, while the clock crosses the threshold.
+#[tokio::test]
+async fn finished_child_with_slow_cleanup_never_reminds_the_parent() {
+    let temp = tempfile::tempdir().unwrap();
+    let base_url = successful_model("finished answer").await;
+    let mut tool = delegate_with_url(temp.path(), base_url);
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+    tool.set_event_sender(sender);
+    let started = tool
+        .execute(json!({
+            "task": "quick task",
+            "label": "quick-fixer",
+            "workspace": temp.path().to_str().unwrap()
+        }))
+        .await
+        .unwrap()
+        .content;
+    let session_id = started
+        .lines()
+        .nth(1)
+        .and_then(|line| line.strip_prefix("subagent session: "))
+        .expect("the delegate result names its subagent session")
+        .to_owned();
+    // Gate THIS child's cleanup. The child answers in real time (well inside
+    // the threshold); only its cleanup stays behind.
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *CLEANUP_GATE.lock().unwrap() = Some((
+        session_id,
+        CleanupGate {
+            reached: reached.clone(),
+            release: release.clone(),
+        },
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(10), reached.notified())
+        .await
+        .expect("the child's wrapper must reach its cleanup gate");
+    // The runner has exited and its reminder is disarmed; only cleanup runs.
+    tokio::time::pause();
+    assert!(
+        notices_after(&mut receiver, DELEGATE_STALL_THRESHOLD * 2)
+            .await
+            .is_empty(),
+        "cleanup crossing the deadline must not report a finished child as running"
+    );
+    // Release the cleanup and let the completion through (real time again).
+    release.notify_one();
+    tokio::time::resume();
+    let answer = await_completion(&mut receiver).await;
+    assert!(answer.contains("finished answer"), "{answer}");
+    *CLEANUP_GATE.lock().unwrap() = None;
+}

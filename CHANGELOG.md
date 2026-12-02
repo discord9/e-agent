@@ -43,12 +43,22 @@ does not yet follow semantic versioning strictly.
   background task of its own. Check its transcript or cancel it from the task
   panel.` — on the same parent event channel `BackgroundCompleted` already
   uses, so a busy parent sees it at its next model-call boundary and an idle
-  parent starts a turn from it. One notice only, never a cadence, and the
-  timer's "child is still running" half is a channel whose sender lives in the
-  child's wrapper future, so normal completion, a cancel, or parent teardown
-  drops it without sending anything. `/btw` forks are interactive and get no
-  reminder; production tokio keeps its default features (paused-clock tests are
-  the only user of the new `test-util` dev-dependency).
+  parent starts a turn from it. One notice only, never a cadence. Both spawn
+  paths arm it — a plain `delegate`/`resume` and `fork: true` (a fork is a
+  one-shot task too, and its notice says `role none` because it runs without a
+  role); `/btw` forks are interactive and get none, and production tokio keeps
+  its default features (paused-clock tests are the only user of the new
+  `test-util` dev-dependency). The disarm tracks the CHILD RUNNER, not the
+  wrapper's cleanup: it happens the moment `runner_result` returns, before the
+  wrapper joins the child's background tasks and writes the terminal task
+  projection. A cleanup that crosses the deadline therefore cannot report a
+  child that already answered as stuck — the old placement (guard held by the
+  whole wrapper future) could, and the cancel test could not see it because it
+  only advanced the clock after cleanup had finished. A `#[cfg(test)]` gate
+  parks exactly that cleanup so the negative test can advance past the
+  threshold while it runs; regression-proven (moving the disarm back after the
+  cleanup makes the test fail with "cleanup crossing the deadline must not
+  report a finished child as running").
 - **GitHub stacked pull requests are linkable, with their layers on the chip** —
   a new link kind `stack`. `link_ref` takes `owner/repo/stack/N` (or a
   `/stack/N` URL) and stores `https://github.com/owner/repo/stack/N`; its number

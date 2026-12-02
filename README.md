@@ -291,8 +291,14 @@ is a child parked on its own adopted background task — a command that never
 exits keeps the child from finishing and from reporting anything at all. The
 reminder fires exactly once (one notice is enough to send the parent looking,
 so unlike the bash stall warning it never repeats), and it is dropped without
-sending anything as soon as the child ends: normal completion, a cancel, or the
-parent going away. A `/btw` fork is an interactive conversation rather than a
+sending anything as soon as the child **stops running** — normal completion, a
+cancel, or the parent going away. "Still running" means the child's own runner
+is alive: the reminder is disarmed the moment that runner exits, before the
+wrapper's cleanup (joining the child's background tasks, writing the terminal
+task projection) begins, so a child that answered in time can never be reported
+as stuck just because its cleanup is slow. `fork: true` children are one-shot
+delegated tasks too and get the same reminder (with `role none`, since a fork
+runs without a role). A `/btw` fork is an interactive conversation rather than a
 one-shot task and never gets this reminder.
 
 Resuming continues a previous subagent session in place: `resume: "<session
