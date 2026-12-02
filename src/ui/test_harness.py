@@ -996,7 +996,7 @@ async function main(){
           const id = row.querySelector(".tree-id");
           return !!id && String(id.textContent).includes(needle);
         })[0] || null;
-      // 画出来的形状：每一格的「点 + 编号文本」，点用 ● 记（真浏览器里是 6px 圆）。
+      // 画出来的形状：每一格的「点 + 编号文本」，点用 ● 记（真浏览器里是 8px 圆）。
       const sbDrawn = (row) => {
         const line = row ? row.querySelector(".tree-refs") : null;
         if (!line) return null;
@@ -12345,8 +12345,8 @@ _refs_strip_css_ok = _refs_strip_css_ok and _refs_last_ok
 
 # 圆点语义（方案 A：形状说明 state，橙环说明 blocked）。gjs 没有样式引擎
 # （没有 getComputedStyle 的层叠计算），所以这里比对 style.css 的规则本身：
-#   · 6px，border-box，1px transparent 边框（同一颗直径，空心靠边框色）
-#   · draft/merged/closed/ready 实心；open/unknown 透明背景 + 1px 彩色边框
+#   · 8px，border-box，2px transparent 边框（同一颗直径，空心靠边框色）
+#   · draft/merged/closed/ready 实心；open/unknown 透明背景 + 2px 彩色边框
 #   · approved 实心蓝（填充只有两档：空心 = 还没结论，实心 = 有结论）
 #   · blocked 橙环用 outline（不参与布局，行高不动），offset 0
 #   · 旧的 1.5px inset 内描边写法必须消失
@@ -12357,9 +12357,9 @@ _refs_dot_blocked = _rule('.chat-ref-dot.blocked')
 _refs_dot_ok = (
     bool(_refs_dot_base) and bool(_refs_dot_open) and bool(_refs_dot_approved)
     and bool(_refs_dot_blocked)
-    and 'width: 6px' in _refs_dot_base and 'height: 6px' in _refs_dot_base
+    and 'width: 8px' in _refs_dot_base and 'height: 8px' in _refs_dot_base
     and 'box-sizing: border-box' in _refs_dot_base
-    and 'border: 1px solid transparent' in _refs_dot_base
+    and 'border: 2px solid transparent' in _refs_dot_base
     # 实心：草稿灰 / 已合并紫 / 已关闭暗红 / 可合绿
     and 'var(--base1)' in _rule('.chat-ref-dot.draft')
     and 'var(--violet)' in _rule('.chat-ref-dot.merged')
@@ -12378,7 +12378,7 @@ _refs_dot_ok = (
     and 'linear-gradient' not in _refs_dot_approved
     and 'linear-gradient' not in _refs_dot_base + _refs_dot_open
     # blocked：橙色 outline，紧贴点，不占布局
-    and 'outline: 1px solid #d97706' in _refs_dot_blocked
+    and 'outline: 2px solid #d97706' in _refs_dot_blocked
     and 'outline-offset: 0' in _refs_dot_blocked
     # 旧写法彻底消失：点的规则里没有 1.5px 内描边，也再没有 needs 状态
     and '1.5px' not in _refs_dot_base + _refs_dot_open + _refs_dot_approved
@@ -12386,11 +12386,11 @@ _refs_dot_ok = (
     and '.chat-ref-dot.needs' not in _usage_css)
 print(("PASS" if _refs_dot_ok else "FAIL")
       + " dot states: solid lifecycle + hollow open/unknown + orange blocked outline")
-# 侧栏的点加 1px 右外边距抵消 outline 的 1px 外扩，行高不变（行高由 .tree-refs
+# 侧栏的点加 2px 右外边距抵消 outline 的 2px 外扩，行高不变（行高由 .tree-refs
 # 的 line-height 决定，margine 不参与）。
 _refs_tree_dot = _rule('.tree-refs .tree-ref-dot')
 _refs_dot_ok = (_refs_dot_ok
-                and 'margin-right: 1px' in _refs_tree_dot
+                and 'margin-right: 2px' in _refs_tree_dot
                 and 'height' not in _refs_tree_dot
                 and 'line-height' not in _refs_tree_dot)
 print(("PASS" if _refs_dot_ok else "FAIL")
@@ -12431,7 +12431,7 @@ _refs_sidebar_ok = bool(
     # 换行：条目之间没有分隔字符，断行点只能由 flex wrap 提供。
     and 'flex-wrap: wrap' in _refs_sidebar
     and 'max-width: 100%' in _refs_sidebar
-    # 一条链接（点 + 数字）不被拆开；点仍是 chips 的同一颗 6px 点。
+    # 一条链接（点 + 数字）不被拆开；点仍是 chips 的同一颗 8px 点。
     and _refs_sidebar_item and 'inline-flex' in _refs_sidebar_item
     and _refs_sidebar_dot and 'inline-block' in _refs_sidebar_dot)
 print(("PASS" if _refs_sidebar_ok else "FAIL")

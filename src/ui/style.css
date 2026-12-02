@@ -498,7 +498,7 @@
     position: relative;
     display: inline-flex;
     align-items: center;
-    gap: 2px;
+    gap: 3px;
     padding: 1px 4px 1px 7px;
     border: 1px solid var(--base1);
     border-radius: 10px;
@@ -509,19 +509,19 @@
   .chat-ref-chip.pr { border-color: var(--green); }
   .chat-ref-chip.issue { border-color: var(--blue); }
   .chat-ref-chip.link { border-color: var(--yellow); }
-  /* 链接状态点：chip 上只允许一个 6px 的点，文字细节只进 tooltip / 展开行，
+  /* 链接状态点：chip 上只允许一个 8px 的点，文字细节只进 tooltip / 展开行，
      绝不挤占 `owner/repo#N` 和 `×` 的位置。
      点表达两根正交的轴：
        · 形状/颜色 = `state`（这是什么：草稿/进行中/可合/已批准/已合并/已关闭）
        · 橙色外环 = `blocked`（有什么挡着：冲突/失败检查/要求修改）
      所以草稿+冲突 = 灰实心点 + 橙环、可合+要求修改 = 绿实心点 + 橙环，两根
-     轴同时可见，谁也不吃掉谁。1px 边框画在 6px 之内（border-box），因此每个
+     轴同时可见，谁也不吃掉谁。2px 边框画在 8px 之内（border-box），因此每个
      状态都有一致的直径；外环用 outline（不占布局、不改行高）。 */
   .chat-ref-dot {
-    width: 6px;
-    height: 6px;
+    width: 8px;
+    height: 8px;
     box-sizing: border-box;
-    border: 1px solid transparent;
+    border: 2px solid transparent;
     border-radius: 50%;
     background: var(--base1);
     flex: none;
@@ -530,7 +530,7 @@
   .chat-ref-dot.draft { background: var(--base1); }        /* 草稿：灰实心 */
   .chat-ref-dot.merged { background: var(--violet); }      /* 已合并：紫实心 */
   .chat-ref-dot.closed { background: var(--status-red); }  /* 关了没合：暗红实心 */
-  /* 空心（1px 边框）= 还没有结论：open 蓝环、unknown 灰环。6px 下靠色相
+  /* 空心（2px 边框）= 还没有结论：open 蓝环、unknown 灰环。8px 下靠色相
      （蓝 vs 灰）区分，不靠环的粗细。 */
   .chat-ref-dot.open {
     background: transparent;
@@ -542,14 +542,14 @@
     border-color: var(--base0);
   }
   /* 已批准但还没绿：实心蓝（和 ready 的绿靠色相分开）。填充只保留两档——空心
-     （open/unknown：还没有结论）和实心（有结论）。6px 上「半满」说明不了自己，
+     （open/unknown：还没有结论）和实心（有结论）。8px 上「半满」说明不了自己，
      而 approved 本来就是一个短暂的过渡态。 */
   .chat-ref-dot.approved { background: var(--blue); }
-  /* 有东西挡着：橙色外环（1px，offset 0 紧贴 6px 的边）。outline 不参与布局，
+  /* 有东西挡着：橙色外环（2px，offset 0 紧贴 8px 的边）。outline 不参与布局，
      行高与 chip 间距一个像素都不动。终态（merged/closed）不画：合并完的链接
      不再需要谁去处理它，见 sessions.js 的 chatRefDotClass。 */
   .chat-ref-dot.blocked {
-    outline: 1px solid #d97706;
+    outline: 2px solid #d97706;
     outline-offset: 0;
   }
   /* 观测已经超过 5 分钟：颜色（结论）照旧，只把点调淡一点，说明它有年头了；
@@ -2254,7 +2254,7 @@
   .tree-row:hover .tree-activity,
   .tree-row.current .tree-activity,
   .tree-activity:hover { color: var(--base02); }
-  /* 会话行的 PR/issue 行：每个链接 = 6px 状态点 + 纯数字（`●47●23`），点紧贴
+  /* 会话行的 PR/issue 行：每个链接 = 8px 状态点 + 纯数字（`●47●23`），点紧贴
      数字，条目之间没有分隔字符。不设可见上限、不截断：一排装不下就自然换行。
      换行只能用 flex wrap——条目之间没有空格就没有断行点，`white-space: normal`
      单独给不出换行位置。 */
@@ -2277,9 +2277,9 @@
   .tree-refs .tree-ref-dot {
     display: inline-block;
     vertical-align: middle;
-    /* blocked 的 1px outline 会向右外扩 1px：用 1px 外边距抵消，于是「有环」
+    /* blocked 的 2px outline 会向右外扩 2px：用 2px 外边距抵消，于是「有环」
        和「没环」的编号起始位置完全一致。外边距不参与行高，行高不动。 */
-    margin-right: 1px;
+    margin-right: 2px;
   }
   .tree-row:hover .tree-refs,
   .tree-row.current .tree-refs { color: var(--base02); }

@@ -6,7 +6,7 @@
       1. 打开会话：`/refs` 里每条链接一个 chip；点类来自 `/refs/status`
          （ready 实心绿、open 空心蓝、draft 灰、open+blocked 空心蓝 + 橙 outline、
          merged 紫）。断言的是**计算样式**（背景色/边框色/outline），不是只看
-         class：`blocked` 为 true 时 outline 必须是 `1px solid #d97706`，而终态
+         class：`blocked` 为 true 时 outline 必须是 `2px solid #d97706`，而终态
          （merged）即使后端带 `blocked:true` 也不许画环（outline-style: none）。
       2. 心跳：服务端缓存把某条链接从 `ready` 改成 `open + blocked` 后，下一拍
          （`GET /refs/status?cache_only=1`）胶囊的点、tooltip、**开着的浮层状态行**
@@ -93,7 +93,7 @@ TRANSPARENT = "rgba(0, 0, 0, 0)"
 STYLE_JS = """el => {
   const s = getComputedStyle(el);
   return {bg: s.backgroundColor, bc: s.borderColor, os: s.outlineStyle,
-          oc: s.outlineColor, ow: s.outlineWidth};
+          oc: s.outlineColor, ow: s.outlineWidth, w: s.width, btw: s.borderTopWidth};
 }"""
 
 
@@ -262,15 +262,20 @@ async def run_refs_chips(c):
     c.check("draft：#3 灰实心 %s（不是 unknown 的空心灰环）" % GRAY_DRAFT,
             dC["cls"] == "chat-ref-dot draft" and dC["bg"] == GRAY_DRAFT, str(dC))
     dD = await dot(URL_D)
-    c.check("open + blocked：#4 空心蓝 + 橙色 outline（计算样式 %s / 1px solid）" % ORANGE,
+    c.check("open + blocked：#4 空心蓝 + 橙色 outline（计算样式 %s / 2px solid）" % ORANGE,
             dD["cls"] == "chat-ref-dot open blocked" and dD["bg"] == TRANSPARENT
             and dD["bc"] == BLUE and dD["os"] == "solid" and dD["oc"] == ORANGE
-            and dD["ow"] == "1px", str(dD))
+            and dD["ow"] == "2px", str(dD))
     dE = await dot(URL_E)
     c.check("merged：#5 紫实心 %s；终态即使后端带 blocked:true 也不画环"
             "（无 blocked 类、outline-style none）" % VIOLET,
             dE["cls"] == "chat-ref-dot merged" and dE["bg"] == VIOLET
             and "blocked" not in dE["cls"] and dE["os"] == "none", str(dE))
+    # 8px 圆 + 2px 边框：空心态（open/unknown）整条可见性都压在环上，1px 边框在
+    # DPR1 下会被抗锯齿摊薄到没有一个像素过 3:1，所以尺寸与环宽是硬性计算值。
+    c.check("状态点是 8px 圆 + 2px 边框（实心与空心同尺寸；计算样式 width / borderTopWidth）",
+            dA["w"] == "8px" and dA["btw"] == "2px"
+            and dB["w"] == "8px" and dB["btw"] == "2px", "%s / %s" % (dA, dB))
     plain_dots = await c.page.eval_on_selector_all(
         ".chat-ref-chip.link .chat-ref-dot", "els => els.length")
     c.check("普通链接（kind=link）没有状态点：从未观测不等于 unknown",

@@ -8,6 +8,27 @@ does not yet follow semantic versioning strictly.
 
 ### Changed
 
+- **The link dot is an 8px point with a 2px ring, not a 6px point with a
+  hairline** — the hollow `open`/`unknown` dot draws its whole state as a ring,
+  and at DPR1 a 1px border on a 6px circle is smeared by antialiasing: measured
+  on the real Chromium render, not one pixel on the `open` ring reached 3:1
+  against `base2`/`base3` (the darkest ring pixel was `#469ad2`, while the
+  nominal `#268bd2` has 3.00/3.41). The dot is now 8px with a 2px border (still
+  `border-box`, so every state keeps one diameter) and `blocked`'s orange
+  outline goes 1px → 2px with `outline-offset: 0` unchanged; the ring now paints
+  at full nominal colour, so `open` goes from 0 to 20/28 pixels ≥3:1 (DPR1,
+  `base2`/`base3`) and `open + blocked` from 0/8 to 20/28, while every solid
+  state's count only grows (merged 24 → 44, closed 24/32 → 52/52, approved
+  16/24 → 36/44). `unknown`'s ring is still capped by its own colour: `base0`
+  `#839496` is 2.58:1/2.93:1 against those backgrounds at any thickness, so that
+  state stays below 3:1 until someone decides to darken the ring colour. Layout
+  is compensated by two numbers so nothing else moves: the chip's `gap` goes
+  2px → 3px (8px dot + 2px ring still breathe) and the sidebar dot's
+  `margin-right` 1px → 2px, so the wider outline never pushes the number (an
+  outline never takes part in layout, and the number's start is identical with
+  and without the ring). Chip height, line heights, `stale`'s `opacity: .55`,
+  every colour, and the state/two-axis semantics are untouched.
+
 - **A link's dot has two axes: what it IS, and what stands in the way** — the
   `needs` state token is gone. `state` now only answers the lifecycle question
   (`open`, `draft`, `ready`, `approved`, `merged`, `closed`, `unknown`), and a
