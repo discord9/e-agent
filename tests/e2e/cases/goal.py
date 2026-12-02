@@ -177,6 +177,10 @@ async def run_goal_sse(c):
         "\"objective\":\"SSE 推送的 goal\",\"success_criteria\":[],\"status\":\"active\","
         "\"progress\":\"\",\"evidence\":[],\"blocked_reason\":null}}",
     ]) + "\n\n"
+    # GET /goal 必须回同一快照：GoalUpdated 是持久化之后的扇出，真实 server
+    # 在事件之后读取必然是「有 goal」。GET 回 null（= 没有 goal）会让「客户端
+    # 收件顺序冲突后重新 GET 校准」读到矛盾状态，那不是可复现的 server 行为。
+    c.goals["main-idle"] = snap("SSE 推送的 goal", sid="goal-sse")
     await c.start()
     await open_main(c)
     await c.page.wait_for_timeout(800)
@@ -275,6 +279,9 @@ async def run_goal_resync(c):
         "\"objective\":\"resync 后的 goal\",\"success_criteria\":[],\"status\":\"active\","
         "\"progress\":\"\",\"evidence\":[],\"blocked_reason\":null}}}]",
     ]) + "\n\n"
+    # 重放结束后的权威状态 = 「resync 后的 goal」（rev 2）；GET /goal 必须回同一
+    # 快照（见 run_goal_sse 的注释：事件之后服务端读到的一定是它）。
+    c.goals["main-idle"] = snap("resync 后的 goal", revision=2, sid="goal-r2")
     await c.start()
     await open_main(c)
     await c.page.wait_for_timeout(800)

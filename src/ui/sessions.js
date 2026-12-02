@@ -2965,11 +2965,16 @@ async function sendPrompt() {
     // 查看：GET 只读拉取并显示（不 POST /prompt、不本地猜状态）；带
     // stale guard —— 期间切换会话/workspace 则丢弃结果，banner 不报旧状态
     const sid = state.sessionId, wid = state.workspace.id, ep = sessionOpenEpoch;
-    fetchGoal(sid, wid, ep).then(() => {
+    fetchGoal(sid, wid, ep).then((result) => {
       if (state.sessionId !== sid || state.workspace.id !== wid || sessionOpenEpoch !== ep) return;
       const bar = els.goalBar;
-      // rendered=false 可能是「GET 期间来了更新的 GoalUpdated」——此时 bar
-      // 已是事件后的真实状态，banner 必须照它说，不能退回「无 goal」。
+      if (result === GOAL_FETCH_FAILED) {
+        // 查询失败 ≠ 无 goal：GoalBar 保持最后已知值，明确说没确认到。
+        setBanner("⚠ 未能确认当前状态（GET /goal 失败），上方是最好的已知值", true);
+        return;
+      }
+      // ok / superseded：bar 都是「已提交事件之后」的最新投影，banner 照它说
+      //（被更新事件取代时说「无 goal」会把刚设好的目标说没）。
       if (bar && !bar.hidden) setBanner("当前 goal：" + bar.textContent);
       else setBanner("当前无 goal（创建：/goal set <目标>）");
     });
@@ -3124,40 +3129,52 @@ function renderGoalBar(goal) {
 }
 
 /* goal 事件序号：每应用一条 SSE GoalUpdated（含 resync 重放与 snapshot 里的
-   goal_updated）就递增。GET /goal 是「请求发出那一刻」的只读快照，而
-   GoalUpdated 是 runner 持久化之后的唯一扇出——若某次 GET 在途期间出现了
-   goal 事件，那次响应必然比事件旧（典型症状：GET 回 {"goal": null} 把 SSE
-   刚设好的 goal 覆盖成「无 goal」，GoalBar 凭空消失）。fetchGoal 在请求前后
-   比对序号，重叠的响应直接丢弃。 */
+   goal_updated）就递增。它只是「客户端收件顺序」，不等于服务端提交顺序
+   （GET 可能已读到 rev 2，而客户端才收到 rev 1 的重放；反过来 GET 也可能
+   读到更旧的快照）——所以序号冲突时不猜谁新，而是重新 GET 一次校准（见
+   fetchGoal 的 calibrate），校准请求自身不再级联校准，不会自激。 */
 let goalEventSeq = 0;
 function noteGoalEvent() { goalEventSeq++; }
 
-async function fetchGoal(id, wsId, epoch) {
+/* fetchGoal 的三种结果——调用方必须区分「失败」与「被更新事件取代」：
+   - GOAL_FETCH_OK：取得服务端快照并已应用到 GoalBar
+   - GOAL_FETCH_SUPERSEDED：期间有更新的 goal 事件（或会话已切走），本快照
+     未应用；GoalBar 上是更新的投影
+   - GOAL_FETCH_FAILED：请求/解析失败，当前真实状态未知（GoalBar 保持原值） */
+const GOAL_FETCH_OK = "ok";
+const GOAL_FETCH_SUPERSEDED = "superseded";
+const GOAL_FETCH_FAILED = "failed";
+
+async function fetchGoal(id, wsId, epoch, calibrate = true) {
   // Stale guard: capture the (session, workspace, epoch) triple and verify
   // it AFTER every await — a delayed response from an old session must
   // never paint over the new session's GoalBar.
   const sid = (id !== undefined) ? id : state.sessionId;
-  if (!sid) return false;
+  if (!sid) return GOAL_FETCH_FAILED;
   const wid = (wsId !== undefined) ? wsId : state.workspace.id;
   const ep = (epoch !== undefined) ? epoch : sessionOpenEpoch;
+  const sameContext = () => state.sessionId === sid && state.workspace.id === wid
+    && ep === sessionOpenEpoch;
   const seq = goalEventSeq;
+  // 序号冲突：本快照与已应用的事件次序不可比（双向都可能旧）→ 同一三元组
+  // 重新 GET 校准一次；calibrate=false 的那次不再级联，保证收敛。
+  const resuperseded = () => {
+    if (calibrate) fetchGoal(sid, wid, ep, false);
+    return GOAL_FETCH_SUPERSEDED;
+  };
   try {
     const res = await api("/api/sessions/" + encodeURIComponent(sid) + "/goal");
-    if (!res.ok) return false;
-    if (seq !== goalEventSeq) return false;   // 期间有更新的 goal 事件：本快照已陈旧
-    if (state.sessionId !== sid || state.workspace.id !== wid || ep !== sessionOpenEpoch) {
-      return false;   // 会话/workspace/代次已变：丢弃陈旧响应
-    }
+    if (!res.ok) return GOAL_FETCH_FAILED;
+    if (!sameContext()) return GOAL_FETCH_SUPERSEDED;   // 会话/workspace/代次已变：丢弃陈旧响应
+    if (seq !== goalEventSeq) return resuperseded();
     const data = await res.json();
-    if (seq !== goalEventSeq) return false;
-    if (state.sessionId !== sid || state.workspace.id !== wid || ep !== sessionOpenEpoch) {
-      return false;
-    }
+    if (!sameContext()) return GOAL_FETCH_SUPERSEDED;
+    if (seq !== goalEventSeq) return resuperseded();
     renderGoalBar(data && data.goal);
-    return true;
+    return GOAL_FETCH_OK;
   } catch (e) {
-    // GoalBar 非关键路径：失败静默，SSE GoalUpdated 仍会刷新
-    return false;
+    // GoalBar 非关键路径：静默（是否提示由调用方决定），SSE GoalUpdated 仍会刷新
+    return GOAL_FETCH_FAILED;
   }
 }
 

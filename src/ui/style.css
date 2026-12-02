@@ -770,7 +770,12 @@
   .compact-head:hover { color: var(--blue); border-color: var(--blue); opacity: 1; }
 
   .messages {
-    flex: 1 1 auto;
+    /* flex-basis 0（而不是 auto）：消息区只拿「chat-head + composer 之后的
+       剩余高度」，绝不按自身内容体积参与收缩份额计算。auto 时 400 行历史会
+       把大半个收缩预算从 composer 身上抢走 → 「需要你的回答」问题区被压到
+       0 高、按钮被推出视口（chatView 会裁掉）。收缩顺序 = 消息区先让空
+       （压到 0 并内部滚动），只有剩余高度真的不够时才轮到 composer。 */
+    flex: 1 1 0;
     min-height: 0;   /* 同上：保证内容多时自身收缩并启用内部滚动 */
     overflow-y: auto;
     -webkit-overflow-scrolling: touch;   /* iOS Safari：启用惯性滚动（否则长内容拖不动） */
@@ -1665,7 +1670,11 @@
     max-height: min(30vh, calc(var(--app-height, 100dvh) * 0.3));
     overflow-y: auto;
     flex: 0 1 auto;    /* 键盘收缩只由这里吸收（见下） */
-    min-height: 0;
+    /* 可见下限：收缩到底也留 2 行正文（.waiting-input-question 14px × 1.5 =
+       21px/行），超出部分内部滚动。连「2 行问题 + 输入框 + 按钮」都放不下时
+       composer 才会溢出（此时没有任何排布能同时满足）。
+       注：内容本身不足 2 行时这条下限只是补白（多出不到 21px 的空白）。 */
+    min-height: 42px;
   }
   /* 键盘收缩链：面板本身是 flex 列，标题/状态/错误行固定高度，只有可滚动
      的问题列表随 --app-height 收缩（桌面高度充裕时不收缩，布局不变）。 */

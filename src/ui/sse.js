@@ -515,6 +515,14 @@ function handleSSEBlock(block, id, wsId, epoch) {
       const payload = ev.data !== undefined ? ev.data : ev;
       applyLiveEvent(name, payload);
     }
+    // 断线重连完成（bootstrap 重放之后）：校准一次 goal。断线期间可能错过
+    // GoalUpdated，而重放里较旧的事件也不等于服务端当前状态。校准请求本身
+    // 不再级联校准（calibrate=false），不会自激。
+    if (reconnectGoalTriple && reconnectGoalTriple.id === id
+        && reconnectGoalTriple.wsId === wsId && reconnectGoalTriple.epoch === epoch) {
+      reconnectGoalTriple = null;
+      fetchGoal(id, wsId, epoch, false);
+    }
     return;
   }
   if (eventName === "bootstrap-required") {
@@ -749,12 +757,16 @@ function applyLiveEvent(name, payload) {
    (id, wsId, epoch)——调度时与触发时都校验「仍是同一上下文」：期间任何
    打开会话/切换 workspace 都会取代代次，陈旧流的重连绝不执行（否则会把已过期
    的会话重新加载/重画到新激活的上下文上）。 */
+/* 待校准的重连三元组：重连后的 bootstrap 分支持到匹配的三元组时补一次
+   GET /goal（重连不走 fetchGoal，否则断线期间的 goal 变化会一直不可见）。 */
+let reconnectGoalTriple = null;
 function scheduleReconnect(id, wsId, epoch) {
   if (state.sse.stopped || !stillCurrent(id, wsId, epoch)) return;
   setConn("retrying", "↻ 连接断开，3 秒后重连…");
   state.sse.retryTimer = setTimeout(() => {
     if (state.sse.stopped || !stillCurrent(id, wsId, epoch)) return;
     state.initSource = null;             // 允许 snapshot 兜底
+    reconnectGoalTriple = { id, wsId, epoch };
     openWith(id, true, undefined, wsId, epoch);
   }, 3000);
 }
