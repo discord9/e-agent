@@ -1502,26 +1502,68 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
         Ok(Some(entry))
     }
 
-    /// Whether this session stores a `ForkedFrom` marker at ANY position — the
-    /// origin probe behind the subagent `.git` guard. One bounded indexed
-    /// query on `entry_kind`, never a transcript load, so it is independent of
-    /// where (or whether) the session compacted.
+    /// Whether this session's LOGICAL rows include a `ForkedFrom` marker at
+    /// ANY position — the origin probe behind the subagent `.git` guard.
+    ///
+    /// Only a `forked_from` row can make a session a fork, so the candidate
+    /// keys are the session's DISTINCT marker `seq`s (a session stores a
+    /// single-digit number of them), and EVERY candidate is judged — never just
+    /// the first, so a marker whose own `seq` was overwritten cannot hide
+    /// another one that survived. For each candidate seq, every physical
+    /// version is folded by the load path's own winner rule
+    /// ([`crate::session_store::dedup_raw_entries`]): this table allows several
+    /// physical rows per `seq` (retries), so a row that merely LOOKS like a
+    /// marker must not answer for its seq once a newer version superseded it.
+    ///
+    /// Never a transcript load, and independent of where (or whether) the
+    /// session compacted.
     pub async fn has_fork_marker(&self) -> Result<bool, String> {
         let conn = self.conn.lock().await;
         let mut rows = conn
             .query(
-                "SELECT 1 FROM session_entries \
-                 WHERE workspace_id = ?1 AND session_id = ?2 \
-                 AND entry_kind = 'forked_from' LIMIT 1",
+                "SELECT DISTINCT seq FROM session_entries \
+                 WHERE workspace_id = ?1 AND session_id = ?2 AND entry_kind = 'forked_from' \
+                 ORDER BY seq ASC",
                 (self.workspace_id.as_str(), self.session_id.as_str()),
             )
             .await
             .map_err(|e| format!("cannot query the fork marker: {e}"))?;
-        Ok(rows
+        let mut candidates = Vec::new();
+        while let Some(row) = rows
             .next()
             .await
             .map_err(|e| format!("cannot query the fork marker: {e}"))?
-            .is_some())
+        {
+            candidates.push(
+                row.get_value(0)
+                    .map_err(|e| format!("cannot query the fork marker: {e}"))?
+                    .as_integer()
+                    .copied()
+                    .ok_or_else(|| {
+                        "cannot query the fork marker: seq is not an integer".to_string()
+                    })?,
+            );
+        }
+        for seq in candidates {
+            let rows = conn
+                .query(
+                    "SELECT seq, event_time_us, payload FROM session_entries \
+                     WHERE workspace_id = ?1 AND session_id = ?2 AND seq = ?3",
+                    (self.workspace_id.as_str(), self.session_id.as_str(), seq),
+                )
+                .await
+                .map_err(|e| format!("cannot query the fork marker: {e}"))?;
+            let raw = rows_to_raw(rows).await?;
+            let winners =
+                dedup_raw_entries(&raw, &self.session_id, &self.workspace_id, "event_time_us")?;
+            if winners
+                .iter()
+                .any(|(_, entry)| matches!(entry, SessionEntry::ForkedFrom { .. }))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn last_compaction_seq(&self, before: Option<i64>) -> Result<Option<i64>, String> {

@@ -214,8 +214,11 @@ inherit the parent's role. The tests that pin this guard execute REAL sandboxed
 bash (the `delegate::tests::sandbox_*` cases plus
 `resume_of_a_finished_fork_refuses_a_write_to_git`), so the Linux acceptance
 environment must have a working `bwrap`: when it is missing those tests fail
-with installation guidance instead of passing on an assertion that never ran.
-Other platforms have no bubblewrap and skip them visibly, by name.
+with installation guidance instead of passing on an assertion that never ran,
+and the `rust` CI job installs bubblewrap and runs the same capability probe
+(`bwrap --unshare-all --ro-bind / / true`) before `cargo test`, so a broken
+sandbox fails that step instead. Other platforms have no bubblewrap and skip the
+tests visibly, by name.
 
 ### Code mode: `run_rust` (experimental)
 

@@ -191,6 +191,178 @@ async fn has_fork_marker_finds_the_marker_at_any_position() {
     assert!(zero_copy.has_fork_marker().await.unwrap());
 }
 
+/// The probe answers for the LOGICAL row, not for any physical version: this
+/// table keeps every retry of a seq, so an obsolete `forked_from` version must
+/// not make a session a fork once a newer version superseded it (that would add
+/// the subagent `.git` guard to an ordinary session).
+#[tokio::test]
+async fn has_fork_marker_ignores_a_superseded_marker_version() {
+    let (_dir, session, _sid) = fresh_session().await;
+    session
+        .append(&[Message::User {
+            content: "hi".into(),
+            images: vec![],
+        }
+        .into()])
+        .await
+        .unwrap();
+    let marker = serde_json::to_string(&SessionEntry::ForkedFrom {
+        source: "parent".into(),
+        at: None,
+        event_time: None,
+        seq: Some(1),
+    })
+    .unwrap();
+    let replacement = serde_json::to_string(&SessionEntry::from(Message::User {
+        content: "replacement".into(),
+        images: vec![],
+    }))
+    .unwrap();
+    // Two physical versions of ONE seq: the marker first, then the newer
+    // ordinary row that wins it.
+    {
+        let conn = session.conn.lock().await;
+        conn.execute(
+            "INSERT INTO session_entries (workspace_id,session_id,seq,event_time_us,entry_kind,payload,schema_version,is_error) VALUES (?1,?2,7,?3,'forked_from',?4,1,0),(?1,?2,7,?5,'message',?6,1,0)",
+            (
+                session.workspace_id.as_str(),
+                session.session_id.as_str(),
+                next_event_time_us(),
+                marker,
+                next_event_time_us(),
+                replacement,
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(
+        !session.has_fork_marker().await.unwrap(),
+        "a superseded marker version must not answer for its seq"
+    );
+    // The load path agrees: the logical row at that seq is the replacement.
+    assert!(
+        !session
+            .load()
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| matches!(entry, SessionEntry::ForkedFrom { .. })),
+        "the winner at that seq is an ordinary message"
+    );
+}
+
+/// Every marker `seq` is judged, not just the first: one marker `seq` being
+/// superseded by an ordinary row must not hide a marker that survived on
+/// another key, in EITHER key order — otherwise a fork could lose its `.git`
+/// guard because of an unrelated overwrite.
+#[tokio::test]
+async fn has_fork_marker_finds_a_live_marker_behind_a_superseded_one() {
+    // (a) The superseded marker is the HIGHER key, the survivor the lower one.
+    let (_dir, session, _sid) = fresh_session().await;
+    session
+        .append(&[Message::User {
+            content: "hi".into(),
+            images: vec![],
+        }
+        .into()])
+        .await
+        .unwrap();
+    let marker = |seq: i64| {
+        serde_json::to_string(&SessionEntry::ForkedFrom {
+            source: "parent".into(),
+            at: None,
+            event_time: None,
+            seq: Some(seq),
+        })
+        .unwrap()
+    };
+    let replacement = || {
+        serde_json::to_string(&SessionEntry::from(Message::User {
+            content: "replacement".into(),
+            images: vec![],
+        }))
+        .unwrap()
+    };
+    // seq 3: a marker that survives on its own. seq 7: a marker that a newer
+    // ordinary row supersedes. seq 3 is the LOWER key, so a probe that stops at
+    // the first candidate would answer "not a fork".
+    {
+        let conn = session.conn.lock().await;
+        conn.execute(
+            "INSERT INTO session_entries (workspace_id,session_id,seq,event_time_us,entry_kind,payload,schema_version,is_error) VALUES (?1,?2,3,?3,'forked_from',?4,1,0),(?1,?2,7,?5,'forked_from',?6,1,0),(?1,?2,7,?7,'message',?8,1,0)",
+            (
+                session.workspace_id.as_str(),
+                session.session_id.as_str(),
+                next_event_time_us(),
+                marker(1),
+                next_event_time_us(),
+                marker(2),
+                next_event_time_us(),
+                replacement(),
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(
+        session.has_fork_marker().await.unwrap(),
+        "the marker that survived at seq 3 must still make the session a fork"
+    );
+    // The load path agrees: exactly one logical `ForkedFrom` row remains.
+    assert_eq!(
+        session
+            .load()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|entry| matches!(entry, SessionEntry::ForkedFrom { .. }))
+            .count(),
+        1,
+        "seq 3 keeps its marker, seq 7 keeps only the replacement"
+    );
+    drop(session);
+
+    // (b) The mirror image: now the superseded marker is the LOWER key (seq 3)
+    //     and the survivor is seq 7. A probe that answers from the lowest
+    //     candidate alone would report "not a fork" here, so this case is what
+    //     pins "judge EVERY marker seq".
+    let (_dir, session, _sid) = fresh_session().await;
+    {
+        let conn = session.conn.lock().await;
+        conn.execute(
+            "INSERT INTO session_entries (workspace_id,session_id,seq,event_time_us,entry_kind,payload,schema_version,is_error) VALUES (?1,?2,3,?3,'forked_from',?4,1,0),(?1,?2,3,?5,'message',?6,1,0),(?1,?2,7,?7,'forked_from',?8,1,0)",
+            (
+                session.workspace_id.as_str(),
+                session.session_id.as_str(),
+                next_event_time_us(),
+                marker(1),
+                next_event_time_us(),
+                replacement(),
+                next_event_time_us(),
+                marker(2),
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(
+        session.has_fork_marker().await.unwrap(),
+        "the marker that survived at seq 7 must still make the session a fork"
+    );
+    assert_eq!(
+        session
+            .load()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|entry| matches!(entry, SessionEntry::ForkedFrom { .. }))
+            .count(),
+        1,
+        "seq 7 keeps its marker, seq 3 keeps only the replacement"
+    );
+}
+
 // ----------------------------------------------------------------------
 // connect / table creation
 // ----------------------------------------------------------------------
