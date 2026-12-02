@@ -3644,6 +3644,43 @@ async function main(){
           multiChoiceKeys().length === 0,
           "keys=" + JSON.stringify(Object.keys(state.waitingChoices)));
 
+      // 真实跨 workspace 导航（不是直接调 helper）：switchWorkspace 存视图后清空
+      // sessionId，最后 applyStatus("Idle") 重置界面——那条 UI 自己生成的 Idle 走
+      // 默认的 clearWaitingInput()，绝不能释放仍在等待的旧请求的点选答案。
+      const wsA = state.workspace;
+      state.workspaces.push({id: "ws-check-b", name: "检查用B", url: "http://b.example", token: ""});
+      state.workspaceLists["ws-check-b"] = [];
+      applyStatus(waitingMulti);
+      for (const fn of multiOption(0, 0)._listeners.click || []) fn();
+      fireInput(multiField(1), "还没答完");
+      chk("cross-ws 前置：点选与文本都在",
+          multiOption(0, 0).classList.contains("chosen")
+          && multiField(1).value === "还没答完"
+          && multiChoiceKeys().length === 1,
+          "chosen=" + multiOption(0, 0).classList.contains("chosen")
+            + " keys=" + JSON.stringify(Object.keys(state.waitingChoices)));
+      await switchWorkspace("ws-check-b");
+      await flush();
+      chk("cross-ws 切走：面板收起但 UI 的 Idle 不释放点选答案",
+          state.waitingInput === null && state.sessionId === null
+          && multiChoiceKeys().length === 1,
+          "sid=" + state.sessionId
+            + " keys=" + JSON.stringify(Object.keys(state.waitingChoices)));
+      await switchWorkspace(wsA.id);
+      await flush();
+      state.sessionId = "s1";        // 切回后再打开那个会话（openSession 的等价起点）
+      applyStatus(waitingMulti);     // 该会话的状态帧重建面板
+      chk("cross-ws 切回：选中与文本都还在且可提交",
+          multiOption(0, 0).classList.contains("chosen")
+          && multiField(1).value === "还没答完"
+          && !elsById["sendBtn"].disabled,
+          "chosen=" + multiOption(0, 0).classList.contains("chosen")
+            + " value=" + multiField(1).value
+            + " btn.disabled=" + elsById["sendBtn"].disabled);
+      applyStatus({status:"Idle"});
+      state.workspaces = state.workspaces.filter((w) => w.id !== "ws-check-b");
+      delete state.workspaceLists["ws-check-b"];
+
       applyStatus({status:"WaitingInput", call_id:"bad", questions:[]});
       chk("invalid multi-question seam is rejected", !elsById["waitingInputError"].hidden
           && elsById["sendBtn"].disabled

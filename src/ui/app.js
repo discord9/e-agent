@@ -463,6 +463,11 @@ async function switchWorkspace(id, epoch) {
   stopSSE();
   saveSessionState();        // 切 workspace 前保存当前会话视图/草稿（per-ws 键，
                              // 跨 workspace 保留；须在 stopSSE 后、清空 sessionId 前）
+  // 收起等待面板，但要按「只是切走」处理（false）：旧 workspace 的这次请求可能
+  // 仍然开着，切回后再打开那个会话时面板由它的状态帧重建——还没提交的点选答案
+  // 必须还在。下面的 applyStatus("Idle") 是本函数自己生成的 UI 状态，不能让它
+  // 走「请求已结束」的路径去释放旧请求的点选。
+  clearWaitingInput(false);
   // ---- 清空当前工作区的会话/聊天状态（其它 workspace 的聚合缓存保留） ----
   // tasks.list / tasks.byWorkspace / sidebar.expanded 保留：聚合任务缓存每项带
   // _ws 标记，面板与侧边栏环绕点均按激活 ws 过滤，跨 ws 不污染；expanded 键是
