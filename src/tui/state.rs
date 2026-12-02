@@ -1210,13 +1210,16 @@ impl TuiState {
         }
     }
 
-    /// The index of the question a runner `Invalid` text blames: it writes
-    /// `question {id}: …` per question, so a retry can re-ask the answer that
-    /// was actually refused instead of the last one.
+    /// The index of the question a runner `Invalid` text blames, so a retry can
+    /// re-ask the answer that was actually refused instead of the last one. The
+    /// id comes from the message PREFIX only ([`crate::runner::invalid_question_id`]):
+    /// the body quotes the submitted text and the allowed option ids, which may
+    /// contain another question's marker.
     fn blamed_question_index(&self, error: &str) -> Option<usize> {
+        let id = crate::runner::invalid_question_id(error)?;
         self.waiting_questions
             .iter()
-            .position(|question| error.contains(&format!("question {}:", question.id)))
+            .position(|question| question.id == id)
     }
 
     /// Submit the typed answer for the question on screen.

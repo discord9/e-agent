@@ -1321,6 +1321,50 @@ async fn multi_question_request_is_answered_all_at_once_or_not_at_all() {
     drop(task);
 }
 
+/// A batch answer error names its question in the PREFIX; the body quotes the
+/// submitted text and the allowed option ids, so it can contain another
+/// question's marker. Only the prefix may steer a frontend's retry: matching the
+/// body would re-ask the wrong question and truncate a correct answer.
+#[test]
+fn an_invalid_answer_is_blamed_by_its_prefix_not_by_text_inside_the_message() {
+    assert_eq!(
+        crate::runner::invalid_question_id(
+            r#"question window: answer "question region:" is not an option of this question; allowed ids: today, tomorrow"#
+        ),
+        Some("window"),
+        "the marker quoted inside the message is not the blamed question"
+    );
+    assert_eq!(
+        crate::runner::invalid_question_id("question perm: answer \"x\" is not an option"),
+        Some("perm")
+    );
+    // Errors that blame no question stay `None`: a single-question answer error
+    // (no prefix), the duplicate-id and coverage messages, and the batch-shape
+    // error a single text gets.
+    assert_eq!(
+        crate::runner::invalid_question_id(
+            "answer \"x\" is not an option of this question; allowed ids: a, b"
+        ),
+        None
+    );
+    assert_eq!(
+        crate::runner::invalid_question_id("question \"region\" is answered more than once"),
+        None
+    );
+    assert_eq!(
+        crate::runner::invalid_question_id(
+            "every question must be answered at once; still missing: note"
+        ),
+        None
+    );
+    assert_eq!(
+        crate::runner::invalid_question_id(
+            "this request has 2 questions; answer every one of them at once"
+        ),
+        None
+    );
+}
+
 /// Once a request is claimed, ANY later submission for the same call id — the
 /// structured set again, or the old single-text shape — is a lost race and must
 /// report `Conflict` (409). Judging the old shape first would answer `Invalid`

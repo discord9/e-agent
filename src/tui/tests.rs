@@ -750,6 +750,46 @@ async fn main_multi_question_invalid_answer_is_replaced_not_appended() {
     assert!(commands.try_recv().is_err(), "the set was submitted once");
 }
 
+/// Counter-example for the retry target: the refused answer's TEXT is itself the
+/// other question's marker (`question region:`), so the runner's message starts
+/// with `question window: ` and quotes `question region:` inside its body. Only
+/// the prefix may steer the retry — matching the body would re-ask question 1
+/// and discard its correct answer.
+#[tokio::test]
+async fn main_multi_question_retry_targets_the_prefix_question_not_quoted_text() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    let request = mixed_two_question_request();
+    emitter.set_status(SessionStatus::WaitingInput(request.clone()));
+    let mut state = TuiState::default();
+    project_main_status(&mut state, &SessionStatus::WaitingInput(request));
+    assert!(state.answer_waiting("华东".into(), &handle));
+    assert!(!state.answer_waiting("question region:".into(), &handle));
+    assert_eq!(
+        state.waiting_index, 1,
+        "the retry stays on the question the message's PREFIX blames"
+    );
+    assert_eq!(
+        state.waiting_answers,
+        vec![("region".to_owned(), "华东".to_owned())],
+        "the correct answer for the other question is kept"
+    );
+    assert!(commands.try_recv().is_err(), "nothing was submitted");
+    assert!(state.answer_waiting("today".into(), &handle));
+    match commands.try_recv().unwrap() {
+        crate::runner::SessionCommand::Answer { answers, .. } => assert_eq!(
+            answers,
+            vec![
+                ("region".to_owned(), "华东".to_owned()),
+                (
+                    "window".to_owned(),
+                    "Selected option: today (今天)".to_owned()
+                )
+            ]
+        ),
+        _ => panic!("expected the structured answer command"),
+    }
+}
+
 /// The same option list, but its producer says the options are suggestions
 /// (`request_user_input`), so the TUI also accepts a typed answer.
 fn free_text_option_request() -> crate::runner::UserInputRequest {

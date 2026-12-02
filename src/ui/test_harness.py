@@ -3610,6 +3610,23 @@ async function main(){
       chk("failed multi submit re-enables every card input",
           !multiField(1).disabled && !multiField(0).disabled,
           "note.disabled=" + multiField(1).disabled);
+      // 切走只是暂时收起面板：这次请求可能仍然开着，切回时由缓存的状态帧重建，
+      // 还没提交的点选答案必须还在。请求真的结束/作废才释放。
+      const multiChoiceKeys = () => Object.keys(state.waitingChoices)
+        .filter((key) => key.indexOf("call-multi") >= 0);
+      chk("a half-answered request keeps its picked option in state",
+          multiChoiceKeys().length === 1,
+          "keys=" + JSON.stringify(Object.keys(state.waitingChoices)));
+      clearWaitingInput(false);   // openSession 切走：请求仍然开着
+      chk("switching away does not drop a picked option",
+          multiChoiceKeys().length === 1,
+          "keys=" + JSON.stringify(Object.keys(state.waitingChoices)));
+      applyStatus(waitingMulti);  // 切回：面板从状态帧重建
+      chk("switching back restores every card answer and the picked option",
+          multiOption(0, 1).classList.contains("chosen")
+          && !elsById["sendBtn"].disabled,
+          "chosen=" + multiOption(0, 1).classList.contains("chosen")
+            + " btn.disabled=" + elsById["sendBtn"].disabled);
       const beforeRetry = posts().length;
       fireInput(multiField(1), "改过的答案");
       promptPostStatus = 202;
@@ -3623,6 +3640,9 @@ async function main(){
           "posts=" + JSON.stringify(posts().slice(beforeRetry)));
       applyStatus({status:"Idle"});
       chk("leaving the wait hides every card", elsById["waitingInputPanel"].hidden);
+      chk("a finished request releases its picked options",
+          multiChoiceKeys().length === 0,
+          "keys=" + JSON.stringify(Object.keys(state.waitingChoices)));
 
       applyStatus({status:"WaitingInput", call_id:"bad", questions:[]});
       chk("invalid multi-question seam is rejected", !elsById["waitingInputError"].hidden

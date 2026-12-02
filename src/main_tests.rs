@@ -162,6 +162,18 @@ fn repl_invalid_error_targets_the_question_the_runner_blames() {
         None,
         "an error that names no question falls back to the caller's own choice"
     );
+    // Counter-example: the message body quotes the SUBMITTED TEXT, which can
+    // contain another question's marker. Only the prefix is authoritative —
+    // matching the body would re-ask `region` (index 0) and throw away the
+    // correct answer that was already given for it.
+    assert_eq!(
+        repl_invalid_question_index(
+            &request,
+            r#"question note: answer "question region:" is not an option of this question; allowed ids: a"#
+        ),
+        Some(1),
+        "the blamed question is the one in the PREFIX"
+    );
 }
 
 #[test]

@@ -1903,8 +1903,12 @@ function renderWaitingInput(payload) {
   const freeText = !multi && valid && !!questions[0].free_text;
   const fixed = options.length > 0 && !freeText;
   const changed = !!previous && previous.callId !== callId;
-  if (changed && !previous.multi) {
-    state.waitingDrafts[waitingDraftKey(previous.callId)] = els.promptInput.value;
+  if (changed) {
+    if (!previous.multi) {
+      state.waitingDrafts[waitingDraftKey(previous.callId)] = els.promptInput.value;
+    }
+    // 换了 call id = 旧请求结束/被替换：它的点选答案不再需要（草稿仍按 call 保留）。
+    forgetWaitingChoices(previous.callId, previous.sid, previous.wid);
   }
   if (state.waitingSubmit && state.waitingSubmit.callId !== callId) state.waitingSubmit = null;
   const priorDraft = previous ? previous.priorDraft : els.promptInput.value;
@@ -1969,7 +1973,12 @@ function clearWaitingInput(restoreDraft = true) {
       els.promptInput.value = previous.priorDraft || "";
       autosizeInput();
     }
-    forgetWaitingChoices(previous.callId, previous.sid, previous.wid);
+    // 要区分「请求真的结束/作废」和「只是切走到别的会话」：
+    //   * 切走（restoreDraft=false，openSession 用）：请求可能仍然开着，切回时
+    //     面板由缓存的状态帧重建——点选答案必须还在，不能丢；
+    //   * 结束/作废（状态帧不再是 WaitingInput）：这一次请求再也回不来了，释放
+    //     它的点选答案（换 call 的路径见 renderWaitingInput 的 changed 分支）。
+    if (restoreDraft) forgetWaitingChoices(previous.callId, previous.sid, previous.wid);
   }
   state.waitingInput = null;
   state.waitingSubmit = null;

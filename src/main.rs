@@ -879,17 +879,20 @@ fn repl_answer_is_blank(answer: &str) -> bool {
     answer.trim().is_empty()
 }
 
-/// The index of the question a runner `Invalid` text blames: it writes
-/// `question {id}: …` per question, so the REPL re-asks the answer that was
-/// actually refused instead of blindly dropping the last line.
+/// The index of the question a runner `Invalid` text blames, so the REPL
+/// re-asks the answer that was actually refused instead of blindly dropping the
+/// last line. The id comes from the message PREFIX only
+/// ([`e_agent::runner::invalid_question_id`]): the body quotes the submitted
+/// text and the allowed option ids, which may contain another question's marker.
 fn repl_invalid_question_index(
     request: &e_agent::runner::UserInputRequest,
     error: &str,
 ) -> Option<usize> {
+    let id = e_agent::runner::invalid_question_id(error)?;
     request
         .questions
         .iter()
-        .position(|question| error.contains(&format!("question {}:", question.id)))
+        .position(|question| question.id == id)
 }
 
 /// The header line the REPL prints for the question at `index`: the prompt,

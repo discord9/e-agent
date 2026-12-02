@@ -226,6 +226,19 @@ fn resolve_answer(question: &UserQuestion, submitted: &str) -> Result<ResolvedAn
     ))
 }
 
+/// The question id an [`PromptSubmission::Invalid`] text blames, when it blames
+/// one: a batch's answer error STARTS with `question {id}: ` (see
+/// [`resolve_answers`]), and only that prefix is authoritative — the message
+/// body quotes the submitted text and the allowed option ids, so it can itself
+/// contain another question's marker (`answer "question region:" is not an
+/// option …`). A frontend re-asks the question named here and never the first
+/// marker it finds anywhere in the string.
+pub fn invalid_question_id(error: &str) -> Option<&str> {
+    let rest = error.strip_prefix("question ")?;
+    let (id, _) = rest.split_once(": ")?;
+    (!id.is_empty()).then_some(id)
+}
+
 /// The accepted answers of one request, laid out in its OWN question order.
 /// `Err` names the question that no answer was submitted for — a submission
 /// must cover every question, so a caller never answers a subset silently.
