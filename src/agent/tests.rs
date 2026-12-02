@@ -137,6 +137,26 @@ struct NoticeBackgroundTool {
     notice_delay: Option<std::time::Duration>,
 }
 
+/// Deliver this tool's background events: one Notice, plus the completion that
+/// belongs to the same task when the test wants one.
+fn send_background_notices(sender: mpsc::UnboundedSender<AgentEvent>, send_completion: bool) {
+    let _ = sender.send(AgentEvent::Notice("stall warning".into()));
+    if send_completion {
+        let _ = sender.send(AgentEvent::BackgroundCompleted {
+            id: 1,
+            output: "done".into(),
+            label: Some("cmd".into()),
+            started_at_ms: None,
+            duration_ms: None,
+            exit_code: None,
+            signal: None,
+            status: None,
+            kind: None,
+            cancellation_source: None,
+        });
+    }
+}
+
 #[async_trait]
 impl Tool for NoticeBackgroundTool {
     fn spec(&self) -> ToolSpec {
@@ -149,27 +169,21 @@ impl Tool for NoticeBackgroundTool {
     async fn execute(&self, _: Value) -> Result<ToolOutput, String> {
         let sender = self.sender.clone().unwrap();
         let send_completion = self.send_completion;
-        let delay = self.notice_delay;
-        tokio::spawn(async move {
-            if let Some(delay) = delay {
-                tokio::time::sleep(delay).await;
-            }
-            let _ = sender.send(AgentEvent::Notice("stall warning".into()));
-            if send_completion {
-                let _ = sender.send(AgentEvent::BackgroundCompleted {
-                    id: 1,
-                    output: "done".into(),
-                    label: Some("cmd".into()),
-                    started_at_ms: None,
-                    duration_ms: None,
-                    exit_code: None,
-                    signal: None,
-                    status: None,
-                    kind: None,
-                    cancellation_source: None,
+        // No delay ⇒ deliver BEFORE the tool result returns: the events are
+        // already queued at the next boundary, so the assertions do not depend
+        // on a spawned task winning a race against the model's own sleep (on a
+        // loaded machine the spawn can be scheduled after the turn ended). A
+        // real delay keeps the spawned form — there the point IS that the
+        // notice arrives while the turn is in flight.
+        match self.notice_delay {
+            None => send_background_notices(sender, send_completion),
+            Some(delay) => {
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    send_background_notices(sender, send_completion);
                 });
             }
-        });
+        }
         Ok(ToolOutput::text("started background task 1: cmd"))
     }
     fn set_event_sender(&mut self, sender: mpsc::UnboundedSender<AgentEvent>) {
@@ -203,7 +217,10 @@ async fn direct_agent_notice_only_does_not_start_follow_up() {
         vec![Box::new(NoticeBackgroundTool {
             sender: None,
             send_completion: false,
-            notice_delay: Some(std::time::Duration::from_millis(5)),
+            // Delivered with the tool result (see the tool): the event must be
+            // in history when the turn ends, which is an ordering fact, not a
+            // race between a 5 ms sleep and the model's reply.
+            notice_delay: None,
         })],
     );
 

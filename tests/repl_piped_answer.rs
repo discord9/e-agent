@@ -36,8 +36,16 @@ const BUSY_HOLD: Duration = Duration::from_millis(1200);
 /// A short hold before the closing reply, so the stub can log the answer frame
 /// before the turn ends and the REPL exits.
 const AFTER_ANSWER: Duration = Duration::from_millis(300);
-/// Generous deadline for the answer to come back through the whole pipe.
-const DEADLINE: Duration = Duration::from_secs(30);
+/// Upper bound for the answer to come back through the whole pipe. This is a
+/// guard against hanging the suite, never the expected wait: the child is the
+/// real (large, debug) `e-agent` binary plus a stub agent, and a loaded machine
+/// can take far longer than a quiet one. The polling loops below still break on
+/// the observed frames/requests, so a healthy run never waits for this bound.
+const DEADLINE: Duration = Duration::from_secs(120);
+/// Upper bound for ONE line's round trip (a question appearing, an answer being
+/// accepted). Each step is local work, so a regression should fail here — not
+/// after [`DEADLINE`] of silence.
+const STEP_DEADLINE: Duration = Duration::from_secs(30);
 
 /// A stub ACP agent (`$1` = its frame log): speaks newline-delimited JSON-RPC
 /// on stdin/stdout. On `session/prompt` it asks for permission with two options
@@ -309,6 +317,61 @@ fn permission_answers(frames: &Path) -> Vec<(String, Option<Value>)> {
     answers
 }
 
+/// True once the stub logged a `session/request_permission` for `call_id`.
+fn question_logged(frames: &Path, call_id: &str) -> bool {
+    std::fs::read_to_string(frames)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|frame| {
+            frame["method"] == json!("session/request_permission")
+                && frame["params"]["toolCall"]["toolCallId"] == json!(call_id)
+        })
+}
+
+/// Wait, bounded, until the REPL shows the question for `call_id`. A child that
+/// exits first is a failure with the frames as evidence, not a reason to sit
+/// until the bound.
+fn wait_for_question(frames: &Path, child: &mut Child, call_id: &str) {
+    let deadline = Instant::now() + STEP_DEADLINE;
+    while !question_logged(frames, call_id) {
+        assert!(
+            child.try_wait().expect("wait for the child").is_none(),
+            "the piped --repl exited before question {call_id} was shown\n\
+             --- ACP frames ---\n{}",
+            std::fs::read_to_string(frames).unwrap_or_default()
+        );
+        assert!(
+            Instant::now() < deadline,
+            "question {call_id} never appeared\n--- ACP frames ---\n{}",
+            std::fs::read_to_string(frames).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Wait, bounded, until the stub logged the answer to `call_id`.
+fn wait_for_answer(frames: &Path, child: &mut Child, call_id: &str) {
+    let deadline = Instant::now() + STEP_DEADLINE;
+    while !permission_answers(frames)
+        .iter()
+        .any(|(id, option)| id == call_id && option.is_some())
+    {
+        assert!(
+            child.try_wait().expect("wait for the child").is_none(),
+            "the piped --repl exited before answering {call_id}\n\
+             --- ACP frames ---\n{}",
+            std::fs::read_to_string(frames).unwrap_or_default()
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the answer to {call_id} never arrived\n--- ACP frames ---\n{}",
+            std::fs::read_to_string(frames).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The `role: "user"` message texts in one provider request body.
 fn user_prompts(request: &Value) -> Vec<String> {
     request["messages"]
@@ -446,6 +509,14 @@ fn a_piped_repl_answers_after_busy_and_keeps_the_carriage_return() {
 /// prompt never reached the provider. "Every submitted id was valid" cannot
 /// tell that apart from success — the stub's per-request `optionId` and the
 /// provider's last request can.
+///
+/// The lines are written ONE AT A TIME, each as soon as the state that must
+/// consume it is observed (`wait_for_question` / `wait_for_answer`). Dumping
+/// the whole script into the pipe up front makes the test depend on the REPL
+/// never reading ahead: right after a prompt is submitted the runner may not
+/// have published `Busy` yet, and the REPL would read the next line as a
+/// queued prompt. That timing window is what the load-sensitive flakes hit;
+/// the routing this test guards is unchanged.
 #[test]
 fn two_questions_reusing_the_same_ids_route_each_line_to_its_own_ask() {
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -453,13 +524,27 @@ fn two_questions_reusing_the_same_ids_route_each_line_to_its_own_ask() {
     let (_root, frames, child_log, mut child) =
         launch_piped_repl(ACP_STUB_TWO_QUESTIONS, &base_url);
 
-    child
-        .stdin
-        .as_mut()
-        .expect("piped stdin")
-        .write_all(b"go\nallow-1\nreject-1\nallow-1\n")
-        .expect("write the piped script");
-    drop(child.stdin.take());
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    // Feed the pipe line by line, each line only once the state that must
+    // consume it has been observed. Writing the whole script at once races the
+    // REPL's own loop: after it submits a prompt the runner may not have
+    // published `Busy` yet (far more likely on a loaded machine), and the REPL
+    // then reads the next line as a QUEUED PROMPT — every later line shifts by
+    // one and the answers land on the wrong questions.
+    stdin.write_all(b"go\n").expect("write the prompt line");
+    wait_for_question(&frames, &mut child, "r1");
+    stdin.write_all(b"allow-1\n").expect("answer r1");
+    // r2's question can only exist after r1 was answered, so waiting for it is
+    // the event that proves the first answer was taken.
+    wait_for_question(&frames, &mut child, "r2");
+    stdin.write_all(b"reject-1\n").expect("answer r2");
+    // The last line is the ORDINARY prompt: write it only after r2's answer was
+    // accepted, so it cannot be read as r2's answer instead.
+    wait_for_answer(&frames, &mut child, "r2");
+    stdin
+        .write_all(b"allow-1\n")
+        .expect("write the second prompt line");
+    drop(stdin);
 
     let deadline = Instant::now() + DEADLINE;
     let answered = loop {

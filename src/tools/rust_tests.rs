@@ -203,13 +203,20 @@ async fn timeouts_kill_children_and_bound_the_drain() {
     assert!(error.contains("run: timed out after") && error.contains("before-hang"));
     assert!(h.scratch_empty(), "scratch removed after a timeout");
     h.tool.run_timeout = Duration::from_secs(30);
-    // residual sleeper and a pipe-holding descendant are killed, never hang
-    let gone = |marker: &str| std::process::Command::new("pgrep").args(["-f", marker]).output().map(|o| o.stdout.is_empty()).unwrap_or(true);
+    // residual sleeper and a pipe-holding descendant are killed, never hang.
+    // The KILL happens inside the run stage; the processes DISAPPEARING is the
+    // event, so poll for it (bounded) instead of sampling the process table
+    // once — a just-killed process (or its zombie) can still be listed there,
+    // and a loaded machine makes that window wider.
+    let lingering = |marker: &str| std::process::Command::new("pgrep").args(["-af", marker]).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).filter(|listing| !listing.trim().is_empty());
+    let gone = |marker: &str| { let deadline = std::time::Instant::now() + Duration::from_secs(30); loop { match lingering(marker) { None => return, Some(listing) => assert!(std::time::Instant::now() < deadline, "{marker} survived the run stage kill for 30s: {listing}"), } std::thread::sleep(Duration::from_millis(20)); } };
     h.run_ok(r#"use std::process::Command;fn main(){let _c=Command::new("sleep").arg("98765").spawn().unwrap();println!("spawned")}"#, "spawned").await;
     h.run_ok(r#"use std::process::Command;fn main(){let _c=Command::new("sh").arg("-c").arg("sleep 98766 &").spawn().unwrap();println!("pipe-held")}"#, "pipe-held").await;
-    assert!(gone("sleep 98765") && gone("sleep 98766"));
+    gone("sleep 98765");
+    gone("sleep 98766");
     h.tool.compile_timeout = Duration::from_millis(1); // compile shares the machinery
-    assert!(h.run("fn main(){}").await.unwrap_err().contains("compile: timed out after"));
+    let error = h.run("fn main(){}").await.unwrap_err();
+    assert!(error.contains("compile: timed out after"), "a 1 ms compile timeout must be reported as a compile timeout, never as a teardown failure: {error}");
 }
 #[rustfmt::skip]
 #[tokio::test]

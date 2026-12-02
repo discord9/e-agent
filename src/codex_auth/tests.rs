@@ -8,6 +8,38 @@ fn jwt(value: serde_json::Value) -> String {
     )
 }
 
+/// Read one complete HTTP/1.1 request (headers plus the declared body). A
+/// single `read` is not "the request arrived": the client can write the
+/// headers and the body in separate segments, so the token body must be
+/// awaited by `Content-Length` before the request is inspected.
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+    let mut request = Vec::new();
+    let header_end = loop {
+        if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end + 4;
+        }
+        let mut chunk = [0u8; 4096];
+        let count = stream.read(&mut chunk).await.expect("read the request");
+        assert!(count > 0, "the request ended before its headers");
+        request.extend_from_slice(&chunk[..count]);
+    };
+    let length: usize = String::from_utf8_lossy(&request[..header_end])
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().expect("a numeric content length"))
+        })
+        .unwrap_or(0);
+    while request.len() < header_end + length {
+        let mut chunk = [0u8; 4096];
+        let count = stream.read(&mut chunk).await.expect("read the body");
+        assert!(count > 0, "the request ended before its body");
+        request.extend_from_slice(&chunk[..count]);
+    }
+    String::from_utf8_lossy(&request).into_owned()
+}
+
 #[test]
 fn authorize_url_and_callback_keep_secrets_out_of_errors() {
     let pkce = Pkce::new();
@@ -800,9 +832,8 @@ async fn failed_save_does_not_readopt_unchanged_predecessor_disk_snapshot() {
     let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = [0; 4096];
-        let count = stream.read(&mut request).await.unwrap();
-        assert!(String::from_utf8_lossy(&request[..count]).contains("old-refresh"));
+        let request = read_http_request(&mut stream).await;
+        assert!(request.contains("old-refresh"));
         let body = r#"{"access_token":"rotated-access","refresh_token":"rotated-refresh"}"#;
         stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
         assert!(
