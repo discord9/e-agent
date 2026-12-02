@@ -216,6 +216,14 @@ still-running task is reported before exit; the process then best-effort
 terminates its process group. Uninjected background results are not persisted in
 sessions.
 
+A foreground command that overruns its residence threshold and is adopted into
+the background is monitored exactly like an explicit `background: true` task —
+adoption does not change the in-flight task, so it is already watched: five
+minutes without output raises one stall `Notice` (runtime, silence duration,
+full command, current output tail) to its owning session, and new output re-arms
+the cadence. Monitoring follows the same rule on both paths: the task must
+belong to a session (`owner_session`), so a main-session task is not monitored.
+
 A `FinishWhenIdle` session (a delegated subagent, or a one-shot CLI session)
 that finished its work waits indefinitely for its blocking background tasks
 before finalizing. Each completion is injected and acknowledged, allowing the
