@@ -1587,7 +1587,10 @@ pub(super) fn plan_spawn(
     let mut cmd = std::process::Command::new("bwrap");
     cmd.args(&plan.args);
     cmd.args(program);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    // Same stdio shape as a production bash spawn: no inherited stdin.
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let numbers = plan.numbers.clone();
     if !numbers.is_empty() {
         // SAFETY: pre_exec runs in the forked child before exec and only
@@ -1728,8 +1731,13 @@ pub(super) async fn run_bash_with_stall_state(
         cmd.args(shell.command_args(command));
         cmd
     };
+    // stdin is /dev/null, never the agent's own descriptor: a command that
+    // reads stdin must get EOF instead of blocking until its timeout on a
+    // terminal (or a pipe) nobody will ever write to. `run_rust` does the
+    // same.
     process
         .current_dir(workspace.root())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Force UTF-8 output from the shell and its children. On Linux this is

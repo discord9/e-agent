@@ -112,7 +112,10 @@ default it is not sandboxed: commands can access files outside the workspace,
 environment variables, and the network. On Unix, timed-out commands are killed
 as a process group; on non-Unix platforms only the direct child is killed.
 stdout and stderr are each captured up to 64 KiB, then drained and marked as
-truncated.
+truncated. A bash child's stdin is the null device (`Stdio::null()`:
+`/dev/null`, `NUL` on Windows), never the agent's own descriptor, so a command
+that reads stdin gets EOF instead of blocking until its timeout on a terminal
+or a pipe nobody will ever write to. `run_rust` does the same.
 
 `web_fetch` (the default `fetch_provider = "local"`) performs its HTTP GET in
 this process, so it has exactly the same network reach as `bash`. There is no

@@ -2931,6 +2931,95 @@ async fn foreground_without_threshold_waits_for_command_result() {
 }
 
 #[cfg(unix)]
+const BASH_STDIN_HELPER: &str = "E_AGENT_BASH_STDIN_HELPER";
+
+/// A bash child never inherits a stdin: the agent has nobody on the other end
+/// of a descriptor, so `cat` (any command that reads stdin) must see EOF and
+/// exit instead of blocking on the agent's — or an adopted task's — stdin
+/// forever. The incident this encodes: a read-only `sed` command blocked 3
+/// hours waiting for input that could never arrive.
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_children_read_eof_instead_of_inheriting_stdin() {
+    if std::env::var_os(BASH_STDIN_HELPER).is_some() {
+        let temp = tempfile::tempdir().unwrap();
+        // A live completion channel is what makes the threshold real: without
+        // one, adoption is refused and the command stays foreground forever.
+        let (sender, _events) = tokio::sync::mpsc::unbounded_channel();
+        let tool = Bash {
+            workspace: Workspace::new(temp.path()).unwrap(),
+            // `cat` needs a few milliseconds with /dev/null stdin and can only
+            // end by hitting this threshold when it reads an inherited fd.
+            timeout: Some(Duration::from_secs(5)),
+            sender: Some(sender),
+            background: BackgroundTasks::new(
+                Some(Duration::from_secs(30)),
+                SandboxPolicy::fixed(None),
+            ),
+            sandbox: SandboxPolicy::fixed(None),
+            read_only: false,
+            protect_git: false,
+            shell: Shell::detect().unwrap(),
+            owner_session: None,
+        };
+        let outcome = tool.execute(json!({"command": "cat"})).await.unwrap();
+        assert!(
+            !outcome.content.contains("foreground threshold"),
+            "cat waited on an inherited stdin instead of reading EOF:\n{}",
+            outcome.content
+        );
+        assert!(
+            outcome.content.contains("exit code: 0"),
+            "cat did not read EOF from /dev/null:\n{}",
+            outcome.content
+        );
+        return;
+    }
+    // Re-exec this test with a stdin pipe nobody writes to and nobody closes,
+    // so an inherited fd 0 is an open descriptor that never reaches EOF. The
+    // assertion above then fails deterministically whether or not the test
+    // runner's own stdin happens to be /dev/null.
+    let temp = tempfile::tempdir().unwrap();
+    let log_path = temp.path().join("helper.log");
+    let log = std::fs::File::create(&log_path).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tools::tests::bash_children_read_eof_instead_of_inheriting_stdin",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env(BASH_STDIN_HELPER, "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::from(log.try_clone().unwrap()))
+        .stderr(std::process::Stdio::from(log))
+        .spawn()
+        .expect("failed to spawn the stdin helper");
+    // Held open (never written, never closed) until the helper exits.
+    let _held_stdin = child.stdin.take().expect("helper stdin is piped");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the stdin helper never finished; log:\n{}",
+                std::fs::read_to_string(&log_path).unwrap_or_default()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(
+        status.success(),
+        "helper failed: a bash child inherited stdin\n{}",
+        std::fs::read_to_string(&log_path).unwrap_or_default()
+    );
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn foreground_adoption_then_cancel_kills_its_process_group() {
     let temp = tempfile::tempdir().unwrap();
