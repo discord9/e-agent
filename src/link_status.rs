@@ -73,11 +73,18 @@ pub(crate) const MERGED: &str = "merged";
 pub(crate) const CLOSED: &str = "closed";
 pub(crate) const UNKNOWN: &str = "unknown";
 
-/// The three blocker words, in the owner's precedence: a conflict blocks the
-/// merge outright, then a failing check, then a review asking for changes.
-/// Both the state line and the tools' `blocked` list read THIS array, so the
-/// words cannot drift apart.
-pub(crate) const BLOCKER_WORDS: [&str; 3] = ["合并冲突", "检查失败", "评审要求修改"];
+/// A stack layer that was closed without being merged. It is a BLOCKER (the
+/// stack can never land as stacked), not a state token: the stack's own dot
+/// answers the lifecycle question.
+pub(crate) const LAYER_CLOSED: &str = "层已关闭";
+
+/// The blocker words, in the owner's precedence: a conflict blocks the merge
+/// outright, then a failing check, then a review asking for changes. The
+/// fourth is a STACK's own reason and never appears on a single PR: one of
+/// its layers was closed without being merged, so the stack cannot land as
+/// stacked. Both the state line and the tools' `blocked` list read THIS array,
+/// so the words cannot drift apart.
+pub(crate) const BLOCKER_WORDS: [&str; 4] = ["合并冲突", "检查失败", "评审要求修改", LAYER_CLOSED];
 
 /// Whether a state is TERMINAL (merged / closed). A terminal link can still
 /// report `blocked` — GitHub keeps saying `DIRTY` about a closed PR — but the
@@ -252,10 +259,43 @@ pub(crate) struct LinkStatus {
     /// without it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// A STACK's layers, bottom to top, in the order the stack document
+    /// reported them (which IS the dependency order: the first layer's base is
+    /// the stack's own base branch, and every later layer's base is the
+    /// previous layer's head). Absent for every other link, and — because the
+    /// sidebar's row does not need it — not part of a session row either: only
+    /// the chip's `/refs/status` read carries it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layers: Option<Vec<StackLayer>>,
     /// Internal only: the same observation in the shape the PR watcher
     /// compares against. Never serialized.
     #[serde(skip)]
     pub(crate) watch: Option<WatchBaseline>,
+}
+
+/// One layer of a stacked pull request: which PR, what state IT is in, and
+/// which branch it heads. The `state` is the same token vocabulary the chip
+/// paints, mapped from the stack document's own per-PR fields — never from a
+/// second read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct StackLayer {
+    /// The pull request's number — a PR number, not the stack's.
+    pub number: u64,
+    /// `merged` / `closed` / `draft` / `open`, per that layer's own GitHub
+    /// fields.
+    pub state: &'static str,
+    /// GitHub's own `draft` flag, kept beside the state (a merged layer can
+    /// still carry `draft: true` when it was merged as a draft).
+    pub draft: bool,
+    /// The PR's title exactly as the stack document returned it. `None` when
+    /// that layer's document did not carry one — "not read" is never an empty
+    /// string.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The layer's head branch (`head.ref`), for a reader that wants to name
+    /// the branch a layer sits on. `None` on the same rule as [`Self::title`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_ref: Option<String>,
 }
 
 impl LinkStatus {
@@ -291,6 +331,7 @@ impl LinkStatus {
             state_age_secs: None,
             watching: None,
             reason: None,
+            layers: None,
             watch: None,
         }
     }
@@ -315,6 +356,7 @@ impl LinkStatus {
             state_age_secs: None,
             watching: None,
             reason: None,
+            layers: None,
             watch: None,
         }
     }
@@ -344,12 +386,27 @@ impl LinkStatus {
             state_age_secs: None,
             watching: None,
             reason: None,
+            layers: None,
             watch: None,
         }
     }
 }
 
-/// One GitHub pull request or issue a stored link points at.
+/// What a stored link names on GitHub. Three objects, three number spaces: a
+/// stack number is NOT a pull request number, so the kind has to be carried
+/// beside the number instead of being guessed from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A pull request: `/pull/N`, asked through `gh pr view`.
+    Pr,
+    /// An issue: `/issues/N`, asked through `gh issue view`.
+    Issue,
+    /// A stacked pull request: `/stack/N`, asked through ONE
+    /// `gh api repos/{owner}/{repo}/stacks/{N}` read.
+    Stack,
+}
+
+/// One GitHub pull request, issue, or stack a stored link points at.
 #[derive(Clone)]
 pub(crate) struct Target {
     /// The link's normalized URL — what `gh` is asked about.
@@ -357,8 +414,15 @@ pub(crate) struct Target {
     /// `owner/repo`, for the "is this the session's own repository" test.
     pub(crate) repo: String,
     pub(crate) number: String,
-    /// `true` for a pull request, `false` for an issue.
-    pub(crate) pr: bool,
+    pub(crate) kind: Kind,
+}
+
+impl Target {
+    /// `true` for a pull request only — the questions `gh pr view` and the PR
+    /// watcher ask are asked of PRs, never of an issue or a stack.
+    pub(crate) fn is_pr(&self) -> bool {
+        self.kind == Kind::Pr
+    }
 }
 
 impl Target {
@@ -373,10 +437,16 @@ impl Target {
 /// The target a link names, or `None` when GitHub cannot be asked: a plain
 /// link, another forge, or a shape GitHub does not serve. A `None` link is
 /// `unknown`, never an error page.
+///
+/// `kind` decides which path shapes are that object, and the three are
+/// disjoint: `/pull/N` is a pull request, `/issues/N` an issue, `/stack/N` a
+/// stacked pull request whose N is its OWN number (`/pulls/N` answers 404 for
+/// it, and so does the stack page for a PR number).
 pub(crate) fn target(kind: &str, raw: &str) -> Option<Target> {
-    let pr = match kind {
-        "pr" => true,
-        "issue" => false,
+    let kind = match kind {
+        "pr" => Kind::Pr,
+        "issue" => Kind::Issue,
+        "stack" => Kind::Stack,
         _ => return None,
     };
     let parsed = crate::session_store::parse_ref_url(raw).ok()?;
@@ -391,10 +461,10 @@ pub(crate) fn target(kind: &str, raw: &str) -> Option<Target> {
     let [owner, repo, action, number] = segments.as_slice() else {
         return None;
     };
-    let action_matches = if pr {
-        matches!(*action, "pull" | "pulls")
-    } else {
-        matches!(*action, "issues" | "issue")
+    let action_matches = match kind {
+        Kind::Pr => matches!(*action, "pull" | "pulls"),
+        Kind::Issue => matches!(*action, "issues" | "issue"),
+        Kind::Stack => matches!(*action, "stack" | "stacks"),
     };
     let usable = |part: &str| !part.is_empty() && !part.chars().any(char::is_whitespace);
     if !action_matches || !usable(owner) || !usable(repo) || !usable(number) {
@@ -405,14 +475,21 @@ pub(crate) fn target(kind: &str, raw: &str) -> Option<Target> {
         url: parsed.to_string(),
         repo: format!("{owner}/{repo}"),
         number: (*number).to_owned(),
-        pr,
+        kind,
     })
 }
 
-/// `#27` when this link names a PR/issue in `own_repo` (the session's own
-/// origin), `None` otherwise: another repo or host keeps the qualified label,
-/// and without a resolvable origin nothing is shortened — "same repository"
-/// is a claim that needs evidence.
+/// The marker a link's number is printed with: `#27` for a pull request or an
+/// issue, `⧉10811` for a stack. The two are different number spaces, so a
+/// stack number wearing a `#` would name a pull request that is not it.
+pub(crate) fn number_marker(kind: &str) -> &'static str {
+    if kind == "stack" { "\u{29c9}" } else { "#" }
+}
+
+/// `#27` (`⧉10811` for a stack) when this link names a GitHub object in
+/// `own_repo` (the session's own origin), `None` otherwise: another repo or
+/// host keeps the qualified label, and without a resolvable origin nothing is
+/// shortened — "same repository" is a claim that needs evidence.
 ///
 /// The comparison is ASCII-case-insensitive because a GitHub `owner/repo` is:
 /// the stored link is canonicalized to lowercase, while the origin remote keeps
@@ -422,7 +499,7 @@ pub(crate) fn same_repo_short(kind: &str, url: &str, own_repo: Option<&str>) -> 
     let target = target(kind, url)?;
     own_repo
         .is_some_and(|own| own.eq_ignore_ascii_case(&target.repo))
-        .then(|| format!("#{}", target.number))
+        .then(|| format!("{}{}", number_marker(kind), target.number))
 }
 
 /// Ask `gh` about one link.
@@ -476,27 +553,39 @@ async fn gh_status_with(program: &str, target: &Target) -> LinkStatus {
     let mut command = tokio::process::Command::new(program);
     // A cancelled watcher (or a dropped request) must not leave `gh` running.
     command.kill_on_drop(true);
-    if target.pr {
-        command
-            .arg("pr")
-            .arg("view")
-            .arg(&target.url)
-            .arg("--json")
-            // `additions,deletions,changedFiles` are the popover's diff row.
-            // An issue has none of them, which is why the issue field list
-            // below stays `state,title` — `gh` rejects a field the object
-            // does not have.
-            .arg(
-                "state,isDraft,mergedAt,title,reviewDecision,statusCheckRollup,headRefOid,\
+    match target.kind {
+        Kind::Pr => {
+            command
+                .arg("pr")
+                .arg("view")
+                .arg(&target.url)
+                .arg("--json")
+                // `additions,deletions,changedFiles` are the popover's diff row.
+                // An issue has none of them, which is why the issue field list
+                // below stays `state,title` — `gh` rejects a field the object
+                // does not have.
+                .arg(
+                    "state,isDraft,mergedAt,title,reviewDecision,statusCheckRollup,headRefOid,\
              mergeStateStatus,additions,deletions,changedFiles",
-            );
-    } else {
-        command
-            .arg("issue")
-            .arg("view")
-            .arg(&target.url)
-            .arg("--json")
-            .arg("state,title");
+                );
+        }
+        Kind::Issue => {
+            command
+                .arg("issue")
+                .arg("view")
+                .arg(&target.url)
+                .arg("--json")
+                .arg("state,title");
+        }
+        Kind::Stack => {
+            // ONE REST read for the WHOLE stack: the document already carries
+            // every layer's `state`, `draft` and `merged_at`, so the layers
+            // cost no extra request. A per-layer `gh pr view` fan-out would
+            // turn one chip into N calls against the same rate limit.
+            command
+                .arg("api")
+                .arg(format!("repos/{}/stacks/{}", target.repo, target.number));
+        }
     }
     let Ok(Ok(output)) = tokio::time::timeout(GH_TIMEOUT, command.output()).await else {
         return LinkStatus::unknown();
@@ -507,7 +596,7 @@ async fn gh_status_with(program: &str, target: &Target) -> LinkStatus {
     let Ok(json) = serde_json::from_slice::<Value>(&output.stdout) else {
         return LinkStatus::unknown();
     };
-    if target.pr {
+    if target.is_pr() {
         let mut status = pr_status(&json);
         // A SECOND, STAGED read: `gh pr view --json` has no review-thread
         // field, so the unresolved count comes from GraphQL. It is staged the
@@ -531,6 +620,8 @@ async fn gh_status_with(program: &str, target: &Target) -> LinkStatus {
             };
         }
         status
+    } else if target.kind == Kind::Stack {
+        stack_status(&json)
     } else {
         // An issue has no review threads: nothing to read, so nothing is
         // claimed either.
@@ -885,6 +976,149 @@ fn issue_status(json: &Value) -> LinkStatus {
         unresolved_capped: false,
     });
     status
+}
+
+/// Map ONE `gh api repos/{owner}/{repo}/stacks/{N}` document.
+///
+/// A stack is a chain of pull requests: `pull_requests` is ALREADY in layer
+/// order (bottom → top), and each entry carries the three fields a layer's
+/// state needs — `state`, `draft`, `merged_at`. That is the whole observation,
+/// by design: one stack read is one `gh` call, so nothing here claims checks,
+/// a review decision or a mergeability it never read.
+///
+/// The stack's own `state` is the chip's dot, and it is decided WITHOUT
+/// guessing:
+///  - every layer merged → `merged`;
+///  - every layer closed without merging → `closed`;
+///  - the stack document says `open: false`, so nothing in it can move any
+///    more → `closed` (a real stack can end with one merged layer and one
+///    closed one, which is neither of the two cases above);
+///  - otherwise, if any layer still has to land, `open` — except that a stack
+///    whose layers are ALL open is described by its BOTTOM layer, the one
+///    everything else is stacked on: a draft bottom makes the stack `draft`,
+///    because nothing above it can merge first.
+///
+/// `blocked` is the second axis and has exactly one meaning here: a layer was
+/// CLOSED without being merged ([`LAYER_CLOSED`]), so the stack can never land
+/// as stacked. Conflicts, failing checks and reviews are not readable from
+/// this document, so they are never invented.
+///
+/// A document this cannot read — no `pull_requests` array, an entry without a
+/// boolean `draft`, a state token GitHub does not use — is `unknown`, never a
+/// guess.
+fn stack_status(json: &Value) -> LinkStatus {
+    let layers = match stack_layers(json) {
+        Some(layers) if !layers.is_empty() => layers,
+        _ => return LinkStatus::unknown(),
+    };
+    let open = json.get("open").and_then(Value::as_bool);
+    let count = |state: &str| layers.iter().filter(|l| l.state == state).count();
+    let merged = count(MERGED);
+    let closed = count(CLOSED);
+    let drafts = count(DRAFT);
+    // Two ways to be `closed` and one to be `merged`: every layer closed
+    // WITHOUT merging is closed, and so is a stack the document itself says is
+    // no longer open — a real stack can end with one merged layer and one
+    // closed one (cli/cli#13956), which is neither of the other two cases.
+    // All-merged wins over the stack's own flag: GitHub reports `open: false`
+    // for a fully landed stack too.
+    let state = if merged == layers.len() {
+        MERGED
+    } else if closed == layers.len() || open == Some(false) {
+        CLOSED
+    } else if merged + closed > 0 {
+        // Some layers are done, at least one is still in flight: the stack is
+        // being landed layer by layer.
+        OPEN
+    } else if layers[0].state == DRAFT {
+        DRAFT
+    } else {
+        OPEN
+    };
+    let layer_closed = closed > 0;
+    let terminal = is_terminal(state);
+    let mut parts = Vec::new();
+    let mut blockers = Vec::new();
+    // A terminal stack lists no reason, exactly like a terminal PR: a closed
+    // stack is not asking anyone to act. The `blocked` AXIS keeps what the
+    // document said.
+    if layer_closed && !terminal {
+        parts.push(LAYER_CLOSED.to_owned());
+        blockers.push(LAYER_CLOSED);
+    }
+    parts.push(format!("{} 层", layers.len()));
+    if merged > 0 {
+        parts.push(format!("{merged} 已合并"));
+    }
+    if drafts > 0 {
+        parts.push(format!("{drafts} 草稿"));
+    }
+    // The bottom-most layer that has not landed is the one that decides what
+    // happens next; a fully landed stack has none to name.
+    if let Some(bottom) = layers.iter().find(|layer| !is_terminal(layer.state)) {
+        parts.push(format!("底层 #{} {}", bottom.number, word(bottom.state)));
+    }
+    // No title: a stack has no title of its own (its layers do), and inventing
+    // one from the bottom PR would name the wrong object.
+    let mut status = LinkStatus::new(state, parts, None);
+    status.blocked = layer_closed;
+    status.blockers = blockers;
+    status.layers = Some(layers);
+    status
+}
+
+/// One trimmed, non-empty string field of a layer, or `None`. A field that is
+/// absent, not a string, or blank is NOT READ, which is never the same claim as
+/// an empty value.
+fn text(value: &Value, name: &str) -> Option<String> {
+    value
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// The layers of one stack document, bottom → top. `None` is a document this
+/// cannot read: a missing or non-array `pull_requests`, an entry without a
+/// numeric `number`, or one whose `state`/`draft` fields do not answer.
+fn stack_layers(json: &Value) -> Option<Vec<StackLayer>> {
+    let mut layers = Vec::new();
+    for entry in json.get("pull_requests")?.as_array()? {
+        let number = entry.get("number")?.as_u64()?;
+        let raw = entry.get("state")?.as_str()?;
+        // `merged_at` is the ONLY merge signal REST gives a layer: a merged
+        // PR reports `state: "closed"`, so the two have to be read together.
+        let merged = entry
+            .get("merged_at")
+            .and_then(Value::as_str)
+            .is_some_and(|at| !at.is_empty());
+        let draft = entry.get("draft")?.as_bool()?;
+        let state = if merged {
+            MERGED
+        } else if raw.eq_ignore_ascii_case("closed") {
+            CLOSED
+        } else if !raw.eq_ignore_ascii_case("open") {
+            // A token GitHub does not use for a pull request: the layer's
+            // state is not something this can claim.
+            return None;
+        } else if draft {
+            DRAFT
+        } else {
+            OPEN
+        };
+        layers.push(StackLayer {
+            number,
+            state,
+            draft,
+            // Both come from the SAME document — `title` and `head.ref` are on
+            // every `pull_requests` entry — so carrying them costs no extra
+            // read. The chip does not render them; a popover or a tool can.
+            title: text(entry, "title"),
+            head_ref: entry.get("head").and_then(|head| text(head, "ref")),
+        });
+    }
+    Some(layers)
 }
 
 /// The check rollup, bucketed.
@@ -2754,8 +2988,9 @@ mod tests {
 
     #[test]
     fn only_github_pr_and_issue_urls_have_a_target() {
-        assert!(target_of("pr", "https://github.com/acme/widget/pull/27").pr);
-        assert!(!target_of("issue", "https://github.com/acme/widget/issues/22").pr);
+        assert!(target_of("pr", "https://github.com/acme/widget/pull/27").is_pr());
+        assert!(!target_of("issue", "https://github.com/acme/widget/issues/22").is_pr());
+        assert!(!target_of("stack", "https://github.com/acme/widget/stack/10811").is_pr());
         assert_eq!(
             target_of("pr", "https://github.com/acme/widget/pull/27").key(),
             "https://github.com/acme/widget/pull/27"
@@ -2772,6 +3007,50 @@ mod tests {
         }
     }
 
+    /// A stack is its OWN object with its OWN number space: `/stack/N` is a
+    /// target of kind `stack`, `/pulls/N` answers 404 for that number, and
+    /// nothing about the shape may be guessed. Every refusal below is a shape
+    /// that would otherwise file a chip (and a cached observation) against an
+    /// object that does not exist.
+    #[test]
+    fn only_github_stack_urls_have_a_stack_target() {
+        let stack = target_of("stack", "https://github.com/acme/widget/stack/10811");
+        assert_eq!(stack.kind, Kind::Stack);
+        assert_eq!(stack.repo, "acme/widget");
+        assert_eq!(stack.number, "10811");
+        assert_eq!(stack.key(), "https://github.com/acme/widget/stack/10811");
+        // `/stacks/N` is the API spelling of the same object, and the host is
+        // matched like every other object's.
+        assert!(target("stack", "https://github.com/acme/widget/stacks/10811").is_some());
+        assert!(target("stack", "https://www.github.com/acme/widget/stack/10811").is_some());
+        for url in [
+            // another forge, a port, a nested path, a non-numeric number
+            "https://gitlab.com/acme/widget/stack/10811",
+            "https://github.com:8443/acme/widget/stack/10811",
+            "https://github.com/acme/widget/stack/10811/files",
+            "https://github.com/acme/widget/stack/not-a-number",
+            "https://github.com/acme/widget/pull/10811",
+            "https://github.com/acme/widget",
+        ] {
+            assert!(target("stack", url).is_none(), "{url}");
+        }
+    }
+
+    /// The two number spaces never trade markers: a stack number is `⧉10811`,
+    /// and a PR/issue number keeps its `#`.
+    #[test]
+    fn a_stack_number_wears_its_own_marker() {
+        let stack = "https://github.com/acme/widget/stack/10811";
+        assert_eq!(
+            same_repo_short("stack", stack, Some("acme/widget")).as_deref(),
+            Some("\u{29c9}10811")
+        );
+        assert_eq!(same_repo_short("stack", stack, Some("acme/other")), None);
+        assert_eq!(number_marker("stack"), "\u{29c9}");
+        assert_eq!(number_marker("pr"), "#");
+        assert_eq!(number_marker("issue"), "#");
+    }
+
     #[test]
     fn only_the_sessions_own_repository_is_shortened() {
         let url = "https://github.com/acme/widget/pull/27";
@@ -2786,6 +3065,328 @@ mod tests {
         assert_eq!(
             same_repo_short("link", "https://acme/widget/pull/27", Some("acme/widget")),
             None
+        );
+    }
+
+    /// One stack document shaped like `gh api repos/{o}/{r}/stacks/{n}`
+    /// returns it: `open` is the stack's own flag, and each layer carries the
+    /// three fields the mapper reads (`state`, `draft`, `merged_at`).
+    fn stack_fixture(open: bool, layers: &[(u64, &str, bool, bool)]) -> Value {
+        json!({
+            "number": 10811,
+            "open": open,
+            "base": {"ref": "main"},
+            "pull_requests": layers
+                .iter()
+                .map(|(number, state, draft, merged)| {
+                    json!({
+                        "number": number,
+                        "state": state,
+                        "draft": draft,
+                        // REST reports a merged PR as `state: "closed"` PLUS
+                        // `merged_at`, so these two are read together.
+                        "merged_at": if *merged { json!("2026-11-24T22:39:52Z") } else { Value::Null },
+                        "head": {"ref": format!("fix/{number}")},
+                    })
+                })
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    /// The layer numbers of one observation, bottom → top.
+    fn layer_numbers(status: &LinkStatus) -> Vec<u64> {
+        status
+            .layers
+            .as_ref()
+            .expect("a stack observation carries its layers")
+            .iter()
+            .map(|layer| layer.number)
+            .collect()
+    }
+
+    /// The real documents, exactly as `gh api repos/{owner}/{repo}/stacks/{N}`
+    /// returned them (greptimeteam/greptimedb 10811/10802/10494 and
+    /// cli/cli 13956). A hand-written fixture would only test the shape this
+    /// code ALREADY believes in.
+    fn real_stack(number: &str) -> Value {
+        serde_json::from_str(match number {
+            "10811" => include_str!("../tests/fixtures/stacks/10811.json"),
+            "10802" => include_str!("../tests/fixtures/stacks/10802.json"),
+            "10494" => include_str!("../tests/fixtures/stacks/10494.json"),
+            "13956" => include_str!("../tests/fixtures/stacks/13956.json"),
+            other => panic!("no fixture for stack {other}"),
+        })
+        .expect("a real stack document is JSON")
+    }
+
+    /// The chip's dot for a stack, decided by its LAYERS and never by a second
+    /// read: all merged is merged, all closed is closed, a partly landed stack
+    /// is in flight, and a stack of open layers is described by its BOTTOM one.
+    #[test]
+    fn a_stack_state_comes_from_its_layers_and_never_from_a_guess() {
+        let state = |open, layers: &[(u64, &str, bool, bool)]| {
+            stack_status(&stack_fixture(open, layers)).state
+        };
+        // Every layer landed: merged, whatever the stack's own flag says.
+        assert_eq!(
+            state(
+                false,
+                &[(1, "closed", false, true), (2, "closed", false, true)]
+            ),
+            MERGED
+        );
+        // Every layer closed WITHOUT merging: closed (and blocked).
+        assert_eq!(
+            state(
+                false,
+                &[(1, "closed", false, false), (2, "closed", false, false)]
+            ),
+            CLOSED
+        );
+        // One landed, one in flight: the stack is being landed layer by layer.
+        assert_eq!(
+            state(
+                true,
+                &[(1, "closed", false, true), (2, "open", false, false)]
+            ),
+            OPEN
+        );
+        // A real stack that ended with one merged layer and one closed one:
+        // the stack's OWN `open: false` is the only thing that can say so.
+        assert_eq!(
+            state(
+                false,
+                &[(1, "closed", false, true), (2, "closed", false, false)]
+            ),
+            CLOSED
+        );
+        // Every layer open: the BOTTOM one decides, because nothing above it
+        // can merge first. A draft on top does not hold the stack back.
+        assert_eq!(state(true, &[(1, "open", true, false)]), DRAFT);
+        assert_eq!(
+            state(true, &[(1, "open", true, false), (2, "open", true, false)]),
+            DRAFT
+        );
+        assert_eq!(
+            state(true, &[(1, "open", false, false), (2, "open", true, false)]),
+            OPEN
+        );
+    }
+
+    /// A layer closed without being merged is the ONE blocker a stack document
+    /// can show, and it is reported as such: the word rides in the line (a
+    /// live stack) and in `blockers`, which is what the chip's tooltip and the
+    /// `link_ref` tool read.
+    #[test]
+    fn a_closed_layer_blocks_the_stack_and_says_so() {
+        let status = stack_status(&stack_fixture(
+            true,
+            &[
+                (10803, "open", false, false),
+                (10804, "closed", false, false),
+                (10691, "open", false, false),
+            ],
+        ));
+        assert_eq!(status.state, OPEN);
+        assert!(status.blocked);
+        assert_eq!(status.blockers, vec![LAYER_CLOSED]);
+        assert!(
+            status.state_line.starts_with("进行中 · 层已关闭"),
+            "the reason follows the state word: {}",
+            status.state_line
+        );
+        assert!(
+            status.state_line.contains("3 层") && status.state_line.contains("底层 #10803"),
+            "{}",
+            status.state_line
+        );
+        // A TERMINAL stack lists no reason (the same rule a merged PR has),
+        // while the `blocked` AXIS keeps what the document said.
+        let closed = stack_status(&real_stack("13956"));
+        assert_eq!(closed.state, CLOSED);
+        assert!(closed.blocked, "a closed layer is still what happened");
+        assert!(closed.blockers.is_empty(), "{}", closed.state_line);
+        assert!(!closed.state_line.contains(LAYER_CLOSED));
+        // Nothing closed: nothing in the way.
+        let draft = stack_status(&real_stack("10811"));
+        assert!(!draft.blocked && draft.blockers.is_empty());
+    }
+
+    /// A layer whose document carries no `title` / `head.ref` keeps both
+    /// fields ABSENT — "not read" is not an empty string, and the wire does
+    /// not gain a field nobody answered.
+    #[test]
+    fn a_layer_without_a_title_or_head_keeps_them_absent() {
+        // A layer document that carries NEITHER field: both stay absent.
+        let bare = json!({
+            "number": 1,
+            "open": true,
+            "pull_requests": [{"number": 10803, "state": "open", "draft": true, "merged_at": null}],
+        });
+        let status = stack_status(&bare);
+        let layer = &status.layers.as_ref().expect("layers")[0];
+        assert_eq!(layer.title, None);
+        assert_eq!(layer.head_ref, None);
+        let json = serde_json::to_value(&status).unwrap();
+        assert!(
+            json["layers"][0].get("title").is_none() && json["layers"][0].get("head_ref").is_none(),
+            "{json}"
+        );
+        // A blank title is not a title either.
+        let blank = json!({
+            "number": 1,
+            "open": true,
+            "pull_requests": [{
+                "number": 7, "state": "open", "draft": false, "merged_at": null,
+                "title": "   ", "head": {"ref": ""},
+            }],
+        });
+        let blank_status = stack_status(&blank);
+        let layer = &blank_status.layers.as_ref().expect("layers")[0];
+        assert_eq!(layer.title, None, "a blank title was never read");
+        assert_eq!(layer.head_ref, None, "a blank branch was never read");
+    }
+
+    /// A document this cannot read is `unknown` — no dot, no layers, no claim.
+    #[test]
+    fn an_unreadable_stack_document_is_unknown() {
+        for broken in [
+            json!({}),
+            json!({"number": 10811, "open": true}),
+            json!({"number": 10811, "pull_requests": {}}),
+            // No layers: nothing to describe.
+            json!({"number": 10811, "open": true, "pull_requests": []}),
+            // A layer without a boolean `draft` cannot be classified.
+            json!({"number": 10811, "pull_requests": [{"number": 1, "state": "open"}]}),
+            // A state token a pull request never has.
+            json!({"number": 10811, "pull_requests": [
+                {"number": 1, "state": "open", "draft": false},
+                {"number": 2, "state": "locked", "draft": false},
+            ]}),
+            // A layer without a number is not a layer.
+            json!({"number": 10811, "pull_requests": [{"state": "open", "draft": false}]}),
+        ] {
+            assert_eq!(stack_status(&broken), LinkStatus::unknown(), "{broken}");
+        }
+    }
+
+    /// The wire shape: a stack carries `layers`, a pull request does not — and
+    /// neither gains a field the other already had.
+    #[test]
+    fn a_stack_serializes_its_layers_and_a_pr_does_not() {
+        let stack = stack_status(&real_stack("10811"));
+        let json = serde_json::to_value(&stack).unwrap();
+        assert_eq!(json["state"], DRAFT);
+        let layers = json["layers"].as_array().expect("a stack has layers");
+        assert_eq!(layers.len(), 4);
+        assert_eq!(layers[0]["number"], 10803);
+        assert_eq!(layers[0]["state"], DRAFT);
+        assert_eq!(layers[0]["draft"], true);
+        // The stack document carries each layer's own title and head branch,
+        // so BOTH travel with the layer, byte for byte as GitHub wrote them
+        // (the chip does not render them; nothing here is re-typed).
+        assert_eq!(
+            layers[0]["title"],
+            "feat(mito2,query): read each row by the cursor of the piece it belongs to"
+        );
+        assert_eq!(layers[0]["head_ref"], "fix/seqrange-per-piece-reads");
+        assert_eq!(
+            layers[3]["head_ref"], "rebuild/scan-identity-on-c",
+            "the TOP layer keeps its own branch: {layers:?}"
+        );
+        assert!(json.get("blocked").is_none(), "nothing blocked: {json}");
+        let pr = serde_json::to_value(pr_status(&pr_fixture(
+            "OPEN",
+            false,
+            None,
+            None,
+            Some("CLEAN"),
+            green_checks(),
+        )))
+        .unwrap();
+        assert!(pr.get("layers").is_none(), "a PR has no layers: {pr}");
+        assert_eq!(pr["state"], READY, "the PR shape is unchanged: {pr}");
+    }
+
+    /// The real stacks, mapped. These are the numbers a human reads off the
+    /// chip, checked against documents GitHub actually served.
+    #[test]
+    fn real_stacks_map_to_the_state_a_human_sees() {
+        // greptimeteam/greptimedb#10811: four draft layers, nothing merged.
+        let status = stack_status(&real_stack("10811"));
+        assert_eq!(status.state, DRAFT);
+        assert!(!status.blocked);
+        assert_eq!(layer_numbers(&status), [10803, 10804, 10691, 10810]);
+        assert!(
+            status
+                .state_line
+                .starts_with("草稿 · 4 层 · 4 草稿 · 底层 #10803 草稿"),
+            "{}",
+            status.state_line
+        );
+        // #10802: two open layers, then a draft on TOP — the bottom layer is
+        // not a draft, so the stack is in flight, not a draft.
+        let status = stack_status(&real_stack("10802"));
+        assert_eq!(status.state, OPEN);
+        assert!(!status.blocked);
+        assert_eq!(layer_numbers(&status), [10797, 10798, 10799]);
+        // #10494: one merged layer and two in flight.
+        let status = stack_status(&real_stack("10494"));
+        assert_eq!(status.state, OPEN);
+        assert!(!status.blocked);
+        assert_eq!(layer_numbers(&status), [10109, 10493, 10632]);
+        assert_eq!(status.layers.as_ref().unwrap()[0].state, MERGED);
+        assert!(
+            status.state_line.contains("1 已合并"),
+            "{}",
+            status.state_line
+        );
+    }
+
+    /// The command path: ONE `gh api repos/{owner}/{repo}/stacks/{N}` read for
+    /// the whole stack. The layers come from that same document, so a stack
+    /// never fans out into one PR read per layer (which would be N times the
+    /// rate limit for one chip). A refused or unreadable answer is `unknown`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stack_is_one_api_read_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("args.log");
+        let path = dir.path().join("gh");
+        let body = format!(
+            "echo \"$@\" >> '{log}'\ncat <<'EOF'\n{stack}\nEOF",
+            log = log.display(),
+            stack = real_stack("10811"),
+        );
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program = path.display().to_string();
+        let target = target_of(
+            "stack",
+            "https://github.com/greptimeteam/greptimedb/stack/10811",
+        );
+        let status = gh_status_with(&program, &target).await;
+        assert_eq!(status.state, DRAFT);
+        assert_eq!(layer_numbers(&status), [10803, 10804, 10691, 10810]);
+        let asked = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            asked.lines().collect::<Vec<_>>(),
+            ["api repos/greptimeteam/greptimedb/stacks/10811"],
+            "one read for the whole stack, never one per layer"
+        );
+        // A 404 (a stack number is not a PR number) and a non-JSON answer are
+        // both `unknown`, exactly like a PR's.
+        let refused = "#!/bin/sh\necho 'gh: Not Found (HTTP 404)' >&2; exit 1\n";
+        std::fs::write(&path, refused).unwrap();
+        assert_eq!(
+            gh_status_with(&program, &target).await,
+            LinkStatus::unknown()
+        );
+        std::fs::write(&path, "#!/bin/sh\necho 'not json'\n").unwrap();
+        assert_eq!(
+            gh_status_with(&program, &target).await,
+            LinkStatus::unknown()
         );
     }
 

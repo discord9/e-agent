@@ -913,13 +913,14 @@ pub(crate) struct ProjectedBackgroundTask {
     pub subagent_session_id: Option<String>,
 }
 
-/// One pull-request / issue / plain link recorded against a session in the
-/// `session_refs` row table. `label` is derived from the kind and URL for
-/// display (`owner/repo#14`, `host/owner/repo#14`, or `host/path` for a
-/// plain link) and is never stored: the URL remains the identity.
+/// One pull-request / issue / stacked-pull-request / plain link recorded
+/// against a session in the `session_refs` row table. `label` is derived from
+/// the kind and URL for display (`owner/repo#14`, `owner/repo⧉10811`,
+/// `host/owner/repo#14`, or `host/path` for a plain link) and is never stored:
+/// the URL remains the identity.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SessionRef {
-    /// `"pr"`, `"issue"`, or `"link"`.
+    /// `"pr"`, `"issue"`, `"stack"`, or `"link"`.
     pub kind: String,
     pub url: String,
     pub label: String,
@@ -929,12 +930,12 @@ pub struct SessionRef {
 /// place so the tool and the HTTP API phrase "unsupported" identically.
 pub(crate) const SESSION_REFS_UNSUPPORTED: &str = "this backend does not support session links";
 
-/// Validate a link kind. The table stores only these two values.
+/// Validate a link kind. The table stores only these values.
 pub(crate) fn validate_ref_kind(kind: &str) -> Result<(), String> {
     match kind {
-        "pr" | "issue" | "link" => Ok(()),
+        "pr" | "issue" | "stack" | "link" => Ok(()),
         other => Err(format!(
-            "unknown link kind {other:?}; expected \"pr\", \"issue\", or \"link\""
+            "unknown link kind {other:?}; expected \"pr\", \"issue\", \"stack\", or \"link\""
         )),
     }
 }
@@ -953,17 +954,17 @@ pub(crate) fn parse_ref_url(raw: &str) -> Result<url::Url, String> {
     Ok(parsed)
 }
 
-/// The GitHub pull request or issue one URL denotes — the ONE place that
-/// decision is made, for BOTH the stored URL and its kind.
+/// The GitHub pull request, issue, or stacked pull request one URL denotes —
+/// the ONE place that decision is made, for BOTH the stored URL and its kind.
 ///
 /// Only `github.com` (or `www.github.com`), without a port, with exactly
 /// `owner/repo/action/N` names an object: the action must match
 /// CASE-SENSITIVELY (`/Pull/27` is a page, not a pull request) and the number
 /// must parse as one (`+27` is 27). Such an object is canonicalized —
-/// `/pulls/N` → `/pull/N`, `owner/repo` lowercased, `?q`/`#fragment` dropped,
-/// because the URL is its identity. Anything else — another forge's
-/// `issues/7` (which no watcher could ever read), a GitHub page that is not
-/// an object (`/pull/27/files`) — is NOT an object.
+/// `/pulls/N` → `/pull/N`, `/stacks/N` → `/stack/N`, `owner/repo` lowercased,
+/// `?q`/`#fragment` dropped, because the URL is its identity. Anything else —
+/// another forge's `issues/7` (which no watcher could ever read), a GitHub
+/// page that is not an object (`/pull/27/files`) — is NOT an object.
 fn github_object(parsed: &url::Url) -> Option<(&'static str, String)> {
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
     if host.strip_prefix("www.").unwrap_or(&host) != "github.com" || parsed.port().is_some() {
@@ -976,6 +977,10 @@ fn github_object(parsed: &url::Url) -> Option<(&'static str, String)> {
     let (kind, action) = match *action {
         "pull" | "pulls" => ("pr", "pull"),
         "issues" | "issue" => ("issue", "issues"),
+        // A GitHub stacked pull request lives under `/stack/N`, and N is the
+        // STACK's own number — not the number of any PR in it. It is an
+        // object like the other two, so it is canonicalized the same way.
+        "stack" | "stacks" => ("stack", "stack"),
         _ => return None,
     };
     let number = number.parse::<u64>().ok()?;
@@ -1101,7 +1106,8 @@ pub fn session_ref_label(raw: &str) -> String {
 
 /// The display label for one stored link, respecting its kind. A plain
 /// `link` is always `host/path` (no `#N`); PRs and issues keep
-/// `owner/repo#N` / `host/owner/repo#N`.
+/// `owner/repo#N` / `host/owner/repo#N`, and a stack reads `owner/repo⧉N` —
+/// its number is a different number space, so it cannot wear the `#`.
 pub fn session_ref_label_for_kind(kind: &str, raw: &str) -> String {
     let Ok(parsed) = parse_ref_url(raw) else {
         return raw.to_owned();
@@ -1129,7 +1135,14 @@ fn pr_issue_label(parsed: &url::Url) -> String {
     let marker = segments.iter().position(|segment| {
         matches!(
             *segment,
-            "pull" | "pulls" | "issues" | "issue" | "merge_requests" | "pull-requests"
+            "pull"
+                | "pulls"
+                | "issues"
+                | "issue"
+                | "merge_requests"
+                | "pull-requests"
+                | "stack"
+                | "stacks"
         )
     });
     if let Some(index) = marker {
@@ -1145,7 +1158,14 @@ fn pr_issue_label(parsed: &url::Url) -> String {
             if before.len() >= 2 {
                 let owner = before[before.len() - 2];
                 let repo = before[before.len() - 1];
-                let base = format!("{owner}/{repo}#{number}");
+                // A stack number is its own space, so it never wears the `#`
+                // a pull request number wears: `⧉10811` is a stack.
+                let sep = if matches!(segments[index], "stack" | "stacks") {
+                    "⧉"
+                } else {
+                    "#"
+                };
+                let base = format!("{owner}/{repo}{sep}{number}");
                 return if host == "github.com" || host == "www.github.com" {
                     base
                 } else {
@@ -5833,6 +5853,16 @@ mod tests {
             session_ref_label_for_kind("pr", "https://github.com/discord9/e-agent/pull/25"),
             "discord9/e-agent#25"
         );
+        // A stack number is a different number space, so its label cannot wear
+        // the `#` a pull request wears.
+        assert_eq!(
+            session_ref_label_for_kind("stack", "https://github.com/discord9/e-agent/stack/10811"),
+            "discord9/e-agent\u{29c9}10811"
+        );
+        assert_eq!(
+            session_ref_label("https://github.com/discord9/e-agent/stack/10811"),
+            "discord9/e-agent\u{29c9}10811"
+        );
     }
 
     #[test]
@@ -5927,6 +5957,19 @@ mod tests {
                 "https://github.com/acme/r/pull/+27",
                 "pr",
                 "https://github.com/acme/r/pull/27",
+            ),
+            // A stack is an object of its own: `/stacks/N` (what the API
+            // calls it) canonicalizes to `/stack/N`, and its number is NOT a
+            // pull request number.
+            (
+                "https://github.com/Acme/R/stacks/10811?tab=1#top",
+                "stack",
+                "https://github.com/acme/r/stack/10811",
+            ),
+            (
+                "https://github.com/acme/r/stack/10811",
+                "stack",
+                "https://github.com/acme/r/stack/10811",
             ),
         ] {
             assert_eq!(

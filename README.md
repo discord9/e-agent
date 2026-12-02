@@ -418,7 +418,7 @@ The `/api` surface (JSON except for the SSE endpoint):
 | GET | `/api/tasks` | running background tasks, all sessions |
 | DELETE | `/api/sessions/{id}/tasks/{task_id}` | cancel one background task |
 | GET | `/api/sessions/{id}/tasks/{task_id}/output` | full output of a running bash task |
-| GET | `/api/sessions/{id}/refs/status` | per-link chip state + one-line detail, `gh`-backed, 60-second memory cache; `?cache_only=1` answers the last known observation (state + `blocked` + `state_age_secs`, plus `watching: "stopped"` and its `reason` when the watcher gave up) without ever asking `gh`, which is what the 2-second heartbeat reads |
+| GET | `/api/sessions/{id}/refs/status` | per-link chip state + one-line detail, `gh`-backed, 60-second memory cache; `?cache_only=1` answers the last known observation (state + `blocked` + `state_age_secs`, plus `watching: "stopped"` and its `reason` when the watcher gave up) without ever asking `gh`, which is what the 2-second heartbeat reads; a stack's entry also carries `layers` (`[{number, state, draft, title, head_ref}]`, bottom → top, `title`/`head_ref` absent when unread) — the sidebar's `refs[]` list never does |
 | POST | `/api/sessions/{id}/refs/watch` | "check now": wake the live session's PR watcher for one ordinary poll (202 `woken` / `nothing` / `rate-limited`, 409 when there is no watcher) |
 | GET | `/api/refs/search?number=29` | ids of this workspace's sessions whose stored link IS PR/issue 29 (`…/pull/29` or `…/issues/29`); `supported: false` on JSONL — the sidebar filter's number union |
 
@@ -433,21 +433,27 @@ A session can hold pull-request, issue, and plain links (`link_ref`,
 — a subagent is offered none of the three and never watches anything, because
 it exists to finish one delegated task and must not start turns of its own).
 A link is named ONE way — `ref`: a number (`27` or `#27`, and no other
-spelling: a prefix may not declare a kind) or a full URL. No input states a
+spelling: a prefix may not declare a kind), an `owner/repo/stack/N` stack path,
+or a full URL. No input states a
 kind: a number is resolved against the session's git `origin`/`repo` and GitHub
 decides whether it is a pull request or an issue (one repository shares one
 number space, and only a pull request carries GitHub's `pull_request` field).
 When GitHub cannot answer — the number exists nowhere, or the lookup cannot run
 — the add is an error and NOTHING is stored: a guessed kind would file a row, a
 chip and a watch against the wrong object, so pass the full URL instead. A
-URL's path decides (`/pull/N` → pull request, `/issues/N` → issue) and every
-other URL is a plain link. The web editor's single input takes the same forms,
+URL's path decides (`/pull/N` → pull request, `/issues/N` → issue, `/stack/N`
+→ a **stacked pull request**) and every
+other URL is a plain link. A stack's number is a number space of its OWN — the
+`/pulls/N` page for a stack number is a 404 — so no bare number can name one:
+the spellings are `owner/repo/stack/N` and a `/stack/N` URL. The web editor's
+single input takes the same forms,
 and a link is removed by the exact URL `list_refs` returned (never by number).
 A
-GitHub PR/issue link is stored as the OBJECT it denotes: the URL is
+GitHub PR/issue/stack link is stored as the OBJECT it denotes: the URL is
 canonicalized on the way in (`https://github.com/Owner/Repo/pull/27#discussion`
 → `https://github.com/owner/repo/pull/27`, `/pulls/` → `/pull/`, an issue keeps
-`/issues/`), so one pull request is one row however it was typed, and adding
+`/issues/`, `/stacks/` → `/stack/`), so one pull request is one row however it
+was typed, and adding
 another spelling of a linked object is an idempotent no-op that returns the
 existing row. Every other URL is stored exactly as given. Existing databases are
 normalized once on open (a fragment and a differently-cased duplicate collapse
@@ -501,6 +507,32 @@ closes it; moving away closes after a short grace so the pointer can travel
 into it; focusing the chip and tabbing enters its links. The expanded editor
 row is the same clickable link. A plain link has no dot and no status.
 
+A **stack** is the same chip in the same place with the same one dot; what it
+adds is its layers, flat inside that chip:
+`⧉10811: 10803 → 10804 → 10691 → 10810`. The stack's own number wears `⧉`
+(never `#` — a stack number is not a PR number), shortened to `⧉10811` in the
+session's own repository exactly like `#27`, and every layer number is a
+new-tab link to that pull request's `/pull/N`. `→` is plain text, the numbers
+are written in full, and a layer paints no dot of its own: the chip keeps the
+single dot that describes the WHOLE stack. Everything comes from ONE
+`gh api repos/{owner}/{repo}/stacks/{N}` read — `pull_requests` is already in
+layer order (bottom → top) and carries each layer's `state`, `draft` and
+`merged_at`, so a stack never fans out into one PR read per layer. The stack's
+dot is decided from those layers and never guessed: all layers merged →
+`merged`; all closed without merging → `closed`; the stack document says
+`open: false` → `closed` (a real stack can end with one merged layer and one
+closed one); some layers landed and some still in flight → `open`; every layer
+open → the BOTTOM layer decides, because nothing above it can merge first
+(`draft` if it is a draft, else `open`). There is no `ready`/`approved` for a
+stack: one REST read has no checks and no review decision, and neither is
+invented. The one blocker a stack documents is its own word — `层已关闭`, a
+layer that was closed without being merged, so the stack can never land as
+stacked. The state line reads like `草稿 · 4 层 · 4 草稿 · 底层 #10803 草稿`.
+Its popover keeps the same rows (the title row becomes `owner/repo stack #N`,
+linked to the stack, the state line follows); the layers live on the chip, not
+in the popover. A stack link is never watched and never enters the sidebar's
+`refs` line — the sidebar keeps treating it like any other non-PR/issue link.
+
 Statuses are read from the `gh` CLI, cached in memory for 60 seconds per
 (repo, number), and never written to the session store. They are read when a
 frontend opens a session's links, when a link is added (one immediate,
@@ -520,10 +552,11 @@ when the in-memory cache already holds an observation: a cache miss omits the
 field (no placeholder, no `gh` call from the tool), a failed observation is
 `"unknown"`, and a successful one is the lifecycle token (`open`, `draft`,
 `ready`, `approved`, `merged`, `closed`). The second axis rides beside it as
-`blocked` — a list of the blocker words (`["合并冲突"]`, `["检查失败"]`, …),
-absent when nothing is in the way — so a caller never has to read the token to
-find out whether the link wants something. A plain link never has a status
-field.
+`blocked` — a list of the blocker words (`["合并冲突"]`, `["检查失败"]`,
+`["层已关闭"]`, …), absent when nothing is in the way — so a caller never has
+to read the token to find out whether the link wants something. Stacks are
+listed in their own `stacks` array (label `owner/repo⧉10811`) so `prs` and
+`issues` keep their exact shape. A plain link never has a status field.
 
 #### PR/issue watcher
 
@@ -758,8 +791,11 @@ starts.
   ETag/rate-limit handling, and drops merged/closed links. A chip's state stays
   a 60-second in-memory `gh` read (`unknown` whenever that read fails), with no
   status for plain links.
-- No cross-forge link canonicalization: only GitHub PR/issue object URLs are
-  folded into one row. A GitLab or plain URL keeps the text it was given, so
+- No stack watcher, no GraphQL `stack`/`stackEntry`, no per-layer PR read, no
+  sidebar expansion of layers: a stack's one observation is one REST read taken
+  on demand by the chip. `refs[]` (the sidebar's list) does not carry `layers`.
+- No cross-forge link canonicalization: only GitHub PR/issue/stack object URLs
+  are folded into one row. A GitLab or plain URL keeps the text it was given, so
   two spellings of it remain two links.
 - The web server has no multi-user model: one token, one workspace per process.
 - Windows support is narrower than Linux (see the sandbox notes above).

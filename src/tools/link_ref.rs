@@ -1,10 +1,11 @@
-//! Session PR/issue/plain links, split by verb: `link_ref` adds,
+//! Session PR/issue/stack/plain links, split by verb: `link_ref` adds,
 //! `unlink_ref` removes, `list_refs` reads. The URL is the identity. The one
 //! input is `ref` — a number, resolved against the session workspace's
 //! `origin` remote (or an explicit `repo`) and DETECTED as a PR or an issue
-//! through GitHub, only where that mapping is known (github.com), or a full
-//! URL, whose own path says what it is. No input states a kind; `kind` is
-//! stored and derived.
+//! through GitHub, only where that mapping is known (github.com); a
+//! `owner/repo/stack/N` path (a stack number is its own number space, so no
+//! bare number can name one); or a full URL, whose own path says what it is.
+//! No input states a kind; `kind` is stored and derived.
 
 use std::path::Path;
 
@@ -34,7 +35,7 @@ fn ref_spec(name: &str, description: &str) -> ToolSpec {
             "properties": {
                 "ref": {
                     "type": "string",
-                    "description": "a pull request, issue, or plain link: a number (27 or #27) resolved against this workspace's git origin, or a full http(s) URL"
+                    "description": "a pull request, issue, stacked pull request, or plain link: a number (27 or #27) resolved against this workspace's git origin, an owner/repo/stack/N stack path, or a full http(s) URL"
                 },
                 "repo": {
                     "type": "string",
@@ -57,13 +58,17 @@ impl Tool for LinkRef {
              pull request or an issue, because one repository shares a number space), resolved \
              against this workspace's git `origin` when it is a github.com remote, or against \
              an explicit `repo` (owner/repo, or github.com/owner/repo), or a full `url`: a \
-             GitHub `/pull/N` or `/issues/N` URL is that pull request or issue, and every \
+             GitHub `/pull/N`, `/issues/N` or `/stack/N` URL is that pull request, issue, or \
+             stacked pull request, `owner/repo/stack/N` is that stack (its number is its own \
+             space, so no bare number can name it), and every \
              other URL is a plain link. A number GitHub cannot answer for — not found, or the \
              lookup could not run — is an ERROR and nothing is stored: pass the full URL \
              instead. Returns the session's current links: \
              {\"prs\": [{\"label\": \"owner/repo#25\", \"url\": \
              \"https://github.com/owner/repo/pull/25\", \"status\": \"ready\"}], \"issues\": \
-             [...], \"links\": [...]}. `status` appears only when this process already has a \
+             [...], \"stacks\": [{\"label\": \"owner/repo⧉10811\", \"url\": \
+             \"https://github.com/owner/repo/stack/10811\", \"status\": \"draft\"}], \"links\": \
+             [...]}. `status` appears only when this process already has a \
              cached observation; a cache miss omits it (no fetch is made), and a failed \
              observation is \"unknown\".",
         )
@@ -86,7 +91,7 @@ impl Tool for UnlinkRef {
              Removing something that is not linked is an error naming it. Returns the \
              session's current links: {\"prs\": [{\"label\": \
              \"owner/repo#25\", \"url\": \"https://github.com/owner/repo/pull/25\", \
-             \"status\": \"ready\"}], \"issues\": [...], \"links\": [...]}. `status` appears \
+             \"status\": \"ready\"}], \"issues\": [...], \"stacks\": [...], \"links\": [...]}. `status` appears \
              only when this process already has a cached observation; a cache miss omits it \
              (no fetch is made), and a failed observation is \"unknown\".",
         )
@@ -108,7 +113,7 @@ impl Tool for ListRefs {
                           it to `unlink_ref` verbatim, because two links can share a label \
                           (`example.org/search?q=a` vs `?q=b`). The result is {\"prs\": \
                           [{\"label\": \"owner/repo#25\", \"url\": \"https://github.com/owner/repo/pull/25\", \
-                          \"status\": \"ready\"}], \"issues\": [...], \"links\": [...]}. \
+                          \"status\": \"ready\"}], \"issues\": [...], \"stacks\": [...], \"links\": [...]}. \
                           `status` appears only when this process already has a cached observation; \
                           a cache miss omits it (no fetch is made), and a failed observation is \"unknown\"."
                 .into(),
@@ -249,6 +254,14 @@ fn parse_selector(tool: &str, object: &Map<String, Value>) -> Result<Selector, S
     if let Some(number) = number_of(&text) {
         return Ok(Selector::Number { number, repo });
     }
+    if let Some(url) = stack_path(&text) {
+        if repo.is_some() {
+            return Err(format!(
+                "{tool} `repo` only applies to a number, not to a stack path"
+            ));
+        }
+        return Ok(Selector::Url { url });
+    }
     if repo.is_some() {
         return Err(format!(
             "{tool} `repo` only applies to a number, not to a URL"
@@ -257,6 +270,33 @@ fn parse_selector(tool: &str, object: &Map<String, Value>) -> Result<Selector, S
     Ok(Selector::Url {
         url: text.trim().to_owned(),
     })
+}
+
+/// `owner/repo/stack/N` as a `ref` spells a STACKED pull request. It is the
+/// one object whose number lives in its own space, so no bare number can name
+/// it — `10811` is a PR number, not stack 10811. The path is turned into the
+/// GitHub URL the ONE classifier already reads, so a stack typed as a path and
+/// the same stack typed as a URL land on the same canonical row.
+fn stack_path(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    if text.contains("://") {
+        return None;
+    }
+    let parts: Vec<&str> = text.split('/').filter(|part| !part.is_empty()).collect();
+    let [owner, repo, action, number] = parts.as_slice() else {
+        return None;
+    };
+    if !matches!(*action, "stack" | "stacks") {
+        return None;
+    }
+    let usable = |part: &str| !part.is_empty() && !part.chars().any(char::is_whitespace);
+    if !usable(owner) || !usable(repo) {
+        return None;
+    }
+    let number = number.parse::<u64>().ok().filter(|number| *number > 0)?;
+    Some(format!(
+        "https://{GITHUB_HOST}/{owner}/{repo}/stack/{number}"
+    ))
 }
 
 /// The number a `ref` spells: exactly `^#?[0-9]+$`, applied to the
@@ -316,6 +356,11 @@ async fn resolve_selector(
 fn render(refs: Vec<SessionRef>) -> String {
     let mut prs = Vec::new();
     let mut issues = Vec::new();
+    // Stacks get their own array rather than joining `links`: a stack is an
+    // OBJECT with a state, not a plain URL, and its number is a different
+    // number space than `prs`' — mixing the two would make `#10811` and
+    // `⧉10811` look like the same thing.
+    let mut stacks = Vec::new();
     let mut links = Vec::new();
     for link in refs {
         // The cache is consulted, never filled: `status` is present only when
@@ -337,10 +382,11 @@ fn render(refs: Vec<SessionRef>) -> String {
         match link.kind.as_str() {
             "pr" => prs.push(entry),
             "issue" => issues.push(entry),
+            "stack" => stacks.push(entry),
             _ => links.push(entry),
         }
     }
-    json!({ "prs": prs, "issues": issues, "links": links }).to_string()
+    json!({ "prs": prs, "issues": issues, "stacks": stacks, "links": links }).to_string()
 }
 
 fn optional_string(value: Option<&Value>, name: &str) -> Result<Option<String>, String> {
@@ -878,7 +924,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             linked,
-            r#"{"prs":[{"label":"acme/widget#25","url":"https://github.com/acme/widget/pull/25"}],"issues":[],"links":[]}"#
+            r#"{"prs":[{"label":"acme/widget#25","url":"https://github.com/acme/widget/pull/25"}],"issues":[],"stacks":[],"links":[]}"#
         );
         let stored = store.list_refs(root, "refs-upper").await.unwrap();
         assert_eq!(
@@ -901,7 +947,7 @@ mod tests {
         )
         .await
         .expect("the URL form must unlink what it just linked");
-        assert_eq!(unlinked, r#"{"prs":[],"issues":[],"links":[]}"#);
+        assert_eq!(unlinked, r#"{"prs":[],"issues":[],"stacks":[],"links":[]}"#);
     }
 }
 
@@ -957,7 +1003,7 @@ mod tool_tests {
         ]);
         assert_eq!(
             rendered,
-            r#"{"prs":[{"label":"acme/widget#25","url":"https://github.com/acme/widget/pull/25"}],"issues":[{"label":"gitlab.com/acme/widget#22","url":"https://gitlab.com/acme/widget/-/issues/22"}],"links":[{"label":"example.com/docs/x","url":"https://example.com/docs/x"}]}"#
+            r#"{"prs":[{"label":"acme/widget#25","url":"https://github.com/acme/widget/pull/25"}],"issues":[{"label":"gitlab.com/acme/widget#22","url":"https://gitlab.com/acme/widget/-/issues/22"}],"stacks":[],"links":[{"label":"example.com/docs/x","url":"https://example.com/docs/x"}]}"#
         );
     }
 
@@ -1019,7 +1065,7 @@ mod tool_tests {
         .unwrap();
         assert_eq!(
             linked,
-            r#"{"prs":[{"label":"discord9/e-agent#25","url":"https://github.com/discord9/e-agent/pull/25"}],"issues":[],"links":[]}"#
+            r#"{"prs":[{"label":"discord9/e-agent#25","url":"https://github.com/discord9/e-agent/pull/25"}],"issues":[],"stacks":[],"links":[]}"#
         );
         let listed = execute("list_refs", &store, root, workspace, "s", &json!({}))
             .await
@@ -1038,7 +1084,7 @@ mod tool_tests {
         )
         .await
         .unwrap();
-        assert_eq!(unlinked, r#"{"prs":[],"issues":[],"links":[]}"#);
+        assert_eq!(unlinked, r#"{"prs":[],"issues":[],"stacks":[],"links":[]}"#);
     }
 
     /// Item A: the tool stores and reports the OBJECT a GitHub URL denotes.
@@ -1050,7 +1096,7 @@ mod tool_tests {
     async fn an_alias_of_a_linked_pr_is_the_same_one_link() {
         let store = in_memory_store().await;
         let root = std::path::Path::new("/not-a-repo");
-        let canonical = r#"{"prs":[{"label":"alias-probe/widget#27","url":"https://github.com/alias-probe/widget/pull/27"}],"issues":[],"links":[]}"#;
+        let canonical = r#"{"prs":[{"label":"alias-probe/widget#27","url":"https://github.com/alias-probe/widget/pull/27"}],"issues":[],"stacks":[],"links":[]}"#;
         for alias in [
             "https://github.com/Alias-Probe/Widget/pull/27#discussion_r1729",
             "https://github.com/ALIAS-PROBE/WIDGET/pulls/27/",
@@ -1079,7 +1125,7 @@ mod tool_tests {
         )
         .await
         .unwrap();
-        assert_eq!(unlinked, r#"{"prs":[],"issues":[],"links":[]}"#);
+        assert_eq!(unlinked, r#"{"prs":[],"issues":[],"stacks":[],"links":[]}"#);
     }
 
     /// Item 5: two links that render to the same label stay distinguishable,
@@ -1667,7 +1713,7 @@ mod tool_tests {
         .unwrap();
         assert_eq!(
             linked,
-            r#"{"prs":[],"issues":[],"links":[{"label":"example.com/docs/x","url":"https://example.com/docs/x"}]}"#
+            r#"{"prs":[],"issues":[],"stacks":[],"links":[{"label":"example.com/docs/x","url":"https://example.com/docs/x"}]}"#
         );
         let listed = execute("list_refs", &store, root, None, "s", &json!({}))
             .await
@@ -1683,7 +1729,7 @@ mod tool_tests {
         )
         .await
         .unwrap();
-        assert_eq!(unlinked, r#"{"prs":[],"issues":[],"links":[]}"#);
+        assert_eq!(unlinked, r#"{"prs":[],"issues":[],"stacks":[],"links":[]}"#);
         let error = execute(
             "unlink_ref",
             &store,
@@ -1772,6 +1818,121 @@ mod tool_tests {
         ] {
             assert_eq!(number_of(not_a_number), None, "{not_a_number}");
         }
+    }
+
+    /// A stack number is a different number space, so it cannot be spelled as
+    /// a bare number: the ONE form that names it is `owner/repo/stack/N`, which
+    /// resolves to the same canonical URL the URL form does. Nothing else in
+    /// that shape is read as a stack.
+    #[test]
+    fn a_stack_is_named_by_its_repo_path_never_by_a_bare_number() {
+        let parse = |value: Value| parse_selector("link_ref", value.as_object().unwrap());
+        for spelling in [
+            "acme/widget/stack/10811",
+            " acme/widget/stacks/10811 ",
+            "/acme/widget/stack/10811",
+        ] {
+            match parse(json!({ "ref": spelling })).unwrap() {
+                Selector::Url { url } => assert_eq!(
+                    crate::session_store::canonical_ref_object(&url).unwrap(),
+                    (
+                        "stack",
+                        "https://github.com/acme/widget/stack/10811".to_owned()
+                    ),
+                    "{spelling}"
+                ),
+                _ => panic!("{spelling} is a stack URL, not a number"),
+            }
+        }
+        // The number itself stays a NUMBER selector: GitHub decides what PR or
+        // issue 10811 is, and nothing may quietly call it a stack.
+        assert!(matches!(
+            parse(json!({ "ref": "10811" })).unwrap(),
+            Selector::Number { number: 10811, .. }
+        ));
+        for not_a_stack in [
+            "acme/widget/pull/10811",
+            "acme/widget/stack/",
+            "acme/widget/stack/not-a-number",
+            "acme/widget/stack/0",
+            "acme/widget/extra/stack/10811",
+            "acme/widget/issues/7",
+        ] {
+            assert_eq!(stack_path(not_a_stack), None, "{not_a_stack}");
+        }
+        // `repo` names a repository for a NUMBER only — a stack path already
+        // carries its own.
+        assert!(parse(json!({"ref": "a/b/stack/1", "repo": "a/b"})).is_err());
+    }
+
+    /// A stack is stored as its own kind with its own canonical URL and its
+    /// own label — and it lands in `stacks`, never in `links` or `prs`, so the
+    /// two PRE-EXISTING arrays keep their exact shape.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_stack_is_linked_as_a_stack_and_lists_beside_prs_and_issues() {
+        let store = in_memory_store().await;
+        let root = std::path::Path::new("/not-a-repo");
+        let linked: Value = serde_json::from_str(
+            &execute(
+                "link_ref",
+                &store,
+                root,
+                None,
+                "s",
+                &json!({ "ref": "acme/widget/stack/10811" }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(linked["prs"].as_array().unwrap().len(), 0);
+        assert_eq!(linked["issues"].as_array().unwrap().len(), 0);
+        assert_eq!(linked["links"].as_array().unwrap().len(), 0);
+        assert_eq!(linked["stacks"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            linked["stacks"][0]["url"],
+            "https://github.com/acme/widget/stack/10811"
+        );
+        assert_eq!(linked["stacks"][0]["label"], "acme/widget\u{29c9}10811");
+        // The idempotent re-add of another spelling is the SAME row: the URL
+        // is the identity, so a stack typed as a path and as a URL collapse.
+        let linked: Value = serde_json::from_str(
+            &execute(
+                "link_ref",
+                &store,
+                root,
+                None,
+                "s",
+                &json!({ "ref": "https://github.com/Acme/Widget/stacks/10811" }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(linked["stacks"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            linked["stacks"][0]["url"],
+            "https://github.com/acme/widget/stack/10811"
+        );
+        // A PR keeps its own array and its own label: the stack did not move
+        // the pre-existing shapes.
+        let linked: Value = serde_json::from_str(
+            &execute(
+                "link_ref",
+                &store,
+                root,
+                None,
+                "s",
+                &json!({ "ref": "https://github.com/acme/widget/pull/27" }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(linked["prs"].as_array().unwrap().len(), 1);
+        assert_eq!(linked["prs"][0]["label"], "acme/widget#27");
+        assert_eq!(linked["stacks"].as_array().unwrap().len(), 1);
     }
 
     /// The tool's status field is a CACHE READ, never a fetch. A cold cache
