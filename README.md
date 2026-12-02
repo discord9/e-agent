@@ -546,14 +546,32 @@ closes it; moving away closes after a short grace so the pointer can travel
 into it; focusing the chip and tabbing enters its links. The expanded editor
 row is the same clickable link. A plain link has no dot and no status.
 
-A **stack** is the same chip in the same place with the same one dot; what it
-adds is its layers, flat inside that chip:
-`⧉10811: 10803 → 10804 → 10691 → 10810`. The stack's own number wears `⧉`
-(never `#` — a stack number is not a PR number), shortened to `⧉10811` in the
-session's own repository exactly like `#27`, and every layer number is a
-new-tab link to that pull request's `/pull/N`. `→` is plain text, the numbers
-are written in full, and a layer paints no dot of its own: the chip keeps the
-single dot that describes the WHOLE stack. Everything comes from ONE
+A **stack** is not one chip holding a chain: it is a group of chips, one per
+thing you can open —
+
+```
+(⧉ 10811): (● 10803) → (● 10804) → (● 10691) → (● 10810)
+```
+
+— where each pair of parentheses is one independent chip. The stack itself is
+one ordinary chip in the usual place (`.chat-ref-chip.stack`, the neutral
+`--base01` border) with the one dot that describes the WHOLE stack. Right
+behind it comes the plain text `:` (outside every chip), then **one ordinary PR
+chip per layer** (`(● 10803)`, `.chat-ref-chip.pr` — its own dot, its own state,
+linked to that pull request's `/pull/N`), with the plain text `->` between
+layers only. The stack's own number wears `⧉` (never `#` — a stack number is
+not a PR number) and is printed `⧉ 10811`: `⧉` is a marker, not part of the
+number, so the chip keeps a space after it (the backend `short` is `⧉10811`,
+the chip inserts the space) and shortens it exactly like `#27` in the session's
+own repository.
+
+Each layer chip's dot comes from that layer's OWN `state` in the stack document
+(`merged` / `closed` / `draft` / `open`), never from a second read: a layer's
+pull request is not in `refs` (you linked the stack, not its layers), so
+`/refs/status` has no entry for it and no request is ever made for one. A layer
+chip has no `×` (a layer is not a link you added) and its popover is the
+ordinary PR popover: the title row is the layer's own title linked to that PR,
+the state line is the state word. Everything comes from ONE
 `gh api repos/{owner}/{repo}/stacks/{N}` read — `pull_requests` is already in
 layer order (bottom → top) and carries each layer's `state`, `draft` and
 `merged_at`, so a stack never fans out into one PR read per layer. The stack's
@@ -574,10 +592,14 @@ for a stack: one REST read has no checks and no review decision, and neither is
 invented. The one blocker a stack documents is its own word — `层已关闭`, a
 layer that was closed without being merged, so the stack can never land as
 stacked. The state line reads like `草稿 · 4 层 · 4 草稿 · 底层 #10803 草稿`.
-Its popover keeps the same rows (the title row becomes `owner/repo stack #N`,
-linked to the stack, the state line follows); the layers live on the chip, not
-in the popover. A stack link is never watched and never enters the sidebar's
-`refs` line — the sidebar keeps treating it like any other non-PR/issue link.
+The stack chip's popover keeps the same rows (the title row becomes
+`owner/repo stack #N`, linked to the stack, the state line follows); the layers
+are their own chips beside it, not popover rows. The 2-second heartbeat updates
+them in place: a layer whose `state` changed repaints that one layer's dot (the
+same chip, the same dot node — an open popover and keyboard focus survive), and
+only a changed layer SET (a layer added or dropped) redraws the stack's group.
+A stack link is never watched and never enters the sidebar's `refs` line — the
+sidebar keeps treating it like any other non-PR/issue link.
 A stack URL that was stored as a plain `link` before stacks existed is repaired
 on the next connect (a database-wide normalization pass re-kinds exactly that
 one case into `stack`); nothing else is ever re-derived from a URL.

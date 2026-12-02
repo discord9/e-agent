@@ -25,17 +25,26 @@ does not yet follow semantic versioning strictly.
 
 ### Added
 
-- **GitHub stacked pull requests are linkable, with their layers on the chip** —
+- **GitHub stacked pull requests are linkable, with one chip per layer** —
   a new link kind `stack`. `link_ref` takes `owner/repo/stack/N` (or a
   `/stack/N` URL) and stores `https://github.com/owner/repo/stack/N`; its number
   is a number space of its own (the `/pulls/N` page for it is a 404), so no
   bare number can name one, and the list answer grows a `stacks` array so `prs`
-  and `issues` keep their exact shape. The web chip is an ordinary
-  `.chat-ref-chip` with the ordinary single dot, plus the layers flat after the
-  label: `⧉10811: 10803 → 10804 → 10691 → 10810` — every layer number a
-  new-tab link to that `/pull/N`, `→` plain text, no per-layer dot (`⧉` instead
-  of `#`, because a stack number is not a PR number). ONE
-  `gh api repos/{owner}/{repo}/stacks/{N}` read backs the whole chip: the
+  and `issues` keep their exact shape. The web strip renders a stack as a GROUP of
+  independent chips, one per thing you can open:
+  `(⧉ 10811): (● 10803) → (● 10804) → (● 10691) → (● 10810)`. The stack
+  itself is one ordinary `.chat-ref-chip.stack` carrying the ordinary single dot
+  that describes the whole stack, printed `⧉ 10811` (`⧉` instead of `#`,
+  because a stack number is not a PR number; the marker is not part of the
+  number, so the chip keeps a space after it). Right behind it comes the plain
+  text `:` — outside every chip — then one ordinary PR chip per layer (its OWN
+  dot from that layer's `state`, its own `/pull/N` link), with the plain text
+  `→` between layers only. A layer chip has no `×` (a layer is not a link you
+  added) and never asks for a status of its own: a layer's PR is not in `refs`,
+  so `/refs/status` has no entry for it. The 2-second heartbeat repaints a
+  changed layer's dot in place (same chip, same dot node — an open popover and
+  keyboard focus survive) and only a changed layer SET redraws the group. ONE
+  `gh api repos/{owner}/{repo}/stacks/{N}` read backs the whole group: the
   document's `pull_requests` is already in layer order and carries each layer's
   `state`/`draft`/`merged_at`, so nothing fans out per layer. The stack's state
   is never guessed — all merged → `merged`, all closed → `closed`, the stack's
@@ -51,8 +60,9 @@ does not yet follow semantic versioning strictly.
   layer closed without being merged is the one blocker this document can show,
   with its own word `层已关闭`. `GET /refs/status` carries a stack's `layers`
   (`[{number, state, draft, title, head_ref}]`, bottom → top — both extra
-  fields come from the SAME document, so they cost no read; the chip does not
-  render them) everywhere the stack is read
+  fields come from the SAME document, so they cost no read; each layer's chip
+  paints its own `state` and its `title` in that chip's popover) everywhere the
+  stack is read
   (fresh, cached, `cache_only=1`); the sidebar's `refs[]` list does not, and the
   sidebar keeps treating a stack like any other non-PR/issue link. A stack is
   NOT watched: no tick, no GraphQL, no per-layer PR read — so its add warms the

@@ -1282,8 +1282,8 @@ async function main(){
       const stackStatus={
         state:"draft", state_line:"草稿 · 4 层 · 4 草稿 · 底层 #10803 草稿",
         layers:[
-          {number:10803, state:"draft", draft:true},
-          {number:10804, state:"draft", draft:true},
+          {number:10803, state:"draft", draft:true, title:"第一层：加一层缓存"},
+          {number:10804, state:"draft", draft:true, title:"第二层：复用那个缓存"},
           {number:10691, state:"draft", draft:true},
           {number:10810, state:"draft", draft:true},
         ],
@@ -1420,28 +1420,65 @@ async function main(){
           globalThis.fetch=beforeFetch;
         }
       };
-      focusedChk("one chip per link", chips.length===5, "got "+chips.length);
-      /* stack：**同一颗 chip**、同一个点、同一个位置，只是 `⧉10811` 后面平铺
-         层号（`⧉10811: 10803 → 10804 → 10691 → 10810`）。层号写全、每个是到那个
-         PR 的链接、`→` 是纯文本、每层不画点（chip 里只有 stack 自己那一颗）。 */
+      // `renderChatRefs` 之后条带里的第一手节点（后面会有重建，先抓住）。
+      const chips9=chips;
+      focusedChk("one chip per LINKED ref, and a stack adds one per layer",
+        chips9.filter((c)=>c.getAttribute("data-ref-url")).length===5
+        && chips9.length===9, "got "+chips9.length);
+      /* stack：**四颗各自独立的 chip** —— `(⧉ 10811): (● 10803) -> (● 10804) -> …`。
+         stack 自己一颗（`.chat-ref-chip.stack`，`⧉` 和号之间有一个空格），紧跟一个
+         纯文本 `:`（在 chip 外面），之后每层一颗今天的 PR chip（`.chat-ref-chip.pr`、
+         自己的点、自己的状态、链到 /pull/N），层与层之间是纯文本 `→`。 */
+      const stackGroup=host.querySelector(".chat-ref-stack-group");
       const stackChip=chipFor(stackUrl);
-      const stackLayers=stackChip ? [...stackChip.querySelectorAll("a.chat-ref-layer")] : [];
-      focusedChk("a stack is one ordinary chip with the stack border class",
-        !!stackChip && /(^|\s)stack(\s|$)/.test(stackChip.className)
-        && String(stackChip.className).includes("chat-ref-chip"));
-      focusedChk("the stack chip prints ⧉10811: 10803 → 10804 → 10691 → 10810",
-        !!stackChip
-        && (stackChip.querySelector(".chat-ref-link")||{}).textContent==="⧉10811"
-        && (stackChip.querySelector(".chat-ref-layers")||{}).textContent===": 10803 → 10804 → 10691 → 10810",
-        stackChip && (stackChip.querySelector(".chat-ref-layers")||{}).textContent);
-      focusedChk("every layer number is a link to that pull request, in stack order",
-        stackLayers.length===4
-        && stackLayers.map(a=>a.textContent).join("|")==="10803|10804|10691|10810"
-        && stackLayers.map(a=>a.getAttribute("href")).join("|")
-           ==="https://github.com/acme/widget/pull/10803|https://github.com/acme/widget/pull/10804"
-             +"|https://github.com/acme/widget/pull/10691|https://github.com/acme/widget/pull/10810",
-        stackLayers.map(a=>a.getAttribute("href")).join("|"));
-      focusedChk("a stack chip carries exactly ONE dot (the stack's own)",
+      const groupKids=stackGroup ? stackGroup.children : [];
+      const layerChips=stackGroup ? [...stackGroup.querySelectorAll(".chat-ref-chip.pr")] : [];
+      const kidText=(n)=>(n instanceof El ? ("<"+n.className+">") : JSON.stringify(n.text));
+      focusedChk("a stack is its own chip, then `:`, then one PR chip per layer with `→`",
+        !!stackGroup && !!stackChip
+        && /(^|\s)stack(\s|$)/.test(stackChip.className)
+        && layerChips.length===4 && groupKids.length===9
+        && groupKids[0]===stackChip
+        && groupKids[2]===layerChips[0] && groupKids[4]===layerChips[1]
+        && groupKids[6]===layerChips[2] && groupKids[8]===layerChips[3],
+        "kids="+groupKids.map(kidText).join("|"));
+      focusedChk("the `:` right behind the stack chip is plain text, outside every chip",
+        !!groupKids[1] && !(groupKids[1] instanceof El) && groupKids[1].text===":",
+        kidText(groupKids[1]||{}));
+      focusedChk("the layers are separated by plain text `→` only",
+        [3,5,7].every((i)=>groupKids[i] && !(groupKids[i] instanceof El) && groupKids[i].text==="→"),
+        kidText(groupKids[3]||{})+" / "+kidText(groupKids[5]||{}));
+      focusedChk("the stack chip prints `⧉ 10811` (⧉ is a marker, not part of the number)",
+        (stackChip.querySelector(".chat-ref-link")||{}).textContent==="⧉ 10811",
+        (stackChip.querySelector(".chat-ref-link")||{}).textContent);
+      focusedChk("every layer is an ordinary PR chip linking to that pull request",
+        layerChips.map((c)=>(c.querySelector(".chat-ref-link")||{}).textContent).join("|")
+          ==="#10803|#10804|#10691|#10810"
+        && layerChips.map((c)=>(c.querySelector(".chat-ref-link")||{}).getAttribute("href")).join("|")
+          ==="https://github.com/acme/widget/pull/10803|https://github.com/acme/widget/pull/10804"
+            +"|https://github.com/acme/widget/pull/10691|https://github.com/acme/widget/pull/10810"
+        && layerChips.map((c)=>c.getAttribute("data-layer-pr")).join("|")==="10803|10804|10691|10810",
+        layerChips.map((c)=>(c.querySelector(".chat-ref-link")||{}).getAttribute("href")).join("|"));
+      focusedChk("each layer chip paints its OWN dot from that layer's state",
+        layerChips.map((c)=>(c.querySelector(".chat-ref-dot")||{}).className).join("|")
+          ==="chat-ref-dot draft|chat-ref-dot draft|chat-ref-dot draft|chat-ref-dot draft",
+        layerChips.map((c)=>(c.querySelector(".chat-ref-dot")||{}).className).join("|"));
+      focusedChk("a layer chip carries no `×` and no status button (a layer is not a link)",
+        layerChips.every((c)=>!c.querySelector(".chat-ref-remove"))
+        && layerChips.every((c)=>!c.querySelector(".chat-ref-popover-action")));
+      focusedChk("a layer chip's tooltip is the layer title (when read) + the state word",
+        layerChips[0].title==="第一层：加一层缓存 · 草稿"
+        && layerChips[2].title==="草稿", layerChips[0].title+" / "+layerChips[2].title);
+      const layerPop=layerChips[0].querySelector(".chat-ref-popover");
+      for (const fn of layerChips[0]._listeners["focusin"]||[]) fn({type:"focusin"});
+      focusedChk("a layer popover is the ordinary PR shape: title row → the PR, state word",
+        (layerPop.querySelector("a.chat-ref-popover-title")||{}).textContent==="第一层：加一层缓存"
+        && (layerPop.querySelector("a.chat-ref-popover-title")||{}).getAttribute("href")
+          ==="https://github.com/acme/widget/pull/10803"
+        && (layerPop.querySelector(".chat-ref-popover-state")||{}).textContent==="草稿",
+        layerPop.textContent);
+      for (const fn of layerChips[0]._listeners["keydown"]||[]) fn({key:"Escape", preventDefault(){}, stopPropagation(){}});
+      focusedChk("the stack chip still carries exactly ONE dot (the stack's own)",
         !!stackChip && stackChip.querySelectorAll(".chat-ref-dot").length===1
         && stackChip.querySelector(".chat-ref-dot").className==="chat-ref-dot draft",
         stackChip && String((stackChip.querySelector(".chat-ref-dot")||{}).className));
@@ -1456,6 +1493,40 @@ async function main(){
         && !stackPop.textContent.includes("10691"),
         stackTitle && stackTitle.textContent);
       for (const fn of stackChip._listeners["keydown"]||[]) fn({key:"Escape", preventDefault(){}, stopPropagation(){}});
+      /* 心跳（2 秒一拍，就地）：某层的 `state` 变了 → 那一颗层 chip 的点原地改成
+         新类名，同一颗点节点、同一颗 chip、同一颗 stack chip。不做任何额外状态
+         请求：层状态就在 stack 自己那次缓存答案里。 */
+      const keptLayerChip=layerChips[1];
+      const keptLayerDot=keptLayerChip.querySelector(".chat-ref-dot");
+      state.sessionRefs.statuses[stackUrl]=Object.assign({}, stackStatus, {layers:[
+        stackStatus.layers[0],
+        Object.assign({}, stackStatus.layers[1], {state:"merged"}),
+        stackStatus.layers[2],
+        stackStatus.layers[3],
+      ]});
+      applyChatRefStatuses(state.sessionRefs);
+      focusedChk("the heartbeat repaints ONE layer dot in place (same chip / dot / stack chip)",
+        chipFor(stackUrl)===stackChip
+        && layerChips[1].parentNode===stackGroup
+        && keptLayerChip.querySelector(".chat-ref-dot")===keptLayerDot
+        && keptLayerDot.className==="chat-ref-dot merged"
+        && keptLayerChip.title==="第二层：复用那个缓存 · 已合并"
+        && layerChips[0].querySelector(".chat-ref-dot").className==="chat-ref-dot draft",
+        keptLayerDot.className+" / "+keptLayerChip.title);
+      /* 层集合变了（stack 上加了一层）：那是另一次观测到的对象变化，不是一次颜色
+         变化 —— 这一组整体重画，链上多一颗 PR chip。 */
+      state.sessionRefs.statuses[stackUrl]=Object.assign({}, stackStatus, {layers:
+        stackStatus.layers.concat([{number:10812, state:"open", draft:false}])});
+      applyChatRefStatuses(state.sessionRefs);
+      const regrown=[...host.querySelectorAll(".chat-ref-stack-group .chat-ref-chip.pr")];
+      focusedChk("a NEW layer redraws the group: 5 PR chips, the last one open",
+        regrown.length===5
+        && regrown[4].getAttribute("data-layer-pr")==="10812"
+        && regrown[4].querySelector(".chat-ref-dot").className==="chat-ref-dot open"
+        && host.querySelector(".chat-ref-stack-group").children.length===11,
+        "n="+regrown.length);
+      state.sessionRefs.statuses[stackUrl]=stackStatus;
+      applyChatRefStatuses(state.sessionRefs);
       const prChip=chipFor(prUrl);
       const prLink=prChip.querySelector(".chat-ref-link");
       const pop=prChip.querySelector(".chat-ref-popover");
@@ -1798,13 +1869,22 @@ async function main(){
                    overflow-x / flex:0 0 auto / position:fixed）。
                真实像素高度（2 chips == 16 chips）由浏览器测量给出，不在
                gjs 里伪称。 */
+            // 上面那次「刷新全部」把状态表整表换成了不含 stack 的答案（层因此收掉，
+            // 只剩 stack 自己那颗 chip）：这里把层放回去，下面数的是完整形态 ——
+            // 4 颗普通 chip + 1 颗 stack chip + 4 颗层 chip = 9，全在同一个滚动区里。
+            state.sessionRefs.statuses[stackUrl]=stackStatus;
+            applyChatRefStatuses(state.sessionRefs);
             const stripAfter = host.querySelector(".chat-ref-scroll");
             const wrapAfter = host.querySelector(".chat-ref-scroll-wrap");
+            // 5 条链接 = 4 颗普通 chip + 一条 stack（1 颗 stack chip + 4 颗层 chip）。
             focusedChk("chips live in one inner scroll strip",
               !!stripAfter && !!wrapAfter
-              && stripAfter.querySelectorAll(".chat-ref-chip").length === 5
-              && wrapAfter.querySelectorAll(".chat-ref-chip").length === 5
-              && host.querySelectorAll(".chat-ref-scroll").length === 1);
+              && stripAfter.querySelectorAll(".chat-ref-chip").length === 9
+              && wrapAfter.querySelectorAll(".chat-ref-chip").length === 9
+              && host.querySelectorAll(".chat-ref-scroll").length === 1,
+              "strip=" + (stripAfter ? stripAfter.querySelectorAll(".chat-ref-chip").length : -1)
+              + " wrap=" + (wrapAfter ? wrapAfter.querySelectorAll(".chat-ref-chip").length : -1)
+              + " strips=" + host.querySelectorAll(".chat-ref-scroll").length);
             const actionsAfter = host.querySelector(".chat-ref-actions");
             focusedChk("the actions are pinned on their own row, outside the scroll strip",
               !!actionsAfter
@@ -12599,6 +12679,10 @@ _refs_strip_css_ok = bool(
     and 'overflow-y: hidden' in _refs_strip
     and 'scrollbar-width: none' in _refs_strip              # 原生滚动条会改变行高
     and 'flex: 0 0 auto' in _rule('.chat-ref-scroll > .chat-ref-chip')
+    # 一条 stack 是一组 chip：组自己不生成盒子（里面的 chip 仍是条带上的直接
+    # flex 项目，间距照旧由条带的 gap 给出），里面的 chip 同样不许被压。
+    and 'display: contents' in _rule('.chat-ref-stack-group')
+    and 'flex: 0 0 auto' in _rule('.chat-ref-scroll > .chat-ref-stack-group > .chat-ref-chip')
     and '.chat-ref-scroll:focus-visible' in _usage_css
     and '.chat-ref-scroll-wrap.more-left::before,' in _usage_css
     # 两个浮层共用一套 fixed 盒子（视口内、可内部滚动），且没有内联详情表了
