@@ -2333,7 +2333,7 @@ function updateComposerMeta() {
    同款约定）：跨 workspace 同名 sessionId 互不串用各自的缓存槽。 */
 function saveSessionState() {
   if (!state.sessionId) return;
-  if (state.waitingInput) {
+  if (state.waitingInput && !state.waitingInput.multi) {
     state.waitingDrafts[waitingDraftKey(state.waitingInput.callId)] = els.promptInput.value;
   }
   state.sessionStates[state.workspace.id + ":" + state.sessionId] = {
@@ -2843,26 +2843,47 @@ async function selectForkItem(i) {
   }
 }
 
-async function submitWaitingAnswer(optionId) {
-  const waiting = state.waitingInput;
-  if (!waiting || !waiting.valid || !state.sessionId || state.waitingSubmit) return;
+/* 这次提交要发的 body。1 问：{text, call_id}（点选的是选项 id 原文，否则是
+   composer 原文）。多问：{answers:[{id,text}], call_id}——每张卡一个答案，缺
+   任何一张都不提交（服务端要求恰好覆盖全部问题 id）。null = 还不该提交。
+   只 trim 用来判断是否空白，提交的是原文：输入 " x " 必须命中 " x " 这个
+   选项，不能被改写成 "x"（服务端先按原样精确匹配选项 id，再在自由文本回退
+   里 trim，所以这里不需要、也不能替它规范化）。 */
+function waitingAnswerBody(waiting, optionId) {
+  if (waiting.multi) {
+    const answers = [];
+    for (const question of waiting.questions) {
+      const text = waitingCardAnswer(waiting, question);
+      if (!text.trim()) return null;
+      answers.push({ id: question.id, text });
+    }
+    return { answers, call_id: waiting.callId };
+  }
   const options = questionOptions(waiting.questions[0]);
   // 严格问题（free_text 为假，例如 ACP 权限请求）只能由选项按钮提交；可自由
   // 作答的问题两条路都行：点选提交原样的 id，文本框提交输入的原文。
   const strict = options.length > 0 && !waiting.questions[0].free_text;
-  if (strict && typeof optionId !== "string") return;
+  if (strict && typeof optionId !== "string") return null;
   const clicked = typeof optionId === "string";
   // 点选必须是本次提供的 id 之一：绝不 trim、也绝不把问题文本当选项 id
   //（" x " 与 "x" 可能是两个不同的选项）。
-  if (clicked && !options.some((option) => option.id === optionId)) return;
-  // 只 trim 用来判断是否空白，提交的是原文：输入 " x " 必须命中 " x " 这个
-  // 选项，不能被改写成 "x"。服务端 resolve_answer 先按原样精确匹配选项 id，
-  // 再在自由文本回退里 trim，所以这里不需要（也不能）替它规范化。
+  if (clicked && !options.some((option) => option.id === optionId)) return null;
   const raw = clicked ? optionId : els.promptInput.value;
-  if (!raw.trim()) return;
-  const text = raw;
+  if (!raw.trim()) return null;
+  return { text: raw, call_id: waiting.callId };
+}
+
+async function submitWaitingAnswer(optionId) {
+  const waiting = state.waitingInput;
+  if (!waiting || !waiting.valid || !state.sessionId || state.waitingSubmit) return;
+  const body = waitingAnswerBody(waiting, optionId);
+  if (!body) return;
+  const options = waiting.multi ? [] : questionOptions(waiting.questions[0]);
+  const strict = !waiting.multi && options.length > 0 && !waiting.questions[0].free_text;
+  const clicked = !waiting.multi && typeof optionId === "string";
   const captured = {
-    callId: waiting.callId, text, optionId: clicked ? optionId : null, sid: state.sessionId,
+    callId: waiting.callId, body, multi: !!waiting.multi,
+    optionId: clicked ? optionId : null, sid: state.sessionId,
     wid: state.workspace.id, epoch: sessionOpenEpoch,
   };
   state.waitingSubmit = captured;
@@ -2874,7 +2895,7 @@ async function submitWaitingAnswer(optionId) {
   try {
     const ws = state.workspaces.find((w) => w.id === captured.wid) || state.workspace;
     const res = await apiFor(ws, "/api/sessions/" + encodeURIComponent(captured.sid) + "/prompt",
-      { method: "POST", body: JSON.stringify({ text: captured.text, call_id: captured.callId }) });
+      { method: "POST", body: JSON.stringify(captured.body) });
     if (!stillDisplayed()) return; // call A 的迟到结果绝不改写或回答 call B
     if (res.status !== 202) {
       const detail = await res.text().catch(() => "");
@@ -2892,24 +2913,34 @@ async function submitWaitingAnswer(optionId) {
   } finally {
     if (!captured.accepted && state.waitingSubmit === captured) state.waitingSubmit = null;
     if (stillDisplayed()) {
-      if (!captured.accepted && options.length) {
-        // 提交失败后问题仍然有效：重新启用按钮（严格问题的 composer 继续
+      if (!captured.accepted) {
+        // 提交失败后问题仍然有效：重新启用选项按钮（严格问题的 composer 继续
         // 保持不可回答，选项只能走按钮且 id 必须原样）。
         for (const button of els.waitingInputQuestions.querySelectorAll("button")) {
           button.disabled = false;
-          button.classList.remove("chosen");
+          if (!captured.multi) button.classList.remove("chosen");
         }
       }
-      els.promptInput.disabled = strict || !!captured.accepted;
-      els.sendBtn.disabled = strict || !!captured.accepted;
-      els.sendBtn.textContent = captured.accepted
-        ? "已回答" : strict ? "请选择选项" : "回答";
+      if (captured.multi) {
+        // 多问：答案都还在 state 里（卡片内容不被重绘清掉），只重算底部按钮。
+        syncWaitingSubmitButton();
+      } else {
+        els.promptInput.disabled = strict || !!captured.accepted;
+        els.sendBtn.disabled = strict || !!captured.accepted;
+        els.sendBtn.textContent = captured.accepted
+          ? "已回答" : strict ? "请选择选项" : "回答";
+      }
     }
   }
 }
 
 async function sendPrompt() {
   closeSlashMenu();                    // 发送（按钮/回车）时关闭菜单
+  // 多问的阻塞等待：composer 不作答（它是空的），底部按钮一次提交全部回答。
+  if (state.status === "WaitingInput" && state.waitingInput && state.waitingInput.multi) {
+    await submitWaitingAnswer();
+    return;
+  }
   const raw = els.promptInput.value;   // 命令解析用原始输入（/rename 空标题=清除需区分尾部空格）
   const text = raw.trim();
   if (!text || !state.sessionId) return;
@@ -3241,7 +3272,7 @@ function autosizeInput() {
    自动增高、per-session 草稿和斜杠菜单状态不会因程序赋值而不同步。 */
 function refreshComposerInput() {
   autosizeInput();
-  if (state.waitingInput) {
+  if (state.waitingInput && !state.waitingInput.multi) {
     state.waitingDrafts[waitingDraftKey(state.waitingInput.callId)] = els.promptInput.value;
   }
   if (state.sessionId) {

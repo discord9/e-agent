@@ -1703,43 +1703,88 @@ function renderHistory(entries, locations, presentationAt) {
 /* =====================================================================
  * 会话状态（status 事件 / 列表 busy 字段）
  * ===================================================================*/
-function waitingDraftKey(callId, sid, wid) {
+/* 草稿键：`workspace:session:call`，多问时再追加 `:question`——同一个 call 的
+   每张卡各自保留自己的输入，问题的 1 问与多问两种形态也互不覆盖。 */
+function waitingDraftKey(callId, sid, wid, qid) {
   const wsId = wid !== undefined ? wid
     : state.workspace && state.workspace.id ? state.workspace.id : "";
-  return wsId + ":" + (sid !== undefined ? sid : state.sessionId || "") + ":" + callId;
+  const base = wsId + ":" + (sid !== undefined ? sid : state.sessionId || "") + ":" + callId;
+  return qid ? base + ":" + qid : base;
 }
 
-function renderWaitingInput(payload) {
-  const previous = state.waitingInput;
-  const callId = typeof payload.call_id === "string" ? payload.call_id : "";
-  const questions = Array.isArray(payload.questions) ? payload.questions : [];
-  const valid = !!callId && questions.length === 1
-    && questions.every((q) => q && typeof q.id === "string" && typeof q.prompt === "string");
-  const options = valid ? questionOptions(questions[0]) : [];
-  // `free_text` 由问题生产者声明（request_user_input 为 true，ACP 权限问题为
-  // false）：真时才允许绕过选项作答，选项仍保留为主路径。
-  const freeText = valid && !!questions[0].free_text;
-  const fixed = options.length > 0 && !freeText;
-  const changed = previous && previous.callId !== callId;
-  if (changed) state.waitingDrafts[waitingDraftKey(previous.callId)] = els.promptInput.value;
-  if (state.waitingSubmit && state.waitingSubmit.callId !== callId) state.waitingSubmit = null;
-  const priorDraft = previous ? previous.priorDraft : els.promptInput.value;
-  state.waitingInput = {
-    callId, questions, valid, priorDraft, sid: state.sessionId,
-    wid: state.workspace && state.workspace.id,
-  };
-  els.waitingInputQuestions.textContent = "";
-  for (const question of questions) {
-    const item = el("div", "waiting-input-question", question && question.prompt ? question.prompt : "");
-    els.waitingInputQuestions.appendChild(item);
+/* 一张卡的当前答案：点选的选项 id 优先，否则是它自己的输入原文（渲染期间以
+   输入框为准；state 里的草稿是给面板重绘——提交中、状态帧——恢复用的，所以
+   已填的答案不会因为一次重绘而丢）。 */
+function waitingCardAnswer(waiting, question) {
+  const key = waitingDraftKey(waiting.callId, waiting.sid, waiting.wid, question.id);
+  const choice = state.waitingChoices[key];
+  if (typeof choice === "string" && choice) return choice;
+  const entry = waiting.cards && waiting.cards[question.id];
+  if (entry && entry.input) return entry.input.value;
+  return state.waitingDrafts[key] || "";
+}
+
+function waitingAllAnswered(waiting) {
+  return !!waiting && waiting.valid
+    && waiting.questions.every((question) => waitingCardAnswer(waiting, question).trim() !== "");
+}
+
+/* 多问时底部只有一个提交按钮：全部卡都有答案时才可点，点一次提交全部回答
+   （服务端要求答案覆盖每一个问题 id）。1 问的路径完全不经过这里。 */
+function syncWaitingSubmitButton() {
+  const waiting = state.waitingInput;
+  if (!waiting || !waiting.multi) return;
+  els.sendBtn.textContent = state.waitingSubmit
+    ? state.waitingSubmit.accepted ? "已回答" : "提交中…"
+    : "提交全部回答";
+  els.sendBtn.disabled = !!state.waitingSubmit || !waitingAllAnswered(waiting);
+}
+
+/* 多问的选项按钮：只把这张卡填上该 id，不提交（其余问题还没答）。id 原样
+   保留——" x " 与 "x" 可能是两个不同的选项。 */
+function chooseWaitingOption(waiting, question, optionId) {
+  if (state.waitingSubmit) return;
+  const key = waitingDraftKey(waiting.callId, waiting.sid, waiting.wid, question.id);
+  state.waitingChoices[key] = optionId;
+  state.waitingDrafts[key] = "";
+  const entry = waiting.cards[question.id];
+  if (entry) {
+    if (entry.input) entry.input.value = "";
+    for (const button of entry.root.querySelectorAll(".pending-question-option")) {
+      button.classList.toggle("chosen", button.getAttribute("data-option-id") === optionId);
+    }
   }
+  syncWaitingSubmitButton();
+}
+
+/* 多问的输入框回车：跳到下一张还没答的卡（都答完就停在原地），绝不提交半份
+   答案——提交只有一个入口，就是面板底部的按钮。 */
+function focusNextWaitingCard(waiting, questionId) {
+  const start = waiting.questions.findIndex((question) => question.id === questionId);
+  for (let step = 1; step <= waiting.questions.length; step += 1) {
+    const question = waiting.questions[(start + step) % waiting.questions.length];
+    const entry = waiting.cards[question.id];
+    if (!entry || !entry.input || entry.input.disabled) continue;
+    if (waitingCardAnswer(waiting, question).trim()) continue;
+    entry.input.focus();
+    return;
+  }
+}
+
+/* 一张问题卡：题干 + 它自己的选项（有的话）+ 它自己的输入框（可自由作答时）。
+   严格问题（`free_text` 为假，例如 ACP 权限请求）只有选项，没有输入框。 */
+function renderWaitingCard(waiting, question) {
+  const card = el("div", "pending-question-card");
+  card.setAttribute("data-question-id", question.id);
+  card.appendChild(el("div", "waiting-input-question", question.prompt));
+  const key = waitingDraftKey(waiting.callId, waiting.sid, waiting.wid, question.id);
+  const options = questionOptions(question);
+  const entry = { root: card, input: null };
+  waiting.cards[question.id] = entry;
   if (options.length) {
-    // 选项按钮始终是主路径。严格问题（free_text 为假，例如 ACP 权限请求）
-    // 里它是唯一路径；可自由作答的问题里文本框同时可用，点选仍提交 id，
-    // 且 id 原样提交（" x " 与 "x" 是两个不同的选项）。
     const list = el("div", "pending-question-options");
     list.setAttribute("role", "group");
-    list.setAttribute("aria-label", "选项：" + questions[0].prompt);
+    list.setAttribute("aria-label", "选项：" + question.prompt);
     for (const option of options) {
       const choice = document.createElement("button");
       choice.type = "button";
@@ -1751,24 +1796,140 @@ function renderWaitingInput(payload) {
         choice.title = option.description;
         choice.setAttribute("aria-description", option.description);
       }
-      choice.disabled = !valid || !!state.waitingSubmit;
-      choice.classList.toggle("chosen", !!state.waitingSubmit
-        && state.waitingSubmit.callId === callId
-        && state.waitingSubmit.optionId === option.id);
-      choice.addEventListener("click", () => submitWaitingAnswer(option.id));
+      choice.disabled = !!state.waitingSubmit;
+      choice.classList.toggle("chosen", state.waitingChoices[key] === option.id);
+      choice.addEventListener("click", () => chooseWaitingOption(waiting, question, option.id));
       list.appendChild(choice);
     }
-    els.waitingInputQuestions.appendChild(list);
+    card.appendChild(list);
+  }
+  if (!options.length || !!question.free_text) {
+    const field = el("label", "pending-question-field");
+    field.appendChild(el("span", "sr-only", "回答：" + question.prompt));
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "pending-question-input";
+    input.placeholder = options.length ? "或直接输入回答（不是选项也可以）" : "输入回答…";
+    input.autocomplete = "off";
+    input.spellcheck = "false";
+    input.setAttribute("aria-label", "回答：" + question.prompt);
+    input.value = state.waitingChoices[key] ? "" : (state.waitingDrafts[key] || "");
+    input.disabled = !!state.waitingSubmit;
+    input.addEventListener("input", () => {
+      state.waitingDrafts[key] = input.value;
+      // 输入即放弃刚点选的选项：一张卡只有一个答案。
+      if (state.waitingChoices[key]) {
+        delete state.waitingChoices[key];
+        for (const button of card.querySelectorAll(".pending-question-option")) {
+          button.classList.remove("chosen");
+        }
+      }
+      syncWaitingSubmitButton();
+    });
+    input.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter" || ev.isComposing || ev.keyCode === 229) return;
+      ev.preventDefault();
+      focusNextWaitingCard(waiting, question.id);
+    });
+    field.appendChild(input);
+    card.appendChild(field);
+    entry.input = input;
+  }
+  els.waitingInputQuestions.appendChild(card);
+}
+
+/* 1 问的题干与选项列表（历史 DOM 形状：题干一行 + 一行选项按钮）。格式无效
+   时仍把服务器给的题干原样显示出来，便于对着错误横幅判断。 */
+function renderWaitingSingleQuestion(waiting, options) {
+  for (const question of waiting.questions) {
+    const item = el("div", "waiting-input-question",
+      question && question.prompt ? question.prompt : "");
+    els.waitingInputQuestions.appendChild(item);
+  }
+  const question = waiting.questions[0];
+  if (!options.length) return;
+  // 选项按钮始终是主路径。严格问题（free_text 为假，例如 ACP 权限请求）
+  // 里它是唯一路径；可自由作答的问题里文本框同时可用，点选仍提交 id，
+  // 且 id 原样提交（" x " 与 "x" 是两个不同的选项）。
+  const list = el("div", "pending-question-options");
+  list.setAttribute("role", "group");
+  list.setAttribute("aria-label", "选项：" + question.prompt);
+  for (const option of options) {
+    const choice = document.createElement("button");
+    choice.type = "button";
+    choice.className = "pending-question-option primary";
+    choice.textContent = typeof option.label === "string" && option.label
+      ? option.label : option.id;
+    choice.setAttribute("data-option-id", option.id);
+    if (typeof option.description === "string" && option.description) {
+      choice.title = option.description;
+      choice.setAttribute("aria-description", option.description);
+    }
+    choice.disabled = !waiting.valid || !!state.waitingSubmit;
+    choice.classList.toggle("chosen", !!state.waitingSubmit
+      && state.waitingSubmit.callId === waiting.callId
+      && state.waitingSubmit.optionId === option.id);
+    choice.addEventListener("click", () => submitWaitingAnswer(option.id));
+    list.appendChild(choice);
+  }
+  els.waitingInputQuestions.appendChild(list);
+}
+
+/* 阻塞式等待面板。1 问：composer 就是回答框，回车提交、点选选项即提交
+   （历史行为一字不变）。多问（一问一卡）：每问一张卡，全部答完后点面板底部
+   的按钮一次性提交 {answers:[{id,text}], call_id}——服务端要求答案恰好覆盖每
+   一个问题 id，半份答案没有意义，所以点选/回车都不自动提交。 */
+function renderWaitingInput(payload) {
+  const previous = state.waitingInput;
+  const callId = typeof payload.call_id === "string" ? payload.call_id : "";
+  const questions = Array.isArray(payload.questions) ? payload.questions : [];
+  const valid = !!callId && questions.length >= 1
+    && questions.every((q) => q && typeof q.id === "string" && q.id
+      && typeof q.prompt === "string")
+    && new Set(questions.map((q) => q.id)).size === questions.length;
+  const multi = valid && questions.length > 1;
+  const options = !multi && valid ? questionOptions(questions[0]) : [];
+  // `free_text` 由问题生产者声明（request_user_input 为 true，ACP 权限问题为
+  // false）：真时才允许绕过选项作答，选项仍保留为主路径。
+  const freeText = !multi && valid && !!questions[0].free_text;
+  const fixed = options.length > 0 && !freeText;
+  const changed = !!previous && previous.callId !== callId;
+  if (changed && !previous.multi) {
+    state.waitingDrafts[waitingDraftKey(previous.callId)] = els.promptInput.value;
+  }
+  if (state.waitingSubmit && state.waitingSubmit.callId !== callId) state.waitingSubmit = null;
+  const priorDraft = previous ? previous.priorDraft : els.promptInput.value;
+  state.waitingInput = {
+    callId, questions, valid, multi, priorDraft, cards: {},
+    sid: state.sessionId, wid: state.workspace && state.workspace.id,
+  };
+  els.waitingInputQuestions.textContent = "";
+  if (multi) {
+    for (const question of questions) renderWaitingCard(state.waitingInput, question);
+  } else {
+    renderWaitingSingleQuestion(state.waitingInput, options);
   }
   els.waitingInputPanel.hidden = false;
   els.waitingInputError.hidden = true;
   els.waitingInputError.textContent = "";
   els.waitingInputStatus.textContent = changed
     ? "问题已更新；上一问题的草稿已保留且未发送。"
-    : "代理已暂停，正在等待你的回答。";
+    : multi
+      ? "代理已暂停，正在等待你回答全部 " + questions.length + " 个问题。"
+      : "代理已暂停，正在等待你的回答。";
   if (!valid) {
-    els.waitingInputError.textContent = "无法回答：服务器返回的问题格式无效（当前仅支持一个问题）。";
+    els.waitingInputError.textContent =
+      "无法回答：服务器返回的问题格式无效（需要 1 个以上带 id 和 prompt 的唯一问题）。";
     els.waitingInputError.hidden = false;
+  }
+  if (multi) {
+    // 卡片各自持有输入框，composer 不再作答（也不接受回车提交）。
+    els.promptLabel.textContent = "在卡片中逐题作答";
+    els.promptInput.value = "";
+    els.promptInput.disabled = true;
+    els.promptInput.placeholder = "在卡片中逐题作答后点「提交全部回答」";
+    syncWaitingSubmitButton();
+    return;
   }
   if (!previous || changed) {
     els.promptInput.value = state.waitingDrafts[waitingDraftKey(callId)] || "";
@@ -1790,7 +1951,10 @@ function renderWaitingInput(payload) {
 function clearWaitingInput(restoreDraft = true) {
   const previous = state.waitingInput;
   if (previous) {
-    state.waitingDrafts[waitingDraftKey(previous.callId, previous.sid, previous.wid)] = els.promptInput.value;
+    // 多问的每张卡各自在输入时就已写好自己的草稿；这里只收回 composer 那份。
+    if (!previous.multi) {
+      state.waitingDrafts[waitingDraftKey(previous.callId, previous.sid, previous.wid)] = els.promptInput.value;
+    }
     if (restoreDraft && previous.sid === state.sessionId
         && previous.wid === (state.workspace && state.workspace.id)) {
       els.promptInput.value = previous.priorDraft || "";

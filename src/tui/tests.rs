@@ -78,18 +78,20 @@ async fn main_waiting_submission_is_call_id_bound_and_preserves_conflicts() {
 #[tokio::test]
 async fn main_waiting_submission_routes_matching_answer_through_key_handler() {
     let (handle, emitter, mut commands) = crate::runner::session_test_channel();
-    emitter.set_status(SessionStatus::WaitingInput(
-        crate::runner::UserInputRequest {
-            call_id: "main-call".into(),
-            questions: vec![crate::runner::UserQuestion {
-                id: "q".into(),
-                prompt: "?".into(),
-                options: Vec::new(),
-                free_text: false,
-            }],
-        },
-    ));
+    let request = crate::runner::UserInputRequest {
+        call_id: "main-call".into(),
+        questions: vec![crate::runner::UserQuestion {
+            id: "q".into(),
+            prompt: "?".into(),
+            options: Vec::new(),
+            free_text: false,
+        }],
+    };
+    emitter.set_status(SessionStatus::WaitingInput(request.clone()));
     let mut state = TuiState::default();
+    // The main loop always projects the status BEFORE it handles a key; the
+    // answer is submitted under the id captured there.
+    project_main_status(&mut state, &SessionStatus::WaitingInput(request));
     state.input.insert("answer");
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
     let mut events =
@@ -584,6 +586,80 @@ fn option_request() -> crate::runner::UserInputRequest {
             ],
             free_text: false,
         }],
+    }
+}
+
+/// A blocking request asking TWO questions, neither with options: the TUI
+/// shows one at a time and submits both answers together.
+fn two_question_request() -> crate::runner::UserInputRequest {
+    crate::runner::UserInputRequest {
+        call_id: "multi-call".into(),
+        questions: vec![
+            crate::runner::UserQuestion {
+                id: "region".into(),
+                prompt: "部署区域？".into(),
+                options: Vec::new(),
+                free_text: true,
+            },
+            crate::runner::UserQuestion {
+                id: "note".into(),
+                prompt: "还要补充？".into(),
+                options: Vec::new(),
+                free_text: true,
+            },
+        ],
+    }
+}
+
+/// A request asking several questions is answered ONE at a time: the first
+/// answer moves to the next question and posts nothing, and the last one
+/// submits the complete set in a single `Answer` command (never a partial one).
+#[tokio::test]
+async fn main_multi_question_request_is_answered_one_at_a_time() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    let request = two_question_request();
+    emitter.set_status(SessionStatus::WaitingInput(request.clone()));
+    let mut state = TuiState::default();
+    project_main_status(&mut state, &SessionStatus::WaitingInput(request));
+    assert_eq!(state.waiting_question.as_deref(), Some("部署区域？"));
+
+    for key in [KeyCode::Char('华'), KeyCode::Char('东')] {
+        press_main(&mut state, &handle, key).await;
+    }
+    press_main(&mut state, &handle, KeyCode::Enter).await;
+    assert!(
+        commands.try_recv().is_err(),
+        "the first answer of a batch submits nothing"
+    );
+    assert_eq!(
+        state.waiting_question.as_deref(),
+        Some("还要补充？"),
+        "the view moves to the next question"
+    );
+    assert_eq!(state.waiting_answers.len(), 1);
+
+    for key in [KeyCode::Char('没'), KeyCode::Char('有')] {
+        press_main(&mut state, &handle, key).await;
+    }
+    press_main(&mut state, &handle, KeyCode::Enter).await;
+    match commands.try_recv().unwrap() {
+        crate::runner::SessionCommand::Answer {
+            call_id,
+            answers,
+            option,
+        } => {
+            assert_eq!(call_id, "multi-call");
+            assert_eq!(option, None, "neither question offers options");
+            assert_eq!(
+                answers,
+                vec![
+                    ("region".to_owned(), "华东".to_owned()),
+                    ("note".to_owned(), "没有".to_owned())
+                ],
+                "both answers, in the asking order"
+            );
+        }
+        _ => panic!("expected the structured answer command"),
     }
 }
 

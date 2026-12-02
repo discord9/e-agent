@@ -46,7 +46,8 @@ const state = {
   status: "Idle",
   waitingInput: null,        // 当前展示的 {callId, questions}；回答严格绑定此 call_id
   waitingSubmit: null,       // 在途回答的捕获快照；用于禁用/去重与 stale 防护
-  waitingDrafts: {},         // wsId:sessionId:callId -> draft；新问题绝不继承旧问题草稿
+  waitingDrafts: {},         // wsId:sessionId:callId[:question] -> draft；新问题绝不继承旧问题草稿
+  waitingChoices: {},        // 同键 -> 多问里点选的选项 id（点选不自动提交，只填这张卡）
   pendingQuestions: null,    // 异步待回答问题 [{callId, questions}]（不阻塞会话；每卡独立 call_id）
   pendingCards: new Map(),   // callId -> {root,input,button,status,pending,submitted}
   lastStatusPayload: {},     // wsId:sessionId -> latest SSE status payload，切回缓存时重建等待面板

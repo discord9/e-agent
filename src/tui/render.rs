@@ -525,7 +525,17 @@ pub(crate) fn draw<'a, B: ratatui::backend::Backend>(
         // cwd + context tokens.
         let title = state.waiting_question.as_deref().map_or_else(
             || state.busy.map_or(String::new(), BusyState::title),
-            |question| format!("waiting: {question}"),
+            |question| {
+                // A request asking several questions shows ONE at a time: the
+                // progress marker says which one, so a human never wonders why
+                // the "same" question keeps being asked.
+                let total = state.waiting_questions.len();
+                if total > 1 {
+                    format!("waiting: {question} ({}/{total})", state.waiting_index + 1)
+                } else {
+                    format!("waiting: {question}")
+                }
+            },
         );
         let input_block = SOLARIZED_LIGHT
             .block(title)

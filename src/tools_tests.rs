@@ -91,7 +91,10 @@ fn request_user_input_schema_and_validation_are_strict() {
     let spec = tool.spec();
     assert_eq!(spec.name, "request_user_input");
     assert_eq!(spec.parameters["properties"]["questions"]["type"], "array");
-    assert_eq!(spec.parameters["properties"]["questions"]["maxItems"], 1);
+    // A blocking call may ask a batch of questions; the cap keeps one call
+    // from turning into a 50-card survey a human must clear.
+    assert_eq!(spec.parameters["properties"]["questions"]["minItems"], 1);
+    assert_eq!(spec.parameters["properties"]["questions"]["maxItems"], 8);
     assert_eq!(spec.parameters["properties"]["async"]["type"], "boolean");
     for args in [
         "{}",
@@ -99,7 +102,8 @@ fn request_user_input_schema_and_validation_are_strict() {
         r#"{"questions":[{"id":"","prompt":"ok"}]}"#,
         r#"{"questions":[{"id":"a/b","prompt":"ok"}]}"#,
         r#"{"questions":[{"id":"a","prompt":""}]}"#,
-        r#"{"questions":[{"id":"a","prompt":"ok"},{"id":"b","prompt":"no"}]}"#,
+        // Question ids are the identity of an answer, so they must be unique.
+        r#"{"questions":[{"id":"a","prompt":"ok"},{"id":"a","prompt":"no"}]}"#,
         // `async` is optional and strictly boolean; unknown keys stay fatal.
         r#"{"async":"yes","questions":[{"id":"a","prompt":"ok"}]}"#,
         r#"{"async":null,"questions":[{"id":"a","prompt":"ok"}]}"#,
@@ -111,13 +115,14 @@ fn request_user_input_schema_and_validation_are_strict() {
         );
     }
     let parsed = parse_questions(r#"{"questions":[{"id":"ask_1","prompt":"Need it?"}]}"#).unwrap();
-    assert_eq!(parsed.question.id, "ask_1");
-    assert_eq!(parsed.question.prompt, "Need it?");
+    assert_eq!(parsed.questions.len(), 1);
+    assert_eq!(parsed.questions[0].id, "ask_1");
+    assert_eq!(parsed.questions[0].prompt, "Need it?");
     assert!(!parsed.is_async);
     let parsed =
         parse_questions(r#"{"async":true,"questions":[{"id":"ask_1","prompt":"Need it?"}]}"#)
             .unwrap();
-    assert_eq!(parsed.question.id, "ask_1");
+    assert_eq!(parsed.questions[0].id, "ask_1");
     assert!(parsed.is_async);
     let parsed =
         parse_questions(r#"{"async":false,"questions":[{"id":"ask_1","prompt":"Need it?"}]}"#)
@@ -125,12 +130,57 @@ fn request_user_input_schema_and_validation_are_strict() {
     assert!(!parsed.is_async);
 }
 
+/// A blocking call may ask SEVERAL questions — each one becomes its own card —
+/// while an asynchronous call must keep asking exactly one: its answer arrives
+/// later as a single user message quoting one question.
+#[test]
+fn request_user_input_asks_a_batch_but_async_stays_one_at_a_time() {
+    let parsed = parse_questions(
+        r#"{"questions":[{"id":"region","prompt":"部署区域？"},{"id":"env","prompt":"环境？","options":[{"id":"prod","label":"生产"}]}]}"#,
+    )
+    .expect("a two-question call parses");
+    assert!(!parsed.is_async);
+    assert_eq!(parsed.questions.len(), 2);
+    assert_eq!(parsed.questions[0].id, "region");
+    assert_eq!(parsed.questions[0].prompt, "部署区域？");
+    assert!(parsed.questions[0].options.is_empty());
+    assert_eq!(parsed.questions[1].id, "env");
+    assert_eq!(parsed.questions[1].options.len(), 1);
+    assert!(parsed.questions[1].free_text, "options stay suggestions");
+
+    // `async` is one question at a time, and the error says so.
+    let error = match parse_questions(
+        r#"{"async":true,"questions":[{"id":"a","prompt":"A?"},{"id":"b","prompt":"B?"}]}"#,
+    ) {
+        Ok(_) => panic!("async must reject a batch"),
+        Err(error) => error,
+    };
+    assert!(error.contains("one at a time"), "{error}");
+    assert!(
+        parse_questions(
+            r#"{"async":true,"questions":[{"id":"a","prompt":"A?"},{"id":"b","prompt":"B?"}]}"#
+        )
+        .is_err()
+    );
+
+    // The cap is enforced with a clear message, not a silent truncation.
+    let questions = (0..9)
+        .map(|index| format!(r#"{{"id":"q{index}","prompt":"Q{index}?"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let error = match parse_questions(&format!(r#"{{"questions":[{questions}]}}"#)) {
+        Ok(_) => panic!("nine questions must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.contains("at most 8"), "{error}");
+}
+
 #[test]
 fn request_user_input_options_schema_and_validation_are_strict() {
     let tool = RequestUserInput;
     let spec = tool.spec();
     let questions = &spec.parameters["properties"]["questions"];
-    assert_eq!(questions["maxItems"], 1);
+    assert_eq!(questions["maxItems"], 8);
     let options = &questions["items"]["properties"]["options"];
     assert_eq!(options["type"], "array");
     assert_eq!(options["minItems"], 1);
@@ -159,19 +209,19 @@ fn request_user_input_options_schema_and_validation_are_strict() {
             {"id":"deny","label":"拒绝"}]}]}"#,
     )
     .unwrap();
-    assert_eq!(parsed.question.options.len(), 2);
-    assert_eq!(parsed.question.options[0].id, "allow-once");
-    assert_eq!(parsed.question.options[0].label, "允许一次");
+    assert_eq!(parsed.questions[0].options.len(), 2);
+    assert_eq!(parsed.questions[0].options[0].id, "allow-once");
+    assert_eq!(parsed.questions[0].options[0].label, "允许一次");
     assert_eq!(
-        parsed.question.options[0].description.as_deref(),
+        parsed.questions[0].options[0].description.as_deref(),
         Some("仅此一次")
     );
-    assert_eq!(parsed.question.options[1].id, "deny");
-    assert_eq!(parsed.question.options[1].description, None);
+    assert_eq!(parsed.questions[0].options[1].id, "deny");
+    assert_eq!(parsed.questions[0].options[1].description, None);
     assert!(
         parse_questions(r#"{"questions":[{"id":"name","prompt":"Your name?"}]}"#)
             .unwrap()
-            .question
+            .questions[0]
             .options
             .is_empty()
     );

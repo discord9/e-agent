@@ -11,20 +11,23 @@ impl Tool for RequestUserInput {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "request_user_input".into(),
-            description: "Ask the user one question. Blocking mode (the default) pauses this turn \
-                          until the user answers. With `async: true` the call returns immediately \
-                          with a receipt so you can continue; the user's answer arrives later as a \
-                          user message that quotes the original question. A question may carry \
-                          `options`: they are SUGGESTIONS the user picks from as one click, and \
-                          an option answer is that option's `id`; the human may always answer in \
-                          their own words instead, and such an answer is its plain text. Without \
-                          `options` the user types free text."
+            description: "Ask the user one or more questions (up to 8 per call). Blocking mode \
+                          (the default) pauses this turn until the user answers EVERY question: \
+                          each gets its own card, and the answers come back together, one per \
+                          question id. With `async: true` you may ask exactly ONE question: the \
+                          call returns immediately with a receipt so you can continue, and the \
+                          user's answer arrives later as a user message that quotes the original \
+                          question. A question may carry `options`: they are SUGGESTIONS the user \
+                          picks from as one click, and an option answer is that option's `id`; the \
+                          human may always answer in their own words instead, and such an answer is \
+                          its plain text. Without `options` the user types free text."
                 .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "questions": {
                         "type": "array",
+                        "description": "One question per card the human must answer before the turn resumes. Question ids must be unique.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -50,11 +53,11 @@ impl Tool for RequestUserInput {
                             "additionalProperties": false
                         },
                         "minItems": 1,
-                        "maxItems": 1
+                        "maxItems": 8
                     },
                     "async": {
                         "type": "boolean",
-                        "description": "Do not pause this turn; the answer arrives later as a user message."
+                        "description": "Do not pause this turn; the answer arrives later as a user message. An asynchronous call asks exactly one question."
                     }
                 },
                 "required": ["questions"],
@@ -68,16 +71,21 @@ impl Tool for RequestUserInput {
     }
 }
 
-/// One parsed `request_user_input` call: exactly one question plus the
+/// One parsed `request_user_input` call: one or more questions plus the
 /// blocking/async mode. `async: true` never parks the turn; the runner
 /// registers the question in process memory and answers arrive later as a
 /// durable user-shaped Notice.
-pub(crate) struct ParsedQuestion {
-    pub(crate) question: crate::runner::UserQuestion,
+pub(crate) struct ParsedQuestions {
+    pub(crate) questions: Vec<crate::runner::UserQuestion>,
     pub(crate) is_async: bool,
 }
 
-pub(crate) fn parse_questions(arguments: &str) -> Result<ParsedQuestion, String> {
+/// The most questions one blocking call may ask. Every question becomes a card
+/// a human must answer before the turn resumes, so a model must not turn one
+/// call into a 50-question survey.
+pub(crate) const MAX_QUESTIONS: usize = 8;
+
+pub(crate) fn parse_questions(arguments: &str) -> Result<ParsedQuestions, String> {
     let value: Value = serde_json::from_str(arguments)
         .map_err(|_| "request_user_input arguments must be valid JSON".to_owned())?;
     let object = value
@@ -98,10 +106,42 @@ pub(crate) fn parse_questions(arguments: &str) -> Result<ParsedQuestion, String>
         .get("questions")
         .and_then(Value::as_array)
         .ok_or_else(|| "request_user_input requires `questions`".to_owned())?;
-    if questions.len() != 1 {
-        return Err("request_user_input requires exactly one question".into());
+    if questions.is_empty() {
+        return Err("request_user_input requires at least one question".into());
     }
-    let question = questions[0]
+    if questions.len() > MAX_QUESTIONS {
+        return Err(format!(
+            "request_user_input accepts at most {MAX_QUESTIONS} questions per call"
+        ));
+    }
+    // An asynchronous question is answered later by a separate user message
+    // that quotes ONE question, so a batch of them would arrive as an
+    // unexplainable run of Notices.
+    if is_async && questions.len() != 1 {
+        return Err("`async` questions must be asked one at a time".into());
+    }
+    let mut parsed: Vec<crate::runner::UserQuestion> = Vec::with_capacity(questions.len());
+    for item in questions {
+        let question = parse_question(item)?;
+        // An answer is identified by its question id, so ids are an identity:
+        // a repeated one would make two cards answer the same question.
+        if parsed.iter().any(|parsed| parsed.id == question.id) {
+            return Err(format!(
+                "request_user_input question ids must be unique: {}",
+                question.id
+            ));
+        }
+        parsed.push(question);
+    }
+    Ok(ParsedQuestions {
+        questions: parsed,
+        is_async,
+    })
+}
+
+/// Parse one `questions` entry into a [`crate::runner::UserQuestion`].
+fn parse_question(value: &Value) -> Result<crate::runner::UserQuestion, String> {
+    let question = value
         .as_object()
         .ok_or_else(|| "request_user_input question must be an object".to_owned())?;
     if question
@@ -121,16 +161,13 @@ pub(crate) fn parse_questions(arguments: &str) -> Result<ParsedQuestion, String>
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| "request_user_input question prompt must be non-empty".to_owned())?;
     let options = parse_options(question.get("options"))?;
-    Ok(ParsedQuestion {
-        question: crate::runner::UserQuestion {
-            id: id.into(),
-            prompt: prompt.into(),
-            options,
-            // A human asked this question may answer in their own words even
-            // when options are offered: they are suggestions, not a closed list.
-            free_text: true,
-        },
-        is_async,
+    Ok(crate::runner::UserQuestion {
+        id: id.into(),
+        prompt: prompt.into(),
+        options,
+        // A human asked this question may answer in their own words even
+        // when options are offered: they are suggestions, not a closed list.
+        free_text: true,
     })
 }
 

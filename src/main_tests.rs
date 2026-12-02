@@ -71,6 +71,64 @@ fn repl_free_text_answer_still_trims() {
     assert_eq!(repl_answer(&question, "  没有换行  "), "没有换行");
 }
 
+/// A blocking request asking TWO questions, neither with options.
+fn two_question_request() -> e_agent::runner::UserInputRequest {
+    e_agent::runner::UserInputRequest {
+        call_id: "call-multi".into(),
+        questions: vec![
+            e_agent::runner::UserQuestion {
+                id: "region".into(),
+                prompt: "部署区域？".into(),
+                options: Vec::new(),
+                free_text: true,
+            },
+            e_agent::runner::UserQuestion {
+                id: "note".into(),
+                prompt: "还要补充？".into(),
+                options: Vec::new(),
+                free_text: true,
+            },
+        ],
+    }
+}
+
+/// A one-question request keeps the plain prompt as its header, so the REPL's
+/// existing output for the common case does not change by a character.
+#[test]
+fn repl_single_question_header_keeps_the_plain_prompt() {
+    let request = option_request();
+    assert_eq!(
+        repl_question_title(&request, 0),
+        "Allow read notes.md?",
+        "no (1/1) prefix for a single question"
+    );
+}
+
+/// A request asking several questions is answered ONE line at a time: the first
+/// answer is only collected (nothing is submitted), the last one yields the
+/// complete ordered set the REPL hands to `submit_answers` in one call.
+#[test]
+fn repl_multi_question_request_is_answered_one_line_at_a_time() {
+    let request = two_question_request();
+    assert_eq!(repl_question_title(&request, 0), "(1/2) 部署区域？");
+    assert_eq!(repl_question_title(&request, 1), "(2/2) 还要补充？");
+    let mut answers = Vec::new();
+    assert_eq!(
+        repl_collect_answer(&request, &mut answers, "华东".into()),
+        None,
+        "the first answer of a batch submits nothing"
+    );
+    assert_eq!(answers, vec![("region".to_owned(), "华东".to_owned())]);
+    assert_eq!(
+        repl_collect_answer(&request, &mut answers, "没有".into()),
+        Some(vec![
+            ("region".to_owned(), "华东".to_owned()),
+            ("note".to_owned(), "没有".to_owned())
+        ]),
+        "the last answer completes the set, in the asking order"
+    );
+}
+
 #[test]
 fn test_version_requested() {
     assert!(version_requested(&["--version".into()]).unwrap());

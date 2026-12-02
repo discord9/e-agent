@@ -1165,6 +1165,159 @@ async fn free_text_answer_to_an_option_question_reaches_the_tool_call() {
     drop(task);
 }
 
+/// A blocking call may ask SEVERAL questions, and its answer set must cover
+/// every one of them exactly once: a partial set, an unknown id, a repeated id
+/// and the single-text entrance all leave the request answerable, while the
+/// complete set answers it with the answers in the ASKING order — so the tool
+/// result pairs each value with its question.
+#[tokio::test]
+async fn multi_question_request_is_answered_all_at_once_or_not_at_all() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent = Agent::new(
+        Box::new(ScriptedAssistantModel {
+            replies: VecDeque::from(vec![
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "call-multi".into(),
+                        name: "request_user_input".into(),
+                        arguments: r#"{"questions":[{"id":"region","prompt":"部署区域？"},{"id":"note","prompt":"还有什么？"}]}"#.into(),
+                    }],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("deployed".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                },
+            ]),
+        }),
+        vec![
+            Box::new(crate::tools::user_input::RequestUserInput),
+            Box::new(KeepAliveTool { sender: None }),
+        ],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "multi-input".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner = runner.with_user_input_allowed();
+    let (_, _events, mut status) = handle.attach();
+    let task = runner.start(Some("start".into()));
+    let request = wait_for_question(&mut status).await;
+    assert_eq!(request.call_id, "call-multi");
+    assert_eq!(request.questions.len(), 2);
+    assert_eq!(request.questions[0].id, "region");
+    assert_eq!(request.questions[1].id, "note");
+
+    // A partial answer set names what is still missing.
+    assert!(matches!(
+        handle.submit_answers(
+            "call-multi".into(),
+            vec![("region".to_owned(), "华东".to_owned())]
+        ),
+        PromptSubmission::Invalid(error) if error.contains("note")
+    ));
+    // An id that is not a question of this request is refused, never dropped.
+    assert!(matches!(
+        handle.submit_answers(
+            "call-multi".into(),
+            vec![
+                ("region".to_owned(), "华东".to_owned()),
+                ("note".to_owned(), "没有".to_owned()),
+                ("extra".to_owned(), "x".to_owned()),
+            ]
+        ),
+        PromptSubmission::Invalid(error) if error.contains("extra")
+    ));
+    // Two answers for one question are two answers too many.
+    assert!(matches!(
+        handle.submit_answers(
+            "call-multi".into(),
+            vec![
+                ("region".to_owned(), "华东".to_owned()),
+                ("region".to_owned(), "华南".to_owned()),
+                ("note".to_owned(), "没有".to_owned()),
+            ]
+        ),
+        PromptSubmission::Invalid(error) if error.contains("more than once")
+    ));
+    // The single-text entrance (TUI composer / old client) cannot answer a
+    // batch: it says so instead of answering the first question behind the
+    // human's back.
+    assert!(matches!(
+        handle.submit_prompt_with_call_id(Some("call-multi".into()), "华东".into()),
+        PromptSubmission::Invalid(error)
+            if error.contains("2 questions") && error.contains("region")
+    ));
+    // An answer bound to a different request never touches this one.
+    assert_eq!(
+        handle.submit_answers(
+            "call-other".into(),
+            vec![
+                ("region".to_owned(), "华东".to_owned()),
+                ("note".to_owned(), "没有".to_owned()),
+            ]
+        ),
+        PromptSubmission::Conflict
+    );
+    assert!(
+        matches!(&*status.borrow(), SessionStatus::WaitingInput(request) if request.call_id == "call-multi"),
+        "every refusal leaves the turn parked: {:?}",
+        *status.borrow()
+    );
+    // The complete set — submitted in any order — answers every question.
+    assert_eq!(
+        handle.submit_answers(
+            "call-multi".into(),
+            vec![
+                ("note".to_owned(), "没有".to_owned()),
+                ("region".to_owned(), "华东".to_owned()),
+            ]
+        ),
+        PromptSubmission::Answered
+    );
+    assert_eq!(
+        handle.submit_answers(
+            "call-multi".into(),
+            vec![
+                ("region".to_owned(), "华东".to_owned()),
+                ("note".to_owned(), "没有".to_owned()),
+            ]
+        ),
+        PromptSubmission::Conflict,
+        "the first complete set claimed the request"
+    );
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::AssistantText(text) if text == "deployed"),
+    )
+    .await;
+    wait_for_status(&mut status, |status| matches!(status, SessionStatus::Idle)).await;
+    let entries = SessionStore::Jsonl
+        .load(temp.path(), "multi-input")
+        .await
+        .unwrap()
+        .entries;
+    match tool_entries(&entries)[0] {
+        Message::Tool {
+            call_id, content, ..
+        } => {
+            assert_eq!(call_id, "call-multi");
+            assert_eq!(
+                content,
+                r#"{"answers":[{"id":"region","value":"华东"},{"id":"note","value":"没有"}]}"#,
+                "every answer, in the asking order"
+            );
+        }
+        other => panic!("expected the tool result, got {other:?}"),
+    }
+    drop(task);
+}
+
 /// A strict question may carry fixed options. Only an exact option id is
 /// accepted, the rejection names the allowed ids, and the model-facing answer
 /// carries both the id and its label so no mapping has to be remembered.
