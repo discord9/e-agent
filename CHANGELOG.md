@@ -8,6 +8,18 @@ does not yet follow semantic versioning strictly.
 
 ### Changed
 
+- **The link dot is an 8px pie, not a dot with an orange ring** — `state` is
+  now the whole pie (green / blue / grey / purple / dark red), and `blocked` is
+  a solid orange `#d97706` block filling the **right half** (`conic-gradient`
+  from 12 o'clock, 180deg), so a draft with conflicts is a grey pie whose right
+  half is orange. Nothing is painted *outside* the dot any more: the old 1px
+  orange `outline` and the 1px ink border are gone, so the pie's edge is the
+  state colour itself. The dot is 8px (was 6): chips and sidebar rows grow 2px wider, no line height moves. A hollow pie (`open`,
+  `unknown`) is still hollow — now a 1.5px ring of the state colour with the
+  inside left blank, while the orange block stays solid. Nothing else moves: the
+  chip is still 22px tall, the sidebar `.tree-refs` row is still 14.84px,
+  `stale` still only drops `opacity` to `.55`, and a terminal link (merged /
+  closed) still paints no orange block.
 - **A link's dot has two axes: what it IS, and what stands in the way** — the
   `needs` state token is gone. `state` now only answers the lifecycle question
   (`open`, `draft`, `ready`, `approved`, `merged`, `closed`, `unknown`), and a

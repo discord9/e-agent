@@ -509,52 +509,62 @@
   .chat-ref-chip.pr { border-color: var(--green); }
   .chat-ref-chip.issue { border-color: var(--blue); }
   .chat-ref-chip.link { border-color: var(--yellow); }
-  /* 链接状态点：chip 上只允许一个 6px 的点，文字细节只进 tooltip / 展开行，
+  /* 链接状态点：chip 上只允许一张 8px 的饼，文字细节只进 tooltip / 展开行，
      绝不挤占 `owner/repo#N` 和 `×` 的位置。
-     点表达两根正交的轴：
-       · 形状/颜色 = `state`（这是什么：草稿/进行中/可合/已批准/已合并/已关闭）
-       · 橙色外环 = `blocked`（有什么挡着：冲突/失败检查/要求修改）
-     所以草稿+冲突 = 灰实心点 + 橙环、可合+要求修改 = 绿实心点 + 橙环，两根
-     轴同时可见，谁也不吃掉谁。1px 边框画在 6px 之内（border-box），因此每个
-     状态都有一致的直径；外环用 outline（不占布局、不改行高）。 */
+     饼按颜色分块，扇形大小只表达「有 / 没有」，不表达数量：
+       · 大块状态色 = `state`（这是什么：草稿/进行中/可合/已批准/已合并/已关闭）
+       · 右半橙色   = `blocked`（有什么挡着：冲突/失败检查/要求修改）
+     所以草稿+冲突 = 左灰右橙、可合+要求修改 = 左绿右橙，两块同时可见，谁也不
+     吃掉谁；没有 `blocked` 时整圆就是状态色。空心饼（open/unknown）只留一圈
+     1.5px 的状态色环带 = 还没有结论，橙色那块照旧是实心扇形。终态（merged/
+     closed）不画橙块，见 sessions.js 的 chatRefDotClass。8px 比旧点宽 2px，chip 和侧栏的
+     行高都不变。 */
   .chat-ref-dot {
-    width: 6px;
-    height: 6px;
+    position: relative;
+    width: 8px;
+    height: 8px;
     box-sizing: border-box;
-    border: 1px solid transparent;
-    border-radius: 50%;
-    background: var(--base1);
     flex: none;
+    border-radius: 50%;
+    background: var(--dot-c);
+    --dot-c: var(--base1);       /* 状态色，下面每个 state 类各给一个 */
   }
-  .chat-ref-dot.ready { background: var(--green); }        /* 可以合了：绿实心 */
-  .chat-ref-dot.draft { background: var(--base1); }        /* 草稿：灰实心 */
-  .chat-ref-dot.merged { background: var(--violet); }      /* 已合并：紫实心 */
-  .chat-ref-dot.closed { background: var(--status-red); }  /* 关了没合：暗红实心 */
-  /* 空心（1px 边框）= 还没有结论：open 蓝环、unknown 灰环。6px 下靠色相
-     （蓝 vs 灰）区分，不靠环的粗细。 */
-  .chat-ref-dot.open {
-    background: transparent;
-    border-color: var(--blue);
+  /* 橙色那一块画在 ::after 里：12 点起顺时针 180deg = 右半。没有 blocked 类时
+     整块饼就是状态色。 */
+  .chat-ref-dot::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: none;
   }
-  /* 查过但失败：空心灰环，和「从未查过」（无点）区分开。 */
-  .chat-ref-dot.unknown {
-    background: transparent;
-    border-color: var(--base0);
+  .chat-ref-dot.blocked::after {
+    background: conic-gradient(from 0deg, #d97706 0 180deg, transparent 180deg);
   }
-  /* 已批准但还没绿：实心蓝（和 ready 的绿靠色相分开）。填充只保留两档——空心
-     （open/unknown：还没有结论）和实心（有结论）。6px 上「半满」说明不了自己，
-     而 approved 本来就是一个短暂的过渡态。 */
-  .chat-ref-dot.approved { background: var(--blue); }
-  /* 有东西挡着：橙色外环（1px，offset 0 紧贴 6px 的边）。outline 不参与布局，
-     行高与 chip 间距一个像素都不动。终态（merged/closed）不画：合并完的链接
-     不再需要谁去处理它，见 sessions.js 的 chatRefDotClass。 */
-  .chat-ref-dot.blocked {
-    outline: 1px solid #d97706;
-    outline-offset: 0;
+  /* 状态色：一个字节都没动（绿 #859900 / 蓝 #268bd2 / 紫 #6c71c4 / 暗红 #c5221f /
+     灰 #93a1a1 草稿、#839496 未知）。 */
+  .chat-ref-dot.ready    { --dot-c: var(--green); }        /* 可以合了 */
+  .chat-ref-dot.approved { --dot-c: var(--blue); }         /* 已批准，还没绿 */
+  .chat-ref-dot.open     { --dot-c: var(--blue); }         /* 进行中 */
+  .chat-ref-dot.draft    { --dot-c: var(--base1); }        /* 草稿 */
+  .chat-ref-dot.merged   { --dot-c: var(--violet); }       /* 已合并 */
+  .chat-ref-dot.closed   { --dot-c: var(--status-red); }   /* 关了没合 */
+  .chat-ref-dot.unknown  { --dot-c: var(--base0); }        /* 查过但失败 */
+  /* 空心（还没有结论）：状态色只画一圈 1.5px 的环带，内部留白。橙色那块是实心
+     扇形 —— 「唯一已经确定的事实就是它被挡着」。 */
+  .chat-ref-dot.open,
+  .chat-ref-dot.unknown { background: none; }
+  .chat-ref-dot.open::before,
+  .chat-ref-dot.unknown::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    box-sizing: border-box;
+    border: 1.5px solid var(--dot-c);
+    border-radius: 50%;
   }
-  /* 观测已经超过 5 分钟：颜色（结论）照旧，只把点调淡一点，说明它有年头了；
-     tooltip 写「上次观测 · N 分钟前」。绝不退回上面的空心灰环——那是在说
-     「查不到」，另一件事。 */
+  /* 观测已经超过 5 分钟：颜色（结论）照旧，整颗点淡一档；tooltip 写
+     「上次观测 · N 分钟前」。绝不退回空心 —— 那是在说「查不到」，另一件事。 */
   .chat-ref-dot.stale { opacity: .55; }
   /* 触屏：徽章只有 10px 字号，点偏就落到旁边的 `<a>` 上直接跳走。把它的点击
      热区横向扩到 24px（字号不变，左右负外边距抵掉布局增量），纵向用满 chip 的
@@ -2277,8 +2287,7 @@
   .tree-refs .tree-ref-dot {
     display: inline-block;
     vertical-align: middle;
-    /* blocked 的 1px outline 会向右外扩 1px：用 1px 外边距抵消，于是「有环」
-       和「没环」的编号起始位置完全一致。外边距不参与行高，行高不动。 */
+    /* 点紧贴编号，留 1px。外边距不参与行高，行高不动。 */
     margin-right: 1px;
   }
   .tree-row:hover .tree-refs,

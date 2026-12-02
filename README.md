@@ -457,32 +457,37 @@ the web UI each link is a chip: the label stays the full identity
 repository — that session's
 `origin` already names it — and the chip carries at most one small state dot:
 
-The dot has **two independent axes**, and both are drawn at once:
+The dot is an 8px **pie**, and it has **two independent axes**, both drawn at
+once. Each colour is one category; a wedge's size says "yes / no", never "how
+many", and there is no outline around the pie — its edge is the state colour
+itself:
 
-| Dot shape | `state` — what the link IS |
+| Dot colour | `state` — what the link IS |
 |-----------|----------------------------|
-| green, solid | ready: open, merge clean, every check settled and green (or no checks) |
-| blue, solid | approved, but not green yet (pending checks, `BEHIND`, a merge state GitHub cannot compute) |
+| green, whole pie | ready: open, merge clean, every check settled and green (or no checks) |
+| blue, whole pie | approved, but not green yet (pending checks, `BEHIND`, a merge state GitHub cannot compute) |
 | blue, hollow ring | open, in flight |
-| grey, solid | draft |
-| purple, solid | merged |
-| dark red, solid | closed without merging |
+| grey, whole pie | draft |
+| purple, whole pie | merged |
+| dark red, whole pie | closed without merging |
 | grey, hollow ring | the lookup was attempted and failed (`unknown`) |
 | *(none)* | never observed, or a plain link; nothing was looked up |
 
-| Orange outline | `blocked` — what stands in the way |
-|----------------|-------------------------------------|
+| Orange right half | `blocked` — what stands in the way |
+|-------------------|-------------------------------------|
 | present | a merge conflict (`DIRTY`), a failing check, or a review requesting changes |
 | absent | nothing in the way |
 
-The two combine instead of one replacing the other: a draft with conflicts is a
-grey dot with an orange ring, an `open` PR whose review asks for changes is the
-hollow blue dot with an orange ring, an `approved` PR with a failing check is a
-solid blue dot with the same ring, and so on. There is no "needs you" *state* —
+The two combine instead of one replacing the other — the left half of the pie is
+the state colour, and the right half turning orange means something stands in
+the way: a draft with conflicts is a grey pie whose right half is orange, an
+`open` PR whose review asks for changes is the hollow blue ring whose right half
+is orange, an `approved` PR with a failing check is a solid blue pie with the
+same orange half, and so on. There is no "needs you" *state* —
 `state` answers what the link is and `blocked` answers whether it wants
-something from you. A **terminal** link (merged, closed) never paints the ring
-and never lists a reason, even when GitHub still reports `DIRTY` for it: a
-closed PR is not asking for anything. A chip also carries a small
+something from you. A **terminal** link (merged, closed) never paints the
+orange half and never lists a reason, even when GitHub still reports `DIRTY`
+for it: a closed PR is not asking for anything. A chip also carries a small
 count badge when the pull request has **unresolved review comments** (`3`, or
 `3+` when the count stopped at the 500-thread cap); a link whose count was never
 read shows no badge — "not read" is not "none". Hovering or focusing a chip
