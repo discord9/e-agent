@@ -12343,58 +12343,64 @@ _refs_last_ok = bool(
 print(("PASS" if _refs_last_ok else "FAIL") + " refs block is the last child of .chat-head")
 _refs_strip_css_ok = _refs_strip_css_ok and _refs_last_ok
 
-# 圆点语义（方案 A：形状说明 state，橙环说明 blocked）。gjs 没有样式引擎
+# 圆点语义（饼图：大块状态色 = state，右半橙 = blocked）。gjs 没有样式引擎
 # （没有 getComputedStyle 的层叠计算），所以这里比对 style.css 的规则本身：
-#   · 6px，border-box，1px transparent 边框（同一颗直径，空心靠边框色）
-#   · draft/merged/closed/ready 实心；open/unknown 透明背景 + 1px 彩色边框
-#   · approved 实心蓝（填充只有两档：空心 = 还没结论，实心 = 有结论）
-#   · blocked 橙环用 outline（不参与布局，行高不动），offset 0
-#   · 旧的 1.5px inset 内描边写法必须消失
+#   · 10px 圆，border-box，**没有边框**（圆的边缘就是状态色本身）
+#   · 状态色一律是 --dot-c：ready 绿 / approved、open 蓝 / draft 灰 / merged 紫 /
+#     closed 暗红 / unknown 灰，一个字节都没动
+#   · 空心（open/unknown）：整颗点自己不留填充，::before 画一圈 1.5px 状态色环带
+#   · blocked 橙块 = ::after 的 conic-gradient（12 点起 180deg = 右半），实心扇形
+#   · 旧的橙色 outline 写法必须消失（外环已经不画在外面了）
 _refs_dot_base = _rule('.chat-ref-dot')
-_refs_dot_open = _rule('.chat-ref-dot.open')
-_refs_dot_approved = _rule('.chat-ref-dot.approved')
-_refs_dot_blocked = _rule('.chat-ref-dot.blocked')
+_refs_dot_after = _rule('.chat-ref-dot::after')
+_refs_dot_blocked = _rule('.chat-ref-dot.blocked::after')
+_refs_dot_flat = _rule('.chat-ref-dot.open, .chat-ref-dot.unknown')
+_refs_dot_ring = _rule('.chat-ref-dot.open::before, .chat-ref-dot.unknown::before')
 _refs_dot_ok = (
-    bool(_refs_dot_base) and bool(_refs_dot_open) and bool(_refs_dot_approved)
-    and bool(_refs_dot_blocked)
-    and 'width: 6px' in _refs_dot_base and 'height: 6px' in _refs_dot_base
+    bool(_refs_dot_base) and bool(_refs_dot_after) and bool(_refs_dot_blocked)
+    and bool(_refs_dot_flat) and bool(_refs_dot_ring)
+    and 'width: 10px' in _refs_dot_base and 'height: 10px' in _refs_dot_base
     and 'box-sizing: border-box' in _refs_dot_base
-    and 'border: 1px solid transparent' in _refs_dot_base
-    # 实心：草稿灰 / 已合并紫 / 已关闭暗红 / 可合绿
+    and 'border-radius: 50%' in _refs_dot_base
+    and 'position: relative' in _refs_dot_base        # 伪元素的包含块 = 整个 10px
+    and 'background: var(--dot-c)' in _refs_dot_base
+    and '--dot-c: var(--base1)' in _refs_dot_base     # 没有 state 类 = 草稿灰
+    and 'border:' not in _refs_dot_base               # 没有墨壳：边缘就是状态色
+    # 实心：草稿灰 / 已合并紫 / 已关闭暗红 / 可合绿 / 已批准蓝
     and 'var(--base1)' in _rule('.chat-ref-dot.draft')
     and 'var(--violet)' in _rule('.chat-ref-dot.merged')
     and 'var(--status-red)' in _rule('.chat-ref-dot.closed')
     and 'var(--green)' in _rule('.chat-ref-dot.ready')
-    # 空心：open 蓝边框、unknown 灰边框（靠色相，不靠环宽），都没有内描边
-    and 'background: transparent' in _refs_dot_open
-    and 'border-color: var(--blue)' in _refs_dot_open
+    and 'var(--blue)' in _rule('.chat-ref-dot.approved')
+    # 空心：open 蓝、unknown 灰（靠色相，不靠环宽），整颗点自己不留填充
+    and 'var(--blue)' in _rule('.chat-ref-dot.open')
     and 'var(--base0)' in _rule('.chat-ref-dot.unknown')
     and 'var(--blue)' not in _rule('.chat-ref-dot.unknown')
-    and 'box-shadow' not in _refs_dot_open
-    and 'box-shadow' not in _rule('.chat-ref-dot.unknown')
-    # approved：整颗实心蓝（不是渐变、不是半满），填充只保留两档
-    and 'background: var(--blue)' in _refs_dot_approved
-    and 'background: transparent' not in _refs_dot_approved
-    and 'linear-gradient' not in _refs_dot_approved
-    and 'linear-gradient' not in _refs_dot_base + _refs_dot_open
-    # blocked：橙色 outline，紧贴点，不占布局
-    and 'outline: 1px solid #d97706' in _refs_dot_blocked
-    and 'outline-offset: 0' in _refs_dot_blocked
-    # 旧写法彻底消失：点的规则里没有 1.5px 内描边，也再没有 needs 状态
-    and '1.5px' not in _refs_dot_base + _refs_dot_open + _refs_dot_approved
-    and 'inset' not in _refs_dot_base + _refs_dot_open + _refs_dot_approved
+    and 'background: none' in _refs_dot_flat
+    and 'border: 1.5px solid var(--dot-c)' in _refs_dot_ring
+    and 'inset: 0' in _refs_dot_ring
+    and 'box-shadow' not in _refs_dot_ring + _refs_dot_flat
+    # blocked：右半块橙的 conic-gradient（实心扇形），不是 outline、不是外环
+    and 'conic-gradient' in _refs_dot_blocked
+    and '#d97706' in _refs_dot_blocked
+    and '180deg' in _refs_dot_blocked
+    and 'outline' not in _refs_dot_blocked
+    and 'outline: 1px solid #d97706' not in _usage_css
+    # approved：整颗实心蓝（不是渐变、不是半满）
+    and 'linear-gradient' not in _rule('.chat-ref-dot.approved')
+    and 'linear-gradient' not in _refs_dot_base
     and '.chat-ref-dot.needs' not in _usage_css)
 print(("PASS" if _refs_dot_ok else "FAIL")
-      + " dot states: solid lifecycle + hollow open/unknown + orange blocked outline")
-# 侧栏的点加 1px 右外边距抵消 outline 的 1px 外扩，行高不变（行高由 .tree-refs
-# 的 line-height 决定，margine 不参与）。
+      + " dot states: 10px pie, solid state colour, 1.5px hollow ring, orange right half")
+# 侧栏的点：饼比旧点宽 4px，编号前留 1px 外边距；行高不变（行高由 .tree-refs 的
+# line-height 决定，外边距不参与）。
 _refs_tree_dot = _rule('.tree-refs .tree-ref-dot')
 _refs_dot_ok = (_refs_dot_ok
                 and 'margin-right: 1px' in _refs_tree_dot
                 and 'height' not in _refs_tree_dot
                 and 'line-height' not in _refs_tree_dot)
 print(("PASS" if _refs_dot_ok else "FAIL")
-      + " sidebar dot offsets the outline with a margin and changes no line height")
+      + " sidebar dot leaves 1px before the number and changes no line height")
 _refs_strip_css_ok = _refs_strip_css_ok and _refs_dot_ok
 # 浮层的身份行就是链接（标题行 + 标签行，没有独立的 `打开 #27` 行了）：它们是
 # `<a>`，`.chat-ref-chip a` 会给出链接色，所以必须有一条更强的规则保住各自原来的

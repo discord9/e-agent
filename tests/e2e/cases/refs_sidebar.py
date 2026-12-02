@@ -43,7 +43,7 @@ def REF(number, state, age, kind="pr", blocked=False):
     row = {"url": "https://github.com/acme/widget/pull/%d" % number,
            "label": "acme/widget#%d" % number, "short": "#%d" % number,
            "kind": kind, "state": state, "state_age_secs": age}
-    # 第二根轴：`blocked` 为 true 时点外面多一圈橙环（false 由服务端省略）。
+    # 第二根轴：`blocked` 为 true 时饼的右半多一块橙色（false 由服务端省略）。
     if blocked:
         row["blocked"] = True
     return row
@@ -137,18 +137,20 @@ async def run_refs_sidebar(c):
             and "ready" in (classes[0] or "") and "open" in (classes[1] or "")
             and "blocked" in (classes[1] or "")
             and "approved" in (classes[2] or ""), str(classes))
-    # 两轴：填充 = 芯（实心/空心），第二轴 = 橙环。open 是空心（透明背景 +
-    # 1px 蓝边），ready/approved 是实心；open + blocked 还要有 #d97706 的外环。
+    # 两轴：填色 = 芯（实心/空心），第二轴 = 橙块。open 是空心（透明背景 +
+    # ::before 一圈 1.5px 蓝环带），ready/approved 是实心；open + blocked 还要有
+    # ::after 上右半块 #d97706 的 conic-gradient。
     styles = [await dots.nth(i).evaluate(
-        "el => { const s = getComputedStyle(el); return s.backgroundColor + '|' + s.opacity + '|' + s.borderTopColor + '|' + s.outlineColor + '|' + s.outlineStyle; }")
+        "el => { const s = getComputedStyle(el); return s.backgroundColor + '|' + s.opacity + '|' + getComputedStyle(el, '::before').borderTopColor + '|' + getComputedStyle(el, '::after').backgroundImage; }")
         for i in range(n_dots)]
     bg = [f.split("|")[0] for f in styles]
-    c.check("ready/approved 实心、open 空心（透明背景 + 蓝边）—— 都不是 unknown 的灰环",
+    c.check("ready/approved 实心、open 空心（透明背景 + 蓝环带）—— 都不是 unknown 的灰环",
             bg[0] == "rgb(133, 153, 0)" and bg[2] != "rgba(0, 0, 0, 0)"
             and bg[1] == "rgba(0, 0, 0, 0)" and styles[1].split("|")[2] == "rgb(38, 139, 210)",
             str(styles))
-    c.check("open + blocked 画一圈 #d97706 的外环",
-            styles[1].split("|")[3] == "rgb(217, 119, 6)" and styles[1].split("|")[4] == "solid",
+    c.check("open + blocked 在 ::after 上画出右半块 #d97706 的橙块",
+            "conic-gradient" in styles[1].split("|")[3]
+            and "rgb(217, 119, 6)" in styles[1].split("|")[3],
             str(styles))
     c.check("超过 5 分钟那颗点带 stale 类（颜色保留、只是调淡）",
             n_dots == 3 and "stale" in (classes[2] or "")

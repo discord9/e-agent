@@ -4,17 +4,18 @@
   * refs_chips —— 会话打开的胶囊条 + 2 秒心跳 + 停止监视 + 浮层焦点 + 滚轮：
 
       1. 打开会话：`/refs` 里每条链接一个 chip；点类来自 `/refs/status`
-         （ready 实心绿、open 空心蓝、draft 灰、open+blocked 空心蓝 + 橙 outline、
-         merged 紫）。断言的是**计算样式**（背景色/边框色/outline），不是只看
-         class：`blocked` 为 true 时 outline 必须是 `1px solid #d97706`，而终态
-         （merged）即使后端带 `blocked:true` 也不许画环（outline-style: none）。
+         （ready 实心绿饼、open 空心蓝环带、draft 灰饼、open+blocked 空心蓝环带 +
+         右半橙块、merged 紫饼）。断言的是**计算样式**（背景色 / `::before` 环带的
+         边框色 / `::after` 的 conic-gradient），不是只看 class：`blocked` 为 true
+         时 `::after` 必须画出含 `rgb(217, 119, 6)` 的 `conic-gradient`，而终态
+         （merged）即使后端带 `blocked:true` 也不许画橙块（`::after` 背景 `none`）。
       2. 心跳：服务端缓存把某条链接从 `ready` 改成 `open + blocked` 后，下一拍
          （`GET /refs/status?cache_only=1`）胶囊的点、tooltip、**开着的浮层状态行**
          都要就地变 —— chip / 点 / 状态行仍是原来那几个 DOM 节点（重建会关掉浮层、
          把键盘用户踢出去）。同一拍里不许出现别的状态请求（无 `refresh=1`、无裸
          请求），打开会话的那一次裸请求之后全部是 `cache_only=1`。
       3. 停止监视：响应带 `watching:"stopped"` + `reason` → 点变 unknown（空心灰）、
-         不再有 `blocked` 环、tooltip 与浮层只说停止原因、旧徽章（未解决评论）消失，
+         不再有 `blocked` 橙块、tooltip 与浮层只说停止原因、旧徽章（未解决评论）消失，
          旧的状态行/检查失败行一起撤掉。
       4. 浮层焦点：hover 打开浮层、把焦点放进浮层里的链接，走一拍心跳后
          `document.activeElement` 还是同一个节点（就地同步、行不重排）。
@@ -45,7 +46,7 @@ URL_A = REPO + "/pull/1"   # ready
 URL_B = REPO + "/pull/2"   # open
 URL_C = REPO + "/pull/3"   # draft
 URL_D = REPO + "/pull/4"   # open + blocked（心跳后改成「停止监视」）
-URL_E = REPO + "/pull/5"   # merged（后端仍说 blocked:true —— 终态不画环）
+URL_E = REPO + "/pull/5"   # merged（后端仍说 blocked:true —— 终态不画橙块）
 
 # 五条状态链接 + 六条普通链接：普通链接只为把条带撑到溢出（滚轮用例），
 # 没有状态也没有点。
@@ -78,9 +79,9 @@ SESSIONS = [
 ]
 
 # 状态点计算样式（Solarized 主题的具体取值）：绿 #859900、蓝 #268bd2、
-# base1 #93a1a1（草稿灰）、紫 #6c71c4、base0 #839496（unknown 灰环）、
-# 暗红 #c5221f（closed）、橙环 #d97706。写成 rgb(...) 是因为
-# getComputedStyle().backgroundColor 只会这么报。
+# base1 #93a1a1（草稿灰）、紫 #6c71c4、base0 #839496（unknown 灰环带）、
+# 暗红 #c5221f（closed）、橙块 #d97706。写成 rgb(...) 是因为
+# getComputedStyle() 只会这么报。
 GREEN = "rgb(133, 153, 0)"
 BLUE = "rgb(38, 139, 210)"
 GRAY_DRAFT = "rgb(147, 161, 161)"
@@ -90,11 +91,24 @@ RED_CLOSED = "rgb(197, 34, 31)"
 ORANGE = "rgb(217, 119, 6)"
 TRANSPARENT = "rgba(0, 0, 0, 0)"
 
+# 状态色在饼底（实心）或 `::before` 环带的 borderColor 上（空心），橙块在
+# `::after` 的 conic-gradient 里 —— 三条都得从计算样式里读。环带写的是 1.5px，
+# 但 Chromium 把边框宽度吸附到整数设备像素，DPR1 下 border-top-width 报 1px，
+# 所以这里只断言「有一圈」（宽度非 0），像素值交给渲染图看。
 STYLE_JS = """el => {
   const s = getComputedStyle(el);
-  return {bg: s.backgroundColor, bc: s.borderColor, os: s.outlineStyle,
-          oc: s.outlineColor, ow: s.outlineWidth};
+  const ring = getComputedStyle(el, '::before');
+  const pie = getComputedStyle(el, '::after');
+  return {bg: s.backgroundColor, w: s.width, h: s.height,
+          ringColor: ring.borderTopColor, ringWidth: ring.borderTopWidth,
+          orange: pie.backgroundImage, os: s.outlineStyle};
 }"""
+
+
+def has_orange_block(style):
+    """橙块 = `::after` 上从 12 点起 180deg 的 conic-gradient（右半），不是外环。"""
+    img = style.get("orange") or ""
+    return "conic-gradient" in img and ORANGE in img
 
 
 def ST(state, line, **extra):
@@ -118,7 +132,7 @@ def statuses(phase):
         URL_C: ST("draft", "草稿"),
         URL_D: ST("open", "进行中 · 合并冲突", blocked=True,
                   failing=["ci/unit"], unresolved=3),
-        # 终态 + 后端仍然带 blocked:true：胶囊不许画橙环（`chatRefDotClass` 的
+        # 终态 + 后端仍然带 blocked:true：胶囊不许画橙块（`chatRefDotClass` 的
         # 终态例外）。后端会这么送（缓存里的答案不因合并而清掉 blocked）。
         URL_E: ST("merged", "已合并", blocked=True),
     }
@@ -252,25 +266,26 @@ async def run_refs_chips(c):
             order[:5] == [URL_A, URL_B, URL_C, URL_D, URL_E], str(order[:5]))
 
     dA = await dot(URL_A)
-    c.check("ready：#1 的点类是 chat-ref-dot ready，背景实心绿 %s" % GREEN,
-            dA["cls"] == "chat-ref-dot ready" and dA["bg"] == GREEN, str(dA))
+    c.check("ready：#1 的点类是 chat-ref-dot ready，整圆实心绿 %s，直径 10px" % GREEN,
+            dA["cls"] == "chat-ref-dot ready" and dA["bg"] == GREEN
+            and dA["w"] == "10px" and dA["h"] == "10px", str(dA))
     dB = await dot(URL_B)
-    c.check("open：#2 空心蓝（背景透明、边框 %s）" % BLUE,
+    c.check("open：#2 空心蓝（背景透明、1.5px 环带 %s 在 ::before 上）" % BLUE,
             dB["cls"] == "chat-ref-dot open" and dB["bg"] == TRANSPARENT
-            and dB["bc"] == BLUE, str(dB))
+            and dB["ringColor"] == BLUE and dB["ringWidth"] != "0px", str(dB))
     dC = await dot(URL_C)
     c.check("draft：#3 灰实心 %s（不是 unknown 的空心灰环）" % GRAY_DRAFT,
             dC["cls"] == "chat-ref-dot draft" and dC["bg"] == GRAY_DRAFT, str(dC))
     dD = await dot(URL_D)
-    c.check("open + blocked：#4 空心蓝 + 橙色 outline（计算样式 %s / 1px solid）" % ORANGE,
+    c.check("open + blocked：#4 空心蓝环带 + 右半橙块 %s（::after 的 conic-gradient）" % ORANGE,
             dD["cls"] == "chat-ref-dot open blocked" and dD["bg"] == TRANSPARENT
-            and dD["bc"] == BLUE and dD["os"] == "solid" and dD["oc"] == ORANGE
-            and dD["ow"] == "1px", str(dD))
+            and dD["ringColor"] == BLUE and has_orange_block(dD), str(dD))
     dE = await dot(URL_E)
-    c.check("merged：#5 紫实心 %s；终态即使后端带 blocked:true 也不画环"
-            "（无 blocked 类、outline-style none）" % VIOLET,
+    c.check("merged：#5 紫实心 %s；终态即使后端带 blocked:true 也不画橙块"
+            "（无 blocked 类、::after 背景 none、outline-style none）" % VIOLET,
             dE["cls"] == "chat-ref-dot merged" and dE["bg"] == VIOLET
-            and "blocked" not in dE["cls"] and dE["os"] == "none", str(dE))
+            and "blocked" not in dE["cls"] and dE["orange"] == "none"
+            and dE["os"] == "none", str(dE))
     plain_dots = await c.page.eval_on_selector_all(
         ".chat-ref-chip.link .chat-ref-dot", "els => els.length")
     c.check("普通链接（kind=link）没有状态点：从未观测不等于 unknown",
@@ -318,9 +333,9 @@ async def run_refs_chips(c):
     c.check("心跳：点类就地改成 chat-ref-dot open blocked（同一次响应，不重建条带）",
             after["dotCls"] == "chat-ref-dot open blocked", after["dotCls"])
     dA2 = await dot(URL_A)
-    c.check("心跳：点变成空心蓝 + 橙色 outline（计算样式真的跟着变，不只是 class）",
-            dA2["bg"] == TRANSPARENT and dA2["bc"] == BLUE and dA2["os"] == "solid"
-            and dA2["oc"] == ORANGE, str(dA2))
+    c.check("心跳：点变成空心蓝环带 + 右半橙块（计算样式真的跟着变，不只是 class）",
+            dA2["bg"] == TRANSPARENT and dA2["ringColor"] == BLUE
+            and has_orange_block(dA2), str(dA2))
     c.check("心跳：chip 的 tooltip 文案变成「进行中 · 合并冲突」（不再说「可合」）",
             "进行中" in after["title"] and "合并冲突" in after["title"]
             and "可合" not in after["title"], after["title"])
@@ -338,7 +353,7 @@ async def run_refs_chips(c):
             "main=%s all=%s" % (req_brief(main_reqs), req_brief(reqs)))
 
     # =====================================================================
-    # 三、停止监视：watching=stopped + reason → unknown 空心灰、无环、只说原因
+    # 三、停止监视：watching=stopped + reason → unknown 空心灰环带、无橙块、只说原因
     # =====================================================================
     chip_d = chip_of(URL_D)
     await hover(chip_d)
@@ -358,9 +373,9 @@ async def run_refs_chips(c):
     }""" % URL_D, timeout=8000)
 
     dD2 = await dot(URL_D)
-    c.check("停止监视：点变 unknown（空心灰环 %s），不再有 blocked 环（outline none）" % GRAY_UNKNOWN,
+    c.check("停止监视：点变 unknown（空心灰环带 %s），不再有橙块（::after 背景 none）" % GRAY_UNKNOWN,
             dD2["cls"] == "chat-ref-dot unknown" and dD2["bg"] == TRANSPARENT
-            and dD2["bc"] == GRAY_UNKNOWN and dD2["os"] == "none"
+            and dD2["ringColor"] == GRAY_UNKNOWN and dD2["orange"] == "none"
             and "blocked" not in dD2["cls"], str(dD2))
     stop = await chip_info(URL_D)
     c.check("停止监视：tooltip 只说停止原因（不再报「进行中/合并冲突」）",
@@ -470,7 +485,7 @@ async def run_refs_chips(c):
 
 CASES = [
     {"name": "refs_chips",
-     "desc": "标题栏胶囊：/refs/status 状态点计算样式（blocked 橙环/终态无环）+ 2 秒 cache_only 心跳就地更新"
+     "desc": "标题栏胶囊：/refs/status 状态点计算样式（blocked 右半橙块/终态无橙块）+ 2 秒 cache_only 心跳就地更新"
              "（点/tooltip/浮层状态行同一节点）+ 停止监视 + 浮层焦点 + 滚轮 + 无 PR 不发请求",
      "run": run_refs_chips},
 ]
