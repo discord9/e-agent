@@ -26,6 +26,30 @@ does not yet follow semantic versioning strictly.
 ### Added
 
 - **GitHub stacked pull requests are linkable, with one chip per layer** —
+
+- **A delegated subagent that runs past 30 minutes reminds its parent once** —
+  until now a stuck child was silent: the 5-minute background-bash stall warning
+  only ever reaches the session that owns the bash task (the child itself), a
+  delegate task registers no monitored bash task, and the end-of-turn
+  background reminder is written into the same session. So a fixer that answered
+  at 08:53 and then stayed parked for three hours because an adopted background
+  `bash` never exits left its parent with nothing to look at. The delegate spawn
+  path now arms a one-shot timer at spawn time
+  (`DELEGATE_STALL_THRESHOLD` = 30 minutes: one full `cargo` build is a normal
+  first tool call, and past 30 minutes no role is doing routine work any more).
+  When it fires with the child still running it sends one
+  `AgentEvent::Notice` — `subagent <label> (session <sub-id>, role <role>) has
+  been running for 30 minutes without finishing; it may be stuck on a
+  background task of its own. Check its transcript or cancel it from the task
+  panel.` — on the same parent event channel `BackgroundCompleted` already
+  uses, so a busy parent sees it at its next model-call boundary and an idle
+  parent starts a turn from it. One notice only, never a cadence, and the
+  timer's "child is still running" half is a channel whose sender lives in the
+  child's wrapper future, so normal completion, a cancel, or parent teardown
+  drops it without sending anything. `/btw` forks are interactive and get no
+  reminder; production tokio keeps its default features (paused-clock tests are
+  the only user of the new `test-util` dev-dependency).
+- **GitHub stacked pull requests are linkable, with their layers on the chip** —
   a new link kind `stack`. `link_ref` takes `owner/repo/stack/N` (or a
   `/stack/N` URL) and stores `https://github.com/owner/repo/stack/N`; its number
   is a number space of its own (the `/pulls/N` page for it is a 404), so no

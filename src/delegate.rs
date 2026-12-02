@@ -17,6 +17,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
@@ -29,6 +31,63 @@ use crate::runner::{
 use crate::session_store::SessionStore;
 use crate::tools::{BackgroundTasks, TaskExit, new_exit_slot};
 use crate::workspace::Workspace;
+
+/// How long a delegated subagent may run before its PARENT session is told
+/// once that it is still going.
+///
+/// 30 minutes, not the 5-minute background-bash stall threshold: one full
+/// `cargo` build (10–20 minutes of a fixer's very first tool call) is normal
+/// work, so a 5-minute deadline would fire on healthy subagents and train the
+/// parent to ignore it. Past 30 minutes no role is doing routine work any
+/// more; the realistic cause is a child parked on a background task of its
+/// own — an adopted `bash` that never exits keeps `FinishWhenIdle` waiting
+/// forever, so the child neither finishes nor reports anything.
+const DELEGATE_STALL_THRESHOLD: Duration = Duration::from_secs(30 * 60);
+
+/// Tell the parent session ONCE if a delegated child is still running
+/// `threshold` after its spawn.
+///
+/// `finished` is the receiving half of a channel whose sender is owned by the
+/// child's wrapper future, so it resolves exactly when the child stops
+/// running: normal completion, a cancel (the wrapper future is dropped), or
+/// parent teardown. A child that ends in time therefore never produces a
+/// notice — there is no registry poll and no late race to close.
+///
+/// One notice, never a cadence: unlike the background-bash stall warning
+/// (which repeats every five minutes of silence so a long, quiet build stays
+/// visible), a subagent reminder has to reach the parent exactly once. The
+/// parent only needs to be told to go look at the transcript or cancel the
+/// task; repeating it every five minutes would just be noise in a turn that
+/// is already long.
+fn spawn_delegate_stall_notice(
+    sender: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+    label: String,
+    session_id: String,
+    role: Option<String>,
+    mut finished: tokio::sync::oneshot::Receiver<()>,
+    threshold: Duration,
+) {
+    // Captured before the task starts: a clock jump between this call (the
+    // spawn instant) and the task's first poll must not push the deadline out.
+    let deadline = tokio::time::Instant::now() + threshold;
+    tokio::spawn(async move {
+        tokio::select! {
+            // A child that already finished wins every tie.
+            biased;
+            _ = &mut finished => {}
+            _ = tokio::time::sleep_until(deadline) => {
+                let minutes = threshold.as_secs() / 60;
+                let _ = sender.send(AgentEvent::Notice(format!(
+                    "subagent {label} (session {session_id}, role {}) has been running for \
+                     {minutes} minutes without finishing; it may be stuck on a background task \
+                     of its own. Check its transcript or cancel it from the task panel.",
+                    role.as_deref().unwrap_or("none"),
+                )));
+            }
+        }
+    });
+}
+
 /// Metadata about a live subagent session, stored alongside its handle in
 /// the registry so frontends can display the model name, role, cwd, etc.
 pub struct SessionEntry {
@@ -2043,6 +2102,14 @@ impl Tool for Delegate {
         // registry derives it from the absent shell name).
         let exit_slot = new_exit_slot();
         let work_exit = exit_slot.clone();
+        // The stall guard's other half (`stall_done`) is owned by the child's
+        // wrapper future below, so the one-shot reminder stays armed only
+        // while this child is genuinely running. Owned clones for the timer
+        // task; the spawn itself consumes `label`/`role`.
+        let (stall_done, stall_finished) = tokio::sync::oneshot::channel::<()>();
+        let stall_sender = self.sender.clone();
+        let stall_label = label.clone();
+        let stall_role = role.clone();
         let started = self.background.spawn_with_id_target(
             self.sender.clone(),
             label,
@@ -2074,6 +2141,10 @@ impl Tool for Delegate {
             move || {
                 let cleanup = cleanup;
                 async move {
+                    // Held for the whole child lifetime: dropping it (normal
+                    // completion, cancel via task abort, parent teardown)
+                    // disarms the one-shot stall reminder without a send.
+                    let _stall_done = stall_done;
                     let _id = cleanup.id.lock().unwrap().expect("delegate id");
                     let (completed, output) =
                         result_output(Self::runner_result(&handle, runner_task).await);
@@ -2098,6 +2169,18 @@ impl Tool for Delegate {
                 }
             },
         )?;
+        // Only a live spawn arms the timer; the btw fork (an interactive
+        // conversation the user drives, not a one-shot task) never does.
+        if let Some(stall_sender) = stall_sender {
+            spawn_delegate_stall_notice(
+                stall_sender,
+                stall_label,
+                session_id.clone(),
+                stall_role,
+                stall_finished,
+                DELEGATE_STALL_THRESHOLD,
+            );
+        }
         Ok(ToolOutput::text(format!(
             "{started}\nsubagent session: {session_id}"
         )))

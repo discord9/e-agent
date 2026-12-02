@@ -5731,3 +5731,337 @@ async fn spawn_fork_rechecks_delivery_before_creating_anything() {
         "a rejected fork creates no child session file, found: {child_files:?}"
     );
 }
+
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+// Delegate stall reminder (one parent-facing Notice)
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+/// Collect the Notices the parent received while `step` of the (paused) clock
+/// went by. Other deliveries a spawn can produce meanwhile — a child's
+/// `BackgroundCompleted` — are drained and ignored.
+async fn notices_after(
+    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    step: Duration,
+) -> Vec<String> {
+    tokio::time::advance(step).await;
+    let mut notices = Vec::new();
+    // The window is fake time too: a task woken by the advance sits in the
+    // scheduler's run queue, which the runtime drains before it can park and
+    // let the window expire.
+    while let Ok(Some(event)) =
+        tokio::time::timeout(Duration::from_millis(50), receiver.recv()).await
+    {
+        if let AgentEvent::Notice(text) = event {
+            notices.push(text);
+        }
+    }
+    notices
+}
+
+/// The reminder is a single deadline, not a cadence: nothing before 30
+/// minutes, exactly one Notice whose text names what the parent has to act
+/// on, and nothing after it.
+#[tokio::test(start_paused = true)]
+async fn delegate_stall_notice_waits_for_the_deadline_and_fires_once() {
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+    // The sender stays alive for the whole test: the child never ends.
+    let (_running, finished) = tokio::sync::oneshot::channel::<()>();
+    spawn_delegate_stall_notice(
+        sender,
+        "slow-fixer".into(),
+        "sub-stall".into(),
+        Some("fixer".into()),
+        finished,
+        DELEGATE_STALL_THRESHOLD,
+    );
+    assert!(
+        notices_after(
+            &mut receiver,
+            DELEGATE_STALL_THRESHOLD - Duration::from_secs(1)
+        )
+        .await
+        .is_empty(),
+        "the parent must not be reminded before the threshold"
+    );
+    let notices = notices_after(&mut receiver, Duration::from_secs(2)).await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(
+        notices[0],
+        "subagent slow-fixer (session sub-stall, role fixer) has been running for 30 minutes \
+         without finishing; it may be stuck on a background task of its own. Check its \
+         transcript or cancel it from the task panel."
+    );
+    assert!(
+        notices_after(&mut receiver, DELEGATE_STALL_THRESHOLD)
+            .await
+            .is_empty(),
+        "one reminder, never a cadence"
+    );
+}
+
+/// A child that ends inside the threshold never reminds the parent: the
+/// reminder's sender lives in the child's wrapper future, so the wrapper
+/// finishing disarms it by dropping that future. (Normal completion and a
+/// cancel both drop it; `cancelled_subagent_never_reminds_the_parent` covers
+/// the cancel path through the real spawn.)
+#[tokio::test(start_paused = true)]
+async fn delegate_finishing_before_the_threshold_never_reminds_the_parent() {
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+    let (running, finished) = tokio::sync::oneshot::channel::<()>();
+    spawn_delegate_stall_notice(
+        sender,
+        "quick-fixer".into(),
+        "sub-quick".into(),
+        Some("fixer".into()),
+        finished,
+        DELEGATE_STALL_THRESHOLD,
+    );
+    // The child's wrapper future completed before the deadline.
+    drop(running);
+    tokio::task::yield_now().await;
+    assert!(
+        notices_after(&mut receiver, DELEGATE_STALL_THRESHOLD * 2)
+            .await
+            .is_empty(),
+        "a child that finished in time must not be reported as stuck"
+    );
+}
+
+/// End to end: a child that answers inside the threshold leaves no reminder
+/// behind. The clock runs in real time until the child's completion (its
+/// answer really arrives, so nothing depends on a fake clock during I/O) and
+/// is frozen only afterwards, so the 30-minute deadline skipped here is the
+/// production one.
+#[tokio::test]
+async fn completed_subagent_never_reminds_the_parent() {
+    let temp = tempfile::tempdir().unwrap();
+    let base_url = successful_model("finished answer").await;
+    let mut tool = delegate_with_url(temp.path(), base_url);
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+    tool.set_event_sender(sender);
+    tool.execute(json!({
+        "task": "quick task",
+        "label": "quick-fixer",
+        "workspace": temp.path().to_str().unwrap()
+    }))
+    .await
+    .unwrap();
+    let answer = await_completion(&mut receiver).await;
+    assert!(answer.contains("subagent session: sub-"), "{answer}");
+    // Everything the spawn armed is already gone with the wrapper future.
+    tokio::time::pause();
+    assert!(
+        notices_after(&mut receiver, DELEGATE_STALL_THRESHOLD * 2)
+            .await
+            .is_empty(),
+        "a child that finished in time must never remind its parent"
+    );
+}
+
+/// End to end: a delegate still running past the threshold puts ONE Notice on
+/// the parent's event channel, naming the task label, the subagent session id
+/// and the role — the three things the parent needs to find the child.
+#[tokio::test(start_paused = true)]
+// Test-only env isolation: the std Mutex guard is held across .execute().
+#[allow(clippy::await_holding_lock)]
+async fn subagent_running_past_the_threshold_notifies_the_parent_once() {
+    let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    // Isolate from the developer's real global agents directory.
+    let xdg = temp.path().join("xdg-empty");
+    std::fs::create_dir_all(&xdg).unwrap();
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
+    let roles = temp.path().join("agents");
+    std::fs::create_dir_all(&roles).unwrap();
+    std::fs::write(roles.join("fixer.md"), "You fix things.").unwrap();
+
+    // A provider that accepts the connection and never answers: the child is
+    // stuck in its first model call, exactly like a child parked on its own
+    // adopted background task.
+    let base_url = hanging_model().await;
+    let mut tool =
+        delegate_with_url(temp.path(), base_url).with_roles_root(temp.path().to_path_buf());
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+    tool.set_event_sender(sender);
+    let started = tool
+        .execute(json!({
+            "task": "run the full build",
+            "label": "slow-fixer",
+            "role": "fixer",
+            "workspace": temp.path().to_str().unwrap()
+        }))
+        .await
+        .unwrap()
+        .content;
+    let session_id = started
+        .lines()
+        .nth(1)
+        .and_then(|line| line.strip_prefix("subagent session: "))
+        .expect("the delegate result names its subagent session")
+        .to_owned();
+
+    assert!(
+        notices_after(
+            &mut receiver,
+            DELEGATE_STALL_THRESHOLD - Duration::from_secs(1)
+        )
+        .await
+        .is_empty(),
+        "a child that is still inside the threshold is not reported"
+    );
+    let notices = notices_after(&mut receiver, Duration::from_secs(2)).await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(
+        notices[0],
+        format!(
+            "subagent slow-fixer (session {session_id}, role fixer) has been running for 30 \
+             minutes without finishing; it may be stuck on a background task of its own. Check \
+             its transcript or cancel it from the task panel."
+        )
+    );
+    // The child is still stuck: the reminder must not repeat.
+    assert!(
+        notices_after(&mut receiver, DELEGATE_STALL_THRESHOLD)
+            .await
+            .is_empty(),
+        "one reminder, never a cadence"
+    );
+    unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+}
+
+/// End to end: cancelling a stuck delegate (the task-panel path the Notice
+/// tells the parent to use) drops its wrapper future and so disarms the
+/// reminder — no notice afterwards, however long the clock runs.
+#[tokio::test(start_paused = true)]
+async fn cancelled_subagent_never_reminds_the_parent() {
+    let temp = tempfile::tempdir().unwrap();
+    let base_url = hanging_model().await;
+    let mut tool = delegate_with_url(temp.path(), base_url);
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+    tool.set_event_sender(sender);
+    tool.execute(json!({
+        "task": "stuck task",
+        "label": "stuck-fixer",
+        "workspace": temp.path().to_str().unwrap()
+    }))
+    .await
+    .unwrap();
+    assert!(
+        tool.background
+            .cancel_with_source(1, crate::agent::CancellationSource::System)
+            .is_some(),
+        "the spawned delegate is registered as background task 1"
+    );
+    // Dropping the wrapper future removes this session registration in the
+    // same step that disarms the reminder, so wait for it: the clock may only
+    // jump once the guard is gone.
+    for _ in 0..100 {
+        if tool.sessions.list().is_empty() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        tool.sessions.list().is_empty(),
+        "the cancelled child's wrapper future must be dropped"
+    );
+    assert!(
+        notices_after(&mut receiver, DELEGATE_STALL_THRESHOLD * 2)
+            .await
+            .is_empty(),
+        "a cancelled child must never remind its parent"
+    );
+}
+
+/// End to end: a btw fork is an interactive conversation the user drives, not
+/// a one-shot delegated task, so it gets no stall reminder at all — however
+/// long it stays open.
+#[tokio::test(start_paused = true)]
+async fn btw_fork_past_the_threshold_never_reminds_the_parent() {
+    use crate::agent::SessionEntry as AgentEntry;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    // A source session with one completed turn, so the fork can be cut.
+    crate::session::Session::append(
+        &root,
+        "web-main",
+        &[
+            AgentEntry::Message {
+                message: Message::User {
+                    content: "main question".into(),
+                    images: vec![],
+                },
+            },
+            AgentEntry::Message {
+                message: Message::Assistant(AssistantMessage {
+                    content: Some("main answer".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                }),
+            },
+        ],
+    )
+    .unwrap();
+
+    let workspace = Workspace::new(&root).unwrap();
+    let (_, mut background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let (sender, mut completions) = tokio::sync::mpsc::unbounded_channel();
+    background.set_event_sender(sender);
+    let sessions = Sessions::default();
+    // Dead port: the fork's model calls fail fast, exactly like an
+    // unreachable provider; the task itself stays open (WaitForInput).
+    let model = ConfiguredModel::chat(
+        crate::model::OpenAiModel::new(
+            "http://127.0.0.1:9".into(),
+            "test-key".into(),
+            "test-model".into(),
+            None,
+        )
+        .unwrap(),
+    );
+    let (parent_runner, parent_handle) = SessionRunner::new(
+        Agent::new(Box::new(model.clone()), vec![]),
+        SessionStore::Jsonl,
+        root.clone(),
+        "web-main".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let _parent_runner = parent_runner;
+    let id = spawn_btw_subagent(
+        "web-main",
+        "side question",
+        BtwContext {
+            model,
+            context_window: None,
+            workspace,
+            sandbox: SandboxPolicy::fixed(None),
+            read_only: false,
+            background: background.clone(),
+            sessions: sessions.clone(),
+            persist_root: root.clone(),
+            backend: SessionBackend::Jsonl,
+            record_in: Some(crate::session_store::BackgroundRecord {
+                root: root.clone(),
+                session: "web-main".into(),
+                store: crate::session_store::SessionStore::Jsonl,
+            }),
+            local_sessions: crate::session_factory::LocalSessionRegistry::default(),
+            parent_handle: parent_handle.downgrade(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(id.starts_with("btw-"), "btw session id, got {id}");
+
+    assert!(
+        notices_after(&mut completions, DELEGATE_STALL_THRESHOLD * 2)
+            .await
+            .is_empty(),
+        "a btw fork must never remind its parent"
+    );
+    assert_eq!(
+        background.running().len(),
+        1,
+        "the btw fork is still running after the threshold"
+    );
+}
