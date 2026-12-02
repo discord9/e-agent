@@ -1798,6 +1798,18 @@ fn parse_notes(value: &Value) -> Result<Vec<Note>, Step> {
         .as_array()
         .ok_or(Step::Incomplete(Unwhole::Malformed))?
     {
+        // A PENDING review is not an event yet: the reviewer has not submitted
+        // it, so `submitted_at` is legitimately null. Skipping it is correct;
+        // treating it as malformed stopped the watch on real PRs (a rebase
+        // that re-requested review leaves one behind).
+        let pending_review = item
+            .get("state")
+            .and_then(Value::as_str)
+            .is_some_and(|state| state.eq_ignore_ascii_case("PENDING"))
+            && item.get("submitted_at").is_none_or(Value::is_null);
+        if pending_review {
+            continue;
+        }
         let id = item
             .get("id")
             .and_then(Value::as_i64)
@@ -5686,6 +5698,52 @@ mod tests {
             message.contains("PR acme/flaky#9 检查失败：build（1 项）"),
             "{message}"
         );
+    }
+
+    /// A PENDING review carries no `submitted_at` because the reviewer has not
+    /// submitted it yet. That is a normal payload (a rebase that re-requests
+    /// review leaves one behind), not a malformed record: it must be skipped,
+    /// and the submitted review next to it must still be announced.
+    #[tokio::test]
+    async fn a_pending_review_is_skipped_not_treated_as_malformed() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(0))
+                .await,
+            None
+        );
+
+        fake.set(
+            "repos/acme/widget/pulls/27/reviews",
+            "reviews-pending",
+            json!([
+                {
+                    "id": 6061027660i64,
+                    "user": {"login": "bob"},
+                    "state": "PENDING",
+                    "body": "",
+                    "submitted_at": null
+                },
+                {
+                    "id": 6061027661i64,
+                    "user": {"login": "alice"},
+                    "state": "APPROVED",
+                    "body": "",
+                    "submitted_at": "2023-11-14T22:13:21Z"
+                }
+            ]),
+        );
+        fake.decision(Some("APPROVED"));
+        let message = watcher
+            .poll(std::slice::from_ref(&link), &*fetch, Instant::now(), at(1))
+            .await
+            .expect("the pending review is skipped, the approved one is news");
+        assert!(message.contains("PR acme/widget#27 已批准"), "{message}");
     }
 
     /// A record that cannot be PARSED is deterministic too: it reaches the same
