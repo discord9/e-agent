@@ -277,6 +277,17 @@ does not yet follow semantic versioning strictly.
 
 ### Fixed
 
+- **A bash child can no longer block forever on the agent's stdin** — the
+  `bash` tool now spawns children with stdin on `/dev/null` instead of handing
+  them the agent's own descriptor (foreground, background, adopted and
+  bwrap-sandboxed alike; `run_rust` already did this). A command that reads
+  stdin used to wait for input that nobody in e-agent can ever type: the
+  reported incident was a read-only `sed …; echo …; sed …` whose unescaped
+  backticks let the shell fall through to a stdin-reading command, which
+  outlived its 30s foreground threshold as an adopted background task and then
+  sat for 3 hours. Now EOF arrives immediately, so such a command exits
+  (`cat` → exit 0) instead of hanging; `cargo test`-style children read EOF and
+  are unaffected. (`src/tools/bash.rs`.)
 - **`history` selector semantics** — a `scope: "session"` call without IDs
   now defaults to the runner-bound session instead of erroring. An omitted
   scope means session, including when IDs are supplied. In session scope,
