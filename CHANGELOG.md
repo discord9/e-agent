@@ -43,6 +43,29 @@ does not yet follow semantic versioning strictly.
   a plain `link` before stacks existed is re-kinded to `stack` by the existing
   connect-time URL normalization (the only re-kind there is).
 
+- **`request_user_input` asks several questions at once, one card each** — a
+  blocking call now takes 1..8 questions (async calls still ask exactly one at a
+  time, and the parse error says so). The web panel renders one card per
+  question, each with its own options and its own input, and one submit button
+  at the bottom that stays disabled until every card has an answer: clicking an
+  option only fills its card, Enter inside a card jumps to the next unanswered
+  one, and nothing is posted until the set is complete. The answer goes out as
+  `POST /api/sessions/{id}/prompt` with
+  `{"answers": [{"id", "text"}, …], "call_id"}`, a new shape that never mixes
+  with the plain `{"text", "call_id"}` one (both together, or `answers` without
+  `call_id`, is a 400). `SessionHandle::submit_answers` validates the set under
+  the same lock and the same `resolve_answer` rule the single-text path uses: it
+  must cover the open request's question ids exactly once each (missing, extra
+  and repeated ids are refused with a message naming them, and the request stays
+  answerable), so an ACP permission question still rejects any non-option text.
+  The runner hands the tool ONE result carrying every `{id, value}`, in the
+  asking order, and the TUI and the `--repl` frontend answer such a request one
+  question at a time — the TUI's input-box title shows `(2/3)`, the REPL prefixes
+  each prompt with `(1/2)` — and submit the batch only after the last answer. A one-question request keeps every byte of its old behaviour:
+  `{"text", "call_id"}`, one prompt card, the same tool result and the same
+  `[question {call_id}]` notice text. Question ids must now be unique within one
+  call (an answer is identified by its id).
+
 ### Changed
 
 - **A resumed subagent keeps its role** — `delegate(resume: "<id>")` without a

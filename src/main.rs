@@ -616,6 +616,11 @@ async fn repl(
     let stdin = std::io::stdin();
     // Image attached via `/image <path>`; rides along with the next prompt.
     let mut pending_image: Option<(String, ImagePart)> = None;
+    // Answers already given for the OPEN blocking request, in asking order. A
+    // request asking several questions is answered one line at a time and
+    // submitted whole once the last one is given (see `repl_collect_answer`).
+    let mut answers: Vec<(String, String)> = Vec::new();
+    let mut answers_call_id: Option<String> = None;
     loop {
         // Dispatch the status we are IN on EVERY iteration, not only the one
         // seen before waiting for the runner: a prompt first wakes us on
@@ -631,8 +636,17 @@ async fn repl(
             // answer bound to the currently exposed request, rather than spin
             // waiting for Idle.
             SessionStatus::WaitingInput(request) => {
-                eprintln!("{}", request.questions[0].prompt);
-                for option in &request.questions[0].options {
+                // A DIFFERENT request starts at its first question; the same one
+                // re-published keeps the answers already given below.
+                if answers_call_id.as_deref() != Some(request.call_id.as_str()) {
+                    answers.clear();
+                    answers_call_id = Some(request.call_id.clone());
+                }
+                let Some(question) = request.questions.get(answers.len()) else {
+                    continue;
+                };
+                eprintln!("{}", repl_question_title(&request, answers.len()));
+                for option in &question.options {
                     match option.description.as_deref() {
                         Some(description) => {
                             eprintln!("  {} — {description} (id: {:?})", option.label, option.id)
@@ -648,28 +662,58 @@ async fn repl(
                     Ok(_) => {}
                     Err(error) => return Err(error.into()),
                 }
-                let answer = repl_answer(&request.questions[0], &answer);
+                let answer = repl_answer(question, &answer);
                 if is_repl_exit(&answer) {
                     break;
                 }
-                if answer.is_empty() {
+                if repl_answer_is_blank(&answer) {
+                    // An all-blank line answers nothing. It is rejected HERE and
+                    // the SAME question is asked again: an option id keeps its
+                    // exact bytes, so `" x "` still counts as an answer.
                     eprintln!("e-agent: answer must not be empty");
                 } else {
-                    match handle
-                        .submit_prompt_with_call_id(Some(request.call_id), answer.to_owned())
+                    let call_id = request.call_id.clone();
+                    // One question is the historical single-text submission; a
+                    // batch collects this line and, once the LAST question is
+                    // answered, submits the complete set in one command.
+                    let submission = if request.questions.len() == 1 {
+                        handle.submit_prompt_with_call_id(Some(call_id), answer)
+                    } else if let Some(complete) =
+                        repl_collect_answer(&request, &mut answers, answer)
                     {
+                        handle.submit_answers(call_id, complete)
+                    } else {
+                        continue; // ask the next question
+                    };
+                    match submission {
                         e_agent::runner::PromptSubmission::Conflict => {
-                            eprintln!("e-agent: input request is stale")
+                            eprintln!("e-agent: input request is stale");
+                            answers.clear();
                         }
                         e_agent::runner::PromptSubmission::Closed => break,
                         e_agent::runner::PromptSubmission::Invalid(error) => {
+                            // Nothing was accepted. Go back to the question the
+                            // runner BLAMED (it writes its id) and drop that
+                            // answer and the ones after it, so the human fixes
+                            // the answer that was actually wrong — never a blind
+                            // "last line again". Without a named question only
+                            // the last line is dropped.
+                            match repl_invalid_question_index(&request, &error) {
+                                Some(index) => answers.truncate(index),
+                                None => {
+                                    answers.pop();
+                                }
+                            }
                             eprintln!("e-agent: {error}")
                         }
                         // The runner leaves WaitingInput (Busy) when it takes
                         // the answer: consume that transition here, so the next
                         // iteration reads a PROMPT line instead of offering the
                         // same stale question a second answer.
-                        e_agent::runner::PromptSubmission::Answered => status.changed().await?,
+                        e_agent::runner::PromptSubmission::Answered => {
+                            answers.clear();
+                            status.changed().await?
+                        }
                         e_agent::runner::PromptSubmission::Queued => unreachable!(),
                     }
                 }
@@ -827,6 +871,59 @@ fn repl_answer(question: &e_agent::runner::UserQuestion, raw: &str) -> String {
     } else {
         line.to_owned()
     }
+}
+
+/// Whether one REPL line answers nothing. Only the DECISION trims: an option id
+/// is an identity, so `" x "` is a real answer and `"   "` is not.
+fn repl_answer_is_blank(answer: &str) -> bool {
+    answer.trim().is_empty()
+}
+
+/// The index of the question a runner `Invalid` text blames, so the REPL
+/// re-asks the answer that was actually refused instead of blindly dropping the
+/// last line. The id comes from the message PREFIX only
+/// ([`e_agent::runner::invalid_question_id`]): the body quotes the submitted
+/// text and the allowed option ids, which may contain another question's marker.
+fn repl_invalid_question_index(
+    request: &e_agent::runner::UserInputRequest,
+    error: &str,
+) -> Option<usize> {
+    let id = e_agent::runner::invalid_question_id(error)?;
+    request
+        .questions
+        .iter()
+        .position(|question| question.id == id)
+}
+
+/// The header line the REPL prints for the question at `index`: the prompt,
+/// prefixed with `(i/N)` when the request asks more than one question, so the
+/// human knows another one follows. A one-question request prints exactly the
+/// prompt, as before.
+fn repl_question_title(request: &e_agent::runner::UserInputRequest, index: usize) -> String {
+    let prompt = &request.questions[index].prompt;
+    if request.questions.len() > 1 {
+        format!("({}/{}) {prompt}", index + 1, request.questions.len())
+    } else {
+        prompt.clone()
+    }
+}
+
+/// Collect one REPL answer for the question at `answers.len()` of `request`.
+/// `None` while more questions remain (the REPL then shows the next one);
+/// `Some` with the COMPLETE ordered answer set once the last question is
+/// answered, which the caller submits in one `submit_answers` call — a batch is
+/// never submitted halfway.
+fn repl_collect_answer(
+    request: &e_agent::runner::UserInputRequest,
+    answers: &mut Vec<(String, String)>,
+    answer: String,
+) -> Option<Vec<(String, String)>> {
+    let question = request.questions.get(answers.len())?;
+    answers.push((question.id.clone(), answer));
+    if answers.len() < request.questions.len() {
+        return None;
+    }
+    Some(answers.clone())
 }
 
 fn next_value(arguments: &mut impl Iterator<Item = String>, flag: &str) -> anyhow::Result<String> {

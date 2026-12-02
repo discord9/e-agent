@@ -550,45 +550,20 @@ fn project_main_status(state: &mut TuiState, status: &SessionStatus) {
         SessionStatus::Busy => Some(BusyState::thinking()),
         SessionStatus::Compacting => Some(BusyState::compacting()),
         SessionStatus::WaitingInput(request) => {
-            state.waiting_question = request.questions.first().map(|q| q.prompt.clone());
-            let options = request
-                .questions
-                .first()
-                .map(|q| q.options.clone())
-                .unwrap_or_default();
-            // Keep the highlight on a status frame that re-publishes the SAME
-            // question (e.g. an async question registered meanwhile).
-            if options != state.waiting_options {
-                state.waiting_selection = 0;
-            }
-            // A typed answer belongs to the question it was typed for: a new ask
-            // starts empty, while the same ask re-published keeps it. A strict
-            // question never carries one at all.
-            let free_text = request
-                .questions
-                .first()
-                .is_some_and(|question| question.free_text);
-            if !free_text || state.waiting_call_id.as_deref() != Some(request.call_id.as_str()) {
-                state.waiting_text.clear();
-            }
-            state.waiting_free_text = free_text;
-            state.waiting_options = options;
-            // The rendered list is answered with the id it was CAPTURED with,
-            // captured here, together with the options: a later status frame
-            // (another frontend answered this ask, a different one opened) must
-            // not retarget the keys the user is about to press.
-            state.waiting_call_id = Some(request.call_id.clone());
+            // Adopt the request as a whole: it may ask several questions, and
+            // the view then shows ONE at a time (a re-published SAME request
+            // keeps the question on screen, its collected answers and any typed
+            // text). Its id is captured here, together with the options, so a
+            // later status frame (another frontend answered this ask, a
+            // different one opened) can never retarget the keys the user is
+            // about to press.
+            state.begin_waiting(request.clone());
             None
         }
         SessionStatus::Idle | SessionStatus::Finished(_) => None,
     };
     if !matches!(status, SessionStatus::WaitingInput(_)) {
-        state.waiting_question = None;
-        state.waiting_options.clear();
-        state.waiting_free_text = false;
-        state.waiting_text.clear();
-        state.waiting_call_id = None;
-        state.waiting_selection = 0;
+        state.clear_waiting();
     }
 }
 
@@ -696,12 +671,12 @@ where
                     set_terminal_title(&sanitize_title(&prompt));
                     state.session_title_set = true;
                 }
-                if let Some(ref call_id) = waiting_call_id {
+                if waiting_call_id.is_some() {
+                    // The typed answer is one of the pending request's answers:
+                    // the only question answers immediately, a batch of them is
+                    // collected until the last one is given.
                     let cursor = input_cursor;
-                    if !matches!(
-                        handle.submit_prompt_with_call_id(Some(call_id.clone()), prompt.clone()),
-                        crate::runner::PromptSubmission::Answered
-                    ) {
+                    if !state.answer_waiting(prompt.clone(), handle) {
                         state.input.text = prompt;
                         state.input.cursor = cursor.min(state.input.text.chars().count());
                     }

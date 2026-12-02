@@ -2068,10 +2068,26 @@ struct PromptBody {
     /// The frontend sends `JSON.stringify({ text })`; accept both `text`
     /// and `prompt` so the endpoint is agnostic to the client's field name.
     #[serde(alias = "text")]
-    prompt: String,
+    #[serde(default)]
+    prompt: Option<String>,
     /// Required to bind an answer to the exact WaitingInput request.
     #[serde(default)]
     call_id: Option<String>,
+    /// The STRUCTURED answer to a waiting request that asks more than one
+    /// question: one `{id, text}` entry per question, submitted together. It
+    /// is the multi-question twin of `text + call_id` and never combines with
+    /// it — a body carries either a plain prompt or a complete answer set.
+    #[serde(default)]
+    answers: Option<Vec<AnswerBody>>,
+}
+
+#[derive(Deserialize)]
+struct AnswerBody {
+    /// The question id this answer belongs to.
+    id: String,
+    /// The submitted answer: an option id for a fixed-option question, or the
+    /// human's own words.
+    text: String,
 }
 
 async fn session_prompt(
@@ -2079,7 +2095,27 @@ async fn session_prompt(
     Path(id): Path<String>,
     Json(body): Json<PromptBody>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    if body.prompt.trim().is_empty() {
+    // Two shapes, never both: a plain prompt (optionally bound to a one-question
+    // request by `call_id`) or a complete structured answer set. Mixing them
+    // would leave the server guessing which one the human meant.
+    if body.answers.is_some() && body.prompt.is_some() {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "send either `text` or `answers`, not both",
+        ));
+    }
+    if body.answers.is_some() && body.call_id.is_none() {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "`answers` requires the `call_id` of the request it answers",
+        ));
+    }
+    if body.answers.is_none()
+        && body
+            .prompt
+            .as_deref()
+            .is_none_or(|text| text.trim().is_empty())
+    {
         return Err(error(StatusCode::BAD_REQUEST, "prompt must not be empty"));
     }
     let session = live(&state, &id)?;
@@ -2091,7 +2127,19 @@ async fn session_prompt(
             format!("session {id} has finished"),
         ));
     }
-    match handle.submit_prompt_with_call_id(body.call_id, body.prompt) {
+    let submission = match body.answers {
+        // `call_id` is guaranteed by the shape check above; the default is a
+        // defensive `Conflict` (409), never a panic on a malformed body.
+        Some(answers) => handle.submit_answers(
+            body.call_id.unwrap_or_default(),
+            answers
+                .into_iter()
+                .map(|answer| (answer.id, answer.text))
+                .collect(),
+        ),
+        None => handle.submit_prompt_with_call_id(body.call_id, body.prompt.unwrap_or_default()),
+    };
+    match submission {
         PromptSubmission::Answered | PromptSubmission::Queued => Ok(StatusCode::ACCEPTED),
         PromptSubmission::Conflict => Err(error(
             StatusCode::CONFLICT,
@@ -5993,6 +6041,117 @@ mod tests {
         );
     }
 
+    /// The prompt endpoint has TWO body shapes: a plain `text` (optionally
+    /// bound to a one-question request by `call_id`) and a complete structured
+    /// `answers` set with `call_id`. Mixing them, or sending answers with no
+    /// request id, is a 400 — the server never guesses which shape the human
+    /// meant, and the shape check runs before any session lookup. A complete
+    /// answer set for a two-question request is accepted and reaches the runner
+    /// as one `Answer` command carrying BOTH answers.
+    #[tokio::test]
+    async fn prompt_endpoint_accepts_only_complete_well_formed_answer_sets() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        use crate::runner::SessionCommand;
+        let state = test_app_state("sekrit");
+        let (handle, emitter, mut receiver) = crate::runner::session_test_channel();
+        emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+            call_id: "http-multi".into(),
+            questions: vec![
+                crate::runner::UserQuestion {
+                    id: "region".into(),
+                    prompt: "部署区域？".into(),
+                    options: Vec::new(),
+                    free_text: true,
+                },
+                crate::runner::UserQuestion {
+                    id: "note".into(),
+                    prompt: "还有什么？".into(),
+                    options: Vec::new(),
+                    free_text: true,
+                },
+            ],
+        }));
+        state.registry.insert(
+            "http-multi".into(),
+            live_session_with_handle(handle.clone()),
+        );
+        let app = router(state);
+        let post = |body: &'static str| {
+            Request::builder()
+                .uri("/api/sessions/http-multi/prompt")
+                .method("POST")
+                .header(header::AUTHORIZATION, "Bearer sekrit")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        // Both shapes at once: refused, never merged.
+        assert_eq!(
+            app.clone()
+                .oneshot(post(
+                    r#"{"text":"华东","call_id":"http-multi","answers":[{"id":"region","text":"华东"}]}"#
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        // A structured answer set with no request id: refused, never queued.
+        assert_eq!(
+            app.clone()
+                .oneshot(post(r#"{"answers":[{"id":"region","text":"华东"}]}"#))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        // A partial set leaves the request answerable and is a 400.
+        assert_eq!(
+            app.clone()
+                .oneshot(post(
+                    r#"{"call_id":"http-multi","answers":[{"id":"region","text":"华东"}]}"#
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(receiver.try_recv().is_err(), "nothing was answered");
+        // The complete set answers the open request in one command.
+        assert_eq!(
+            app.clone()
+                .oneshot(post(
+                    r#"{"call_id":"http-multi","answers":[{"id":"note","text":"没有"},{"id":"region","text":"华东"}]}"#
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        match receiver.try_recv().expect("an answer command") {
+            SessionCommand::Answer {
+                call_id,
+                answers,
+                option,
+            } => {
+                assert_eq!(call_id, "http-multi");
+                assert_eq!(option, None, "neither question offers options");
+                assert_eq!(
+                    answers,
+                    vec![
+                        ("region".to_owned(), "华东".to_owned()),
+                        ("note".to_owned(), "没有".to_owned())
+                    ],
+                    "answers are ordered by the request's own questions"
+                );
+            }
+            _ => panic!("expected a structured answer command"),
+        }
+    }
+
     /// `free_text` is opt-in per question: the same POST is 202 for a question
     /// that offers its options as suggestions and stays 400 (with the allowed
     /// ids) for a strict one — an ACP permission question must never have a
@@ -6489,12 +6648,26 @@ mod tests {
     fn prompt_body_accepts_text_and_prompt() {
         // The frontend sends `JSON.stringify({ text })`.
         let via_text: PromptBody = serde_json::from_str(r#"{"text": "hi"}"#).unwrap();
-        assert_eq!(via_text.prompt, "hi");
+        assert_eq!(via_text.prompt.as_deref(), Some("hi"));
         assert_eq!(via_text.call_id, None);
+        assert!(via_text.answers.is_none());
         let via_prompt: PromptBody =
             serde_json::from_str(r#"{"prompt": "hi", "call_id":"c-1"}"#).unwrap();
-        assert_eq!(via_prompt.prompt, "hi");
+        assert_eq!(via_prompt.prompt.as_deref(), Some("hi"));
         assert_eq!(via_prompt.call_id.as_deref(), Some("c-1"));
+        // The structured multi-question answer set carries no plain text.
+        let via_answers: PromptBody = serde_json::from_str(
+            r#"{"call_id":"c-2","answers":[{"id":"region","text":"华东"},{"id":"env","text":"prod"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(via_answers.call_id.as_deref(), Some("c-2"));
+        assert!(via_answers.prompt.is_none());
+        let answers = via_answers.answers.expect("answers are parsed");
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[0].id, "region");
+        assert_eq!(answers[0].text, "华东");
+        assert_eq!(answers[1].id, "env");
+        assert_eq!(answers[1].text, "prod");
     }
 
     #[test]

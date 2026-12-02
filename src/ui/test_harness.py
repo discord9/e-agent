@@ -3524,9 +3524,167 @@ async function main(){
           && waitRow.querySelector(".busy-dot-wrap").getAttribute("aria-label").includes("等待回答")
           && sessionsData[0].active === true && sessionsData[0].busy === false);
 
+      // 一问一卡：阻塞式等待一次问多个问题时，每问一张卡各自作答，全部答完才
+      // 允许点底部按钮一次提交完整答案集（{answers, call_id}），点选/回车都
+      // 不提交半份答案。
+      const fireInput = (node, value) => {
+        node.value = value;
+        for (const fn of node._listeners.input || []) fn({ type: "input" });
+      };
+      const pressEnter = (node) => {
+        for (const fn of node._listeners.keydown || []) {
+          fn({ key: "Enter", isComposing: false, keyCode: 13, preventDefault() {} });
+        }
+      };
+      const multiCards = () => elsById["waitingInputQuestions"]
+        .querySelectorAll(".pending-question-card");
+      const multiQuestion = (i) => multiCards()[i].querySelector(".waiting-input-question").textContent;
+      const multiField = (i) => multiCards()[i].querySelector(".pending-question-input");
+      const multiOption = (i, j) => multiCards()[i].querySelectorAll(".pending-question-option")[j];
+      const waitingMulti = {status:"WaitingInput", call_id:"call-multi", questions:[
+        {id:"region", prompt:"部署区域？", free_text:true, options:[
+          {id:"cn-east", label:"华东"}, {id:"cn-north", label:"华北"}]},
+        {id:"note", prompt:"还有什么要补充？"}]};
+      applyStatus(waitingMulti);
+      chk("multi-question wait renders one card per question",
+          multiCards().length === 2 && multiQuestion(0) === "部署区域？"
+          && multiQuestion(1) === "还有什么要补充？"
+          && elsById["sendBtn"].textContent === "提交全部回答"
+          && elsById["promptLabel"].textContent === "在卡片中逐题作答",
+          "cards=" + multiCards().length + " btn=" + elsById["sendBtn"].textContent);
+      chk("multi-question cards carry their own answer controls",
+          multiCards()[0].querySelectorAll(".pending-question-option").length === 2
+          && !!multiField(0) && !!multiField(1) && pin.disabled,
+          "options=" + multiCards()[0].querySelectorAll(".pending-question-option").length);
+      chk("multi-question submit starts disabled while a card is empty",
+          elsById["sendBtn"].disabled);
+      const beforeMulti = posts().length;
+      for (const fn of multiOption(0, 0)._listeners.click || []) fn();
+      await flush();
+      chk("clicking an option fills its card and posts nothing",
+          posts().length === beforeMulti && elsById["sendBtn"].disabled
+          && multiOption(0, 0).classList.contains("chosen")
+          && multiField(0).value === "");
+      pressEnter(multiField(1));
+      await flush();
+      chk("Enter in a card answers nothing on its own", posts().length === beforeMulti
+          && elsById["sendBtn"].disabled);
+      fireInput(multiField(1), "没有");
+      chk("answering every card enables the single submit button",
+          !elsById["sendBtn"].disabled && multiField(1).value === "没有");
+      promptPostDeferred = true;
+      const multiSubmit = sendPrompt();
+      await flush();
+      chk("multi submit posts every answer with the call id",
+          posts().length === beforeMulti + 1
+          && posts()[beforeMulti].body === JSON.stringify({
+            answers:[{id:"region", text:"cn-east"}, {id:"note", text:"没有"}],
+            call_id:"call-multi"})
+          && elsById["sendBtn"].textContent === "提交中…",
+          "posts=" + JSON.stringify(posts().slice(beforeMulti)));
+      promptPostResolve(resp(202, {}));
+      await multiSubmit;
+      await flush();
+      promptPostDeferred = false;
+      chk("accepted multi answer disables the button pending the status transition",
+          elsById["sendBtn"].textContent === "已回答" && elsById["sendBtn"].disabled);
+      applyStatus({status:"Busy"});
+
+      // 提交失败（409）：错误横幅照旧，卡片里的答案与按钮保持可重试。
+      applyStatus(waitingMulti);
+      for (const fn of multiOption(0, 1)._listeners.click || []) fn();
+      fireInput(multiField(1), "就这些");
+      promptPostStatus = 409;
+      await sendPrompt();
+      await flush();
+      chk("failed multi submit keeps every answer retryable",
+          !elsById["waitingInputError"].hidden
+          && elsById["waitingInputError"].textContent.includes("HTTP 409")
+          && !elsById["sendBtn"].disabled
+          && multiOption(0, 1).classList.contains("chosen")
+          && multiField(1).value === "就这些",
+          "error=" + elsById["waitingInputError"].textContent
+            + " btn=" + elsById["sendBtn"].disabled);
+      // 4xx 后卡片必须重新可编辑：只保留答案却不放开输入框，纯文本卡就只能原样
+      // 重发同一条错误答案。改写文本再提交，第二次 POST 必须是改后的值。
+      chk("failed multi submit re-enables every card input",
+          !multiField(1).disabled && !multiField(0).disabled,
+          "note.disabled=" + multiField(1).disabled);
+      // 切走只是暂时收起面板：这次请求可能仍然开着，切回时由缓存的状态帧重建，
+      // 还没提交的点选答案必须还在。请求真的结束/作废才释放。
+      const multiChoiceKeys = () => Object.keys(state.waitingChoices)
+        .filter((key) => key.indexOf("call-multi") >= 0);
+      chk("a half-answered request keeps its picked option in state",
+          multiChoiceKeys().length === 1,
+          "keys=" + JSON.stringify(Object.keys(state.waitingChoices)));
+      clearWaitingInput(false);   // openSession 切走：请求仍然开着
+      chk("switching away does not drop a picked option",
+          multiChoiceKeys().length === 1,
+          "keys=" + JSON.stringify(Object.keys(state.waitingChoices)));
+      applyStatus(waitingMulti);  // 切回：面板从状态帧重建
+      chk("switching back restores every card answer and the picked option",
+          multiOption(0, 1).classList.contains("chosen")
+          && !elsById["sendBtn"].disabled,
+          "chosen=" + multiOption(0, 1).classList.contains("chosen")
+            + " btn.disabled=" + elsById["sendBtn"].disabled);
+      const beforeRetry = posts().length;
+      fireInput(multiField(1), "改过的答案");
+      promptPostStatus = 202;
+      await sendPrompt();
+      await flush();
+      chk("a corrected multi answer posts the rewritten text",
+          posts().length === beforeRetry + 1
+          && posts()[beforeRetry].body === JSON.stringify({
+            answers:[{id:"region", text:"cn-north"}, {id:"note", text:"改过的答案"}],
+            call_id:"call-multi"}),
+          "posts=" + JSON.stringify(posts().slice(beforeRetry)));
+      applyStatus({status:"Idle"});
+      chk("leaving the wait hides every card", elsById["waitingInputPanel"].hidden);
+      chk("a finished request releases its picked options",
+          multiChoiceKeys().length === 0,
+          "keys=" + JSON.stringify(Object.keys(state.waitingChoices)));
+
+      // 真实跨 workspace 导航（不是直接调 helper）：switchWorkspace 存视图后清空
+      // sessionId，最后 applyStatus("Idle") 重置界面——那条 UI 自己生成的 Idle 走
+      // 默认的 clearWaitingInput()，绝不能释放仍在等待的旧请求的点选答案。
+      const wsA = state.workspace;
+      state.workspaces.push({id: "ws-check-b", name: "检查用B", url: "http://b.example", token: ""});
+      state.workspaceLists["ws-check-b"] = [];
+      applyStatus(waitingMulti);
+      for (const fn of multiOption(0, 0)._listeners.click || []) fn();
+      fireInput(multiField(1), "还没答完");
+      chk("cross-ws 前置：点选与文本都在",
+          multiOption(0, 0).classList.contains("chosen")
+          && multiField(1).value === "还没答完"
+          && multiChoiceKeys().length === 1,
+          "chosen=" + multiOption(0, 0).classList.contains("chosen")
+            + " keys=" + JSON.stringify(Object.keys(state.waitingChoices)));
+      await switchWorkspace("ws-check-b");
+      await flush();
+      chk("cross-ws 切走：面板收起但 UI 的 Idle 不释放点选答案",
+          state.waitingInput === null && state.sessionId === null
+          && multiChoiceKeys().length === 1,
+          "sid=" + state.sessionId
+            + " keys=" + JSON.stringify(Object.keys(state.waitingChoices)));
+      await switchWorkspace(wsA.id);
+      await flush();
+      state.sessionId = "s1";        // 切回后再打开那个会话（openSession 的等价起点）
+      applyStatus(waitingMulti);     // 该会话的状态帧重建面板
+      chk("cross-ws 切回：选中与文本都还在且可提交",
+          multiOption(0, 0).classList.contains("chosen")
+          && multiField(1).value === "还没答完"
+          && !elsById["sendBtn"].disabled,
+          "chosen=" + multiOption(0, 0).classList.contains("chosen")
+            + " value=" + multiField(1).value
+            + " btn.disabled=" + elsById["sendBtn"].disabled);
+      applyStatus({status:"Idle"});
+      state.workspaces = state.workspaces.filter((w) => w.id !== "ws-check-b");
+      delete state.workspaceLists["ws-check-b"];
+
       applyStatus({status:"WaitingInput", call_id:"bad", questions:[]});
       chk("invalid multi-question seam is rejected", !elsById["waitingInputError"].hidden
-          && elsById["sendBtn"].disabled && elsById["waitingInputError"].textContent.includes("仅支持一个问题"));
+          && elsById["sendBtn"].disabled
+          && elsById["waitingInputError"].textContent.includes("格式无效"));
       console.log(fail===0 ? "ALL PASS" : fail+" FAILURES");
       imports.system.exit(0);
     }

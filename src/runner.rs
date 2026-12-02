@@ -226,6 +226,122 @@ fn resolve_answer(question: &UserQuestion, submitted: &str) -> Result<ResolvedAn
     ))
 }
 
+/// The question id an [`PromptSubmission::Invalid`] text blames, when it blames
+/// one: a batch's answer error STARTS with `question {id}: ` (see
+/// [`resolve_answers`]), and only that prefix is authoritative — the message
+/// body quotes the submitted text and the allowed option ids, so it can itself
+/// contain another question's marker (`answer "question region:" is not an
+/// option …`). A frontend re-asks the question named here and never the first
+/// marker it finds anywhere in the string.
+pub fn invalid_question_id(error: &str) -> Option<&str> {
+    let rest = error.strip_prefix("question ")?;
+    let (id, _) = rest.split_once(": ")?;
+    (!id.is_empty()).then_some(id)
+}
+
+/// The accepted answers of one request, laid out in its OWN question order.
+/// `Err` names the question that no answer was submitted for — a submission
+/// must cover every question, so a caller never answers a subset silently.
+fn ordered_answers<'a>(
+    questions: &[UserQuestion],
+    answers: &'a [(String, String)],
+) -> Result<Vec<&'a str>, String> {
+    questions
+        .iter()
+        .map(|question| {
+            answers
+                .iter()
+                .find(|(id, _)| id == &question.id)
+                .map(|(_, value)| value.as_str())
+                .ok_or_else(|| format!("no answer was submitted for question {}", question.id))
+        })
+        .collect()
+}
+
+/// The `request_user_input` tool result of one accepted blocking answer: one
+/// `{id, value}` object per question, in the asking order, so the model can
+/// pair every value with the question it answers. A single question yields the
+/// same JSON as before the multi-question support.
+fn answers_content(
+    questions: &[UserQuestion],
+    answers: &[(String, String)],
+) -> Result<String, String> {
+    let values = ordered_answers(questions, answers)?;
+    let entries: Vec<serde_json::Value> = questions
+        .iter()
+        .zip(values)
+        .map(|(question, value)| serde_json::json!({"id": question.id, "value": value}))
+        .collect();
+    Ok(serde_json::json!({"answers": entries}).to_string())
+}
+
+/// One validated answer set: the answers in the request's own question order,
+/// plus the first question's chosen option id.
+type ResolvedAnswers = (Vec<(String, String)>, Option<String>);
+
+/// Resolve and validate a complete answer set for one request: exactly one
+/// entry per question, each identifying an actual question exactly once, and
+/// every value accepted by [`resolve_answer`]. Answers come back in the
+/// request's own question order; the `option` is the FIRST question's chosen
+/// option id (the only question an option-carrying ask may have today).
+fn resolve_answers(
+    request: &UserInputRequest,
+    answers: &[(String, String)],
+) -> Result<ResolvedAnswers, String> {
+    if request.questions.is_empty() {
+        return Err("this request has no questions to answer".into());
+    }
+    for (index, (id, _)) in answers.iter().enumerate() {
+        if !request.questions.iter().any(|question| &question.id == id) {
+            return Err(format!(
+                "answer id {id:?} is not a question of this request; expected: {}",
+                request
+                    .questions
+                    .iter()
+                    .map(|question| question.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        if answers[..index].iter().any(|(seen, _)| seen == id) {
+            return Err(format!("question {id:?} is answered more than once"));
+        }
+    }
+    let missing: Vec<&str> = request
+        .questions
+        .iter()
+        .filter(|question| !answers.iter().any(|(id, _)| id == &question.id))
+        .map(|question| question.id.as_str())
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "every question must be answered at once; still missing: {}",
+            missing.join(", ")
+        ));
+    }
+    let mut resolved = Vec::with_capacity(request.questions.len());
+    let mut option = None;
+    for (index, question) in request.questions.iter().enumerate() {
+        let Some((_, submitted)) = answers.iter().find(|(id, _)| id == &question.id) else {
+            unreachable!("coverage was verified above")
+        };
+        let answer = resolve_answer(question, submitted).map_err(|error| {
+            // A single question keeps the bare message the frontends have
+            // always shown; a batch names the question the text failed.
+            if request.questions.len() == 1 {
+                error
+            } else {
+                format!("question {}: {error}", question.id)
+            }
+        })?;
+        if index == 0 {
+            option = answer.option.clone();
+        }
+        resolved.push((question.id.clone(), answer.value));
+    }
+    Ok((resolved, option))
+}
+
 const EVENT_CAPACITY: usize = 256;
 
 /// Model-facing error committed when a session without a user-facing
@@ -495,7 +611,7 @@ where
         state.waiting_input = Some(request.clone());
         state
             .status
-            .send_replace(SessionStatus::WaitingInput(request));
+            .send_replace(SessionStatus::WaitingInput(request.clone()));
     }
     let outcome = loop {
         tokio::select! {
@@ -514,10 +630,19 @@ where
                 }) if answered == call_id => {
                     // A question with options answers with the OPTION ID the
                     // submission named (validated when it was accepted); a
-                    // free-text one answers with its text.
-                    let answer = match question.as_ref() {
-                        Some(question) if !question.options.is_empty() => option,
-                        _ => answers.into_iter().next().map(|(_, value)| value),
+                    // free-text one answers with its text. A request asking
+                    // SEVERAL questions (never an ACP one: it asks one) hands
+                    // the tool every answer in the asking order, one per line,
+                    // and no answer at all if one went missing.
+                    let answer = if request.questions.len() > 1 {
+                        ordered_answers(&request.questions, &answers)
+                            .ok()
+                            .map(|values| values.join("\n"))
+                    } else {
+                        match question.as_ref() {
+                            Some(question) if !question.options.is_empty() => option,
+                            _ => answers.into_iter().next().map(|(_, value)| value),
+                        }
                     };
                     break AskOutcome::Answered(answer);
                 }
@@ -808,6 +933,11 @@ impl Shared {
     /// The user-shaped Notice an accepted answer commits. `None` means the id
     /// is unknown, already answered, not claimed, or carries an empty answer:
     /// such a command is ignored, never turned into a second Notice.
+    ///
+    /// Asynchronous questions are asked one at a time (`parse_questions`
+    /// refuses a batch there), so this always writes the ONE question the id
+    /// belongs to. A blocking batch never comes through here: its answers are
+    /// consumed from the command queue by the intercepted call itself.
     fn answer_notice(&self, call_id: &str, answers: &[(String, String)]) -> Option<String> {
         let pending = self
             .pending_questions
@@ -972,32 +1102,32 @@ impl SessionHandle {
         }
         if let Some(request) = shared.waiting_input.as_ref() {
             if call_id.as_deref() == Some(request.call_id.as_str()) {
+                // The ask is already taken (another frontend answered it and the
+                // runner has not retired it yet). That is a lost race, not a
+                // malformed body: answer Conflict BEFORE judging the text, or a
+                // client that lost would be told its request shape was wrong.
                 if shared.input_claimed {
                     return PromptSubmission::Conflict;
                 }
-                let Some(question) = request.questions.first() else {
-                    return PromptSubmission::Conflict;
-                };
-                let resolved = match resolve_answer(question, &prompt) {
-                    Ok(resolved) => resolved,
-                    Err(error) => return PromptSubmission::Invalid(error),
+                // One text answers a ONE-question ask (the TUI composer and an
+                // ACP permission question). A batch of questions needs one
+                // answer per id, which only `submit_answers` can carry.
+                let single = match request.questions.as_slice() {
+                    [question] => vec![(question.id.clone(), prompt.clone())],
+                    questions => {
+                        return PromptSubmission::Invalid(format!(
+                            "this request has {} questions; answer every one of them at once ({})",
+                            questions.len(),
+                            questions
+                                .iter()
+                                .map(|question| format!("\"{}\": <answer>", question.id))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
                 };
                 let answer_call_id = request.call_id.clone();
-                let id = question.id.clone();
-                if self
-                    .commands
-                    .send(SessionCommand::Answer {
-                        call_id: answer_call_id,
-                        answers: vec![(id, resolved.value)],
-                        option: resolved.option,
-                    })
-                    .is_err()
-                {
-                    shared.commands_open = false;
-                    return PromptSubmission::Closed;
-                }
-                shared.input_claimed = true;
-                return PromptSubmission::Answered;
+                return self.submit_answers_locked(&mut shared, answer_call_id, single);
             }
             // A blocking question is open, but this id names an asynchronous
             // one: answer that (any order, any time) or reject.
@@ -1028,6 +1158,67 @@ impl SessionHandle {
             shared.emit_presentation(AgentEvent::PromptQueued(prompt));
         }
         PromptSubmission::Queued
+    }
+
+    /// Submit a STRUCTURED answer to the open blocking request: one entry per
+    /// question, each identified by its question id (this is the multi-question
+    /// entrance — one answer per card, submitted together).
+    ///
+    /// `call_id` must name the currently open blocking request, and `answers`
+    /// must cover its questions exactly once each; anything else is a
+    /// [`PromptSubmission::Conflict`] (a different ask is open / already
+    /// answered) or an [`PromptSubmission::Invalid`] naming what is missing, so
+    /// the request stays answerable. Every value goes through the same
+    /// `resolve_answer` rule the single-text path uses (an ACP permission
+    /// question still refuses text that is not one of its option ids).
+    pub fn submit_answers(
+        &self,
+        call_id: String,
+        answers: Vec<(String, String)>,
+    ) -> PromptSubmission {
+        let mut shared = self.shared.lock().unwrap();
+        if !shared.commands_open || self.commands.is_closed() {
+            return PromptSubmission::Closed;
+        }
+        self.submit_answers_locked(&mut shared, call_id, answers)
+    }
+
+    /// The body of [`Self::submit_answers`] with the admission lock already
+    /// held, so the single-text entrance and the structured one share every
+    /// validation rule and every claim.
+    fn submit_answers_locked(
+        &self,
+        shared: &mut Shared,
+        call_id: String,
+        answers: Vec<(String, String)>,
+    ) -> PromptSubmission {
+        let Some(request) = shared.waiting_input.as_ref() else {
+            return PromptSubmission::Conflict;
+        };
+        if request.call_id != call_id {
+            return PromptSubmission::Conflict;
+        }
+        if shared.input_claimed {
+            return PromptSubmission::Conflict;
+        }
+        let (resolved, option) = match resolve_answers(request, &answers) {
+            Ok(resolved) => resolved,
+            Err(error) => return PromptSubmission::Invalid(error),
+        };
+        if self
+            .commands
+            .send(SessionCommand::Answer {
+                call_id,
+                answers: resolved,
+                option,
+            })
+            .is_err()
+        {
+            shared.commands_open = false;
+            return PromptSubmission::Closed;
+        }
+        shared.input_claimed = true;
+        PromptSubmission::Answered
     }
 
     /// Claim one process-local asynchronous question and send its answer
@@ -4303,7 +4494,7 @@ impl SessionRunner {
                                 continue;
                             }
                         };
-                        let questions = vec![parsed.question];
+                        let questions = parsed.questions;
                         let request = UserInputRequest {
                             call_id: call.id.clone(),
                             questions: questions.clone(),
@@ -4350,25 +4541,24 @@ impl SessionRunner {
                         let waited = self.await_input_answer(&call).await;
                         match waited.outcome {
                             WaitOutcome::Completed(Ok(answers)) => {
-                                let answer = answers.into_iter().next();
-                                let Some((id, value)) = answer else {
-                                    self.clear_waiting_input(SessionStatus::Busy);
-                                    continue;
+                                // One result for the whole call: every question
+                                // with its answer, in the asking order. A
+                                // question left unanswered (a frontend that
+                                // bypassed `submit_answers`) reaches the model
+                                // as an error instead of vanishing.
+                                let answered =
+                                    answers_content(&questions, &answers).map(ToolOutput::text);
+                                let is_error = answered.is_err();
+                                let content = match &answered {
+                                    Ok(output) => output.content.clone(),
+                                    Err(error) => error.clone(),
                                 };
-                                let expected = questions[0].id.clone();
-                                if id != expected || value.trim().is_empty() {
-                                    self.clear_waiting_input(SessionStatus::Busy);
-                                    continue;
-                                }
-                                let content =
-                                    serde_json::json!({"answers": [{"id": id, "value": value}]})
-                                        .to_string();
                                 let entry = Message::Tool {
                                     call_id: call.id.clone(),
                                     name: call.name.clone(),
                                     content: content.clone(),
                                     images: Vec::new(),
-                                    is_error: false,
+                                    is_error,
                                     synthetic: false,
                                 }
                                 .into();
@@ -4381,8 +4571,9 @@ impl SessionRunner {
                                     return;
                                 }
                                 self.clear_waiting_input(SessionStatus::Busy);
-                                human_required_continuation = true;
-                                let answered = Ok(ToolOutput::text(content.clone()));
+                                if !is_error {
+                                    human_required_continuation = true;
+                                }
                                 self.score_tool_result(
                                     &call,
                                     &answered,
@@ -4394,7 +4585,7 @@ impl SessionRunner {
                                     .lock()
                                     .unwrap()
                                     .emit_durable(AgentEvent::ToolResult {
-                                        is_error: false,
+                                        is_error,
                                         content,
                                         images: Vec::new(),
                                         call_id: Some(call.id.clone()),

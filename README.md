@@ -438,9 +438,18 @@ The `/api` surface (JSON except for the SSE endpoint):
 | POST | `/api/sessions/{id}/refs/watch` | "check now": wake the live session's PR watcher for one ordinary poll (202 `woken` / `nothing` / `rate-limited`, 409 when there is no watcher) |
 | GET | `/api/refs/search?number=29` | ids of this workspace's sessions whose stored link IS PR/issue 29 (`…/pull/29` or `…/issues/29`); `supported: false` on JSONL — the sidebar filter's number union |
 
-Answering a waiting question posts `{"text", "call_id"}`. `request_user_input`
-options are suggestions — the human may always answer in their own words — while an
-ACP permission answer must be exactly one of the offered ids.
+Answering a waiting question posts `{"text", "call_id"}` for a one-question
+request, and `{"answers": [{"id", "text"}, …], "call_id"}` for a request that asks
+several: a blocking `request_user_input` call may ask up to 8 questions, each
+rendered as its own card in the web panel, and the whole set is submitted at once
+(an answer set that misses, repeats or invents a question id is a 400 and the
+question stays answerable). `answers` and `text`/`prompt` never appear in the same
+body, and `answers` always requires `call_id`. `request_user_input` options are
+suggestions — the human may always answer in their own words — while an ACP
+permission answer must be exactly one of the offered ids. The TUI and the
+`--repl` frontend answer a batch one question at a time (the TUI's input-box
+title shows `(2/3)`, the REPL prefixes the prompt with `(1/2)`) and submit it only
+after the last answer.
 
 ### Session links
 

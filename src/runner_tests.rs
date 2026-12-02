@@ -574,7 +574,9 @@ async fn request_user_input_waits_answers_and_resumes_same_turn() {
             call_id, content, ..
         } => {
             assert_eq!(call_id, "call-input");
-            assert!(content.contains("Ada"));
+            // The whole result, byte for byte: a one-question ask must keep the
+            // exact `{"answers":[{"id","value"}]}` shape it always had.
+            assert_eq!(content, r#"{"answers":[{"id":"name","value":"Ada"}]}"#);
         }
         _ => unreachable!(),
     }
@@ -1063,12 +1065,14 @@ async fn blocking_option_question_answer_reaches_the_model_with_id_and_label() {
         Message::Tool {
             call_id, content, ..
         } => {
-            assert_eq!(call_id, "call-opt");
-            assert!(
-                content.contains("Selected option: deny (拒绝)"),
-                "model-facing answer: {content}"
+            assert_eq!(
+                call_id, "call-opt",
+                "the answered call's own result, byte for byte"
             );
-            assert!(content.contains("\"id\":\"perm\""), "{content}");
+            assert_eq!(
+                content, r#"{"answers":[{"id":"perm","value":"Selected option: deny (拒绝)"}]}"#,
+                "the model-facing answer carries the id and its label"
+            );
         }
         other => panic!("expected the tool result, got {other:?}"),
     }
@@ -1150,19 +1154,260 @@ async fn free_text_answer_to_an_option_question_reaches_the_tool_call() {
         Message::Tool {
             call_id, content, ..
         } => {
-            assert_eq!(call_id, "call-suggest");
-            assert!(
-                content.contains("\"value\":\"就用华南\""),
-                "the trimmed text is the answer: {content}"
+            assert_eq!(
+                call_id, "call-suggest",
+                "the answered call's own result, byte for byte"
             );
-            assert!(
-                !content.contains("Selected option"),
-                "no option was picked: {content}"
+            assert_eq!(
+                content, r#"{"answers":[{"id":"region","value":"就用华南"}]}"#,
+                "the trimmed text is the answer and no option id is attached"
             );
         }
         other => panic!("expected the tool result, got {other:?}"),
     }
     drop(task);
+}
+
+/// A blocking call may ask SEVERAL questions, and its answer set must cover
+/// every one of them exactly once: a partial set, an unknown id, a repeated id
+/// and the single-text entrance all leave the request answerable, while the
+/// complete set answers it with the answers in the ASKING order — so the tool
+/// result pairs each value with its question.
+#[tokio::test]
+async fn multi_question_request_is_answered_all_at_once_or_not_at_all() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent = Agent::new(
+        Box::new(ScriptedAssistantModel {
+            replies: VecDeque::from(vec![
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "call-multi".into(),
+                        name: "request_user_input".into(),
+                        arguments: r#"{"questions":[{"id":"region","prompt":"部署区域？"},{"id":"note","prompt":"还有什么？"}]}"#.into(),
+                    }],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("deployed".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                },
+            ]),
+        }),
+        vec![
+            Box::new(crate::tools::user_input::RequestUserInput),
+            Box::new(KeepAliveTool { sender: None }),
+        ],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "multi-input".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner = runner.with_user_input_allowed();
+    let (_, _events, mut status) = handle.attach();
+    let task = runner.start(Some("start".into()));
+    let request = wait_for_question(&mut status).await;
+    assert_eq!(request.call_id, "call-multi");
+    assert_eq!(request.questions.len(), 2);
+    assert_eq!(request.questions[0].id, "region");
+    assert_eq!(request.questions[1].id, "note");
+
+    // A partial answer set names what is still missing.
+    assert!(matches!(
+        handle.submit_answers(
+            "call-multi".into(),
+            vec![("region".to_owned(), "华东".to_owned())]
+        ),
+        PromptSubmission::Invalid(error) if error.contains("note")
+    ));
+    // An id that is not a question of this request is refused, never dropped.
+    assert!(matches!(
+        handle.submit_answers(
+            "call-multi".into(),
+            vec![
+                ("region".to_owned(), "华东".to_owned()),
+                ("note".to_owned(), "没有".to_owned()),
+                ("extra".to_owned(), "x".to_owned()),
+            ]
+        ),
+        PromptSubmission::Invalid(error) if error.contains("extra")
+    ));
+    // Two answers for one question are two answers too many.
+    assert!(matches!(
+        handle.submit_answers(
+            "call-multi".into(),
+            vec![
+                ("region".to_owned(), "华东".to_owned()),
+                ("region".to_owned(), "华南".to_owned()),
+                ("note".to_owned(), "没有".to_owned()),
+            ]
+        ),
+        PromptSubmission::Invalid(error) if error.contains("more than once")
+    ));
+    // The single-text entrance (TUI composer / old client) cannot answer a
+    // batch: it says so instead of answering the first question behind the
+    // human's back.
+    assert!(matches!(
+        handle.submit_prompt_with_call_id(Some("call-multi".into()), "华东".into()),
+        PromptSubmission::Invalid(error)
+            if error.contains("2 questions") && error.contains("region")
+    ));
+    // An answer bound to a different request never touches this one.
+    assert_eq!(
+        handle.submit_answers(
+            "call-other".into(),
+            vec![
+                ("region".to_owned(), "华东".to_owned()),
+                ("note".to_owned(), "没有".to_owned()),
+            ]
+        ),
+        PromptSubmission::Conflict
+    );
+    assert!(
+        matches!(&*status.borrow(), SessionStatus::WaitingInput(request) if request.call_id == "call-multi"),
+        "every refusal leaves the turn parked: {:?}",
+        *status.borrow()
+    );
+    // The complete set — submitted in any order — answers every question.
+    assert_eq!(
+        handle.submit_answers(
+            "call-multi".into(),
+            vec![
+                ("note".to_owned(), "没有".to_owned()),
+                ("region".to_owned(), "华东".to_owned()),
+            ]
+        ),
+        PromptSubmission::Answered
+    );
+    assert_eq!(
+        handle.submit_answers(
+            "call-multi".into(),
+            vec![
+                ("region".to_owned(), "华东".to_owned()),
+                ("note".to_owned(), "没有".to_owned()),
+            ]
+        ),
+        PromptSubmission::Conflict,
+        "the first complete set claimed the request"
+    );
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::AssistantText(text) if text == "deployed"),
+    )
+    .await;
+    wait_for_status(&mut status, |status| matches!(status, SessionStatus::Idle)).await;
+    let entries = SessionStore::Jsonl
+        .load(temp.path(), "multi-input")
+        .await
+        .unwrap()
+        .entries;
+    match tool_entries(&entries)[0] {
+        Message::Tool {
+            call_id, content, ..
+        } => {
+            assert_eq!(call_id, "call-multi");
+            assert_eq!(
+                content,
+                r#"{"answers":[{"id":"region","value":"华东"},{"id":"note","value":"没有"}]}"#,
+                "every answer, in the asking order"
+            );
+        }
+        other => panic!("expected the tool result, got {other:?}"),
+    }
+    drop(task);
+}
+
+/// A batch answer error names its question in the PREFIX; the body quotes the
+/// submitted text and the allowed option ids, so it can contain another
+/// question's marker. Only the prefix may steer a frontend's retry: matching the
+/// body would re-ask the wrong question and truncate a correct answer.
+#[test]
+fn an_invalid_answer_is_blamed_by_its_prefix_not_by_text_inside_the_message() {
+    assert_eq!(
+        crate::runner::invalid_question_id(
+            r#"question window: answer "question region:" is not an option of this question; allowed ids: today, tomorrow"#
+        ),
+        Some("window"),
+        "the marker quoted inside the message is not the blamed question"
+    );
+    assert_eq!(
+        crate::runner::invalid_question_id("question perm: answer \"x\" is not an option"),
+        Some("perm")
+    );
+    // Errors that blame no question stay `None`: a single-question answer error
+    // (no prefix), the duplicate-id and coverage messages, and the batch-shape
+    // error a single text gets.
+    assert_eq!(
+        crate::runner::invalid_question_id(
+            "answer \"x\" is not an option of this question; allowed ids: a, b"
+        ),
+        None
+    );
+    assert_eq!(
+        crate::runner::invalid_question_id("question \"region\" is answered more than once"),
+        None
+    );
+    assert_eq!(
+        crate::runner::invalid_question_id(
+            "every question must be answered at once; still missing: note"
+        ),
+        None
+    );
+    assert_eq!(
+        crate::runner::invalid_question_id(
+            "this request has 2 questions; answer every one of them at once"
+        ),
+        None
+    );
+}
+
+/// Once a request is claimed, ANY later submission for the same call id — the
+/// structured set again, or the old single-text shape — is a lost race and must
+/// report `Conflict` (409). Judging the old shape first would answer `Invalid`
+/// (400) and blame the client's body for a race it actually lost.
+#[test]
+fn a_claimed_multi_question_request_conflicts_before_judging_the_body() {
+    let (handle, emitter, _commands) = crate::runner::session_test_channel();
+    emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+        call_id: "call-claimed".into(),
+        questions: vec![
+            UserQuestion {
+                id: "region".into(),
+                prompt: "部署区域？".into(),
+                options: Vec::new(),
+                free_text: true,
+            },
+            UserQuestion {
+                id: "note".into(),
+                prompt: "还有什么？".into(),
+                options: Vec::new(),
+                free_text: true,
+            },
+        ],
+    }));
+    let full = vec![
+        ("region".to_owned(), "华东".to_owned()),
+        ("note".to_owned(), "没有".to_owned()),
+    ];
+    assert_eq!(
+        handle.submit_answers("call-claimed".into(), full.clone()),
+        PromptSubmission::Answered
+    );
+    // The same id with one plain text: a batch cannot be answered by text, but
+    // the request is already taken, so the honest answer is the lost race.
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some("call-claimed".into()), "华东".into()),
+        PromptSubmission::Conflict
+    );
+    // …and the structured entrance agrees.
+    assert_eq!(
+        handle.submit_answers("call-claimed".into(), full),
+        PromptSubmission::Conflict
+    );
 }
 
 /// A strict question may carry fixed options. Only an exact option id is

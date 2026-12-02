@@ -168,6 +168,16 @@ pub(crate) struct TuiState {
     pub(crate) output_height: usize,
     pub(crate) busy: Option<BusyState>,
     pub(crate) waiting_question: Option<String>,
+    /// Every question of the pending blocking request, in the asking order. A
+    /// request may ask several: the fields below always show the ONE at
+    /// `waiting_index`, and the answers given so far wait in
+    /// `waiting_answers` until the last question is answered (a batch is
+    /// submitted whole or not at all).
+    pub(crate) waiting_questions: Vec<crate::runner::UserQuestion>,
+    /// Index into `waiting_questions` of the question on screen.
+    pub(crate) waiting_index: usize,
+    /// Answers already given for THIS request, in asking order.
+    pub(crate) waiting_answers: Vec<(String, String)>,
     /// Fixed choices of the pending blocking question (`WaitingInput`). Empty
     /// for a free-text question, which keeps today's input-box behaviour.
     pub(crate) waiting_options: Vec<crate::runner::UserOption>,
@@ -773,7 +783,7 @@ impl TuiState {
             input.insert(&stashed);
         }
         if let SessionStatus::WaitingInput(request) = status.borrow().clone() {
-            state.waiting_question = request.questions.first().map(|q| q.prompt.clone());
+            state.begin_waiting(request);
         }
         self.attached = Some(Box::new(AttachedView {
             id,
@@ -1079,38 +1089,153 @@ impl TuiState {
         }
     }
 
-    /// Submit the typed answer through the SAME `submit_prompt_with_call_id`
-    /// path the option list uses; the runner resolves an exact option id as
-    /// that option and anything else as the question's free text. The raw
-    /// buffer is posted (the runner trims only its free-text fallback), so a
-    /// typed answer can never be rewritten into a different option id.
-    fn submit_text(&mut self, handle: &RunnerHandle) {
-        let Some(call_id) = self.waiting_call_id.clone() else {
-            return;
-        };
-        let text = self.waiting_text.clone();
-        match handle.submit_prompt_with_call_id(Some(call_id), text) {
-            crate::runner::PromptSubmission::Answered => self.waiting_text.clear(),
-            crate::runner::PromptSubmission::Invalid(error) => self.push_line(error, LineKind::Dim),
-            _ => {}
+    /// Adopt one blocking request (`WaitingInput`). A NEW request (another
+    /// call id) starts at its first question with nothing collected; a
+    /// re-published SAME request keeps the question on screen, the answers
+    /// already given and any typed text.
+    pub(crate) fn begin_waiting(&mut self, request: crate::runner::UserInputRequest) {
+        let same = self.waiting_call_id.as_deref() == Some(request.call_id.as_str());
+        if !same {
+            self.waiting_index = 0;
+            self.waiting_answers.clear();
+            self.waiting_text.clear();
+        }
+        self.waiting_call_id = Some(request.call_id);
+        self.waiting_questions = request.questions;
+        let typed = std::mem::take(&mut self.waiting_text);
+        self.show_waiting_question();
+        // An answer being typed belongs to the question it was typed for.
+        if same && self.waiting_free_text {
+            self.waiting_text = typed;
         }
     }
 
-    /// Submit one fixed option through the SAME `submit_prompt_with_call_id`
-    /// path the free-text answer uses; the runner validates the id.
+    /// Point the waiting fields at `waiting_index`'s question.
+    fn show_waiting_question(&mut self) {
+        let question = self.waiting_questions.get(self.waiting_index);
+        self.waiting_question = question.map(|question| question.prompt.clone());
+        let options = question
+            .map(|question| question.options.clone())
+            .unwrap_or_default();
+        // Keep the highlight on a status frame that re-publishes the SAME
+        // question.
+        if options != self.waiting_options {
+            self.waiting_selection = 0;
+        }
+        self.waiting_options = options;
+        self.waiting_free_text = question.is_some_and(|question| question.free_text);
+        self.waiting_text.clear();
+    }
+
+    /// Forget the pending request entirely (no `WaitingInput` any more).
+    pub(crate) fn clear_waiting(&mut self) {
+        self.waiting_question = None;
+        self.waiting_options.clear();
+        self.waiting_free_text = false;
+        self.waiting_text.clear();
+        self.waiting_call_id = None;
+        self.waiting_selection = 0;
+        self.waiting_questions.clear();
+        self.waiting_index = 0;
+        self.waiting_answers.clear();
+    }
+
+    /// Record one answer for the question on screen, through the SAME runner
+    /// entrances the frontends share. A one-question request answers at once
+    /// (`submit_prompt_with_call_id`). A request asking several collects the
+    /// answer, moves to the next question, and submits the complete set
+    /// (`submit_answers`) only when the last one is given — a batch cannot be
+    /// answered halfway, so nothing is sent before that.
+    ///
+    /// The raw answer is posted (the runner trims only its free-text
+    /// fallback), so a typed answer can never be rewritten into a different
+    /// option id. Returns whether the answer was consumed.
+    pub(crate) fn answer_waiting(&mut self, text: String, handle: &RunnerHandle) -> bool {
+        let Some(call_id) = self.waiting_call_id.clone() else {
+            return false;
+        };
+        if self.waiting_questions.len() <= 1 {
+            return match handle.submit_prompt_with_call_id(Some(call_id), text) {
+                crate::runner::PromptSubmission::Answered => {
+                    self.waiting_text.clear();
+                    true
+                }
+                crate::runner::PromptSubmission::Invalid(error) => {
+                    self.push_line(error, LineKind::Dim);
+                    false
+                }
+                _ => false,
+            };
+        }
+        let Some(question) = self.waiting_questions.get(self.waiting_index) else {
+            return false;
+        };
+        let id = question.id.clone();
+        // Re-answering the question on screen REPLACES its earlier answer; only
+        // a fresh question appends. Appending a retry would send the same id
+        // twice and the runner would refuse the set for a duplicate.
+        if self.waiting_answers.len() > self.waiting_index {
+            self.waiting_answers[self.waiting_index] = (id, text);
+        } else {
+            self.waiting_answers.push((id, text));
+        }
+        if self.waiting_answers.len() < self.waiting_questions.len() {
+            self.waiting_index += 1;
+            self.show_waiting_question();
+            return true;
+        }
+        let answers = std::mem::take(&mut self.waiting_answers);
+        match handle.submit_answers(call_id, answers.clone()) {
+            crate::runner::PromptSubmission::Answered => {
+                self.waiting_text.clear();
+                self.waiting_index = 0;
+                true
+            }
+            crate::runner::PromptSubmission::Invalid(error) => {
+                // Nothing was accepted: keep the collected answers and go back
+                // to the question the runner BLAMED (it writes its id), so the
+                // human fixes the answer that was refused. Without a named
+                // question the last one stays on screen and its answer is
+                // replaced on the next Enter.
+                self.waiting_answers = answers;
+                if let Some(index) = self.blamed_question_index(&error) {
+                    self.waiting_answers.truncate(index);
+                    self.waiting_index = index;
+                    self.show_waiting_question();
+                }
+                self.push_line(error, LineKind::Dim);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// The index of the question a runner `Invalid` text blames, so a retry can
+    /// re-ask the answer that was actually refused instead of the last one. The
+    /// id comes from the message PREFIX only ([`crate::runner::invalid_question_id`]):
+    /// the body quotes the submitted text and the allowed option ids, which may
+    /// contain another question's marker.
+    fn blamed_question_index(&self, error: &str) -> Option<usize> {
+        let id = crate::runner::invalid_question_id(error)?;
+        self.waiting_questions
+            .iter()
+            .position(|question| question.id == id)
+    }
+
+    /// Submit the typed answer for the question on screen.
+    fn submit_text(&mut self, handle: &RunnerHandle) {
+        let text = self.waiting_text.clone();
+        self.answer_waiting(text, handle);
+    }
+
+    /// Submit one fixed option of the question on screen; the runner validates
+    /// the id.
     fn submit_option(&mut self, index: usize, handle: &RunnerHandle) {
-        let (Some(call_id), Some(option)) = (
-            self.waiting_call_id.clone(),
-            self.waiting_options.get(index),
-        ) else {
+        let Some(option) = self.waiting_options.get(index) else {
             return;
         };
         let id = option.id.clone();
-        if let crate::runner::PromptSubmission::Invalid(error) =
-            handle.submit_prompt_with_call_id(Some(call_id), id)
-        {
-            self.push_line(error, LineKind::Dim);
-        }
+        self.answer_waiting(id, handle);
     }
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> Option<String> {

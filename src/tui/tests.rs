@@ -78,18 +78,20 @@ async fn main_waiting_submission_is_call_id_bound_and_preserves_conflicts() {
 #[tokio::test]
 async fn main_waiting_submission_routes_matching_answer_through_key_handler() {
     let (handle, emitter, mut commands) = crate::runner::session_test_channel();
-    emitter.set_status(SessionStatus::WaitingInput(
-        crate::runner::UserInputRequest {
-            call_id: "main-call".into(),
-            questions: vec![crate::runner::UserQuestion {
-                id: "q".into(),
-                prompt: "?".into(),
-                options: Vec::new(),
-                free_text: false,
-            }],
-        },
-    ));
+    let request = crate::runner::UserInputRequest {
+        call_id: "main-call".into(),
+        questions: vec![crate::runner::UserQuestion {
+            id: "q".into(),
+            prompt: "?".into(),
+            options: Vec::new(),
+            free_text: false,
+        }],
+    };
+    emitter.set_status(SessionStatus::WaitingInput(request.clone()));
     let mut state = TuiState::default();
+    // The main loop always projects the status BEFORE it handles a key; the
+    // answer is submitted under the id captured there.
+    project_main_status(&mut state, &SessionStatus::WaitingInput(request));
     state.input.insert("answer");
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
     let mut events =
@@ -584,6 +586,207 @@ fn option_request() -> crate::runner::UserInputRequest {
             ],
             free_text: false,
         }],
+    }
+}
+
+/// A blocking request asking TWO questions, neither with options: the TUI
+/// shows one at a time and submits both answers together.
+fn two_question_request() -> crate::runner::UserInputRequest {
+    crate::runner::UserInputRequest {
+        call_id: "multi-call".into(),
+        questions: vec![
+            crate::runner::UserQuestion {
+                id: "region".into(),
+                prompt: "部署区域？".into(),
+                options: Vec::new(),
+                free_text: true,
+            },
+            crate::runner::UserQuestion {
+                id: "note".into(),
+                prompt: "还要补充？".into(),
+                options: Vec::new(),
+                free_text: true,
+            },
+        ],
+    }
+}
+
+/// A request asking several questions is answered ONE at a time: the first
+/// answer moves to the next question and posts nothing, and the last one
+/// submits the complete set in a single `Answer` command (never a partial one).
+#[tokio::test]
+async fn main_multi_question_request_is_answered_one_at_a_time() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    let request = two_question_request();
+    emitter.set_status(SessionStatus::WaitingInput(request.clone()));
+    let mut state = TuiState::default();
+    project_main_status(&mut state, &SessionStatus::WaitingInput(request));
+    assert_eq!(state.waiting_question.as_deref(), Some("部署区域？"));
+
+    for key in [KeyCode::Char('华'), KeyCode::Char('东')] {
+        press_main(&mut state, &handle, key).await;
+    }
+    press_main(&mut state, &handle, KeyCode::Enter).await;
+    assert!(
+        commands.try_recv().is_err(),
+        "the first answer of a batch submits nothing"
+    );
+    assert_eq!(
+        state.waiting_question.as_deref(),
+        Some("还要补充？"),
+        "the view moves to the next question"
+    );
+    assert_eq!(state.waiting_answers.len(), 1);
+
+    for key in [KeyCode::Char('没'), KeyCode::Char('有')] {
+        press_main(&mut state, &handle, key).await;
+    }
+    press_main(&mut state, &handle, KeyCode::Enter).await;
+    match commands.try_recv().unwrap() {
+        crate::runner::SessionCommand::Answer {
+            call_id,
+            answers,
+            option,
+        } => {
+            assert_eq!(call_id, "multi-call");
+            assert_eq!(option, None, "neither question offers options");
+            assert_eq!(
+                answers,
+                vec![
+                    ("region".to_owned(), "华东".to_owned()),
+                    ("note".to_owned(), "没有".to_owned())
+                ],
+                "both answers, in the asking order"
+            );
+        }
+        _ => panic!("expected the structured answer command"),
+    }
+}
+
+/// A batch whose SECOND question is strict (options only): a text answer for it
+/// is refused by the runner, which is exactly the retry path this covers.
+fn mixed_two_question_request() -> crate::runner::UserInputRequest {
+    crate::runner::UserInputRequest {
+        call_id: "multi-mixed".into(),
+        questions: vec![
+            crate::runner::UserQuestion {
+                id: "region".into(),
+                prompt: "部署区域？".into(),
+                options: Vec::new(),
+                free_text: true,
+            },
+            crate::runner::UserQuestion {
+                id: "window".into(),
+                prompt: "什么时候上线？".into(),
+                options: vec![
+                    crate::runner::UserOption {
+                        id: "today".into(),
+                        label: "今天".into(),
+                        description: None,
+                    },
+                    crate::runner::UserOption {
+                        id: "tomorrow".into(),
+                        label: "明天".into(),
+                        description: None,
+                    },
+                ],
+                free_text: false,
+            },
+        ],
+    }
+}
+
+/// A refused LAST answer must not be appended twice: the retry has to replace
+/// its earlier answer for that question, go back to the question the runner
+/// blamed, and then submit the corrected set exactly once. Before the fix the
+/// retry pushed the same id again, so every later attempt was refused as a
+/// duplicate and the batch could never be answered.
+#[tokio::test]
+async fn main_multi_question_invalid_answer_is_replaced_not_appended() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    let request = mixed_two_question_request();
+    emitter.set_status(SessionStatus::WaitingInput(request.clone()));
+    let mut state = TuiState::default();
+    project_main_status(&mut state, &SessionStatus::WaitingInput(request));
+    assert!(state.answer_waiting("华东".into(), &handle));
+    assert_eq!(state.waiting_question.as_deref(), Some("什么时候上线？"));
+
+    // The strict question refuses free text: the runner names the question it
+    // refused, and the view returns to it with the earlier answer still held.
+    assert!(!state.answer_waiting("下周".into(), &handle));
+    assert_eq!(state.waiting_question.as_deref(), Some("什么时候上线？"));
+    assert_eq!(state.waiting_index, 1);
+    assert_eq!(
+        state.waiting_answers,
+        vec![("region".to_owned(), "华东".to_owned())],
+        "the refused answer is dropped, the earlier one kept"
+    );
+    assert!(commands.try_recv().is_err(), "nothing was submitted");
+
+    // Fixing it submits the complete set ONCE, with each id exactly once.
+    assert!(state.answer_waiting("tomorrow".into(), &handle));
+    match commands.try_recv().unwrap() {
+        crate::runner::SessionCommand::Answer {
+            call_id,
+            answers,
+            option,
+        } => {
+            assert_eq!(call_id, "multi-mixed");
+            assert_eq!(option, None, "the first question has no options");
+            assert_eq!(
+                answers,
+                vec![
+                    ("region".to_owned(), "华东".to_owned()),
+                    (
+                        "window".to_owned(),
+                        "Selected option: tomorrow (明天)".to_owned()
+                    ),
+                ],
+                "one answer per question, in the asking order"
+            );
+        }
+        _ => panic!("expected the structured answer command"),
+    }
+    assert!(commands.try_recv().is_err(), "the set was submitted once");
+}
+
+/// Counter-example for the retry target: the refused answer's TEXT is itself the
+/// other question's marker (`question region:`), so the runner's message starts
+/// with `question window: ` and quotes `question region:` inside its body. Only
+/// the prefix may steer the retry — matching the body would re-ask question 1
+/// and discard its correct answer.
+#[tokio::test]
+async fn main_multi_question_retry_targets_the_prefix_question_not_quoted_text() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    let request = mixed_two_question_request();
+    emitter.set_status(SessionStatus::WaitingInput(request.clone()));
+    let mut state = TuiState::default();
+    project_main_status(&mut state, &SessionStatus::WaitingInput(request));
+    assert!(state.answer_waiting("华东".into(), &handle));
+    assert!(!state.answer_waiting("question region:".into(), &handle));
+    assert_eq!(
+        state.waiting_index, 1,
+        "the retry stays on the question the message's PREFIX blames"
+    );
+    assert_eq!(
+        state.waiting_answers,
+        vec![("region".to_owned(), "华东".to_owned())],
+        "the correct answer for the other question is kept"
+    );
+    assert!(commands.try_recv().is_err(), "nothing was submitted");
+    assert!(state.answer_waiting("today".into(), &handle));
+    match commands.try_recv().unwrap() {
+        crate::runner::SessionCommand::Answer { answers, .. } => assert_eq!(
+            answers,
+            vec![
+                ("region".to_owned(), "华东".to_owned()),
+                (
+                    "window".to_owned(),
+                    "Selected option: today (今天)".to_owned()
+                )
+            ]
+        ),
+        _ => panic!("expected the structured answer command"),
     }
 }
 
