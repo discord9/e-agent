@@ -187,7 +187,7 @@ pub type WakeReply = oneshot::Sender<Option<Wake>>;
 fn label(link: &Target) -> String {
     format!(
         "{} {}#{}",
-        if link.pr { "PR" } else { "Issue" },
+        if link.is_pr() { "PR" } else { "Issue" },
         link.repo,
         link.number
     )
@@ -732,7 +732,7 @@ impl LinkWatch {
     }
 
     fn main_path(&self) -> String {
-        let collection = if self.link.pr { "pulls" } else { "issues" };
+        let collection = if self.link.is_pr() { "pulls" } else { "issues" };
         format!("repos/{}/{collection}/{}", self.link.repo, self.link.number)
     }
 
@@ -792,7 +792,7 @@ impl LinkWatch {
         let mut observed = observed;
         let mut staged: Vec<(NoteKind, Notes)> = Vec::new();
         let mut reviewed: Vec<String> = Vec::new();
-        if self.link.pr {
+        if self.link.is_pr() {
             let Some(sha) = main.doc.pointer("/head/sha").and_then(Value::as_str) else {
                 return Step::Incomplete(Unwhole::Malformed);
             };
@@ -904,7 +904,7 @@ impl LinkWatch {
             staged.push((NoteKind::Comment, notes));
         }
         // Inline review comments on a PR.
-        if self.link.pr
+        if self.link.is_pr()
             && let Some(last) = self.last_review_comment_at
         {
             let path = format!(
@@ -1004,7 +1004,7 @@ impl LinkWatch {
     }
 
     fn observe(&self, doc: &Value) -> Option<Observed> {
-        if self.link.pr {
+        if self.link.is_pr() {
             observe_pr(doc)
         } else {
             observe_issue(doc)
@@ -1418,6 +1418,11 @@ where
             Ok(refs) => Some(
                 refs.iter()
                     .filter_map(|reference| link_status::target(&reference.kind, &reference.url))
+                    // A stacked pull request is NOT watched: its one read is a
+                    // stack document, which this watcher has no poll path for,
+                    // and a PR poll against a stack's number would describe a
+                    // different object. The chip still reads it on demand.
+                    .filter(|target| target.kind != link_status::Kind::Stack)
                     .collect::<Vec<_>>(),
             ),
             Err(error) => {

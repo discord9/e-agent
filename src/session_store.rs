@@ -913,13 +913,14 @@ pub(crate) struct ProjectedBackgroundTask {
     pub subagent_session_id: Option<String>,
 }
 
-/// One pull-request / issue / plain link recorded against a session in the
-/// `session_refs` row table. `label` is derived from the kind and URL for
-/// display (`owner/repo#14`, `host/owner/repo#14`, or `host/path` for a
-/// plain link) and is never stored: the URL remains the identity.
+/// One pull-request / issue / stacked-pull-request / plain link recorded
+/// against a session in the `session_refs` row table. `label` is derived from
+/// the kind and URL for display (`owner/repo#14`, `owner/repo⧉10811`,
+/// `host/owner/repo#14`, or `host/path` for a plain link) and is never stored:
+/// the URL remains the identity.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SessionRef {
-    /// `"pr"`, `"issue"`, or `"link"`.
+    /// `"pr"`, `"issue"`, `"stack"`, or `"link"`.
     pub kind: String,
     pub url: String,
     pub label: String,
@@ -929,12 +930,12 @@ pub struct SessionRef {
 /// place so the tool and the HTTP API phrase "unsupported" identically.
 pub(crate) const SESSION_REFS_UNSUPPORTED: &str = "this backend does not support session links";
 
-/// Validate a link kind. The table stores only these two values.
+/// Validate a link kind. The table stores only these values.
 pub(crate) fn validate_ref_kind(kind: &str) -> Result<(), String> {
     match kind {
-        "pr" | "issue" | "link" => Ok(()),
+        "pr" | "issue" | "stack" | "link" => Ok(()),
         other => Err(format!(
-            "unknown link kind {other:?}; expected \"pr\", \"issue\", or \"link\""
+            "unknown link kind {other:?}; expected \"pr\", \"issue\", \"stack\", or \"link\""
         )),
     }
 }
@@ -953,17 +954,17 @@ pub(crate) fn parse_ref_url(raw: &str) -> Result<url::Url, String> {
     Ok(parsed)
 }
 
-/// The GitHub pull request or issue one URL denotes — the ONE place that
-/// decision is made, for BOTH the stored URL and its kind.
+/// The GitHub pull request, issue, or stacked pull request one URL denotes —
+/// the ONE place that decision is made, for BOTH the stored URL and its kind.
 ///
 /// Only `github.com` (or `www.github.com`), without a port, with exactly
 /// `owner/repo/action/N` names an object: the action must match
 /// CASE-SENSITIVELY (`/Pull/27` is a page, not a pull request) and the number
 /// must parse as one (`+27` is 27). Such an object is canonicalized —
-/// `/pulls/N` → `/pull/N`, `owner/repo` lowercased, `?q`/`#fragment` dropped,
-/// because the URL is its identity. Anything else — another forge's
-/// `issues/7` (which no watcher could ever read), a GitHub page that is not
-/// an object (`/pull/27/files`) — is NOT an object.
+/// `/pulls/N` → `/pull/N`, `/stacks/N` → `/stack/N`, `owner/repo` lowercased,
+/// `?q`/`#fragment` dropped, because the URL is its identity. Anything else —
+/// another forge's `issues/7` (which no watcher could ever read), a GitHub
+/// page that is not an object (`/pull/27/files`) — is NOT an object.
 fn github_object(parsed: &url::Url) -> Option<(&'static str, String)> {
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
     if host.strip_prefix("www.").unwrap_or(&host) != "github.com" || parsed.port().is_some() {
@@ -976,6 +977,10 @@ fn github_object(parsed: &url::Url) -> Option<(&'static str, String)> {
     let (kind, action) = match *action {
         "pull" | "pulls" => ("pr", "pull"),
         "issues" | "issue" => ("issue", "issues"),
+        // A GitHub stacked pull request lives under `/stack/N`, and N is the
+        // STACK's own number — not the number of any PR in it. It is an
+        // object like the other two, so it is canonicalized the same way.
+        "stack" | "stacks" => ("stack", "stack"),
         _ => return None,
     };
     let number = number.parse::<u64>().ok()?;
@@ -1004,6 +1009,28 @@ pub(crate) fn canonical_ref_url(raw: &str) -> Result<String, String> {
         Some((_kind, url)) => url,
         None => parsed.to_string(),
     })
+}
+
+/// The kind a stored row must be UPGRADED to, when a later build learned to
+/// read what its URL denotes.
+///
+/// Stacked pull requests shipped after plain links, so a stack URL pasted
+/// before them was filed as `link` — and an add of that same URL returns the
+/// existing row unchanged, so it would stay a plain link for ever (no `⧉N`, no
+/// dot, no state). Both backends' one-time URL normalization therefore runs
+/// every row through this, which upgrades exactly ONE transition: a plain
+/// `link` whose URL is a GitHub STACK becomes a `stack`. Nothing else is
+/// re-kinded — a `pr`/`issue` row keeps the kind it was stored with, because a
+/// kind already chosen is that row's, not this build's to re-derive.
+pub(crate) fn upgraded_ref_kind(kind: &str, canonical_url: &str) -> Option<&'static str> {
+    if kind != "link" {
+        return None;
+    }
+    let parsed = parse_ref_url(canonical_url).ok()?;
+    match github_object(&parsed) {
+        Some(("stack", _)) => Some("stack"),
+        _ => None,
+    }
 }
 
 /// The kind AND canonical URL of one link, from ONE reading of the URL —
@@ -1101,7 +1128,8 @@ pub fn session_ref_label(raw: &str) -> String {
 
 /// The display label for one stored link, respecting its kind. A plain
 /// `link` is always `host/path` (no `#N`); PRs and issues keep
-/// `owner/repo#N` / `host/owner/repo#N`.
+/// `owner/repo#N` / `host/owner/repo#N`, and a stack reads `owner/repo⧉N` —
+/// its number is a different number space, so it cannot wear the `#`.
 pub fn session_ref_label_for_kind(kind: &str, raw: &str) -> String {
     let Ok(parsed) = parse_ref_url(raw) else {
         return raw.to_owned();
@@ -1123,35 +1151,61 @@ fn plain_link_label(parsed: &url::Url) -> String {
     }
 }
 
+/// One action segment's spelling: a pull request, an issue, a GitLab merge
+/// request, or a stacked pull request.
+fn is_action(segment: &str) -> bool {
+    matches!(
+        segment,
+        "pull"
+            | "pulls"
+            | "issues"
+            | "issue"
+            | "merge_requests"
+            | "pull-requests"
+            | "stack"
+            | "stacks"
+    )
+}
+
 fn pr_issue_label(parsed: &url::Url) -> String {
     let host = url_host(parsed);
     let segments = url_segments(parsed);
-    let marker = segments.iter().position(|segment| {
-        matches!(
-            *segment,
-            "pull" | "pulls" | "issues" | "issue" | "merge_requests" | "pull-requests"
-        )
-    });
+    // The LAST `action/N` pair, not the first: an `owner` or `repo` may itself
+    // be named `stack` (or `pull`, or `issues`), and the FIRST match would read
+    // the repository name as the action — `acme/stack/pull/27` is PR 27 of
+    // `acme/stack`, not a stack `pull` of `acme`. Scanning from the right finds
+    // the object the URL actually denotes.
+    let marker = segments
+        .windows(2)
+        .enumerate()
+        .rev()
+        .find(|(_, pair)| {
+            is_action(pair[0]) && !pair[1].is_empty() && pair[1].chars().all(|c| c.is_ascii_digit())
+        })
+        .map(|(index, _)| index);
     if let Some(index) = marker {
-        let number = segments
-            .get(index + 1)
-            .filter(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()));
-        if let Some(number) = number {
-            let mut before = &segments[..index];
-            // GitLab inserts a literal `-` before the action segment.
-            if before.last() == Some(&"-") {
-                before = &before[..before.len() - 1];
-            }
-            if before.len() >= 2 {
-                let owner = before[before.len() - 2];
-                let repo = before[before.len() - 1];
-                let base = format!("{owner}/{repo}#{number}");
-                return if host == "github.com" || host == "www.github.com" {
-                    base
-                } else {
-                    format!("{host}/{base}")
-                };
-            }
+        let number = segments[index + 1];
+        let mut before = &segments[..index];
+        // GitLab inserts a literal `-` before the action segment.
+        if before.last() == Some(&"-") {
+            before = &before[..before.len() - 1];
+        }
+        if before.len() >= 2 {
+            let owner = before[before.len() - 2];
+            let repo = before[before.len() - 1];
+            // A stack number is its own space, so it never wears the `#`
+            // a pull request number wears: `⧉10811` is a stack.
+            let sep = if matches!(segments[index], "stack" | "stacks") {
+                "⧉"
+            } else {
+                "#"
+            };
+            let base = format!("{owner}/{repo}{sep}{number}");
+            return if host == "github.com" || host == "www.github.com" {
+                base
+            } else {
+                format!("{host}/{base}")
+            };
         }
     }
     plain_link_label(parsed)
@@ -5833,6 +5887,60 @@ mod tests {
             session_ref_label_for_kind("pr", "https://github.com/discord9/e-agent/pull/25"),
             "discord9/e-agent#25"
         );
+        // A stack number is a different number space, so its label cannot wear
+        // the `#` a pull request wears.
+        assert_eq!(
+            session_ref_label_for_kind("stack", "https://github.com/discord9/e-agent/stack/10811"),
+            "discord9/e-agent\u{29c9}10811"
+        );
+        assert_eq!(
+            session_ref_label("https://github.com/discord9/e-agent/stack/10811"),
+            "discord9/e-agent\u{29c9}10811"
+        );
+        // A repository may itself be NAMED after an action word: the label is
+        // built from the LAST `action/N` pair, so `acme/stack/pull/27` is PR 27
+        // of `acme/stack` — reading the first match would call the repository
+        // an action and lose the object.
+        for (url, label) in [
+            ("https://github.com/acme/stack/pull/27", "acme/stack#27"),
+            ("https://github.com/acme/pull/issues/9", "acme/pull#9"),
+            ("https://github.com/acme/issues/pull/12", "acme/issues#12"),
+            (
+                "https://github.com/acme/stack/stack/7",
+                "acme/stack\u{29c9}7",
+            ),
+            (
+                "https://github.com/acme/stack/pulls/27/files",
+                "acme/stack#27",
+            ),
+        ] {
+            assert_eq!(session_ref_label(url), label, "{url}");
+        }
+    }
+
+    /// The ONE re-kind: a plain `link` whose URL is a GitHub stack becomes a
+    /// `stack`, and nothing else is ever re-derived from a URL.
+    #[test]
+    fn only_a_plain_link_pointing_at_a_stack_is_re_kinded() {
+        let stack = "https://github.com/acme/widget/stack/10811";
+        assert_eq!(upgraded_ref_kind("link", stack), Some("stack"));
+        // Already canonical or spelled differently: the same answer.
+        assert_eq!(
+            upgraded_ref_kind("link", "https://github.com/Acme/Widget/stacks/10811"),
+            Some("stack")
+        );
+        // Everything else keeps its kind.
+        for (kind, url) in [
+            ("link", "https://github.com/acme/widget/pull/27"),
+            ("link", "https://github.com/acme/widget/issues/9"),
+            ("link", "https://example.org/docs/x"),
+            ("link", "not a url"),
+            ("pr", "https://github.com/acme/widget/stack/10811"),
+            ("issue", "https://github.com/acme/widget/stack/10811"),
+            ("stack", "https://github.com/acme/widget/stack/10811"),
+        ] {
+            assert_eq!(upgraded_ref_kind(kind, url), None, "{kind} {url}");
+        }
     }
 
     #[test]
@@ -5927,6 +6035,19 @@ mod tests {
                 "https://github.com/acme/r/pull/+27",
                 "pr",
                 "https://github.com/acme/r/pull/27",
+            ),
+            // A stack is an object of its own: `/stacks/N` (what the API
+            // calls it) canonicalizes to `/stack/N`, and its number is NOT a
+            // pull request number.
+            (
+                "https://github.com/Acme/R/stacks/10811?tab=1#top",
+                "stack",
+                "https://github.com/acme/r/stack/10811",
+            ),
+            (
+                "https://github.com/acme/r/stack/10811",
+                "stack",
+                "https://github.com/acme/r/stack/10811",
             ),
         ] {
             assert_eq!(

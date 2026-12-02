@@ -23,6 +23,10 @@
          在 `.chat-ref-actions`（按钮行）上滚轮不动条带。
       6. 只有普通链接（无 PR/issue）的会话：一拍 `cache_only` 状态请求都不发
          （对照：同一窗口里 `/api/sessions` 确实轮询了 ≥2 次，心跳真的在跑）。
+      7. stack：同一颗 `.chat-ref-chip`（类名带 `stack`）、同一颗点，层号平铺在
+         后面（`⧉10811: 10803 → 10804 → 10691 → 10810`），每个层号是到那个
+         `/pull/N` 的链接、顺序就是 `layers` 的顺序；被关掉一层的 stack 是
+         `open + blocked`（空心蓝环带 + 右半橙块），层上不另画点。
 
 为什么放在 e2e：这些断言要的是**真实产品链路** —— mock 的 `/refs`、`/refs/status`
 响应经过胶囊渲染、`pollRound` 的 2 秒 tick、`applyChatRefStatus` 的就地同步，
@@ -47,8 +51,23 @@ URL_B = REPO + "/pull/2"   # open
 URL_C = REPO + "/pull/3"   # draft
 URL_D = REPO + "/pull/4"   # open + blocked（心跳后改成「停止监视」）
 URL_E = REPO + "/pull/5"   # merged（后端仍说 blocked:true —— 终态不画橙块）
+# stack：自己号空间里的对象。层号平铺在**同一颗** chip 里
+# （`⧉10811: 10803 → 10804 → …`），每层是到那个 PR 的链接。
+URL_S = REPO + "/stack/10811"   # 4 层全 draft → draft，不 blocked
+URL_T = REPO + "/stack/10802"   # 有一层被关掉没合 → open + blocked（右半橙块）
+STACK_LAYERS = [
+    {"number": 10803, "state": "draft", "draft": True},
+    {"number": 10804, "state": "draft", "draft": True},
+    {"number": 10691, "state": "draft", "draft": True},
+    {"number": 10810, "state": "draft", "draft": True},
+]
+BLOCKED_STACK_LAYERS = [
+    {"number": 10797, "state": "open", "draft": False},
+    {"number": 10798, "state": "closed", "draft": False},
+    {"number": 10799, "state": "draft", "draft": True},
+]
 
-# 五条状态链接 + 六条普通链接：普通链接只为把条带撑到溢出（滚轮用例），
+# 五条 PR + 两条 stack + 六条普通链接：普通链接只为把条带撑到溢出（滚轮用例），
 # 没有状态也没有点。
 MAIN_REFS = [
     {"url": URL_A, "kind": "pr", "label": "acme/widget#1", "short": "#1"},
@@ -56,6 +75,8 @@ MAIN_REFS = [
     {"url": URL_C, "kind": "pr", "label": "acme/widget#3", "short": "#3"},
     {"url": URL_D, "kind": "pr", "label": "acme/widget#4", "short": "#4"},
     {"url": URL_E, "kind": "pr", "label": "acme/widget#5", "short": "#5"},
+    {"url": URL_S, "kind": "stack", "label": "acme/widget\u29c910811", "short": "\u29c910811"},
+    {"url": URL_T, "kind": "stack", "label": "acme/widget\u29c910802", "short": "\u29c910802"},
 ] + [
     {"url": "https://docs.acme.dev/rfc/%02d-refs-chips" % n, "kind": "link",
      "label": "docs.acme.dev/rfc/%02d" % n, "short": "docs/rfc-%02d-chips" % n}
@@ -135,6 +156,12 @@ def statuses(phase):
         # 终态 + 后端仍然带 blocked:true：胶囊不许画橙块（`chatRefDotClass` 的
         # 终态例外）。后端会这么送（缓存里的答案不因合并而清掉 blocked）。
         URL_E: ST("merged", "已合并", blocked=True),
+        # stack 的 `layers` 和后端一样是底 → 顶的顺序；`state`/`state_line`
+        # 是**整条 stack** 的那一份（前端不再自己算一遍）。
+        URL_S: ST("draft", "草稿 · 4 层 · 4 草稿 · 底层 #10803 草稿",
+                  layers=STACK_LAYERS),
+        URL_T: ST("open", "进行中 · 层已关闭 · 3 层 · 底层 #10797 进行中",
+                  blocked=True, blockers=["层已关闭"], layers=BLOCKED_STACK_LAYERS),
     }
     if phase >= 2:
         out[URL_A] = ST("open", "进行中 · 合并冲突", blocked=True,
@@ -290,6 +317,49 @@ async def run_refs_chips(c):
         ".chat-ref-chip.link .chat-ref-dot", "els => els.length")
     c.check("普通链接（kind=link）没有状态点：从未观测不等于 unknown",
             plain_dots == 0, "dots=%d" % plain_dots)
+
+    # ---- stack：同一颗 chip、同一个点，层号平铺在后面 ---------------------
+    stack = await c.ev("""() => {
+      const chip = document.querySelector('.chat-ref-chip[data-ref-url="%s"]');
+      if (!chip) return null;
+      const layers = [...chip.querySelectorAll('a.chat-ref-layer')];
+      const dots = [...chip.querySelectorAll('.chat-ref-dot')];
+      return {
+        cls: chip.className,
+        text: (chip.querySelector('.chat-ref-layers') || {}).textContent || '',
+        linkText: (chip.querySelector('.chat-ref-link') || {}).textContent || '',
+        numbers: layers.map((a) => a.textContent),
+        hrefs: layers.map((a) => a.getAttribute('href')),
+        targets: layers.map((a) => a.getAttribute('target')),
+        dots: dots.length,
+        dotCls: dots.length ? dots[0].className : '',
+        chipDots: chip.querySelectorAll('.chat-ref-dot').length,
+      };
+    }""" % URL_S)
+    c.check("stack 是普通的一颗 chip（类名带 stack），链接文本是 ⧉10811",
+            stack is not None and "chat-ref-chip" in stack["cls"]
+            and "stack" in stack["cls"].split()
+            and stack["linkText"] == "\u29c910811", str(stack))
+    c.check("层号平铺在同一颗 chip 里：⧉10811: 10803 → 10804 → 10691 → 10810（写全号、顺序即层序）",
+            stack["text"] == ": 10803 \u2192 10804 \u2192 10691 \u2192 10810"
+            and stack["numbers"] == ["10803", "10804", "10691", "10810"], str(stack))
+    c.check("每个层号是到那个 PR 的链接（/pull/<全号>，新标签页打开）",
+            stack["hrefs"] == [REPO + "/pull/%d" % n
+                               for n in (10803, 10804, 10691, 10810)]
+            and stack["targets"] == ["_blank"] * 4, str(stack["hrefs"]))
+    c.check("stack chip 里只有一颗点（stack 自己那一颗），层号前面不画点",
+            stack["chipDots"] == 1 and stack["dotCls"] == "chat-ref-dot draft",
+            "dots=%s cls=%s" % (stack["chipDots"], stack["dotCls"]))
+    blocked_stack = await chip_info(URL_T)
+    dT = await dot(URL_T)
+    c.check("被关掉一层的 stack：整条是 open + 空心蓝环带 + 右半橙块 %s"
+            "（::after 的 conic-gradient；层已关闭那一层不另画点）" % ORANGE,
+            dT["cls"] == "chat-ref-dot open blocked" and dT["bg"] == TRANSPARENT
+            and dT["ringColor"] == BLUE and has_orange_block(dT)
+            and dT["os"] == "none", str(dT))
+    c.check("…tooltip 与状态行说同一件事：进行中 · 层已关闭",
+            "进行中" in blocked_stack["title"] and "层已关闭" in blocked_stack["title"],
+            blocked_stack["title"])
     info_d = await chip_info(URL_D)
     c.check("（准备）#4 有未解决评论徽章 3 —— 供后面断言「停止监视后旧徽章消失」",
             info_d["badges"] == 1 and "3" in info_d["popText"],

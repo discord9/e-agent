@@ -509,6 +509,10 @@
   .chat-ref-chip.pr { border-color: var(--green); }
   .chat-ref-chip.issue { border-color: var(--blue); }
   .chat-ref-chip.link { border-color: var(--yellow); }
+  /* stack 用中性色：紫是 merged 的点色、绿是 PR 的边框色，都不该再借给另一种
+     对象。它的层号平铺在同一颗 chip 里（`⧉10811: 10803 → 10804`），只是链接，
+     没有新盒子、没有新缩进。 */
+  .chat-ref-chip.stack { border-color: var(--base01); }
   /* 链接状态点：chip 上只允许一张 8px 的饼，文字细节只进 tooltip / 展开行，
      绝不挤占 `owner/repo#N` 和 `×` 的位置。
      饼按颜色分块，扇形大小只表达「有 / 没有」，不表达数量：

@@ -1482,12 +1482,20 @@ fn apply_list_sessions_exclude(merged: &mut Vec<SessionMeta>, exclude: Option<&s
 }
 
 /// The sidebar's compact form of one link: `#21` for a GitHub pull request or
-/// issue — the number is the identity a human reads in a branch name — and the
-/// derived label (`host/path`, `host/owner/repo#21`) for anything else, because
-/// a bare number there would name no object.
+/// issue, `⧉10811` for a stack — the number is the identity a human reads in a
+/// branch name, and a stack number is a different number space — and the
+/// derived label (`host/path`, `host/owner/repo#21`) for anything else,
+/// because a bare number there would name no object. (The sidebar row itself
+/// still draws PRs and issues only; a stack's number is carried, not shown.)
 fn session_ref_short(link: &crate::session_store::SessionRef) -> String {
     crate::link_status::target(&link.kind, &link.url)
-        .map(|target| format!("#{}", target.number))
+        .map(|target| {
+            format!(
+                "{}{}",
+                crate::link_status::number_marker(&link.kind),
+                target.number
+            )
+        })
         .unwrap_or_else(|| link.label.clone())
 }
 
@@ -8794,6 +8802,128 @@ model = "deepseek-chat"
         assert_eq!(seen["state_line"], "可合", "the line is unchanged: {seen}");
     }
 
+    /// A STACK link answers with its layers: `refs[]` (the sidebar's list) has
+    /// no room for them and no use for them, so the chip's `/refs/status` is
+    /// the ONE read that carries them, in the stack's own order (bottom → top).
+    /// A PR's answer keeps its exact shape — it gains no `layers` field.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn refs_status_carries_a_stacks_layers_and_a_pr_keeps_its_shape() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        store
+            .create_meta(
+                state.factory.root(),
+                "stacked",
+                Some("m"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let stack = "https://github.com/acme/widget/stack/10811";
+        let pr = "https://github.com/acme/widget/pull/27";
+        for (kind, url) in [("stack", stack), ("pr", pr)] {
+            store
+                .add_ref(state.factory.root(), "stacked", kind, url)
+                .await
+                .unwrap();
+        }
+        // Observations as the chip cache holds them: one stack read and one PR
+        // read, seeded instead of standing up a `gh` fixture (the CLI plumbing
+        // has its own tests in `link_status`).
+        let mut stacked =
+            crate::link_status::status_for_test(crate::link_status::DRAFT, None, Vec::new(), None);
+        stacked.layers = Some(vec![
+            crate::link_status::StackLayer {
+                number: 10803,
+                state: crate::link_status::DRAFT,
+                draft: true,
+                title: None,
+                head_ref: None,
+            },
+            crate::link_status::StackLayer {
+                number: 10804,
+                state: crate::link_status::DRAFT,
+                draft: true,
+                title: None,
+                head_ref: None,
+            },
+        ]);
+        crate::link_status::seed_for_test("stack", stack, stacked);
+        crate::link_status::seed_for_test(
+            "pr",
+            pr,
+            crate::link_status::status_for_test(crate::link_status::READY, None, Vec::new(), None),
+        );
+
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/stacked/refs/status")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let seen = &view["statuses"][stack];
+        assert_eq!(seen["state"], crate::link_status::DRAFT);
+        assert_eq!(seen["layers"][0]["number"], 10803);
+        assert_eq!(seen["layers"][0]["state"], crate::link_status::DRAFT);
+        assert_eq!(seen["layers"][1]["number"], 10804);
+        assert!(
+            seen["layers"][0].get("title").is_none() && seen["layers"][0].get("head_ref").is_none(),
+            "a layer whose fields were not read carries neither: {seen}"
+        );
+        assert!(
+            view["statuses"][pr].get("layers").is_none(),
+            "a PR gains no layers: {view}"
+        );
+
+        // The cache-only read (the 2-second heartbeat) answers the SAME layers
+        // from memory — a stack does not lose them on the tick.
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/stacked/refs/status?cache_only=1")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let seen = &view["statuses"][stack];
+        assert_eq!(seen["state"], crate::link_status::DRAFT);
+        assert_eq!(seen["layers"][1]["number"], 10804);
+        assert!(
+            seen["state_age_secs"].is_u64(),
+            "the age travels with the observation: {seen}"
+        );
+        assert!(
+            seen.get("watching").is_none(),
+            "a stack is never watched, so nothing can have stopped: {seen}"
+        );
+    }
+
     /// The chip's 2-second heartbeat reads the SIDEBAR'S cache — the same
     /// `last_known_status` the session list paints, with the same age — and
     /// runs no `gh`. The old shape of this bug was two clients holding two
@@ -11000,6 +11130,7 @@ model = "deepseek-chat"
             state_age_secs: None,
             watching: None,
             reason: None,
+            layers: None,
             watch: None,
         }
     }

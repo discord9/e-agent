@@ -1129,9 +1129,11 @@ function refreshChatRefStatusesFromCache() {
   // 且仍属于「它自己那个 workspace」。切 workspace 后残留的 st（旧服务器的
   // 会话 id）一旦发到新服务器，问的就是一个别人的会话。
   if (st.id !== state.sessionId || st.wsId !== state.workspace.id) return;
-  // 没有 PR/issue 的会话没有任何状态可读（普通链接没有状态，服务端也不会给
-  // 它条目）：这一拍不发请求。refs 还没加载完（空数组）同样等下一拍。
-  const statusy = (st.refs || []).some((ref) => ref && (ref.kind === "pr" || ref.kind === "issue"));
+  // 没有 PR/issue/stack 的会话没有任何状态可读（普通链接没有状态，服务端也
+  // 不会给它条目）：这一拍不发请求。refs 还没加载完（空数组）同样等下一拍。
+  // stack 走的是**同一份**缓存和同一个 `cache_only=1` 读，所以它也算「有状态」。
+  const statusy = (st.refs || []).some((ref) => ref
+    && (ref.kind === "pr" || ref.kind === "issue" || ref.kind === "stack"));
   if (!statusy) return;
   if (st.syncing) return;
   void fetchChatRefStatuses(st.id, { cacheOnly: true });
@@ -1217,6 +1219,7 @@ function applyChatRefStatus(st, url) {
     dot.remove();
   }
   syncChatRefBadge(chip, status);
+  syncChatRefLayers(chip, ref, status);
   chip.title = chatRefChipTitle(status);
   const popover = chip.querySelector(".chat-ref-popover");
   if (popover) {
@@ -1601,8 +1604,13 @@ function syncChatRefPopoverContent(popover, ref, status, st) {
   // 身份行永远在，而且它就是链接：普通链接（没有状态、没有标题）的浮层只有这
   // 一行，点它就走 —— 不再另起一行 `打开链接`。
   row("label", (node) => chatRefAnchorTo(node, ref.label || ref.url, ref.url));
-  if (status && status.title) {
-    row("title", (node) => chatRefAnchorTo(node, status.title, ref.url));
+  // A stack has no title of its own, so its title row is synthesized from its
+  // own URL: `owner/repo stack #10811`, linked to the stack.
+  const title = status && status.title
+    ? status.title
+    : (ref.kind === "stack" ? chatRefStackTitle(ref) : "");
+  if (title) {
+    row("title", (node) => chatRefAnchorTo(node, title, ref.url));
   }
   // 监视已停止：停止原因优先于缓存里的旧 state（它可能还是一个 READY）。
   // 默认（gh）路径对同一链接给的就是 unreadable：原因就是唯一那一行。
@@ -1635,10 +1643,10 @@ function syncChatRefPopoverContent(popover, ref, status, st) {
       row("unresolved", (node) => { node.textContent = "未解决评论 " + unresolved; });
     }
   }
-  // Manual observation is offered only for a PR/issue link: a plain link has
-  // no status to query. "重试" means a failed lookup; "查询状态" means this
+  // Manual observation is offered only for a PR/issue/stack link: a plain link
+  // has no status to query. "重试" means a failed lookup; "查询状态" means this
   // process never looked at it.
-  if (ref.kind === "pr" || ref.kind === "issue") {
+  if (ref.kind === "pr" || ref.kind === "issue" || ref.kind === "stack") {
     const label = known ? "" : (status && status.state === "unknown" ? "重试" : "查询状态");
     if (label) {
       row("action", (node) => fillChatRefActionRow(
@@ -1747,6 +1755,9 @@ const CHAT_REF_STATE_WORDS = {
   merged: "已合并",
   closed: "已关闭",
   unknown: "未知",
+  // stack 的标题文案（浮层标题行 `owner/repo stack #N`）。它不是状态 token：
+  // 某个链接是 stack 由 `kind` 说，不由 `state` 说。
+  stack: "stack",
 };
 
 function chatRefStatusWord(status) {
@@ -1758,7 +1769,7 @@ function chatRefStatusWord(status) {
    **只给胶囊用**（hover 文案、浮层）：胶囊拿到的 status 就是那一次观测本身，
    所以从它自己的行里读原因是安全的。侧边栏不能用这个——那里只有一份 refs[]
    行，原因跟着那一行走（`ref.blockers`），绝不从 memo 的旧行里猜。 */
-const CHAT_REF_BLOCKER_WORDS = ["合并冲突", "检查失败", "评审要求修改"];
+const CHAT_REF_BLOCKER_WORDS = ["合并冲突", "检查失败", "评审要求修改", "层已关闭"];
 function chatRefStatusBlockers(status) {
   const line = String((status && (status.state_line || status.detail)) || "");
   return CHAT_REF_BLOCKER_WORDS.filter((word) => line.includes(word));
@@ -1863,9 +1874,79 @@ function syncChatRefBadge(chip, status) {
   badge.setAttribute("aria-label", "未解决评论 " + text);
 }
 
+/* 一个 stack 链接的 `owner/repo`：存储的 URL 已由服务端规范化成
+   `https://github.com/owner/repo/stack/N`（`/stacks/N` → `/stack/N`，owner/repo
+   小写），所以路径段就是答案。形状不对就返回空串 —— 拿不到仓库就不画层号，
+   绝不拼一个 `github.com//pull/…` 出来。 */
+function chatRefStackRepo(ref) {
+  const parts = String((ref && ref.url) || "").split("/").filter(Boolean);
+  return parts.length === 6 && parts[4] === "stack" ? parts[2] + "/" + parts[3] : "";
+}
+
+/* stack 浮层的标题行：`owner/repo stack #10811`。stack 自己没有标题（标题在每一层
+   的 PR 上），服务端对它的 `title` 因此是空的，这一行在这里合成。 */
+function chatRefStackTitle(ref) {
+  const parts = String((ref && ref.url) || "").split("/").filter(Boolean);
+  if (parts.length === 6 && parts[4] === "stack") {
+    return parts[2] + "/" + parts[3] + " stack #" + parts[5];
+  }
+  return String((ref && (ref.label || ref.url)) || "");
+}
+
+/* stack 的层号：`⧉10811: 10803 → 10804 → 10691 → 10810`。层号写全 —— stack 号
+   是它自己的号空间，把 10803 缩成 `3` 只会让 chip 里的数字认不出是哪个 PR。
+   每个层号是到那个 PR 的链接，`→` 是纯文本分隔；每层**不**画点（chip 上只有
+   stack 自己那一颗点）。层序就是 `/refs/status` 里 `layers` 的顺序（REST
+   `/stacks/N` 的 `pull_requests` 顺序，底 → 顶），这里不重排、不排序。 */
+function chatRefLayerNodes(ref, status) {
+  const layers = status && Array.isArray(status.layers) ? status.layers : [];
+  const repo = chatRefStackRepo(ref);
+  const nodes = [];
+  if (!repo) return nodes;
+  for (const layer of layers) {
+    if (!layer || typeof layer.number !== "number") continue;
+    if (nodes.length) nodes.push(" → ");
+    const anchor = el("a", "chat-ref-layer", String(layer.number));
+    anchor.setAttribute("href", "https://github.com/" + repo + "/pull/" + layer.number);
+    anchor.setAttribute("target", "_blank");
+    anchor.setAttribute("rel", "noopener noreferrer");
+    nodes.push(anchor);
+  }
+  if (nodes.length) nodes.unshift(": ");
+  return nodes;
+}
+
+/* 层号就地同步：层集合没变就一个节点都不动（心跳每 2 秒一次，重建会打断焦点
+   和选中），变了才清空重填那一个 span。/refs/status 没给 layers（冷缓存、
+   普通 PR、停止监视）就整块收掉，绝不保留上一拍的层号。 */
+function syncChatRefLayers(chip, ref, status) {
+  const wanted = chatRefLayerNodes(ref, status);
+  let host = chip.querySelector(".chat-ref-layers");
+  if (!wanted.length) {
+    if (host) host.remove();
+    chip.__layersSig = "";
+    return;
+  }
+  if (!host) {
+    host = el("span", "chat-ref-layers");
+    // 紧跟身份链接：`⧉10811: 10803 → …`，浮层和 `×` 仍在最后。
+    const link = chip.querySelector(".chat-ref-link");
+    if (link && link.nextSibling) chip.insertBefore(host, link.nextSibling);
+    else chip.append(host);
+  }
+  const signature = wanted
+    .map((node) => (typeof node === "string" ? node : node.textContent + ">" + node.getAttribute("href")))
+    .join("");
+  if (chip.__layersSig === signature) return;
+  host.textContent = "";
+  for (const node of wanted) host.append(node);
+  chip.__layersSig = signature;
+}
+
 function buildChatRefChip(ref, st) {
   const status = chatRefVisibleStatus(st.statuses && st.statuses[ref.url]);
-  const kindClass = ref.kind === "issue" ? "issue" : (ref.kind === "link" ? "link" : "pr");
+  const kindClass = ref.kind === "issue" ? "issue"
+    : (ref.kind === "link" ? "link" : (ref.kind === "stack" ? "stack" : "pr"));
   const chip = el("span", "chat-ref-chip " + kindClass);
   chip.setAttribute("data-ref-url", ref.url);
   // hover 文案（状态词 + 评论数 + 观测年龄）跟着这一份状态走：心跳在
@@ -1888,6 +1969,8 @@ function buildChatRefChip(ref, st) {
   link.setAttribute("rel", "noopener noreferrer");
   link.setAttribute("aria-label", "打开 " + (ref.label || ref.url));
   chip.append(link);
+  // stack 的层号平铺在同一颗 chip 里（同一套样式、同一个位置），不另开区域。
+  syncChatRefLayers(chip, ref, status);
   const popover = makeChatRefPopover(chip, ref);
   syncChatRefPopoverContent(popover, ref, status, st);
   chip.append(popover);

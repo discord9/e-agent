@@ -1276,6 +1276,18 @@ async function main(){
       const unknownUrl="https://github.com/acme/widget/pull/28";
       const neverUrl="https://github.com/acme/widget/pull/29";
       const plainUrl="https://example.org/docs/x";
+      // stack：自己号空间里的一个对象，`layers` 是 REST `/stacks/N` 的
+      // `pull_requests` 顺序（底 → 顶）。
+      const stackUrl="https://github.com/acme/widget/stack/10811";
+      const stackStatus={
+        state:"draft", state_line:"草稿 · 4 层 · 4 草稿 · 底层 #10803 草稿",
+        layers:[
+          {number:10803, state:"draft", draft:true},
+          {number:10804, state:"draft", draft:true},
+          {number:10691, state:"draft", draft:true},
+          {number:10810, state:"draft", draft:true},
+        ],
+      };
       state.workspace={id:"refs-ws", name:"Refs", url:"", token:""};
       state.token="";
       state.sessionId="refs-test";
@@ -1290,8 +1302,9 @@ async function main(){
           {kind:"pr", url:unknownUrl, label:"acme/widget#28", short:"#28"},
           {kind:"pr", url:neverUrl, label:"acme/widget#29", short:"#29"},
           {kind:"link", url:plainUrl, label:"example.org/docs/x"},
+          {kind:"stack", url:stackUrl, label:"acme/widget⧉10811", short:"⧉10811"},
         ],
-        statuses:{[prUrl]:ready, [unknownUrl]:unknown},
+        statuses:{[prUrl]:ready, [unknownUrl]:unknown, [stackUrl]:stackStatus},
         editorOpen:false, draft:"", error:"", busy:false, retrying:"", refreshing:false,
       };
       renderChatRefs();
@@ -1407,7 +1420,42 @@ async function main(){
           globalThis.fetch=beforeFetch;
         }
       };
-      focusedChk("one chip per link", chips.length===4, "got "+chips.length);
+      focusedChk("one chip per link", chips.length===5, "got "+chips.length);
+      /* stack：**同一颗 chip**、同一个点、同一个位置，只是 `⧉10811` 后面平铺
+         层号（`⧉10811: 10803 → 10804 → 10691 → 10810`）。层号写全、每个是到那个
+         PR 的链接、`→` 是纯文本、每层不画点（chip 里只有 stack 自己那一颗）。 */
+      const stackChip=chipFor(stackUrl);
+      const stackLayers=stackChip ? [...stackChip.querySelectorAll("a.chat-ref-layer")] : [];
+      focusedChk("a stack is one ordinary chip with the stack border class",
+        !!stackChip && /(^|\s)stack(\s|$)/.test(stackChip.className)
+        && String(stackChip.className).includes("chat-ref-chip"));
+      focusedChk("the stack chip prints ⧉10811: 10803 → 10804 → 10691 → 10810",
+        !!stackChip
+        && (stackChip.querySelector(".chat-ref-link")||{}).textContent==="⧉10811"
+        && (stackChip.querySelector(".chat-ref-layers")||{}).textContent===": 10803 → 10804 → 10691 → 10810",
+        stackChip && (stackChip.querySelector(".chat-ref-layers")||{}).textContent);
+      focusedChk("every layer number is a link to that pull request, in stack order",
+        stackLayers.length===4
+        && stackLayers.map(a=>a.textContent).join("|")==="10803|10804|10691|10810"
+        && stackLayers.map(a=>a.getAttribute("href")).join("|")
+           ==="https://github.com/acme/widget/pull/10803|https://github.com/acme/widget/pull/10804"
+             +"|https://github.com/acme/widget/pull/10691|https://github.com/acme/widget/pull/10810",
+        stackLayers.map(a=>a.getAttribute("href")).join("|"));
+      focusedChk("a stack chip carries exactly ONE dot (the stack's own)",
+        !!stackChip && stackChip.querySelectorAll(".chat-ref-dot").length===1
+        && stackChip.querySelector(".chat-ref-dot").className==="chat-ref-dot draft",
+        stackChip && String((stackChip.querySelector(".chat-ref-dot")||{}).className));
+      const stackPop=stackChip.querySelector(".chat-ref-popover");
+      for (const fn of stackChip._listeners["focusin"]||[]) fn({type:"focusin"});
+      const stackTitle=stackPop.querySelector("a.chat-ref-popover-title");
+      focusedChk("the stack popover titles itself owner/repo stack #N and links to the stack",
+        !!stackTitle && stackTitle.textContent==="acme/widget stack #10811"
+        && stackTitle.getAttribute("href")===stackUrl
+        && stackPop.textContent.includes("草稿 · 4 层 · 4 草稿 · 底层 #10803 草稿")
+        // 层号不进浮层：它们已经平铺在 chip 上了。
+        && !stackPop.textContent.includes("10691"),
+        stackTitle && stackTitle.textContent);
+      for (const fn of stackChip._listeners["keydown"]||[]) fn({key:"Escape", preventDefault(){}, stopPropagation(){}});
       const prChip=chipFor(prUrl);
       const prLink=prChip.querySelector(".chat-ref-link");
       const pop=prChip.querySelector(".chat-ref-popover");
@@ -1754,8 +1802,8 @@ async function main(){
             const wrapAfter = host.querySelector(".chat-ref-scroll-wrap");
             focusedChk("chips live in one inner scroll strip",
               !!stripAfter && !!wrapAfter
-              && stripAfter.querySelectorAll(".chat-ref-chip").length === 4
-              && wrapAfter.querySelectorAll(".chat-ref-chip").length === 4
+              && stripAfter.querySelectorAll(".chat-ref-chip").length === 5
+              && wrapAfter.querySelectorAll(".chat-ref-chip").length === 5
               && host.querySelectorAll(".chat-ref-scroll").length === 1);
             const actionsAfter = host.querySelector(".chat-ref-actions");
             focusedChk("the actions are pinned on their own row, outside the scroll strip",

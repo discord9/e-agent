@@ -6,6 +6,43 @@ does not yet follow semantic versioning strictly.
 
 ## [Unreleased]
 
+### Added
+
+- **GitHub stacked pull requests are linkable, with their layers on the chip** —
+  a new link kind `stack`. `link_ref` takes `owner/repo/stack/N` (or a
+  `/stack/N` URL) and stores `https://github.com/owner/repo/stack/N`; its number
+  is a number space of its own (the `/pulls/N` page for it is a 404), so no
+  bare number can name one, and the list answer grows a `stacks` array so `prs`
+  and `issues` keep their exact shape. The web chip is an ordinary
+  `.chat-ref-chip` with the ordinary single dot, plus the layers flat after the
+  label: `⧉10811: 10803 → 10804 → 10691 → 10810` — every layer number a
+  new-tab link to that `/pull/N`, `→` plain text, no per-layer dot (`⧉` instead
+  of `#`, because a stack number is not a PR number). ONE
+  `gh api repos/{owner}/{repo}/stacks/{N}` read backs the whole chip: the
+  document's `pull_requests` is already in layer order and carries each layer's
+  `state`/`draft`/`merged_at`, so nothing fans out per layer. The stack's state
+  is never guessed — all merged → `merged`, all closed → `closed`, the stack's
+  own `open: false` → `closed`, and otherwise the BOTTOM-most layer that has not
+  landed decides (`draft`/`open`), the SAME layer the detail row names, so the
+  dot and the line can never disagree — because one REST read has no checks and
+  no review decision, so `ready`/`approved` cannot exist here. A layer whose
+  `state`, `draft` or `merged_at` cannot be read (a token GitHub does not use, a
+  missing boolean, a merge time that is neither `null` nor an RFC 3339
+  timestamp — any other non-blank string is not a merge time, an open layer
+  carrying one) makes the whole stack `unknown` instead of claiming a merge or a
+  close nobody saw. A
+  layer closed without being merged is the one blocker this document can show,
+  with its own word `层已关闭`. `GET /refs/status` carries a stack's `layers`
+  (`[{number, state, draft, title, head_ref}]`, bottom → top — both extra
+  fields come from the SAME document, so they cost no read; the chip does not
+  render them) everywhere the stack is read
+  (fresh, cached, `cache_only=1`); the sidebar's `refs[]` list does not, and the
+  sidebar keeps treating a stack like any other non-PR/issue link. A stack is
+  NOT watched: no tick, no GraphQL, no per-layer PR read — so its add warms the
+  chip cache and reserves no watch baseline, and a stack URL that was stored as
+  a plain `link` before stacks existed is re-kinded to `stack` by the existing
+  connect-time URL normalization (the only re-kind there is).
+
 ### Changed
 
 - **The link dot is an 8px pie, not a dot with an orange ring** — `state` is

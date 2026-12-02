@@ -393,16 +393,24 @@ async fn stored_refs(conn: &turso::Connection) -> Result<Vec<StoredRef>, String>
 /// (workspace, session, canonical url). Two rows that collapse into one keep
 /// the EARLIEST `created_at_us` — and that row's kind — so a chip keeps the
 /// position the human first saw it in.
+///
+/// A row whose kind the URL contradicts is repaired on the way
+/// ([`crate::session_store::upgraded_ref_kind`]): a stack stored as a plain
+/// `link` before stacks existed becomes a `stack`, which is the ONLY
+/// transition — every other row keeps the kind it holds.
 fn canonical_refs(stored: &[StoredRef]) -> Vec<StoredRef> {
     let mut merged: std::collections::BTreeMap<(String, String, String), (String, i64)> =
         std::collections::BTreeMap::new();
     for (workspace, session, url, kind, created) in stored {
         let url = crate::session_store::canonical_ref_url(url).unwrap_or_else(|_| url.clone());
+        let kind = crate::session_store::upgraded_ref_kind(kind, &url)
+            .map(str::to_owned)
+            .unwrap_or_else(|| kind.clone());
         let slot = merged
             .entry((workspace.clone(), session.clone(), url))
             .or_insert_with(|| (kind.clone(), *created));
         if *created < slot.1 {
-            *slot = (kind.clone(), *created);
+            *slot = (kind, *created);
         }
     }
     merged
