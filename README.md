@@ -283,7 +283,11 @@ optional and defaults to the parent root: with that default and an identical
 tool set the child's request reuses the parent's provider-side prompt cache; an
 explicit different `workspace` only moves the child's file/bash tools and MCP
 connections there, so the prefix and cache hit are no longer guaranteed. A fork
-still cannot delegate further or ask the user questions. Constraints: `fork` is
+still cannot delegate further or ask the user questions. Its `bash` keeps the
+delegated-subagent `.git` guard even though the parent's own shell may write Git
+metadata, and it keeps it for the session's whole life: resuming a finished fork
+— including one that compacted its own history — re-installs the same guard
+instead of falling back to the resumed `role`'s `protect_git`. Constraints: `fork` is
 mutually exclusive with `role` and `resume`, and the parent must have a
 completed turn (a mid-turn compaction is rejected). This is the only case where
 a subagent gets MCP tools.

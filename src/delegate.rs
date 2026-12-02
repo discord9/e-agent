@@ -558,10 +558,16 @@ fn protect_git_for(fork_session: bool, role_protect_git: bool) -> bool {
     fork_session || role_protect_git
 }
 
-/// Whether the loaded rows mark this session as a fork: an inherited prefix or
-/// its zero-copy marker — exactly what `spawn_fork` writes for a
-/// `delegate { fork: true }` child (a `/btw` fork writes the marker too).
-/// This is what makes the guard follow the session instead of the spawn path.
+/// Whether the LOADED rows already mark this session as a fork: an inherited
+/// prefix (what a `spawn_fork` / `/btw` seed carries into
+/// [`Delegate::start_runner`]) or a `ForkedFrom` marker that survived into the
+/// loaded head — the copy-based fork layout older builds wrote keeps its marker
+/// inside the stored rows, deeper than the cheap origin probe reaches.
+///
+/// This is only the head half of the answer: a fork that compacted on its own
+/// has no marker in its head at all, so [`Delegate::start_runner`] also asks
+/// [`crate::session_store::SessionStore::is_fork_session`], which reads the
+/// stored origin and cannot be hidden by a compaction.
 fn loaded_is_fork(loaded: &crate::session_store::LoadedLocated) -> bool {
     loaded.inherited > 0
         || loaded
@@ -873,15 +879,33 @@ impl Delegate {
     ) -> Result<(SessionHandle, crate::runner::SessionTask), String> {
         let model_name = model.display_name().to_owned();
         let resumed = resume.is_some();
+        let store = SessionStore::connect(&persist.backend, &persist.root, &persist.session_id)
+            .await
+            .map_err(|e| format!("subagent failed: {e:#}"))?;
         // The `.git` guard belongs to the SESSION, not to the path that
         // started it: a role's frontmatter may opt an ordinary delegate out,
         // but a fork never loses the guard — a resumed fork installs the same
         // one `spawn_fork` installed, so finishing and resuming is never a way
         // to widen a fork's shell into `.git`.
-        let protect_git = protect_git_for(
-            resume.as_ref().is_some_and(loaded_is_fork),
-            task.protect_git,
-        );
+        //
+        // Fork identity therefore comes from the session's stored ORIGIN, not
+        // only from the rows resume restores: the resumed rows are the model
+        // CONTEXT, which opens at the newest compaction, so a fork that
+        // compacted on its own no longer carries its `ForkedFrom` marker there
+        // (the marker is still in the log, [`SessionStore::is_fork_session`]
+        // reads it in a bounded probe). A fork stays a fork for its whole
+        // life, compaction included.
+        let resumed_is_fork = match resume.as_ref() {
+            Some(loaded) => {
+                loaded_is_fork(loaded)
+                    || store
+                        .is_fork_session(&persist.root, &persist.session_id)
+                        .await
+                        .map_err(|e| format!("subagent failed: {e:#}"))?
+            }
+            None => false,
+        };
+        let protect_git = protect_git_for(resumed_is_fork, task.protect_git);
         let agents_instructions = workspace
             .read_to_string("AGENTS.md")
             .ok()
@@ -957,9 +981,6 @@ impl Delegate {
             agent.set_inherited_prefix(inherited);
             agent.set_older_route(older_route);
         }
-        let store = SessionStore::connect(&persist.backend, &persist.root, &persist.session_id)
-            .await
-            .map_err(|e| format!("subagent failed: {e:#}"))?;
         if resumed_session {
             // Head-only resume: the goal that preceded the newest compaction is
             // not among the loaded rows, so restore its projection explicitly

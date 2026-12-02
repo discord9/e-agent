@@ -4437,6 +4437,30 @@ async fn await_background_status(
     }
 }
 
+/// The session's LAST persisted `bash` tool result: the REAL execution result
+/// (the shell's own exit text, captured by the tool), never the scripted model
+/// reply a test asserts around it.
+fn last_bash_tool_result(root: &std::path::Path, session: &str) -> (String, bool) {
+    Session::load(root, session)
+        .expect("the session transcript loads")
+        .entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            crate::agent::SessionEntry::Message {
+                message:
+                    Message::Tool {
+                        name,
+                        content,
+                        is_error,
+                        ..
+                    },
+            } if name == "bash" => Some((content, is_error)),
+            _ => None,
+        })
+        .next_back()
+        .expect("the session persisted a bash tool result")
+}
+
 /// A parent endpoint whose runner is alive (so the non-owning handle upgrades)
 /// and idles on `WaitForInput`; the returned task is aborted when dropped.
 fn parent_endpoint(
@@ -5392,16 +5416,13 @@ async fn resume_of_a_finished_fork_refuses_a_write_to_git() {
     let (status, output) = await_background_status(&mut completions).await;
     assert_eq!(status.as_deref(), Some("completed"), "{output}");
 
-    // The write was attempted (the resumed transcript carries the call) and
-    // refused (the host metadata kept its bytes).
-    let transcript = std::fs::read_to_string(
-        root.join(".e-agent/sessions")
-            .join(format!("{}.jsonl", fork_id.trim())),
-    )
-    .unwrap();
+    // The write was attempted AND really refused: the persisted tool result is
+    // the shell's own failure (not the scripted model text above), and the host
+    // metadata kept its bytes.
+    let (content, is_error) = last_bash_tool_result(&root, fork_id.trim());
     assert!(
-        transcript.contains("corrupted"),
-        "the resumed fork must actually attempt the write: {transcript}"
+        is_error && content.contains("Read-only file system"),
+        "a resumed fork must really be refused the .git write: {content}"
     );
     assert_eq!(
         std::fs::read_to_string(root.join(".git/HEAD")).unwrap(),
@@ -5410,9 +5431,241 @@ async fn resume_of_a_finished_fork_refuses_a_write_to_git() {
     );
 }
 
+/// The fork's `.git` guard as REAL execution in ONE writable sandbox: the
+/// parent's own bash (main-session policy, `protect_git = false`) writes inside
+/// `.git`, and the fork spawned from that session is refused by its own shell.
+/// The assertion reads the persisted tool result — the shell's real failure —
+/// plus the host bytes, so a description that merely *claims* the guard cannot
+/// pass it.
+#[cfg(unix)]
+#[tokio::test]
+async fn fork_bash_really_refuses_git_writes_that_the_parent_sandbox_allows() {
+    if !crate::tools::bwrap_available() {
+        eprintln!("bwrap unavailable; skipping sandbox test");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    seed_fork_parent(&root, "parent");
+    // The workspace (including `.git`) is writable: only the fork's own
+    // `protect_git` bind can refuse the write below.
+    let sandbox = SandboxPolicy::fixed(Some(crate::config::Sandbox {
+        enabled: true,
+        network: true,
+        workspace_writable: true,
+        gpu: false,
+        writable_paths: Vec::new(),
+        readable_paths: Vec::new(),
+        readable_mounts: Vec::new(),
+        writable_mounts: Vec::new(),
+    }));
+
+    // (a) The parent's bash really writes `.git` in this sandbox.
+    let workspace = Workspace::new(&root).unwrap();
+    let (main_tools, _background) = builtins(workspace, sandbox.clone(), false, None);
+    let main_bash = main_tools
+        .iter()
+        .find(|tool| tool.spec().name == "bash")
+        .expect("main exposes bash");
+    let parent_write = main_bash
+        .execute(json!({"command": "printf 'parent wrote this\n' > .git/parent-note"}))
+        .await
+        .expect("the parent's bash must be able to write inside .git");
+    assert!(
+        parent_write.content.contains("exit code: 0"),
+        "the parent's .git write must really succeed: {parent_write:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".git/parent-note")).unwrap(),
+        "parent wrote this\n",
+        "the same sandbox must let the parent write .git"
+    );
+
+    // (b) A fork of that session, in the same writable sandbox and workspace,
+    //     on the subagent policy.
+    let fork_url = scripted_chat(vec![
+        (
+            bash_tool_call_delta(r#"{"command":"echo corrupted > .git/HEAD"}"#),
+            "tool_calls",
+        ),
+        (json!({"content": "the write was refused"}), "stop"),
+    ])
+    .await;
+    let mut fork = forking_delegate(
+        &root,
+        &fork_record(&root, "parent"),
+        chat_model(fork_url, "fork-model"),
+    )
+    .with_sandbox(sandbox);
+    let (sender, mut completions) = tokio::sync::mpsc::unbounded_channel();
+    fork.set_event_sender(sender);
+    fork.set_session_handle("parent", live_parent_endpoint());
+    let fork_id = fork
+        .execute(json!({
+            "task": "forked git work",
+            "fork": true,
+            "workspace": root.display().to_string()
+        }))
+        .await
+        .expect("the fork spawns")
+        .content;
+    let (status, output) = await_background_status(&mut completions).await;
+    assert_eq!(status.as_deref(), Some("completed"), "{output}");
+
+    let (content, is_error) = last_bash_tool_result(&root, fork_id.trim());
+    assert!(
+        is_error && content.contains("Read-only file system"),
+        "the fork's .git write must really be refused: {content}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".git/HEAD")).unwrap(),
+        "ref: refs/heads/main\n",
+        "a new fork must not be able to write .git"
+    );
+}
+
+/// A fork that compacted its OWN history and is then resumed keeps the guard:
+/// resume loads HEAD-ONLY, so the marker the fork was born with is no longer
+/// among the restored rows. Fork identity must therefore come from the
+/// session's stored origin, not from the loaded head — otherwise the resume
+/// falls back to the role's `protect_git` and widens the shell.
+#[cfg(unix)]
+#[tokio::test]
+async fn resumed_fork_after_its_own_compaction_still_refuses_git_writes() {
+    if !crate::tools::bwrap_available() {
+        eprintln!("bwrap unavailable; skipping sandbox test");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    seed_fork_parent(&root, "parent");
+    // Writable workspace: only the fork's guard can refuse the resumed write.
+    let sandbox = SandboxPolicy::fixed(Some(crate::config::Sandbox {
+        enabled: true,
+        network: true,
+        workspace_writable: true,
+        gpu: false,
+        writable_paths: Vec::new(),
+        readable_paths: Vec::new(),
+        readable_mounts: Vec::new(),
+        writable_mounts: Vec::new(),
+    }));
+
+    // 1. A real fork, so the session carries what production writes (the
+    //    zero-copy marker plus its inherited prefix).
+    let (fork_url, _captured) = capturing_model().await;
+    let mut fork = forking_delegate(
+        &root,
+        &fork_record(&root, "parent"),
+        chat_model(fork_url, "fork-model"),
+    )
+    .with_sandbox(sandbox.clone());
+    let (sender, mut completions) = tokio::sync::mpsc::unbounded_channel();
+    fork.set_event_sender(sender);
+    fork.set_session_handle("parent", live_parent_endpoint());
+    let fork_id = fork
+        .execute(json!({
+            "task": "forked work",
+            "fork": true,
+            "workspace": root.display().to_string()
+        }))
+        .await
+        .expect("the fork spawns")
+        .content;
+    let (status, output) = await_background_status(&mut completions).await;
+    assert_eq!(status.as_deref(), Some("completed"), "{output}");
+
+    // 2. The fork compacts its own history: the runner's durable shape is one
+    //    append-only `Compaction` row. Its head now opens there, which is
+    //    exactly what hides the birth marker from a head-only resume.
+    Session::append(
+        &root,
+        fork_id.trim(),
+        &[crate::agent::SessionEntry::Compaction {
+            summary: "the fork summarized its own history".into(),
+            retained: Vec::new(),
+            current_prompt_at: None,
+            no_current_prompt: true,
+        }],
+    )
+    .unwrap();
+    let head = SessionStore::Jsonl
+        .load_fork_head_located(&root, fork_id.trim())
+        .await
+        .unwrap();
+    assert!(
+        head.inherited == 0
+            && !head
+                .entries
+                .iter()
+                .any(|entry| matches!(entry, crate::agent::SessionEntry::ForkedFrom { .. })),
+        "a compacted fork's resumed rows must no longer carry the marker: {:?}",
+        head.entries
+    );
+    assert!(
+        SessionStore::Jsonl
+            .is_fork_session(&root, fork_id.trim())
+            .await
+            .unwrap(),
+        "the session's stored origin still marks it a fork"
+    );
+
+    // 3. Resume under a role that opts out of `protect_git`: the compacted
+    //    fork must keep the guard and really be refused.
+    let roles = root.join("agents");
+    std::fs::create_dir_all(&roles).unwrap();
+    std::fs::write(
+        roles.join("git-lenient.md"),
+        "---\nprotect_git = false\n---\nYou may rewrite Git metadata.\n",
+    )
+    .unwrap();
+    let resume_url = scripted_chat(vec![
+        (
+            bash_tool_call_delta(r#"{"command":"echo corrupted > .git/HEAD"}"#),
+            "tool_calls",
+        ),
+        (json!({"content": "the write was refused"}), "stop"),
+    ])
+    .await;
+    let mut resumed = delegate_with_url(&root, resume_url)
+        .persist_sessions(root.clone())
+        .with_roles_root(root.clone())
+        .with_sandbox(sandbox);
+    let (sender, mut completions) = tokio::sync::mpsc::unbounded_channel();
+    resumed.set_event_sender(sender);
+    resumed
+        .execute(json!({
+            "task": "rewrite the Git metadata",
+            "role": "git-lenient",
+            "resume": fork_id.trim(),
+            "workspace": root.display().to_string()
+        }))
+        .await
+        .expect("the compacted fork resumes");
+    let (status, output) = await_background_status(&mut completions).await;
+    assert_eq!(status.as_deref(), Some("completed"), "{output}");
+
+    let (content, is_error) = last_bash_tool_result(&root, fork_id.trim());
+    assert!(
+        is_error && content.contains("Read-only file system"),
+        "a compacted, resumed fork must really be refused the .git write: {content}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".git/HEAD")).unwrap(),
+        "ref: refs/heads/main\n",
+        "compacting its history must never widen a fork's shell into .git"
+    );
+}
+
 /// The guard decision itself, without a shell: fork-ness wins over a role's
 /// `protect_git = false`, and a resumed fork is recognised from the rows the
-/// fork spawn writes (inherited prefix or zero-copy marker).
+/// fork spawn writes (inherited prefix or zero-copy marker) — the head half of
+/// the answer, complemented by the store's compaction-independent origin probe
+/// (`SessionStore::is_fork_session`).
 #[test]
 fn fork_session_keeps_the_git_guard_over_an_opting_out_role() {
     assert!(
@@ -5464,6 +5717,69 @@ fn fork_session_keeps_the_git_guard_over_an_opting_out_role() {
         loaded_is_fork(&inherited),
         "an inherited prefix marks a fork too"
     );
+}
+
+/// The judgement SOURCE, without a shell: after a fork's own compaction the
+/// loaded rows no longer prove fork-ness (`loaded_is_fork` is false, which is
+/// how a resume used to fall back to the role's `protect_git`), while the
+/// session's stored origin still does.
+#[tokio::test]
+async fn compacted_fork_loses_the_marker_in_its_head_but_not_its_origin() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    seed_fork_parent(&root, "parent");
+    // The zero-copy fork layout `spawn_fork` writes: only the marker, pinned to
+    // the parent row its prefix ends at.
+    let fork = crate::agent::SessionEntry::ForkedFrom {
+        source: "parent".into(),
+        at: None,
+        event_time: None,
+        seq: Some(1),
+    };
+    Session::append(&root, "forked", &[fork]).unwrap();
+    let store = SessionStore::Jsonl;
+    let loaded = store.load_fork_head_located(&root, "forked").await.unwrap();
+    assert!(
+        loaded_is_fork(&loaded),
+        "a fork without its own compaction is recognised from its rows"
+    );
+    assert!(store.is_fork_session(&root, "forked").await.unwrap());
+
+    Session::append(
+        &root,
+        "forked",
+        &[crate::agent::SessionEntry::Compaction {
+            summary: "summarized".into(),
+            retained: Vec::new(),
+            current_prompt_at: None,
+            no_current_prompt: true,
+        }],
+    )
+    .unwrap();
+    let loaded = store.load_fork_head_located(&root, "forked").await.unwrap();
+    assert!(
+        !loaded_is_fork(&loaded),
+        "a head-only load after the fork's own compaction cannot see the marker: {:?}",
+        loaded.entries
+    );
+    assert!(
+        store.is_fork_session(&root, "forked").await.unwrap(),
+        "the stored origin is unaffected by the fork's own compaction"
+    );
+
+    // And an ordinary session stays ordinary through the same probe.
+    Session::append(
+        &root,
+        "plain",
+        &[crate::agent::SessionEntry::Message {
+            message: Message::User {
+                content: "hi".into(),
+                images: vec![],
+            },
+        }],
+    )
+    .unwrap();
+    assert!(!store.is_fork_session(&root, "plain").await.unwrap());
 }
 
 #[tokio::test]

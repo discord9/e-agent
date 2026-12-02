@@ -349,6 +349,22 @@ does not yet follow semantic versioning strictly.
   sat for 3 hours. Now EOF arrives immediately, so such a command exits
   (`cat` → exit 0) instead of hanging; `cargo test`-style children read EOF and
   are unaffected. (`src/tools/bash.rs`.)
+
+- **A fork's `.git` guard survives its own compaction** — resuming a finished
+  fork re-installed the guard only when the fork's `ForkedFrom` marker was still
+  among the rows resume restores. Resume loads HEAD-ONLY (the model context,
+  which opens at the newest compaction), so a fork that had compacted on its own
+  had no marker there: it was judged an ordinary session and fell back to the
+  resumed `role`'s `protect_git`, so a `protect_git = false` role handed a
+  resumed fork a shell that could rewrite `.git`. Fork identity now comes from
+  the session's stored origin (a bounded probe of its own leading marker,
+  `SessionStore::is_fork_session`) instead of the loaded head, so the guard no
+  longer depends on where compaction happens to start.
+- **The fork `.git` tests assert real execution, not description text** — in one
+  writable sandbox the tests now check the parent's own `bash` really writes
+  inside `.git`, a new fork's write is really refused (persisted tool result plus
+  the host bytes), and a fork that compacted its own history is still refused
+  after a resume under an opting-out role.
 - **`history` selector semantics** — a `scope: "session"` call without IDs
   now defaults to the runner-bound session instead of erroring. An omitted
   scope means session, including when IDs are supplied. In session scope,

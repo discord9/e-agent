@@ -3353,6 +3353,24 @@ impl SessionStore {
         Ok(page)
     }
 
+    /// Whether this session was BORN as a fork, read from the session's own
+    /// stored ORIGIN (its leading zero-copy `ForkedFrom` marker) instead of a
+    /// loaded head.
+    ///
+    /// [`Self::load_fork_head_located`] answers with the MODEL CONTEXT, which
+    /// opens at the newest compaction: a fork that compacted on its own keeps
+    /// its marker in the log but not in the returned rows. Anything that
+    /// derives a SESSION-level policy from "this is a fork" (the subagent
+    /// `.git` guard) must ask here, where the answer is bounded and
+    /// compaction-independent.
+    ///
+    /// `false` for the copy-based fork layout older builds wrote (its prefix
+    /// really is stored, so the marker is not the leading row): those
+    /// sessions are only recognised from a head that still carries the marker.
+    pub async fn is_fork_session(&self, root: &Path, name: &str) -> Result<bool> {
+        Ok(self.leading_fork_marker(root, name).await?.is_some())
+    }
+
     /// The session's own leading zero-copy marker, if it has one. Bounded: only
     /// the FIRST few logical rows are read.
     async fn leading_fork_marker(&self, root: &Path, name: &str) -> Result<Option<SessionEntry>> {
