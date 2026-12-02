@@ -285,8 +285,9 @@ async fn has_fork_marker_finds_a_live_marker_behind_a_superseded_one() {
         .unwrap()
     };
     // seq 3: a marker that survives on its own. seq 7: a marker that a newer
-    // ordinary row supersedes. seq 3 is the LOWER key, so a probe that stops at
-    // the first candidate would answer "not a fork".
+    // ordinary row supersedes. With the live marker on the LOWER key this half
+    // happens to pass even under a first-candidate-only probe; the mirror
+    // order below is the one that pins the walk.
     {
         let conn = session.conn.lock().await;
         conn.execute(

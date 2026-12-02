@@ -3372,10 +3372,12 @@ impl SessionStore {
     ///
     /// Cost: one pass over the session's stored rows, never a transcript load.
     /// JSONL streams its raw lines and looks only for the marker's JSON tag
-    /// ([`Session::stores_fork_marker`]); SQLite and GreptimeDB answer with one
-    /// `entry_kind = 'forked_from' LIMIT 1` query. It runs once per RESUME (a
-    /// fresh spawn knows its own origin), which is why the raw scan is
-    /// acceptable where a full parse is not.
+    /// ([`Session::stores_fork_marker`]); SQLite and GreptimeDB list every
+    /// distinct marker `seq` (a handful at most) and fold each by the
+    /// loader's own winner rule, so a superseded version never answers for
+    /// its seq. It runs once per RESUME (a fresh spawn knows its own
+    /// origin), which is why the raw scan is acceptable where a full parse
+    /// is not.
     pub async fn is_fork_session(&self, root: &Path, name: &str) -> Result<bool> {
         match self {
             SessionStore::Jsonl => Session::stores_fork_marker(root, name),
