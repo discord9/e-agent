@@ -8,6 +8,19 @@ does not yet follow semantic versioning strictly.
 
 ### Changed
 
+- **A resumed subagent keeps its role** — `delegate(resume: "<id>")` without a
+  `role` argument now inherits the role the spawning delegate recorded for that
+  session instead of dropping to the default subagent model. The inherited role
+  behaves exactly like an explicitly passed one: its template (prompt,
+  `read_only`, `protect_git`, compaction reminder) and its `[roles] <role>`
+  model are resolved from the CURRENT configuration at spawn time, so editing
+  `[roles] fixer` and then resuming an old fixer runs on the new model. The
+  session's recorded `SessionMeta.model` is history and is never used. An
+  explicit `role` still wins; a session that recorded no role keeps using the
+  default subagent model; a recorded role whose template is gone fails the
+  resume ("the recorded role `x` no longer exists; pass `role:` explicitly")
+  rather than silently falling back. The task panel shows the role actually
+  used.
 - **The link dot is an 8px pie, not a dot with an orange ring** — `state` is
   now the whole pie (green / blue / grey / purple / dark red), and `blocked` is
   a solid orange `#d97706` block filling the **right half** (`conic-gradient`

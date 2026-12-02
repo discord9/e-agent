@@ -1336,6 +1336,351 @@ async fn role_model_snapshot_used_without_live_source() {
     unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
 }
 
+/// Like [`capturing_model`], but answers `requests` sequential model calls and
+/// keeps every request BODY: a resume test compares what two spawns of the
+/// same tool actually sent.
+async fn capturing_model_requests(requests: usize) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let bodies: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_clone = bodies.clone();
+    tokio::spawn(async move {
+        for _ in 0..requests {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let header_end = loop {
+                let mut chunk = [0; 1024];
+                let count = stream.read(&mut chunk).await.unwrap();
+                request.extend_from_slice(&chunk[..count]);
+                if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break end + 4;
+                }
+            };
+            let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            let received_body = request.len() - header_end;
+            let mut rest = vec![0; content_length - received_body];
+            stream.read_exact(&mut rest).await.unwrap();
+            request.extend_from_slice(&rest);
+            bodies_clone.lock().unwrap().push(request);
+
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    (format!("http://{address}"), bodies)
+}
+
+/// Seed a resumable subagent session the way a finished delegate leaves it: a
+/// one-entry transcript plus the metadata row its PARENT wrote (`role` is the
+/// `SessionMeta.role` a resume inherits). The row's model is deliberately a
+/// stale name no resume may ever send.
+async fn seed_subagent_session(root: &std::path::Path, id: &str, role: Option<&str>) {
+    Session::append(
+        root,
+        id,
+        &[crate::agent::SessionEntry::from(
+            crate::agent::Message::User {
+                content: "earlier task".into(),
+                images: vec![],
+            },
+        )],
+    )
+    .unwrap();
+    SessionStore::Jsonl
+        .create_meta(
+            root,
+            id,
+            Some("recorded-model"),
+            role,
+            None,
+            None,
+            Some("recorded title"),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+// Test-only env isolation: the std Mutex guard is held across .execute()
+// awaits to serialize XDG_CONFIG_HOME mutation with roles.rs tests.
+#[allow(clippy::await_holding_lock)]
+async fn resume_inherits_the_recorded_role_and_rereads_its_model_live() {
+    let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let xdg = temp.path().join("xdg-empty");
+    std::fs::create_dir_all(&xdg).unwrap();
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
+
+    let directory = temp.path().join("agents");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("fixer.md"), "You fix things.").unwrap();
+    let root = temp.path().join("sessions");
+    seed_subagent_session(&root, "sub-recorded-role", Some("fixer")).await;
+
+    let (url, bodies) = capturing_model_requests(2).await;
+    // `[roles] fixer` as the reloadable config currently routes it; the test
+    // swaps it between the two resumes, exactly like a `[roles] fixer = …`
+    // edit reaching the live source.
+    let routed = Arc::new(Mutex::new(chat_model(url.clone(), "fixer-a")));
+    let live = routed.clone();
+    let subagent_default = chat_model(url.clone(), "subagent-default");
+    let mut tool = delegate_with_url(temp.path(), "http://localhost".into())
+        .persist_sessions(root)
+        .with_roles_root(temp.path().to_path_buf())
+        .with_role_model_source(Arc::new(move |role: &str| {
+            (role == "fixer").then(|| (live.lock().unwrap().clone(), None))
+        }))
+        // A DIFFERENT default subagent model: inheriting the recorded role
+        // must never land on the no-role fallback.
+        .with_subagent_model(chat_model(url.clone(), "subagent-snapshot"))
+        .with_subagent_model_source(Arc::new(move || Some((subagent_default.clone(), None))));
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    tool.set_event_sender(sender);
+    // Resume with NO `role:` argument: the recorded `fixer` role decides the
+    // model, the prompt, and what the task panel shows.
+    let resume = || {
+        json!({
+            "task": "follow-up",
+            "resume": "sub-recorded-role",
+            "workspace": temp.path().to_str().unwrap()
+        })
+    };
+
+    // 1. The live `[roles] fixer` routing decides the first spawn. The entry
+    //    is read in a scope: holding its `Arc` holds the resume permit, and
+    //    the second resume of the same session must be admitted.
+    tool.execute(resume()).await.unwrap();
+    {
+        let entry = tool
+            .sessions
+            .list()
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .find(|entry| entry.session_id == "sub-recorded-role")
+            .expect("the resumed subagent is registered while it runs");
+        assert_eq!(
+            entry.role.as_deref(),
+            Some("fixer"),
+            "the task panel shows the role actually used"
+        );
+        assert_eq!(entry.model, "fixer-a", "resolved from `[roles] fixer`");
+    }
+    await_completion(&mut receiver).await;
+
+    // 2. `[roles] fixer` now routes elsewhere: the SAME resume follows the
+    //    current config, never a cached or recorded model.
+    *routed.lock().unwrap() = chat_model(url.clone(), "fixer-b");
+    tool.execute(resume()).await.unwrap();
+    await_completion(&mut receiver).await;
+
+    let bodies = bodies.lock().unwrap();
+    let first = String::from_utf8(bodies[0].clone()).unwrap();
+    let second = String::from_utf8(bodies[1].clone()).unwrap();
+    assert!(first.contains("\"model\":\"fixer-a\""), "{first}");
+    assert!(second.contains("\"model\":\"fixer-b\""), "{second}");
+    // The inherited role brings its PROMPT, not just its model.
+    assert!(first.contains("You fix things."), "{first}");
+    for request in [&first, &second] {
+        assert!(
+            !request.contains("recorded-model"),
+            "SessionMeta.model is history, never a wire model: {request}"
+        );
+        assert!(
+            !request.contains("subagent-default") && !request.contains("subagent-snapshot"),
+            "a recorded role must not fall back to the default subagent model: {request}"
+        );
+    }
+
+    unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+}
+
+#[tokio::test]
+// Test-only env isolation: the std Mutex guard is held across .execute()
+// awaits to serialize XDG_CONFIG_HOME mutation with roles.rs tests.
+#[allow(clippy::await_holding_lock)]
+async fn explicit_role_overrides_the_recorded_one_on_resume() {
+    let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let xdg = temp.path().join("xdg-empty");
+    std::fs::create_dir_all(&xdg).unwrap();
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
+
+    let directory = temp.path().join("agents");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("fixer.md"), "You fix things.").unwrap();
+    std::fs::write(directory.join("reviewer.md"), "You review things.").unwrap();
+    let root = temp.path().join("sessions");
+    seed_subagent_session(&root, "sub-explicit-role", Some("fixer")).await;
+
+    let (url, captured) = capturing_model().await;
+    let routed_url = url.clone();
+    let mut tool = delegate_with_url(temp.path(), "http://localhost".into())
+        .persist_sessions(root)
+        .with_roles_root(temp.path().to_path_buf())
+        .with_role_model_source(Arc::new(move |role: &str| match role {
+            "fixer" => Some((chat_model(routed_url.clone(), "fixer-model"), None)),
+            "reviewer" => Some((chat_model(routed_url.clone(), "reviewer-model"), None)),
+            _ => None,
+        }));
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    tool.set_event_sender(sender);
+    // The caller's `role:` wins over the recorded `fixer`.
+    tool.execute(json!({
+        "task": "review it",
+        "role": "reviewer",
+        "resume": "sub-explicit-role",
+        "workspace": temp.path().to_str().unwrap()
+    }))
+    .await
+    .unwrap();
+    await_completion(&mut receiver).await;
+
+    let request = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+    assert!(
+        request.contains("\"model\":\"reviewer-model\""),
+        "{request}"
+    );
+    assert!(request.contains("You review things."), "{request}");
+    assert!(!request.contains("fixer-model"), "{request}");
+    assert!(!request.contains("You fix things."), "{request}");
+
+    unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+}
+
+#[tokio::test]
+// Test-only env isolation: the std Mutex guard is held across .execute()
+// awaits to serialize XDG_CONFIG_HOME mutation with roles.rs tests.
+#[allow(clippy::await_holding_lock)]
+async fn resume_fails_closed_when_the_recorded_role_no_longer_exists() {
+    let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let xdg = temp.path().join("xdg-empty");
+    std::fs::create_dir_all(&xdg).unwrap();
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
+
+    // The role template the session recorded is GONE (only `reviewer` is
+    // left); a second session recorded a non-delegable `main`.
+    let directory = temp.path().join("agents");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("reviewer.md"), "You review things.").unwrap();
+    let root = temp.path().join("sessions");
+    seed_subagent_session(&root, "sub-deleted-role", Some("fixer")).await;
+    seed_subagent_session(&root, "sub-main-role", Some(crate::roles::MAIN_ROLE)).await;
+
+    let mut tool = delegate(temp.path())
+        .persist_sessions(root)
+        .with_roles_root(temp.path().to_path_buf());
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+    tool.set_event_sender(sender);
+    let workspace = temp.path().to_str().unwrap().to_owned();
+
+    // Deleted role: fail closed with an actionable message — never spawn on
+    // the default subagent model instead.
+    let error = tool
+        .execute(json!({
+            "task": "follow-up",
+            "resume": "sub-deleted-role",
+            "workspace": workspace.clone()
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("the recorded role `fixer` no longer exists"),
+        "{error}"
+    );
+    assert!(error.contains("pass `role:` explicitly"), "{error}");
+
+    // A recorded `main` is rejected exactly like an explicit one.
+    assert_eq!(
+        tool.execute(json!({
+            "task": "follow-up",
+            "resume": "sub-main-role",
+            "workspace": workspace.clone()
+        }))
+        .await
+        .unwrap_err(),
+        "role `main` is not delegable"
+    );
+
+    // No roles root at all: the recorded role cannot be resolved either, so
+    // the same fail-closed error applies instead of a silent fallback.
+    let mut unrooted = delegate(temp.path()).persist_sessions(temp.path().join("sessions"));
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+    unrooted.set_event_sender(sender);
+    let error = unrooted
+        .execute(json!({
+            "task": "follow-up",
+            "resume": "sub-deleted-role",
+            "workspace": workspace
+        }))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("the recorded role `fixer` no longer exists"),
+        "{error}"
+    );
+
+    unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+}
+
+#[tokio::test]
+// Test-only env isolation: the std Mutex guard is held across .execute()
+// awaits to serialize XDG_CONFIG_HOME mutation with roles.rs tests.
+#[allow(clippy::await_holding_lock)]
+async fn resume_of_a_session_with_no_recorded_role_uses_the_default_model() {
+    let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let xdg = temp.path().join("xdg-empty");
+    std::fs::create_dir_all(&xdg).unwrap();
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
+
+    let directory = temp.path().join("agents");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("fixer.md"), "You fix things.").unwrap();
+    let root = temp.path().join("sessions");
+    // A metadata row that exists but records NO role.
+    seed_subagent_session(&root, "sub-no-role", None).await;
+
+    let (url, captured) = capturing_model().await;
+    let live_model = chat_model(url.clone(), "subagent-default");
+    let live = live_model.clone();
+    let mut tool = delegate_with_url(temp.path(), "http://localhost".into())
+        .persist_sessions(root)
+        .with_roles_root(temp.path().to_path_buf())
+        .with_subagent_model(chat_model(url.clone(), "subagent-snapshot"))
+        .with_subagent_model_source(Arc::new(move || Some((live.clone(), None))));
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    tool.set_event_sender(sender);
+    tool.execute(json!({
+        "task": "follow-up",
+        "resume": "sub-no-role",
+        "workspace": temp.path().to_str().unwrap()
+    }))
+    .await
+    .unwrap();
+    await_completion(&mut receiver).await;
+    let request = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+    assert!(
+        request.contains("\"model\":\"subagent-default\""),
+        "{request}"
+    );
+    assert!(!request.contains("You fix things."), "{request}");
+
+    unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+}
+
 #[tokio::test]
 // Test-only env isolation: the std Mutex guard is held across .execute()
 // awaits to serialize XDG_CONFIG_HOME mutation with roles.rs tests.

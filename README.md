@@ -267,6 +267,18 @@ task number and subagent session ID, and its completion includes that same
 session ID when delivered as a background task completion (waking an idle
 agent). Legacy calls passing a `background` parameter are rejected.
 
+Resuming continues a previous subagent session in place: `resume: "<session
+id>"` loads its transcript as the starting context and appends new turns to the
+same session. A resume without a `role` argument inherits the role its spawn
+recorded, so a `[roles] <role>` edit (or a role template edit) applies to the
+resumed child: its model is always read from the current configuration, never
+from the model the session recorded, and the task panel shows the role the
+resume actually uses. An explicit `role` still wins over the recorded one. A
+recorded role whose template no longer exists fails the resume with "the
+recorded role `x` no longer exists; pass `role:` explicitly" instead of
+silently falling back to the default subagent model; a session that recorded no
+role keeps using that default.
+
 A live parent and one of its currently registered child sessions may use
 `send_message` for direct progress messages: the parent targets the child's
 exact session ID and a child targets only `parent`. The receipt means queued,
@@ -275,11 +287,11 @@ durable or recoverable after restart; only a successfully committed Notice
 survives replay, and replay never wakes a model turn. Messages cannot target
 siblings, other main sessions, or finished sessions — a finished child is no
 longer live; continue it with the `delegate` tool (`resume` its session id
-with a fresh `task`, plus the original `role`/`workspace` if the task used
-them). The `send_message` error message says the same when a target is not a
-live child. Hard abort/restart, or a
-persistence/consumption failure, can discard an accepted queued body; there is
-no retry.
+with a fresh `task`: the role comes from the session's recorded metadata and
+`workspace` defaults to the current workspace). The `send_message` error
+message says the same when a target is not a live child. Hard abort/restart,
+or a persistence/consumption failure, can discard an accepted queued body;
+there is no retry.
 
 A running background subagent can be watched live in the TUI: open the tasks
 panel with F2, select it with Up/Down, and press Enter to attach. The

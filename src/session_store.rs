@@ -4051,6 +4051,33 @@ impl SessionStore {
         }
     }
 
+    /// One session's newest metadata snapshot: the `sessions` row for
+    /// Greptime/SQLite, the `.meta.jsonl` tail line for JSONL. This is the
+    /// per-session read — it never scans or projects other sessions the way
+    /// [`Self::list_meta`] does. `None` when the session has no metadata row
+    /// (transcripts created before the audit table, or seeded directly by a
+    /// test).
+    pub async fn meta_snapshot(&self, root: &Path, session: &str) -> Result<Option<SessionMeta>> {
+        match self {
+            SessionStore::Jsonl => jsonl_read_meta_snapshot(root, session),
+            #[cfg(feature = "greptime")]
+            SessionStore::Greptime {
+                session: greptime_session,
+                ..
+            } => greptime_session.load_meta_row(session).await,
+            #[cfg(feature = "sqlite")]
+            SessionStore::Sqlite {
+                session: sqlite_session,
+                ..
+            } => sqlite_session
+                .lock()
+                .await
+                .load_meta_row(session)
+                .await
+                .map_err(anyhow::Error::msg),
+        }
+    }
+
     /// Record (or clear) the ACP session id on the session's metadata row:
     /// appends one full snapshot row, exactly like [`Self::set_title`]. Never
     /// self-creates (R3): a session with no metadata row is a no-op `Ok`.

@@ -378,6 +378,36 @@ fn task_label(label: Option<&str>, role: Option<&str>, task: &str) -> String {
         .unwrap_or_else(|| preview(&single_line(task), 40))
 }
 
+/// The rejection for a caller-named `role:` that no role layer provides: no
+/// roles root is a configuration error, otherwise the name is unknown and the
+/// available roles are listed.
+fn unknown_role_error(roles_root: Option<&std::path::Path>, role: &str) -> String {
+    let Some(root) = roles_root else {
+        return "roles are not configured (no workspace roles root)".to_owned();
+    };
+    let available = crate::roles::available_roles(root);
+    format!(
+        "unknown role `{role}` (available: {})",
+        if available.is_empty() {
+            "none".into()
+        } else {
+            available.join(", ")
+        }
+    )
+}
+
+/// Everything a spawn's role decides: the model it runs on, the prompt
+/// template that shapes its system instructions, and the policy flags that
+/// gate its tools.
+struct RolePlan {
+    model: ConfiguredModel,
+    context_window: Option<u64>,
+    role_prompt: Option<String>,
+    compaction_reminder: Option<String>,
+    read_only: bool,
+    protect_git: bool,
+}
+
 /// A delegated task plus the role template (if any) that shapes the
 /// subagent's system prompt.
 struct DelegatedTask {
@@ -478,6 +508,72 @@ impl Delegate {
             Some(source) => source()
                 .unwrap_or_else(|| (self.subagent_model.clone(), self.subagent_context_window)),
             None => (self.subagent_model.clone(), self.subagent_context_window),
+        }
+    }
+
+    /// Resolve one role: its model (`[roles] <role>` > subagent > main), its
+    /// prompt template, and its read_only/protect_git declarations from the
+    /// winning role layer. An unknown role is rejected unless no roles are
+    /// configured at all; malformed frontmatter is an error (fail closed — the
+    /// role is not spawned). `from_meta` says the role was INHERITED from a
+    /// resumed session rather than named by the caller: such a role whose
+    /// template is gone fails closed too, because spawning on the default
+    /// subagent model instead is the very fallback the inheritance removes.
+    fn role_plan(&self, role: &str, from_meta: bool) -> Result<RolePlan, String> {
+        let template = match self.roles_root.as_deref() {
+            Some(root) => crate::roles::role_template(root, role)
+                .map_err(|error| format!("cannot read role `{role}`: {error}"))?,
+            None => None,
+        };
+        let Some(template) = template else {
+            return Err(if from_meta {
+                format!("the recorded role `{role}` no longer exists; pass `role:` explicitly")
+            } else {
+                unknown_role_error(self.roles_root.as_deref(), role)
+            });
+        };
+        let (model, context_window) = match &self.role_model_source {
+            // Live source (session factory): pick up hot-reloaded `[roles]`
+            // routing; when the role is not routed, fall back to the (equally
+            // live) default subagent model.
+            Some(source) => source(role).unwrap_or_else(|| self.effective_subagent_model()),
+            // Construction-time snapshot (direct Delegate use/tests).
+            None => {
+                let (model, window) = self.effective_subagent_model();
+                (
+                    self.role_models.get(role).cloned().unwrap_or(model),
+                    self.role_context_windows
+                        .get(role)
+                        .copied()
+                        .flatten()
+                        .or(window),
+                )
+            }
+        };
+        let compaction_reminder = crate::roles::core_directive(&template.prompt);
+        Ok(RolePlan {
+            model,
+            context_window,
+            role_prompt: Some(template.prompt),
+            compaction_reminder,
+            read_only: template.read_only,
+            protect_git: template.protect_git,
+        })
+    }
+
+    /// The no-role plan: the live (hot-reloadable) default subagent model,
+    /// falling back to the construction-time snapshot.
+    fn default_role_plan(&self) -> RolePlan {
+        let (model, context_window) = self.effective_subagent_model();
+        RolePlan {
+            model,
+            context_window,
+            role_prompt: None,
+            compaction_reminder: None,
+            read_only: false,
+            // Keep the historical subagent default (protect .git, exactly
+            // like the fixer path).
+            protect_git: true,
         }
     }
 
@@ -1664,86 +1760,27 @@ impl Tool for Delegate {
                 .await
                 .map(ToolOutput::text);
         }
-        let role = arguments
+        // The role the CALLER named. A resume without one inherits the role
+        // its spawning delegate recorded (resolved below, once the transcript
+        // is loaded); an explicit `role:` always wins and is the only one
+        // rejected here, before any I/O.
+        let explicit_role = arguments
             .as_object()
             .and_then(|args| args.get("role"))
             .and_then(Value::as_str)
             .map(str::to_owned);
-        if role.as_deref() == Some(crate::roles::MAIN_ROLE) {
+        if explicit_role.as_deref() == Some(crate::roles::MAIN_ROLE) {
             return Err("role `main` is not delegable".into());
         }
-        // Resolve the role: its model ([roles] <role> > subagent > main), its
-        // prompt template, read_only and protect_git declarations from the
-        // winning role layer. An unknown role is rejected unless no roles are
-        // configured at all; malformed frontmatter is an error (fail closed —
-        // the role is not spawned).
-        let (model, context_window, role_prompt, compaction_reminder, read_only, protect_git) =
-            match role.as_deref() {
-                Some(role) => {
-                    let root = self
-                        .roles_root
-                        .as_deref()
-                        .ok_or("roles are not configured (no workspace roles root)")?;
-                    let template = crate::roles::role_template(root, role)
-                        .map_err(|error| format!("cannot read role `{role}`: {error}"))?
-                        .ok_or_else(|| {
-                            let available = crate::roles::available_roles(root);
-                            format!(
-                                "unknown role `{role}` (available: {})",
-                                if available.is_empty() {
-                                    "none".into()
-                                } else {
-                                    available.join(", ")
-                                }
-                            )
-                        })?;
-                    let (model, cw) = match &self.role_model_source {
-                        // Live source (session factory): pick up hot-reloaded
-                        // `[roles]` routing; when the role is not routed, fall
-                        // back to the (equally live) default subagent model.
-                        Some(source) => source(role).unwrap_or_else(|| {
-                            let (model, window) = self.effective_subagent_model();
-                            (model, window)
-                        }),
-                        // Construction-time snapshot (direct Delegate use/tests).
-                        None => {
-                            let (model, window) = self.effective_subagent_model();
-                            (
-                                self.role_models.get(role).cloned().unwrap_or(model),
-                                self.role_context_windows
-                                    .get(role)
-                                    .copied()
-                                    .flatten()
-                                    .or(window),
-                            )
-                        }
-                    };
-                    let compaction_reminder = crate::roles::core_directive(&template.prompt);
-                    (
-                        model,
-                        cw,
-                        Some(template.prompt),
-                        compaction_reminder,
-                        template.read_only,
-                        template.protect_git,
-                    )
-                }
-                None => {
-                    // No role: the live (hot-reloadable) default subagent
-                    // model, falling back to the construction-time snapshot.
-                    let (model, context_window) = self.effective_subagent_model();
-                    (
-                        model,
-                        context_window,
-                        None,
-                        None,
-                        false,
-                        // Keep the historical subagent default (protect
-                        // .git, exactly like the fixer path).
-                        true,
-                    )
-                }
-            };
+        // Resolve a NAMED role here, ahead of the workspace/resume I/O: the
+        // role's own rejections (no roles root, unknown role, malformed
+        // frontmatter) keep the precedence they had before role inheritance
+        // existed. A resume without `role:` selects its plan after the
+        // transcript load instead.
+        let named_plan = match explicit_role.as_deref() {
+            Some(role) => Some(self.role_plan(role, false)?),
+            None => None,
+        };
         let resume = arguments
             .as_object()
             .and_then(|args| args.get("resume"))
@@ -1760,13 +1797,6 @@ impl Tool for Delegate {
                 "`resume` requires subagent session persistence (disabled in tests)".into(),
             );
         }
-        // Parse optional label; fallback chain: label → role → task preview.
-        let raw_label = arguments
-            .as_object()
-            .and_then(|args| args.get("label"))
-            .and_then(Value::as_str);
-        let label = task_label(raw_label, role.as_deref(), &task);
-
         // Resolve the (required) workspace: the subagent's working directory
         // is an explicit parameter — there is no parent-workspace fallback.
         // Absolute paths are used as-is; relative paths are resolved against
@@ -1841,15 +1871,61 @@ impl Tool for Delegate {
                 if located.entries.is_empty() {
                     return Err(format!("no such subagent session: `{id}`"));
                 }
-                Some((id, located))
+                // The role the spawning delegate RECORDED for this session
+                // (this session's own metadata snapshot — never a list
+                // projection, which would read every sibling). A broken
+                // metadata read fails the resume: guessing a role would spawn
+                // the child on the wrong model.
+                let recorded_role = temp_store
+                    .meta_snapshot(&root, &id)
+                    .await
+                    .map_err(|error| format!("cannot read session `{id}` metadata: {error:#}"))?
+                    .and_then(|meta| meta.role);
+                Some((id, located, recorded_role))
             }
             None => None,
         };
-        let model_name = model.profile_key();
-        let (resume_id, resume) = match resume {
-            Some((id, loaded)) => (Some(id), Some(loaded)),
-            None => (None, None),
+        let (resume_id, resume, recorded_role) = match resume {
+            Some((id, loaded, role)) => (Some(id), Some(loaded), role),
+            None => (None, None, None),
         };
+        // The role actually used: an explicit `role:` always wins, and a
+        // resume without one inherits the role its spawn recorded, so a
+        // `[roles] <role>` edit routes the resumed child exactly like an
+        // explicit `role:` would (template, model, read_only, protect_git,
+        // compaction reminder). Only the role NAME is inherited: the model is
+        // resolved from the CURRENT config, never from the recorded
+        // `SessionMeta.model` — which the plan below therefore never reads.
+        let role = explicit_role.or(recorded_role);
+        let plan = match (named_plan, role.as_deref()) {
+            // A role the caller NAMED was already resolved above, before any
+            // I/O, so its errors keep their precedence.
+            (Some(plan), _) => plan,
+            // The explicit case returned above; a RECORDED `main` is just as
+            // non-delegable.
+            (None, Some(role)) if role == crate::roles::MAIN_ROLE => {
+                return Err("role `main` is not delegable".into());
+            }
+            (None, Some(role)) => self.role_plan(role, true)?,
+            (None, None) => self.default_role_plan(),
+        };
+        let RolePlan {
+            model,
+            context_window,
+            role_prompt,
+            compaction_reminder,
+            read_only,
+            protect_git,
+        } = plan;
+        let model_name = model.profile_key();
+        // Parse optional label; fallback chain: label → role → task preview.
+        // The role is the EFFECTIVE one, so a resumed role's task row carries
+        // the same title an explicit `role:` spawn would.
+        let raw_label = arguments
+            .as_object()
+            .and_then(|args| args.get("label"))
+            .and_then(Value::as_str);
+        let label = task_label(raw_label, role.as_deref(), &task);
         // A fresh spawn records the task-panel label as the subagent
         // session's title; a resume must never overwrite the title the
         // original spawn recorded (create_meta on an existing row is a
