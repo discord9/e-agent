@@ -9943,3 +9943,44 @@ async fn sandbox_facade_tmp_is_host_tmp_for_main_and_subagent() {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+/// Contract: `setsid` moves a process into its own session and process group,
+/// never out of its PID namespace, so a `setsid`-detached background child
+/// cannot outlive the bwrap instance that started it — when the instance's
+/// PID 1 exits, the kernel terminates every remaining member of the namespace.
+///
+/// The probe appends a nonce line in a BOUNDED loop, so survival shows up as a
+/// growing file and nothing here ever reads `/proc` or signals a pid: a (failing)
+/// survivor stops by itself instead of spinning.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandboxed_command_leaves_no_setsid_child_behind() {
+    let Some(sandbox) = sandbox() else {
+        eprintln!("bwrap unavailable; skipping sandbox test");
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let tool = live_bash(temp.path(), &SandboxPolicy::fixed(Some(sandbox)), false);
+    let nonce = format!("setsid-probe-{}", std::process::id());
+    tool.execute(json!({"command": format!(
+        "setsid nohup sh -c 'for i in $(seq 120); do echo {nonce} >> probe.log; sleep 0.05; done' & \
+         sleep 0.5; echo started"
+    )}))
+    .await
+    .expect("the foreground command succeeds");
+    // The probe demonstrably ran before the command ended (it wrote while the
+    // command was still sleeping), so an empty log is a broken probe, not a
+    // passed test.
+    let log = temp.path().join("probe.log");
+    let written = std::fs::read_to_string(&log).expect("the probe wrote while the command ran");
+    assert!(written.contains(&nonce), "{written}");
+    let before = written.lines().count();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let after = std::fs::read_to_string(&log)
+        .map(|text| text.lines().count())
+        .unwrap_or(0);
+    assert_eq!(
+        after, before,
+        "the `setsid` child outlived its bwrap instance and kept writing"
+    );
+}

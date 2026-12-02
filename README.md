@@ -117,6 +117,21 @@ truncated. A bash child's stdin is the null device (`Stdio::null()`:
 that reads stdin gets EOF instead of blocking until its timeout on a terminal
 or a pipe nobody will ever write to. `run_rust` does the same.
 
+Process containment (sandboxed `bash`): every sandboxed command runs in its own
+PID namespace, one instance per command. `setsid` and `nohup` change a process's
+session and process group, not its PID namespace, so a `setsid nohup <daemon> &`
+child cannot outlive the instance: when the instance's PID 1 exits, the kernel
+terminates every remaining member of that namespace. The same holds for a
+cancelled or timed-out command — the tool kills the bwrap process group, bwrap's
+own child is that PID 1 and dies with it (`--die-with-parent`), and the rest of
+the namespace dies with the init. Neither mechanism reaches a `setsid` child on
+its own (PDEATHSIG covers only bwrap's direct child, a process-group kill only
+one group/session), which is exactly why the namespace lifetime, not a cleanup
+step, is the boundary. Each command also gets a fresh namespace, so no process
+is ever shared between commands. Without `[sandbox] enabled = true` there is no
+process containment at all: `setsid nohup <daemon> &` leaves a process on the
+host that no cancel can reach and that `get_background_tasks` never showed.
+
 `web_fetch` (the default `fetch_provider = "local"`) performs its HTTP GET in
 this process, so it has exactly the same network reach as `bash`. There is no
 public-only destination filter: filtering one tool while the shell it sits next
@@ -247,6 +262,7 @@ The `delegate` tool spawns a subagent with a fresh context to work on a
 self-contained task. Use it for subtasks whose intermediate steps (searching,
 reading many files, focused edits) would clutter the main context.
 
+<<<<<<< Updated upstream
 Each subagent runs as an independent background task with an empty history and
 its own isolated agent state and event log; the parent's running-task registry
 stays shared, so nested background bash commands remain visible and report
@@ -307,6 +323,22 @@ with a fresh `task`: the role comes from the session's recorded metadata and
 message says the same when a target is not a live child. Hard abort/restart,
 or a persistence/consumption failure, can discard an accepted queued body;
 there is no retry.
+=======
+Each subagent runs as a `SessionRunner` task on the shared tokio runtime with
+an empty history. Its isolated state and event log are exposed through a
+`SessionHandle`, while the parent's running-task registry remains shared so
+nested background bash commands stay visible and report completion to the
+parent. It gets the same builtins as its parent: file/bash tools and, when
+configured, `web_search`; no MCP tools and no `delegate` itself, so delegation
+depth is capped at 1 by construction. Tool rounds are unlimited.
+
+With `background: true` the subagent runs without blocking; the immediate tool
+result includes both the background task number and subagent session ID, and
+its answer is delivered as a background task completion (waking an idle agent).
+Sync mode (the default) waits for the answer with a 30-minute ceiling. A
+completed answer includes the same subagent session ID; cancellation, failure,
+or closure returns an error that also identifies that session.
+>>>>>>> Stashed changes
 
 A running background subagent can be watched live in the TUI: open the tasks
 panel with F2, select it with Up/Down, and press Enter to attach. The
