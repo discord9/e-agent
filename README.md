@@ -210,7 +210,12 @@ bind it read-only (for a linked worktree, the `.git` pointer plus the
 caller-authorized main-worktree metadata and administrative paths, with
 writable aliases rejected) and normal workspace files stay writable. This does
 not authorize other repositories or external object stores. Background commands
-inherit the parent's role.
+inherit the parent's role. The tests that pin this guard execute REAL sandboxed
+bash (the `delegate::tests::sandbox_*` cases plus
+`resume_of_a_finished_fork_refuses_a_write_to_git`), so the Linux acceptance
+environment must have a working `bwrap`: when it is missing those tests fail
+with installation guidance instead of passing on an assertion that never ran.
+Other platforms have no bubblewrap and skip them visibly, by name.
 
 ### Code mode: `run_rust` (experimental)
 
@@ -287,7 +292,10 @@ still cannot delegate further or ask the user questions. Its `bash` keeps the
 delegated-subagent `.git` guard even though the parent's own shell may write Git
 metadata, and it keeps it for the session's whole life: resuming a finished fork
 — including one that compacted its own history — re-installs the same guard
-instead of falling back to the resumed `role`'s `protect_git`. Constraints: `fork` is
+instead of falling back to the resumed `role`'s `protect_git`. That holds for
+both fork layouts (the current zero-copy one and the copy-based rows older
+builds wrote): the session's stored rows are asked, never the compaction-bounded
+head. Constraints: `fork` is
 mutually exclusive with `role` and `resume`, and the parent must have a
 completed turn (a mid-turn compaction is rejected). This is the only case where
 a subagent gets MCP tools.

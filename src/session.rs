@@ -205,6 +205,42 @@ impl Session {
         })
     }
 
+    /// Whether this session's log carries a `ForkedFrom` marker at ANY
+    /// position, i.e. whether the session was born as a fork — in either fork
+    /// layout: the zero-copy one writes the marker as its first row, the
+    /// copy-based one older builds wrote puts it after the copied prefix.
+    ///
+    /// Reads the RAW lines and looks only for the entry's JSON tag
+    /// (`"type":"forked_from"`): no transcript deserialization, one
+    /// reused line buffer, so the cost is a single linear pass over the file
+    /// bytes and memory stays bounded by the longest line. A payload that
+    /// merely quotes that text (a tool result echoing it) cannot match: inside
+    /// a JSON string its quotes are escaped (`\"type\":\"forked_from\"`).
+    ///
+    /// The legacy whole-document `.json` format predates fork provenance
+    /// (`ForkedFrom` did not exist when it was written), so a session stored
+    /// only in that format is never a fork.
+    pub fn stores_fork_marker(root: &Path, name: &str) -> anyhow::Result<bool> {
+        const MARKER_TAG: &str = "\"type\":\"forked_from\"";
+        let jsonl = session_path(root, name, "jsonl")?;
+        if !jsonl.exists() {
+            return Ok(false);
+        }
+        let file = std::fs::File::open(&jsonl)
+            .with_context(|| format!("cannot open session {}", jsonl.display()))?;
+        let mut reader = std::io::BufReader::new(file);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(false);
+            }
+            if line.contains(MARKER_TAG) {
+                return Ok(true);
+            }
+        }
+    }
+
     /// Append new entries to the JSONL log, creating the file (0600) if needed.
     pub fn append(root: &Path, name: &str, entries: &[SessionEntry]) -> anyhow::Result<()> {
         if entries.is_empty() {

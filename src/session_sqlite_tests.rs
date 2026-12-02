@@ -122,6 +122,76 @@ fn test_entries() -> Vec<SessionEntry> {
 }
 
 // ----------------------------------------------------------------------
+// fork origin probe (the subagent `.git` guard reads it on resume)
+// ----------------------------------------------------------------------
+
+/// `has_fork_marker` answers from `entry_kind` at ANY position, so neither the
+/// fork layout nor a compaction boundary can hide the marker. This is the
+/// production-default backend's half of `SessionStore::is_fork_session`.
+#[tokio::test]
+async fn has_fork_marker_finds_the_marker_at_any_position() {
+    let (_dir, session, _sid) = fresh_session().await;
+    session
+        .append(&[Message::User {
+            content: "hi".into(),
+            images: vec![],
+        }
+        .into()])
+        .await
+        .unwrap();
+    assert!(
+        !session.has_fork_marker().await.unwrap(),
+        "a plain session is not a fork"
+    );
+
+    // Copy-based layout: `[prefix..][ForkedFrom]`, then the session's OWN
+    // compaction above the marker — a head-only load cannot see it.
+    session
+        .append(&[
+            SessionEntry::ForkedFrom {
+                source: "parent".into(),
+                at: Some(1),
+                event_time: None,
+                seq: None,
+            },
+            SessionEntry::Compaction {
+                summary: "summarized".into(),
+                retained: Vec::new(),
+                current_prompt_at: None,
+                no_current_prompt: true,
+            },
+        ])
+        .await
+        .unwrap();
+    assert!(
+        session.has_fork_marker().await.unwrap(),
+        "a marker below the newest compaction is still found"
+    );
+
+    // Zero-copy layout in its own session: the marker leads, and a compaction
+    // sits above it too.
+    let (_dir, zero_copy, _sid) = fresh_session().await;
+    zero_copy
+        .append(&[
+            SessionEntry::ForkedFrom {
+                source: "parent".into(),
+                at: None,
+                event_time: None,
+                seq: Some(3),
+            },
+            SessionEntry::Compaction {
+                summary: "summarized".into(),
+                retained: Vec::new(),
+                current_prompt_at: None,
+                no_current_prompt: true,
+            },
+        ])
+        .await
+        .unwrap();
+    assert!(zero_copy.has_fork_marker().await.unwrap());
+}
+
+// ----------------------------------------------------------------------
 // connect / table creation
 // ----------------------------------------------------------------------
 

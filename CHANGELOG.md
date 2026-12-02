@@ -356,15 +356,32 @@ does not yet follow semantic versioning strictly.
   which opens at the newest compaction), so a fork that had compacted on its own
   had no marker there: it was judged an ordinary session and fell back to the
   resumed `role`'s `protect_git`, so a `protect_git = false` role handed a
+
+- **A fork's `.git` guard survives its own compaction, in both fork layouts** —
+  resuming a finished fork re-installed the guard only when the fork's
+  `ForkedFrom` marker was still among the rows resume restores. Resume loads
+  HEAD-ONLY (the model context, which opens at the newest compaction), so a fork
+  that had compacted on its own had no marker there — and the copy-based layout
+  older builds wrote (marker AFTER the copied prefix) never had one in the head
+  to begin with. Either way the session was judged an ordinary one and fell back
+  to the resumed `role`'s `protect_git`, so a `protect_git = false` role handed a
   resumed fork a shell that could rewrite `.git`. Fork identity now comes from
-  the session's stored origin (a bounded probe of its own leading marker,
-  `SessionStore::is_fork_session`) instead of the loaded head, so the guard no
-  longer depends on where compaction happens to start.
+  the session's stored rows (`SessionStore::is_fork_session`) instead of the
+  loaded head, so the guard depends neither on where compaction starts nor on
+  which fork layout wrote the session: JSONL streams its raw lines looking only
+  for the marker's `"type":"forked_from"` tag (no transcript deserialization,
+  and the probe is no longer a full `Session::load`), while SQLite/GreptimeDB
+  answer with one `entry_kind = 'forked_from' LIMIT 1` query. It runs once per
+  resume, never per turn.
 - **The fork `.git` tests assert real execution, not description text** — in one
   writable sandbox the tests now check the parent's own `bash` really writes
   inside `.git`, a new fork's write is really refused (persisted tool result plus
-  the host bytes), and a fork that compacted its own history is still refused
-  after a resume under an opting-out role.
+  the host bytes), a fork that compacted its own history is still refused after a
+  resume under an opting-out role, and a session in the old copy-based layout is
+  refused the same way. They are named `sandbox_…` and, on Linux, FAIL (with
+  installation guidance) when `bwrap` is missing instead of passing on an
+  assertion that never ran: **the Linux acceptance environment must provide a
+  working `bwrap`**.
 - **`history` selector semantics** — a `scope: "session"` call without IDs
   now defaults to the runner-bound session instead of erroring. An omitted
   scope means session, including when IDs are supplied. In session scope,

@@ -558,16 +558,16 @@ fn protect_git_for(fork_session: bool, role_protect_git: bool) -> bool {
     fork_session || role_protect_git
 }
 
-/// Whether the LOADED rows already mark this session as a fork: an inherited
-/// prefix (what a `spawn_fork` / `/btw` seed carries into
-/// [`Delegate::start_runner`]) or a `ForkedFrom` marker that survived into the
-/// loaded head — the copy-based fork layout older builds wrote keeps its marker
-/// inside the stored rows, deeper than the cheap origin probe reaches.
+/// Whether the LOADED rows already prove fork-ness without asking the store: an
+/// inherited prefix (what a `spawn_fork` / `/btw` seed carries into
+/// [`Delegate::start_runner`], whose rows the runner has not written yet) or a
+/// `ForkedFrom` marker that happens to be among the loaded rows.
 ///
-/// This is only the head half of the answer: a fork that compacted on its own
-/// has no marker in its head at all, so [`Delegate::start_runner`] also asks
-/// [`crate::session_store::SessionStore::is_fork_session`], which reads the
-/// stored origin and cannot be hidden by a compaction.
+/// This is only a shortcut plus the seed case. [`Delegate::start_runner`] also
+/// asks [`crate::session_store::SessionStore::is_fork_session`], which reads the
+/// session's stored rows: a fork that compacted on its own has no marker in its
+/// head at all, and the copy-based layout older builds wrote keeps the marker
+/// after the copied prefix even before any compaction.
 fn loaded_is_fork(loaded: &crate::session_store::LoadedLocated) -> bool {
     loaded.inherited > 0
         || loaded
@@ -888,13 +888,15 @@ impl Delegate {
         // one `spawn_fork` installed, so finishing and resuming is never a way
         // to widen a fork's shell into `.git`.
         //
-        // Fork identity therefore comes from the session's stored ORIGIN, not
+        // Fork identity therefore comes from the session's STORED rows, not
         // only from the rows resume restores: the resumed rows are the model
         // CONTEXT, which opens at the newest compaction, so a fork that
         // compacted on its own no longer carries its `ForkedFrom` marker there
-        // (the marker is still in the log, [`SessionStore::is_fork_session`]
-        // reads it in a bounded probe). A fork stays a fork for its whole
-        // life, compaction included.
+        // — and the copy-based layout older builds wrote never had it in the
+        // head to begin with (the marker sits after the copied prefix). One
+        // origin probe covers both layouts and any compaction boundary; it runs
+        // once per resume, never per turn. A fork stays a fork for its whole
+        // life.
         let resumed_is_fork = match resume.as_ref() {
             Some(loaded) => {
                 loaded_is_fork(loaded)

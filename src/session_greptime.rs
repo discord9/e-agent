@@ -1525,6 +1525,24 @@ ORDER BY e.event_time DESC,e.workspace_id DESC,e.session_id DESC,e.seq DESC LIMI
         Ok((rows, cursor))
     }
 
+    /// Whether this session stores a `ForkedFrom` marker at ANY position — the
+    /// origin probe behind the subagent `.git` guard. One bounded indexed
+    /// query on `entry_kind` (`LIMIT 1`, no payload decode), so it is
+    /// independent of where (or whether) the session compacted.
+    pub async fn has_fork_marker(&self) -> Result<bool> {
+        let row = self
+            .client
+            .query_opt(
+                "SELECT 1 AS present FROM session_entries \
+                 WHERE workspace_id = $1 AND session_id = $2 AND entry_kind = 'forked_from' \
+                 LIMIT 1",
+                &[&self.workspace_id, &self.session_id],
+            )
+            .await
+            .context("cannot query the fork marker")?;
+        Ok(row.is_some())
+    }
+
     /// The first `n` LOGICAL stored entries (oldest first) — a BOUNDED probe
     /// for the zero-copy fork marker.
     ///

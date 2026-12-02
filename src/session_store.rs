@@ -3353,22 +3353,44 @@ impl SessionStore {
         Ok(page)
     }
 
-    /// Whether this session was BORN as a fork, read from the session's own
-    /// stored ORIGIN (its leading zero-copy `ForkedFrom` marker) instead of a
-    /// loaded head.
+    /// Whether this session was BORN as a fork, read from its own stored rows
+    /// instead of a loaded head.
     ///
-    /// [`Self::load_fork_head_located`] answers with the MODEL CONTEXT, which
-    /// opens at the newest compaction: a fork that compacted on its own keeps
-    /// its marker in the log but not in the returned rows. Anything that
-    /// derives a SESSION-level policy from "this is a fork" (the subagent
-    /// `.git` guard) must ask here, where the answer is bounded and
-    /// compaction-independent.
+    /// Two properties matter here, and both used to be false for a session
+    /// that compacted on its own:
     ///
-    /// `false` for the copy-based fork layout older builds wrote (its prefix
-    /// really is stored, so the marker is not the leading row): those
-    /// sessions are only recognised from a head that still carries the marker.
+    /// - **Compaction-independent.** [`Self::load_fork_head_located`] answers
+    ///   with the MODEL CONTEXT, which opens at the newest compaction, so a
+    ///   fork's marker is not necessarily among those rows.
+    /// - **Layout-independent.** BOTH fork layouts count: the zero-copy child
+    ///   stores its marker as the first row, the copy-based child older builds
+    ///   wrote puts it after the copied prefix, and only the second half of the
+    ///   log may still be visible from the head.
+    ///
+    /// Anything that derives a SESSION-level policy from "this is a fork" (the
+    /// subagent `.git` guard) must ask HERE.
+    ///
+    /// Cost: one pass over the session's stored rows, never a transcript load.
+    /// JSONL streams its raw lines and looks only for the marker's JSON tag
+    /// ([`Session::stores_fork_marker`]); SQLite and GreptimeDB answer with one
+    /// `entry_kind = 'forked_from' LIMIT 1` query. It runs once per RESUME (a
+    /// fresh spawn knows its own origin), which is why the raw scan is
+    /// acceptable where a full parse is not.
     pub async fn is_fork_session(&self, root: &Path, name: &str) -> Result<bool> {
-        Ok(self.leading_fork_marker(root, name).await?.is_some())
+        match self {
+            SessionStore::Jsonl => Session::stores_fork_marker(root, name),
+            #[cfg(feature = "greptime")]
+            SessionStore::Greptime { session, .. } => {
+                session.has_fork_marker().await.map_err(anyhow::Error::msg)
+            }
+            #[cfg(feature = "sqlite")]
+            SessionStore::Sqlite { session, .. } => session
+                .lock()
+                .await
+                .has_fork_marker()
+                .await
+                .map_err(anyhow::Error::msg),
+        }
     }
 
     /// The session's own leading zero-copy marker, if it has one. Bounded: only

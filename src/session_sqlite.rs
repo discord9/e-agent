@@ -1502,6 +1502,28 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
         Ok(Some(entry))
     }
 
+    /// Whether this session stores a `ForkedFrom` marker at ANY position — the
+    /// origin probe behind the subagent `.git` guard. One bounded indexed
+    /// query on `entry_kind`, never a transcript load, so it is independent of
+    /// where (or whether) the session compacted.
+    pub async fn has_fork_marker(&self) -> Result<bool, String> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT 1 FROM session_entries \
+                 WHERE workspace_id = ?1 AND session_id = ?2 \
+                 AND entry_kind = 'forked_from' LIMIT 1",
+                (self.workspace_id.as_str(), self.session_id.as_str()),
+            )
+            .await
+            .map_err(|e| format!("cannot query the fork marker: {e}"))?;
+        Ok(rows
+            .next()
+            .await
+            .map_err(|e| format!("cannot query the fork marker: {e}"))?
+            .is_some())
+    }
+
     async fn last_compaction_seq(&self, before: Option<i64>) -> Result<Option<i64>, String> {
         let conn = self.conn.lock().await;
         let mut rows = match before {
