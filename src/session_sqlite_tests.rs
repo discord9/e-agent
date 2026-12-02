@@ -6729,6 +6729,50 @@ async fn session_refs_key_on_the_url_so_one_url_is_one_link() {
     assert!(session.session_refs(&sid).await.unwrap().is_empty());
 }
 
+/// A stack URL linked BEFORE stacks existed is stored as a plain `link`, and
+/// an add of that same URL returns the existing row unchanged — so without a
+/// repair such a row would never become a stack (no `⧉N`, no dot, no state).
+/// The connect-time normalization is that repair, and it is the ONLY re-kind:
+/// a `pr` row keeps its kind.
+#[tokio::test]
+async fn a_legacy_link_row_for_a_stack_is_repaired_to_a_stack_on_connect() {
+    let (dir, path) = temp_db();
+    let wid = workspace_id();
+    let sid = format!("test-sql-stack-upgrade-{}", crate::session::new_id());
+    let stack = "https://github.com/acme/widget/stack/10811";
+    let pr = "https://github.com/acme/widget/pull/27";
+    {
+        let session = SqliteSession::connect(path.to_str().unwrap(), &wid, &sid)
+            .await
+            .expect("connect");
+        // A pre-stack row: the kind the old build stored, the canonical URL it
+        // already stored (the repair also covers a row that is canonical).
+        session.add_session_ref(&sid, "link", stack).await.unwrap();
+        session.add_session_ref(&sid, "pr", pr).await.unwrap();
+        // A plain link that is NOT a stack keeps its kind.
+        session
+            .add_session_ref(&sid, "link", "https://example.org/docs/x")
+            .await
+            .unwrap();
+    }
+
+    let session = SqliteSession::connect(path.to_str().unwrap(), &wid, &sid)
+        .await
+        .expect("reconnect runs the repair");
+    let mut refs = session.session_refs(&sid).await.unwrap();
+    refs.sort();
+    assert_eq!(
+        refs,
+        vec![
+            ("link".to_owned(), "https://example.org/docs/x".to_owned()),
+            ("pr".to_owned(), pr.to_owned()),
+            ("stack".to_owned(), stack.to_owned()),
+        ],
+        "the stack row is the only one re-kinded"
+    );
+    drop(dir);
+}
+
 /// The sidebar filter's number query asks "which sessions of this workspace
 /// LINK this object". Three sessions: one links `#29`, one links `#129`, one
 /// links nothing — `29` must answer the first id and only it. The match is the

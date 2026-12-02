@@ -22,9 +22,14 @@ does not yet follow semantic versioning strictly.
   document's `pull_requests` is already in layer order and carries each layer's
   `state`/`draft`/`merged_at`, so nothing fans out per layer. The stack's state
   is never guessed — all merged → `merged`, all closed → `closed`, the stack's
-  own `open: false` → `closed`, a partly landed stack → `open`, all-open stacks
-  decided by their BOTTOM layer (`draft`/`open`) — because one REST read has no
-  checks and no review decision, so `ready`/`approved` cannot exist here. A
+  own `open: false` → `closed`, and otherwise the BOTTOM-most layer that has not
+  landed decides (`draft`/`open`), the SAME layer the detail row names, so the
+  dot and the line can never disagree — because one REST read has no checks and
+  no review decision, so `ready`/`approved` cannot exist here. A layer whose
+  `state`, `draft` or `merged_at` cannot be read (a token GitHub does not use, a
+  missing boolean, a merge time that is neither `null` nor a timestamp, an open
+  layer carrying one) makes the whole stack `unknown` instead of claiming a
+  merge or a close nobody saw. A
   layer closed without being merged is the one blocker this document can show,
   with its own word `层已关闭`. `GET /refs/status` carries a stack's `layers`
   (`[{number, state, draft, title, head_ref}]`, bottom → top — both extra
@@ -32,7 +37,10 @@ does not yet follow semantic versioning strictly.
   render them) everywhere the stack is read
   (fresh, cached, `cache_only=1`); the sidebar's `refs[]` list does not, and the
   sidebar keeps treating a stack like any other non-PR/issue link. A stack is
-  NOT watched: no tick, no GraphQL, no per-layer PR read.
+  NOT watched: no tick, no GraphQL, no per-layer PR read — so its add warms the
+  chip cache and reserves no watch baseline, and a stack URL that was stored as
+  a plain `link` before stacks existed is re-kinded to `stack` by the existing
+  connect-time URL normalization (the only re-kind there is).
 
 ### Changed
 

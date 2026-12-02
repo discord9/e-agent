@@ -282,7 +282,16 @@ fn session_ref_rewrite(stored: &[StoredLinkRow]) -> Vec<RefRewrite> {
     while index < entries.len() {
         let session = entries[index].0.0.clone();
         let canonical = entries[index].0.1.clone();
-        let survivor_kind = entries[index].1.clone();
+        let stored_kind = entries[index].1.clone();
+        // A kind the URL contradicts is repaired on the survivor: a stack
+        // stored as a plain `link` before stacks existed becomes a `stack`
+        // (see `session_store::upgraded_ref_kind`). That is the ONE re-kind,
+        // and it alone is a reason to write a row whose url and time index are
+        // already canonical.
+        let survivor_kind = crate::session_store::upgraded_ref_kind(&stored_kind, &canonical)
+            .map(str::to_owned)
+            .unwrap_or_else(|| stored_kind.clone());
+        let kind_changed = survivor_kind != stored_kind;
         let created_us = session_ref_time_us(&canonical);
         let mut replaced = Vec::new();
         while index < entries.len()
@@ -295,7 +304,7 @@ fn session_ref_rewrite(stored: &[StoredLinkRow]) -> Vec<RefRewrite> {
             }
             index += 1;
         }
-        if replaced.is_empty() {
+        if replaced.is_empty() && !kind_changed {
             continue;
         }
         steps.push(RefRewrite::Insert {
@@ -4185,6 +4194,38 @@ mod tests {
             "link".into(),
             session_ref_time_us(plain),
         )];
+        assert!(session_ref_rewrite(&normalized_plain).is_empty());
+
+        // A stack stored as a plain `link` is the ONE row that is written for
+        // its KIND alone: the url and the time index are already canonical, so
+        // nothing else would produce a step, and without this one the row would
+        // stay a plain link for ever (an add of the same URL returns it as is).
+        let stack = "https://github.com/acme/widget/stack/10811";
+        let legacy_stack: Vec<StoredLinkRow> = vec![(
+            "s".into(),
+            stack.into(),
+            "link".into(),
+            session_ref_time_us(stack),
+        )];
+        assert_eq!(
+            session_ref_rewrite(&legacy_stack),
+            vec![RefRewrite::Insert {
+                session: "s".into(),
+                url: stack.into(),
+                kind: "stack".into(),
+                created_us: session_ref_time_us(stack),
+            }],
+            "a canonical stack row is re-kinded in place"
+        );
+        // And once it says `stack`, the repair is done: a second connect reads.
+        let repaired: Vec<StoredLinkRow> = vec![(
+            "s".into(),
+            stack.into(),
+            "stack".into(),
+            session_ref_time_us(stack),
+        )];
+        assert!(session_ref_rewrite(&repaired).is_empty());
+        // A canonical `link` that is NOT a stack keeps its kind: no step.
         assert!(session_ref_rewrite(&normalized_plain).is_empty());
     }
 

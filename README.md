@@ -521,10 +521,17 @@ layer order (bottom → top) and carries each layer's `state`, `draft` and
 dot is decided from those layers and never guessed: all layers merged →
 `merged`; all closed without merging → `closed`; the stack document says
 `open: false` → `closed` (a real stack can end with one merged layer and one
-closed one); some layers landed and some still in flight → `open`; every layer
-open → the BOTTOM layer decides, because nothing above it can merge first
-(`draft` if it is a draft, else `open`). There is no `ready`/`approved` for a
-stack: one REST read has no checks and no review decision, and neither is
+closed one); otherwise the **bottom-most layer that has not landed** decides,
+because nothing above it can merge first — `draft` if that layer is a draft,
+else `open`. That layer is also the one the detail row names (`底层 #10803
+草稿`), so the dot and the line are one answer and cannot disagree: a stack
+whose next layer is a draft is `draft` even when the layers below it already
+merged. An unreadable layer — a `state` that is not a pull request token, a
+missing `draft`, a `merged_at` that is neither an explicit `null` nor a
+timestamp — makes the whole stack `unknown` rather than claiming a merge (or a
+close) nobody saw, and an open layer carrying a merge time is a document
+contradicting itself, so it is `unknown` too. There is no `ready`/`approved`
+for a stack: one REST read has no checks and no review decision, and neither is
 invented. The one blocker a stack documents is its own word — `层已关闭`, a
 layer that was closed without being merged, so the stack can never land as
 stacked. The state line reads like `草稿 · 4 层 · 4 草稿 · 底层 #10803 草稿`.
@@ -532,6 +539,9 @@ Its popover keeps the same rows (the title row becomes `owner/repo stack #N`,
 linked to the stack, the state line follows); the layers live on the chip, not
 in the popover. A stack link is never watched and never enters the sidebar's
 `refs` line — the sidebar keeps treating it like any other non-PR/issue link.
+A stack URL that was stored as a plain `link` before stacks existed is repaired
+on the next connect (a database-wide normalization pass re-kinds exactly that
+one case into `stack`); nothing else is ever re-derived from a URL.
 
 Statuses are read from the `gh` CLI, cached in memory for 60 seconds per
 (repo, number), and never written to the session store. They are read when a

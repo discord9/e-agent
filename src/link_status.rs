@@ -993,10 +993,11 @@ fn issue_status(json: &Value) -> LinkStatus {
 ///  - the stack document says `open: false`, so nothing in it can move any
 ///    more → `closed` (a real stack can end with one merged layer and one
 ///    closed one, which is neither of the two cases above);
-///  - otherwise, if any layer still has to land, `open` — except that a stack
-///    whose layers are ALL open is described by its BOTTOM layer, the one
-///    everything else is stacked on: a draft bottom makes the stack `draft`,
-///    because nothing above it can merge first.
+///  - otherwise the BOTTOM-most layer that has not landed decides, whatever has
+///    already landed below it: `draft` when that layer is a draft (nothing
+///    above it can merge first), `open` when it is not. One layer answers for
+///    both the dot and the detail row, so a stack whose visible bottom layer is
+///    `#2 草稿` can never be painted `进行中`.
 ///
 /// `blocked` is the second axis and has exactly one meaning here: a layer was
 /// CLOSED without being merged ([`LAYER_CLOSED`]), so the stack can never land
@@ -1022,15 +1023,16 @@ fn stack_status(json: &Value) -> LinkStatus {
     // closed one (cli/cli#13956), which is neither of the other two cases.
     // All-merged wins over the stack's own flag: GitHub reports `open: false`
     // for a fully landed stack too.
+    // The bottom-most layer that has not landed is what happens next: nothing
+    // above it can merge first. The DOT and the LINE read this ONE layer, so a
+    // stack can never be painted `open` while its own detail row says the
+    // bottom layer is still a draft.
+    let bottom = layers.iter().find(|layer| !is_terminal(layer.state));
     let state = if merged == layers.len() {
         MERGED
     } else if closed == layers.len() || open == Some(false) {
         CLOSED
-    } else if merged + closed > 0 {
-        // Some layers are done, at least one is still in flight: the stack is
-        // being landed layer by layer.
-        OPEN
-    } else if layers[0].state == DRAFT {
+    } else if bottom.is_some_and(|layer| layer.state == DRAFT) {
         DRAFT
     } else {
         OPEN
@@ -1053,9 +1055,9 @@ fn stack_status(json: &Value) -> LinkStatus {
     if drafts > 0 {
         parts.push(format!("{drafts} 草稿"));
     }
-    // The bottom-most layer that has not landed is the one that decides what
-    // happens next; a fully landed stack has none to name.
-    if let Some(bottom) = layers.iter().find(|layer| !is_terminal(layer.state)) {
+    // The SAME layer the state above was read from; a fully landed stack has
+    // none to name.
+    if let Some(bottom) = bottom {
         parts.push(format!("底层 #{} {}", bottom.number, word(bottom.state)));
     }
     // No title: a stack has no title of its own (its layers do), and inventing
@@ -1081,27 +1083,46 @@ fn text(value: &Value, name: &str) -> Option<String> {
 
 /// The layers of one stack document, bottom → top. `None` is a document this
 /// cannot read: a missing or non-array `pull_requests`, an entry without a
-/// numeric `number`, or one whose `state`/`draft` fields do not answer.
+/// numeric `number`, one whose `state` is not a pull request token or whose
+/// `draft` is not a boolean, or one whose `merged_at` is neither an explicit
+/// `null` nor a timestamp — an unread layer makes the whole stack `unknown`,
+/// never `closed`-and-not-merged.
 fn stack_layers(json: &Value) -> Option<Vec<StackLayer>> {
     let mut layers = Vec::new();
     for entry in json.get("pull_requests")?.as_array()? {
         let number = entry.get("number")?.as_u64()?;
-        let raw = entry.get("state")?.as_str()?;
-        // `merged_at` is the ONLY merge signal REST gives a layer: a merged
-        // PR reports `state: "closed"`, so the two have to be read together.
-        let merged = entry
-            .get("merged_at")
-            .and_then(Value::as_str)
-            .is_some_and(|at| !at.is_empty());
+        // The STATE is validated FIRST and on its own: a token GitHub does not
+        // use for a pull request (`locked`, `draft`, an empty string) makes the
+        // layer unreadable whatever its other fields say, so no other field can
+        // steer the classification past it.
+        let open = match entry.get("state")?.as_str()? {
+            state if state.eq_ignore_ascii_case("open") => true,
+            state if state.eq_ignore_ascii_case("closed") => false,
+            _ => return None,
+        };
+        // `merged_at` is the ONLY merge signal REST gives a layer — a merged PR
+        // reports `state: "closed"` — so it is read as a THREE-valued answer,
+        // never as `unwrap_or(false)`: an explicit `null` means "not merged"
+        // (which is what makes a closed layer a blocker), while a field that is
+        // missing, blank, or not a timestamp is NOT READ, and one unreadable
+        // layer makes the whole stack `unknown` rather than claiming a merge
+        // nobody saw — or a close nobody can confirm.
+        let merged = match entry.get("merged_at") {
+            Some(Value::Null) => false,
+            Some(Value::String(at)) if !at.trim().is_empty() => true,
+            _ => return None,
+        };
+        if open && merged {
+            // An OPEN layer that also carries a merge time is a document that
+            // contradicts itself: whichever half were believed, the other is
+            // wrong.
+            return None;
+        }
         let draft = entry.get("draft")?.as_bool()?;
         let state = if merged {
             MERGED
-        } else if raw.eq_ignore_ascii_case("closed") {
+        } else if !open {
             CLOSED
-        } else if !raw.eq_ignore_ascii_case("open") {
-            // A token GitHub does not use for a pull request: the layer's
-            // state is not something this can claim.
-            return None;
         } else if draft {
             DRAFT
         } else {
@@ -1798,6 +1819,11 @@ pub(crate) async fn refresh(cache: &StatusCache, target: &Target, now: Instant) 
 /// add fills it with [`Reservation::observe`]; dropping it unfilled CANCELS
 /// the reservation, which is what a failed insert leaves behind — no stale
 /// slot and no wait left over.
+///
+/// A STACK reserves NO slot: no watcher ever claims one (see `ref_watch`), so
+/// announcing it would leave a pending add nobody consumes, living on after
+/// the link it describes. What a stack keeps is the CHIP prewarm — the
+/// observation is still fetched and cached off the caller's path.
 pub(crate) struct Reservation {
     session: String,
     kind: String,
@@ -1824,9 +1850,10 @@ impl Reservation {
     /// hit older than the add is fetched again instead of reused: the baseline
     /// has to describe the link as it was ADDED.
     pub(crate) fn observe(mut self) {
-        let Some(slot) = self.slot.take() else {
-            return;
-        };
+        // `None` is a link no watcher claims (a stack): the fetch below still
+        // happens — the chip reads the observation either way — it just does
+        // not seed a baseline.
+        let slot = self.slot.take();
         #[cfg(test)]
         {
             // Unit tests must not launch real `gh` processes or pollute the
@@ -1867,13 +1894,17 @@ impl Reservation {
 /// Reserve the add-time baseline of a link that is ABOUT TO become visible
 /// (see [`Reservation`]). `None` for a link `gh` cannot be asked about: a
 /// plain link, another forge, or an image-free shape — nothing to observe.
+///
+/// A STACK is the one object that is observed WITHOUT a reservation: the
+/// watcher never polls it, so the slot would be announced and never claimed.
 pub(crate) fn reserve(session: &str, kind: &str, url: &str) -> Option<Reservation> {
     let target = target(kind, url)?;
+    let slot = (target.kind != Kind::Stack).then(|| baselines().announce(session, target.key()));
     Some(Reservation {
         session: session.to_owned(),
         kind: kind.to_owned(),
         url: url.to_owned(),
-        slot: Some(baselines().announce(session, target.key())),
+        slot,
     })
 }
 
@@ -1885,7 +1916,7 @@ pub(crate) fn reserve(session: &str, kind: &str, url: &str) -> Option<Reservatio
 async fn prewarm_with<F, Fut>(
     target: &Target,
     added: Instant,
-    slot: tokio::sync::watch::Sender<Option<LinkStatus>>,
+    slot: Option<tokio::sync::watch::Sender<Option<LinkStatus>>>,
     fetch: F,
 ) -> LinkStatus
 where
@@ -1897,7 +1928,9 @@ where
         Some((stored_at, status)) if stored_at >= added => status,
         _ => status_force(cache(), target, Instant::now(), fetch).await,
     };
-    let _ = slot.send(Some(status.clone()));
+    if let Some(slot) = slot {
+        let _ = slot.send(Some(status.clone()));
+    }
     status
 }
 
@@ -2036,7 +2069,7 @@ where
     let slot = baselines().announce(session, target.key());
     let runtime = tokio::runtime::Handle::try_current().ok()?;
     Some(runtime.spawn(async move {
-        prewarm_with(&target, added, slot, fetch).await;
+        prewarm_with(&target, added, Some(slot), fetch).await;
     }))
 }
 
@@ -3171,6 +3204,69 @@ mod tests {
             state(true, &[(1, "open", false, false), (2, "open", true, false)]),
             OPEN
         );
+        // A three-layer stack whose bottom has already merged: the FIRST layer
+        // that has not landed decides, exactly like an all-open stack — the
+        // merged one below it changes nothing about what happens next.
+        assert_eq!(
+            state(
+                true,
+                &[
+                    (1, "closed", false, true),
+                    (2, "open", true, false),
+                    (3, "open", false, false),
+                ]
+            ),
+            DRAFT
+        );
+        assert_eq!(
+            state(
+                true,
+                &[
+                    (1, "closed", false, true),
+                    (2, "open", false, false),
+                    (3, "open", true, false),
+                ]
+            ),
+            OPEN,
+            "a draft ABOVE the deciding layer holds nothing back"
+        );
+    }
+
+    /// The dot and the detail row are the SAME answer: whatever layer the state
+    /// was read from is the layer the line names, so a stack cannot be painted
+    /// `进行中` over a row that says `底层 #2 草稿`.
+    #[test]
+    fn a_stacks_dot_and_its_detail_row_never_disagree() {
+        let status = stack_status(&stack_fixture(
+            true,
+            &[
+                (10803, "closed", false, true),
+                (10804, "open", true, false),
+                (10691, "open", false, false),
+            ],
+        ));
+        assert_eq!(status.state, DRAFT, "the draft layer is what happens next");
+        assert!(
+            status.state_line.starts_with("草稿"),
+            "the line leads with the same word: {}",
+            status.state_line
+        );
+        assert!(
+            status.state_line.contains("底层 #10804 草稿"),
+            "and names that very layer: {}",
+            status.state_line
+        );
+        // A terminal stack has no deciding layer, so no `底层` row either.
+        let merged = stack_status(&stack_fixture(
+            false,
+            &[(1, "closed", false, true), (2, "closed", false, true)],
+        ));
+        assert_eq!(merged.state, MERGED);
+        assert!(
+            !merged.state_line.contains("底层"),
+            "a fully landed stack names no next layer: {}",
+            merged.state_line
+        );
     }
 
     /// A layer closed without being merged is the ONE blocker a stack document
@@ -3245,6 +3341,58 @@ mod tests {
         let layer = &blank_status.layers.as_ref().expect("layers")[0];
         assert_eq!(layer.title, None, "a blank title was never read");
         assert_eq!(layer.head_ref, None, "a blank branch was never read");
+    }
+
+    /// `merged_at` is THREE-valued, and the third answer is "cannot tell": a
+    /// closed layer whose merge time is missing, blank, or not a string makes
+    /// the WHOLE stack `unknown`. Believing an unreadable field would report a
+    /// closed layer as "closed without merging" — a blocker nobody saw — and an
+    /// open layer that also carries a merge time is a document contradicting
+    /// itself, while a state token this does not know must never be classified
+    /// from the merge time alone.
+    #[test]
+    fn a_layer_whose_merge_state_is_unreadable_makes_the_whole_stack_unknown() {
+        let layer = |extra: Value| {
+            let mut entry = json!({"number": 7, "draft": false});
+            if let (Some(entry), Some(extra)) = (entry.as_object_mut(), extra.as_object()) {
+                for (key, value) in extra {
+                    entry.insert(key.clone(), value.clone());
+                }
+            }
+            json!({"number": 1, "open": true, "pull_requests": [entry]})
+        };
+        for unreadable in [
+            // `merged_at` absent, blank, numeric, an object, a list, a bool.
+            layer(json!({"state": "closed"})),
+            layer(json!({"state": "closed", "merged_at": ""})),
+            layer(json!({"state": "closed", "merged_at": 1_700_000_000})),
+            layer(json!({"state": "closed", "merged_at": {"at": "x"}})),
+            layer(json!({"state": "closed", "merged_at": ["x"]})),
+            layer(json!({"state": "closed", "merged_at": false})),
+            // A state GitHub does not use for a pull request, reachable only
+            // if the merge time were trusted first.
+            layer(json!({"state": "locked", "merged_at": "2026-11-24T22:39:52Z"})),
+            layer(json!({"state": "merged", "merged_at": "2026-11-24T22:39:52Z"})),
+            // An OPEN layer carrying a merge time contradicts itself.
+            layer(json!({"state": "open", "merged_at": "2026-11-24T22:39:52Z"})),
+        ] {
+            assert_eq!(
+                stack_status(&unreadable),
+                LinkStatus::unknown(),
+                "{unreadable}"
+            );
+        }
+        // The two READABLE answers still work: an explicit `null` is "closed
+        // without merging" (that is what makes it a blocker), and a timestamp
+        // is "merged".
+        let closed = stack_status(&layer(json!({"state": "closed", "merged_at": null})));
+        assert_eq!(closed.state, CLOSED);
+        assert!(closed.blocked, "explicitly unmerged: {closed:?}");
+        let merged = stack_status(&layer(
+            json!({"state": "closed", "merged_at": "2026-08-04T11:47:12Z"}),
+        ));
+        assert_eq!(merged.state, MERGED);
+        assert!(!merged.blocked);
     }
 
     /// A document this cannot read is `unknown` — no dot, no layers, no claim.
@@ -3940,7 +4088,7 @@ mod tests {
         .await;
         assert_eq!(refreshed.state, APPROVED);
         let slot = baselines().announce("s2", target.key());
-        let reused = prewarm_with(&target, added, slot, || async {
+        let reused = prewarm_with(&target, added, Some(slot), || async {
             panic!("a hit stamped after the add is reused");
         })
         .await;
@@ -4117,6 +4265,30 @@ mod tests {
         // A plain link is not something `gh` answers about, so it reserves
         // nothing at all.
         assert!(reserve("reserve-probe", "link", "https://example.com/x").is_none());
+
+        // A STACK is warmed but never baselined: no watcher claims one, so a
+        // slot announced here would outlive the link it describes. The chip
+        // observation still happens (`observe` records it, exactly once).
+        let stack = target_of("stack", "https://github.com/acme/widget/stack/10811");
+        let _ = take_prewarm_urls_for_test();
+        reserve("reserve-probe", "stack", stack.key())
+            .expect("a stack is an object `gh` can be asked about")
+            .observe();
+        assert_eq!(
+            bookkeeping_for_test("reserve-probe"),
+            (0, 0),
+            "a stack reserves no add-time baseline"
+        );
+        assert!(
+            claim_add("reserve-probe", &stack).is_none(),
+            "nothing may wait for a baseline a stack never announces"
+        );
+        let recorded = take_prewarm_urls_for_test();
+        assert_eq!(
+            recorded,
+            vec![format!("stack {}", stack.key())],
+            "the chip prewarm still runs exactly once"
+        );
     }
 
     /// One session's unlink is one session's row. The chip cache is shared
