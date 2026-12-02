@@ -1746,6 +1746,10 @@ pub struct SessionRunner {
     /// while it works in its own workspace — and only THAT workspace's
     /// `origin` may be resolved for a bare PR/issue number.
     link_workspace: PathBuf,
+    /// `[ref_abbr]` in force (see [`crate::config::RefAbbrPolicy`]): live, so
+    /// an abbreviation added by a config edit is accepted by the next
+    /// `link_ref` call of this same session.
+    ref_abbr: crate::config::RefAbbrPolicy,
     session: String,
     shared: Arc<Mutex<Shared>>,
     /// The PR watcher's background-registry id. It is aborted when this
@@ -1888,6 +1892,14 @@ impl SessionRunner {
     /// not where it works — needs to call this.
     pub(crate) fn with_link_workspace(mut self, workspace: PathBuf) -> Self {
         self.link_workspace = workspace;
+        self
+    }
+
+    /// Share the factory's `[ref_abbr]` cell, so `link_ref`'s `ref` accepts
+    /// `EE#123` / `EE/stack/66` and a config reload reaches a RUNNING session
+    /// (a snapshot per tool call, exactly like [`crate::config::SandboxPolicy`]).
+    pub(crate) fn with_ref_abbr(mut self, abbr: crate::config::RefAbbrPolicy) -> Self {
+        self.ref_abbr = abbr;
         self
     }
 
@@ -2097,6 +2109,7 @@ impl SessionRunner {
                 agent,
                 store,
                 link_workspace: root.clone(),
+                ref_abbr: crate::config::RefAbbrPolicy::default(),
                 root,
                 session,
                 shared,
@@ -4743,6 +4756,7 @@ impl SessionRunner {
                         let store = self.store.clone();
                         let root = self.root.clone();
                         let link_workspace = self.link_workspace.clone();
+                        let ref_abbr = self.ref_abbr.snapshot();
                         let session = self.session.clone();
                         // These tools are intercepted BY NAME, so the name
                         // alone would let a provider dispatch one this session
@@ -4774,6 +4788,7 @@ impl SessionRunner {
                                         Some(&link_workspace),
                                         &session,
                                         &arguments,
+                                        &ref_abbr,
                                     )
                                     .await?
                                 }

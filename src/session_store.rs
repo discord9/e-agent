@@ -1011,6 +1011,59 @@ pub(crate) fn canonical_ref_url(raw: &str) -> Result<String, String> {
     })
 }
 
+/// The `owner/repo` (lowercased, like every stored identity) a `[ref_abbr]`
+/// value names: a GitHub repository ROOT.
+///
+/// The two bare spellings a `repo` argument already accepts — `owner/repo`
+/// and `github.com/owner/repo` — are normalized to a URL first and then read
+/// by the same URL parser everything else uses, so a configured value can
+/// never mean something this crate would not accept as that repository.
+/// Anything that is not EXACTLY the root — `/pull/N`, `/pull/N/files`, a
+/// deeper path, a port, a query, a fragment, another host — is refused: the
+/// abbreviation stands for a repository, not for an object, and a value that
+/// silently kept a tail would make `EE#1` and `EE/pull/1` disagree.
+pub(crate) fn canonical_repo_root(raw: &str) -> Result<String, String> {
+    let text = raw.trim().trim_end_matches('/');
+    if text.is_empty() {
+        return Err("must be a GitHub repository root, e.g. https://github.com/owner/repo".into());
+    }
+    let normalized = if text.contains("://") {
+        text.to_owned()
+    } else {
+        let bare = text.trim_start_matches('/');
+        let path = bare
+            .strip_prefix("github.com/")
+            .or_else(|| bare.strip_prefix("www.github.com/"))
+            .unwrap_or(bare);
+        format!("https://github.com/{path}")
+    };
+    let parsed = parse_ref_url(&normalized)?;
+    if parsed.port().is_some() || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(
+            "must be a repository root: no port, query or fragment, e.g. https://github.com/owner/repo"
+                .into(),
+        );
+    }
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host.strip_prefix("www.").unwrap_or(&host) != "github.com" {
+        return Err("must be a github.com repository (another host is not served here, and its URL shape differs)".into());
+    }
+    let segments = url_segments(&parsed);
+    let [owner, repo] = segments.as_slice() else {
+        return Err(
+            "must be a repository ROOT such as https://github.com/owner/repo, with no /pull/N or deeper path"
+                .into(),
+        );
+    };
+    // A clone URL (`.../widget.git`) names the same repository — the same
+    // rule the `repo` argument and the `origin` remote already follow.
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    if repo.is_empty() {
+        return Err("must be a repository root, e.g. https://github.com/owner/repo".into());
+    }
+    Ok(format!("{owner}/{repo}").to_ascii_lowercase())
+}
+
 /// The kind a stored row must be UPGRADED to, when a later build learned to
 /// read what its URL denotes.
 ///

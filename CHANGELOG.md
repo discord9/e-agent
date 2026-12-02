@@ -25,6 +25,19 @@ does not yet follow semantic versioning strictly.
 
 ### Added
 
+- **`[ref_abbr]` — short names for the repositories you link often** — a new
+  optional config section maps a short name onto a GitHub repository root
+  (`EE = "https://github.com/GreptimeTeam/greptimedb-enterprise"`; the bare
+  `owner/repo` spelling is normalized). The global table and a project
+  `<workspace>/.e-agent/config.toml` table merge **by name** like `[models]`,
+  and a bad key (1-16 chars of `A-Z a-z 0-9 _ -`, one name per repository) or a
+  value that is not a repository root refuses startup naming the key. The alias
+  is display and input only, never storage: `link_ref`'s `ref` accepts
+  `EE#123`, `EE/issues/45` and `EE/stack/66` (an unknown name is an error
+  naming it, never an `owner` guess), and a chip prints `EE#123` / `EE⧉66`
+  while the popover, `label`, `list_refs` and `unlink_ref` keep the full
+  `owner/repo#123`. The session's own repository keeps its bare `#27`, and both
+  directions hot-reload.
 - **GitHub stacked pull requests are linkable, with one chip per layer** —
 
 - **A delegated subagent that runs past 30 minutes reminds its parent once** —

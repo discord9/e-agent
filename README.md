@@ -574,7 +574,46 @@ into one row, earliest position kept). In
 the web UI each link is a chip: the label stays the full identity
 (`owner/repo#27`), shortened to `#27` when the link lives in the session's own
 repository — that session's
-`origin` already names it — and the chip carries at most one small state dot:
+`origin` already names it, or to `EE#27` when that repository has a
+`[ref_abbr]` name — and the chip carries at most one small state dot:
+
+#### `[ref_abbr]` — short names for the repositories you link often
+
+```toml
+[ref_abbr]
+EE = "https://github.com/GreptimeTeam/greptimedb-enterprise"
+gt = "https://github.com/GreptimeTeam/greptimedb"
+```
+
+The key is the short name, the value a GitHub repository ROOT
+(`https://github.com/owner/repo`; the bare `owner/repo` and
+`github.com/owner/repo` spellings are accepted and normalized). A name is
+1-16 characters of `A-Z a-z 0-9 _ -` — no `#`, `/` or space, because those spell
+`owner/repo#N` and a name carrying one could not be told apart from it — and one
+abbreviation per repository. A global `[ref_abbr]` and a project
+`<workspace>/.e-agent/config.toml` one merge **by name**, like `[models]`: a
+project name replaces the same-named global one and every other global name
+survives. A bad key (unusable name, two names for one repository) or a bad value
+(anything that is not a repository root: a `/pull/27` tail, another host, a
+port, a query) refuses startup with the offending key named.
+
+The alias is **display and input only** — the stored link is still its canonical
+URL, so renaming or dropping an abbreviation never rewrites a row:
+
+- `ref` accepts `EE#123` (the number form in that repository; GitHub still
+  decides pull request vs issue), `EE/issues/45` and `EE/stack/66`. An unknown
+  name is an error naming it — "unknown ref abbreviation" plus the name — never
+  an `owner` guess: a lookup under a repository that merely happens to be called
+  `zz` would link the wrong object. `owner/repo/stack/N` and full URLs keep
+  their existing readings, and `repo` cannot be combined with a name.
+- the chip prints `EE#123` (`EE⧉66` for a stack), while the popover, the
+  `title`, `label`, `list_refs` and `unlink_ref` keep the full
+  `owner/repo#123`. The session's OWN repository keeps its bare `#27` even when
+  it is abbreviated (the same-repository rule wins); the sidebar row, which has
+  no per-session `origin` to compare against, applies the name by repository
+  alone.
+- Both directions are hot-reloaded: a `[ref_abbr]` edit applies to the next
+  `link_ref` call and the next chip/sidebar render, without a restart.
 
 The dot is an 8px **pie**, and it has **two independent axes**, both drawn at
 once. Each colour is one category; a wedge's size says "yes / no", never "how

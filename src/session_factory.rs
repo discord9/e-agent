@@ -214,6 +214,9 @@ pub struct SessionFactory {
     /// `[sandbox]` cell shared with every session's bash / background tools
     /// (hot-reloaded on a `[sandbox]` edit).
     sandbox: SandboxPolicy,
+    /// `[ref_abbr]` cell shared with every session's `link_ref` tool and with
+    /// the web chip/sidebar renderers (hot-reloaded on a `[ref_abbr]` edit).
+    ref_abbr: crate::config::RefAbbrPolicy,
     /// The STARTUP `[sandbox]` policy (`None` = disabled): `run_rust` and its
     /// fork placeholder keep using it, so a reload never changes those mounts.
     rust_sandbox: Option<Sandbox>,
@@ -554,6 +557,17 @@ impl SessionFactory {
             preflight_sandbox(policy, announce)?;
         }
         let sandbox = SandboxPolicy::fixed(startup_sandbox.clone());
+        // Validated at load (see `Config::from_path`), so this cannot fail
+        // here for a config the process already accepted; a config that DOES
+        // fail refuses startup with the offending key named.
+        let ref_abbr = crate::config::RefAbbrPolicy::fixed(
+            config
+                .as_ref()
+                .map(Config::ref_abbr)
+                .transpose()
+                .context("cannot use [ref_abbr]")?
+                .unwrap_or_default(),
+        );
         // run_rust is opt-in, user-level, and preflighted fail-closed.
         #[rustfmt::skip]
         let code_mode = config.as_ref().map(Config::code_mode_enabled).unwrap_or(false);
@@ -589,6 +603,7 @@ impl SessionFactory {
             model: model_override_flag,
             local_sessions: LocalSessionRegistry::default(),
             sandbox,
+            ref_abbr,
             rust_sandbox: startup_sandbox,
             code_mode,
             read_only,
@@ -736,6 +751,13 @@ impl SessionFactory {
         self.reloadable.read().unwrap().config.clone()
     }
 
+    /// The live `[ref_abbr]` cell. Session runners snapshot it per
+    /// `link_ref` call and the web views per request, so a `[ref_abbr]` edit
+    /// is live without a restart — the same rule as [`Self::sandbox`].
+    pub fn ref_abbr(&self) -> crate::config::RefAbbrPolicy {
+        self.ref_abbr.clone()
+    }
+
     /// The cached ChatGPT credentials, loading them from disk on first use
     /// (a login after start is picked up without a restart). Read-only for
     /// the account/quota overview: no network on the factory side.
@@ -821,6 +843,7 @@ impl SessionFactory {
             &self.reloadable,
             &self.root,
             &self.sandbox,
+            &self.ref_abbr,
             self.profile.as_deref(),
             &self.base_url,
             &self.model,
@@ -839,6 +862,7 @@ impl SessionFactory {
         let root = self.root.clone();
         let reloadable = self.reloadable.clone();
         let sandbox = self.sandbox.clone();
+        let ref_abbr = self.ref_abbr.clone();
         let profile = self.profile.clone();
         let base_url = self.base_url.clone();
         let model = self.model.clone();
@@ -864,6 +888,7 @@ impl SessionFactory {
                     &reloadable,
                     &root,
                     &sandbox,
+                    &ref_abbr,
                     profile.as_deref(),
                     &base_url,
                     &model,
@@ -872,7 +897,7 @@ impl SessionFactory {
                     ReloadResult::Reloaded => {
                         if announce {
                             tracing::info!(
-                                "e-agent: config reloaded: new sessions, `/model` switches and the next bash/background dispatch use the updated config; \
+                                "e-agent: config reloaded: new sessions, `/model` switches, the next bash/background dispatch and the next `link_ref` call (incl. the updated [ref_abbr]) use the updated config; \
                                  the [session] backend and web-search key changes still need a restart"
                             );
                         }
@@ -1181,6 +1206,7 @@ impl SessionFactory {
         .with_subagent_context_window(subagent_context_window)
         .with_roles_root(self.root.clone())
         .with_sandbox(self.sandbox.clone())
+        .with_ref_abbr(self.ref_abbr.clone())
         .with_local_sessions(self.local_sessions.clone())
         .record_background_tasks_in(self.root.clone(), &session, store.clone())
         .with_persist_store(self.backend.clone());
@@ -1339,7 +1365,8 @@ impl SessionFactory {
         let runner = runner
             .with_background_tasks(background.clone())
             .with_ref_watch()
-            .with_user_input_allowed();
+            .with_user_input_allowed()
+            .with_ref_abbr(self.ref_abbr());
         Ok(SessionBuild {
             runner,
             handle,
@@ -1416,6 +1443,7 @@ impl SessionFactory {
             model: None,
             local_sessions: LocalSessionRegistry::default(),
             sandbox: SandboxPolicy::fixed(None),
+            ref_abbr: crate::config::RefAbbrPolicy::default(),
             rust_sandbox: None,
             code_mode: false,
             read_only: false,
@@ -2091,10 +2119,12 @@ fn sandbox_inputs(
 /// when) its parsed inputs changed. The shared core of
 /// [`SessionFactory::reload_config`] and the watcher task (which holds the
 /// reloadable state and the `[sandbox]` cell, not the factory).
+#[allow(clippy::too_many_arguments)]
 fn reload_config_at(
     reloadable: &RwLock<ReloadableState>,
     root: &Path,
     sandbox: &SandboxPolicy,
+    ref_abbr: &crate::config::RefAbbrPolicy,
     profile: Option<&str>,
     base_url: &Option<String>,
     model: &Option<String>,
@@ -2165,11 +2195,19 @@ fn reload_config_at(
     } else {
         None
     };
+    // `[ref_abbr]` is validated by the merge/load already; the reload keeps
+    // the previous table on a bad edit rather than installing a half-parsed
+    // one, exactly like `[sandbox]`.
+    let abbr = match loaded.as_ref().map(Config::ref_abbr).transpose() {
+        Ok(abbr) => abbr.unwrap_or_default(),
+        Err(error) => return ReloadResult::Rejected(format!("{error:#}")),
+    };
     let result = apply_reloaded_config(&mut state, loaded, profile, base_url, model);
     if matches!(result, ReloadResult::Reloaded) {
         if let Some(policy) = policy {
             sandbox.replace(policy);
         }
+        ref_abbr.replace(abbr);
         state.source_global = new_global.clone();
         state.source_project = new_project.clone();
         drop(state);

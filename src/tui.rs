@@ -1259,6 +1259,7 @@ fn btw_context(
         context_window: state.context_window,
         workspace: state.workspace.clone()?,
         sandbox: state.sandbox.clone()?,
+        ref_abbr: state.factory.as_ref()?.ref_abbr(),
         read_only: state.read_only,
         background: state.background.clone()?,
         sessions: state.sessions.clone()?,

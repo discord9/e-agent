@@ -982,6 +982,14 @@ async function main(){
           { kind: "pr", url: "https://github.com/acme/other/pull/47", label: "acme/other#47", short: "#47" }]),
         // 非 GitHub 的那一条跳过，同行的 GitHub 链接照画。
         sbRow("sid-nongithub", "非 GitHub 的 PR", [sbNonGithub, sbRef(33)]),
+        // 配了 `[ref_abbr]` 的仓库：服务端给的 `short` 是 `EE#123`，行内整串照印
+        // （不压缩、不去掉名字）；tooltip 仍是完整 `owner/repo#123`。
+        sbRow("sid-abbr", "简称仓库", [
+          { kind: "pr",
+            url: "https://github.com/GreptimeTeam/greptimedb-enterprise/pull/123",
+            label: "GreptimeTeam/greptimedb-enterprise#123", short: "EE#123" },
+          sbRef(21),
+        ]),
         sbRow("sid-plain", "没有链接的会话", []),
         // title 是可空的手工字段：无标题不代表「不是主会话」。
         sbRow("sid-no-title", null, [sbRef(31)]),
@@ -1058,6 +1066,15 @@ async function main(){
       focusedChk("the same number in two repos is two links, both drawn",
         sbDrawn(sbRowFor("跨仓库同号")) === "●47●47",
         "drawn=" + JSON.stringify(sbDrawn(sbRowFor("跨仓库同号"))));
+      const sbAbbrRow = sbRowFor("简称仓库");
+      const sbAbbrItems = sbAbbrRow ? sbAbbrRow.querySelectorAll(".tree-ref") : [];
+      focusedChk("[ref_abbr] the sidebar row prints the configured name (EE#123), tooltip keeps the full repo",
+        sbDrawn(sbAbbrRow) === "●EE#123●21"
+        && sbAbbrItems.length === 2
+        && sbAbbrItems[0].title === "GreptimeTeam/greptimedb-enterprise#123"
+        && sbAbbrItems[1].title === "#21",
+        "drawn=" + JSON.stringify(sbDrawn(sbAbbrRow))
+        + " tip=" + JSON.stringify(sbAbbrItems[0] && sbAbbrItems[0].title));
       focusedChk("a compressed item's tooltip still names the whole #number",
         (() => {
           const line = (sbRowFor("两个相邻编号") || { querySelector: () => null }).querySelector(".tree-refs");
@@ -1444,6 +1461,41 @@ async function main(){
       focusedChk("one chip per LINKED ref (a stack layer IS one of them, drawn in its group)",
         chips9.filter((c)=>c.getAttribute("data-ref-url")).length===9
         && chips9.length===9, "got "+chips9.length);
+      /* ---- `[ref_abbr]`：短名只在 chip 正文 --------------------------------
+         服务端在链接的仓库配了简称时给的 `short` 是 `EE#123` / `EE⧉66`；`label`
+         仍是完整身份（`owner/repo#123`）。chip 正文印短名（`⧉` 后照旧插一个
+         空格：`EE⧉ 66`），aria-label 和浮层的标题行保留完整仓库名 —— 短名只
+         替换 `owner/repo` 这一层前缀，任何地方都不冒充完整仓库名。 */
+      {
+        const abbrUrl="https://github.com/GreptimeTeam/greptimedb-enterprise/pull/123";
+        const abbrStackUrl="https://github.com/GreptimeTeam/greptimedb-enterprise/stack/66";
+        const savedRefs=state.sessionRefs.refs, savedStatuses=state.sessionRefs.statuses;
+        state.sessionRefs.refs=[
+          {kind:"pr", url:abbrUrl, label:"GreptimeTeam/greptimedb-enterprise#123", short:"EE#123"},
+          {kind:"stack", url:abbrStackUrl, label:"GreptimeTeam/greptimedb-enterprise⧉66", short:"EE⧉66"},
+        ];
+        state.sessionRefs.statuses={};
+        renderChatRefs();
+        const abbrChip=chipFor(abbrUrl);
+        const abbrLink=abbrChip ? abbrChip.querySelector(".chat-ref-link") : null;
+        const abbrPopLabel=abbrChip ? abbrChip.querySelector(".chat-ref-popover-label") : null;
+        const abbrStackChip=chipFor(abbrStackUrl);
+        const abbrStackLink=abbrStackChip ? abbrStackChip.querySelector(".chat-ref-link") : null;
+        focusedChk("[ref_abbr] prints the configured name in the chip body (EE#123)",
+          !!abbrLink && String(abbrLink.textContent)==="EE#123",
+          "text="+JSON.stringify(abbrLink && abbrLink.textContent));
+        focusedChk("[ref_abbr] keeps the whole repository in the aria-label and the popover title",
+          !!abbrLink && String(abbrLink.getAttribute("aria-label")||"").includes("greptimedb-enterprise")
+          && !!abbrPopLabel && String(abbrPopLabel.textContent||"").includes("greptimedb-enterprise"),
+          "aria="+JSON.stringify(abbrLink && abbrLink.getAttribute("aria-label"))
+          +" pop="+JSON.stringify(abbrPopLabel && abbrPopLabel.textContent));
+        focusedChk("[ref_abbr] a stack chip prints EE⧉ 66 (marker and name, one space)",
+          !!abbrStackLink && String(abbrStackLink.textContent)==="EE⧉ 66",
+          "text="+JSON.stringify(abbrStackLink && abbrStackLink.textContent));
+        state.sessionRefs.refs=savedRefs;
+        state.sessionRefs.statuses=savedStatuses;
+        renderChatRefs();
+      }
       /* stack：**四颗各自独立的 chip** —— `(⧉ 10811): (● 10803) -> (● 10804) -> …`。
          stack 自己一颗（`.chat-ref-chip.stack`，`⧉` 和号之间有一个空格），紧跟一个
          纯文本 `:`（在 chip 外面），之后每层一颗**真的 PR chip**（`.chat-ref-chip.pr`：

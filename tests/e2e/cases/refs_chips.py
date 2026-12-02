@@ -87,6 +87,10 @@ def layer_ref(number):
 
 # 五条 PR + 两条 stack + 六条普通链接：普通链接只为把条带撑到溢出（滚轮用例），
 # 没有状态也没有点。
+# `[ref_abbr]`：服务端给配了简称的仓库返回 `short` = `EE#123`，`label` 仍是完整
+# 身份（`owner/repo#123`）。它排在最后：前面的序/计数断言都按位置取值。
+URL_EE = "https://github.com/GreptimeTeam/greptimedb-enterprise/pull/123"
+
 MAIN_REFS = [
     {"url": URL_A, "kind": "pr", "label": "acme/widget#1", "short": "#1"},
     {"url": URL_B, "kind": "pr", "label": "acme/widget#2", "short": "#2"},
@@ -99,6 +103,9 @@ MAIN_REFS = [
     {"url": "https://docs.acme.dev/rfc/%02d-refs-chips" % n, "kind": "link",
      "label": "docs.acme.dev/rfc/%02d" % n, "short": "docs/rfc-%02d-chips" % n}
     for n in range(1, 7)
+] + [
+    {"url": URL_EE, "kind": "pr",
+     "label": "GreptimeTeam/greptimedb-enterprise#123", "short": "EE#123"},
 ]
 
 # 条带上的 chip 数（不是链接数）：普通链接/PR 一条一颗；stack 一条 = stack 自己一颗
@@ -418,6 +425,24 @@ async def run_refs_chips(c):
         ".chat-ref-chip.link .chat-ref-dot", "els => els.length")
     c.check("普通链接（kind=link）没有状态点：从未观测不等于 unknown",
             plain_dots == 0, "dots=%d" % plain_dots)
+
+    # ---- `[ref_abbr]`：短名只在 chip 正文，完整仓库名留在 tooltip/浮层 -----
+    abbr = await c.page.evaluate("""() => {
+      const chip = document.querySelector('.chat-ref-chip[data-ref-url="%s"]');
+      if (!chip) return null;
+      const link = chip.querySelector('.chat-ref-link');
+      const pop = chip.querySelector('.chat-ref-popover-label');
+      return {
+        text: link ? link.textContent : null,
+        aria: link ? link.getAttribute('aria-label') : null,
+        pop: pop ? pop.textContent : null,
+      };
+    }""" % URL_EE)
+    c.check("[ref_abbr] chip 正文印简称 `EE#123`（不是 owner/repo#123）",
+            bool(abbr) and abbr["text"] == "EE#123", str(abbr))
+    c.check("[ref_abbr] 完整仓库名保留在 tooltip（aria-label）与浮层标题行里",
+            bool(abbr) and "greptimedb-enterprise" in (abbr["aria"] or "")
+            and "greptimedb-enterprise" in (abbr["pop"] or ""), str(abbr))
 
     # ---- stack：一组 chip（stack 自己一颗 + 每层一颗 PR chip）------------
     # 形状：`(⧉ 10811): (● 10803) -> (● 10804) -> (● 10691) -> (● 10810)`。
