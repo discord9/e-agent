@@ -457,7 +457,7 @@ the web UI each link is a chip: the label stays the full identity
 repository — that session's
 `origin` already names it — and the chip carries at most one small state dot:
 
-The dot is a 10px **pie**, and it has **two independent axes**, both drawn at
+The dot is an 8px **pie**, and it has **two independent axes**, both drawn at
 once. Each colour is one category; a wedge's size says "yes / no", never "how
 many", and there is no outline around the pie — its edge is the state colour
 itself:

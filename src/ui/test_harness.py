@@ -12359,10 +12359,10 @@ _refs_dot_ring = _rule('.chat-ref-dot.open::before, .chat-ref-dot.unknown::befor
 _refs_dot_ok = (
     bool(_refs_dot_base) and bool(_refs_dot_after) and bool(_refs_dot_blocked)
     and bool(_refs_dot_flat) and bool(_refs_dot_ring)
-    and 'width: 10px' in _refs_dot_base and 'height: 10px' in _refs_dot_base
+    and 'width: 8px' in _refs_dot_base and 'height: 8px' in _refs_dot_base
     and 'box-sizing: border-box' in _refs_dot_base
     and 'border-radius: 50%' in _refs_dot_base
-    and 'position: relative' in _refs_dot_base        # 伪元素的包含块 = 整个 10px
+    and 'position: relative' in _refs_dot_base        # 伪元素的包含块 = 整个 8px
     and 'background: var(--dot-c)' in _refs_dot_base
     and '--dot-c: var(--base1)' in _refs_dot_base     # 没有 state 类 = 草稿灰
     and 'border:' not in _refs_dot_base               # 没有墨壳：边缘就是状态色
@@ -12391,7 +12391,7 @@ _refs_dot_ok = (
     and 'linear-gradient' not in _refs_dot_base
     and '.chat-ref-dot.needs' not in _usage_css)
 print(("PASS" if _refs_dot_ok else "FAIL")
-      + " dot states: 10px pie, solid state colour, 1.5px hollow ring, orange right half")
+      + " dot states: 8px pie, solid state colour, 1.5px hollow ring, orange right half")
 # 侧栏的点：饼比旧点宽 4px，编号前留 1px 外边距；行高不变（行高由 .tree-refs 的
 # line-height 决定，外边距不参与）。
 _refs_tree_dot = _rule('.tree-refs .tree-ref-dot')

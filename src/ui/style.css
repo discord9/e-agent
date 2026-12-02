@@ -509,7 +509,7 @@
   .chat-ref-chip.pr { border-color: var(--green); }
   .chat-ref-chip.issue { border-color: var(--blue); }
   .chat-ref-chip.link { border-color: var(--yellow); }
-  /* 链接状态点：chip 上只允许一张 10px 的饼，文字细节只进 tooltip / 展开行，
+  /* 链接状态点：chip 上只允许一张 8px 的饼，文字细节只进 tooltip / 展开行，
      绝不挤占 `owner/repo#N` 和 `×` 的位置。
      饼按颜色分块，扇形大小只表达「有 / 没有」，不表达数量：
        · 大块状态色 = `state`（这是什么：草稿/进行中/可合/已批准/已合并/已关闭）
@@ -517,12 +517,12 @@
      所以草稿+冲突 = 左灰右橙、可合+要求修改 = 左绿右橙，两块同时可见，谁也不
      吃掉谁；没有 `blocked` 时整圆就是状态色。空心饼（open/unknown）只留一圈
      1.5px 的状态色环带 = 还没有结论，橙色那块照旧是实心扇形。终态（merged/
-     closed）不画橙块，见 sessions.js 的 chatRefDotClass。10px 仍小于 chip 的
-     18px 行盒和侧栏的 14.84px 行高，两处高度都不变。 */
+     closed）不画橙块，见 sessions.js 的 chatRefDotClass。8px 比旧点宽 2px，chip 和侧栏的
+     行高都不变。 */
   .chat-ref-dot {
-    position: relative;          /* 伪元素的包含块 = 整个 10px 圆 */
-    width: 10px;
-    height: 10px;
+    position: relative;
+    width: 8px;
+    height: 8px;
     box-sizing: border-box;
     flex: none;
     border-radius: 50%;
@@ -2287,7 +2287,7 @@
   .tree-refs .tree-ref-dot {
     display: inline-block;
     vertical-align: middle;
-    /* 饼比旧点宽 4px，编号前留 1px。外边距不参与行高，行高不动。 */
+    /* 点紧贴编号，留 1px。外边距不参与行高，行高不动。 */
     margin-right: 1px;
   }
   .tree-row:hover .tree-refs,

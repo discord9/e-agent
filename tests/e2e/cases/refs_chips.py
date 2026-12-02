@@ -266,9 +266,9 @@ async def run_refs_chips(c):
             order[:5] == [URL_A, URL_B, URL_C, URL_D, URL_E], str(order[:5]))
 
     dA = await dot(URL_A)
-    c.check("ready：#1 的点类是 chat-ref-dot ready，整圆实心绿 %s，直径 10px" % GREEN,
+    c.check("ready：#1 的点类是 chat-ref-dot ready，整圆实心绿 %s，直径 8px" % GREEN,
             dA["cls"] == "chat-ref-dot ready" and dA["bg"] == GREEN
-            and dA["w"] == "10px" and dA["h"] == "10px", str(dA))
+            and dA["w"] == "8px" and dA["h"] == "8px", str(dA))
     dB = await dot(URL_B)
     c.check("open：#2 空心蓝（背景透明、1.5px 环带 %s 在 ::before 上）" % BLUE,
             dB["cls"] == "chat-ref-dot open" and dB["bg"] == TRANSPARENT

@@ -9,3 +9,6 @@ vox_vitae_toolkit
 
 # Local scratch (agent artifacts); keep ignored like .e-agent/
 /tmp/
+
+# Experiment corpus (multi-GB JSONL/TSV); never commit
+/exp/
