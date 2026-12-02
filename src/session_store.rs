@@ -4057,9 +4057,18 @@ impl SessionStore {
     /// [`Self::list_meta`] does. `None` when the session has no metadata row
     /// (transcripts created before the audit table, or seeded directly by a
     /// test).
+    ///
+    /// STRICT on purpose: a snapshot that EXISTS but cannot be read (an
+    /// unreadable sidecar, a damaged file with no parsable snapshot) is an
+    /// error, never a silent `None`. A caller that acts on a missing row — a
+    /// resume that would otherwise assume "no recorded role" and spawn a
+    /// `read_only` role with write tools — must be able to tell the two
+    /// apart. Damaged rows are still tolerated while some snapshot remains
+    /// readable (the sidecar is an append-only log, so the newest parsable
+    /// snapshot wins, exactly as in the lenient read).
     pub async fn meta_snapshot(&self, root: &Path, session: &str) -> Result<Option<SessionMeta>> {
         match self {
-            SessionStore::Jsonl => jsonl_read_meta_snapshot(root, session),
+            SessionStore::Jsonl => jsonl_read_meta_snapshot_strict(root, session),
             #[cfg(feature = "greptime")]
             SessionStore::Greptime {
                 session: greptime_session,
@@ -4845,6 +4854,50 @@ fn jsonl_read_meta_snapshot(root: &Path, session: &str) -> anyhow::Result<Option
         if let Ok(meta) = serde_json::from_str::<SessionMeta>(&line) {
             latest = Some(meta);
         }
+    }
+    Ok(latest)
+}
+
+/// Strict sibling of [`jsonl_read_meta_snapshot`], for a caller that must
+/// NOT confuse "this session has no metadata snapshot" with "its snapshot
+/// could not be read". A missing sidecar is still `Ok(None)` and `NotFound`
+/// is the only tolerated `open` error; an unreadable sidecar, a line-read
+/// error, or a file where NOT ONE non-blank line parses is an error.
+///
+/// Damaged rows are tolerated while any snapshot survives: the sidecar is an
+/// append-only log of complete snapshots, so the newest PARSABLE one wins
+/// exactly as it does in the lenient read — an old damaged history row is not
+/// fatal, only a file with no usable snapshot at all is.
+fn jsonl_read_meta_snapshot_strict(
+    root: &Path,
+    session: &str,
+) -> anyhow::Result<Option<SessionMeta>> {
+    let path = jsonl_meta_sidecar_path(root, session)?;
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(anyhow::Error::new(error)
+                .context(format!("cannot read session metadata `{}`", path.display())));
+        }
+    };
+    let mut latest: Option<SessionMeta> = None;
+    let mut damaged = 0usize;
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line.context(format!("cannot read session metadata `{}`", path.display()))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<SessionMeta>(&line) {
+            Ok(meta) => latest = Some(meta),
+            Err(_) => damaged += 1,
+        }
+    }
+    if latest.is_none() && damaged > 0 {
+        anyhow::bail!(
+            "cannot read session metadata `{}`: no parsable metadata snapshot",
+            path.display()
+        );
     }
     Ok(latest)
 }

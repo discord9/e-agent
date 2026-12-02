@@ -277,7 +277,11 @@ resume actually uses. An explicit `role` still wins over the recorded one. A
 recorded role whose template no longer exists fails the resume with "the
 recorded role `x` no longer exists; pass `role:` explicitly" instead of
 silently falling back to the default subagent model; a session that recorded no
-role keeps using that default.
+role keeps using that default. A metadata snapshot that exists but cannot be
+read (a damaged sidecar, no snapshot left intact) fails the resume too — it is
+never read as "no recorded role", which would drop a `read_only` role's policy
+and hand the child write tools. An explicit `role` is resolved without touching
+that metadata at all.
 
 A live parent and one of its currently registered child sessions may use
 `send_message` for direct progress messages: the parent targets the child's

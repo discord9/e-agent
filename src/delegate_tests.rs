@@ -1681,6 +1681,136 @@ async fn resume_of_a_session_with_no_recorded_role_uses_the_default_model() {
     unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
 }
 
+/// The JSONL metadata sidecar a session's snapshots are appended to
+/// (mirrors `session_store`'s private sidecar path).
+fn meta_sidecar(root: &std::path::Path, session: &str) -> std::path::PathBuf {
+    root.join(".e-agent/sessions")
+        .join(format!("{session}.meta.jsonl"))
+}
+
+#[tokio::test]
+// Test-only env isolation: the std Mutex guard is held across .execute()
+// awaits to serialize XDG_CONFIG_HOME mutation with roles.rs tests.
+#[allow(clippy::await_holding_lock)]
+async fn resume_without_role_needs_a_usable_metadata_snapshot() {
+    let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let xdg = temp.path().join("xdg-empty");
+    std::fs::create_dir_all(&xdg).unwrap();
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
+
+    let directory = temp.path().join("agents");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("fixer.md"), "You fix things.").unwrap();
+    let root = temp.path().join("sessions");
+    seed_subagent_session(&root, "sub-damaged-meta", Some("fixer")).await;
+    // Keep the one usable snapshot the spawn wrote for phase 2 below.
+    let sidecar = meta_sidecar(&root, "sub-damaged-meta");
+    let usable = std::fs::read_to_string(&sidecar).unwrap();
+
+    let (url, captured) = capturing_model().await;
+    let routed = url.clone();
+    let mut tool = delegate_with_url(temp.path(), "http://localhost".into())
+        .persist_sessions(root.clone())
+        .with_roles_root(temp.path().to_path_buf())
+        .with_role_model_source(Arc::new(move |role: &str| {
+            (role == "fixer").then(|| (chat_model(routed.clone(), "fixer-model"), None))
+        }));
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    tool.set_event_sender(sender);
+    let resume = || {
+        json!({
+            "task": "follow-up",
+            "resume": "sub-damaged-meta",
+            "workspace": temp.path().to_str().unwrap()
+        })
+    };
+
+    // 1. A sidecar with NO usable snapshot is an unreadable role, not "no
+    //    recorded role": the resume fails closed and starts nothing (reading
+    //    it as roleless would spawn the fixer session with the default
+    //    policy instead of the role's).
+    std::fs::write(&sidecar, "{\"session_id\": \"sub-damaged-meta\"").unwrap();
+    let error = tool.execute(resume()).await.unwrap_err();
+    assert!(
+        error.contains("cannot resume session `sub-damaged-meta`"),
+        "{error}"
+    );
+    assert!(error.contains("no parsable metadata snapshot"), "{error}");
+    assert!(
+        tool.sessions.list().is_empty(),
+        "a resume that cannot read its role must not start a subagent"
+    );
+
+    // 2. A damaged HISTORY row is not fatal while a later snapshot survives:
+    //    the append-only log's newest parsable snapshot still decides.
+    std::fs::write(&sidecar, format!("not a snapshot\n{usable}")).unwrap();
+    tool.execute(resume()).await.unwrap();
+    await_completion(&mut receiver).await;
+    let request = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+    assert!(request.contains("\"model\":\"fixer-model\""), "{request}");
+    assert!(request.contains("You fix things."), "{request}");
+
+    unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+}
+
+#[tokio::test]
+// Test-only env isolation: the std Mutex guard is held across .execute()
+// awaits to serialize XDG_CONFIG_HOME mutation with roles.rs tests.
+#[allow(clippy::await_holding_lock)]
+async fn explicit_role_resume_ignores_a_damaged_metadata_sidecar() {
+    let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let xdg = temp.path().join("xdg-empty");
+    std::fs::create_dir_all(&xdg).unwrap();
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
+
+    let directory = temp.path().join("agents");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("fixer.md"), "You fix things.").unwrap();
+    std::fs::write(directory.join("reviewer.md"), "You review things.").unwrap();
+    let root = temp.path().join("sessions");
+    seed_subagent_session(&root, "sub-damaged-meta-explicit", Some("fixer")).await;
+    // The same unusable sidecar as the no-role case: a caller that NAMES the
+    // role never depends on it, because the recorded role would be discarded.
+    std::fs::write(
+        meta_sidecar(&root, "sub-damaged-meta-explicit"),
+        "{\"session_id\": ",
+    )
+    .unwrap();
+
+    let (url, captured) = capturing_model().await;
+    let routed = url.clone();
+    let mut tool = delegate_with_url(temp.path(), "http://localhost".into())
+        .persist_sessions(root)
+        .with_roles_root(temp.path().to_path_buf())
+        .with_role_model_source(Arc::new(move |role: &str| match role {
+            "fixer" => Some((chat_model(routed.clone(), "fixer-model"), None)),
+            "reviewer" => Some((chat_model(routed.clone(), "reviewer-model"), None)),
+            _ => None,
+        }));
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    tool.set_event_sender(sender);
+    tool.execute(json!({
+        "task": "review it",
+        "role": "reviewer",
+        "resume": "sub-damaged-meta-explicit",
+        "workspace": temp.path().to_str().unwrap()
+    }))
+    .await
+    .unwrap();
+    await_completion(&mut receiver).await;
+    let request = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+    assert!(
+        request.contains("\"model\":\"reviewer-model\""),
+        "{request}"
+    );
+    assert!(request.contains("You review things."), "{request}");
+    assert!(!request.contains("fixer-model"), "{request}");
+
+    unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+}
+
 #[tokio::test]
 // Test-only env isolation: the std Mutex guard is held across .execute()
 // awaits to serialize XDG_CONFIG_HOME mutation with roles.rs tests.

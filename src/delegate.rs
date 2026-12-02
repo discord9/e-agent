@@ -1873,14 +1873,20 @@ impl Tool for Delegate {
                 }
                 // The role the spawning delegate RECORDED for this session
                 // (this session's own metadata snapshot — never a list
-                // projection, which would read every sibling). A broken
-                // metadata read fails the resume: guessing a role would spawn
-                // the child on the wrong model.
-                let recorded_role = temp_store
-                    .meta_snapshot(&root, &id)
-                    .await
-                    .map_err(|error| format!("cannot read session `{id}` metadata: {error:#}"))?
-                    .and_then(|meta| meta.role);
+                // projection, which would read every sibling). Read ONLY when
+                // the caller named no role: a named role wins anyway, so a
+                // damaged metadata sidecar must not block it. When it IS the
+                // deciding input, an unreadable snapshot fails the resume
+                // instead of being read as "no recorded role" — that mistake
+                // would spawn a read_only child with write tools.
+                let recorded_role = match named_plan.is_some() {
+                    true => None,
+                    false => temp_store
+                        .meta_snapshot(&root, &id)
+                        .await
+                        .map_err(|error| format!("cannot resume session `{id}`: {error:#}"))?
+                        .and_then(|meta| meta.role),
+                };
                 Some((id, located, recorded_role))
             }
             None => None,
