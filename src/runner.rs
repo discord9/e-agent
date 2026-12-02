@@ -1089,6 +1089,13 @@ impl SessionHandle {
         }
         if let Some(request) = shared.waiting_input.as_ref() {
             if call_id.as_deref() == Some(request.call_id.as_str()) {
+                // The ask is already taken (another frontend answered it and the
+                // runner has not retired it yet). That is a lost race, not a
+                // malformed body: answer Conflict BEFORE judging the text, or a
+                // client that lost would be told its request shape was wrong.
+                if shared.input_claimed {
+                    return PromptSubmission::Conflict;
+                }
                 // One text answers a ONE-question ask (the TUI composer and an
                 // ACP permission question). A batch of questions needs one
                 // answer per id, which only `submit_answers` can carry.

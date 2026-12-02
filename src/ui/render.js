@@ -1838,6 +1838,15 @@ function renderWaitingCard(waiting, question) {
   els.waitingInputQuestions.appendChild(card);
 }
 
+/* 一次请求的「点选答案」只对这次请求有意义：面板收起（已答完或作废）就释放，
+   否则每张卡的选择会一直留在 state 里。草稿不动——它有意按 call_id 保留。 */
+function forgetWaitingChoices(callId, sid, wid) {
+  const prefix = waitingDraftKey(callId, sid, wid) + ":";
+  for (const key of Object.keys(state.waitingChoices)) {
+    if (key.startsWith(prefix)) delete state.waitingChoices[key];
+  }
+}
+
 /* 1 问的题干与选项列表（历史 DOM 形状：题干一行 + 一行选项按钮）。格式无效
    时仍把服务器给的题干原样显示出来，便于对着错误横幅判断。 */
 function renderWaitingSingleQuestion(waiting, options) {
@@ -1960,6 +1969,7 @@ function clearWaitingInput(restoreDraft = true) {
       els.promptInput.value = previous.priorDraft || "";
       autosizeInput();
     }
+    forgetWaitingChoices(previous.callId, previous.sid, previous.wid);
   }
   state.waitingInput = null;
   state.waitingSubmit = null;

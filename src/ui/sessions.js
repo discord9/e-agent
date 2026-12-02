@@ -2914,11 +2914,19 @@ async function submitWaitingAnswer(optionId) {
     if (!captured.accepted && state.waitingSubmit === captured) state.waitingSubmit = null;
     if (stillDisplayed()) {
       if (!captured.accepted) {
-        // 提交失败后问题仍然有效：重新启用选项按钮（严格问题的 composer 继续
-        // 保持不可回答，选项只能走按钮且 id 必须原样）。
+        // 提交失败后问题仍然有效：选项按钮与每张卡的输入框都恢复可编辑——纯
+        // 文本卡必须能改写重发，否则「保留答案」只是能原样重发同一条错误答案。
+        // （严格问题的 composer 继续不可回答：选项只能走按钮且 id 必须原样。）
         for (const button of els.waitingInputQuestions.querySelectorAll("button")) {
           button.disabled = false;
           if (!captured.multi) button.classList.remove("chosen");
+        }
+        const waiting = state.waitingInput;
+        if (waiting && waiting.cards) {
+          for (const question of waiting.questions) {
+            const entry = waiting.cards[question.id];
+            if (entry && entry.input) entry.input.disabled = false;
+          }
         }
       }
       if (captured.multi) {

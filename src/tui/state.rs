@@ -1171,7 +1171,14 @@ impl TuiState {
             return false;
         };
         let id = question.id.clone();
-        self.waiting_answers.push((id, text));
+        // Re-answering the question on screen REPLACES its earlier answer; only
+        // a fresh question appends. Appending a retry would send the same id
+        // twice and the runner would refuse the set for a duplicate.
+        if self.waiting_answers.len() > self.waiting_index {
+            self.waiting_answers[self.waiting_index] = (id, text);
+        } else {
+            self.waiting_answers.push((id, text));
+        }
         if self.waiting_answers.len() < self.waiting_questions.len() {
             self.waiting_index += 1;
             self.show_waiting_question();
@@ -1185,14 +1192,31 @@ impl TuiState {
                 true
             }
             crate::runner::PromptSubmission::Invalid(error) => {
-                // Nothing was accepted: keep every collected answer so the
-                // last one can simply be re-entered.
+                // Nothing was accepted: keep the collected answers and go back
+                // to the question the runner BLAMED (it writes its id), so the
+                // human fixes the answer that was refused. Without a named
+                // question the last one stays on screen and its answer is
+                // replaced on the next Enter.
                 self.waiting_answers = answers;
+                if let Some(index) = self.blamed_question_index(&error) {
+                    self.waiting_answers.truncate(index);
+                    self.waiting_index = index;
+                    self.show_waiting_question();
+                }
                 self.push_line(error, LineKind::Dim);
                 false
             }
             _ => false,
         }
+    }
+
+    /// The index of the question a runner `Invalid` text blames: it writes
+    /// `question {id}: …` per question, so a retry can re-ask the answer that
+    /// was actually refused instead of the last one.
+    fn blamed_question_index(&self, error: &str) -> Option<usize> {
+        self.waiting_questions
+            .iter()
+            .position(|question| error.contains(&format!("question {}:", question.id)))
     }
 
     /// Submit the typed answer for the question on screen.

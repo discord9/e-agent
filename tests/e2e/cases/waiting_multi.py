@@ -23,6 +23,24 @@ async def run_waiting_multi(c):
         '{"id":"window","prompt":"什么时候上线？"}]}\n\n'
     )
 
+    # 第一次提交被拒（409），第二次才接受：4xx 之后卡片必须仍可编辑，否则纯
+    # 文本卡只能原样重发同一条错误答案。
+    attempts = {"n": 0}
+
+    async def prompt_handler(route, url, method):
+        body = route.request.post_data or ""
+        c.records["prompt"].append((url, body))
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return await route.fulfill(status=409, content_type="text/plain",
+                                       body="input request already answered")
+        return await route.fulfill(status=202, content_type="application/json", body="{}")
+
+    c.extra_handlers.append((
+        lambda url, method: method == "POST" and url.endswith("/prompt"),
+        prompt_handler,
+    ))
+
     await c.start()
     await c.open_sidebar()
     await c.page.locator("#sidebarTree .tree-row", has_text="多问题会话").first \
@@ -65,14 +83,31 @@ async def run_waiting_multi(c):
     await window.locator(".pending-question-input").fill("明天上午")
     c.check("所有卡答完才可提交", await send.is_enabled(), "")
 
+    # 第一次提交：409（被另一端抢先）。
     await send.click()
-    await c.page.wait_for_function("() => (state.waitingSubmit || {}).accepted === true")
+    await c.page.wait_for_function("() => !document.getElementById('waitingInputError').hidden")
+    c.check("4xx 后错误可见、卡片仍可编辑",
+            "HTTP 409" in (await c.page.locator("#waitingInputError").text_content())
+            and await window.locator(".pending-question-input").is_editable(),
+            await c.page.locator("#waitingInputError").text_content())
     bodies = [json.loads(body) for _, body in c.records["prompt"]]
     c.check("提交的 body 是 {answers:[{id,text}...], call_id}",
             bodies == [{"answers": [{"id": "region", "text": "cn-east"},
                                     {"id": "window", "text": "明天上午"}],
                         "call_id": "call-multi"}],
             repr(bodies))
+
+    # 改写文本后再提交：第二次 POST 必须是改后的值（不是原样重发）。
+    await window.locator(".pending-question-input").fill("改过的答案")
+    await send.click()
+    await c.page.wait_for_function("() => (state.waitingSubmit || {}).accepted === true")
+    retried = [json.loads(body) for _, body in c.records["prompt"]]
+    c.check("4xx 后改写文本再提交：第二次 POST 是改后的值",
+            len(retried) == 2 and retried[1] == {
+                "answers": [{"id": "region", "text": "cn-east"},
+                            {"id": "window", "text": "改过的答案"}],
+                "call_id": "call-multi"},
+            repr(retried))
     c.check("提交后按钮显示已回答且不可再点",
             await send.text_content() == "已回答" and await send.is_disabled(), "")
 

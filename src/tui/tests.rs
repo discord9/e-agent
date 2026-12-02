@@ -663,6 +663,93 @@ async fn main_multi_question_request_is_answered_one_at_a_time() {
     }
 }
 
+/// A batch whose SECOND question is strict (options only): a text answer for it
+/// is refused by the runner, which is exactly the retry path this covers.
+fn mixed_two_question_request() -> crate::runner::UserInputRequest {
+    crate::runner::UserInputRequest {
+        call_id: "multi-mixed".into(),
+        questions: vec![
+            crate::runner::UserQuestion {
+                id: "region".into(),
+                prompt: "部署区域？".into(),
+                options: Vec::new(),
+                free_text: true,
+            },
+            crate::runner::UserQuestion {
+                id: "window".into(),
+                prompt: "什么时候上线？".into(),
+                options: vec![
+                    crate::runner::UserOption {
+                        id: "today".into(),
+                        label: "今天".into(),
+                        description: None,
+                    },
+                    crate::runner::UserOption {
+                        id: "tomorrow".into(),
+                        label: "明天".into(),
+                        description: None,
+                    },
+                ],
+                free_text: false,
+            },
+        ],
+    }
+}
+
+/// A refused LAST answer must not be appended twice: the retry has to replace
+/// its earlier answer for that question, go back to the question the runner
+/// blamed, and then submit the corrected set exactly once. Before the fix the
+/// retry pushed the same id again, so every later attempt was refused as a
+/// duplicate and the batch could never be answered.
+#[tokio::test]
+async fn main_multi_question_invalid_answer_is_replaced_not_appended() {
+    let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+    let request = mixed_two_question_request();
+    emitter.set_status(SessionStatus::WaitingInput(request.clone()));
+    let mut state = TuiState::default();
+    project_main_status(&mut state, &SessionStatus::WaitingInput(request));
+    assert!(state.answer_waiting("华东".into(), &handle));
+    assert_eq!(state.waiting_question.as_deref(), Some("什么时候上线？"));
+
+    // The strict question refuses free text: the runner names the question it
+    // refused, and the view returns to it with the earlier answer still held.
+    assert!(!state.answer_waiting("下周".into(), &handle));
+    assert_eq!(state.waiting_question.as_deref(), Some("什么时候上线？"));
+    assert_eq!(state.waiting_index, 1);
+    assert_eq!(
+        state.waiting_answers,
+        vec![("region".to_owned(), "华东".to_owned())],
+        "the refused answer is dropped, the earlier one kept"
+    );
+    assert!(commands.try_recv().is_err(), "nothing was submitted");
+
+    // Fixing it submits the complete set ONCE, with each id exactly once.
+    assert!(state.answer_waiting("tomorrow".into(), &handle));
+    match commands.try_recv().unwrap() {
+        crate::runner::SessionCommand::Answer {
+            call_id,
+            answers,
+            option,
+        } => {
+            assert_eq!(call_id, "multi-mixed");
+            assert_eq!(option, None, "the first question has no options");
+            assert_eq!(
+                answers,
+                vec![
+                    ("region".to_owned(), "华东".to_owned()),
+                    (
+                        "window".to_owned(),
+                        "Selected option: tomorrow (明天)".to_owned()
+                    ),
+                ],
+                "one answer per question, in the asking order"
+            );
+        }
+        _ => panic!("expected the structured answer command"),
+    }
+    assert!(commands.try_recv().is_err(), "the set was submitted once");
+}
+
 /// The same option list, but its producer says the options are suggestions
 /// (`request_user_input`), so the TUI also accepts a typed answer.
 fn free_text_option_request() -> crate::runner::UserInputRequest {

@@ -129,6 +129,41 @@ fn repl_multi_question_request_is_answered_one_line_at_a_time() {
     );
 }
 
+/// Only the DECISION trims: an all-blank line is not an answer (it must be
+/// re-asked instead of advancing to the next question), while a padded option id
+/// keeps its exact bytes and counts as one.
+#[test]
+fn repl_blank_answer_is_rejected_but_a_padded_option_id_is_an_answer() {
+    assert!(repl_answer_is_blank(""));
+    assert!(repl_answer_is_blank("   "));
+    assert!(repl_answer_is_blank("\t "));
+    assert!(!repl_answer_is_blank(" x "));
+    assert!(!repl_answer_is_blank("x"));
+}
+
+/// A refused answer is located by the id the runner names (`question {id}: …`),
+/// so the REPL re-asks THAT question — not whatever line happened to be last.
+#[test]
+fn repl_invalid_error_targets_the_question_the_runner_blames() {
+    let request = two_question_request();
+    assert_eq!(
+        repl_invalid_question_index(
+            &request,
+            r#"question region: answer "   " is not an option of this question; allowed ids: cn-east"#
+        ),
+        Some(0)
+    );
+    assert_eq!(
+        repl_invalid_question_index(&request, "question note: answer \"\" must not be empty"),
+        Some(1)
+    );
+    assert_eq!(
+        repl_invalid_question_index(&request, "every question must be answered at once"),
+        None,
+        "an error that names no question falls back to the caller's own choice"
+    );
+}
+
 #[test]
 fn test_version_requested() {
     assert!(version_requested(&["--version".into()]).unwrap());

@@ -666,7 +666,10 @@ async fn repl(
                 if is_repl_exit(&answer) {
                     break;
                 }
-                if answer.is_empty() {
+                if repl_answer_is_blank(&answer) {
+                    // An all-blank line answers nothing. It is rejected HERE and
+                    // the SAME question is asked again: an option id keeps its
+                    // exact bytes, so `" x "` still counts as an answer.
                     eprintln!("e-agent: answer must not be empty");
                 } else {
                     let call_id = request.call_id.clone();
@@ -689,9 +692,18 @@ async fn repl(
                         }
                         e_agent::runner::PromptSubmission::Closed => break,
                         e_agent::runner::PromptSubmission::Invalid(error) => {
-                            // Nothing was accepted: drop the answer that was
-                            // refused and ask this same question again.
-                            answers.pop();
+                            // Nothing was accepted. Go back to the question the
+                            // runner BLAMED (it writes its id) and drop that
+                            // answer and the ones after it, so the human fixes
+                            // the answer that was actually wrong — never a blind
+                            // "last line again". Without a named question only
+                            // the last line is dropped.
+                            match repl_invalid_question_index(&request, &error) {
+                                Some(index) => answers.truncate(index),
+                                None => {
+                                    answers.pop();
+                                }
+                            }
                             eprintln!("e-agent: {error}")
                         }
                         // The runner leaves WaitingInput (Busy) when it takes
@@ -859,6 +871,25 @@ fn repl_answer(question: &e_agent::runner::UserQuestion, raw: &str) -> String {
     } else {
         line.to_owned()
     }
+}
+
+/// Whether one REPL line answers nothing. Only the DECISION trims: an option id
+/// is an identity, so `" x "` is a real answer and `"   "` is not.
+fn repl_answer_is_blank(answer: &str) -> bool {
+    answer.trim().is_empty()
+}
+
+/// The index of the question a runner `Invalid` text blames: it writes
+/// `question {id}: …` per question, so the REPL re-asks the answer that was
+/// actually refused instead of blindly dropping the last line.
+fn repl_invalid_question_index(
+    request: &e_agent::runner::UserInputRequest,
+    error: &str,
+) -> Option<usize> {
+    request
+        .questions
+        .iter()
+        .position(|question| error.contains(&format!("question {}:", question.id)))
 }
 
 /// The header line the REPL prints for the question at `index`: the prompt,

@@ -3605,7 +3605,22 @@ async function main(){
           && multiField(1).value === "就这些",
           "error=" + elsById["waitingInputError"].textContent
             + " btn=" + elsById["sendBtn"].disabled);
+      // 4xx 后卡片必须重新可编辑：只保留答案却不放开输入框，纯文本卡就只能原样
+      // 重发同一条错误答案。改写文本再提交，第二次 POST 必须是改后的值。
+      chk("failed multi submit re-enables every card input",
+          !multiField(1).disabled && !multiField(0).disabled,
+          "note.disabled=" + multiField(1).disabled);
+      const beforeRetry = posts().length;
+      fireInput(multiField(1), "改过的答案");
       promptPostStatus = 202;
+      await sendPrompt();
+      await flush();
+      chk("a corrected multi answer posts the rewritten text",
+          posts().length === beforeRetry + 1
+          && posts()[beforeRetry].body === JSON.stringify({
+            answers:[{id:"region", text:"cn-north"}, {id:"note", text:"改过的答案"}],
+            call_id:"call-multi"}),
+          "posts=" + JSON.stringify(posts().slice(beforeRetry)));
       applyStatus({status:"Idle"});
       chk("leaving the wait hides every card", elsById["waitingInputPanel"].hidden);
 

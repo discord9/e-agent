@@ -574,7 +574,9 @@ async fn request_user_input_waits_answers_and_resumes_same_turn() {
             call_id, content, ..
         } => {
             assert_eq!(call_id, "call-input");
-            assert!(content.contains("Ada"));
+            // The whole result, byte for byte: a one-question ask must keep the
+            // exact `{"answers":[{"id","value"}]}` shape it always had.
+            assert_eq!(content, r#"{"answers":[{"id":"name","value":"Ada"}]}"#);
         }
         _ => unreachable!(),
     }
@@ -1063,12 +1065,14 @@ async fn blocking_option_question_answer_reaches_the_model_with_id_and_label() {
         Message::Tool {
             call_id, content, ..
         } => {
-            assert_eq!(call_id, "call-opt");
-            assert!(
-                content.contains("Selected option: deny (拒绝)"),
-                "model-facing answer: {content}"
+            assert_eq!(
+                call_id, "call-opt",
+                "the answered call's own result, byte for byte"
             );
-            assert!(content.contains("\"id\":\"perm\""), "{content}");
+            assert_eq!(
+                content, r#"{"answers":[{"id":"perm","value":"Selected option: deny (拒绝)"}]}"#,
+                "the model-facing answer carries the id and its label"
+            );
         }
         other => panic!("expected the tool result, got {other:?}"),
     }
@@ -1150,14 +1154,13 @@ async fn free_text_answer_to_an_option_question_reaches_the_tool_call() {
         Message::Tool {
             call_id, content, ..
         } => {
-            assert_eq!(call_id, "call-suggest");
-            assert!(
-                content.contains("\"value\":\"就用华南\""),
-                "the trimmed text is the answer: {content}"
+            assert_eq!(
+                call_id, "call-suggest",
+                "the answered call's own result, byte for byte"
             );
-            assert!(
-                !content.contains("Selected option"),
-                "no option was picked: {content}"
+            assert_eq!(
+                content, r#"{"answers":[{"id":"region","value":"就用华南"}]}"#,
+                "the trimmed text is the answer and no option id is attached"
             );
         }
         other => panic!("expected the tool result, got {other:?}"),
@@ -1316,6 +1319,51 @@ async fn multi_question_request_is_answered_all_at_once_or_not_at_all() {
         other => panic!("expected the tool result, got {other:?}"),
     }
     drop(task);
+}
+
+/// Once a request is claimed, ANY later submission for the same call id — the
+/// structured set again, or the old single-text shape — is a lost race and must
+/// report `Conflict` (409). Judging the old shape first would answer `Invalid`
+/// (400) and blame the client's body for a race it actually lost.
+#[test]
+fn a_claimed_multi_question_request_conflicts_before_judging_the_body() {
+    let (handle, emitter, _commands) = crate::runner::session_test_channel();
+    emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+        call_id: "call-claimed".into(),
+        questions: vec![
+            UserQuestion {
+                id: "region".into(),
+                prompt: "部署区域？".into(),
+                options: Vec::new(),
+                free_text: true,
+            },
+            UserQuestion {
+                id: "note".into(),
+                prompt: "还有什么？".into(),
+                options: Vec::new(),
+                free_text: true,
+            },
+        ],
+    }));
+    let full = vec![
+        ("region".to_owned(), "华东".to_owned()),
+        ("note".to_owned(), "没有".to_owned()),
+    ];
+    assert_eq!(
+        handle.submit_answers("call-claimed".into(), full.clone()),
+        PromptSubmission::Answered
+    );
+    // The same id with one plain text: a batch cannot be answered by text, but
+    // the request is already taken, so the honest answer is the lost race.
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some("call-claimed".into()), "华东".into()),
+        PromptSubmission::Conflict
+    );
+    // …and the structured entrance agrees.
+    assert_eq!(
+        handle.submit_answers("call-claimed".into(), full),
+        PromptSubmission::Conflict
+    );
 }
 
 /// A strict question may carry fixed options. Only an exact option id is
