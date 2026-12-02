@@ -23,6 +23,10 @@ pub struct BackgroundTasks {
     /// `[sandbox]` cell for registry-origin spawns ([`BackgroundTasks::start`]);
     /// bash facades pass their own per-dispatch snapshot.
     sandbox: crate::config::SandboxPolicy,
+    /// Test hook: the silence threshold a spawned command's monitor uses, so a
+    /// monitoring decision is observable without waiting the real five minutes.
+    #[cfg(test)]
+    stall_threshold: Duration,
 }
 
 struct BackgroundRegistry {
@@ -145,10 +149,15 @@ pub type OutputSlot = Arc<std::sync::Mutex<Vec<u8>>>;
 
 const SLOT_LIMIT: usize = 16 * 1024;
 
-/// State for the one task kind that is monitored: a subagent-owned,
-/// non-detached background shell. Activity and warning eligibility share one
-/// mutex so the final deadline check and send are linearized with exit and
-/// cancellation.
+/// State for the one task kind that is monitored: a bash shell owned by a
+/// session and carrying a live completion channel — a subagent's
+/// `background: true` task, or a foreground command of that session that
+/// overran its residence threshold (adoption does not change the in-flight
+/// task, so the monitor is armed at spawn). A main-session task
+/// (`owner_session = None`) is not monitored on either path, and a detached
+/// task has no completion channel and no monitor. Activity and warning
+/// eligibility share one mutex so the final deadline check and send are
+/// linearized with exit and cancellation.
 pub(super) struct MonitoredTaskState {
     pub(super) last_output: tokio::time::Instant,
     pub(super) eligible: bool,
@@ -561,7 +570,17 @@ impl BackgroundTasks {
             sender: Arc::new(std::sync::Mutex::new(None)),
             timeout,
             sandbox,
+            #[cfg(test)]
+            stall_threshold: STALL_THRESHOLD,
         }
+    }
+
+    /// Test hook: shorten the stall threshold of commands spawned from now on
+    /// (default [`STALL_THRESHOLD`]), so a test can observe the five-minute
+    /// silence warning without waiting five minutes of wall clock.
+    #[cfg(test)]
+    pub(super) fn set_stall_threshold(&mut self, threshold: Duration) {
+        self.stall_threshold = threshold;
     }
 
     /// Set the channel used to deliver background completions. Called by the
@@ -786,6 +805,15 @@ impl BackgroundTasks {
         // Without a live completion channel, adoption would lose the result, so
         // this invocation remains foreground even when a threshold is set.
         let threshold = threshold.filter(|_| sender.is_some());
+        // Stall monitoring takes the SAME source and rule as
+        // `start_with_sender`: the stall warn goes to the completion channel of
+        // a session-owned task, and only a session-owned task is monitored (the
+        // main session passes `owner_session = None` and is not monitored on
+        // either path). This invocation runs in the shared registry from the
+        // start, so an overrun that is later adopted is already watched: an
+        // adopted foreground command gets the same five-minute silence Notice
+        // as an explicit `background: true` task instead of going silent.
+        let stall_sender = owner_session.as_ref().and_then(|_| sender.clone());
         let sender = sender.unwrap_or_else(|| {
             let (fallback, _receiver) = tokio::sync::mpsc::unbounded_channel();
             fallback
@@ -812,7 +840,7 @@ impl BackgroundTasks {
             protect_git,
             sandbox,
             owner_session,
-            None,
+            stall_sender,
             Some(result_slot),
             move |id| registered_id_for_hook.store(id, Ordering::Release),
             move |id, output, trace| match std::mem::replace(
@@ -1030,6 +1058,10 @@ impl BackgroundTasks {
         let task_started_for_monitor = task_started;
         let output_state_for_id = output_state.clone();
         let slot_for_monitor = output.clone();
+        #[cfg(test)]
+        let stall_threshold = self.stall_threshold;
+        #[cfg(not(test))]
+        let stall_threshold = STALL_THRESHOLD;
         let shell_name = shell.tool_name.to_owned();
         self.spawn_inner(
             label,
@@ -1073,7 +1105,7 @@ impl BackgroundTasks {
                         task_id_for_monitor,
                         command_for_monitor,
                         task_started_for_monitor,
-                        STALL_THRESHOLD,
+                        stall_threshold,
                         output_state.expect("monitored state for stall monitor"),
                         sender,
                     );
@@ -1599,6 +1631,89 @@ mod tests {
             matches!(event, AgentEvent::Notice(text) if text.contains("background task 43 has had no output for five minutes") && text.contains("runtime ") && text.contains("silence duration ") && text.contains("command-marker-beyond-preview-length") && text.contains("current latest output tail: "))
         );
         task.abort();
+    }
+
+    /// A session-owned foreground command that overruns its residence
+    /// threshold is adopted into the background. From the moment it is
+    /// spawned it lives in the shared registry, so the SAME five-minute
+    /// silence warning an explicit `background: true` task gets must reach
+    /// the owning session's completion channel — otherwise an adopted command
+    /// can hang for hours in silence (the incident this covers: a subagent's
+    /// read-only `sed` overran 30s, was adopted, and was never reported).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn adopted_foreground_command_warns_when_it_stays_silent() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = crate::workspace::Workspace::new(temp.path()).unwrap();
+        let mut background = BackgroundTasks::new(None, SandboxPolicy::fixed(None));
+        // Silence threshold above the residence threshold, so the adopted
+        // state is reached before the warning can fire.
+        background.set_stall_threshold(Duration::from_millis(200));
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = background
+            .run_foreground_or_adopt(
+                workspace,
+                "sleep 30".into(),
+                false,
+                Some(sender),
+                None,
+                Some("sub-adopt".into()),
+                None,
+                Some(Duration::from_millis(20)),
+                Shell::detect().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ForegroundOutcome::Adopted(_)));
+        let event = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("an adopted foreground command must report its silence")
+            .expect("completion channel closed");
+        match event {
+            AgentEvent::Notice(text) => assert!(
+                text.contains("has had no output for five minutes") && text.contains("sleep 30"),
+                "{text}"
+            ),
+            other => panic!("expected a stall Notice, got {other:?}"),
+        }
+    }
+
+    /// The monitoring rule is the one `start_with_sender` already applies: a
+    /// task without `owner_session` (the main session) is not monitored. An
+    /// adopted main-session command therefore stays silent, exactly like a
+    /// main-session `background: true` task — this change must not widen
+    /// monitoring to a path whose explicit-background twin is unmonitored.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn adopted_main_session_command_is_not_monitored() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = crate::workspace::Workspace::new(temp.path()).unwrap();
+        let mut background = BackgroundTasks::new(None, SandboxPolicy::fixed(None));
+        background.set_stall_threshold(Duration::from_millis(20));
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = background
+            .run_foreground_or_adopt(
+                workspace,
+                "sleep 30".into(),
+                false,
+                Some(sender),
+                None,
+                None,
+                None,
+                Some(Duration::from_millis(10)),
+                Shell::detect().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ForegroundOutcome::Adopted(_)));
+        // Ten times the (shortened) silence threshold: a monitor would have
+        // warned well inside this window.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), receiver.recv())
+                .await
+                .is_err(),
+            "a main-session task must not be monitored"
+        );
     }
 
     #[cfg(unix)]

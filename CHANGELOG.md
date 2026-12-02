@@ -6,6 +6,23 @@ does not yet follow semantic versioning strictly.
 
 ## [Unreleased]
 
+### Fixed
+
+- **An adopted foreground command gets the five-minute stall warning** — a
+  session's foreground `bash` command that overran its residence threshold was
+  adopted into the background with no stall monitor, so it could hang in
+  silence indefinitely (a read-only `sed` was adopted after 30s and sat for
+  three hours) while `background: true` `cargo check` / `clippy` tasks in the
+  same session warned at five minutes. Adoption does not change the in-flight
+  task, so the foreground path now takes the stall sender from the SAME place
+  `start_with_sender` does (`owner_session` plus the calling session's
+  completion channel) and the monitor is armed at spawn: five minutes without
+  output raises one `Notice` with runtime, silence duration, full command and
+  the current output tail, and new output re-arms the cadence. Eligibility is
+  unchanged and still one rule — only a task owned by a session is watched, so
+  a main-session task (`owner_session = None`) stays unmonitored on BOTH paths,
+  and a detached task still has no completion channel and no monitor.
+
 ### Added
 
 - **GitHub stacked pull requests are linkable, with their layers on the chip** —
