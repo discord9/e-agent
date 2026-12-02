@@ -323,7 +323,10 @@ the agent also compacts automatically at 80% usage.
 
 `/goal set <text>` records an objective; `/goal continue [N]` explicitly arms
 N follow-up turns, and `/goal pause` / `/goal clear` stop it. Active goals never
-arm continuation by themselves.
+arm continuation by themselves. In the web UI the goal bar stays one compact
+line; click it (or focus it and press Enter / Space) to expand the whole goal —
+objective, the latest progress, the blocked reason, every success criterion,
+and the evidence collected so far — and click it again to collapse.
 
 ## Session output receipts (`eout1`) and `read_output`
 

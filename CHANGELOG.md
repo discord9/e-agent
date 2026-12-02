@@ -102,6 +102,20 @@ does not yet follow semantic versioning strictly.
 
 ### Added
 
+- **The web goal bar expands into the whole goal** — the bar is still one
+  line (`🎯 [status] objective · first two criteria (rev N)`), but clicking it
+  (or focusing it and pressing Enter / Space) opens a panel underneath with
+  what the agent actually recorded: the objective, the latest `progress`, the
+  `blocked_reason` when there is one, **every** `success_criteria` entry,
+  **every** `evidence` entry, and a small footer line
+  `id · rev N · status`. The panel is a sibling of the bar, so the single-line
+  width/position/text never move; it reuses the `.quota-popover` variables
+  (`--base3` background, `--base1` border, 12px body / 11px footer) and the
+  existing `--status-red` for the blocked reason — no new colours or fonts,
+  every goal string rendered as text (never HTML). An `SSE GoalUpdated` frame
+  or a `GET /goal` refresh repaints both while the panel stays open, and only
+  a cleared goal (`renderGoalBar(null)`, which also fires on session switch)
+  collapses it.
 - **One advisory score for stalls, not eight notices** — the repeat/roll/poll
   detectors now feed a single per-turn score (A/B add 2, the rest add 1); the
   score decays by one whenever a tool result changes, and one advice notice goes

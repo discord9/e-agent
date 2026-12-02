@@ -186,6 +186,81 @@ async def run_goal_sse(c):
             "SSE 推送的 goal" in await c.ev("els.messages.textContent"), "")
 
 
+async def run_goal_panel(c):
+    """点击 GoalBar 展开面板：objective / progress / blocked_reason / 全部
+    criteria / evidence / 底行 id·rev·status 都在；再点收起；键盘 Enter/Space
+    等价；SSE 推新 progress 时展开的面板文字跟着变、面板不关。"""
+    c.sessions = [S("main-idle", None, "主会话")]
+    c.goals["main-idle"] = {
+        "id": "goal-panel", "revision": 4,
+        "objective": "让网页端看到 agent 记在 goal 里的全部内容",
+        "success_criteria": ["点击展开", "面板里有 progress", "再点收起", "第四条也要在"],
+        "status": "blocked", "progress": "第 3 步：画展开面板",
+        "evidence": ["gjs harness 通过", "e2e 通过"],
+        "blocked_reason": "等另一个 PR 修 goal_sse 抖动",
+    }
+    await c.start()
+    await open_main(c)
+    await c.page.wait_for_function(
+        "() => !els.goalBar.hidden && els.goalBar.textContent.includes('点击展开')")
+    bar = c.page.locator("#goalBar")
+    panel = c.page.locator("#goalPanel")
+    bar_line = await goal_bar_text(c)
+    c.check("goal 面板默认收起", not await panel.is_visible(),
+            "panel.hidden=" + str(await c.ev("els.goalPanel.hidden")))
+    c.check("GoalBar 仍是单行（[status] + 前两条 criteria + rev）",
+            "[blocked]" in bar_line and "点击展开" in bar_line
+            and "第四条也要在" not in bar_line and "(rev 4)" in bar_line, bar_line)
+    await bar.click()
+    await c.page.wait_for_function("() => !els.goalPanel.hidden")
+    panel_text = await panel.text_content()
+    c.check("点击 bar：面板可见，progress / evidence / blocked_reason 三条都在",
+            await panel.is_visible()
+            and "第 3 步：画展开面板" in panel_text
+            and "gjs harness 通过" in panel_text and "e2e 通过" in panel_text
+            and "等另一个 PR 修 goal_sse 抖动" in panel_text, panel_text)
+    c.check("面板显示全部 success_criteria（不只前两条）",
+            "再点收起" in panel_text and "第四条也要在" in panel_text, panel_text)
+    c.check("面板底行是 id · rev · status",
+            "goal-panel · rev 4 · blocked" in panel_text, panel_text)
+    c.check("展开不改 bar 的单行文案（宽度/位置/文案不变）",
+            await goal_bar_text(c) == bar_line, await goal_bar_text(c))
+    c.check("展开后 aria-expanded=true",
+            await c.ev("els.goalBar.getAttribute('aria-expanded')") == "true", "")
+    await bar.click()
+    await c.page.wait_for_function("() => els.goalPanel.hidden")
+    c.check("再点 bar：面板收起",
+            not await panel.is_visible()
+            and await c.ev("els.goalBar.getAttribute('aria-expanded')") == "false", "")
+    # 键盘可达：bar 是 role=button + tabindex=0，Enter / Space 与点击等价
+    await bar.focus()
+    await c.page.keyboard.press("Enter")
+    c.check("键盘 Enter 展开面板", await c.ev("els.goalPanel.hidden") is False, "")
+    await c.page.keyboard.press("Space")
+    c.check("键盘 Space 收起面板", await c.ev("els.goalPanel.hidden") is True, "")
+    # SSE 推一个新 progress：展开中的面板文字变，面板不关
+    await bar.click()
+    await c.page.wait_for_function("() => !els.goalPanel.hidden")
+    await c.page.evaluate(
+        "(g) => handleSSEBlock('event: GoalUpdated\\ndata: ' + JSON.stringify({goal: g})"
+        " + '\\n\\n', state.sessionId, state.workspace.id, sessionOpenEpoch)",
+        {"id": "goal-panel", "revision": 5,
+         "objective": "让网页端看到 agent 记在 goal 里的全部内容",
+         "success_criteria": ["点击展开", "面板里有 progress"], "status": "active",
+         "progress": "第 4 步：SSE 推来的新进度", "evidence": [], "blocked_reason": None})
+    await c.page.wait_for_timeout(300)
+    panel_text = await panel.text_content()
+    c.check("SSE 推新 progress：展开的面板文字变，且面板不关",
+            await panel.is_visible()
+            and "第 4 步：SSE 推来的新进度" in panel_text
+            and "第 3 步：画展开面板" not in panel_text
+            and "rev 5 · active" in panel_text
+            and "等另一个 PR 修 goal_sse 抖动" not in panel_text, panel_text)
+    c.check("SSE 同时刷新 bar 单行（rev 5）",
+            "(rev 5)" in await goal_bar_text(c)
+            and "[active]" in await goal_bar_text(c), await goal_bar_text(c))
+
+
 async def run_goal_switch(c):
     c.sessions = [S("main-idle", None, "主会话"), S("other-sess", None, "另一会话")]
     await c.start()
@@ -421,6 +496,8 @@ CASES = [
     {"name": "goal_crud", "desc": "/goal set→pause→resume→clear 走 POST /goal（不 POST /prompt）+ GoalBar + 202 文案",
      "run": run_goal_crud},
     {"name": "goal_sse", "desc": "SSE GoalUpdated live 事件（wire 契约）刷新 GoalBar + notice", "run": run_goal_sse},
+    {"name": "goal_panel", "desc": "点击 GoalBar 展开面板（progress/evidence/blocked_reason/全部 criteria）+ 再点收起 + 键盘 + SSE 更新面板",
+     "run": run_goal_panel},
     {"name": "goal_switch", "desc": "会话切换从 GET /goal 初始化 GoalBar + 切换即清空", "run": run_goal_switch},
     {"name": "goal_resume", "desc": "历史会话 resume 后 GET /goal 初始化 GoalBar", "run": run_goal_resume},
     {"name": "goal_stale_get", "desc": "旧会话延迟 GET /goal 不覆盖新会话 GoalBar", "run": run_goal_stale_get},
