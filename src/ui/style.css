@@ -472,6 +472,9 @@
   }
   /* chips 不参与压缩：宁可滚动，也不要挤成一团 */
   .chat-ref-scroll > .chat-ref-chip { flex: 0 0 auto; }
+  /* stack 那一组是 `display: contents`，它的 chip 也是条带上的直接 flex 项目：
+     同样不许被压。 */
+  .chat-ref-scroll > .chat-ref-stack-group > .chat-ref-chip { flex: 0 0 auto; }
   /* 边缘渐隐：只在真的还有内容的那一侧出现（JS 在滚动/尺寸变化时切换） */
   .chat-ref-scroll-wrap::before,
   .chat-ref-scroll-wrap::after {
@@ -510,9 +513,14 @@
   .chat-ref-chip.issue { border-color: var(--blue); }
   .chat-ref-chip.link { border-color: var(--yellow); }
   /* stack 用中性色：紫是 merged 的点色、绿是 PR 的边框色，都不该再借给另一种
-     对象。它的层号平铺在同一颗 chip 里（`⧉10811: 10803 → 10804`），只是链接，
-     没有新盒子、没有新缩进。 */
+     对象。它是这条链上的**第一颗** chip（`(⧉ 10811): (● 10803) -> …`）。 */
   .chat-ref-chip.stack { border-color: var(--base01); }
+  /* 一条 stack 链接画成一组 chip：stack 自己一颗、纯文本 `:`、每层一颗今天的
+     PR chip、层间纯文本 `→`。组只是「这几颗属于同一条 stack」的那段 DOM（心跳
+     按组同步），它自己**不是一个盒子**：`display: contents` 让里面的 chip 仍然
+     是条带上的直接 flex 项目，间距照旧由 `.chat-ref-scroll` 的 gap 给出 —— 组里
+     的 chip 看起来和条带上任何一颗 chip 一模一样，没有新缩进、没有新边框。 */
+  .chat-ref-stack-group { display: contents; }
   /* 链接状态点：chip 上只允许一张 8px 的饼，文字细节只进 tooltip / 展开行，
      绝不挤占 `owner/repo#N` 和 `×` 的位置。
      饼按颜色分块，扇形大小只表达「有 / 没有」，不表达数量：

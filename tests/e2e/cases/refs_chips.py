@@ -23,10 +23,13 @@
          在 `.chat-ref-actions`（按钮行）上滚轮不动条带。
       6. 只有普通链接（无 PR/issue）的会话：一拍 `cache_only` 状态请求都不发
          （对照：同一窗口里 `/api/sessions` 确实轮询了 ≥2 次，心跳真的在跑）。
-      7. stack：同一颗 `.chat-ref-chip`（类名带 `stack`）、同一颗点，层号平铺在
-         后面（`⧉10811: 10803 → 10804 → 10691 → 10810`），每个层号是到那个
-         `/pull/N` 的链接、顺序就是 `layers` 的顺序；被关掉一层的 stack 是
-         `open + blocked`（空心蓝环带 + 右半橙块），层上不另画点。
+      7. stack：一组**各自独立**的 chip —— `(⧉ 10811): (● 10803) -> (● 10804)`
+         `-> (● 10691) -> (● 10810)`。stack 自己一颗（`.chat-ref-chip.stack`、
+         自己的点），紧跟一个纯文本 `:`，之后每层一颗今天的 PR chip
+         （`.chat-ref-chip.pr`、自己的点、自己的状态、链到 `/pull/N`），层间是纯
+         文本 `→`；每层 chip 的点来自 `layers[i].state`（draft/open/merged/
+         closed），不为层发任何额外状态请求。被关掉一层的 stack 里，stack 自己
+         是 `open + blocked`（空心蓝环带 + 右半橙块），层 chip 各自照常画自己的点。
 
 为什么放在 e2e：这些断言要的是**真实产品链路** —— mock 的 `/refs`、`/refs/status`
 响应经过胶囊渲染、`pollRound` 的 2 秒 tick、`applyChatRefStatus` 的就地同步，
@@ -51,8 +54,8 @@ URL_B = REPO + "/pull/2"   # open
 URL_C = REPO + "/pull/3"   # draft
 URL_D = REPO + "/pull/4"   # open + blocked（心跳后改成「停止监视」）
 URL_E = REPO + "/pull/5"   # merged（后端仍说 blocked:true —— 终态不画橙块）
-# stack：自己号空间里的对象。层号平铺在**同一颗** chip 里
-# （`⧉10811: 10803 → 10804 → …`），每层是到那个 PR 的链接。
+# stack：自己号空间里的对象。它画成一组 chip：stack 自己一颗、`:`、每层一颗
+# PR chip（`(⧉ 10811): (● 10803) → (● 10804) → …`），层间是纯文本 `→`。
 URL_S = REPO + "/stack/10811"   # 4 层全 draft → draft，不 blocked
 URL_T = REPO + "/stack/10802"   # 有一层被关掉没合 → open + blocked（右半橙块）
 STACK_LAYERS = [
@@ -82,6 +85,15 @@ MAIN_REFS = [
      "label": "docs.acme.dev/rfc/%02d" % n, "short": "docs/rfc-%02d-chips" % n}
     for n in range(1, 7)
 ]
+
+def chip_count(refs):
+    """一条 stack 链接画成 1 颗 stack chip + 每层一颗 PR chip（层不单独 link）。"""
+    layers = {URL_S: len(STACK_LAYERS), URL_T: len(BLOCKED_STACK_LAYERS)}
+    return sum(1 + layers.get(r["url"], 0) for r in refs)
+
+
+# 条带上的 chip 数（不是链接数）：普通链接/PR 一条一颗，stack 一条 = 1 + 层数颗。
+MAIN_CHIPS = chip_count(MAIN_REFS)
 
 PLAIN_REFS = [
     {"url": "https://docs.acme.dev/guide/web-ui", "kind": "link",
@@ -146,6 +158,7 @@ def statuses(phase):
       phase 2：#1 从 ready 改成 open + blocked（心跳就地更新）
       phase 3：#4 变成「停止监视」（缓存里那个 open+blocked 照旧一起送来）
       phase 4：#5 merged → closed（只为一拍可观察的心跳，验证浮层焦点）
+      phase 5：stack 10811 的第 2 层 draft → merged（层 chip 的点就地变）
     """
     out = {
         URL_A: ST("ready", "可合"),
@@ -173,6 +186,12 @@ def statuses(phase):
                         watching="stopped", reason="无法完整读取：仓库不可见")
     if phase >= 4:
         out[URL_E] = ST("closed", "已关闭", blocked=True)
+    if phase >= 5:
+        # stack 10811 的第二层合并了：层的 state 变了，整条 stack 仍是 draft
+        # （底层还没动）。层 chip 的点跟着那一层走，stack 自己那颗不变。
+        out[URL_S] = ST("draft", "草稿 · 4 层 · 3 草稿 · 1 已合并 · 底层 #10803 草稿",
+                        layers=[STACK_LAYERS[0], dict(STACK_LAYERS[1], state="merged"),
+                                STACK_LAYERS[2], STACK_LAYERS[3]])
     return out
 
 
@@ -246,6 +265,14 @@ async def run_refs_chips(c):
     def chip_of(url):
         return c.page.locator('.chat-ref-chip[data-ref-url="%s"]' % url)
 
+    # 一条 stack 的层 chip：只取**那一条 stack 的组**里的 PR chip（别的 stack
+    # 也有自己的层 chip，不能混进同一次断言）。
+    def group_layers_js(body):
+        return ("((url) => {"
+                "  const chip = document.querySelector('.chat-ref-chip[data-ref-url=\"' + url + '\"]');"
+                "  const group = chip && chip.closest('.chat-ref-stack-group');"
+                + body + "})")
+
     async def dot(url):
         d = chip_of(url).locator(".chat-ref-dot")
         if await d.count() != 1:
@@ -282,11 +309,12 @@ async def run_refs_chips(c):
     strip = c.page.locator(".chat-ref-scroll")
     await strip.wait_for(state="attached", timeout=5000)
     await c.page.wait_for_function(
-        "n => document.querySelectorAll('.chat-ref-chip').length === n", arg=len(MAIN_REFS))
+        "n => document.querySelectorAll('.chat-ref-chip').length === n", arg=MAIN_CHIPS)
 
     n_chips = await c.page.locator(".chat-ref-chip").count()
-    c.check("胶囊条为 /refs 里的每条链接渲染一个 chip（%d 条）" % len(MAIN_REFS),
-            n_chips == len(MAIN_REFS), "chips=%d" % n_chips)
+    c.check("胶囊条为 /refs 里的每条链接渲染 chip（%d 条链接 → %d 颗：两条 stack 各带"
+            "自己的层 chip）" % (len(MAIN_REFS), MAIN_CHIPS),
+            n_chips == MAIN_CHIPS, "chips=%d" % n_chips)
     order = await c.page.eval_on_selector_all(
         ".chat-ref-chip", "els => els.map((e) => e.getAttribute('data-ref-url'))")
     c.check("chip 顺序与 /refs 一致（前五条是五条 PR）",
@@ -318,45 +346,94 @@ async def run_refs_chips(c):
     c.check("普通链接（kind=link）没有状态点：从未观测不等于 unknown",
             plain_dots == 0, "dots=%d" % plain_dots)
 
-    # ---- stack：同一颗 chip、同一个点，层号平铺在后面 ---------------------
+    # ---- stack：一组 chip（stack 自己一颗 + 每层一颗 PR chip）------------
+    # 形状：`(⧉ 10811): (● 10803) -> (● 10804) -> (● 10691) -> (● 10810)`。
+    # stack 自己一颗 chip（`.chat-ref-chip.stack`）、紧跟一个**纯文本** `:`、之后
+    # 每层一颗今天的 PR chip（`.chat-ref-chip.pr`，自己的点、自己的状态、链到
+    # /pull/N），层与层之间是**纯文本** `→`。四颗 chip 各自独立。
     stack = await c.ev("""() => {
       const chip = document.querySelector('.chat-ref-chip[data-ref-url="%s"]');
-      if (!chip) return null;
-      const layers = [...chip.querySelectorAll('a.chat-ref-layer')];
-      const dots = [...chip.querySelectorAll('.chat-ref-dot')];
+      const group = chip && chip.closest('.chat-ref-stack-group');
+      if (!group || !chip) return null;
+      const kids = [...group.childNodes];
+      const textOf = (n) => (n.nodeType === 3 ? n.textContent : null);
+      const layers = [...group.querySelectorAll('.chat-ref-chip.pr')];
+      const info = (el) => ({
+        text: (el.querySelector('.chat-ref-link') || {}).textContent || '',
+        href: (el.querySelector('.chat-ref-link') || {}).getAttribute
+          ? el.querySelector('.chat-ref-link').getAttribute('href') : '',
+        target: (el.querySelector('.chat-ref-link') || {}).getAttribute
+          ? el.querySelector('.chat-ref-link').getAttribute('target') : '',
+        layer: el.getAttribute('data-layer-pr'),
+        cls: el.className,
+        dots: [...el.querySelectorAll('.chat-ref-dot')].map((d) => d.className),
+        removes: el.querySelectorAll('.chat-ref-remove').length,
+      });
       return {
         cls: chip.className,
-        text: (chip.querySelector('.chat-ref-layers') || {}).textContent || '',
         linkText: (chip.querySelector('.chat-ref-link') || {}).textContent || '',
-        numbers: layers.map((a) => a.textContent),
-        hrefs: layers.map((a) => a.getAttribute('href')),
-        targets: layers.map((a) => a.getAttribute('target')),
-        dots: dots.length,
-        dotCls: dots.length ? dots[0].className : '',
         chipDots: chip.querySelectorAll('.chat-ref-dot').length,
+        dotCls: (chip.querySelector('.chat-ref-dot') || {}).className || '',
+        kidKinds: kids.map((n) => (n.nodeType === 3 ? 'text' : (n.className || 'el'))),
+        // 紧跟 stack chip 的那个节点（应当是纯文本 `:`）
+        colon: textOf(kids[1]),
+        // 层之间的分隔（`→`），只在层 chip 之间
+        arrows: kids.filter((n) => n.nodeType === 3).map((n) => n.textContent).slice(1),
+        layers: layers.map(info),
       };
     }""" % URL_S)
-    c.check("stack 是普通的一颗 chip（类名带 stack），链接文本是 ⧉10811",
+    c.check("stack 是一组 chip：栈自己那颗 + `:` + 每层一颗 PR chip（`->` 只在层之间）",
             stack is not None and "chat-ref-chip" in stack["cls"]
             and "stack" in stack["cls"].split()
-            and stack["linkText"] == "\u29c910811", str(stack))
-    c.check("层号平铺在同一颗 chip 里：⧉10811: 10803 → 10804 → 10691 → 10810（写全号、顺序即层序）",
-            stack["text"] == ": 10803 \u2192 10804 \u2192 10691 \u2192 10810"
-            and stack["numbers"] == ["10803", "10804", "10691", "10810"], str(stack))
-    c.check("每个层号是到那个 PR 的链接（/pull/<全号>，新标签页打开）",
-            stack["hrefs"] == [REPO + "/pull/%d" % n
-                               for n in (10803, 10804, 10691, 10810)]
-            and stack["targets"] == ["_blank"] * 4, str(stack["hrefs"]))
-    c.check("stack chip 里只有一颗点（stack 自己那一颗），层号前面不画点",
+            and stack["kidKinds"] == ["chat-ref-chip stack", "text", "chat-ref-chip pr",
+                                      "text", "chat-ref-chip pr", "text",
+                                      "chat-ref-chip pr", "text", "chat-ref-chip pr"]
+            and stack["colon"] == ":"
+            and stack["arrows"] == ["→", "→", "→"], str(stack and stack["kidKinds"]))
+    c.check("stack chip 的标签是 `⧉ 10811`（⧉ 与号之间有一个空格）",
+            stack["linkText"] == "\u29c9 10811", repr(stack["linkText"]))
+    c.check("每一层就是今天那颗 PR chip：`#N`、链到 /pull/N、新标签页打开",
+            [(l["text"], l["href"], l["target"]) for l in stack["layers"]]
+            == [("#%d" % n, REPO + "/pull/%d" % n, "_blank")
+                for n in (10803, 10804, 10691, 10810)]
+            and [l["layer"] for l in stack["layers"]]
+            == ["10803", "10804", "10691", "10810"]
+            and [l["cls"] for l in stack["layers"]] == ["chat-ref-chip pr"] * 4,
+            str([(l["text"], l["href"]) for l in stack["layers"]]))
+    c.check("每颗层 chip 自己的点来自那一层的 state（4 层全 draft → 4 颗灰实心）",
+            [l["dots"] for l in stack["layers"]]
+            == [["chat-ref-dot draft"]] * 4, str([l["dots"] for l in stack["layers"]]))
+    c.check("层 chip 没有 `×`（层不是一个可以移除的链接）",
+            [l["removes"] for l in stack["layers"]] == [0, 0, 0, 0],
+            str([l["removes"] for l in stack["layers"]]))
+    c.check("stack chip 自己只有一颗点（层 chip 不寄生在它身上）",
             stack["chipDots"] == 1 and stack["dotCls"] == "chat-ref-dot draft",
             "dots=%s cls=%s" % (stack["chipDots"], stack["dotCls"]))
+    layer_dots = await c.ev(group_layers_js(
+        "  if (!group) return [];"
+        "  return [...group.querySelectorAll('.chat-ref-chip.pr .chat-ref-dot')].map((el) => {"
+        "    const s = getComputedStyle(el);"
+        "    return {cls: el.className, bg: s.backgroundColor, w: s.width, h: s.height};"
+        "  });") + "(%r)" % URL_S)
+    c.check("层 chip 的点在真实 Chromium 里也是那颗 8px 灰实心饼（%s）" % GRAY_DRAFT,
+            len(layer_dots) == 4
+            and all(d["cls"] == "chat-ref-dot draft" and d["bg"] == GRAY_DRAFT
+                    and d["w"] == "8px" and d["h"] == "8px" for d in layer_dots),
+            str(layer_dots))
     blocked_stack = await chip_info(URL_T)
     dT = await dot(URL_T)
-    c.check("被关掉一层的 stack：整条是 open + 空心蓝环带 + 右半橙块 %s"
-            "（::after 的 conic-gradient；层已关闭那一层不另画点）" % ORANGE,
+    c.check("被关掉一层的 stack：stack 自己那颗是 open + 空心蓝环带 + 右半橙块 %s"
+            "（::after 的 conic-gradient；层的点各在各的 chip 上，见下一条）" % ORANGE,
             dT["cls"] == "chat-ref-dot open blocked" and dT["bg"] == TRANSPARENT
             and dT["ringColor"] == BLUE and has_orange_block(dT)
             and dT["os"] == "none", str(dT))
+    blocked_layers = await c.ev(group_layers_js(
+        "  if (!group) return null;"
+        "  return [...group.querySelectorAll('.chat-ref-chip.pr .chat-ref-dot')]"
+        "    .map((d) => d.className);") + "(%r)" % URL_T)
+    c.check("被关掉一层的 stack：层 chip 各自画自己的点（open 空心 / closed 暗红 / draft 灰）",
+            blocked_layers == ["chat-ref-dot open", "chat-ref-dot closed",
+                               "chat-ref-dot draft"], str(blocked_layers))
     c.check("…tooltip 与状态行说同一件事：进行中 · 层已关闭",
             "进行中" in blocked_stack["title"] and "层已关闭" in blocked_stack["title"],
             blocked_stack["title"])
@@ -496,6 +573,63 @@ async def run_refs_chips(c):
     c.check("一拍心跳之后 document.activeElement 仍是同一个浮层链接节点（不重建、不重排）",
             focus1["same"] and focus1["cls"] == "chat-ref-popover-label", str(focus1))
     c.check("…浮层也还开着（心跳不关正在看的浮层）", focus1["popHidden"] is False, str(focus1))
+
+    # =====================================================================
+    # 四之二、心跳改某一层：那颗层 chip 的点就地变（不重建、不多发请求）
+    # =====================================================================
+    layer_before = await c.ev(group_layers_js(
+        "  const chips = group ? [...group.querySelectorAll('.chat-ref-chip.pr')] : [];"
+        "  window.__keptLayerChip = chips[1];"
+        "  window.__keptLayerDot = chips[1].querySelector('.chat-ref-dot');"
+        "  window.__keptStackChip = chip;"
+        "  return {dot: window.__keptLayerDot.className,"
+        "          stackCls: chip.querySelector('.chat-ref-dot').className,"
+        "          n: chips.length};") + "(%r)" % URL_S)
+    c.check("（准备）第 2 层是 draft，共 4 颗层 chip",
+            layer_before["dot"] == "chat-ref-dot draft"
+            and layer_before["stackCls"] == "chat-ref-dot draft"
+            and layer_before["n"] == 4, str(layer_before))
+
+    beat_before = beats()
+    n_reqs_before = len(reqs)
+    phase["n"] = 5
+    await wait_py(lambda: beats() > beat_before, timeout=10)
+    await c.page.wait_for_function(group_layers_js(
+        "  const chips = group ? [...group.querySelectorAll('.chat-ref-chip.pr')] : [];"
+        "  const dot = chips[1] && chips[1].querySelector('.chat-ref-dot');"
+        "  return !!dot && (dot.className || '') === 'chat-ref-dot merged';"),
+        arg=URL_S, timeout=8000)
+    layer_after = await c.ev(group_layers_js(
+        "  const chips = group ? [...group.querySelectorAll('.chat-ref-chip.pr')] : [];"
+        "  return {sameChip: chips[1] === window.__keptLayerChip,"
+        "          sameDot: !!chips[1]"
+        "            && chips[1].querySelector('.chat-ref-dot') === window.__keptLayerDot,"
+        "          dot: chips[1] && chips[1].querySelector('.chat-ref-dot').className,"
+        "          title: chips[1] && chips[1].title,"
+        "          others: [chips[0], chips[2], chips[3]]"
+        "            .map((c) => c.querySelector('.chat-ref-dot').className),"
+        "          sameStackChip: chip === window.__keptStackChip,"
+        "          stackDot: chip.querySelector('.chat-ref-dot').className};")
+        + "(%r)" % URL_S)
+    d_layer = await c.ev(group_layers_js(
+        "  const el = group && group.querySelectorAll('.chat-ref-chip.pr .chat-ref-dot')[1];"
+        "  if (!el) return null;"
+        "  const s = getComputedStyle(el);"
+        "  return {bg: s.backgroundColor, w: s.width, h: s.height};") + "(%r)" % URL_S)
+    c.check("心跳：只改一层 → 那颗层 chip 的点就地变成 merged（同一颗点节点、同一颗 chip）",
+            layer_after["sameChip"] and layer_after["sameDot"]
+            and layer_after["dot"] == "chat-ref-dot merged",
+            str(layer_after))
+    c.check("心跳：紫实心 %s（计算样式真的跟着变），其余三层的点一个都没动" % VIOLET,
+            d_layer["bg"] == VIOLET and d_layer["w"] == "8px" and d_layer["h"] == "8px"
+            and layer_after["others"] == ["chat-ref-dot draft"] * 3, str(d_layer))
+    c.check("心跳：层 chip 的 tooltip 变成「已合并」；stack 自己那颗仍是 draft（同一颗 chip）",
+            layer_after["title"] == "已合并" and layer_after["sameStackChip"]
+            and layer_after["stackDot"] == "chat-ref-dot draft", str(layer_after))
+    layer_reqs = reqs[n_reqs_before:]
+    c.check("心跳：层 chip 的更新不多发一个请求（那一拍只有 cache_only=1 的状态读）",
+            layer_reqs and all(r["cache_only"] and not r["refresh"] for r in layer_reqs),
+            req_brief(layer_reqs))
 
     # =====================================================================
     # 五、滚轮：条带溢出时滚得动；按钮行上滚不动条带
