@@ -274,7 +274,6 @@ The `delegate` tool spawns a subagent with a fresh context to work on a
 self-contained task. Use it for subtasks whose intermediate steps (searching,
 reading many files, focused edits) would clutter the main context.
 
-<<<<<<< Updated upstream
 Each subagent runs as an independent background task with an empty history and
 its own isolated agent state and event log; the parent's running-task registry
 stays shared, so nested background bash commands remain visible and report
@@ -365,22 +364,6 @@ with a fresh `task`: the role comes from the session's recorded metadata and
 message says the same when a target is not a live child. Hard abort/restart,
 or a persistence/consumption failure, can discard an accepted queued body;
 there is no retry.
-=======
-Each subagent runs as a `SessionRunner` task on the shared tokio runtime with
-an empty history. Its isolated state and event log are exposed through a
-`SessionHandle`, while the parent's running-task registry remains shared so
-nested background bash commands stay visible and report completion to the
-parent. It gets the same builtins as its parent: file/bash tools and, when
-configured, `web_search`; no MCP tools and no `delegate` itself, so delegation
-depth is capped at 1 by construction. Tool rounds are unlimited.
-
-With `background: true` the subagent runs without blocking; the immediate tool
-result includes both the background task number and subagent session ID, and
-its answer is delivered as a background task completion (waking an idle agent).
-Sync mode (the default) waits for the answer with a 30-minute ceiling. A
-completed answer includes the same subagent session ID; cancellation, failure,
-or closure returns an error that also identifies that session.
->>>>>>> Stashed changes
 
 A running background subagent can be watched live in the TUI: open the tasks
 panel with F2, select it with Up/Down, and press Enter to attach. The
