@@ -1247,6 +1247,41 @@ fn plain_link_label(parsed: &url::Url) -> String {
     }
 }
 
+/// The CHIP's one-line form of a plain `link`: the LAST segment of its URL
+/// path — someone's local preview page
+/// `http://127.0.0.1:8765/view/pr-1306-pre-ga-state-format` is one chip, and
+/// `127.0.0.1:8765/view/pr-1306-pre-ga-state-format` is what overflows it.
+///
+/// [`plain_link_label`] keeps `host/path` (the whole identity) for the hover
+/// popover, the `×` tooltip, the sidebar row and the model-facing
+/// `list_refs`: only the chip's own line is narrowed.
+///
+/// Escapes are decoded ONCE (`%20x%20y` → ` x y`) and nothing else is
+/// touched, so the chip still names the segment the path names. `None` means
+/// "print the label": a URL this build cannot parse, or a tail that names
+/// nothing (empty, `.`, `..`). A link whose path is empty IS its host
+/// (`https://docs.example.com/` → `docs.example.com`), trailing slashes
+/// notwithstanding (`https://a/b/c/` → `c`).
+///
+/// Only `kind == "link"`: a PR/issue/stack chip is its number, and that is
+/// the caller's rule — it needs the repository evidence.
+pub fn link_chip_short(kind: &str, raw: &str) -> Option<String> {
+    if kind != "link" {
+        return None;
+    }
+    let parsed = parse_ref_url(raw).ok()?;
+    let path = parsed.path().trim_end_matches('/');
+    if path.is_empty() {
+        return Some(url_host(&parsed));
+    }
+    let tail = percent_encoding::percent_decode_str(path.rsplit('/').next().unwrap_or_default())
+        .decode_utf8_lossy();
+    if tail.is_empty() || tail == "." || tail == ".." {
+        return None;
+    }
+    Some(tail.into_owned())
+}
+
 /// One action segment's spelling: a pull request, an issue, a GitLab merge
 /// request, or a stacked pull request.
 fn is_action(segment: &str) -> bool {
@@ -6226,6 +6261,58 @@ mod tests {
         ] {
             assert_eq!(session_ref_label(url), label, "{url}");
         }
+    }
+
+    /// A plain link's CHIP prints the last segment of its URL path — a
+    /// `host/path` label overflows the chip — while `label` keeps the whole
+    /// `host/path` for the tooltip, the popover and `list_refs`. The escape
+    /// is decoded ONCE (`%20x%20y` → ` x y`), so the chip names the segment
+    /// the path names rather than its spelling.
+    #[test]
+    fn a_plain_link_chip_prints_the_last_path_segment() {
+        for (url, short) in [
+            // The case this exists for: someone's local preview page.
+            (
+                "http://127.0.0.1:8765/view/pr-1306-pre-ga-state-format",
+                "pr-1306-pre-ga-state-format",
+            ),
+            // An empty path IS the host.
+            ("https://docs.example.com/", "docs.example.com"),
+            ("https://docs.example.com", "docs.example.com"),
+            // A trailing slash is not a segment.
+            ("https://a/b/c/", "c"),
+            ("https://a/b/c/?q=1#frag", "c"),
+            // Decoded once, and nothing else is done to it.
+            ("https://a/b/%20x%20y", " x y"),
+            ("https://a/b/%E4%B8%AD%E6%96%87", "中文"),
+        ] {
+            assert_eq!(
+                link_chip_short("link", url).as_deref(),
+                Some(short),
+                "{url}"
+            );
+        }
+        // A tail that names nothing, and a URL this build cannot read: the
+        // caller prints the label instead.
+        assert_eq!(link_chip_short("link", "not a url"), None);
+        assert_eq!(link_chip_short("link", "ftp://example.com/x"), None);
+        // Only a plain link: a PR/issue/stack chip is its number.
+        assert_eq!(
+            link_chip_short("pr", "https://github.com/discord9/e-agent/pull/25"),
+            None
+        );
+        // The LABEL never narrows: it is the whole identity.
+        assert_eq!(
+            session_ref_label_for_kind(
+                "link",
+                "http://127.0.0.1:8765/view/pr-1306-pre-ga-state-format"
+            ),
+            "127.0.0.1:8765/view/pr-1306-pre-ga-state-format"
+        );
+        assert_eq!(
+            session_ref_label_for_kind("link", "https://docs.example.com/"),
+            "docs.example.com"
+        );
     }
 
     /// The ONE re-kind: a plain `link` whose URL is a GitHub stack becomes a

@@ -8,6 +8,18 @@ does not yet follow semantic versioning strictly.
 
 ### Fixed
 
+- **A plain link's chip prints the last segment of its URL path** — a
+  `kind: "link"` chip used to print the whole derived label, so someone's local
+  preview page `http://127.0.0.1:8765/view/pr-1306-pre-ga-state-format` was one
+  chip wider than the whole strip and pushed every other link out of view. The
+  chip (and the sidebar row's `refs[].short`, filled by the same rule) now
+  prints `pr-1306-pre-ga-state-format`: the last path segment, percent-decoded
+  once (`%20x%20y` → ` x y`), with an empty path falling back to the host
+  (`https://docs.example.com/` → `docs.example.com`) and a tail that names
+  nothing (empty, `.`, `..`) falling back to the label. `label` itself does not
+  change — `host/path` is still the whole identity in the hover popover's
+  identity row, the `×` tooltip, the `aria-label` and the model-facing
+  `list_refs` — and the sidebar still draws PRs and issues only.
 - **An adopted foreground command gets the five-minute stall warning** — a
   session's foreground `bash` command that overran its residence threshold was
   adopted into the background with no stall monitor, so it could hang in
