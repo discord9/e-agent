@@ -1525,6 +1525,67 @@ ORDER BY e.event_time DESC,e.workspace_id DESC,e.session_id DESC,e.seq DESC LIMI
         Ok((rows, cursor))
     }
 
+    /// Whether this session's LOGICAL rows include a `ForkedFrom` marker at
+    /// ANY position — the origin probe behind the subagent `.git` guard.
+    ///
+    /// Only a `forked_from` row can make a session a fork, so the candidate
+    /// keys are the session's DISTINCT marker `seq`s (a session stores a
+    /// single-digit number of them), and EVERY candidate is judged — never just
+    /// the first, so a marker whose own `seq` was overwritten cannot hide
+    /// another one that survived. For each candidate seq, every physical
+    /// version is folded by the load path's own winner rule
+    /// ([`dedup_raw_entries`], max `event_time` per seq, with divergent ties
+    /// failing closed) — the same fold [`Self::load_first`] uses: this table
+    /// keeps every same-seq row, so an obsolete marker version must not answer
+    /// for its seq once a newer version superseded it.
+    ///
+    /// Never a transcript load, and independent of where (or whether) the
+    /// session compacted.
+    pub async fn has_fork_marker(&self) -> Result<bool> {
+        let candidates = self
+            .client
+            .query(
+                "SELECT DISTINCT seq FROM session_entries \
+                 WHERE workspace_id = $1 AND session_id = $2 AND entry_kind = 'forked_from' \
+                 ORDER BY seq ASC",
+                &[&self.workspace_id, &self.session_id],
+            )
+            .await
+            .context("cannot query the fork marker")?;
+        for row in candidates {
+            let seq = row.get::<_, i64>("seq");
+            let rows = self
+                .client
+                .query(
+                    "SELECT seq, event_time, payload FROM session_entries \
+                     WHERE workspace_id = $1 AND session_id = $2 AND seq = $3",
+                    &[&self.workspace_id, &self.session_id, &seq],
+                )
+                .await
+                .context("cannot query the fork marker")?;
+            let raw: Vec<(i64, chrono::NaiveDateTime, String)> = rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.get::<_, i64>("seq"),
+                        row.get::<_, chrono::NaiveDateTime>("event_time"),
+                        row.get::<_, String>("payload"),
+                    )
+                })
+                .collect();
+            let winners =
+                dedup_raw_entries(&raw, &self.session_id, &self.workspace_id, "event_time")
+                    .map_err(anyhow::Error::msg)?;
+            if winners
+                .iter()
+                .any(|(_, entry)| matches!(entry, SessionEntry::ForkedFrom { .. }))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The first `n` LOGICAL stored entries (oldest first) — a BOUNDED probe
     /// for the zero-copy fork marker.
     ///

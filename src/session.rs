@@ -157,6 +157,24 @@ pub fn validate_session_name(name: &str) -> anyhow::Result<()> {
 
 pub struct Session;
 
+/// The `forked_from` tag [`SessionEntry`] serializes for
+/// [`crate::agent::SessionEntry::ForkedFrom`] (its enum tag is `type`, renamed
+/// `snake_case`). A unit test pins it against the serde output so the two can
+/// never drift.
+const FORKED_FROM_KIND: &str = "forked_from";
+
+/// Just enough of a stored entry to read its TOP-LEVEL `type` tag: the format
+/// that decides what the row IS, as opposed to anything a payload may contain.
+/// `serde` ignores the remaining fields, so classifying a line costs one tag
+/// decode (no transcript allocation) while still accepting exactly what the
+/// real loader ([`Session::load`]) accepts — e.g. `"type": "forked_from"` with
+/// surrounding whitespace.
+#[derive(serde::Deserialize)]
+struct EntryKindOnly {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
 impl Session {
     pub fn load(root: &Path, name: &str) -> anyhow::Result<LoadedSession> {
         let jsonl = session_path(root, name, "jsonl")?;
@@ -203,6 +221,53 @@ impl Session {
             entries: saved.messages.into_iter().map(SessionEntry::from).collect(),
             legacy: true,
         })
+    }
+
+    /// Whether this session's log carries a `ForkedFrom` marker at ANY
+    /// position, i.e. whether the session was born as a fork — in either fork
+    /// layout: the zero-copy one writes the marker as its first row, the
+    /// copy-based one older builds wrote puts it after the copied prefix.
+    ///
+    /// Scans the raw lines with ONE line buffer and decodes only the entry's
+    /// TOP-LEVEL `type` tag ([`EntryKindOnly`]), never the payload: the cost is
+    /// a single linear pass over the file and no per-entry transcript
+    /// allocation. Decoding the tag instead of matching its bytes is what makes
+    /// the answer agree with the real loader ([`Self::load`], which goes through
+    /// `serde_json::from_str::<SessionEntry>`): `"type": "forked_from"` (any
+    /// whitespace serde accepts) still counts, and a `"type":"forked_from"`
+    /// buried INSIDE a payload — a tool result quoting it, or a nested object
+    /// key of that name — cannot, because only the top-level tag is read.
+    ///
+    /// The legacy whole-document `.json` format predates fork provenance
+    /// (`ForkedFrom` did not exist when it was written), so a session stored
+    /// only in that format is never a fork.
+    pub fn stores_fork_marker(root: &Path, name: &str) -> anyhow::Result<bool> {
+        let jsonl = session_path(root, name, "jsonl")?;
+        if !jsonl.exists() {
+            return Ok(false);
+        }
+        let file = std::fs::File::open(&jsonl)
+            .with_context(|| format!("cannot open session {}", jsonl.display()))?;
+        let mut reader = std::io::BufReader::new(file);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(false);
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let entry: EntryKindOnly = match serde_json::from_str(&line) {
+                Ok(entry) => entry,
+                // A row the loader would reject cannot carry a marker either:
+                // stay silent here and let the real load report it.
+                Err(_) => continue,
+            };
+            if entry.kind == FORKED_FROM_KIND {
+                return Ok(true);
+            }
+        }
     }
 
     /// Append new entries to the JSONL log, creating the file (0600) if needed.
@@ -1042,6 +1107,102 @@ mod tests {
             })
             .into(),
         ]
+    }
+
+    /// The origin probe must agree with the REAL loader about what a row is:
+    /// the serde-decoded top-level `type` decides, not a byte spelling.
+    #[test]
+    fn stores_fork_marker_reads_the_top_level_type_tag() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join(".e-agent/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // The tag the probe compares against is the tag serde writes.
+        let serialized = serde_json::to_value(SessionEntry::ForkedFrom {
+            source: "parent".into(),
+            at: None,
+            event_time: None,
+            seq: Some(1),
+        })
+        .unwrap();
+        assert_eq!(serialized["type"], FORKED_FROM_KIND);
+
+        // Whitespace around the tag: `serde_json` accepts it, so the probe must
+        // find the marker too (a byte-exact match would miss it).
+        std::fs::write(
+            dir.join("spaced.jsonl"),
+            "{\"type\": \"forked_from\", \"source\": \"parent\", \"seq\": 1}\n",
+        )
+        .unwrap();
+        let loaded = Session::load(root, "spaced").unwrap();
+        assert!(
+            matches!(loaded.entries[0], SessionEntry::ForkedFrom { .. }),
+            "the real loader accepts a spaced tag: {:?}",
+            loaded.entries
+        );
+        assert!(
+            Session::stores_fork_marker(root, "spaced").unwrap(),
+            "the probe must accept exactly what the loader accepts"
+        );
+
+        // The same tag as a NESTED value (an unknown field the loader ignores):
+        // it is not this row's type, so it is not a marker. A whole-line byte
+        // search would have answered `true` here.
+        std::fs::write(
+            dir.join("nested.jsonl"),
+            "{\"type\":\"notice\",\"text\":\"x\",\"meta\":{\"type\":\"forked_from\"}}\n",
+        )
+        .unwrap();
+        let loaded = Session::load(root, "nested").unwrap();
+        assert!(
+            matches!(loaded.entries[0], SessionEntry::Notice { .. }),
+            "the nested object is not this row's type: {:?}",
+            loaded.entries
+        );
+        assert!(
+            !Session::stores_fork_marker(root, "nested").unwrap(),
+            "a nested type value must not be read as a fork marker"
+        );
+
+        // The same tag quoted INSIDE a payload string is not a marker either.
+        std::fs::write(
+            dir.join("quoted.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "message",
+                    "message": {"Tool": {
+                        "call_id": "call-1",
+                        "name": "bash",
+                        "content": "{\"type\":\"forked_from\"}",
+                        "images": [],
+                        "is_error": false,
+                        "synthetic": false,
+                    }},
+                })
+            ),
+        )
+        .unwrap();
+        assert!(
+            !Session::stores_fork_marker(root, "quoted").unwrap(),
+            "a payload quoting the tag is not a fork marker"
+        );
+
+        // A real (compact) marker row, written by the appender itself.
+        Session::append(
+            root,
+            "appended",
+            &[SessionEntry::ForkedFrom {
+                source: "parent".into(),
+                at: None,
+                event_time: None,
+                seq: Some(2),
+            }],
+        )
+        .unwrap();
+        assert!(Session::stores_fork_marker(root, "appended").unwrap());
+        assert!(!Session::stores_fork_marker(root, "absent").unwrap());
     }
 
     #[test]

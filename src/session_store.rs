@@ -3353,6 +3353,48 @@ impl SessionStore {
         Ok(page)
     }
 
+    /// Whether this session was BORN as a fork, read from its own stored rows
+    /// instead of a loaded head.
+    ///
+    /// Two properties matter here, and both used to be false for a session
+    /// that compacted on its own:
+    ///
+    /// - **Compaction-independent.** [`Self::load_fork_head_located`] answers
+    ///   with the MODEL CONTEXT, which opens at the newest compaction, so a
+    ///   fork's marker is not necessarily among those rows.
+    /// - **Layout-independent.** BOTH fork layouts count: the zero-copy child
+    ///   stores its marker as the first row, the copy-based child older builds
+    ///   wrote puts it after the copied prefix, and only the second half of the
+    ///   log may still be visible from the head.
+    ///
+    /// Anything that derives a SESSION-level policy from "this is a fork" (the
+    /// subagent `.git` guard) must ask HERE.
+    ///
+    /// Cost: one pass over the session's stored rows, never a transcript load.
+    /// JSONL streams its raw lines and looks only for the marker's JSON tag
+    /// ([`Session::stores_fork_marker`]); SQLite and GreptimeDB list every
+    /// distinct marker `seq` (a handful at most) and fold each by the
+    /// loader's own winner rule, so a superseded version never answers for
+    /// its seq. It runs once per RESUME (a fresh spawn knows its own
+    /// origin), which is why the raw scan is acceptable where a full parse
+    /// is not.
+    pub async fn is_fork_session(&self, root: &Path, name: &str) -> Result<bool> {
+        match self {
+            SessionStore::Jsonl => Session::stores_fork_marker(root, name),
+            #[cfg(feature = "greptime")]
+            SessionStore::Greptime { session, .. } => {
+                session.has_fork_marker().await.map_err(anyhow::Error::msg)
+            }
+            #[cfg(feature = "sqlite")]
+            SessionStore::Sqlite { session, .. } => session
+                .lock()
+                .await
+                .has_fork_marker()
+                .await
+                .map_err(anyhow::Error::msg),
+        }
+    }
+
     /// The session's own leading zero-copy marker, if it has one. Bounded: only
     /// the FIRST few logical rows are read.
     async fn leading_fork_marker(&self, root: &Path, name: &str) -> Result<Option<SessionEntry>> {

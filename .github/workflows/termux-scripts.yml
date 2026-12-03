@@ -28,6 +28,28 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # Several tests execute REAL sandboxed bash (the fork `.git` guard family,
+      # README "Safety boundaries"), so this job needs a usable bubblewrap. The
+      # probe below is the same capability check `crate::tools::bwrap_available()`
+      # makes; running it as its own step means a missing or unusable sandbox
+      # fails HERE with a clear message instead of panicking inside `cargo test`.
+      - name: Install and probe bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          bwrap --version
+          if bwrap --unshare-all --ro-bind / / true; then
+            exit 0
+          fi
+          echo "::warning::bwrap cannot create a sandbox; retrying with unprivileged user namespaces enabled"
+          echo "kernel.apparmor_restrict_unprivileged_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo n/a)"
+          # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
+          if ! bwrap --unshare-all --ro-bind / / true; then
+            echo "::error::bwrap is installed but cannot create a sandbox here; the Linux acceptance environment must provide one (see README \"Safety boundaries\")"
+            exit 1
+          fi
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - if: ${{ !cancelled() }}
