@@ -43,6 +43,11 @@ webbrowser = "1"
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+# `#[tokio::test(start_paused = true)]` / `tokio::time::advance` for the
+# delegate stall-reminder tests: they need to move a 30-minute deadline
+# without waiting 30 minutes. Test-only, so production builds keep the
+# default tokio feature set.
+tokio = { version = "1", features = ["test-util"] }
 
 [[bin]]
 name = "e-agent-import-jsonl"
