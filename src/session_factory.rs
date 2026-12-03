@@ -21,8 +21,8 @@ use crate::agent::{Agent, GoalSnapshot, SessionEntry};
 use crate::codex::CodexModel;
 use crate::codex_auth::CodexAuth;
 use crate::config::{
-    AuthMode, Config, ProjectSourceObservation, ResolvedModel, Sandbox, SandboxPolicy,
-    WebFetchProvider, WebSearchProvider,
+    AuthMode, Config, ConfigSources, ProjectSourceObservation, ResolvedModel, Sandbox,
+    SandboxPolicy, WebFetchProvider, WebSearchProvider,
 };
 use crate::delegate::{Delegate, Sessions};
 use crate::mcp;
@@ -263,9 +263,11 @@ struct ReloadableState {
     /// instead of failing every new session build. `None` when there is no
     /// config (builds then fall back to the startup-resolved fields).
     models: Option<RuntimeModels>,
-    /// Sanitized source snapshots are independent of effective config presence.
-    source_global: Option<toml::Value>,
-    source_project: Option<toml::Value>,
+    /// Sanitized source snapshots are independent of effective config
+    /// presence. Fixed four slots — global config.toml, global models.toml,
+    /// project config.toml, project models.toml — taken from ONE load and
+    /// swapped together: a source that fails to parse keeps all four old ones.
+    sources: ConfigSources,
 }
 
 /// Every switchable model of the effective config, resolved to wire models.
@@ -387,7 +389,8 @@ impl SessionFactory {
             .map(|dir| dir.join("skills"))
             .filter(|dir| skills_root_is_dir(dir));
         let skills_instructions = read_skills_index(&root, global_skills_dir.as_deref())?;
-        let (config, project_source) = Config::load_for_workspace_with_sources(&root)?;
+        let (config, loaded) = Config::load_for_workspace_with_sources(&root)?;
+        let project_source = loaded.project;
         let backend = config
             .as_ref()
             .map(|c| c.session_backend())
@@ -520,6 +523,12 @@ impl SessionFactory {
         // External roots stay active independently either way. The project
         // `[sandbox]` overlay comes from the observation this load produced,
         // never from a second read of the project file.
+        // One startup-only nudge: `config.toml [models]` is the deprecated
+        // home of model profiles (it keeps working and participates in the
+        // four-source precedence, it is just no longer where they belong).
+        if let Some(config) = &config {
+            config.warn_deprecated_models_section();
+        }
         let project_overlay = startup_project_overlay(&root, &project_source)?;
         let resolved_policy = crate::config::resolve_sandbox_with_project(
             config.as_ref(),
@@ -574,13 +583,7 @@ impl SessionFactory {
         if code_mode {
             preflight_code_mode(announce)?;
         }
-        let source_global = config
-            .as_ref()
-            .and_then(|c| c.diagnostic_sources().0.cloned());
-        let source_project = match project_source {
-            ProjectSourceObservation::Observed(source) => Some(source),
-            ProjectSourceObservation::Absent | ProjectSourceObservation::Unavailable => None,
-        };
+        let sources = loaded.sources;
         Ok(Self {
             workspace,
             root,
@@ -588,8 +591,7 @@ impl SessionFactory {
                 config,
                 auth,
                 models: runtime,
-                source_global,
-                source_project,
+                sources,
             })),
             backend,
             main_model,
@@ -722,6 +724,63 @@ impl SessionFactory {
             .as_ref()
             .map(crate::config::Config::model_profiles)
             .unwrap_or_default()
+    }
+
+    /// The `models.toml` signature this server last loaded for `source`
+    /// (`None` when the file is absent, or when the config did not come from
+    /// disk). The write path compares it with the file before writing.
+    pub fn models_signature(
+        &self,
+        source: crate::config::ModelSource,
+    ) -> Option<crate::models_toml::FileSignature> {
+        self.reloadable
+            .read()
+            .unwrap()
+            .config
+            .as_ref()
+            .and_then(|config| config.models_signature(source))
+    }
+
+    /// Validate a candidate `models.toml` BEFORE it is written: the main
+    /// profile must resolve, every routed role must resolve, and so must
+    /// `profile` (the entry this request touches, which may be routed by
+    /// nothing yet).
+    pub fn validate_models_candidate(
+        &self,
+        source: crate::config::ModelSource,
+        file: &crate::models_toml::ModelsFile,
+        profile: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let overrides = match source {
+            crate::config::ModelSource::GlobalModels => crate::config::ModelsOverrides {
+                global: Some(file),
+                project: None,
+            },
+            crate::config::ModelSource::ProjectModels => crate::config::ModelsOverrides {
+                global: None,
+                project: Some(file),
+            },
+            _ => anyhow::bail!("only models.toml definitions are writable"),
+        };
+        let (config, _) = Config::load_workspace(&self.root, overrides).with_context(|| {
+            format!(
+                "the edited {} models.toml cannot be loaded",
+                if source == crate::config::ModelSource::GlobalModels {
+                    "global"
+                } else {
+                    "project"
+                }
+            )
+        })?;
+        let config = config.ok_or_else(|| {
+            anyhow!("there is no global config file, so models.toml definitions cannot take effect")
+        })?;
+        config.resolve(self.profile.as_deref())?;
+        config.resolve_roles()?;
+        if let Some(profile) = profile {
+            config.resolve_profile(profile)?;
+        }
+        Ok(())
     }
 
     /// The summarizer model for cheap per-turn session summaries (desktop
@@ -1405,12 +1464,7 @@ impl SessionFactory {
     /// without touching the user's global config.
     #[cfg(test)]
     pub(crate) fn test_factory_with_config(root: PathBuf, config: Option<Config>) -> Self {
-        let source_global = config
-            .as_ref()
-            .and_then(|c| c.diagnostic_sources().0.cloned());
-        let source_project = config
-            .as_ref()
-            .and_then(|c| c.diagnostic_sources().1.cloned());
+        let sources = config.as_ref().map(Config::sources).unwrap_or_default();
         let workspace = Workspace::new(root.clone()).expect("temp workspace");
         let main_model = ConfiguredModel::chat(
             OpenAiModel::new(
@@ -1428,8 +1482,7 @@ impl SessionFactory {
                 config,
                 auth: None,
                 models: None,
-                source_global,
-                source_project,
+                sources,
             })),
             backend: crate::config::SessionBackend::Jsonl,
             main_model,
@@ -2130,7 +2183,7 @@ fn reload_config_at(
     model: &Option<String>,
     announce: bool,
 ) -> ReloadResult {
-    let (loaded, project_source) = match Config::load_for_workspace_with_sources(root) {
+    let (loaded, loaded_sources) = match Config::load_for_workspace_with_sources(root) {
         Ok(loaded) => loaded,
         Err(error) => return ReloadResult::Rejected(format!("{error:#}")),
     };
@@ -2138,23 +2191,22 @@ fn reload_config_at(
     // overlay and the `[sandbox]` inputs unknown. Reject the reload and keep
     // the previous config AND policy rather than accepting a transition that
     // was never validated from one observed source.
-    if matches!(project_source, ProjectSourceObservation::Unavailable) {
+    if matches!(
+        loaded_sources.project,
+        ProjectSourceObservation::Unavailable
+    ) {
         return ReloadResult::Rejected(format!(
             "cannot use the project config {}: it cannot be read or parsed",
             root.join(".e-agent/config.toml").display()
         ));
     }
+    let new_sources = loaded_sources.sources;
     let mut state = reloadable.write().unwrap();
-    let old_global = state.source_global.clone();
-    let old_project = state.source_project.clone();
-    let new_global = loaded
-        .as_ref()
-        .and_then(|config| config.diagnostic_sources().0.cloned());
-    let new_project = match &project_source {
-        ProjectSourceObservation::Observed(source) => Some(source.clone()),
-        ProjectSourceObservation::Absent => None,
-        ProjectSourceObservation::Unavailable => unreachable!("rejected above"),
-    };
+    let old_sources = state.sources.clone();
+    let old_global = old_sources.global_config.clone();
+    let old_project = old_sources.project_config.clone();
+    let new_global = new_sources.global_config.clone();
+    let new_project = new_sources.project_config.clone();
     // Parse the observed project `[sandbox]` overlay STRICTLY before the change
     // gate: the comparison only looks at recognized keys, so an invalid scalar
     // or an unknown key inside an otherwise unchanged table would otherwise be
@@ -2207,20 +2259,19 @@ fn reload_config_at(
         if let Some(policy) = policy {
             sandbox.replace(policy);
         }
+        // `[ref_abbr]` is its own live cell (main's feature): swap it with the
+        // config it came from.
         ref_abbr.replace(abbr);
-        state.source_global = new_global.clone();
-        state.source_project = new_project.clone();
+        // All four source snapshots come from the one load above, so a
+        // source that failed to parse (the load was rejected) never replaces
+        // any of them.
+        state.sources = new_sources.clone();
         drop(state);
         if !announce {
             return result;
         }
-        let had_edits = crate::config::trace_reload_source_edits(
-            old_global.as_ref(),
-            old_project.as_ref(),
-            new_global.as_ref(),
-            new_project.as_ref(),
-            profile,
-        );
+        let had_edits =
+            crate::config::trace_reload_source_edits(&old_sources, &new_sources, profile);
         if !had_edits {
             return ReloadResult::ReloadedNoSource;
         }
@@ -2384,7 +2435,9 @@ model = "project"
 
     #[test]
     fn reload_global_delete_keeps_unchanged_project_source_silent() {
-        let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+        let _guard = crate::roles::XDG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let xdg = temp.path().join("xdg");
         let home = temp.path().join("home");
@@ -2430,7 +2483,9 @@ model = "project"
 
     #[test]
     fn reload_global_recreate_same_project_source_silent() {
-        let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+        let _guard = crate::roles::XDG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let xdg = temp.path().join("xdg");
         let home = temp.path().join("home");
@@ -2494,7 +2549,9 @@ model = "m1"
     /// policy (the smaller of the two allowed outcomes).
     #[test]
     fn reload_malformed_project_without_global_is_rejected_and_keeps_both() {
-        let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+        let _guard = crate::roles::XDG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let xdg = temp.path().join("xdg");
         let home = temp.path().join("home");
@@ -2518,7 +2575,7 @@ model = "m1"
         capture_reload(&capture, || {
             assert!(matches!(factory.reload_config(), ReloadResult::Reloaded));
         });
-        let before = factory.reloadable.read().unwrap().source_project.clone();
+        let before = factory.reloadable.read().unwrap().sources.clone();
         let before_policy = factory.sandbox_policy().snapshot();
         std::fs::remove_file(&global).unwrap();
         std::fs::write(&project, "[models.\"p1/m1\"\n").unwrap();
@@ -2536,7 +2593,10 @@ model = "m1"
         assert!(capture.0.lock().unwrap().is_empty());
         assert!(factory.current_config().is_some());
         assert_eq!(factory.sandbox_policy().snapshot(), before_policy);
-        assert_eq!(factory.reloadable.read().unwrap().source_project, before);
+        assert_eq!(
+            factory.reloadable.read().unwrap().sources.project_config,
+            before.project_config
+        );
         unsafe {
             std::env::remove_var("XDG_CONFIG_HOME");
             if let Some(home) = old_home {
@@ -2755,7 +2815,9 @@ api_key_env = "PATH"
             tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), action);
         }
 
-        let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+        let _guard = crate::roles::XDG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let xdg = temp.path().join("xdg");
         let global_dir = xdg.join("e-agent");
@@ -2879,7 +2941,7 @@ network = false
             assert!(capture.0.lock().unwrap().is_empty());
             assert_eq!(factory.model_profiles(), vec!["p1/m1"]);
             let state = factory.reloadable.read().unwrap();
-            assert!(state.source_global.is_some());
+            assert!(state.sources.global_config.is_some());
             drop(state);
 
             // TUI mode suppresses diagnostics while still accepting the edit.
@@ -2940,7 +3002,9 @@ TOKEN = "old-secret"
     fn reload_config_reloads_from_edited_file_end_to_end() {
         // Env isolation: serialize with the roles/delegate tests that mutate
         // the shared XDG_CONFIG_HOME env var (same lock they use).
-        let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+        let _guard = crate::roles::XDG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let xdg = temp.path().join("xdg");
         let config_dir = xdg.join("e-agent");
@@ -3158,7 +3222,9 @@ model = "m1"
 
     #[test]
     fn lazy_load_after_login() {
-        let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+        let _guard = crate::roles::XDG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let env = XdgEnv::new(temp.path());
         let factory = SessionFactory::test_factory_with_config(
@@ -3184,7 +3250,9 @@ model = "m1"
     // that join the resolution tasks (same pattern as delegate_tests).
     #[allow(clippy::await_holding_lock)]
     async fn lazy_load_concurrent() {
-        let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+        let _guard = crate::roles::XDG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let env = XdgEnv::new(temp.path());
         write_auth_file(&env.xdg);
@@ -3216,7 +3284,9 @@ model = "m1"
 
     #[test]
     fn lazy_load_preserves_failed_error() {
-        let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+        let _guard = crate::roles::XDG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let env = XdgEnv::new(temp.path());
         let factory = SessionFactory::test_factory_with_config(
@@ -3245,7 +3315,9 @@ model = "m1"
 
     #[test]
     fn lazy_auth_is_cached_without_rereading_disk() {
-        let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+        let _guard = crate::roles::XDG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let env = XdgEnv::new(temp.path());
         let auth_file = write_auth_file(&env.xdg);
@@ -3434,7 +3506,9 @@ context_window = 3000
     /// keeps the last good policy, exactly like the rest of the reload.
     #[test]
     fn reload_swaps_the_live_sandbox_policy_and_keeps_it_on_rejection() {
-        let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+        let _guard = crate::roles::XDG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let xdg = temp.path().join("xdg");
         let home = temp.path().join("home");
@@ -3613,7 +3687,9 @@ network = true
     /// only thing that can reject it.
     #[test]
     fn reload_validates_the_project_sandbox_overlay_before_the_change_gate() {
-        let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+        let _guard = crate::roles::XDG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let xdg = temp.path().join("xdg");
         let home = temp.path().join("home");
@@ -3663,7 +3739,9 @@ network = true
     /// rejected reload that keeps the last good config AND policy.
     #[test]
     fn reload_uninspectable_global_config_is_rejected_and_keeps_state() {
-        let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+        let _guard = crate::roles::XDG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let xdg = temp.path().join("xdg");
         let home = temp.path().join("home");
@@ -3797,7 +3875,9 @@ network = false
     /// still re-resolves (and only then picks the path up).
     #[test]
     fn reload_reresolves_the_policy_only_on_a_sandbox_input_change() {
-        let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+        let _guard = crate::roles::XDG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let temp = tempfile::tempdir().unwrap();
         let xdg = temp.path().join("xdg");
         let home = temp.path().join("home");
@@ -3881,6 +3961,128 @@ model = "m1"
                 std::env::set_var("HOME", home);
             } else {
                 std::env::remove_var("HOME");
+            }
+        }
+    }
+
+    /// Test 8: the four models.toml sources reload as one unit.
+    ///
+    /// - a low-layer edit still shadowed by a higher layer is classified
+    ///   `shadowed` (the log never claims an effective change);
+    /// - deleting the winning entry exposes the lower layer at runtime;
+    /// - deleting the non-winning (global) entry leaves the effective model
+    ///   byte-identical;
+    /// - ANY of the four slots failing to parse keeps all four old snapshots
+    ///   and the old runtime.
+    #[test]
+    fn reload_models_toml_four_slots_layering_and_rollback() {
+        let _guard = crate::roles::XDG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let xdg = temp.path().join("xdg");
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(home.join(".config")).unwrap();
+        let global_dir = xdg.join("e-agent");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let previous_home = std::env::var_os("HOME");
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &xdg);
+            std::env::set_var("HOME", &home);
+        }
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(workspace.join(".e-agent")).unwrap();
+        std::fs::write(
+            global_dir.join("config.toml"),
+            r#"default = "p1/m1"
+[providers.p1]
+base_url = "http://one"
+api_key_env = "PATH"
+"#,
+        )
+        .unwrap();
+        let global_models = global_dir.join("models.toml");
+        let project_models = workspace.join(".e-agent/models.toml");
+        std::fs::write(&global_models, "[models.\"p1/m1\"]\nmodel = \"global\"\n").unwrap();
+        std::fs::write(&project_models, "[models.\"p1/m1\"]\nmodel = \"project\"\n").unwrap();
+
+        let mut factory = SessionFactory::test_factory(workspace.clone());
+        factory.announce = true;
+        let capture = ReloadCapture::default();
+        capture_reload(&capture, || {
+            assert!(matches!(factory.reload_config(), ReloadResult::Reloaded));
+        });
+        let current = || {
+            factory
+                .current_config()
+                .expect("config")
+                .resolve_profile("p1/m1")
+                .expect("profile")
+                .model
+        };
+        assert_eq!(current(), "project");
+
+        // 1) A shadowed low-layer edit: reported as shadowed, effective value
+        // unchanged.
+        capture.0.lock().unwrap().clear();
+        std::fs::write(&global_models, "[models.\"p1/m1\"]\nmodel = \"global-2\"\n").unwrap();
+        capture_reload(&capture, || {
+            assert!(matches!(
+                factory.reload_config(),
+                ReloadResult::Reloaded | ReloadResult::ReloadedNoSource
+            ));
+        });
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            log.contains("origin=global-models") && log.contains("status=shadowed"),
+            "{log}"
+        );
+        assert!(!log.contains("status=effective"), "{log}");
+        assert_eq!(current(), "project");
+
+        // 2) Delete the NON-winning global entry: effective value unchanged.
+        std::fs::remove_file(&global_models).unwrap();
+        capture_reload(&capture, || {
+            assert!(matches!(
+                factory.reload_config(),
+                ReloadResult::Reloaded | ReloadResult::ReloadedNoSource
+            ));
+        });
+        assert_eq!(current(), "project");
+
+        // 3) Delete the WINNING project entry: the global layer is exposed.
+        std::fs::write(&global_models, "[models.\"p1/m1\"]\nmodel = \"global-2\"\n").unwrap();
+        std::fs::remove_file(&project_models).unwrap();
+        capture_reload(&capture, || {
+            assert!(matches!(
+                factory.reload_config(),
+                ReloadResult::Reloaded | ReloadResult::ReloadedNoSource
+            ));
+        });
+        assert_eq!(current(), "global-2");
+
+        // 4) A broken slot keeps ALL FOUR old snapshots and the old runtime.
+        let before = factory.reloadable.read().unwrap().sources.clone();
+        std::fs::write(&global_models, "[defaults]\nmodel = \"nope\"\n").unwrap();
+        capture_reload(&capture, || {
+            assert!(matches!(factory.reload_config(), ReloadResult::Rejected(_)));
+        });
+        let after = factory.reloadable.read().unwrap().sources.clone();
+        assert_eq!(after.global_config, before.global_config);
+        assert_eq!(after.global_models, before.global_models);
+        assert_eq!(after.project_config, before.project_config);
+        assert_eq!(after.project_models, before.project_models);
+        assert_eq!(current(), "global-2");
+
+        unsafe {
+            match previous_xdg {
+                Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+            match previous_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
             }
         }
     }

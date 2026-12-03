@@ -2713,6 +2713,13 @@ const slashMenu = {
 let modelProfileCache = null;
 let modelProfilePromise = null;
 
+/* 模型面板（models.js）写完 models.toml 后调用：丢掉自动补全缓存，下一次
+   /model 补全重新 GET /api/models（否则刚勾选的 profile 不会出现）。 */
+function invalidateModelProfiles() {
+  modelProfileCache = null;
+  modelProfilePromise = null;
+}
+
 function loadModelProfiles() {
   if (modelProfilePromise) return modelProfilePromise;
   modelProfilePromise = (async () => {

@@ -19,6 +19,11 @@
 //! | POST   | `/api/sessions/{id}/cancel`       | cancel the in-flight turn          |
 //! | POST   | `/api/sessions/{id}/compact`      | request compaction                 |
 //! | GET    | `/api/models`                     | switchable model profile names (web `/model` autocomplete) |
+//! | GET    | `/api/models/definitions`         | per-profile winning source + fields, both `[defaults]`, providers |
+//! | PUT    | `/api/models`                     | upsert one `[models."<profile>"]` in one scope's `models.toml` |
+//! | DELETE | `/api/models/{profile}?scope=`    | delete one definition from ONE scope's `models.toml` (404 absent, 409 routed) |
+//! | PUT    | `/api/model-defaults?scope=`      | replace one scope's `[defaults]` table |
+//! | GET    | `/api/providers/{name}/models`    | the provider's own model list (strict credentials, status passthrough) |
 //! | GET    | `/api/pet/config`                 | live desktop pet sprite settings |
 //! | GET    | `/api/pet/sprite`                 | configured local sprite-sheet bytes |
 //! | POST   | `/api/sessions/{id}/model`         | switch the session's model at runtime |
@@ -326,7 +331,11 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/sessions/{id}/fork", post(session_fork))
         .route("/api/sessions/{id}/cancel", post(session_cancel))
         .route("/api/sessions/{id}/compact", post(session_compact))
-        .route("/api/models", get(list_models))
+        .route("/api/models", get(list_models).put(put_model))
+        .route("/api/models/definitions", get(list_model_definitions))
+        .route("/api/model-defaults", put(put_model_defaults))
+        .route("/api/models/{*profile}", delete(delete_model))
+        .route("/api/providers/{name}/models", get(provider_models))
         .route("/api/provider-quotas", get(provider_quotas))
         .route("/api/pet/config", get(pet_config))
         .route("/api/pet/sprite", get(serve_pet_sprite))
@@ -2261,6 +2270,516 @@ async fn session_compact(
 struct ModelBody {
     profile: String,
     effort: Option<String>,
+}
+
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+// Model definitions (models.toml) panel
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+/// Upstream `/models` budget: 15 s and 2 MiB, so a hung or enormous provider
+/// answer cannot stall the API.
+const PROVIDER_MODELS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const PROVIDER_MODELS_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// The write scope of a `models.toml` edit. Only the two `models.toml` files
+/// are writable: the legacy `config.toml [models]` tables have no scope (the
+/// panel shows them read-only, "migrate it by hand").
+fn models_scope(value: &str) -> Result<crate::config::ModelSource, (StatusCode, String)> {
+    match value {
+        "global" => Ok(crate::config::ModelSource::GlobalModels),
+        "project" => Ok(crate::config::ModelSource::ProjectModels),
+        other => Err(error(
+            StatusCode::BAD_REQUEST,
+            format!("scope `{other}` is not supported (expected `global` or `project`)"),
+        )),
+    }
+}
+
+/// The file backing a writable scope.
+fn models_scope_path(
+    state: &AppState,
+    source: crate::config::ModelSource,
+) -> Result<PathBuf, (StatusCode, String)> {
+    match source {
+        crate::config::ModelSource::GlobalModels => crate::config::global_models_path().ok_or((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "cannot determine the global config directory".to_owned(),
+        )),
+        crate::config::ModelSource::ProjectModels => {
+            Ok(crate::config::project_models_path(state.factory.root()))
+        }
+        _ => Err(error(
+            StatusCode::BAD_REQUEST,
+            "only models.toml definitions are writable through this API".to_owned(),
+        )),
+    }
+}
+
+fn models_edit_error(error: crate::models_toml::EditError) -> (StatusCode, String) {
+    use crate::models_toml::EditError;
+    match error {
+        EditError::Conflict => (StatusCode::CONFLICT, EditError::Conflict.message()),
+        EditError::NotFound(message) => (StatusCode::NOT_FOUND, message),
+        EditError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
+        EditError::Io(error) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{error:#}")),
+    }
+}
+
+/// Validate a candidate `models.toml`, write it, and reload SYNCHRONOUSLY. A
+/// rejected candidate never reaches the disk; a reload that rejects the
+/// written file rolls the disk back to its exact previous bytes. Both cases
+/// leave the running server on the previous four sources.
+async fn commit_models_edit(
+    state: &Arc<AppState>,
+    scope: crate::config::ModelSource,
+    profile: Option<&str>,
+    edit: crate::models_toml::PendingEdit,
+) -> Result<(), (StatusCode, String)> {
+    // Pre-write validation: the candidate must resolve the main profile, every
+    // routed role, and the profile this request touches. A failure is a 409
+    // and nothing is written.
+    if let Err(failure) = state
+        .factory
+        .validate_models_candidate(scope, &edit.file, profile)
+    {
+        return Err(error(
+            StatusCode::CONFLICT,
+            format!("the edited models.toml would not resolve: {failure:#}"),
+        ));
+    }
+    edit.commit().map_err(models_edit_error)?;
+    let result = state.factory.reload_config();
+    if let crate::session_factory::ReloadResult::Rejected(reason) = result {
+        let rollback = edit.rollback();
+        // Restore the in-memory signatures/sources of the rolled-back file.
+        let _ = state.factory.reload_config();
+        if let Err(failure) = rollback {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "the reload rejected the new models.toml ({reason}) and restoring {} failed: {failure:#}",
+                    models_scope_path(state, scope)
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|_| "<models.toml>".to_owned())
+                ),
+            ));
+        }
+        return Err(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the reload rejected the new models.toml and it was rolled back: {reason}"),
+        ));
+    }
+    Ok(())
+}
+
+/// The source a profile resolves from in the CURRENT (post-reload) config.
+fn effective_source(state: &AppState, profile: &str) -> Option<crate::config::ModelSource> {
+    state
+        .factory
+        .current_config()?
+        .model_definitions()
+        .into_iter()
+        .find(|definition| definition.profile == profile)
+        .map(|definition| definition.source)
+}
+
+#[derive(Serialize)]
+struct ModelsDefaultsView {
+    /// `[defaults]` of the global `models.toml`, as written (`null` = absent).
+    global: Option<toml::Value>,
+    /// `[defaults]` of the project `models.toml`.
+    project: Option<toml::Value>,
+}
+
+#[derive(Serialize)]
+struct ModelsProviderView {
+    name: String,
+    base_url: Option<String>,
+    /// `auth = "chatgpt"` providers have no `/models` listing here.
+    chatgpt: bool,
+}
+
+#[derive(Serialize)]
+struct ModelsDefinitionsView {
+    definitions: Vec<crate::config::ModelDefinition>,
+    defaults: ModelsDefaultsView,
+    /// Every configured provider, so the panel can group the model ids it
+    /// lists per provider without a second discovery endpoint.
+    providers: Vec<ModelsProviderView>,
+}
+
+/// `GET /api/models/definitions` — the read view behind the web model panel:
+/// one row per known profile (winning source + fields), both `[defaults]`
+/// tables, and the configured providers. `GET /api/models` (the flat string
+/// list the `/model` autocomplete uses) is untouched.
+async fn list_model_definitions(State(state): State<Arc<AppState>>) -> Json<ModelsDefinitionsView> {
+    let config = state.factory.current_config();
+    let (definitions, defaults) = match &config {
+        Some(config) => (config.model_definitions(), config.model_defaults()),
+        None => (Vec::new(), [None, None]),
+    };
+    let providers = config
+        .as_ref()
+        .map(|config| {
+            config
+                .provider_accounts()
+                .into_iter()
+                .map(|account| ModelsProviderView {
+                    name: account.name,
+                    base_url: account.base_url,
+                    chatgpt: account.auth.as_deref() == Some("chatgpt"),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Json(ModelsDefinitionsView {
+        definitions,
+        defaults: ModelsDefaultsView {
+            global: defaults[0].clone(),
+            project: defaults[1].clone(),
+        },
+        providers,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelUpsertBody {
+    scope: String,
+    profile: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    thinking: Option<bool>,
+    #[serde(default)]
+    context_window: Option<u64>,
+    #[serde(default)]
+    vision: Option<bool>,
+    #[serde(default)]
+    deepseek_compat: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct ModelUpsertResponse {
+    profile: String,
+    /// Where the definition now lives.
+    source: crate::config::ModelSource,
+    /// Where the profile resolves from after the reload (may be a different
+    /// source when a higher layer still defines it, `null` when nothing does).
+    effective_source: Option<crate::config::ModelSource>,
+}
+
+/// `PUT /api/models` — upsert ONE `[models."<profile>"]` entry in one scope's
+/// `models.toml`. The entry is created with exactly the submitted fields, and
+/// an existing entry keeps every field this request does not submit (a
+/// checkbox PUT that carries only `model` never drops `vision` /
+/// `thinking` / `context_window`).
+async fn put_model(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<ModelUpsertBody>,
+) -> Result<Json<ModelUpsertResponse>, (StatusCode, String)> {
+    let scope = models_scope(&body.scope)?;
+    let profile = body.profile.trim().to_owned();
+    if profile.is_empty() {
+        return Err(error(StatusCode::BAD_REQUEST, "profile must not be empty"));
+    }
+    let path = models_scope_path(&state, scope)?;
+    let loaded = state.factory.models_signature(scope);
+    let submitted = crate::config::ModelProfile {
+        model: body.model,
+        reasoning_effort: body.reasoning_effort,
+        thinking: body.thinking,
+        context_window: body.context_window,
+        vision: body.vision,
+        deepseek_compat: body.deepseek_compat,
+    };
+    let edit = crate::models_toml::PendingEdit::begin(&path, loaded, |file| {
+        let entry = file.models.entry(profile.clone()).or_default();
+        // Only the fields this request submitted are written; the rest keep
+        // whatever the file already said.
+        if submitted.model.is_some() {
+            entry.model = submitted.model.clone();
+        }
+        if submitted.reasoning_effort.is_some() {
+            entry.reasoning_effort = submitted.reasoning_effort.clone();
+        }
+        if submitted.thinking.is_some() {
+            entry.thinking = submitted.thinking;
+        }
+        if submitted.context_window.is_some() {
+            entry.context_window = submitted.context_window;
+        }
+        if submitted.vision.is_some() {
+            entry.vision = submitted.vision;
+        }
+        if submitted.deepseek_compat.is_some() {
+            entry.deepseek_compat = submitted.deepseek_compat;
+        }
+        Ok(())
+    })
+    .map_err(models_edit_error)?;
+    commit_models_edit(&state, scope, Some(&profile), edit).await?;
+    Ok(Json(ModelUpsertResponse {
+        effective_source: effective_source(&state, &profile),
+        profile,
+        source: scope,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ModelsScopeQuery {
+    scope: String,
+}
+
+#[derive(Serialize)]
+struct ModelDeleteResponse {
+    deleted_from: crate::config::ModelSource,
+    /// Where the profile resolves from after deleting this scope's
+    /// definition; `null` when no layer defines it anymore.
+    effective_source_after: Option<crate::config::ModelSource>,
+}
+
+/// `DELETE /api/models/{profile}?scope=` — remove ONE definition from ONE
+/// scope's `models.toml`. Deleting is never inherited down the precedence
+/// chain: a scope whose file does not define the profile is a 404. A profile
+/// a `default` / `[roles]` entry routes to is refused with 409 before anything
+/// is written, even when a lower layer would still define it (that fallback
+/// could wire a different model or vision flag).
+async fn delete_model(
+    State(state): State<Arc<AppState>>,
+    Path(profile): Path<String>,
+    Query(query): Query<ModelsScopeQuery>,
+) -> Result<Json<ModelDeleteResponse>, (StatusCode, String)> {
+    let scope = models_scope(&query.scope)?;
+    let profile = profile.trim().to_owned();
+    if profile.is_empty() {
+        return Err(error(StatusCode::BAD_REQUEST, "profile must not be empty"));
+    }
+    let path = models_scope_path(&state, scope)?;
+    let loaded = state.factory.models_signature(scope);
+    let key = profile.clone();
+    let scope_name = if scope == crate::config::ModelSource::ProjectModels {
+        "project"
+    } else {
+        "global"
+    };
+    // The file this scope owns is the authority on "is there anything to
+    // delete": deletion is never inherited from another layer. This read is
+    // also the first half of the read-compare-write guard.
+    let edit = crate::models_toml::PendingEdit::begin(&path, loaded, |file| {
+        if !file.models.contains_key(&key) {
+            return Err(crate::models_toml::EditError::NotFound(format!(
+                "profile `{key}` is not defined in the {scope_name} models.toml"
+            )));
+        }
+        Ok(())
+    })
+    .map_err(models_edit_error)?;
+    // Referenced profiles are refused AFTER the existence check so a legacy
+    // (config.toml) profile still reports 404 here rather than a misleading
+    // "it is routed" conflict. Nothing has been written at this point.
+    if let Some(config) = state.factory.current_config() {
+        let references = config.profile_references(&profile);
+        if !references.is_empty() {
+            return Err(error(
+                StatusCode::CONFLICT,
+                format!(
+                    "profile `{profile}` is routed by {} and cannot be deleted; re-route it first",
+                    references.join(", ")
+                ),
+            ));
+        }
+    }
+    let mut edit = edit;
+    edit.apply(|file| {
+        file.models.remove(&key);
+        Ok(())
+    })
+    .map_err(models_edit_error)?;
+    commit_models_edit(&state, scope, None, edit).await?;
+    Ok(Json(ModelDeleteResponse {
+        deleted_from: scope,
+        effective_source_after: effective_source(&state, &profile),
+    }))
+}
+
+/// The `[defaults]` form body. Parsed through `serde_json::Value` first so a
+/// forbidden field (`model`, `base_url`, `api_key_file`, `api_key_env`,
+/// `deepseek_compat`) is a 400 that names it, instead of a generic 422.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelDefaultsBody {
+    #[serde(default)]
+    vision: Option<bool>,
+    #[serde(default)]
+    thinking: Option<bool>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    context_window: Option<u64>,
+}
+
+impl ModelDefaultsBody {
+    fn parse(value: serde_json::Value) -> Result<Self, (StatusCode, String)> {
+        let object = value.as_object().ok_or_else(|| {
+            error(
+                StatusCode::BAD_REQUEST,
+                "the [defaults] body must be a JSON object",
+            )
+        })?;
+        for field in [
+            "model",
+            "base_url",
+            "api_key_file",
+            "api_key_env",
+            "deepseek_compat",
+        ] {
+            if object.contains_key(field) {
+                return Err(error(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "[defaults] must not set `{field}`: only vision, thinking, reasoning_effort and context_window can be defaulted"
+                    ),
+                ));
+            }
+        }
+        serde_json::from_value(value).map_err(|failure| {
+            error(
+                StatusCode::BAD_REQUEST,
+                format!("cannot parse the [defaults] body: {failure}"),
+            )
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct ModelDefaultsResponse {
+    source: crate::config::ModelSource,
+    defaults: Option<toml::Value>,
+}
+
+/// `PUT /api/model-defaults?scope=` — replace one scope's `[defaults]` table.
+/// A `[defaults]` only fills the profiles THAT file defines and leaves unset,
+/// and it can never carry `model` / `base_url` / `api_key_file` /
+/// `api_key_env` / `deepseek_compat` (the body type has no such field, and the
+/// file-side check names any it finds).
+async fn put_model_defaults(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ModelsScopeQuery>,
+    Json(value): Json<serde_json::Value>,
+) -> Result<Json<ModelDefaultsResponse>, (StatusCode, String)> {
+    let body = ModelDefaultsBody::parse(value)?;
+    let scope = models_scope(&query.scope)?;
+    let path = models_scope_path(&state, scope)?;
+    let loaded = state.factory.models_signature(scope);
+    let defaults = crate::models_toml::ModelDefaults {
+        vision: body.vision,
+        thinking: body.thinking,
+        reasoning_effort: body.reasoning_effort,
+        context_window: body.context_window,
+    };
+    let edit = crate::models_toml::PendingEdit::begin(&path, loaded, |file| {
+        file.defaults = defaults.clone();
+        file.defaults_present = !defaults.is_empty();
+        Ok(())
+    })
+    .map_err(models_edit_error)?;
+    commit_models_edit(&state, scope, None, edit).await?;
+    let defaults = state.factory.current_config().and_then(|config| {
+        config.model_defaults()[scope
+            .slot()
+            .expect("profile sources always have a models.toml slot")]
+        .clone()
+    });
+    Ok(Json(ModelDefaultsResponse {
+        source: scope,
+        defaults,
+    }))
+}
+
+/// `GET /api/providers/{name}/models` — the provider's own model list, for the
+/// panel's checkboxes. Credentials are resolved with `resolve_profile`'s exact
+/// rules (a configured but unreadable `api_key_file` is a 400, never an
+/// anonymous request; no key field at all is a local provider and sends no
+/// Authorization header). `auth = "chatgpt"` providers are excluded. An
+/// upstream non-200 status and body are passed through verbatim.
+async fn provider_models(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> Result<Response, (StatusCode, String)> {
+    let config = state
+        .factory
+        .current_config()
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "no config file is loaded"))?;
+    let endpoint = config
+        .provider_endpoint(&name)
+        .map_err(|error| (StatusCode::BAD_REQUEST, format!("{error:#}")))?;
+    let url = format!("{}/models", endpoint.base_url.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .build()
+        .map_err(|failure| error(StatusCode::INTERNAL_SERVER_ERROR, format!("{failure:#}")))?;
+    let mut request = client.get(&url);
+    if !endpoint.api_key.is_empty() {
+        request = request.bearer_auth(&endpoint.api_key);
+    }
+    let fetch = async {
+        let response = request.send().await?;
+        let status = response.status();
+        let mut stream = response.bytes_stream();
+        let mut body = Vec::new();
+        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+            let chunk = chunk?;
+            if body.len() + chunk.len() > PROVIDER_MODELS_MAX_BYTES {
+                anyhow::bail!(
+                    "provider `{name}` returned more than {} MiB of model list",
+                    PROVIDER_MODELS_MAX_BYTES / (1024 * 1024)
+                );
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok::<_, anyhow::Error>((status, body))
+    };
+    let (status, body) = match tokio::time::timeout(PROVIDER_MODELS_TIMEOUT, fetch).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(failure)) => {
+            return Err(error(
+                StatusCode::BAD_GATEWAY,
+                format!("cannot fetch {url}: {failure:#}"),
+            ));
+        }
+        Err(_) => {
+            return Err(error(
+                StatusCode::GATEWAY_TIMEOUT,
+                format!(
+                    "{url} did not answer within {} s",
+                    PROVIDER_MODELS_TIMEOUT.as_secs()
+                ),
+            ));
+        }
+    };
+    if status != reqwest::StatusCode::OK {
+        // Pass the upstream status AND body through: a fake empty list would
+        // read as "this provider has no models".
+        let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        return Ok((
+            status,
+            [(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("application/json"),
+            )],
+            body,
+        )
+            .into_response());
+    }
+    match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(value) => Ok(Json(value).into_response()),
+        Err(failure) => Err(error(
+            StatusCode::BAD_GATEWAY,
+            format!("{url} did not return JSON: {failure}"),
+        )),
+    }
 }
 
 /// `GET /api/models` — every switchable model profile name (`[models]` keys
@@ -5029,6 +5548,7 @@ fn assemble(read: impl Fn(&str) -> Result<String, String>) -> Result<String, Str
             read("vendor/gridjs.umd.js")?
         );
         let usage_js = read("usage-dashboard.js")?;
+        let models_js = read("models.js")?;
         let pet_html = read("pet.html")?;
         // app.js 已按功能域拆为多文件：同一 <script> 内按序拼接（顶层声明跨
         // 文件全局可见，函数互调无需 export/import；事件绑定与 init 在最后一个
@@ -5047,6 +5567,7 @@ fn assemble(read: impl Fn(&str) -> Result<String, String>) -> Result<String, Str
             .replace("/*__USAGE_DASHBOARD_VENDOR_JS__*/", &usage_vendor_js)
             .replace("/*__JS_APP__*/", &app_js)
             .replace("/*__USAGE_DASHBOARD_JS__*/", &usage_js)
+            .replace("/*__MODELS_JS__*/", &models_js)
             .replace("<!--__PET__-->", &pet_html))
     })
 }
@@ -5068,6 +5589,7 @@ fn read_embedded_ui(name: &str) -> Result<String, String> {
         "vendor/uPlot.iife.min.js" => include_str!("ui/vendor/uPlot.iife.min.js"),
         "vendor/gridjs.umd.js" => include_str!("ui/vendor/gridjs.umd.js"),
         "usage-dashboard.js" => include_str!("ui/usage-dashboard.js"),
+        "models.js" => include_str!("ui/models.js"),
         "pet.html" => include_str!("ui/pet.html"),
         "app.js" => include_str!("ui/app.js"),
         "render.js" => include_str!("ui/render.js"),
@@ -8096,7 +8618,7 @@ model = "deepseek-chat"
     }
 
     /// The release UI path (include_str! table) must assemble exactly like
-    /// the dev disk path: all ten assets present, all five placeholders
+    /// the dev disk path: every asset present, every placeholder
     /// replaced, and the key frontend entry points inlined.
     #[cfg(web_ui)]
     #[test]
@@ -8110,6 +8632,7 @@ model = "deepseek-chat"
             "/*__USAGE_DASHBOARD_VENDOR_CSS__*/",
             "/*__USAGE_DASHBOARD_VENDOR_JS__*/",
             "/*__USAGE_DASHBOARD_JS__*/",
+            "/*__MODELS_JS__*/",
             "<!--__PET__-->",
         ] {
             assert!(
@@ -15667,5 +16190,669 @@ model = "deepseek-chat"
             ["child-b", "parent"],
             "a different live-id set must not reuse the previous cache entry"
         );
+    }
+
+    // ---------------------------------------------------------------------
+    // models.toml panel: PUT/DELETE/defaults and the provider model list
+    // ---------------------------------------------------------------------
+
+    /// A temporary global config dir + workspace. Dropping restores the
+    /// previous `XDG_CONFIG_HOME`/`HOME`; the caller holds the XDG lock
+    /// ([`with_xdg_lock`]).
+    struct ModelsEnv {
+        /// The shared XDG lock (see [`crate::roles::XDG_TEST_LOCK`]).
+        _guard: std::sync::MutexGuard<'static, ()>,
+        /// Kept alive for the lifetime of the environment (its path is
+        /// referenced by the workspace and the global config dir).
+        _temp: tempfile::TempDir,
+        global_dir: PathBuf,
+        workspace: PathBuf,
+        previous_xdg: Option<std::ffi::OsString>,
+        previous_home: Option<std::ffi::OsString>,
+    }
+
+    impl ModelsEnv {
+        /// `config` is `None` for "no global config.toml yet".
+        fn new(config: Option<&str>) -> Self {
+            // The shared lock every XDG-mutating test takes: the reload path
+            // scans `config_paths()`, which reads `XDG_CONFIG_HOME`/`HOME`.
+            // Recovering from a poisoned lock keeps one failing test from
+            // cascading into the rest of the suite.
+            let guard = crate::roles::XDG_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let temp = tempfile::tempdir().unwrap();
+            let global_dir = temp.path().join("xdg/e-agent");
+            let home = temp.path().join("home");
+            std::fs::create_dir_all(&global_dir).unwrap();
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(temp.path().join("ws/.e-agent")).unwrap();
+            if let Some(config) = config {
+                std::fs::write(global_dir.join("config.toml"), config).unwrap();
+            }
+            let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
+            let previous_home = std::env::var_os("HOME");
+            unsafe {
+                std::env::set_var("XDG_CONFIG_HOME", temp.path().join("xdg"));
+                std::env::set_var("HOME", &home);
+            }
+            ModelsEnv {
+                _guard: guard,
+                workspace: temp.path().join("ws"),
+                global_dir,
+                _temp: temp,
+                previous_xdg,
+                previous_home,
+            }
+        }
+
+        fn global_models(&self) -> PathBuf {
+            self.global_dir.join("models.toml")
+        }
+
+        fn project_models(&self) -> PathBuf {
+            self.workspace.join(".e-agent/models.toml")
+        }
+
+        /// A factory that has loaded the real config (and therefore the real
+        /// models.toml signatures) through the normal reload path.
+        fn state(&self) -> Arc<AppState> {
+            let factory =
+                crate::session_factory::SessionFactory::test_factory(self.workspace.clone());
+            assert!(
+                matches!(
+                    factory.reload_config(),
+                    crate::session_factory::ReloadResult::Reloaded
+                ),
+                "the fixture config must load"
+            );
+            Arc::new(AppState {
+                factory,
+                registry: Arc::new(SessionRegistry::default()),
+                token: "sekrit".to_owned(),
+                meta_store: SessionStore::Jsonl,
+                summaries: Arc::new(Mutex::new(HashMap::new())),
+                summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+                #[cfg(feature = "sqlite")]
+                list_read_store: tokio::sync::OnceCell::new(),
+                shutdown: watch::channel(()).0,
+            })
+        }
+    }
+
+    impl Drop for ModelsEnv {
+        fn drop(&mut self) {
+            unsafe {
+                match self.previous_xdg.take() {
+                    Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+                    None => std::env::remove_var("XDG_CONFIG_HOME"),
+                }
+                match self.previous_home.take() {
+                    Some(value) => std::env::set_var("HOME", value),
+                    None => std::env::remove_var("HOME"),
+                }
+            }
+        }
+    }
+
+    /// One provider (`p1`) whose key comes from `PATH` (always set), so no key
+    /// file is needed; `extra` is appended verbatim.
+    fn models_config(extra: &str) -> String {
+        format!(
+            r#"default = "p1/m1"
+[providers.p1]
+base_url = "http://one/v1"
+api_key_env = "PATH"
+
+[models."p1/m1"]
+model = "m1"
+{extra}
+"#
+        )
+    }
+
+    async fn request(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, String) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, "Bearer sekrit");
+        let body = match body {
+            Some(body) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(body.to_owned())
+            }
+            None => Body::empty(),
+        };
+        let response = app
+            .clone()
+            .oneshot(builder.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn json_body(body: &str) -> serde_json::Value {
+        serde_json::from_str(body).unwrap_or_else(|error| panic!("{error}: {body}"))
+    }
+
+    fn definition_source(body: &serde_json::Value, profile: &str) -> Option<String> {
+        body["definitions"]
+            .as_array()?
+            .iter()
+            .find(|entry| entry["profile"] == profile)
+            .map(|entry| entry["source"].as_str().unwrap_or_default().to_owned())
+    }
+
+    /// Test 1: a checkbox PUT carries only `model`. Every field the existing
+    /// entry already has (`vision`, `thinking`, `context_window`,
+    /// `reasoning_effort`) must survive verbatim.
+    #[tokio::test]
+    async fn put_model_keeps_unsubmitted_profile_fields() {
+        let env = ModelsEnv::new(Some(&models_config("")));
+        std::fs::write(
+            env.project_models(),
+            r#"# hand-written
+[models."p1/m1"]
+model = "m1"
+vision = false
+thinking = true
+context_window = 131072
+reasoning_effort = "max"
+"#,
+        )
+        .unwrap();
+        let state = env.state();
+        let app = router(state);
+
+        let (status, body) = request(
+            &app,
+            "PUT",
+            "/api/models",
+            Some(r#"{"scope":"project","profile":"p1/m1","model":"m1-new"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let source = std::fs::read_to_string(env.project_models()).unwrap();
+        let parsed: toml::Value = toml::from_str(&source).unwrap();
+        let entry = &parsed["models"]["p1/m1"];
+        assert_eq!(entry["model"].as_str(), Some("m1-new"));
+        assert_eq!(entry["vision"].as_bool(), Some(false), "{source}");
+        assert_eq!(entry["thinking"].as_bool(), Some(true), "{source}");
+        assert_eq!(
+            entry["context_window"].as_integer(),
+            Some(131072),
+            "{source}"
+        );
+        assert_eq!(entry["reasoning_effort"].as_str(), Some("max"), "{source}");
+        // The managed header replaces the comments (documented behavior).
+        assert!(
+            source.starts_with(crate::models_toml::MANAGED_HEADER),
+            "{source}"
+        );
+    }
+
+    /// Test 2a: deleting the project definition that WINNED exposes the
+    /// global models.toml definition, and the response names the new source.
+    #[tokio::test]
+    async fn delete_winning_project_definition_falls_back_to_global_models() {
+        let env = ModelsEnv::new(Some(&models_config("")));
+        std::fs::write(
+            env.global_models(),
+            "[models.\"p1/m2\"]\nmodel = \"global-m1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            env.project_models(),
+            "[models.\"p1/m2\"]\nmodel = \"project-m1\"\n",
+        )
+        .unwrap();
+        let state = env.state();
+        let app = router(state.clone());
+
+        let (status, body) =
+            request(&app, "DELETE", "/api/models/p1%2Fm2?scope=project", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer = json_body(&body);
+        assert_eq!(answer["deleted_from"], "project-models");
+        assert_eq!(answer["effective_source_after"], "global-models", "{body}");
+
+        // The runtime follows: the effective profile is the global one.
+        let config = state.factory.current_config().expect("config");
+        assert_eq!(config.resolve_profile("p1/m2").unwrap().model, "global-m1");
+        let (_, definitions) = request(&app, "GET", "/api/models/definitions", None).await;
+        assert_eq!(
+            definition_source(&json_body(&definitions), "p1/m2").as_deref(),
+            Some("global-models")
+        );
+    }
+
+    /// Test 2b: deleting a NON-winning definition (the global one, shadowed by
+    /// the project entry) changes nothing effective.
+    #[tokio::test]
+    async fn delete_non_winning_definition_keeps_effective_values() {
+        let env = ModelsEnv::new(Some(&models_config("")));
+        std::fs::write(
+            env.global_models(),
+            "[models.\"p1/m2\"]\nmodel = \"global-m1\"\nvision = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            env.project_models(),
+            "[models.\"p1/m2\"]\nmodel = \"project-m1\"\n",
+        )
+        .unwrap();
+        let state = env.state();
+        let app = router(state.clone());
+
+        let (status, body) =
+            request(&app, "DELETE", "/api/models/p1%2Fm2?scope=global", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer = json_body(&body);
+        assert_eq!(answer["deleted_from"], "global-models");
+        assert_eq!(answer["effective_source_after"], "project-models", "{body}");
+        let resolved = state
+            .factory
+            .current_config()
+            .unwrap()
+            .resolve_profile("p1/m2")
+            .unwrap();
+        assert_eq!(resolved.model, "project-m1");
+        assert!(resolved.vision, "the project entry keeps its own vision");
+        assert_eq!(
+            std::fs::read_to_string(env.project_models()).unwrap(),
+            "[models.\"p1/m2\"]\nmodel = \"project-m1\"\n"
+        );
+    }
+
+    /// Test 2c: a profile that only exists in a legacy `config.toml [models]`
+    /// table has no `models.toml` definition to delete, and there is no legacy
+    /// scope.
+    #[tokio::test]
+    async fn legacy_config_toml_profile_has_no_writable_scope() {
+        let env = ModelsEnv::new(Some(&models_config("")));
+        let state = env.state();
+        let app = router(state);
+
+        let (status, _) = request(&app, "DELETE", "/api/models/p1%2Fm1?scope=project", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = request(&app, "DELETE", "/api/models/p1%2Fm1?scope=global", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, body) =
+            request(&app, "DELETE", "/api/models/p1%2Fm1?scope=config", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (_, definitions) = request(&app, "GET", "/api/models/definitions", None).await;
+        assert_eq!(
+            definition_source(&json_body(&definitions), "p1/m1").as_deref(),
+            Some("global-config"),
+            "the legacy source is still reported, read-only"
+        );
+    }
+
+    /// Test 5: a profile a `default` / `[roles]` entry routes to is refused
+    /// with 409 and nothing is written — even when a lower layer would take
+    /// over.
+    #[tokio::test]
+    async fn delete_model_referenced_by_default_or_role_is_409_without_writing() {
+        let env = ModelsEnv::new(Some(&models_config("")));
+        std::fs::write(
+            env.global_models(),
+            "[models.\"p1/m1\"]\nmodel = \"global-m1\"\n",
+        )
+        .unwrap();
+        let project = "[models.\"p1/m1\"]\nmodel = \"project-m1\"\n";
+        std::fs::write(env.project_models(), project).unwrap();
+        let state = env.state();
+        let app = router(state);
+
+        let (status, body) =
+            request(&app, "DELETE", "/api/models/p1%2Fm1?scope=project", None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("default"), "{body}");
+        assert_eq!(
+            std::fs::read_to_string(env.project_models()).unwrap(),
+            project,
+            "a refused delete never touches the file"
+        );
+    }
+
+    /// Test 6: profile keys contain `/`; the DELETE path is URL-encoded and the
+    /// PUT body carries the key verbatim.
+    #[tokio::test]
+    async fn model_delete_accepts_url_encoded_profile_with_slashes() {
+        let env = ModelsEnv::new(Some(
+            r#"default = "p1/m1"
+[providers.p1]
+base_url = "http://one/v1"
+api_key_env = "PATH"
+
+[models."p1/m1"]
+model = "m1"
+[roles]
+subagent = "p1/m1"
+"#,
+        ));
+        let state = env.state();
+        let app = router(state);
+
+        let (status, body) = request(
+            &app,
+            "PUT",
+            "/api/models",
+            Some(r#"{"scope":"project","profile":"p1/a/b/c","model":"a/b/c"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = request(
+            &app,
+            "DELETE",
+            "/api/models/p1%2Fa%2Fb%2Fc?scope=project",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer = json_body(&body);
+        assert_eq!(answer["deleted_from"], "project-models");
+        assert!(answer["effective_source_after"].is_null(), "{body}");
+    }
+
+    /// Test 7: two servers share one global models.toml. The second one's
+    /// loaded snapshot is stale, so its write is a 409 and the first edit
+    /// survives; after reloading it can write again.
+    #[tokio::test]
+    async fn second_server_global_models_write_is_409_conflict() {
+        let env = ModelsEnv::new(Some(&models_config("")));
+        std::fs::write(env.global_models(), "[models.\"p1/m1\"]\nmodel = \"one\"\n").unwrap();
+        let first = env.state();
+        let second = env.state();
+        let first_app = router(first.clone());
+        let second_app = router(second.clone());
+
+        let (status, body) = request(
+            &first_app,
+            "PUT",
+            "/api/models",
+            Some(r#"{"scope":"global","profile":"p1/m1","model":"two"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let written = std::fs::read_to_string(env.global_models()).unwrap();
+        assert!(written.contains("two"), "{written}");
+
+        let (status, body) = request(
+            &second_app,
+            "PUT",
+            "/api/models",
+            Some(r#"{"scope":"global","profile":"p1/m1","model":"three"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            std::fs::read_to_string(env.global_models()).unwrap(),
+            written,
+            "the losing write must not touch the file"
+        );
+
+        // Reloading the second server refreshes its snapshot: the next write
+        // is accepted (the conflict is about a stale base, not a lock).
+        assert!(matches!(
+            second.factory.reload_config(),
+            crate::session_factory::ReloadResult::Reloaded
+                | crate::session_factory::ReloadResult::ReloadedNoSource
+        ));
+        let (status, body) = request(
+            &second_app,
+            "PUT",
+            "/api/models",
+            Some(r#"{"scope":"global","profile":"p1/m1","model":"three"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            std::fs::read_to_string(env.global_models())
+                .unwrap()
+                .contains("three")
+        );
+    }
+
+    /// A candidate that cannot resolve is a 409 and never reaches the disk; a
+    /// candidate the reload rejects after the write is rolled back.
+    #[tokio::test]
+    async fn invalid_candidate_is_409_and_never_written() {
+        let env = ModelsEnv::new(Some(&models_config("")));
+        let state = env.state();
+        let app = router(state);
+
+        // The provider does not exist, so the profile cannot resolve.
+        let (status, body) = request(
+            &app,
+            "PUT",
+            "/api/models",
+            Some(r#"{"scope":"project","profile":"ghost/m","model":"m"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(!env.project_models().exists(), "nothing is written");
+
+        // Defaults that carry a per-profile field are refused by name.
+        let (status, body) = request(
+            &app,
+            "PUT",
+            "/api/model-defaults?scope=project",
+            Some(r#"{"deepseek_compat":true}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+
+    /// `PUT /api/model-defaults` writes `[defaults]` and a profile that does
+    /// not override the field picks it up (end-to-end half of test 12).
+    #[tokio::test]
+    async fn model_defaults_apply_to_profiles_that_do_not_override_them() {
+        let env = ModelsEnv::new(Some(&models_config("")));
+        std::fs::write(
+            env.project_models(),
+            r#"[defaults]
+vision = false
+thinking = true
+context_window = 65536
+
+[models."p1/m1"]
+model = "m1"
+reasoning_effort = "high"
+[models."p1/m2"]
+model = "m2"
+thinking = false
+"#,
+        )
+        .unwrap();
+        let state = env.state();
+        let app = router(state.clone());
+
+        let m1 = state
+            .factory
+            .current_config()
+            .unwrap()
+            .resolve_profile("p1/m1")
+            .unwrap();
+        assert!(!m1.vision);
+        assert!(m1.thinking);
+        assert_eq!(m1.context_window, Some(65536));
+        let m2 = state
+            .factory
+            .current_config()
+            .unwrap()
+            .resolve_profile("p1/m2")
+            .unwrap();
+        assert!(!m2.thinking, "an explicit profile field beats the default");
+
+        let (status, body) = request(
+            &app,
+            "PUT",
+            "/api/model-defaults?scope=project",
+            Some(r#"{"vision":true,"context_window":32768}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let m1 = state
+            .factory
+            .current_config()
+            .unwrap()
+            .resolve_profile("p1/m1")
+            .unwrap();
+        assert!(m1.vision, "the new default applies");
+        assert_eq!(m1.context_window, Some(32768));
+        assert_eq!(m1.reasoning_effort.as_deref(), Some("high"));
+        let source = std::fs::read_to_string(env.project_models()).unwrap();
+        let written: toml::Value = toml::from_str(&source).unwrap();
+        let defaults = written["defaults"].as_table().expect("[defaults] table");
+        assert_eq!(defaults["vision"].as_bool(), Some(true), "{source}");
+        assert_eq!(defaults["context_window"].as_integer(), Some(32768));
+        assert!(
+            defaults.get("thinking").is_none(),
+            "a cleared default is removed, not written as false: {source}"
+        );
+        // The profile keeps its own explicit field.
+        assert_eq!(
+            written["models"]["p1/m2"]["thinking"].as_bool(),
+            Some(false),
+            "{source}"
+        );
+    }
+
+    /// Test 9: the provider model list — 401 passthrough, no Authorization for
+    /// a key-less local provider, `auth = "chatgpt"` excluded, and an
+    /// unreadable key file is a 400 (never an anonymous request).
+    #[tokio::test]
+    async fn provider_models_strict_credentials_and_status_passthrough() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // A one-shot upstream that records the request headers.
+        async fn upstream(
+            status_line: &'static str,
+            body: &'static str,
+        ) -> (String, Arc<Mutex<Vec<u8>>>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            let seen = captured.clone();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let mut chunk = [0; 1024];
+                    let count = stream.read(&mut chunk).await.unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..count]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                *seen.lock().unwrap() = request;
+                let response = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            (format!("http://{address}"), captured)
+        }
+
+        fn state_with(config: String, workspace: &std::path::Path) -> Arc<AppState> {
+            Arc::new(AppState {
+                factory: crate::session_factory::SessionFactory::test_factory_with_config(
+                    workspace.to_path_buf(),
+                    Some(toml::from_str(&config).expect("fixture config")),
+                ),
+                registry: Arc::new(SessionRegistry::default()),
+                token: "sekrit".to_owned(),
+                meta_store: SessionStore::Jsonl,
+                summaries: Arc::new(Mutex::new(HashMap::new())),
+                summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+                #[cfg(feature = "sqlite")]
+                list_read_store: tokio::sync::OnceCell::new(),
+                shutdown: watch::channel(()).0,
+            })
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        // 1) Upstream 401 is passed through with its body.
+        let (url, seen) = upstream("401 Unauthorized", r#"{"error":{"message":"bad key"}}"#).await;
+        let config = format!(
+            r#"[providers.up]
+base_url = "{url}/v1/"
+api_key_env = "PATH"
+"#
+        );
+        let app = router(state_with(config, temp.path()));
+        let (status, body) = request(&app, "GET", "/api/providers/up/models", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert!(body.contains("bad key"), "{body}");
+        let request_head = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+        assert!(
+            request_head.starts_with("GET /v1/models "),
+            "{request_head}"
+        );
+        assert!(
+            request_head.to_ascii_lowercase().contains("authorization:"),
+            "api_key_env is set, so the request must authenticate"
+        );
+
+        // 2) A local provider with NO key field sends no Authorization header.
+        let (url, seen) = upstream("200 OK", r#"{"data":[{"id":"local-a"}]}"#).await;
+        let config = format!(
+            r#"[providers.local]
+base_url = "{url}"
+"#
+        );
+        let app = router(state_with(config, temp.path()));
+        let (status, body) = request(&app, "GET", "/api/providers/local/models", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(json_body(&body)["data"][0]["id"], "local-a");
+        let request_head = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+        assert!(request_head.starts_with("GET /models "), "{request_head}");
+        assert!(
+            !request_head.to_ascii_lowercase().contains("authorization:"),
+            "a key-less local provider must stay anonymous: {request_head}"
+        );
+
+        // 3) auth = "chatgpt" providers are excluded.
+        let config = r#"[providers.codex]
+auth = "chatgpt"
+"#
+        .to_owned();
+        let app = router(state_with(config, temp.path()));
+        let (status, body) = request(&app, "GET", "/api/providers/codex/models", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("chatgpt"), "{body}");
+        let (_, definitions) = request(&app, "GET", "/api/models/definitions", None).await;
+        let definitions = json_body(&definitions);
+        assert_eq!(definitions["providers"][0]["chatgpt"], true);
+
+        // 4) A configured key file that cannot be read is a 400, not a silent
+        // anonymous request.
+        let config = r#"[providers.locked]
+base_url = "http://127.0.0.1:1/v1"
+api_key_file = "missing-key"
+"#
+        .to_owned();
+        let app = router(state_with(config, temp.path()));
+        let (status, body) = request(&app, "GET", "/api/providers/locked/models", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("api_key_file"), "{body}");
     }
 }

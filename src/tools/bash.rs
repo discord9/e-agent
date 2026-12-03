@@ -951,6 +951,21 @@ pub(super) fn build_bwrap_plan(
             args.push(git_path.into());
         }
     }
+    // The two models.toml files are e-agent-managed like `.git`: a file that
+    // exists is bound read-only over itself (the project one is also covered
+    // by the policy-parent projection, which additionally keeps a
+    // not-yet-created file uncreatable). No promise without the sandbox:
+    // `[sandbox] enabled = false` runs the shell with full ambient authority.
+    if protect_git {
+        for models in crate::config::models_file_paths(root) {
+            if models.exists() {
+                let path = models.to_string_lossy().into_owned();
+                args.push("--ro-bind".into());
+                args.push(path.clone().into());
+                args.push(path.into());
+            }
+        }
+    }
 
     // GPU access, opt-in via `[sandbox] gpu = true`. `--dev /dev` starts a
     // minimal devtmpfs, so real devices need `--dev-bind-try` (a `--ro-bind`
@@ -1496,8 +1511,11 @@ fn project_policy_parent(
         let bytes = name.to_bytes();
         let dest = parent.join(std::ffi::OsStr::from_bytes(bytes));
         // The policy file itself is always read-only (an existing config
-        // stays readable; a missing one is never created).
-        let writable = if bytes == b"config.toml" {
+        // stays readable; a missing one is never created). `models.toml` is
+        // the same kind of agent-managed policy input — the model panel owns
+        // it — so it is read-only too, and a not-yet-created one stays
+        // uncreatable (the parent is remounted read-only below).
+        let writable = if bytes == b"config.toml" || bytes == b"models.toml" {
             false
         } else {
             child_writable(&entries, &dest, sandbox.workspace_writable)

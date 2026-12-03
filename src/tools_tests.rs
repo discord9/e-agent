@@ -9984,3 +9984,80 @@ async fn sandboxed_command_leaves_no_setsid_child_behind() {
         "the `setsid` child outlived its bwrap instance and kept writing"
     );
 }
+
+/// Test 10 (sandboxed bash): `<workspace>/.e-agent/models.toml` is mounted
+/// read-only over itself once it exists, and the policy-parent projection
+/// keeps it read-only when it does not exist yet (so a shell cannot create it
+/// — the whole `.e-agent` projection is remounted read-only).
+#[cfg(unix)]
+#[test]
+fn sandbox_binds_models_toml_read_only() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join(".e-agent")).unwrap();
+    let models = workspace.path().join(".e-agent/models.toml");
+    std::fs::write(&models, "[models.\"p1/m1\"]\nmodel = \"m1\"\n").unwrap();
+    let (policy, _) = sandbox_a_and_b(tempfile::tempdir().unwrap().path());
+    let bash = Bash {
+        workspace: Workspace::new(workspace.path()).unwrap(),
+        timeout: Some(Duration::from_secs(10)),
+        sender: None,
+        background: BackgroundTasks::new(
+            Some(Duration::from_secs(30)),
+            SandboxPolicy::fixed(Some(policy.clone())),
+        ),
+        sandbox: SandboxPolicy::fixed(Some(policy)),
+        read_only: false,
+        protect_git: true,
+        shell: Shell::detect().unwrap(),
+        owner_session: None,
+    };
+    let args = bash.dispatch_args("true").unwrap().expect("sandboxed");
+    let models_str = models.to_string_lossy().into_owned();
+    assert!(
+        has_mount(&args, "--ro-bind", &models_str),
+        "models.toml must be bound read-only over itself: {args:?}"
+    );
+    assert!(
+        !has_mount(&args, "--bind", &models_str),
+        "no writable bind may cover models.toml: {args:?}"
+    );
+
+    // A workspace without the file: nothing to bind, and the `.e-agent`
+    // projection still ends read-only (a shell cannot create it).
+    let absent = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(absent.path().join(".e-agent")).unwrap();
+    let (policy, _) = sandbox_a_and_b(tempfile::tempdir().unwrap().path());
+    let bash = Bash {
+        workspace: Workspace::new(absent.path()).unwrap(),
+        timeout: Some(Duration::from_secs(10)),
+        sender: None,
+        background: BackgroundTasks::new(
+            Some(Duration::from_secs(30)),
+            SandboxPolicy::fixed(Some(policy.clone())),
+        ),
+        sandbox: SandboxPolicy::fixed(Some(policy)),
+        read_only: false,
+        protect_git: true,
+        shell: Shell::detect().unwrap(),
+        owner_session: None,
+    };
+    let args = bash.dispatch_args("true").unwrap().expect("sandboxed");
+    let absent_models = absent
+        .path()
+        .join(".e-agent/models.toml")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        !args.iter().any(|arg| arg == &absent_models),
+        "a missing models.toml is not bound: {args:?}"
+    );
+    let policy_parent = crate::canonicalize_path(absent.path().join(".e-agent")).unwrap();
+    let policy_parent = policy_parent.to_string_lossy().into_owned();
+    let remount = args
+        .windows(2)
+        .position(|w| w[0] == "--remount-ro" && w[1] == policy_parent);
+    assert!(
+        remount.is_some(),
+        "the .e-agent projection is sealed read-only: {args:?}"
+    );
+}

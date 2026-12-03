@@ -56,6 +56,7 @@ def assemble_html():
                        .replace("/*__JS_VENDOR__*/", rd("vendor/marked.min.js"))
                        # 与 server.rs 一致：按序拼接拆分后的 JS 文件（同一 <script> 内
                        # 顶层声明全局可见；事件绑定与 init 在 sse.js 尾部执行）
+                       .replace("/*__MODELS_JS__*/", rd("models.js"))
                        .replace("/*__JS_APP__*/", "\n".join(
                            rd(f) for f in ["app.js", "render.js", "sessions.js",
                                            "tasks.js", "sse.js"])))
