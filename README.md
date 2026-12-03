@@ -639,41 +639,60 @@ number, so the chip keeps a space after it (the backend `short` is `⧉10811`,
 the chip inserts the space) and shortens it exactly like `#27` in the session's
 own repository.
 
-Each layer chip's dot comes from that layer's OWN `state` in the stack document
-(`merged` / `closed` / `draft` / `open`), never from a second read: a layer's
-pull request is not in `refs` (you linked the stack, not its layers), so
-`/refs/status` has no entry for it and no request is ever made for one. A layer
-chip has no `×` (a layer is not a link you added) and its popover is the
-ordinary PR popover: the title row is the layer's own title linked to that PR,
-the state line is the state word. Everything comes from ONE
+**Every layer is an ordinary PR link**, not a stand-in drawn from the stack
+document. When the frontend reads a stack's `layers`, it links each layer it
+does not already hold through the very endpoint the `+ 链接` editor uses
+(`POST /api/sessions/{id}/refs`, one call per layer, canonical URL
+`https://github.com/<owner>/<repo>/pull/<n>`). It only does that once per
+missing layer: a layer already in `refs` is never sent twice, a layer you
+removed with its own `×` is never silently re-added by the next heartbeat
+(removing it means "I do not care about this layer"), and a stack that lost a
+layer only ever adds — it never cancels a link. So `refs` holds the stack plus
+one plain `pr` link per layer, and the layer chip is drawn from that very entry:
+`data-ref-url`, its own `×` (dropping it drops just that layer; the `×` on the
+stack drops the stack and its layers), its own `/refs/status` row, the ordinary
+PR popover and the ordinary 2-second in-place heartbeat. The layer's pull
+request is watched by the same PR watcher as any other link, and the layers
+appear in the sidebar's `refs` line like any other PR. A just-requested layer
+has no chip until it lands in `refs` — the next tick draws it. A layer chip is
+drawn in its own stack's group only, so one link is one chip on screen. Layer
+order is the stack document's `layers` order (bottom → top); nothing is
+re-sorted.
+
+Each layer chip's dot comes from ITS OWN link (`/refs/status` row for that
+pull URL, the same cache and heartbeat every other PR uses), so a layer's state
+and the stack's line about it are two observations of two objects, not one
+value printed twice. The stack's OWN dot and line still come from one
 `gh api repos/{owner}/{repo}/stacks/{N}` read — `pull_requests` is already in
 layer order (bottom → top) and carries each layer's `state`, `draft` and
-`merged_at`, so a stack never fans out into one PR read per layer. The stack's
-dot is decided from those layers and never guessed: all layers merged →
-`merged`; all closed without merging → `closed`; the stack document says
-`open: false` → `closed` (a real stack can end with one merged layer and one
-closed one); otherwise the **bottom-most layer that has not landed** decides,
-because nothing above it can merge first — `draft` if that layer is a draft,
-else `open`. That layer is also the one the detail row names (`底层 #10803
-草稿`), so the dot and the line are one answer and cannot disagree: a stack
-whose next layer is a draft is `draft` even when the layers below it already
-merged. An unreadable layer — a `state` that is not a pull request token, a
-missing `draft`, a `merged_at` that is neither an explicit `null` nor an
-RFC 3339 timestamp — makes the whole stack `unknown` rather than claiming a
-merge (or a close) nobody saw, and an open layer carrying a merge time is a document
-contradicting itself, so it is `unknown` too. There is no `ready`/`approved`
-for a stack: one REST read has no checks and no review decision, and neither is
-invented. The one blocker a stack documents is its own word — `层已关闭`, a
-layer that was closed without being merged, so the stack can never land as
-stacked. The state line reads like `草稿 · 4 层 · 4 草稿 · 底层 #10803 草稿`.
-The stack chip's popover keeps the same rows (the title row becomes
-`owner/repo stack #N`, linked to the stack, the state line follows); the layers
-are their own chips beside it, not popover rows. The 2-second heartbeat updates
-them in place: a layer whose `state` changed repaints that one layer's dot (the
-same chip, the same dot node — an open popover and keyboard focus survive), and
-only a changed layer SET (a layer added or dropped) redraws the stack's group.
-A stack link is never watched and never enters the sidebar's `refs` line — the
-sidebar keeps treating it like any other non-PR/issue link.
+`merged_at`, so the stack never fans out into a PR read per layer to describe
+itself. The stack's dot is decided from those layers and never guessed: all
+layers merged → `merged`; all closed without merging → `closed`; the stack
+document says `open: false` → `closed` (a real stack can end with one merged
+layer and one closed one); otherwise the **bottom-most layer that has not
+landed** decides, because nothing above it can merge first — `draft` if that
+layer is a draft, else `open`. That layer is also the one the detail row names
+(`底层 #10803 草稿`), so the dot and the line are one answer and cannot
+disagree: a stack whose next layer is a draft is `draft` even when the layers
+below it already merged. An unreadable layer — a `state` that is not a pull
+request token, a missing `draft`, a `merged_at` that is neither an explicit
+`null` nor an RFC 3339 timestamp — makes the whole stack `unknown` rather than
+claiming a merge (or a close) nobody saw, and an open layer carrying a merge
+time is a document contradicting itself, so it is `unknown` too. There is no
+`ready`/`approved` for a stack: one REST read has no checks and no review
+decision, and neither is invented. The one blocker a stack documents is its own
+word — `层已关闭`, a layer that was closed without being merged, so the stack
+can never land as stacked. The state line reads like
+`草稿 · 4 层 · 4 草稿 · 底层 #10803 草稿`. The stack chip's popover keeps the
+same rows (the title row becomes `owner/repo stack #N`, linked to the stack, the
+state line follows); the layers are their own chips beside it, not popover rows.
+The 2-second heartbeat updates them in place: a layer whose state changed
+repaints that one layer's dot (the same chip, the same dot node — an open
+popover and keyboard focus survive), and only a changed LINK SET (a layer just
+linked in, or one you removed) redraws the strip, because that changes which
+link is drawn where. A stack link itself is never watched and never enters the
+sidebar's `refs` line — the sidebar keeps treating it like any other
+non-PR/issue link, while its layers, being plain PR links, do.
 A stack URL that was stored as a plain `link` before stacks existed is repaired
 on the next connect (a database-wide normalization pass re-kinds exactly that
 one case into `stack`); nothing else is ever re-derived from a URL.
@@ -964,9 +983,11 @@ starts.
   ETag/rate-limit handling, and drops merged/closed links. A chip's state stays
   a 60-second in-memory `gh` read (`unknown` whenever that read fails), with no
   status for plain links.
-- No stack watcher, no GraphQL `stack`/`stackEntry`, no per-layer PR read, no
-  sidebar expansion of layers: a stack's one observation is one REST read taken
-  on demand by the chip. `refs[]` (the sidebar's list) does not carry `layers`.
+- No stack watcher, no GraphQL `stack`/`stackEntry`, no per-layer read to
+  DESCRIBE a stack, no sidebar expansion of layers: a stack's one observation
+  is one REST read taken on demand by the chip. `refs[]` (the sidebar's list)
+  does not carry `layers` — the layers it does carry are ordinary pull-request
+  links the frontend created for them, one each.
 - No cross-forge link canonicalization: only GitHub PR/issue/stack object URLs
   are folded into one row. A GitLab or plain URL keeps the text it was given, so
   two spellings of it remain two links.

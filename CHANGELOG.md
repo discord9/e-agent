@@ -129,6 +129,23 @@ does not yet follow semantic versioning strictly.
 
 ### Changed
 
+- **Every stack layer is a real PR link, not a chip drawn from the stack's own
+  document** — the web strip used to paint a stack's layers as stand-ins: a
+  `data-layer-pr` chip with no entry in `refs`, so the PR watcher could not see
+  a layer, its dot was painted once from the stack's answer and never
+  refreshed, and a layer you did not care about could not be dropped. The
+  frontend now links each layer through the endpoint the `+ 链接` editor
+  already uses (`POST /api/sessions/{id}/refs`, canonical URL
+  `https://github.com/<owner>/<repo>/pull/<n>`), once per missing layer: a
+  layer already in `refs` is never sent twice, a layer you removed with its own
+  `×` is never silently re-added, and a stack that lost a layer only adds. The
+  layer chip is then drawn from that very `refs` entry — `data-ref-url`, its own
+  `×`, its own `/refs/status` row, the ordinary PR popover and the ordinary
+  2-second in-place heartbeat (a layer whose state changed repaints that one dot
+  on the same node) — it is drawn inside its stack's group only, so one link
+  stays one chip, and layers show up in the sidebar's `refs` line like any other
+  PR. Nothing changed in the backend: no new endpoint, no new store method, and
+  the stack's own dot and line still come from the one REST stack read.
 - **A resumed subagent keeps its role** — `delegate(resume: "<id>")` without a
   `role` argument now inherits the role the spawning delegate recorded for that
   session instead of dropping to the default subagent model. The inherited role

@@ -1170,6 +1170,10 @@ async function fetchChatRefStatuses(id, opts) {
     }
     st.statuses = next;
     rememberChatRefStatuses(wsId, next);
+    // 读到 stack 的层之后，把还没关联的层关联进 `refs`（一层一次，层集合变了
+    // 才做差量；见 linkChatRefStackLayers）。这一步不发任何状态请求：层进了
+    // `refs` 之后，它自己那条状态由同一份缓存/下一次心跳给出。
+    void linkChatRefStackLayers(st);
     if (cacheOnly) {
       // 后台心跳：同一次响应就地更新**全部**三处 —— 点颜色、hover 年龄、
       // 浮层详情（状态词 / checks / merge / 评论数）。不重建胶囊条：重建会
@@ -1209,15 +1213,18 @@ function applyChatRefStatus(st, url) {
   const status = chatRefVisibleStatus(st.statuses && st.statuses[url]);
   paintChatRefChip(chip, ref, status, st);
   // 一条 stack 链接画出来的是**一组** chip（`⧉ N` + `:` + 每层一颗 PR chip +
-  // `→`）：心跳的落点因此是这一整组，不只是 stack 自己那一颗。
-  if (ref.kind === "stack") syncChatRefStackGroup(chip.__stackGroup, ref, st, status);
+  // `→`）：心跳的落点因此是这一整组，不只是 stack 自己那一颗。层链的结构真的变
+  // 了（不是颜色的变化）就整条带子重画一次 —— 层是真链接，它们的归属决定了同一条
+  // 链接画在哪儿。
+  if (ref.kind === "stack" && syncChatRefStackGroup(chip.__stackGroup, ref, st, status)) {
+    renderChatRefs();
+  }
 }
 
 /* 一颗 chip 的内容完全由「一份状态」投影出来：点、未解决评论徽章、hover 文案、
    浮层里的行。**就地**改写现有节点 —— 2 秒一拍的心跳走的就是这里，重建 chip
-   会关掉开着的浮层、把键盘用户踢回 body。`title` 给的是这一颗 chip 自己的
-   hover 文案（层 chip 说「标题 · 状态词」），不给就按状态合成。 */
-function paintChatRefChip(chip, ref, status, st, title) {
+   会关掉开着的浮层、把键盘用户踢回 body。 */
+function paintChatRefChip(chip, ref, status, st) {
   let dot = chip.querySelector(".chat-ref-dot");
   if (status && status.state) {
     if (!dot) {
@@ -1230,7 +1237,7 @@ function paintChatRefChip(chip, ref, status, st, title) {
     dot.remove();
   }
   syncChatRefBadge(chip, status);
-  chip.title = title !== undefined ? title : chatRefChipTitle(status);
+  chip.title = chatRefChipTitle(status);
   const popover = chip.querySelector(".chat-ref-popover");
   if (popover) {
     syncChatRefPopoverContent(popover, ref, status, st);
@@ -1655,10 +1662,9 @@ function syncChatRefPopoverContent(popover, ref, status, st) {
   }
   // Manual observation is offered only for a PR/issue/stack link: a plain link
   // has no status to query. "重试" means a failed lookup; "查询状态" means this
-  // process never looked at it. A stack LAYER chip is not such a link: its state
-  // is one half of the stack's own document, and the layer has no entry of its
-  // own to read (so no button, and no request from a chip either).
-  if (!ref.layer && (ref.kind === "pr" || ref.kind === "issue" || ref.kind === "stack")) {
+  // process never looked at it. A stack layer is one of these links exactly like
+  // any other PR (it IS an ordinary PR link in `refs`), so it gets the same row.
+  if (ref.kind === "pr" || ref.kind === "issue" || ref.kind === "stack") {
     const label = known ? "" : (status && status.state === "unknown" ? "重试" : "查询状态");
     if (label) {
       row("action", (node) => fillChatRefActionRow(
@@ -1909,14 +1915,15 @@ function chatRefStackTitle(ref) {
      (⧉ 10811): (● 10803) -> (● 10804) -> (● 10691) -> (● 10810)
 
    stack 自己一颗 chip（`.chat-ref-chip.stack`、自己的点、链到 /stack/N），紧跟
-   一个纯文本 `:`，然后是**每一层一颗今天的 PR chip**（`.chat-ref-chip.pr`、自己
-   的点、自己的状态、链到 /pull/N），层与层之间是纯文本 `→`。四颗 chip 各自
-   独立，不是一颗 chip 里塞一条链。
-   层的 PR 不在 `refs` 里（用户没单独链接它），`/refs/status` 也就不会有它的
-   条目：层 chip 的状态来自 stack 文档里那一层自己的 `state`（`merged` / `closed`
-   / `draft` / `open`），**不为它发任何额外的状态请求**。层序就是 `/refs/status`
-   里 `layers` 的顺序（REST `/stacks/N` 的 `pull_requests` 顺序，底 → 顶），
-   这里不重排、不排序。 */
+   一个纯文本 `:`，然后是**每一层各自那条真实的 PR 链接**，层与层之间是纯文本
+   `→`。每一层都不是替身：读到 stack 文档的 `layers` 之后，前端把每一层的 PR 关
+   联进会话的 `refs`（`POST /api/sessions/{id}/refs`，和 `+ 链接` 手动加一条走的
+   是同一个端点、同一份存储），于是层就是**普通的 PR 链接** —— 自己的
+   `data-ref-url`、自己的 `×`、自己的状态点（`/refs/status` 里那一条）、自己的
+   心跳就地更新、自己的监视器，也自然出现在侧栏的链接行里。层序就是
+   `/refs/status` 里 `layers` 的顺序（REST `/stacks/N` 的 `pull_requests` 顺序，
+   底 → 顶），这里不重排、不排序。只有已经进了 `refs` 的层才有 chip：刚发出的关
+   联请求还在路上时先不画，下一拍心跳就画出来了。 */
 
 /* 一份 stack 状态里的层：没有 `layers`（冷缓存、普通 PR、从没观测过）就是空。 */
 function chatRefStackLayers(ref, status) {
@@ -1925,56 +1932,126 @@ function chatRefStackLayers(ref, status) {
   return layers.filter((layer) => layer && typeof layer.number === "number");
 }
 
-/* 层 chip 的伪 ref：形状和 `/refs` 的一条一模一样（`kind:"pr"` + `/pull/N` +
-   `#N`），所以 `buildChatRefChip` 画出来的点、链接、浮层和真 PR chip 完全一致。
-   `layer` 只在这里当标记用：层的状态不在 `refs/status` 里，它因此不能有「手动
-   查询」那一行。 */
-function chatRefLayerRef(ref, layer) {
+/* 一层的 canonical URL：`https://github.com/<owner>/<repo>/pull/<n>`（服务端存的
+   就是这个形状，前端关联时发的也是它）。拿不到仓库就返回空串 —— 绝不拼一个
+   `github.com//pull/…` 出来。 */
+function chatRefLayerUrl(ref, number) {
   const repo = chatRefStackRepo(ref);
-  const url = "https://github.com/" + repo + "/pull/" + layer.number;
-  return { kind: "pr", url, label: "#" + layer.number, short: "#" + layer.number, layer: layer.number };
+  return repo ? "https://github.com/" + repo + "/pull/" + number : "";
 }
 
-/* 一层自己的状态，形状和 `/refs/status` 的一行一样：`state` 决定点，
-   `state_line` 决定浮层的状态行，`title` 决定浮层标题行（层有标题才有一行）。 */
-function chatRefLayerStatus(layer) {
-  const state = String(layer.state || "");
-  const word = CHAT_REF_STATE_WORDS[state] || state;
-  const status = { state, state_line: word, detail: word };
-  if (layer.title) status.title = String(layer.title);
-  return status;
+/* stack 的层里，哪些已经是 `refs` 里的一条真链接：按层序返回 `[{layer, ref}]`，
+   只有真链接才有 chip。 */
+function chatRefStackLinkedLayers(ref, st, status) {
+  const refs = (st && st.refs) || [];
+  const linked = [];
+  for (const layer of chatRefStackLayers(ref, status)) {
+    const url = chatRefLayerUrl(ref, layer.number);
+    if (!url) continue;
+    const hit = refs.find((candidate) => candidate && candidate.kind === "pr"
+      && candidate.url === url);
+    if (hit) linked.push({ layer, ref: hit });
+  }
+  return linked;
 }
 
-/* 层 chip 的 hover 文案：层自己的标题（读到才有）+ 状态词（`改一个 bug · 草稿`）。 */
-function chatRefLayerTitle(layer, status) {
-  const parts = [];
-  if (layer.title) parts.push(String(layer.title));
-  const word = chatRefStatusWord(status);
-  if (word) parts.push(word);
-  return parts.join(" · ");
+/* 已经画在某个 stack 组里的层链接（URL 集合）。同一条链接只画一次：层在组里画
+   了，条带的外层循环据此跳过它（否则同一颗 PR 会出现在屏幕上两次）。两条 stack
+   共有一层时，它在两条组里各画一次 —— 那是两条 stack 的层，各有各的位置。 */
+function chatRefGroupedLayerUrls(st) {
+  const grouped = new Set();
+  for (const ref of (st && st.refs) || []) {
+    if (!ref || ref.kind !== "stack") continue;
+    const status = chatRefVisibleStatus(st.statuses && st.statuses[ref.url]);
+    for (const layer of chatRefStackLayers(ref, status)) {
+      const url = chatRefLayerUrl(ref, layer.number);
+      if (url) grouped.add(url);
+    }
+  }
+  return grouped;
 }
 
-/* stack 那一组 chip 的节点：stack chip + `:` + 每层一颗 PR chip（层间 `→`）。 */
-function chatRefStackNodes(ref, st, status) {
-  const stackChip = buildChatRefChip(ref, st, { status });
-  const nodes = [stackChip];
-  const layers = chatRefStackLayers(ref, status);
-  const layerChips = [];
-  if (layers.length) {
-    nodes.push(":");
-    layers.forEach((layer, i) => {
-      if (i) nodes.push("→");
-      const layerStatus = chatRefLayerStatus(layer);
-      const chip = buildChatRefChip(chatRefLayerRef(ref, layer), st, {
-        status: layerStatus,
-        title: chatRefLayerTitle(layer, layerStatus),
-        layer: layer.number,
+/* 已经为哪条会话把哪些层关联进 `refs`（canonical PR URL）。stack 文档每 2 秒回
+   来一次，这里就是「只做一次」的记忆：已经在 `refs` 里的不会发第二次，用户手动
+   `×` 掉的那一层也不会被下一拍默默加回来（取消 = 我不关心这一层）。键 =
+   workspace + 会话（和 `state.sessionRefs` 的 wsId 同一条约定）：跨 workspace
+   同名会话互不串用。 */
+const chatRefAutoLinkedLayers = new Map();
+/* 记忆是有界的（一份 stack 只有几层，但会话可以很多）：超过上限时从最早的键
+   开始丢 —— 丢掉的会话再打开时会重新做一次差量关联，代价只是几条幂等的 POST。 */
+const CHAT_REF_AUTO_LINKED_CAP = 64;
+
+function chatRefAutoLinkedSet(wsId, id) {
+  const key = String(wsId || "") + "\n" + String(id || "");
+  let set = chatRefAutoLinkedLayers.get(key);
+  if (!set) {
+    set = new Set();
+    chatRefAutoLinkedLayers.set(key, set);
+    for (const oldest of chatRefAutoLinkedLayers.keys()) {
+      if (chatRefAutoLinkedLayers.size <= CHAT_REF_AUTO_LINKED_CAP) break;
+      chatRefAutoLinkedLayers.delete(oldest);
+    }
+  }
+  return set;
+}
+
+/* 读到 stack 的层之后，把还没关联的层关联进这个会话的 `refs`：一层一次
+   `POST /api/sessions/{id}/refs`（和 `+ 链接` 同一个端点；服务端自己规范化
+   URL，并在返回的 `refs` 里给出新的链接表）。层集合变了才做差量：新增的加，
+   消失的不动 —— 绝不自动取消关联，用户可能自己单独链过它。失败不重试：下一次
+   心跳不该为一层反复发同一个请求，用户仍然可以手动加。 */
+async function linkChatRefStackLayers(st) {
+  if (!st || st.supported !== true || !Array.isArray(st.refs)) return;
+  const id = st.id;
+  const already = chatRefAutoLinkedSet(st.wsId, id);
+  const present = new Set(st.refs.map((ref) => ref && ref.url));
+  const wanted = [];
+  for (const ref of st.refs) {
+    if (!ref || ref.kind !== "stack") continue;
+    const status = chatRefVisibleStatus(st.statuses && st.statuses[ref.url]);
+    for (const layer of chatRefStackLayers(ref, status)) {
+      const url = chatRefLayerUrl(ref, layer.number);
+      if (!url || present.has(url) || already.has(url)) continue;
+      already.add(url);   // 先记后发：一拍里只发一次，也不因响应重入再发一次
+      wanted.push(url);
+    }
+  }
+  if (!wanted.length) return;
+  let changed = false;
+  for (const url of wanted) {
+    // 一层失败不影响别的层：`already` 里留着它，下一拍不再重发。
+    try {
+      const res = await api("/api/sessions/" + encodeURIComponent(id) + "/refs", {
+        method: "POST",
+        body: JSON.stringify({ url }),
       });
-      layerChips.push(chip);
-      nodes.push(chip);
+      const text = await res.text();
+      if (!res.ok) continue;
+      const data = text ? JSON.parse(text) : {};
+      // 期间会话可能已经切走或被替换：只写回仍然活着的这一份。
+      if (state.sessionRefs !== st) return;
+      st.refs = Array.isArray(data.refs) ? data.refs : st.refs;
+      changed = true;
+    } catch (_e) {
+      // 见上：不重试，不打扰用户（链接本身仍然可以做别的跳转）。
+    }
+  }
+  if (changed && state.sessionRefs === st) renderChatRefs();
+}
+
+/* stack 那一组 chip 的节点：stack chip + `:` + 每层那颗真 PR chip（层间 `→`）。 */
+function chatRefStackNodes(ref, st, status) {
+  const stackChip = buildChatRefChip(ref, st);
+  const nodes = [stackChip];
+  const linked = chatRefStackLinkedLayers(ref, st, status);
+  if (linked.length) {
+    nodes.push(":");
+    linked.forEach((entry, i) => {
+      if (i) nodes.push("→");
+      nodes.push(buildChatRefChip(entry.ref, st));
     });
   }
-  return { nodes, layerChips, stackChip, sig: layers.map((layer) => layer.number).join("|") };
+  return { nodes, stackChip, sig: linked.map((entry) => entry.ref.url).join("|") };
 }
 
 /* 组就是这几个节点的一个容器（`display: contents`，自己不生成盒子），存在的
@@ -1982,36 +2059,29 @@ function chatRefStackNodes(ref, st, status) {
 function buildChatRefStackGroup(ref, st) {
   const group = el("span", "chat-ref-stack-group");
   group.__stackSig = null;   // 还没填过：和任何签名都不同
-  group.__layerChips = [];
   syncChatRefStackGroup(group, ref, st,
     chatRefVisibleStatus(st.statuses && st.statuses[ref.url]));
   return group;
 }
 
-/* 一组 stack chip 的就地同步（心跳的落点）。层集合（号 + 顺序）没变时**一颗
-   chip 都不换**：只按这一拍的状态改写每颗层 chip 的点 / tooltip / 浮层状态行
-   （和 PR chip 的就地同步同一条规则，开着的浮层和焦点都留着）。层集合真的变了
-   （stack 上加了一层、掉了一层）才重建这一组 —— 那是另一次观测到的对象变化，
-   不是一次颜色变化。 */
+/* 一组 stack chip 的就地同步（心跳的落点）。**已经进了 `refs` 的那些层**（URL +
+   顺序）没变时一颗 chip 都不换 —— 每颗层 chip 是普通的 PR chip，它自己的点、
+   tooltip、徽章和浮层由它自己那条状态就地重投影（`applyChatRefStatus`），开着的
+   浮层和焦点都留着。层链真的变了（刚认领上一层、用户 `×` 掉一层、stack 上加了
+   一层）就重建这一组并返回 true：一条链接只许画一次、失去的层要回到顶层，那是
+   整条带子的事，调用方据此整条重画（见 `applyChatRefStatus`）。 */
 function syncChatRefStackGroup(group, ref, st, status) {
-  if (!group) return;
-  const layers = chatRefStackLayers(ref, status);
-  const sig = layers.map((layer) => layer.number).join("|");
-  if (group.__stackSig === sig && group.__layerChips.length === layers.length) {
-    layers.forEach((layer, i) => {
-      const layerStatus = chatRefLayerStatus(layer);
-      paintChatRefChip(group.__layerChips[i], chatRefLayerRef(ref, layer), layerStatus, st,
-        chatRefLayerTitle(layer, layerStatus));
-    });
-    return;
-  }
+  if (!group) return false;
+  const linked = chatRefStackLinkedLayers(ref, st, status);
+  const sig = linked.map((entry) => entry.ref.url).join("|");
+  if (group.__stackSig === sig) return false;
   // 这一组马上被换掉：开在里面的浮层不能留一个悬空引用。
   if (activeChatRefPopover && group.contains(activeChatRefPopover.root)) closeChatRefPopover();
   const built = chatRefStackNodes(ref, st, status);
   group.replaceChildren(...built.nodes);
   group.__stackSig = built.sig;
-  group.__layerChips = built.layerChips;
   built.stackChip.__stackGroup = group;
+  return true;
 }
 
 /* chip 上印的标签。后端给的 stack 缩写是 `⧉10811`（记号 + 号）：chip 上印
@@ -2021,20 +2091,15 @@ function chatRefChipLabel(ref) {
   return String(ref.short || ref.label || ref.url).replace(/⧉\s*(\d)/g, "⧉ $1");
 }
 
-/* 一颗 chip。`opts.status` / `opts.title` 是 stack 层 chip 用的：层的状态来自
-   stack 文档（见上面那一段），不走 `st.statuses` —— 那一份缓存只装用户链接过
-   的对象。`opts.layer` 说明这颗 chip 是某一层的替身：它没有 `data-ref-url`
-   （那个属性指向 `refs` 里的条目，心跳靠它找节点），也没有 `×`（层不是一个可以
-   移除的链接）。 */
-function buildChatRefChip(ref, st, opts) {
-  const status = opts && opts.status !== undefined
-    ? opts.status
-    : chatRefVisibleStatus(st.statuses && st.statuses[ref.url]);
+/* 一颗 chip —— 一条 `refs` 里的链接就是一颗，`data-ref-url` 指向那条链接（心跳
+   靠它找节点），`×` 移除的就是它。stack 的层也是这里画出来的：层是一条普通的
+   PR 链接，没有「替身」这种第二形状。 */
+function buildChatRefChip(ref, st) {
+  const status = chatRefVisibleStatus(st.statuses && st.statuses[ref.url]);
   const kindClass = ref.kind === "issue" ? "issue"
     : (ref.kind === "link" ? "link" : (ref.kind === "stack" ? "stack" : "pr"));
   const chip = el("span", "chat-ref-chip " + kindClass);
-  if (opts && opts.layer !== undefined) chip.setAttribute("data-layer-pr", String(opts.layer));
-  else chip.setAttribute("data-ref-url", ref.url);
+  chip.setAttribute("data-ref-url", ref.url);
   // 本仓库的链接只印 `#27`（会话的 origin 已经说明是哪个仓库）；
   // 别的仓库/主机仍用合格标签。完整身份在 popover 里，信息不丢。
   const link = el("a", "chat-ref-link", chatRefChipLabel(ref));
@@ -2057,20 +2122,18 @@ function buildChatRefChip(ref, st, opts) {
     const open = chatRefPopoverOpeners.get(chip);
     if (open) open();
   });
-  if (!(opts && opts.layer !== undefined)) {
-    const remove = el("button", "chat-ref-remove", "×");
-    remove.type = "button";
-    remove.title = "移除链接 " + (ref.label || ref.url);
-    remove.addEventListener("click", (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      removeChatRef(ref);
-    });
-    chip.append(remove);
-  }
+  const remove = el("button", "chat-ref-remove", "×");
+  remove.type = "button";
+  remove.title = "移除链接 " + (ref.label || ref.url);
+  remove.addEventListener("click", (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    removeChatRef(ref);
+  });
+  chip.append(remove);
   // 点 / 徽章 / hover 文案 / 浮层内容都从这一份状态投影出来（心跳就地重投影的
   // 是同一个函数，所以建出来和更新后不可能长得不一样）。
-  paintChatRefChip(chip, ref, status, st, opts && opts.title);
+  paintChatRefChip(chip, ref, status, st);
   return chip;
 }
 
@@ -2149,11 +2212,14 @@ function renderChatRefs() {
     if (!target || !target.closest) return;
     revealChatRefChip(target.closest(".chat-ref-chip"));
   });
+  const groupedLayers = chatRefGroupedLayerUrls(st);
   for (const ref of st.refs) {
     // 一条 stack 链接画的是**一组** chip（`(⧉ N): (● #63) → (● #64) → …`）：
-    // stack 自己一颗，之后每层一颗今天的 PR chip。
-    if (ref && ref.kind === "stack") strip.append(buildChatRefStackGroup(ref, st));
-    else strip.append(buildChatRefChip(ref, st));
+    // stack 自己一颗，之后每层一颗普通的 PR chip。层 PR 已经在它所属的那一组
+    // 里画过了，这里跳过 —— 同一条链接在屏幕上只出现一次。
+    if (!ref) continue;
+    if (ref.kind === "stack") strip.append(buildChatRefStackGroup(ref, st));
+    else if (!groupedLayers.has(ref.url)) strip.append(buildChatRefChip(ref, st));
   }
   wrap.append(strip);
   host.append(wrap);
@@ -2321,20 +2387,44 @@ async function submitChatRef(raw) {
   }
 }
 
+/* 一次 `×` 移除哪些链接：普通链接（含单独一层）的 `×` 只移除它自己。一条
+   **stack** 的 `×` 取消整组 ——
+   stack 自己那颗 + 它的每一层（层都是真链接，各是数据库里单独一行）。层的「已关
+   联」记忆一起忘掉：用户明确不要这一组，之后再把这条 stack 链回来时，层才会重
+   新关联上（但那时已经不是同一次取消）。 */
+function chatRefRemoveTargets(st, ref) {
+  if (!ref || ref.kind !== "stack") return [ref.url];
+  const status = chatRefVisibleStatus(st.statuses && st.statuses[ref.url]);
+  const linked = new Set((st.refs || []).map((row) => row && row.url));
+  const urls = [ref.url];
+  const forget = chatRefAutoLinkedSet(st.wsId, st.id);
+  for (const layer of chatRefStackLayers(ref, status)) {
+    const url = chatRefLayerUrl(ref, layer.number);
+    if (!url || !linked.has(url) || urls.includes(url)) continue;
+    forget.delete(url);
+    urls.push(url);
+  }
+  return urls;
+}
+
 async function removeChatRef(ref) {
   const st = state.sessionRefs;
-  if (!st || st.busy) return;
+  if (!st || st.busy || !ref) return;
   const id = state.sessionId;
   const wsId = state.workspace.id;
+  const urls = chatRefRemoveTargets(st, ref);
   st.busy = true;
   try {
-    const query = "?url=" + encodeURIComponent(ref.url);
-    const res = await api("/api/sessions/" + encodeURIComponent(id) + "/refs" + query, { method: "DELETE" });
-    const text = await res.text();
-    if (!res.ok) throw new Error(text || ("HTTP " + res.status));
-    const data = text ? JSON.parse(text) : {};
-    if (state.sessionId !== id || state.workspace.id !== wsId) return;
-    st.refs = Array.isArray(data.refs) ? data.refs : [];
+    for (const url of urls) {
+      const query = "?url=" + encodeURIComponent(url);
+      const res = await api("/api/sessions/" + encodeURIComponent(id) + "/refs" + query,
+        { method: "DELETE" });
+      const text = await res.text();
+      if (!res.ok) throw new Error(text || ("HTTP " + res.status));
+      const data = text ? JSON.parse(text) : {};
+      if (state.sessionId !== id || state.workspace.id !== wsId) return;
+      st.refs = Array.isArray(data.refs) ? data.refs : [];
+    }
     st.busy = false;
     renderChatRefs();
     fetchChatRefStatuses(id);
