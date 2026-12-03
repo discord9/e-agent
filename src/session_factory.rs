@@ -268,6 +268,11 @@ struct ReloadableState {
     /// project config.toml, project models.toml — taken from ONE load and
     /// swapped together: a source that fails to parse keeps all four old ones.
     sources: ConfigSources,
+    /// Sequence number of the newest reload READ. The watcher and the API's
+    /// synchronous reload both read the files without holding this lock; a
+    /// read that is overtaken by a newer one must not publish its (older) view
+    /// over the newer state, so publishing compares this counter.
+    load_generation: u64,
 }
 
 /// Every switchable model of the effective config, resolved to wire models.
@@ -592,6 +597,7 @@ impl SessionFactory {
                 auth,
                 models: runtime,
                 sources,
+                load_generation: 0,
             })),
             backend,
             main_model,
@@ -1483,6 +1489,7 @@ impl SessionFactory {
                 auth: None,
                 models: None,
                 sources,
+                load_generation: 0,
             })),
             backend: crate::config::SessionBackend::Jsonl,
             main_model,
@@ -2167,11 +2174,58 @@ fn sandbox_inputs(
     (sandbox_table(global), sandbox_table(project))
 }
 
-/// Load the effective config for `root` and apply it through
+/// One workspace source read: everything a reload needs from the disk,
+/// gathered BEFORE the state lock is taken (the lock must not cover file IO,
+/// it is the same lock every session build reads).
+struct ConfigRead {
+    loaded: Option<Config>,
+    sources: ConfigSources,
+}
+
+/// Read the four config/model sources of `root`. Never touches the reloadable
+/// state, so it can run outside the lock.
+fn read_config_sources(root: &Path) -> Result<ConfigRead, String> {
+    let (loaded, loaded_sources) =
+        Config::load_for_workspace_with_sources(root).map_err(|error| format!("{error:#}"))?;
+    // A project override that cannot be read/parsed leaves both the config
+    // overlay and the `[sandbox]` inputs unknown. Reject the reload and keep
+    // the previous config AND policy rather than accepting a transition that
+    // was never validated from one observed source.
+    if matches!(
+        loaded_sources.project,
+        ProjectSourceObservation::Unavailable
+    ) {
+        return Err(format!(
+            "cannot use the project config {}: it cannot be read or parsed",
+            root.join(".e-agent/config.toml").display()
+        ));
+    }
+    Ok(ConfigRead {
+        loaded,
+        sources: loaded_sources.sources,
+    })
+}
+
+/// Claim the next reload generation. Every reader calls this BEFORE reading
+/// the files; the value is what [`publish_config_read`] checks, so a read that
+/// started later always wins and an older read can never publish over it.
+fn begin_reload(reloadable: &RwLock<ReloadableState>) -> u64 {
+    let mut state = reloadable.write().unwrap();
+    state.load_generation += 1;
+    state.load_generation
+}
+
+/// Load the effective config for `root` and publish it through
 /// [`apply_reloaded_config`], then swap the `[sandbox]` policy when (and only
 /// when) its parsed inputs changed. The shared core of
 /// [`SessionFactory::reload_config`] and the watcher task (which holds the
 /// reloadable state and the `[sandbox]` cell, not the factory).
+///
+/// Read and publish are two steps so no file IO happens under the state lock:
+/// an API write reloads synchronously while the 2-second watcher may already
+/// be in the middle of its own read. [`begin_reload`] sequences them — the
+/// watcher's older read is discarded when it loses the race, so the runtime
+/// never regresses to a pre-edit view.
 #[allow(clippy::too_many_arguments)]
 fn reload_config_at(
     reloadable: &RwLock<ReloadableState>,
@@ -2183,25 +2237,48 @@ fn reload_config_at(
     model: &Option<String>,
     announce: bool,
 ) -> ReloadResult {
-    let (loaded, loaded_sources) = match Config::load_for_workspace_with_sources(root) {
-        Ok(loaded) => loaded,
-        Err(error) => return ReloadResult::Rejected(format!("{error:#}")),
-    };
-    // A project override that cannot be read/parsed leaves both the config
-    // overlay and the `[sandbox]` inputs unknown. Reject the reload and keep
-    // the previous config AND policy rather than accepting a transition that
-    // was never validated from one observed source.
-    if matches!(
-        loaded_sources.project,
-        ProjectSourceObservation::Unavailable
-    ) {
-        return ReloadResult::Rejected(format!(
-            "cannot use the project config {}: it cannot be read or parsed",
-            root.join(".e-agent/config.toml").display()
-        ));
+    // Test-only fault injection: the web panel's post-write rollback path
+    // needs a reload that fails AFTER a valid candidate reached the disk.
+    #[cfg(test)]
+    if FAIL_NEXT_RELOAD.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return ReloadResult::Rejected("injected reload failure (test)".to_owned());
     }
-    let new_sources = loaded_sources.sources;
+    let generation = begin_reload(reloadable);
+    let read = match read_config_sources(root) {
+        Ok(read) => read,
+        Err(reason) => return ReloadResult::Rejected(reason),
+    };
+    publish_config_read(
+        reloadable, root, sandbox, profile, base_url, model, announce, read, generation,
+    )
+}
+
+/// Publish one already-read source view, unless a newer read (started after
+/// this one) claimed the generation: then this view is stale and the newer
+/// read publishes instead.
+#[allow(clippy::too_many_arguments)]
+fn publish_config_read(
+    reloadable: &RwLock<ReloadableState>,
+    root: &Path,
+    sandbox: &SandboxPolicy,
+    profile: Option<&str>,
+    base_url: &Option<String>,
+    model: &Option<String>,
+    announce: bool,
+    read: ConfigRead,
+    generation: u64,
+) -> ReloadResult {
+    let ConfigRead {
+        loaded,
+        sources: new_sources,
+    } = read;
     let mut state = reloadable.write().unwrap();
+    if state.load_generation != generation {
+        // Somebody started a later read: that one observes at least as new a
+        // disk state, so publishing this one could only move the runtime
+        // backwards.
+        return ReloadResult::NoChange;
+    }
     let old_sources = state.sources.clone();
     let old_global = old_sources.global_config.clone();
     let old_project = old_sources.project_config.clone();
@@ -2278,6 +2355,14 @@ fn reload_config_at(
     }
     result
 }
+
+/// Test-only fault injection for [`reload_config_at`]: when set, the next
+/// reload reports a rejection without touching the state, which is how the
+/// server's "the reload rejected the file we just wrote" rollback path is
+/// exercised deterministically.
+#[cfg(test)]
+pub(crate) static FAIL_NEXT_RELOAD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// The config file's mtime, or `None` when the file does not exist (yet).
 /// A missing file and a `modified()` failure both read as `None`-stable, so
@@ -3961,6 +4046,94 @@ model = "m1"
                 std::env::set_var("HOME", home);
             } else {
                 std::env::remove_var("HOME");
+            }
+        }
+    }
+
+    /// P1-4: a reload READ that started before an API edit must never publish
+    /// after the edit's synchronous reload — otherwise the runtime would
+    /// regress to the pre-edit model until the next watcher tick.
+    #[test]
+    fn stale_reload_read_cannot_overwrite_the_newer_published_state() {
+        let _guard = crate::roles::XDG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let xdg = temp.path().join("xdg");
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let global_dir = xdg.join("e-agent");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::write(
+            global_dir.join("config.toml"),
+            r#"default = "p1/m1"
+[providers.p1]
+base_url = "http://one"
+api_key_env = "PATH"
+"#,
+        )
+        .unwrap();
+        let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let previous_home = std::env::var_os("HOME");
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &xdg);
+            std::env::set_var("HOME", &home);
+        }
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(workspace.join(".e-agent")).unwrap();
+        let project_models = workspace.join(".e-agent/models.toml");
+        std::fs::write(&project_models, "[models.\"p1/m1\"]\nmodel = \"old\"\n").unwrap();
+
+        let mut factory = SessionFactory::test_factory(workspace.clone());
+        factory.announce = false;
+        assert!(matches!(factory.reload_config(), ReloadResult::Reloaded));
+        let current = || {
+            factory
+                .current_config()
+                .expect("config")
+                .resolve_profile("p1/m1")
+                .expect("profile")
+                .model
+        };
+        assert_eq!(current(), "old");
+
+        // 1. The watcher claims a generation and reads the PRE-edit files.
+        let generation = begin_reload(&factory.reloadable);
+        let stale = read_config_sources(factory.root()).expect("stale read");
+        // 2. An API edit + its synchronous reload publishes the new state.
+        std::fs::write(&project_models, "[models.\"p1/m1\"]\nmodel = \"new\"\n").unwrap();
+        assert!(matches!(
+            factory.reload_config(),
+            ReloadResult::Reloaded | ReloadResult::ReloadedNoSource
+        ));
+        assert_eq!(current(), "new");
+        // 3. The watcher publishes its stale read last: it must be discarded.
+        let result = publish_config_read(
+            &factory.reloadable,
+            factory.root(),
+            &factory.sandbox,
+            None,
+            &None,
+            &None,
+            false,
+            stale,
+            generation,
+        );
+        assert!(matches!(result, ReloadResult::NoChange), "{result:?}");
+        assert_eq!(
+            current(),
+            "new",
+            "a stale read never moves the runtime back"
+        );
+
+        unsafe {
+            match previous_xdg {
+                Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+            match previous_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
             }
         }
     }

@@ -951,21 +951,18 @@ pub(super) fn build_bwrap_plan(
             args.push(git_path.into());
         }
     }
-    // The two models.toml files are e-agent-managed like `.git`: a file that
-    // exists is bound read-only over itself (the project one is also covered
-    // by the policy-parent projection, which additionally keeps a
-    // not-yet-created file uncreatable). No promise without the sandbox:
+    // The PROJECT models.toml needs no extra bind: it lives in `.e-agent`,
+    // which the policy-parent projection above already rebuilds with
+    // `models.toml` read-only (and, when absent, uncreatable because the whole
+    // projection is remounted read-only).
+    //
+    // The GLOBAL models.toml is a different file in a different directory, so
+    // it is protected here, independently of `protect_git`: `protect_git` is
+    // about a repository's git metadata (a subagent option), while "the agent
+    // must not rewrite its own model routing" holds for every session,
+    // including the main one. No promise without the sandbox:
     // `[sandbox] enabled = false` runs the shell with full ambient authority.
-    if protect_git {
-        for models in crate::config::models_file_paths(root) {
-            if models.exists() {
-                let path = models.to_string_lossy().into_owned();
-                args.push("--ro-bind".into());
-                args.push(path.clone().into());
-                args.push(path.into());
-            }
-        }
-    }
+    project_global_config_dir(workspace, &mounts, host_tmp_bind, &mut args)?;
 
     // GPU access, opt-in via `[sandbox] gpu = true`. `--dev /dev` starts a
     // minimal devtmpfs, so real devices need `--dev-bind-try` (a `--ro-bind`
@@ -1360,6 +1357,111 @@ fn policy_parent_creatable(
 /// so the policy parent is read-only and a missing config file stays ENOENT
 /// (never created; the host gains nothing). Failures fail closed.
 #[cfg(unix)]
+/// Project the WINNING global config directory (the directory of
+/// `~/.config/e-agent/models.toml`) read-only over every WRITABLE view of it
+/// in this plan, so a shell cannot create, rewrite or alias its way into the
+/// file that decides which model the agent runs. Independent of `protect_git`.
+///
+/// Views are derived from the plan's concrete mounts (not from ambient
+/// reality): a path under the `/home` tmpfs, a read-only mount or an ancestor
+/// guard is simply not reachable, and nothing is projected for it. Every
+/// WRITABLE view — the workspace bind when `workspace_writable`, a configured
+/// writable root, a configured writable alias destination, and the implicit
+/// host `/tmp` bind — gets a read-only projection at the path the agent would
+/// actually write through, so a symlink/alias grant cannot route around it.
+///
+/// A missing config directory is created on the host first (same rationale as
+/// [`project_policy_parent`]: a writable view could create it inside the
+/// sandbox, and the file with it) and is then projected, so `models.toml`
+/// stays absent and uncreatable. A view that cannot be projected safely (the
+/// workspace root itself would lose ALL write authority) fails the plan
+/// closed, exactly like the Windows write sandbox.
+fn project_global_config_dir(
+    workspace: &Workspace,
+    mounts: &[(&str, &str, &'static str, bool)],
+    host_tmp_bind: bool,
+    args: &mut Vec<std::ffi::OsString>,
+) -> Result<(), String> {
+    let Some(models) = crate::config::global_models_path() else {
+        // No config directory candidate at all ($HOME unset): nothing can
+        // name this file, so there is nothing to protect.
+        return Ok(());
+    };
+    let Some(dir) = models.parent() else {
+        return Ok(());
+    };
+    let dir = crate::workspace::canonical_deepest(dir);
+    let models = crate::workspace::canonical_deepest(&models);
+    // (host path to pin, in-sandbox alias path to project it over)
+    let mut views: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+    let mut push_view = |writable_source: &str, writable_dest: &str| {
+        let source = Path::new(writable_source);
+        if let Ok(rel) = dir.strip_prefix(source) {
+            views.push((dir.clone(), Path::new(writable_dest).join(rel)));
+        } else if let Ok(rel) = models.strip_prefix(source) {
+            // A grant of exactly the file (or of a path below it): pinning the
+            // file covers a rewrite; a grant of a missing file grants nothing
+            // that could create it, so the absent case needs no projection.
+            views.push((models.clone(), Path::new(writable_dest).join(rel)));
+        }
+    };
+    for (source, dest, bind, _) in mounts {
+        if bind.starts_with("--bind") {
+            push_view(source, dest);
+        }
+    }
+    if host_tmp_bind {
+        push_view("/tmp", "/tmp");
+    }
+    if views.is_empty() {
+        return Ok(());
+    }
+    // One projection per destination, and never the workspace root itself:
+    // that would silently revoke the workspace's write authority instead of
+    // narrowing the config directory.
+    views.sort();
+    views.dedup();
+    let workspace_root = crate::canonicalize_path(workspace.root())
+        .unwrap_or_else(|_| workspace.root().to_path_buf());
+    for (_, alias) in &views {
+        if *alias == workspace_root {
+            return Err(format!(
+                "fail closed: the workspace {} IS the global config directory ({}); a read-only projection would revoke the workspace's write authority, so the shell is refused",
+                workspace_root.display(),
+                dir.display()
+            ));
+        }
+    }
+    // A missing config directory is created here (outside the sandbox) for the
+    // same reason [`project_policy_parent`] does it: a writable view would
+    // otherwise let the shell `mkdir -p` it and then author `models.toml`
+    // inside the sandbox. Creating it turns that into "an empty directory the
+    // next mount pins read-only".
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir).map_err(|error| {
+            format!(
+                "fail closed: cannot create the global config directory {} to keep models.toml uncreatable: {error}",
+                dir.display()
+            )
+        })?;
+    }
+    for (host, alias) in views {
+        let host = host.to_string_lossy().into_owned();
+        if !std::path::Path::new(&host).exists() {
+            // A grant that names only a missing FILE cannot create it.
+            continue;
+        }
+        // `-try` (skip when the source vanished between plan time and spawn)
+        // so an unrelated concurrent environment change can never make the
+        // shell unstartable; the protection itself is a plain read-only bind
+        // over the alias the shell would write through.
+        args.push("--ro-bind-try".into());
+        args.push(host.into());
+        args.push(alias.as_os_str().into());
+    }
+    Ok(())
+}
+
 fn project_policy_parent(
     workspace: &Workspace,
     sandbox: &crate::config::Sandbox,

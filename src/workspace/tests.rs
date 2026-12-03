@@ -1936,3 +1936,129 @@ fn models_toml_is_readable_but_not_writable() {
         "{error}"
     );
 }
+
+/// P1-5: the protected set follows the STARTUP policy anchor, not the
+/// (possibly rerooted) workspace root, and `remove_file` is refused exactly
+/// like a write.
+#[test]
+fn rerooted_workspace_protects_the_startup_models_toml() {
+    let temp = tempfile::tempdir().unwrap();
+    let startup = temp.path().join("startup");
+    fs::create_dir_all(startup.join(".e-agent")).unwrap();
+    fs::write(startup.join(".e-agent/config.toml"), "[sandbox]\n").unwrap();
+    let startup_models = startup.join(".e-agent/models.toml");
+    fs::write(&startup_models, "[models.\"p1/m1\"]\nmodel = \"m1\"\n").unwrap();
+    let child = startup.join("child");
+    fs::create_dir_all(&child).unwrap();
+    let workspace = Workspace::new(&startup).unwrap();
+    let rerooted = workspace.reroot(&child).unwrap();
+    assert_eq!(rerooted.root(), crate::canonicalize_path(&child).unwrap());
+    // The startup file stays in the protected set; the rerooted root's own
+    // `.e-agent/models.toml` is NOT what the server reads.
+    let protected = rerooted.protected_models_paths();
+    assert!(protected.contains(&startup_models), "{protected:?}");
+    assert!(
+        !protected
+            .iter()
+            .any(|path| *path == child.join(".e-agent/models.toml")),
+        "the rerooted root is not the config home: {protected:?}"
+    );
+    // A relative path under the rerooted root still cannot reach it, and an
+    // absolute write to the startup file is refused by the models message.
+    let error = rerooted
+        .write(startup_models.to_str().unwrap(), "no")
+        .unwrap_err();
+    assert!(
+        error.contains("models.toml is the model panel's file"),
+        "{error}"
+    );
+}
+
+/// P1-5: a not-yet-created models.toml reached through an ALIAS external root
+/// is refused by the capability-source check (`remove_file` included).
+#[test]
+fn models_toml_alias_capability_and_delete_are_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let startup = temp.path().join("startup");
+    fs::create_dir_all(startup.join(".e-agent")).unwrap();
+    fs::write(startup.join(".e-agent/config.toml"), "[sandbox]\n").unwrap();
+    // The file does NOT exist yet, so a lexical compare of the alias path
+    // cannot catch it; the selected capability source is what does.
+    let real = startup.join(".e-agent");
+    fs::write(startup.join(".e-agent/models.toml"), "x = 1\n").unwrap();
+    fs::remove_file(startup.join(".e-agent/models.toml")).unwrap();
+    let alias = temp.path().join("alias-config");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&alias).unwrap();
+    let policy = crate::config::Sandbox {
+        enabled: true,
+        network: true,
+        workspace_writable: true,
+        gpu: false,
+        writable_paths: vec![alias.to_string_lossy().into_owned()],
+        readable_paths: Vec::new(),
+        readable_mounts: Vec::new(),
+        writable_mounts: Vec::new(),
+    };
+    let workspace = Workspace::new(&startup)
+        .unwrap()
+        .with_external_roots(&policy)
+        .unwrap();
+    let target = alias.join("models.toml");
+    let error = workspace.write(target.to_str().unwrap(), "no").unwrap_err();
+    assert!(
+        error.contains("models.toml is the model panel's file"),
+        "{error}"
+    );
+    assert!(!real.join("models.toml").exists(), "nothing was created");
+    let error = workspace.remove_file(target.to_str().unwrap()).unwrap_err();
+    assert!(
+        error.contains("models.toml is the model panel's file"),
+        "{error}"
+    );
+}
+
+/// P1-5: deleting a protected models.toml is refused as a write is, for both
+/// the project file and the (existing) global candidate.
+#[test]
+fn remove_file_refuses_protected_models_toml() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join(".e-agent")).unwrap();
+    fs::write(temp.path().join(".e-agent/config.toml"), "[sandbox]\n").unwrap();
+    let models = temp.path().join(".e-agent/models.toml");
+    fs::write(&models, "[models.\"p1/m1\"]\nmodel = \"m1\"\n").unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let error = workspace.remove_file(".e-agent/models.toml").unwrap_err();
+    assert!(
+        error.contains("models.toml is the model panel's file"),
+        "{error}"
+    );
+    assert!(models.exists(), "the file survives the refused delete");
+    // The global candidate is protected by path too (its directory is
+    // writable through an explicit grant in this test).
+    let global = crate::config::global_models_candidates();
+    let candidate = global.first().expect("a global candidate");
+    let policy = crate::config::Sandbox {
+        enabled: true,
+        network: true,
+        workspace_writable: true,
+        gpu: false,
+        writable_paths: vec![candidate.parent().unwrap().to_string_lossy().into_owned()],
+        readable_paths: Vec::new(),
+        readable_mounts: Vec::new(),
+        writable_mounts: Vec::new(),
+    };
+    let workspace = Workspace::new(temp.path())
+        .unwrap()
+        .with_external_roots(&policy)
+        .unwrap();
+    let error = workspace
+        .remove_file(candidate.to_str().unwrap())
+        .unwrap_err();
+    assert!(
+        error.contains("models.toml is the model panel's file"),
+        "{error}"
+    );
+}
