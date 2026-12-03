@@ -2092,3 +2092,57 @@ fn dangling_symlink_models_toml_identity_is_refused() {
     assert!(!target.exists(), "nothing was created through the link");
     assert!(link.is_symlink());
 }
+
+/// P1-2: a symlink CYCLE has no identity — the resolver returns `Err`, and a
+/// write is refused instead of being authorized against a half-resolved name.
+#[cfg(unix)]
+#[test]
+fn symlink_cycle_has_no_identity_and_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join(".e-agent")).unwrap();
+    fs::write(temp.path().join(".e-agent/config.toml"), "[sandbox]\n").unwrap();
+    let a = temp.path().join(".e-agent/loop-a");
+    let b = temp.path().join(".e-agent/loop-b");
+    std::os::unix::fs::symlink("loop-b", &a).unwrap();
+    std::os::unix::fs::symlink("loop-a", &b).unwrap();
+    let error = crate::workspace::canonical_deepest_checked(&a).unwrap_err();
+    assert!(error.contains("cycle"), "{error}");
+    let workspace = Workspace::new(temp.path()).unwrap();
+    // Writing through the cycle cannot be authorized either.
+    let error = workspace.write(".e-agent/loop-a", "no").unwrap_err();
+    assert!(error.contains("models.toml"), "{error}");
+    // The protected path itself is untouched.
+    let error = workspace.write(".e-agent/models.toml", "no").unwrap_err();
+    assert!(
+        error.contains("models.toml is the model panel's file"),
+        "{error}"
+    );
+}
+
+/// P1-2: a protected `models.toml` whose link target lives under a DANGLING
+/// PARENT must be identified by that real location, so writing the target path
+/// is refused too (the parent link is expanded, not dropped).
+#[cfg(unix)]
+#[test]
+fn dangling_parent_link_of_the_protected_file_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join(".e-agent")).unwrap();
+    fs::write(temp.path().join(".e-agent/config.toml"), "[sandbox]\n").unwrap();
+    // models.toml -> missing-dir/real.toml (its parent does not exist)
+    std::os::unix::fs::symlink(
+        "missing-dir/real.toml",
+        temp.path().join(".e-agent/models.toml"),
+    )
+    .unwrap();
+    let target = temp.path().join(".e-agent/missing-dir/real.toml");
+    let workspace = Workspace::new(temp.path()).unwrap();
+    // Both the link name and the real (not yet existing) target are refused.
+    for path in [".e-agent/models.toml", ".e-agent/missing-dir/real.toml"] {
+        let error = workspace.write(path, "no").unwrap_err();
+        assert!(
+            error.contains("models.toml is the model panel's file"),
+            "{path}: {error}"
+        );
+    }
+    assert!(!target.exists(), "nothing was created through the link");
+}

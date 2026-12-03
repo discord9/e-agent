@@ -2272,7 +2272,7 @@ fn reload_config_at(
         Err(reason) => return ReloadResult::Rejected(reason),
     };
     publish_config_read(
-        reloadable, root, sandbox, profile, base_url, model, announce, read, generation,
+        reloadable, root, sandbox, ref_abbr, profile, base_url, model, announce, read, generation,
     )
 }
 
@@ -2284,6 +2284,7 @@ fn publish_config_read(
     reloadable: &RwLock<ReloadableState>,
     root: &Path,
     sandbox: &SandboxPolicy,
+    ref_abbr: &crate::config::RefAbbrPolicy,
     profile: Option<&str>,
     base_url: &Option<String>,
     model: &Option<String>,
@@ -4240,6 +4241,7 @@ api_key_env = "PATH"
             &factory.reloadable,
             factory.root(),
             &factory.sandbox,
+            &factory.ref_abbr(),
             None,
             &None,
             &None,

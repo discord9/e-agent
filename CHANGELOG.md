@@ -56,7 +56,11 @@ does not yet follow semantic versioning strictly.
   `protect_git`: every writable view of the global config directory (workspace,
   explicit writable root, writable alias destination, shared `/tmp`) gets a
   read-only over that directory, so a shell cannot create, rewrite or delete
-  the file that decides its own model routing — with a fail-closed plan when the
+  the file that decides its own model routing. The view list is read from the
+  binds the plan ACTUALLY installs (recorded while the argv is built, later
+  mounts winning), so a writable alias the fd-pinned policy projection
+  re-installs is covered while a deeper read-only mount that already covers the
+  directory suppresses the projection entirely — with a fail-closed plan when the
   workspace itself is that directory. The view list is the FINAL one (the
   fd-pinned policy projection restores writable aliases the generic mount loop
   filtered out, and an ancestor-guard tmpfs makes a shadowed destination count

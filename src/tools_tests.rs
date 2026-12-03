@@ -10538,3 +10538,57 @@ fn sandbox_refuses_a_writable_alias_source_of_the_project_models_toml() {
     assert!(error.contains("models file"), "{error}");
     assert!(error.contains("models.toml"), "{error}");
 }
+
+/// P1-1: a WRITABLE parent view plus a DEEPER READ-ONLY mount covering the
+/// global config dir — the read-only mount is installed later, so it wins at
+/// that path and the directory is already safe. Nothing may be projected (the
+/// old "writable parent ⇒ projected" rule would mount the host directory back
+/// over the read-only one), and nothing may be created.
+///
+/// Drives the projection with an EXPLICIT models path, so the assertion cannot
+/// be perturbed by another test's env-mutating sandbox plan.
+#[cfg(unix)]
+#[test]
+fn sandbox_does_not_reproject_a_globally_read_only_covered_config_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let xdg = root.join("xdg");
+    let global_dir = xdg.join("e-agent");
+    let models = global_dir.join("models.toml");
+    std::fs::create_dir_all(&xdg).unwrap();
+    assert!(!global_dir.exists(), "the fixture starts absent");
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let canonical_root = crate::canonicalize_path(&root).unwrap();
+    let canonical_xdg = crate::canonicalize_path(&xdg).unwrap();
+    // The install list a plan would have: the writable parent view first, the
+    // deeper READ-ONLY view of the config dir's parent second (later wins).
+    let installed = vec![
+        super::bash::InstalledBind::host_for_test("/tmp", "/tmp", true),
+        super::bash::InstalledBind::host_for_test(
+            canonical_root.to_path_buf(),
+            canonical_root.clone(),
+            true,
+        ),
+        super::bash::InstalledBind::host_for_test(
+            canonical_xdg.to_path_buf(),
+            canonical_xdg.clone(),
+            false,
+        ),
+    ];
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    super::bash::project_global_config_dir_at_for_test(&workspace, &models, &installed, &mut args)
+        .expect("projection must not fail");
+    let global = crate::canonicalize_path(&global_dir)
+        .unwrap_or(global_dir.clone())
+        .into_os_string();
+    assert!(
+        !args.contains(&global),
+        "the config dir is already covered read-only; nothing may be projected: {args:?}"
+    );
+    assert!(args.is_empty(), "no mount at all: {args:?}");
+    assert!(
+        !global_dir.exists(),
+        "the host config directory must not be created"
+    );
+    let _ = models;
+}
