@@ -1054,28 +1054,28 @@ pub(crate) fn canonical_repo_root(raw: &str) -> Result<String, String> {
     // always a scheme, and the authority is everything before the first `/`,
     // `?` or `#` (any `user@` is refused later, by `parse_ref_url`).
     //
-    // A raw authority that is EMPTY or malformed is refused here too: the
-    // reader and `url::Url` must agree about where the authority ends.
-    // `https:///github.com:8443/o/r` splits at the third `/` into an empty
-    // authority — this check would see no port — while `Url::parse` skips the
-    // extra slash and reads port 8443. Both gates below therefore stay.
+    // The raw authority must BE github.com, spelled exactly: `url::Url`
+    // normalizes away what this check is for — it drops a `:443`, skips extra
+    // slashes (`https:///github.com:8443/…`) and treats backslashes as
+    // slashes (`https://\/github.com:443/…`) — so a port check written
+    // against the raw text can be bypassed by a spelling the parser accepts.
+    // The raw authority is split on `/`, `\`, `?` and `#` and must equal the
+    // host (case-insensitively); everything else — a port, a user, any other
+    // spelling — is not a repository root. The parsed check below stays as
+    // the second gate.
     let raw_authority = normalized
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or_default()
-        .split(['/', '?', '#'])
+        .split(['/', '\\', '?', '#'])
         .next()
         .unwrap_or_default();
-    if raw_authority.is_empty() {
+    if !raw_authority.eq_ignore_ascii_case("github.com")
+        && !raw_authority.eq_ignore_ascii_case("www.github.com")
+    {
         return Err(
-            "must be a repository root with one authority and no empty segments, e.g. https://github.com/owner/repo"
+            "must be a GitHub repository root with no port, user or odd spelling, e.g. https://github.com/owner/repo"
                 .into(),
-        );
-    }
-    let host = raw_authority.rsplit('@').next().unwrap_or(raw_authority);
-    if host.is_empty() || host.contains(':') {
-        return Err(
-            "must be a repository root: no port, e.g. https://github.com/owner/repo".into(),
         );
     }
     let parsed = parse_ref_url(&normalized)?;
@@ -6114,6 +6114,21 @@ mod tests {
                 "https:////github.com:8443/acme/widget",
                 "an empty authority hiding a port",
             ),
+            // `Url` treats a backslash as a slash for https, so the raw
+            // authority is `\\` — non-empty, no colon — and the parser
+            // reads github.com:443 and drops the default port.
+            (
+                "https://\\/github.com:443/acme/widget",
+                "a backslash authority hiding a default port",
+            ),
+            (
+                "https://user@github.com/acme/widget",
+                "a user in the authority",
+            ),
+            (
+                "https://github.com:443/acme/widget",
+                "an explicit default port",
+            ),
             ("https://github.com/acme/widget/pull/27", "a PR URL"),
             ("https://github.com/acme", "no repository"),
             ("https://gitlab.com/acme/widget", "another host"),
@@ -6126,17 +6141,20 @@ mod tests {
                 "{why} must be refused: {raw}"
             );
         }
-        // These three are refused by the RAW-authority gate, not by a lucky
-        // parse error: `url::Url` normalizes the extra slashes away, so the
-        // gate has to see them first.
+        // These are refused by the RAW-authority gate, not by a lucky parse
+        // error: `url::Url` normalizes extra slashes and backslashes away and
+        // drops a default port, so the gate has to see the raw text first.
         for raw in [
             "https:///github.com:443/acme/widget",
             "https:///github.com:8443/acme/widget",
             "https:////github.com:8443/acme/widget",
+            "https://\\/github.com:443/acme/widget",
+            "https://user@github.com/acme/widget",
+            "https://github.com:443/acme/widget",
         ] {
             let error = canonical_repo_root(raw).unwrap_err();
             assert!(
-                error.contains("no empty segments"),
+                error.contains("repository root with no port"),
                 "{raw} must be refused by the authority gate: {error}"
             );
         }
