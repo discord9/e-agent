@@ -1880,3 +1880,59 @@ fn check_writable_refuses_read_only_workspace_and_policy_file_without_writing() 
     }
     assert!(!ro_temp.path().join("new.png").exists());
 }
+
+/// Test 10 (file tools): both models.toml files are agent-managed. The
+/// project one is refused whether it already exists or not (the first write
+/// must not create it); the global one is refused by path too.
+#[test]
+fn models_toml_is_readable_but_not_writable() {
+    // Existing project file: readable, never writable.
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join(".e-agent")).unwrap();
+    let models = temp.path().join(".e-agent/models.toml");
+    fs::write(&models, "[models.\"p1/m1\"]\nmodel = \"m1\"\n").unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    assert_eq!(
+        workspace.read_to_string(".e-agent/models.toml").unwrap(),
+        "[models.\"p1/m1\"]\nmodel = \"m1\"\n"
+    );
+    for operation in [
+        workspace.write(".e-agent/models.toml", "no"),
+        workspace.write_new(".e-agent/models.toml", b"no"),
+    ] {
+        let error = operation.unwrap_err();
+        assert!(
+            error.contains("models.toml is the model panel's file"),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&models).unwrap(),
+        "[models.\"p1/m1\"]\nmodel = \"m1\"\n"
+    );
+
+    // Not-yet-created project file: the very first write is refused too, and
+    // no file appears.
+    let fresh = tempfile::tempdir().unwrap();
+    fs::create_dir_all(fresh.path().join(".e-agent")).unwrap();
+    let workspace = Workspace::new(fresh.path()).unwrap();
+    let error = workspace
+        .write(".e-agent/models.toml", "[models]\n")
+        .unwrap_err();
+    assert!(
+        error.contains("models.toml is the model panel's file"),
+        "{error}"
+    );
+    assert!(!fresh.path().join(".e-agent/models.toml").exists());
+
+    // The global models.toml is protected by path as well (a writable
+    // external root that happens to contain it cannot be used to edit it).
+    let global = crate::config::global_models_path().expect("a global candidate");
+    let error = workspace
+        .write(global.to_str().unwrap(), "[models]\n")
+        .unwrap_err();
+    assert!(
+        error.contains("models.toml is the model panel's file"),
+        "{error}"
+    );
+}

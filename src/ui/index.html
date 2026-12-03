@@ -53,6 +53,60 @@
     <p class="quota-cards-note">账户级，不受用量筛选影响</p>
     <div id="quotaCardsRow" class="quota-cards-row"></div>
   </div>
+  <!-- 模型面板：与 #quotaPopover 同一套开合/定位模式。上半是 models.toml
+       的 [defaults]（scope 切换 + 四个可缺省字段），下半按 provider 分组：
+       每个 provider 的 /models id 一个勾选（勾选 = PUT /api/models，只带
+       model），已定义 profile 显示来源标签与删除按钮。config.toml 里的两个
+       legacy 来源只读。 -->
+  <div id="modelsPopover" class="quota-popover models-popover" hidden role="dialog" aria-labelledby="modelsPopoverTitle">
+    <div class="quota-popover-head">
+      <h2 id="modelsPopoverTitle">模型</h2>
+      <span id="modelsUpdatedAt" class="quota-updated" aria-live="polite"></span>
+      <button id="modelsRefreshBtn" type="button" class="quota-refresh" title="重新读取 models.toml 与 provider 模型列表">刷新</button>
+      <button id="modelsPopoverClose" type="button" class="quota-popover-close" title="关闭（Esc）" aria-label="关闭">×</button>
+    </div>
+    <p id="modelsStatus" class="quota-cards-note" role="status" aria-live="polite"></p>
+    <section class="models-defaults" aria-labelledby="modelsDefaultsTitle">
+      <div class="models-section-head">
+        <h3 id="modelsDefaultsTitle">缺省值 [defaults]</h3>
+        <label class="models-scope"><span>写入范围</span>
+          <select id="modelsScope">
+            <option value="project" selected>项目 .e-agent/models.toml</option>
+            <option value="global">全局 models.toml</option>
+          </select>
+        </label>
+      </div>
+      <p class="quota-cards-note">只给本文件定义、且未显式设置的 profile 补缺省；model / base_url / 凭据 / deepseek_compat 不能做缺省。</p>
+      <form id="modelsDefaultsForm" class="models-defaults-form">
+        <label><span>vision</span>
+          <select id="modelsDefaultVision"><option value="">未设置</option><option value="true">true</option><option value="false">false</option></select>
+        </label>
+        <label><span>thinking</span>
+          <select id="modelsDefaultThinking"><option value="">未设置</option><option value="true">true</option><option value="false">false</option></select>
+        </label>
+        <label><span>reasoning_effort</span>
+          <input id="modelsDefaultEffort" type="text" placeholder="未设置（如 max）" autocomplete="off" spellcheck="false">
+        </label>
+        <label><span>context_window</span>
+          <input id="modelsDefaultWindow" type="number" min="1" step="1" placeholder="未设置" autocomplete="off">
+        </label>
+        <button id="modelsDefaultsSave" type="submit" class="primary">保存缺省</button>
+      </form>
+    </section>
+    <section class="models-definitions" aria-labelledby="modelsDefinitionsTitle">
+      <div class="models-section-head">
+        <h3 id="modelsDefinitionsTitle">已定义 profile</h3>
+        <span id="modelsDefinitionCount" class="quota-cards-note"></span>
+      </div>
+      <ul id="modelsDefinitionList" class="models-definition-list"></ul>
+    </section>
+    <section class="models-providers" aria-labelledby="modelsProvidersTitle">
+      <div class="models-section-head">
+        <h3 id="modelsProvidersTitle">provider 模型列表</h3>
+      </div>
+      <div id="modelsProviderList" class="models-provider-list"></div>
+    </section>
+  </div>
   <nav class="primary-nav" aria-label="主要视图">
     <button id="usageDashboardBtn" type="button" class="nav-btn" aria-controls="usageDashboard" aria-pressed="false" title="打开用量仪表盘">
       <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 20 20" fill="currentColor">
@@ -61,6 +115,11 @@
         <rect x="9" y="8.5" width="2.5" height="7.5" rx=".5"/>
         <rect x="13" y="4" width="2.5" height="12" rx=".5"/>
       </svg><span class="nav-label">用量</span>
+    </button>
+    <button id="modelsPopoverBtn" type="button" class="nav-btn" aria-controls="modelsPopover" aria-expanded="false" title="编辑模型定义（models.toml）">
+      <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 20 20" fill="currentColor">
+        <path d="M10 2.5 12.1 7l4.9.5-3.6 3.4 1 4.9-4.4-2.5-4.4 2.5 1-4.9L2.5 7.5 7.4 7 10 2.5Z"/>
+      </svg><span class="nav-label">模型</span>
     </button>
     <button id="quotaPopoverBtn" type="button" class="nav-btn" aria-controls="quotaPopover" aria-expanded="false" title="查看账号额度">
       <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 20 20" fill="currentColor">
@@ -234,5 +293,6 @@
 
 <script>/*__JS_APP__*/</script>
 <script>/*__USAGE_DASHBOARD_JS__*/</script>
+<script>/*__MODELS_JS__*/</script>
 </body>
 </html>

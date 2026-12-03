@@ -726,6 +726,18 @@ impl Workspace {
         if is_policy {
             return Err(".e-agent/config.toml controls sandbox and file capabilities; it must be modified by the user outside the agent".into());
         }
+        // The two models.toml files are owned by the user / the web model
+        // panel, exactly like the config policy file. A path that does not
+        // exist yet is compared lexically (the first `write` must be refused
+        // too, not only a later overwrite).
+        if crate::config::models_file_paths(&self.root)
+            .iter()
+            .any(|models| same_file(&target, models))
+        {
+            return Err(
+                "models.toml is the model panel's file; edit it from the user side (the web UI or an editor) instead of the agent's file tools".into(),
+            );
+        }
         Ok(())
     }
 
@@ -1229,3 +1241,14 @@ fn secure_dir_write(
 
 #[cfg(test)]
 mod tests;
+
+/// Whether two paths name the same file: lexical equality always counts (so a
+/// not-yet-created path is protected), and so does a canonical match when both
+/// exist (a symlink into the file).
+fn same_file(left: &Path, right: &Path) -> bool {
+    left == right
+        || crate::canonicalize_path(left)
+            .ok()
+            .zip(crate::canonicalize_path(right).ok())
+            .is_some_and(|(left, right)| left == right)
+}

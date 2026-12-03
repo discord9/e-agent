@@ -3022,3 +3022,31 @@
     .quota-card { padding: 13px; }
     .quota-amount { font-size: 24px; }
   }
+
+  /* ---------- 模型面板（models.toml） ----------
+   复用 .quota-popover 的定位/配色变量；只加本面板特有的布局：分段标题、
+   [defaults] 表单网格、已定义 profile 列表、按 provider 分组的勾选行。 */
+  .models-popover { max-height: min(78vh, 640px); }
+  .models-popover h3 { margin: 0; color: var(--base02); font-size: 12px; letter-spacing: .04em; text-transform: uppercase; }
+  .models-section-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 14px 0 6px; }
+  .models-scope { display: flex; align-items: center; gap: 6px; color: var(--base01); font-size: 11px; }
+  .models-defaults-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+  .models-defaults-form label { display: flex; flex-direction: column; gap: 3px; color: var(--base01); font-size: 11px; }
+  .models-defaults-form label > :is(input, select) { font-size: 12px; }
+  .models-defaults-form button { grid-column: 1 / -1; justify-self: start; }
+  .models-definition-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+  .models-definition-row { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border: 1px solid var(--base1); border-radius: 5px; background: color-mix(in srgb, var(--base3) 92%, white); overflow-wrap: anywhere; }
+  .models-definition-row .models-profile { flex: 1 1 auto; min-width: 0; font-family: var(--font-mono, monospace); font-size: 12px; }
+  .models-source-tag { flex: 0 0 auto; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--base1); background: var(--base2); color: var(--base02); font-size: 10px; white-space: nowrap; }
+  .models-source-tag.legacy { border-color: var(--yellow); color: var(--status-yellow); }
+  .models-definition-row .models-delete { flex: 0 0 auto; font-size: 11px; padding: 2px 8px; }
+  .models-field-summary { color: var(--base01); font-size: 11px; }
+  .models-provider { margin-top: 10px; }
+  .models-provider-head { display: flex; align-items: center; gap: 8px; color: var(--base01); font-size: 11px; }
+  .models-provider-head strong { color: var(--base02); font-size: 12px; }
+  .models-provider-models { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 4px 0 0; padding: 0; list-style: none; }
+  .models-provider-models label { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; font-family: var(--font-mono, monospace); }
+  .models-provider-error { color: var(--status-red); font-size: 11px; }
+  @media (max-width: 600px) {
+    .models-defaults-form { grid-template-columns: 1fr; }
+  }

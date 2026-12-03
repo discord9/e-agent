@@ -25,6 +25,32 @@ does not yet follow semantic versioning strictly.
 
 ### Added
 
+- **Model profiles move to `models.toml`, with four sources and a web panel** —
+  profiles can live in `~/.config/e-agent/models.toml` and
+  `<workspace>/.e-agent/models.toml` (`[defaults]` plus
+  `[models."<provider>/<model>"]`), layered low → high as global
+  `config.toml [models]` < global `models.toml` < project
+  `config.toml [models]` < project `models.toml`. Every layer overrides by
+  profile NAME as a whole entry (no field borrowing), and a file's
+  `[defaults]` fills only the profiles that file defines (`model`, `base_url`,
+  `api_key_file`, `api_key_env`, `deepseek_compat` are refused by name). The
+  two legacy `config.toml [models]` tables keep working and log a one-time
+  startup hint. New API: `GET /api/models/definitions` (winning source per
+  profile + both `[defaults]`), `PUT /api/models` (upsert only the submitted
+  fields), `DELETE /api/models/{profile}?scope=` (this scope's file only; 404
+  when absent, 409 for a `default`/`[roles]`-routed profile, returns
+  `effective_source_after`), `PUT /api/model-defaults?scope=`, and
+  `GET /api/providers/{name}/models` (strict credentials, no anonymous
+  fallback, 15 s / 2 MiB, non-200 passed through). Writes validate the
+  candidate config first (409, nothing written) and reload synchronously
+  (rollback on rejection); a stale global file is a 409 (read-compare-write, so
+  two workspace servers cannot clobber each other). The web "模型" panel edits
+  defaults, lists each provider's `/models` ids as checkboxes, labels every
+  definition with its source, and keeps the legacy sources read-only
+  ("migrate it by hand"). Both files are write-protected for the file tools
+  (even before they exist) and read-only inside a sandboxed `bash`; without
+  `[sandbox] enabled = true` there is no such promise.
+
 - **GitHub stacked pull requests are linkable, with one chip per layer** —
 
 - **A delegated subagent that runs past 30 minutes reminds its parent once** —
