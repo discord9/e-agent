@@ -401,10 +401,14 @@ impl CommittedEdit {
     }
 }
 
-/// The advisory inter-process lock guard for one models file. The lock lives
-/// in `<models.toml>.lock` beside the file and is never deleted (an unlink
-/// would race with a second server that already opened it); the file itself is
-/// empty and harmless.
+/// The advisory inter-process lock guard for one models file. On a platform
+/// without `flock` the type still exists (so the call sites keep one shape) but
+/// [`FileLock::acquire`] refuses before touching the disk.
+///
+/// The lock lives in `<models.toml>.lock` beside the file and is never deleted
+/// (an unlink would race with a second server that already opened it); the file
+/// itself is empty and harmless.
+#[cfg_attr(not(unix), allow(dead_code))]
 struct FileLock {
     /// Dropping the handle releases the `flock`.
     _file: std::fs::File,
@@ -412,26 +416,27 @@ struct FileLock {
 
 impl FileLock {
     fn acquire(path: &Path) -> anyhow::Result<Self> {
-        let mut lock_path = path.to_path_buf();
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| MODELS_FILE_NAME.to_owned());
-        lock_path.set_file_name(format!("{name}.lock"));
-        if let Some(parent) = lock_path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("cannot create {}", parent.display()))?;
-        }
         // The serialization is only as good as the advisory lock: without it
         // two workspace servers could both pass the compare, so writing is
-        // REFUSED instead of pretending to be safe.
+        // REFUSED instead of pretending to be safe — before anything (not even
+        // the lock file's directory) touches the disk.
         #[cfg(not(unix))]
         {
-            let _ = &lock_path;
+            let _ = path;
             bail!("editing models.toml requires an advisory lock; not available on this platform");
         }
         #[cfg(unix)]
         {
+            let mut lock_path = path.to_path_buf();
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| MODELS_FILE_NAME.to_owned());
+            lock_path.set_file_name(format!("{name}.lock"));
+            if let Some(parent) = lock_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("cannot create {}", parent.display()))?;
+            }
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)

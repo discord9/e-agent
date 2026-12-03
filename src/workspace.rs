@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -1287,104 +1288,87 @@ fn secure_dir_write(
 #[cfg(test)]
 mod tests;
 
-/// Canonicalize `path`, falling back to "canonicalize the deepest existing
-/// ancestor and re-join the rest" for a path that does not exist yet. Both
-/// sides of a comparison then agree on symlinked ancestors without creating
-/// anything — which is what catches a not-yet-created protected file reached
-/// through a symlinked capability source.
+/// Resolve `path` to its identity for the write guards: EVERY symlink
+/// component is followed — one used as a parent component included, and one
+/// whose target does not exist yet too — and the components that do not exist
+/// are kept lexically. Nothing is created.
 ///
-/// A DANGLING symlink is followed explicitly (`read_link` + re-resolve): its
-/// identity is the missing target, not the link's own name, so pointing
-/// `models.toml` at a not-yet-created file cannot hide a write behind the link
-/// name. An identity that cannot be established at all (a symlink loop, an
-/// unreadable link) is an ERROR, and callers refuse the operation.
-///
-/// A path that is already canonical enough for the caller (e.g. one that does
-/// not exist at all) has nothing to resolve and is returned as-is.
-pub(crate) fn canonical_deepest(path: &Path) -> PathBuf {
-    match canonical_deepest_checked(path) {
-        Ok(path) => path,
-        // Callers that only format a path (the sandbox plan) keep the
-        // un-resolved name; the authorization checks below use the fallible
-        // form and refuse.
-        Err(_) => path.to_path_buf(),
-    }
-}
-
-/// [`canonical_deepest`] with the "cannot establish identity" case reported:
-/// `Err` for a symlink loop or an unreadable link target.
+/// Two properties matter here:
+/// - a DANGLING link is identified by its TARGET, not by the link's name, so
+///   pointing `models.toml` at a not-yet-created file cannot hide a write
+///   behind the link name (and a dangling link used as a *parent* component
+///   resolves to its target directory, so a protected name below it compares
+///   equal to the real location);
+/// - an identity that cannot be established — a symlink cycle, an exhausted
+///   hop budget, an unreadable link — is an `Err`, and every caller REFUSES
+///   the operation instead of authorizing a write whose target it cannot name.
 pub(crate) fn canonical_deepest_checked(path: &Path) -> Result<PathBuf, String> {
-    // Resolve dangling links first: `canonicalize` fails on them, and the
-    // link's own name is not its identity.
-    let mut current = path.to_path_buf();
-    for _ in 0..32 {
-        match std::fs::symlink_metadata(&current) {
+    let mut resolved = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("cannot resolve {}: {error}", path.display()))?
+    };
+    let mut pending: VecDeque<std::ffi::OsString> = VecDeque::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => pending.push_back(name.to_os_string()),
+            Component::ParentDir => pending.push_back("..".into()),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    // One budget for the WHOLE path: a cycle exhausts it instead of silently
+    // returning a half-resolved name.
+    let mut budget = 40usize;
+    while let Some(name) = pending.pop_front() {
+        if name == ".." {
+            resolved.pop();
+            continue;
+        }
+        let candidate = resolved.join(&name);
+        match std::fs::symlink_metadata(&candidate) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
-                let target = std::fs::read_link(&current).map_err(|error| {
-                    format!("cannot read symlink {}: {error}", current.display())
-                })?;
-                let target = if target.is_absolute() {
-                    target
-                } else {
-                    current
-                        .parent()
-                        .map(|parent| parent.join(&target))
-                        .unwrap_or(target)
-                };
-                current = target;
-                // Keep following through the deepest EXISTING ancestor below.
-                if std::fs::symlink_metadata(&current).is_ok() {
-                    continue;
+                if budget == 0 {
+                    return Err(format!(
+                        "symlink cycle while resolving {} (stopped at {})",
+                        path.display(),
+                        candidate.display()
+                    ));
                 }
-                break;
+                budget -= 1;
+                let target = std::fs::read_link(&candidate).map_err(|error| {
+                    format!("cannot read symlink {}: {error}", candidate.display())
+                })?;
+                let mut next: VecDeque<std::ffi::OsString> = VecDeque::new();
+                for component in target.components() {
+                    match component {
+                        Component::Normal(name) => next.push_back(name.to_os_string()),
+                        Component::ParentDir => next.push_back("..".into()),
+                        Component::RootDir => resolved = PathBuf::from("/"),
+                        Component::CurDir | Component::Prefix(_) => {}
+                    }
+                }
+                next.extend(pending.drain(..));
+                pending = next;
             }
-            Ok(_) => break,
-            // Absent, or a FILE on the way (ENOTDIR): nothing to follow. The
-            // deepest-existing-ancestor walk below still produces a usable
-            // comparison path.
+            // Existing, non-link: keep the (already resolved) name.
+            Ok(_) => resolved.push(&name),
+            // Nothing to follow: keep the name lexically; a later component
+            // may still resolve if this one appears as a link after all.
             Err(error)
                 if matches!(
                     error.kind(),
                     std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
                 ) =>
             {
-                break;
+                resolved.push(&name);
             }
             Err(error) => {
-                return Err(format!("cannot inspect {}: {error}", current.display()));
+                return Err(format!("cannot inspect {}: {error}", candidate.display()));
             }
         }
     }
-    if let Ok(canonical) = crate::canonicalize_path(&current) {
-        return Ok(canonical);
-    }
-    let mut existing = current.as_path();
-    let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
-    while let Some(parent) = existing.parent() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        suffix.push(name);
-        match crate::canonicalize_path(parent) {
-            Ok(canonical) => {
-                let mut result = canonical;
-                for part in suffix.iter().rev() {
-                    result.push(part);
-                }
-                return Ok(result);
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) => {}
-            // A loop or an unreadable component: the identity is unknown, and
-            // the caller must refuse rather than authorize the write.
-            Err(error) => return Err(format!("cannot resolve {}: {error}", parent.display())),
-        }
-        existing = parent;
-    }
-    Ok(current)
+    Ok(resolved)
 }
 
 fn models_write_message() -> String {

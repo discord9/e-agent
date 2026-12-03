@@ -2375,10 +2375,15 @@ async fn commit_models_edit(
                 "the new models.toml was rejected by the reload and rolled back on disk: {failure}"
             ),
         ),
+        // The rollback itself failed: say only what is known — the previous
+        // version was NOT restored, here is why, and what the follow-up
+        // runtime reload did. (One of the reasons a rollback refuses is that
+        // the file changed again, so claiming what is on disk now would be a
+        // guess.)
         (Err(rollback_error), _) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!(
-                "the reload rejected the new models.toml ({failure}); rollback refused: {rollback_error:#} — {path} still holds the rejected bytes; runtime reload afterwards: {restore_text}"
+                "the reload rejected the new models.toml ({failure}); the previous version of {path} was NOT restored: {rollback_error:#}; runtime reload afterwards: {restore_text}"
             ),
         ),
     })

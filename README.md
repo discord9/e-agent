@@ -155,7 +155,11 @@ cannot be created). The GLOBAL models file is protected independently of
 config directory is writable inside the sandbox — through the workspace, an
 explicit writable root, a writable alias destination or the shared `/tmp` bind —
 that directory is mounted read-only over itself (and created empty first, so
-`models.toml` stays absent and uncreatable). A configuration whose workspace
+`models.toml` stays absent and uncreatable). The decision is taken from the
+binds the sandbox plan actually installs (a later mount wins), so a writable
+alias that the policy projection restores is covered, while a deeper read-only
+mount that already covers the directory leaves it alone — nothing is created or
+re-mounted when no writable view can reach it. A configuration whose workspace
 *is* the global config directory fails the plan closed rather than silently
 revoking the workspace's write authority. Without `[sandbox] enabled = true` the
 shell is **not** confined and can write those files: there is no promise there.
