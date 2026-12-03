@@ -519,6 +519,27 @@ struct RolePlan {
     protect_git: bool,
 }
 
+/// The ONE place a CHILD runner (delegate, btw fork, `fork: true`) is bound to
+/// its session context:
+///
+/// - Git resolution reads the child's own workspace — a child working in repo
+///   B must never record repo A's pull request because the parent's
+///   persistence root happens to be repo A;
+/// - `[ref_abbr]` is the PARENT's live cell, so every child accepts the same
+///   names and follows the same reloads (the runner snapshots it per
+///   `link_ref` call).
+///
+/// Both halves are one function so the three child paths can never drift.
+pub(crate) fn bind_child_runner(
+    runner: crate::runner::SessionRunner,
+    workspace_root: std::path::PathBuf,
+    ref_abbr: crate::config::RefAbbrPolicy,
+) -> crate::runner::SessionRunner {
+    runner
+        .with_link_workspace(workspace_root)
+        .with_ref_abbr(ref_abbr)
+}
+
 /// A delegated task plus the role template (if any) that shapes the
 /// subagent's system prompt.
 struct DelegatedTask {
@@ -1036,9 +1057,7 @@ impl Delegate {
         // but its Git resolution must read its own workspace: a child working
         // in repo B must never record repo A's pull request because the
         // parent's persistence root happens to be repo A.
-        let runner = runner
-            .with_link_workspace(link_workspace)
-            .with_ref_abbr(task.ref_abbr.clone());
+        let runner = bind_child_runner(runner, link_workspace, task.ref_abbr.clone());
         let runner = runner.with_background_tasks(background.clone());
         let runner_task = runner.start(Some(task.task));
         Ok((handle, runner_task))
@@ -1237,9 +1256,16 @@ impl Delegate {
         )
         .await
         .map_err(|e| format!("fork failed: {e:#}"))?;
-        // Same rule as a plain delegate: rows under the persistence root,
-        // Git resolution in the child's own workspace.
-        let runner = runner.with_link_workspace(workspace.root().to_path_buf());
+        // Same rule as a plain delegate (one place, `bind_child_runner`):
+        // rows under the persistence root, Git resolution in the child's own
+        // workspace, and the PARENT's live `[ref_abbr]` cell — so this fork's
+        // `link_ref` accepts the same names, and a reload reaches a running
+        // fork on its next call.
+        let runner = bind_child_runner(
+            runner,
+            workspace.root().to_path_buf(),
+            self.ref_abbr.clone(),
+        );
         // The fork child's own background bash tasks are projected onto its
         // session by its runner (main's single writer), exactly like
         // `start_runner`/btw: the registry lives in the shared parent

@@ -1470,11 +1470,24 @@ async function main(){
         const abbrUrl="https://github.com/GreptimeTeam/greptimedb-enterprise/pull/123";
         const abbrStackUrl="https://github.com/GreptimeTeam/greptimedb-enterprise/stack/66";
         const savedRefs=state.sessionRefs.refs, savedStatuses=state.sessionRefs.statuses;
+        // #72 之后层是**真 PR 链接**（前端把每一层关联进 `refs`），所以这里
+        // 直接给两条真 PR ref：它们的 `short` 由后端 `ref_short` 给出
+        // （跨仓库 + 配了简称 → `EE#63`），`label` 是完整身份。
+        const eeLayerUrl=(n)=>"https://github.com/GreptimeTeam/greptimedb-enterprise/pull/"+n;
         state.sessionRefs.refs=[
           {kind:"pr", url:abbrUrl, label:"GreptimeTeam/greptimedb-enterprise#123", short:"EE#123"},
           {kind:"stack", url:abbrStackUrl, label:"GreptimeTeam/greptimedb-enterprise⧉66", short:"EE⧉66"},
+          {kind:"pr", url:eeLayerUrl(63), label:"GreptimeTeam/greptimedb-enterprise#63", short:"EE#63"},
+          {kind:"pr", url:eeLayerUrl(64), label:"GreptimeTeam/greptimedb-enterprise#64", short:"EE#64"},
         ];
-        state.sessionRefs.statuses={};
+        // stack 文档的 `layers` 决定「哪几层的 PR 属于它」（顺序底 → 顶）；
+        // 层 chip 自己那颗点读的是它自己那条 `/refs/status`。
+        state.sessionRefs.statuses={
+          [abbrStackUrl]: {state:"open", state_line:"进行中",
+            layers:[{number:63,state:"open"},{number:64,state:"draft"}]},
+          [eeLayerUrl(63)]: {state:"open", state_line:"进行中"},
+          [eeLayerUrl(64)]: {state:"draft", state_line:"草稿"},
+        };
         renderChatRefs();
         const abbrChip=chipFor(abbrUrl);
         const abbrLink=abbrChip ? abbrChip.querySelector(".chat-ref-link") : null;
@@ -1492,6 +1505,43 @@ async function main(){
         focusedChk("[ref_abbr] a stack chip prints EE⧉ 66 (marker and name, one space)",
           !!abbrStackLink && String(abbrStackLink.textContent)==="EE⧉ 66",
           "text="+JSON.stringify(abbrStackLink && abbrStackLink.textContent));
+        const abbrGroup=abbrStackChip ? abbrStackChip.closest(".chat-ref-stack-group") : null;
+        const abbrLayerChips=abbrGroup ? [...abbrGroup.querySelectorAll(".chat-ref-chip.pr")] : [];
+        const abbrLayerTexts=abbrLayerChips.map((c)=>{
+          const a=c.querySelector(".chat-ref-link");
+          return a ? String(a.textContent) : "";
+        });
+        focusedChk("[ref_abbr] a cross-repo stack's layer chips carry the same name (EE#63 → EE#64)",
+          abbrLayerTexts.join("→")==="EE#63→EE#64",
+          "layers="+JSON.stringify(abbrLayerTexts));
+        const abbrLayerHrefs=abbrLayerChips.map((c)=>{
+          const a=c.querySelector(".chat-ref-link");
+          return a ? String(a.getAttribute("href")||"") : "";
+        });
+        focusedChk("[ref_abbr] that stack's layer chips are the REAL PR refs of its repository",
+          abbrLayerHrefs.join("|")
+            ==="https://github.com/GreptimeTeam/greptimedb-enterprise/pull/63"
+             +"|https://github.com/GreptimeTeam/greptimedb-enterprise/pull/64"
+          && abbrLayerChips.map((c)=>String(c.getAttribute("data-ref-url")||"")).join("|")
+            ===eeLayerUrl(63)+"|"+eeLayerUrl(64),
+          "hrefs="+JSON.stringify(abbrLayerHrefs)
+          +" urls="+JSON.stringify(abbrLayerChips.map((c)=>c.getAttribute("data-ref-url"))));
+        const abbrLayerArias=abbrLayerChips.map((c)=>{
+          const a=c.querySelector(".chat-ref-link");
+          return a ? String(a.getAttribute("aria-label")||"") : "";
+        });
+        const abbrLayerIdentities=abbrLayerChips.map((c)=>{
+          const row=c.querySelector(".chat-ref-popover-label");
+          return row ? String(row.textContent||"") : "";
+        });
+        focusedChk("[ref_abbr] a layer chip's identity row keeps the full owner/repo#N",
+          abbrLayerIdentities.join("|")
+            ==="GreptimeTeam/greptimedb-enterprise#63|GreptimeTeam/greptimedb-enterprise#64",
+          "identities="+JSON.stringify(abbrLayerIdentities));
+        focusedChk("[ref_abbr] a layer chip's aria-label keeps the full identity too",
+          abbrLayerArias.join("|")
+            ==="打开 GreptimeTeam/greptimedb-enterprise#63|打开 GreptimeTeam/greptimedb-enterprise#64",
+          "arias="+JSON.stringify(abbrLayerArias));
         state.sessionRefs.refs=savedRefs;
         state.sessionRefs.statuses=savedStatuses;
         renderChatRefs();

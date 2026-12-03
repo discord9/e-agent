@@ -606,14 +606,22 @@ URL, so renaming or dropping an abbreviation never rewrites a row:
   an `owner` guess: a lookup under a repository that merely happens to be called
   `zz` would link the wrong object. `owner/repo/stack/N` and full URLs keep
   their existing readings, and `repo` cannot be combined with a name.
+- **only `link_ref` reads a name.** `unlink_ref` deletes by the exact URL
+  `list_refs` returned and refuses an abbreviation outright ("abbreviations are
+  not accepted"): a name can be re-pointed (`EE` A → B) between the list and the
+  delete, so expanding it would delete an object the caller never named.
 - the chip prints `EE#123` (`EE⧉66` for a stack), while the popover, the
   `title`, `label`, `list_refs` and `unlink_ref` keep the full
   `owner/repo#123`. The session's OWN repository keeps its bare `#27` even when
   it is abbreviated (the same-repository rule wins); the sidebar row, which has
   no per-session `origin` to compare against, applies the name by repository
-  alone.
+  alone. A stack's LAYER chips carry the same prefix as the stack chip
+  (`EE#63 → EE#64`), because a layer is a PR of that same repository.
 - Both directions are hot-reloaded: a `[ref_abbr]` edit applies to the next
-  `link_ref` call and the next chip/sidebar render, without a restart.
+  `link_ref` call and the next chip/sidebar render, without a restart. The table
+  is one live cell per session factory, so every child session (delegated,
+  `fork: true`, `/btw`) is bound to the same one — even though the three link
+  tools themselves stay main-session only.
 
 The dot is an 8px **pie**, and it has **two independent axes**, both drawn at
 once. Each colour is one category; a wedge's size says "yes / no", never "how

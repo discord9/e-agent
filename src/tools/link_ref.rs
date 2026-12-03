@@ -28,7 +28,8 @@ pub(crate) struct ListRefs;
 /// number (`27` or `#27`) or a full URL — plus an optional `repo` for a
 /// number. There is no kind input: a number's kind is detected (GitHub
 /// decides), and a URL's kind is derived from its path. `unlink_ref` accepts
-/// only the URL form.
+/// only the URL form, and never a `[ref_abbr]` name (a name can be re-pointed,
+/// and a delete names what `list_refs` returned).
 fn ref_spec(name: &str, description: &str) -> ToolSpec {
     ToolSpec {
         name: name.into(),
@@ -38,7 +39,7 @@ fn ref_spec(name: &str, description: &str) -> ToolSpec {
             "properties": {
                 "ref": {
                     "type": "string",
-                    "description": "a pull request, issue, stacked pull request, or plain link: a number (27 or #27) resolved against this workspace's git origin, an owner/repo/stack/N stack path, a full http(s) URL, or — when [ref_abbr] configures that repository — a configured short name (EE#123, EE/issues/45, EE/stack/66)"
+                    "description": "a pull request, issue, stacked pull request, or plain link: a number (27 or #27) resolved against this workspace's git origin, an owner/repo/stack/N stack path, a full http(s) URL, or (link_ref only) — when [ref_abbr] configures that repository — a configured short name (EE#123, EE/issues/45, EE/stack/66); unlink_ref takes the exact URL list_refs returned"
                 },
                 "repo": {
                     "type": "string",
@@ -91,6 +92,8 @@ impl Tool for UnlinkRef {
              URL: pass the `url` `list_refs` returned, verbatim. The URL ALONE is the stored \
              identity, so it removes exactly that one link whatever it was added as, and a \
              NUMBER is refused (a number can name two canonical rows, and this is a delete). \
+             A `[ref_abbr]` name is refused too (`EE/issues/45`): a name can be re-pointed at \
+             another repository, and a delete must name the URL that was listed. \
              Removing something that is not linked is an error naming it. Returns the \
              session's current links: {\"prs\": [{\"label\": \
              \"owner/repo#25\", \"url\": \"https://github.com/owner/repo/pull/25\", \
@@ -269,28 +272,51 @@ fn parse_selector(
     // configured for. Only those two shapes are claimed, so a bare
     // `owner/repo/stack/N` path keeps reading as a stack and an unknown name
     // is refused instead of being guessed at as an `owner`.
-    match abbr_ref(&text, abbr)? {
-        AbbrRef::Number { name, path, number } => {
-            if repo.is_some() {
+    match abbr_ref(&text) {
+        AbbrRef::No => {}
+        AbbrRef::BadNumber(name) => {
+            return Err(format!(
+                "`{trimmed}` is not a number: an abbreviated ref reads `{name}#123`, \
+                 `{name}/issues/45` or `{name}/stack/66`",
+                trimmed = text.trim()
+            ));
+        }
+        AbbrRef::Shape { name, form } => {
+            // A delete names the EXACT URL `list_refs` handed out. A name is
+            // not that: it can be re-pointed (`EE` A → B) between the list and
+            // the delete, and expanding it here would delete B's object for an
+            // input that named A's. Only an add may read a name.
+            if tool == "unlink_ref" {
                 return Err(format!(
-                    "{tool} `repo` cannot be combined with a [ref_abbr] name: `{name}#{number}` \
-                     already names its repository ({path})"
+                    "unlink_ref takes the exact URL from `list_refs`; abbreviations are not \
+                     accepted (`{name}` names a repository, and that mapping can point elsewhere \
+                     by the time a delete runs)"
                 ));
             }
-            return Ok(Selector::Number {
-                number,
-                repo: Some(path),
+            let Some(path) = abbr.repo(name) else {
+                return Err(unknown_abbreviation(name));
+            };
+            if repo.is_some() {
+                return Err(match form {
+                    AbbrForm::Number(number) => format!(
+                        "{tool} `repo` cannot be combined with a [ref_abbr] name: \
+                         `{name}#{number}` already names its repository ({path})"
+                    ),
+                    AbbrForm::Url { .. } => {
+                        format!("{tool} `repo` only applies to a number, not to a URL")
+                    }
+                });
+            }
+            return Ok(match form {
+                AbbrForm::Number(number) => Selector::Number {
+                    number,
+                    repo: Some(path.to_owned()),
+                },
+                AbbrForm::Url { action, number } => Selector::Url {
+                    url: format!("https://{GITHUB_HOST}/{path}/{action}/{number}"),
+                },
             });
         }
-        AbbrRef::Url(url) => {
-            if repo.is_some() {
-                return Err(format!(
-                    "{tool} `repo` only applies to a number, not to a URL"
-                ));
-            }
-            return Ok(Selector::Url { url });
-        }
-        AbbrRef::No => {}
     }
     if let Some(number) = number_of(&text) {
         return Ok(Selector::Number { number, repo });
@@ -313,23 +339,35 @@ fn parse_selector(
     })
 }
 
-/// What a `ref` that STARTS with a `[ref_abbr]` name spells.
-enum AbbrRef {
+/// The two `ref` shapes a `[ref_abbr]` name can spell.
+enum AbbrForm {
+    /// `<name>#<number>` — the number form, bound to the abbreviation's
+    /// repository.
+    Number(u64),
+    /// `<name>/<action>/<number>` — the object URL, with the action already
+    /// canonicalized (`pulls` → `pull`, `stacks` → `stack`).
+    Url { action: &'static str, number: u64 },
+}
+
+/// What a `ref` that starts with a name-shaped token spells.
+///
+/// This is PURE SYNTAX — it never consults the `[ref_abbr]` map — so a caller
+/// that must NOT expand a name (`unlink_ref`, which deletes by the exact URL)
+/// can still recognize the shape and refuse it.
+enum AbbrRef<'a> {
     /// Not an abbreviated ref: the caller keeps reading `ref` as it did
     /// before abbreviations existed (a URL, a number, a stack path).
     No,
-    /// `EE#123` — the number form, bound to the abbreviation's repository.
-    Number {
-        name: String,
-        path: String,
-        number: u64,
-    },
-    /// `EE/issues/45` or `EE/stack/66` — already the absolute URL the one
-    /// classifier reads, which keeps the kind derived from the path.
-    Url(String),
+    /// `EE#abc`: a name-shaped token and a `#`, but the tail is not a number.
+    /// Refused with the forms spelled out instead of being read as a URL.
+    BadNumber(&'a str),
+    /// `<name>#<number>` / `<name>/<action>/<number>`. The name is NOT
+    /// resolved here — a caller with no map still needs to see the shape.
+    Shape { name: &'a str, form: AbbrForm },
 }
 
-/// Read one abbreviated `ref`: `<name>#<number>` or `<name>/<action>/<number>`.
+/// Read the SHAPE of an abbreviated `ref`: `<name>#<number>` or
+/// `<name>/<action>/<number>`.
 ///
 /// Only those two shapes are claimed. A short name and an `owner` are spelled
 /// the same way, so claiming more would steal forms that already mean
@@ -337,68 +375,55 @@ enum AbbrRef {
 /// bare number has none of these) — while claiming less would leave
 /// `EE#123` to fail as "not a URL", which is exactly the confusion the
 /// abbreviation exists to remove.
-///
-/// A name that is NOT configured is an error, never an `owner` guess: `ZZ#123`
-/// means "the repository I call ZZ", and a lookup under a repository that
-/// happens to be called `zz` would link the wrong object.
-fn abbr_ref(raw: &str, abbr: &crate::config::RefAbbr) -> Result<AbbrRef, String> {
+fn abbr_ref(raw: &str) -> AbbrRef<'_> {
     let text = raw.trim();
     let split = text
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
         .unwrap_or(text.len());
     let (name, rest) = text.split_at(split);
     if name.is_empty() || name.len() > crate::config::REF_ABBR_MAX_LEN {
-        return Ok(AbbrRef::No);
+        return AbbrRef::No;
     }
-    let configured = abbr.repo(name);
     if let Some(number) = rest.strip_prefix('#') {
-        let number = number.parse::<u64>().ok().filter(|number| *number > 0);
-        let Some(number) = number else {
-            return match configured {
-                Some(_) => Err(format!(
-                    "`{text}` is not a number: an abbreviated ref reads `{name}#123`, \
-                     `{name}/issues/45` or `{name}/stack/66`"
-                )),
-                None => Ok(AbbrRef::No),
-            };
+        let parsed = number.parse::<u64>().ok().filter(|number| *number > 0);
+        let Some(number) = parsed else {
+            return AbbrRef::BadNumber(name);
         };
-        let Some(path) = configured else {
-            return Err(unknown_abbreviation(name));
+        return AbbrRef::Shape {
+            name,
+            form: AbbrForm::Number(number),
         };
-        return Ok(AbbrRef::Number {
-            name: name.to_owned(),
-            path: path.to_owned(),
-            number,
-        });
     }
     let Some(path) = rest.strip_prefix('/') else {
-        return Ok(AbbrRef::No);
+        return AbbrRef::No;
     };
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     let [action, number] = parts.as_slice() else {
-        return Ok(AbbrRef::No);
+        return AbbrRef::No;
     };
-    // The same three actions `session_store::github_object` reads, spelled
-    // the same way it accepts them, so an abbreviated ref and its URL form
-    // land on the same canonical row.
+    // The same three actions `session_store::github_object` reads, spelled the
+    // same way it accepts them, so an abbreviated ref and its URL form land on
+    // the same canonical row.
     let action = match *action {
         "pull" | "pulls" => "pull",
         "issues" | "issue" => "issues",
         "stack" | "stacks" => "stack",
-        _ => return Ok(AbbrRef::No),
+        _ => return AbbrRef::No,
     };
-    let number = number.parse::<u64>().ok().filter(|number| *number > 0);
-    let Some(number) = number else {
-        return Ok(AbbrRef::No);
+    let parsed = number.parse::<u64>().ok().filter(|number| *number > 0);
+    let Some(number) = parsed else {
+        return AbbrRef::No;
     };
-    let Some(repo) = configured else {
-        return Err(unknown_abbreviation(name));
-    };
-    Ok(AbbrRef::Url(format!(
-        "https://{GITHUB_HOST}/{repo}/{action}/{number}"
-    )))
+    AbbrRef::Shape {
+        name,
+        form: AbbrForm::Url { action, number },
+    }
 }
 
+/// Why a name that is not in `[ref_abbr]` is refused instead of being guessed
+/// at as an `owner`: `ZZ#123` means "the repository I call ZZ", and a lookup
+/// under a repository that merely happens to be called `zz` would link the
+/// wrong object.
 fn unknown_abbreviation(name: &str) -> String {
     format!(
         "unknown ref abbreviation `{name}`: add it to `[ref_abbr]` \
@@ -1979,6 +2004,78 @@ mod tool_tests {
         }
     }
 
+    /// A DELETE takes the exact URL `list_refs` returned and NEVER a
+    /// `[ref_abbr]` name: a name can be re-pointed at another repository, so
+    /// expanding it would delete an object the caller never named. The full
+    /// URL of the SAME object still deletes it — that is the only identity a
+    /// delete accepts.
+    #[cfg(all(feature = "sqlite", unix))]
+    #[tokio::test]
+    async fn an_abbreviated_ref_cannot_delete_anything() {
+        let store = in_memory_store().await;
+        let temp = git_workspace(Some("git@github.com:acme/widget.git"));
+        let root = temp.path();
+        let workspace = Some(root);
+        let abbr = crate::config::RefAbbr::parse(
+            &[(
+                "EE".to_owned(),
+                "https://github.com/GreptimeTeam/greptimedb-enterprise".to_owned(),
+            )]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
+        super::execute(
+            "link_ref",
+            &store,
+            root,
+            workspace,
+            "s",
+            &json!({ "ref": "EE/stack/66" }),
+            &abbr,
+        )
+        .await
+        .unwrap();
+        for spelling in ["EE/stack/66", "EE#66"] {
+            let error = super::execute(
+                "unlink_ref",
+                &store,
+                root,
+                workspace,
+                "s",
+                &json!({ "ref": spelling }),
+                &abbr,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.contains("takes the exact URL")
+                    && error.contains("abbreviations are not accepted"),
+                "{spelling}: {error}"
+            );
+        }
+        assert_eq!(
+            store.list_refs(root, "s").await.unwrap().len(),
+            1,
+            "the refused deletes removed nothing"
+        );
+        // The exact URL `list_refs` returns still deletes it.
+        let left = super::execute(
+            "unlink_ref",
+            &store,
+            root,
+            workspace,
+            "s",
+            &json!({
+                "ref": "https://github.com/greptimeteam/greptimedb-enterprise/stack/66"
+            }),
+            &abbr,
+        )
+        .await
+        .unwrap();
+        assert_eq!(left, r#"{"prs":[],"issues":[],"stacks":[],"links":[]}"#);
+    }
+
     /// `[ref_abbr]` binds a short name to a repository: `<name>#N` is the
     /// number form IN THAT repository, `<name>/issues/N` and `<name>/stack/N`
     /// are the object URLs. An unknown name is an ERROR naming it — never an
@@ -2070,6 +2167,22 @@ mod tool_tests {
         // A `repo` argument plus an abbreviated number is two repositories.
         let error = parse(json!({ "ref": "EE#123", "repo": "acme/widget" })).unwrap_err();
         assert!(error.contains("cannot be combined"), "{error}");
+        // A DELETE never reads a name: `EE` A → B between the list and the
+        // delete would make the same input delete B's object. Both shapes are
+        // refused, configured or not, with the message naming the rule.
+        for spelling in ["EE/issues/45", "EE/stack/66", "EE#45", "ZZ#45"] {
+            let error = parse_selector(
+                "unlink_ref",
+                json!({ "ref": spelling }).as_object().unwrap(),
+                &abbr,
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("takes the exact URL")
+                    && error.contains("abbreviations are not accepted"),
+                "{spelling}: {error}"
+            );
+        }
         // The name alone names no object: it stays a URL-shaped `ref`, which
         // the one classifier then refuses for not being a URL.
         let alone = parse(json!({ "ref": "EE" })).unwrap();

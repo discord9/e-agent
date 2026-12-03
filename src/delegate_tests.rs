@@ -6825,6 +6825,7 @@ async fn btw_fork_past_the_threshold_never_reminds_the_parent() {
             context_window: None,
             workspace,
             sandbox: SandboxPolicy::fixed(None),
+            ref_abbr: crate::config::RefAbbrPolicy::default(),
             read_only: false,
             background: background.clone(),
             sessions: sessions.clone(),
@@ -6960,4 +6961,176 @@ async fn finished_child_with_slow_cleanup_never_reminds_the_parent() {
     let answer = await_completion(&mut receiver).await;
     assert!(answer.contains("finished answer"), "{answer}");
     *CLEANUP_GATE.lock().unwrap() = None;
+}
+
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+// `[ref_abbr]` inheritance: every CHILD runner is bound by
+// `bind_child_runner`, which hands it the parent's LIVE cell
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+/// A `[ref_abbr]` map built the way config builds one (validated).
+fn ref_abbr_map(entries: &[(&str, &str)]) -> crate::config::RefAbbr {
+    crate::config::RefAbbr::parse(
+        &entries
+            .iter()
+            .map(|(name, repo)| ((*name).to_owned(), (*repo).to_owned()))
+            .collect(),
+    )
+    .unwrap()
+}
+
+/// SSE delta for a `link_ref` tool call.
+fn link_ref_tool_call_delta(arguments: &str) -> Value {
+    json!({
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{
+            "index": 0,
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "link_ref", "arguments": arguments}
+        }]
+    })
+}
+
+/// `scripted_chat`, plus an in-place `[ref_abbr]` swap fired BEFORE the
+/// response to connection `hook_at` is written: a config watcher reloading the
+/// table while a live child is between two model round-trips.
+async fn scripted_chat_reloading_abbr(
+    replies: Vec<(Value, &'static str)>,
+    hook_at: usize,
+    cell: crate::config::RefAbbrPolicy,
+    then: crate::config::RefAbbr,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for (at, (delta, finish_reason)) in replies.into_iter().enumerate() {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let header_end = loop {
+                let mut chunk = [0; 1024];
+                let count = stream.read(&mut chunk).await.unwrap();
+                request.extend_from_slice(&chunk[..count]);
+                if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break end + 4;
+                }
+            };
+            let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            let received_body = request.len() - header_end;
+            let mut rest = vec![0; content_length - received_body];
+            stream.read_exact(&mut rest).await.unwrap();
+            if at == hook_at {
+                cell.replace(then.clone());
+            }
+            let body = format!(
+                "data: {{\"choices\":[{{\"delta\":{delta},\"finish_reason\":\"{finish_reason}\"}}]}}\n\ndata: [DONE]\n\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    format!("http://{address}")
+}
+
+/// A CHILD runner bound the way `delegate`/`btw`/`fork: true` bind theirs
+/// (`bind_child_runner`) accepts the parent's abbreviations: `EE#1` resolves
+/// in the abbreviation's repository (not the workspace's `origin`), and a
+/// `[ref_abbr]` reload that lands MID-RUN is visible to the very next
+/// `link_ref` call of that already-started session.
+#[cfg(all(feature = "sqlite", unix))]
+#[tokio::test]
+async fn a_child_runner_accepts_the_live_ref_abbr_cell() {
+    // The number form asks `gh` what an issue number is; this fixture answers
+    // "a pull request" so the run never touches the network.
+    let gh = tempfile::tempdir().unwrap();
+    let script = gh.path().join("gh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' \
+         '{\"number\":1,\"pull_request\":{\"url\":\"https://api.github.com/repos/acme/enterprise/pulls/1\"}}'\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let _gh = crate::tools::link_ref::LookupProgramGuard::arm(&script.display().to_string());
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let session_id = format!("child-abbr-{}", crate::session::new_id());
+    let store = SessionStore::connect(
+        &crate::config::SessionBackend::Sqlite { path: None },
+        &root,
+        &session_id,
+    )
+    .await
+    .unwrap();
+    // Before the reload `EE` names the enterprise repository (so `EE#1` works
+    // at all); the reload re-points it at another one — the same name, a
+    // different repository.
+    let cell = crate::config::RefAbbrPolicy::fixed(ref_abbr_map(&[(
+        "EE",
+        "greptimeteam/greptimedb-enterprise",
+    )]));
+    let url = scripted_chat_reloading_abbr(
+        vec![
+            (link_ref_tool_call_delta(r#"{"ref":"EE#1"}"#), "tool_calls"),
+            (link_ref_tool_call_delta(r#"{"ref":"EE#2"}"#), "tool_calls"),
+            (json!({"content": "done"}), "stop"),
+        ],
+        1,
+        cell.clone(),
+        ref_abbr_map(&[("EE", "acme/enterprise")]),
+    )
+    .await;
+
+    let mut tools = Vec::new();
+    crate::tools::add_root_ref_tools(&mut tools, false);
+    let agent = Agent::new(Box::new(chat_model(url, "child-model")), tools);
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        store.clone(),
+        root.clone(),
+        session_id.clone(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    // The production seam: workspace + the parent's live cell.
+    let runner = bind_child_runner(runner, root.clone(), cell.clone());
+    let task = runner.start(Some("link the enterprise PR".into()));
+    let mut status = handle.status();
+    let mut waited = 0;
+    while !matches!(
+        status.borrow_and_update().clone(),
+        crate::runner::SessionStatus::Finished(_)
+    ) {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        waited += 1;
+        assert!(waited < 500, "the child session never finished");
+    }
+    task.join().await.unwrap();
+
+    let refs = store.list_refs(&root, &session_id).await.unwrap();
+    assert_eq!(
+        refs.iter()
+            .map(|link| link.url.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "https://github.com/greptimeteam/greptimedb-enterprise/pull/1",
+            "https://github.com/acme/enterprise/pull/2",
+        ],
+        "the child read the abbreviation's repository, and the reload reached the RUNNING session"
+    );
 }
