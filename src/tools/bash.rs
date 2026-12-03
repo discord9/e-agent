@@ -667,11 +667,21 @@ pub(super) fn build_bwrap_plan(
     // destination, including the destinations the projection restores deeper
     // from these same sources.
     let anchor = workspace.policy_anchor();
+    // `models.toml` sits beside the policy file and is just as authoritative
+    // about what the agent runs, so a WRITABLE view of it (or of a tree
+    // containing it) is refused for exactly the same reason and in exactly the
+    // same two shapes: only a self entry at/above the policy directory is
+    // safe, because the descriptor-pinned projection forces `models.toml`
+    // read-only inside it. This covers both the project file (the anchor's
+    // sibling) and every global candidate.
+    let project_models = anchor.with_file_name(crate::models_toml::MODELS_FILE_NAME);
     for path in &sandbox.writable_paths {
         writable_policy_view_guard(anchor, path, path)?;
+        writable_project_models_view_guard(&project_models, path, path)?;
     }
     for (source, dest) in &sandbox.writable_mounts {
         writable_policy_view_guard(anchor, source, dest)?;
+        writable_project_models_view_guard(&project_models, source, dest)?;
     }
     let mut mounts = Vec::new();
     // Any configured destination at or under the policy parent is excluded
@@ -962,7 +972,29 @@ pub(super) fn build_bwrap_plan(
     // must not rewrite its own model routing" holds for every session,
     // including the main one. No promise without the sandbox:
     // `[sandbox] enabled = false` runs the shell with full ambient authority.
-    project_global_config_dir(workspace, &mounts, host_tmp_bind, &mut args)?;
+    // Writable views the fd-pinned policy projection RESTORES (they were
+    // filtered out of `mounts` because their destination lives under the
+    // policy parent) must count as installed views too, and the implicit host
+    // `/tmp` bind only counts when no ancestor-guard tmpfs shadows it.
+    {
+        let restored: Vec<(PathBuf, PathBuf)> = if policy_visible {
+            policy_entries_under(sandbox, policy_parent.as_deref().expect("checked"))
+                .into_iter()
+                .filter(|entry| entry.writable)
+                .map(|entry| (entry.source, entry.dest))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        project_global_config_dir(
+            workspace,
+            &mounts,
+            &restored,
+            host_tmp_bind,
+            &ancestor_guards,
+            &mut args,
+        )?;
+    }
 
     // GPU access, opt-in via `[sandbox] gpu = true`. `--dev /dev` starts a
     // minimal devtmpfs, so real devices need `--dev-bind-try` (a `--ro-bind`
@@ -1307,6 +1339,33 @@ fn writable_policy_view_guard(anchor: &Path, source: &str, dest: &str) -> Result
     Ok(())
 }
 
+/// The project `models.toml` is the policy file's sibling and is restored
+/// read-only by the policy-parent projection — but only at its OWN
+/// destination. A writable grant naming the file itself, or an alias of a tree
+/// containing it, is not covered, so it is refused: only a SELF entry
+/// (`source == dest`) at or above the policy directory is safe.
+///
+/// Order matters: an alias of `.e-agent` (or of an ancestor) contains
+/// `config.toml` too, so [`writable_policy_view_guard`] refuses it first; this
+/// guard catches the shapes that one does not (a grant naming the models file).
+#[cfg(unix)]
+fn writable_project_models_view_guard(
+    models: &Path,
+    source: &str,
+    dest: &str,
+) -> Result<(), String> {
+    let source = Path::new(source);
+    let self_entry = source == Path::new(dest);
+    if source == models || (models.starts_with(source) && !self_entry) {
+        return Err(format!(
+            "fail closed: writable mount {dest} exposes the models file {} through its source {}; a sandboxed command could rewrite the agent's own model routing there — remove that mount, narrow its source, or make it read-only",
+            models.display(),
+            source.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Whether a sandboxed command could CREATE the missing policy parent: some
 /// covering mount destination (the workspace bind or a configured root) is
 /// writable, and the deepest such destination decides, exactly like the mount
@@ -1376,10 +1435,105 @@ fn policy_parent_creatable(
 /// stays absent and uncreatable. A view that cannot be projected safely (the
 /// workspace root itself would lose ALL write authority) fails the plan
 /// closed, exactly like the Windows write sandbox.
+/// The FINAL installed writable views of this plan, as `(canonical source,
+/// destination)` pairs, plus whether the implicit host `/tmp` bind survives
+/// the ancestor guards.
+///
+/// "Final" matters: the generic mount loop FILTERS a writable destination at
+/// or under the policy parent out of `mounts` (the fd-pinned projection owns
+/// that subtree), yet the projection re-installs exactly those entries with
+/// their configured write mode. A view list built from `mounts` alone would
+/// therefore miss every restored alias — the gap this function closes.
+fn final_writable_views(
+    mounts: &[(&str, &str, &'static str, bool)],
+    restored: &[(PathBuf, PathBuf)],
+    host_tmp_bind: bool,
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut views: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (source, dest, bind, _) in mounts {
+        // `--bind` / `--bind-try` are writable; `--ro-bind*` are not.
+        if bind.starts_with("--bind") {
+            views.push((PathBuf::from(source), PathBuf::from(dest)));
+        }
+    }
+    // The fd-pinned policy projection re-installs every configured entry at
+    // or under the policy parent (the generic mount loop filtered those out),
+    // so its writable entries are installed views too.
+    views.extend(restored.iter().cloned());
+    // The host `/tmp` bind is writable (it is authorized wholesale).
+    if host_tmp_bind {
+        views.push((PathBuf::from("/tmp"), PathBuf::from("/tmp")));
+    }
+    views.sort();
+    views.dedup();
+    views
+}
+
+/// Whether a mount installed at `dest` is still VISIBLE at `alias`: an
+/// ancestor-guard tmpfs is installed last and replaces its whole subtree with
+/// an empty tmpfs, so inside it only mounts whose destination is at or under
+/// the guard exist.
+///
+/// Counting a shadowed destination would project — and therefore RE-EXPOSE —
+/// a directory the plan deliberately hides, which is worse than the leak the
+/// projection exists to close.
+fn alias_visible(alias: &Path, dest: &Path, guards: &[(PathBuf, PathBuf)]) -> bool {
+    let guard = guards
+        .iter()
+        .map(|(_, guard)| guard)
+        .filter(|guard| alias.starts_with(guard))
+        .max_by_key(|guard| guard.components().count());
+    guard.is_none_or(|guard| dest.starts_with(guard))
+}
+
+/// Project the WINNING global config directory (the directory of
+/// `~/.config/e-agent/models.toml`) read-only over every WRITABLE view of it
+/// in this plan, so a shell cannot create, rewrite or alias its way into the
+/// file that decides which model the agent runs. Independent of `protect_git`.
+///
+/// Views are derived from the plan's concrete mounts (not from ambient
+/// reality): a path under the `/home` tmpfs, a read-only mount or an ancestor
+/// guard is simply not reachable, and nothing is projected for it. Every
+/// WRITABLE view — the workspace bind when `workspace_writable`, a configured
+/// writable root, a configured writable alias destination, and the implicit
+/// host `/tmp` bind — gets a read-only projection at the path the agent would
+/// actually write through, so a symlink/alias grant cannot route around it.
+///
+/// A missing config directory is created on the host first (same rationale as
+/// [`project_policy_parent`]: a writable view could create it inside the
+/// sandbox, and the file with it) and is then projected, so `models.toml`
+/// stays absent and uncreatable. A view that cannot be projected safely (the
+/// workspace root itself would lose ALL write authority) fails the plan
+/// closed, exactly like the Windows write sandbox.
+/// The FINAL installed writable views of this plan, as `(canonical source,
+/// destination)` pairs, plus whether the implicit host `/tmp` bind survives
+/// the ancestor guards.
+///
+/// "Final" matters: the generic mount loop FILTERS a writable destination at
+/// or under the policy parent out of `mounts` (the fd-pinned projection owns
+/// that subtree), yet the projection re-installs exactly those entries with
+/// their configured write mode. A view list built from `mounts` alone would
+/// therefore miss every restored alias — the gap this function closes.
+/// Project the WINNING global config directory (the directory of
+/// `~/.config/e-agent/models.toml`) read-only over every FINAL writable view of
+/// it, so a shell cannot create, rewrite or alias its way into the file that
+/// decides which model the agent runs. Independent of `protect_git`.
+///
+/// Nothing is created or mounted when no installed view can reach the
+/// directory (invisible, or only reachable read-only): touching it would
+/// RE-EXPOSE a directory the plan deliberately hides. A missing writable
+/// config directory is created on the host first (same rationale as
+/// [`project_policy_parent`]: the shell could `mkdir -p` it and author
+/// `models.toml` inside), and every projection is a plain `--ro-bind` — a
+/// vanished source is a hard plan error, never a silently skipped mount.
+/// A view that cannot be projected safely (the workspace root itself would
+/// lose ALL write authority) fails the plan closed.
 fn project_global_config_dir(
     workspace: &Workspace,
     mounts: &[(&str, &str, &'static str, bool)],
+    restored: &[(PathBuf, PathBuf)],
     host_tmp_bind: bool,
+    guards: &[(PathBuf, PathBuf)],
     args: &mut Vec<std::ffi::OsString>,
 ) -> Result<(), String> {
     let Some(models) = crate::config::global_models_path() else {
@@ -1393,37 +1547,37 @@ fn project_global_config_dir(
     let dir = crate::workspace::canonical_deepest(dir);
     let models = crate::workspace::canonical_deepest(&models);
     // (host path to pin, in-sandbox alias path to project it over)
-    let mut views: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
-    let mut push_view = |writable_source: &str, writable_dest: &str| {
-        let source = Path::new(writable_source);
-        if let Ok(rel) = dir.strip_prefix(source) {
-            views.push((dir.clone(), Path::new(writable_dest).join(rel)));
-        } else if let Ok(rel) = models.strip_prefix(source) {
-            // A grant of exactly the file (or of a path below it): pinning the
-            // file covers a rewrite; a grant of a missing file grants nothing
-            // that could create it, so the absent case needs no projection.
-            views.push((models.clone(), Path::new(writable_dest).join(rel)));
-        }
-    };
-    for (source, dest, bind, _) in mounts {
-        if bind.starts_with("--bind") {
-            push_view(source, dest);
+    let mut targets: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let views = final_writable_views(mounts, restored, host_tmp_bind);
+    for target in [&dir, &models] {
+        for (source, dest) in &views {
+            let Ok(rel) = target.strip_prefix(source) else {
+                continue;
+            };
+            let alias = if rel.as_os_str().is_empty() {
+                dest.clone()
+            } else {
+                dest.join(rel)
+            };
+            if !alias_visible(&alias, dest, guards) {
+                continue;
+            }
+            // A grant that names exactly the FILE pins that file; a grant of
+            // a containing directory pins the directory read-only (so
+            // `models.toml` cannot be created in it either).
+            targets.push((target.clone(), alias));
         }
     }
-    if host_tmp_bind {
-        push_view("/tmp", "/tmp");
-    }
-    if views.is_empty() {
+    if targets.is_empty() {
+        // Not reachable through any installed writable view: leave the
+        // directory exactly as hidden as the rest of the plan made it.
         return Ok(());
     }
-    // One projection per destination, and never the workspace root itself:
-    // that would silently revoke the workspace's write authority instead of
-    // narrowing the config directory.
-    views.sort();
-    views.dedup();
+    targets.sort();
+    targets.dedup();
     let workspace_root = crate::canonicalize_path(workspace.root())
         .unwrap_or_else(|_| workspace.root().to_path_buf());
-    for (_, alias) in &views {
+    for (_, alias) in &targets {
         if *alias == workspace_root {
             return Err(format!(
                 "fail closed: the workspace {} IS the global config directory ({}); a read-only projection would revoke the workspace's write authority, so the shell is refused",
@@ -1432,11 +1586,9 @@ fn project_global_config_dir(
             ));
         }
     }
-    // A missing config directory is created here (outside the sandbox) for the
-    // same reason [`project_policy_parent`] does it: a writable view would
-    // otherwise let the shell `mkdir -p` it and then author `models.toml`
-    // inside the sandbox. Creating it turns that into "an empty directory the
-    // next mount pins read-only".
+    // A missing config directory is created here (outside the sandbox) so the
+    // plain `--ro-bind` below always has a source: the shell may not `mkdir -p`
+    // it, and `models.toml` stays absent and uncreatable.
     if !dir.exists() {
         std::fs::create_dir_all(&dir).map_err(|error| {
             format!(
@@ -1445,19 +1597,15 @@ fn project_global_config_dir(
             )
         })?;
     }
-    for (host, alias) in views {
-        let host = host.to_string_lossy().into_owned();
-        if !std::path::Path::new(&host).exists() {
-            // A grant that names only a missing FILE cannot create it.
+    for (host, alias) in targets {
+        if !host.exists() {
+            // Only a FILE-level grant can land here, and a grant of a missing
+            // file cannot create it.
             continue;
         }
-        // `-try` (skip when the source vanished between plan time and spawn)
-        // so an unrelated concurrent environment change can never make the
-        // shell unstartable; the protection itself is a plain read-only bind
-        // over the alias the shell would write through.
-        args.push("--ro-bind-try".into());
-        args.push(host.into());
-        args.push(alias.as_os_str().into());
+        args.push("--ro-bind".into());
+        args.push(host.into_os_string());
+        args.push(alias.into_os_string());
     }
     Ok(())
 }

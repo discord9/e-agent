@@ -2062,3 +2062,33 @@ fn remove_file_refuses_protected_models_toml() {
         "{error}"
     );
 }
+
+/// P1-2(b): a `models.toml` that is itself a DANGLING symlink is identified by
+/// its target, so both the link path and the target path are refused — the
+/// link name must not become a write-through hole.
+#[cfg(unix)]
+#[test]
+fn dangling_symlink_models_toml_identity_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join(".e-agent")).unwrap();
+    fs::write(temp.path().join(".e-agent/config.toml"), "[sandbox]\n").unwrap();
+    let target = temp.path().join(".e-agent/real-models.toml");
+    let link = temp.path().join(".e-agent/models.toml");
+    std::os::unix::fs::symlink("real-models.toml", &link).unwrap();
+    assert!(!target.exists(), "the fixture starts with a dangling link");
+    let workspace = Workspace::new(temp.path()).unwrap();
+    for path in [".e-agent/models.toml", ".e-agent/real-models.toml"] {
+        let error = workspace.write(path, "no").unwrap_err();
+        assert!(
+            error.contains("models.toml is the model panel's file"),
+            "{path}: {error}"
+        );
+        let error = workspace.remove_file(path).unwrap_err();
+        assert!(
+            error.contains("models.toml is the model panel's file"),
+            "{path}: {error}"
+        );
+    }
+    assert!(!target.exists(), "nothing was created through the link");
+    assert!(link.is_symlink());
+}

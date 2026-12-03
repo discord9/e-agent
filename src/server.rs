@@ -2349,43 +2349,57 @@ async fn commit_models_edit(
     }
     let committed = edit.commit().map_err(models_edit_error)?;
     let result = state.factory.reload_config();
-    if let crate::session_factory::ReloadResult::Rejected(reason) = result {
-        let rollback = committed.rollback();
-        // Restore the in-memory signatures/sources of the rolled-back file.
-        // This second reload is part of the answer: if it fails too, the disk
-        // and the running state disagree and the response says so.
-        let restore = state.factory.reload_config();
-        let path = models_scope_path(state, scope)
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|_| "<models.toml>".to_owned());
-        return Err(match (rollback, restore) {
-            (Ok(()), crate::session_factory::ReloadResult::Rejected(again)) => (
+    let failure = match result {
+        crate::session_factory::ReloadResult::Rejected(reason) => reason,
+        // Defensive: reloads of one factory are serialized, so a write's own
+        // reload can no longer be overtaken by a watcher that merely started
+        // reading. If it ever is, the runtime was NOT updated and answering
+        // 200 (with an `effective_source_after` computed from the old state)
+        // would be a lie.
+        crate::session_factory::ReloadResult::NoChange => {
+            return Err(error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!(
-                    "the new models.toml was rejected by the reload ({reason}) and rolled back, but the runtime reload of the restored file also failed: {again}"
-                ),
+                "the reload of the new models.toml was superseded by a concurrent reload; the runtime was NOT updated — retry",
+            ));
+        }
+        _ => return Ok(()),
+    };
+    let rollback = committed.rollback();
+    // Restore the in-memory signatures/sources of the rolled-back file. This
+    // second reload is part of the answer: if it fails too, disk and runtime
+    // disagree and the response says which one.
+    let restore = state.factory.reload_config();
+    let restore_text = match &restore {
+        crate::session_factory::ReloadResult::Rejected(again) => {
+            format!("rejected ({again})")
+        }
+        crate::session_factory::ReloadResult::NoChange => "superseded".to_owned(),
+        _ => "succeeded".to_owned(),
+    };
+    let path = models_scope_path(state, scope)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "<models.toml>".to_owned());
+    Err(match (rollback, restore) {
+        (Ok(()), crate::session_factory::ReloadResult::Rejected(_)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "the new models.toml was rejected by the reload ({failure}) and rolled back on disk, but the runtime reload of the restored file also failed: {}",
+                restore_text
             ),
-            (Ok(()), _) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!(
-                    "the new models.toml was rejected by the reload and rolled back on disk: {reason}"
-                ),
+        ),
+        (Ok(()), _) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "the new models.toml was rejected by the reload and rolled back on disk: {failure}"
             ),
-            (Err(failure), restore) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!(
-                    "the reload rejected the new models.toml ({reason}); rolled back on disk but restoring {path} failed: {failure:#}; runtime reload after the failed rollback: {}",
-                    match restore {
-                        crate::session_factory::ReloadResult::Rejected(again) => {
-                            format!("rejected ({again})")
-                        }
-                        _ => "succeeded".to_owned(),
-                    }
-                ),
+        ),
+        (Err(rollback_error), _) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "the reload rejected the new models.toml ({failure}); rollback refused: {rollback_error:#} — {path} still holds the rejected bytes; runtime reload afterwards: {restore_text}"
             ),
-        });
-    }
-    Ok(())
+        ),
+    })
 }
 
 /// The source a profile resolves from in the CURRENT (post-reload) config.
