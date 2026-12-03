@@ -1049,27 +1049,41 @@ pub(crate) fn canonical_repo_root(raw: &str) -> Result<String, String> {
     };
     // An EXPLICIT port is refused by reading the authority of the RAW text:
     // `url::Url` drops a default port (`https://github.com:443/o/r` parses
-    // with `port() == None`), so a check on the parsed URL would accept a
-    // spelling the `repo` argument refuses. After normalization there is
+    // with `port() == None`), so a check on the parsed URL alone would accept
+    // a spelling the `repo` argument refuses. After normalization there is
     // always a scheme, and the authority is everything before the first `/`,
     // `?` or `#` (any `user@` is refused later, by `parse_ref_url`).
-    let authority = normalized
+    //
+    // A raw authority that is EMPTY or malformed is refused here too: the
+    // reader and `url::Url` must agree about where the authority ends.
+    // `https:///github.com:8443/o/r` splits at the third `/` into an empty
+    // authority — this check would see no port — while `Url::parse` skips the
+    // extra slash and reads port 8443. Both gates below therefore stay.
+    let raw_authority = normalized
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or_default()
         .split(['/', '?', '#'])
         .next()
         .unwrap_or_default();
-    let host = authority.rsplit('@').next().unwrap_or(authority);
-    if host.contains(':') {
+    if raw_authority.is_empty() {
+        return Err(
+            "must be a repository root with one authority and no empty segments, e.g. https://github.com/owner/repo"
+                .into(),
+        );
+    }
+    let host = raw_authority.rsplit('@').next().unwrap_or(raw_authority);
+    if host.is_empty() || host.contains(':') {
         return Err(
             "must be a repository root: no port, e.g. https://github.com/owner/repo".into(),
         );
     }
     let parsed = parse_ref_url(&normalized)?;
-    if parsed.query().is_some() || parsed.fragment().is_some() {
+    // The second gate: a NON-DEFAULT port `Url` kept (the default one is
+    // dropped by `Url`, which is why the raw check above exists).
+    if parsed.port().is_some() || parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(
-            "must be a repository root: no query or fragment, e.g. https://github.com/owner/repo"
+            "must be a repository root: no port, query or fragment, e.g. https://github.com/owner/repo"
                 .into(),
         );
     }
@@ -6085,6 +6099,21 @@ mod tests {
             ),
             ("https://github.com:8443/acme/widget", "an explicit port"),
             ("github.com:443/acme/widget", "an explicit port, bare"),
+            // The port check reads the RAW authority, and `url::Url` SKIPS
+            // extra slashes: without an empty-authority check `:8443` survives
+            // parsing and `:443` is silently dropped, so both used to pass.
+            (
+                "https:///github.com:443/acme/widget",
+                "an empty authority hiding a default port",
+            ),
+            (
+                "https:///github.com:8443/acme/widget",
+                "an empty authority hiding a port",
+            ),
+            (
+                "https:////github.com:8443/acme/widget",
+                "an empty authority hiding a port",
+            ),
             ("https://github.com/acme/widget/pull/27", "a PR URL"),
             ("https://github.com/acme", "no repository"),
             ("https://gitlab.com/acme/widget", "another host"),
@@ -6095,6 +6124,20 @@ mod tests {
             assert!(
                 canonical_repo_root(raw).is_err(),
                 "{why} must be refused: {raw}"
+            );
+        }
+        // These three are refused by the RAW-authority gate, not by a lucky
+        // parse error: `url::Url` normalizes the extra slashes away, so the
+        // gate has to see them first.
+        for raw in [
+            "https:///github.com:443/acme/widget",
+            "https:///github.com:8443/acme/widget",
+            "https:////github.com:8443/acme/widget",
+        ] {
+            let error = canonical_repo_root(raw).unwrap_err();
+            assert!(
+                error.contains("no empty segments"),
+                "{raw} must be refused by the authority gate: {error}"
             );
         }
     }
