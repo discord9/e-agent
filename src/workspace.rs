@@ -743,7 +743,7 @@ impl Workspace {
         if self
             .protected_models_paths()
             .iter()
-            .any(|models| same_file(&target, models))
+            .any(|models| protected_match(&target, models))
         {
             return Err(models_write_message());
         }
@@ -779,7 +779,7 @@ impl Workspace {
         if self
             .protected_models_paths()
             .iter()
-            .any(|models| same_file(&host, models))
+            .any(|models| protected_match(&host, models))
         {
             return Err(models_write_message());
         }
@@ -1292,36 +1292,123 @@ mod tests;
 /// sides of a comparison then agree on symlinked ancestors without creating
 /// anything — which is what catches a not-yet-created protected file reached
 /// through a symlinked capability source.
+///
+/// A DANGLING symlink is followed explicitly (`read_link` + re-resolve): its
+/// identity is the missing target, not the link's own name, so pointing
+/// `models.toml` at a not-yet-created file cannot hide a write behind the link
+/// name. An identity that cannot be established at all (a symlink loop, an
+/// unreadable link) is an ERROR, and callers refuse the operation.
+///
+/// A path that is already canonical enough for the caller (e.g. one that does
+/// not exist at all) has nothing to resolve and is returned as-is.
 pub(crate) fn canonical_deepest(path: &Path) -> PathBuf {
-    if let Ok(canonical) = crate::canonicalize_path(path) {
-        return canonical;
+    match canonical_deepest_checked(path) {
+        Ok(path) => path,
+        // Callers that only format a path (the sandbox plan) keep the
+        // un-resolved name; the authorization checks below use the fallible
+        // form and refuse.
+        Err(_) => path.to_path_buf(),
     }
-    let mut existing = path;
+}
+
+/// [`canonical_deepest`] with the "cannot establish identity" case reported:
+/// `Err` for a symlink loop or an unreadable link target.
+pub(crate) fn canonical_deepest_checked(path: &Path) -> Result<PathBuf, String> {
+    // Resolve dangling links first: `canonicalize` fails on them, and the
+    // link's own name is not its identity.
+    let mut current = path.to_path_buf();
+    for _ in 0..32 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let target = std::fs::read_link(&current).map_err(|error| {
+                    format!("cannot read symlink {}: {error}", current.display())
+                })?;
+                let target = if target.is_absolute() {
+                    target
+                } else {
+                    current
+                        .parent()
+                        .map(|parent| parent.join(&target))
+                        .unwrap_or(target)
+                };
+                current = target;
+                // Keep following through the deepest EXISTING ancestor below.
+                if std::fs::symlink_metadata(&current).is_ok() {
+                    continue;
+                }
+                break;
+            }
+            Ok(_) => break,
+            // Absent, or a FILE on the way (ENOTDIR): nothing to follow. The
+            // deepest-existing-ancestor walk below still produces a usable
+            // comparison path.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                break;
+            }
+            Err(error) => {
+                return Err(format!("cannot inspect {}: {error}", current.display()));
+            }
+        }
+    }
+    if let Ok(canonical) = crate::canonicalize_path(&current) {
+        return Ok(canonical);
+    }
+    let mut existing = current.as_path();
     let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
     while let Some(parent) = existing.parent() {
         let Some(name) = existing.file_name() else {
             break;
         };
         suffix.push(name);
-        if let Ok(canonical) = crate::canonicalize_path(parent) {
-            let mut result = canonical;
-            for part in suffix.iter().rev() {
-                result.push(part);
+        match crate::canonicalize_path(parent) {
+            Ok(canonical) => {
+                let mut result = canonical;
+                for part in suffix.iter().rev() {
+                    result.push(part);
+                }
+                return Ok(result);
             }
-            return result;
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            // A loop or an unreadable component: the identity is unknown, and
+            // the caller must refuse rather than authorize the write.
+            Err(error) => return Err(format!("cannot resolve {}: {error}", parent.display())),
         }
         existing = parent;
     }
-    path.to_path_buf()
+    Ok(current)
 }
 
 fn models_write_message() -> String {
     "models.toml is the model panel's file; edit it from the user side (the web UI or an editor) instead of the agent's file tools".to_owned()
 }
 
-/// Whether two paths name the same file: lexical equality always counts (so a
-/// not-yet-created path is protected), and so does a canonical match when both
-/// exist (a symlink into the file).
-fn same_file(left: &Path, right: &Path) -> bool {
-    left == right || canonical_deepest(left) == canonical_deepest(right)
+/// Whether two paths name the same file. Lexical equality always counts (a
+/// not-yet-created path is protected), and a resolved match counts too.
+///
+/// `None` means "the identity of one side cannot be established" (a symlink
+/// loop, an unreadable link): the caller must then REFUSE the operation —
+/// authorizing a write whose target we cannot name is exactly the mistake this
+/// guard exists to prevent.
+fn same_file(left: &Path, right: &Path) -> Option<bool> {
+    if left == right {
+        return Some(true);
+    }
+    let left = canonical_deepest_checked(left).ok()?;
+    let right = canonical_deepest_checked(right).ok()?;
+    Some(left == right)
+}
+
+/// True when the target may be the protected file OR its identity is unknown:
+/// the fail-closed form used by the write guards.
+fn protected_match(left: &Path, right: &Path) -> bool {
+    !matches!(same_file(left, right), Some(false))
 }

@@ -145,8 +145,10 @@ back if the hot reload rejects it (the rollback only touches a file that still
 holds exactly the bytes this edit wrote).
 
 The file tools refuse to write or delete either `models.toml` (a not-yet-created
-one is protected too, and a symlinked capability source is resolved before the
-comparison), and a sandboxed `bash` sees `<workspace>/.e-agent/models.toml`
+one is protected too, a symlinked capability source is resolved before the
+comparison, and a link whose target cannot be identified — a symlink loop — is
+refused rather than authorized), and a sandboxed `bash` sees
+`<workspace>/.e-agent/models.toml`
 read-only (the whole `.e-agent` projection is sealed read-only, so a missing file
 cannot be created). The GLOBAL models file is protected independently of
 `protect_git` (which is a subagent option about `.git`): whenever the global
@@ -1074,7 +1076,10 @@ starts.
   schema beyond the documented fields. Concurrent editors are handled by an
   advisory `models.toml.lock` (`flock`) around "compare → rename" plus the
   read-compare-write 409 — a same-host mutex, not a distributed lock (an NFS or
-  SMB mount that ignores `flock` falls back to the compare alone).
+  SMB mount that ignores `flock` has only the compare to rely on). On a
+  platform without `flock` the API refuses to edit `models.toml` at all
+  ("editing models.toml requires an advisory lock; not available on this
+  platform") rather than pretending the compare alone is safe.
 - MCP is local stdio servers only; no remote HTTP/SSE, OAuth, resources,
   prompts, or server restart.
 - Session links have no webhooks, no dedicated scheduler or process, and no

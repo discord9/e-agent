@@ -10123,7 +10123,7 @@ fn sandbox_global_config_dir_is_projected_read_only_for_the_main_agent() {
         .into_owned();
     assert!(
         args.windows(3)
-            .any(|w| w[0] == "--ro-bind-try" && w[2] == global),
+            .any(|w| w[0] == "--ro-bind" && w[2] == global),
         "the global config dir must be pinned read-only over itself: {args:?}"
     );
     assert!(
@@ -10314,4 +10314,227 @@ fn sandbox_refuses_rewriting_the_global_models_toml_and_its_aliases() {
                 }
             }
         });
+}
+
+/// P1-1 (decisive gap): a writable view whose destination lives UNDER THE
+/// POLICY PARENT is filtered out of the generic mount loop and re-installed by
+/// the fd-pinned projection — so it is missing from `mounts`. The global
+/// config directory must still be protected through that restored alias.
+#[cfg(unix)]
+#[test]
+fn sandbox_protects_global_models_through_a_projection_restored_writable_alias() {
+    let _guard = crate::roles::XDG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let xdg = stable_global_config_dir(
+        "restored-alias",
+        Some("[models.\"p1/m1\"]\nmodel = \"m1\"\n"),
+    );
+    let global_dir = xdg.join("e-agent");
+    let home = std::env::temp_dir().join(format!(
+        "e-agent-models-sandbox-{}-home4",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
+    let previous_home = std::env::var_os("HOME");
+    unsafe {
+        std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        std::env::set_var("HOME", &home);
+    }
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join(".e-agent")).unwrap();
+    // The alias destination sits inside `<workspace>/.e-agent` (the policy
+    // parent), so it is filtered from `mounts` and restored by the projection
+    // with write mode.
+    let alias_dest = workspace.path().join(".e-agent/alias/global");
+    let policy = crate::config::Sandbox {
+        enabled: true,
+        network: true,
+        workspace_writable: true,
+        gpu: false,
+        writable_paths: Vec::new(),
+        readable_paths: Vec::new(),
+        readable_mounts: Vec::new(),
+        writable_mounts: vec![(
+            crate::canonicalize_path(&global_dir)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            alias_dest.to_string_lossy().into_owned(),
+        )],
+    };
+    let bash = Bash {
+        workspace: Workspace::new(workspace.path()).unwrap(),
+        timeout: Some(Duration::from_secs(10)),
+        sender: None,
+        background: BackgroundTasks::new(
+            Some(Duration::from_secs(30)),
+            SandboxPolicy::fixed(Some(policy.clone())),
+        ),
+        sandbox: SandboxPolicy::fixed(Some(policy)),
+        read_only: false,
+        protect_git: false,
+        shell: Shell::detect().unwrap(),
+        owner_session: None,
+    };
+    let args = bash.dispatch_args("true").unwrap().expect("sandboxed");
+    let alias = alias_dest.to_string_lossy().into_owned();
+    // The projection restore is present (the alias destination exists in the
+    // plan) ...
+    assert!(
+        args.iter().any(|arg| arg == &alias),
+        "the restored alias destination must appear in the plan: {args:?}"
+    );
+    // ... and the global config directory is projected read-only THROUGH it.
+    let global = crate::canonicalize_path(&global_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        args.windows(3)
+            .any(|w| w[0] == "--ro-bind" && w[1] == global && w[2] == alias),
+        "the global config dir must be pinned read-only over the restored alias: {args:?}"
+    );
+    unsafe {
+        match previous_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+}
+
+/// P1-1: no installed writable view reaches the global config dir → nothing is
+/// created and nothing is mounted (re-projecting it would RE-EXPOSE a
+/// directory the plan deliberately hides).
+#[cfg(unix)]
+#[test]
+fn sandbox_projects_nothing_when_no_writable_view_reaches_the_global_config() {
+    let _guard = crate::roles::XDG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    // One leaked parent holds both the workspace and the config dir, so the
+    // workspace's ancestor guard tmpfs hides the config dir: only the exact
+    // workspace bind exists under the guard.
+    let parent = std::env::temp_dir().join(format!(
+        "e-agent-models-sandbox-{}-hidden",
+        std::process::id()
+    ));
+    let xdg = parent.join("xdg");
+    let global_dir = xdg.join("e-agent");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    std::fs::write(global_dir.join("models.toml"), "x = 1\n").unwrap();
+    let home = parent.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let workspace = parent.join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
+    let previous_home = std::env::var_os("HOME");
+    unsafe {
+        std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        std::env::set_var("HOME", &home);
+    }
+    let policy = crate::config::Sandbox {
+        enabled: true,
+        network: true,
+        workspace_writable: false,
+        gpu: false,
+        writable_paths: Vec::new(),
+        readable_paths: Vec::new(),
+        readable_mounts: Vec::new(),
+        writable_mounts: Vec::new(),
+    };
+    let bash = Bash {
+        workspace: Workspace::new(&workspace).unwrap(),
+        timeout: Some(Duration::from_secs(10)),
+        sender: None,
+        background: BackgroundTasks::new(
+            Some(Duration::from_secs(30)),
+            SandboxPolicy::fixed(Some(policy.clone())),
+        ),
+        sandbox: SandboxPolicy::fixed(Some(policy)),
+        read_only: true,
+        protect_git: false,
+        shell: Shell::detect().unwrap(),
+        owner_session: None,
+    };
+    let args = bash.dispatch_args("true").unwrap().expect("sandboxed");
+    let global = crate::canonicalize_path(&global_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        !args.iter().any(|arg| arg == &global),
+        "nothing may be projected for an unreachable config dir: {args:?}"
+    );
+    unsafe {
+        match previous_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+    }
+}
+
+/// P1-1: a writable grant that names the PROJECT models.toml itself fails the
+/// plan closed. (A grant naming its containing `.e-agent` directory is
+/// already refused by the config.toml policy guard, which fires first; this is
+/// the shape that guard does not cover.)
+#[cfg(unix)]
+#[test]
+fn sandbox_refuses_a_writable_alias_source_of_the_project_models_toml() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(workspace.path().join(".e-agent")).unwrap();
+    std::fs::write(workspace.path().join(".e-agent/config.toml"), "[sandbox]\n").unwrap();
+    std::fs::write(
+        workspace.path().join(".e-agent/models.toml"),
+        "[models.\"p1/m1\"]\nmodel = \"m1\"\n",
+    )
+    .unwrap();
+    let policy = crate::config::Sandbox {
+        enabled: true,
+        network: true,
+        workspace_writable: true,
+        gpu: false,
+        writable_paths: Vec::new(),
+        readable_paths: Vec::new(),
+        readable_mounts: Vec::new(),
+        // A writable grant naming the models file itself: the shell could
+        // rewrite the agent's own model routing through it.
+        writable_mounts: vec![(
+            crate::canonicalize_path(workspace.path().join(".e-agent/models.toml"))
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            workspace
+                .path()
+                .join("alias-models")
+                .to_string_lossy()
+                .into_owned(),
+        )],
+    };
+    let bash = Bash {
+        workspace: Workspace::new(workspace.path()).unwrap(),
+        timeout: Some(Duration::from_secs(10)),
+        sender: None,
+        background: BackgroundTasks::new(
+            Some(Duration::from_secs(30)),
+            SandboxPolicy::fixed(Some(policy.clone())),
+        ),
+        sandbox: SandboxPolicy::fixed(Some(policy)),
+        read_only: false,
+        protect_git: false,
+        shell: Shell::detect().unwrap(),
+        owner_session: None,
+    };
+    let error = bash.dispatch_args("true").unwrap_err();
+    assert!(error.contains("models file"), "{error}");
+    assert!(error.contains("models.toml"), "{error}");
 }

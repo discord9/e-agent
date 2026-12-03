@@ -37,9 +37,18 @@ does not yet follow semantic versioning strictly.
   Sandboxed `bash` now protects the GLOBAL `models.toml` independently of
   `protect_git`: every writable view of the global config directory (workspace,
   explicit writable root, writable alias destination, shared `/tmp`) gets a
-  read-only projection of that directory, so a shell cannot create, rewrite or
-  delete the file that decides its own model routing — with a fail-closed plan
-  when the workspace itself is that directory. `models.toml` in the project
+  read-only over that directory, so a shell cannot create, rewrite or delete
+  the file that decides its own model routing — with a fail-closed plan when the
+  workspace itself is that directory. The view list is the FINAL one (the
+  fd-pinned policy projection restores writable aliases the generic mount loop
+  filtered out, and an ancestor-guard tmpfs makes a shadowed destination count
+  as invisible), and nothing is created or re-mounted when no installed view
+  can actually reach the directory. A writable view of the project `models.toml`
+  through an alias source is refused. On a platform without `flock`, editing
+  `models.toml` is refused instead of relying on the compare alone. A
+  `models.toml` that is itself a dangling symlink is identified by its target,
+  so the link name cannot become a write-through hole, and a target whose
+  identity cannot be established (a symlink loop) is refused. `models.toml` in the project
   `.e-agent` stays read-only through the existing policy-parent projection, and
   the file tools now also refuse DELETING either file and resolve a symlinked
   capability source before comparing. The hot-reload reader no longer reads

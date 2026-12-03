@@ -422,19 +422,27 @@ impl FileLock {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("cannot create {}", parent.display()))?;
         }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .with_context(|| format!("cannot open lock file {}", lock_path.display()))?;
+        // The serialization is only as good as the advisory lock: without it
+        // two workspace servers could both pass the compare, so writing is
+        // REFUSED instead of pretending to be safe.
+        #[cfg(not(unix))]
+        {
+            let _ = &lock_path;
+            bail!("editing models.toml requires an advisory lock; not available on this platform");
+        }
         #[cfg(unix)]
-        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
-            .with_context(|| format!("cannot lock {}", lock_path.display()))?;
-        // Not `unix`: no advisory lock is taken, so two concurrent servers
-        // rely on the compare-and-write alone (documented in the README).
-        Ok(FileLock { _file: file })
+        {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .with_context(|| format!("cannot open lock file {}", lock_path.display()))?;
+            rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+                .with_context(|| format!("cannot lock {}", lock_path.display()))?;
+            Ok(FileLock { _file: file })
+        }
     }
 }
 

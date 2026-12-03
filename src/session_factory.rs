@@ -193,6 +193,13 @@ pub struct SessionFactory {
     /// the config watcher ([`SessionFactory::spawn_config_watcher`]); every
     /// runtime read takes a short lock and clones what it needs.
     reloadable: Arc<RwLock<ReloadableState>>,
+    /// Serializes a whole reload (read + publish) per factory. Without it a
+    /// watcher read that started before an API write could publish between
+    /// the write and the API's own publish, making the API's publish a no-op
+    /// (and its `effective_source_after` answer describe the OLD runtime).
+    /// Reloads are rare and read a handful of small files, so a plain mutex
+    /// held across that read is the simplest correct serialization.
+    reload_gate: Arc<std::sync::Mutex<()>>,
     backend: crate::config::SessionBackend,
     main_model: ConfiguredModel,
     main_context_window: Option<u64>,
@@ -585,6 +592,7 @@ impl SessionFactory {
                 sources,
                 load_generation: 0,
             })),
+            reload_gate: Arc::new(std::sync::Mutex::new(())),
             backend,
             main_model,
             main_context_window,
@@ -715,6 +723,13 @@ impl SessionFactory {
             .as_ref()
             .map(crate::config::Config::model_profiles)
             .unwrap_or_default()
+    }
+
+    /// The reload gate itself (tests hold it to prove that a reload read and
+    /// publish are serialized per factory).
+    #[cfg(test)]
+    pub(crate) fn reload_gate(&self) -> Arc<std::sync::Mutex<()>> {
+        self.reload_gate.clone()
     }
 
     /// The `models.toml` signature this server last loaded for `source`
@@ -884,6 +899,7 @@ impl SessionFactory {
     pub fn reload_config(&self) -> ReloadResult {
         reload_config_at(
             &self.reloadable,
+            &self.reload_gate,
             &self.root,
             &self.sandbox,
             self.profile.as_deref(),
@@ -903,6 +919,7 @@ impl SessionFactory {
         let announce = self.announce;
         let root = self.root.clone();
         let reloadable = self.reloadable.clone();
+        let gate = self.reload_gate.clone();
         let sandbox = self.sandbox.clone();
         let profile = self.profile.clone();
         let base_url = self.base_url.clone();
@@ -927,6 +944,7 @@ impl SessionFactory {
                 }
                 match reload_config_at(
                     &reloadable,
+                    &gate,
                     &root,
                     &sandbox,
                     profile.as_deref(),
@@ -1464,6 +1482,7 @@ impl SessionFactory {
                 sources,
                 load_generation: 0,
             })),
+            reload_gate: Arc::new(std::sync::Mutex::new(())),
             backend: crate::config::SessionBackend::Jsonl,
             main_model,
             main_context_window: None,
@@ -2198,8 +2217,10 @@ fn begin_reload(reloadable: &RwLock<ReloadableState>) -> u64 {
 /// be in the middle of its own read. [`begin_reload`] sequences them — the
 /// watcher's older read is discarded when it loses the race, so the runtime
 /// never regresses to a pre-edit view.
+#[allow(clippy::too_many_arguments)]
 fn reload_config_at(
     reloadable: &RwLock<ReloadableState>,
+    gate: &std::sync::Mutex<()>,
     root: &Path,
     sandbox: &SandboxPolicy,
     profile: Option<&str>,
@@ -2207,6 +2228,9 @@ fn reload_config_at(
     model: &Option<String>,
     announce: bool,
 ) -> ReloadResult {
+    // One reload at a time, read included: the caller's outcome must describe
+    // the disk state IT read, not a state another reload published meanwhile.
+    let _gate = gate.lock().unwrap_or_else(|error| error.into_inner());
     // Test-only fault injection: the web panel's post-write rollback path
     // needs a reload that fails AFTER a valid candidate reached the disk.
     #[cfg(test)]
@@ -4006,6 +4030,111 @@ model = "m1"
                 std::env::set_var("HOME", home);
             } else {
                 std::env::remove_var("HOME");
+            }
+        }
+    }
+
+    /// P1-4: a factory's reload "read → publish" is serialized, so a reload
+    /// that starts while another is in flight cannot read the disk, claim a
+    /// generation and publish over the other's result — which is what made an
+    /// API reload answer `NoChange` (and report the OLD runtime as effective)
+    /// when a watcher merely started reading.
+    #[test]
+    fn reload_read_and_publish_are_serialized_per_factory() {
+        let _guard = crate::roles::XDG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let temp = tempfile::tempdir().unwrap();
+        let xdg = temp.path().join("xdg");
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let global_dir = xdg.join("e-agent");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        std::fs::write(
+            global_dir.join("config.toml"),
+            r#"default = "p1/m1"
+[providers.p1]
+base_url = "http://one"
+api_key_env = "PATH"
+"#,
+        )
+        .unwrap();
+        let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let previous_home = std::env::var_os("HOME");
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &xdg);
+            std::env::set_var("HOME", &home);
+        }
+        let workspace = temp.path().join("ws");
+        std::fs::create_dir_all(workspace.join(".e-agent")).unwrap();
+        let project_models = workspace.join(".e-agent/models.toml");
+        std::fs::write(&project_models, "[models.\"p1/m1\"]\nmodel = \"old\"\n").unwrap();
+        let mut factory = SessionFactory::test_factory(workspace.clone());
+        factory.announce = false;
+        assert!(matches!(factory.reload_config(), ReloadResult::Reloaded));
+
+        // An API-style reload holds the gate for its read + publish; the
+        // "watcher" reload started meanwhile must wait, and when it finally
+        // runs it sees the state the API published (never an older one).
+        let gate = factory.reload_gate();
+        let held = gate.lock().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let watcher = factory.clone();
+        let handle = std::thread::spawn(move || {
+            let result = watcher.reload_config();
+            let model = watcher
+                .current_config()
+                .expect("config")
+                .resolve_profile("p1/m1")
+                .expect("profile")
+                .model;
+            let _ = sender.send((format!("{result:?}"), model));
+        });
+        // The watcher is blocked on the gate: nothing is published yet.
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(150))
+                .is_err(),
+            "a reload must not publish while another holds the gate"
+        );
+        // The API's reload: read + publish under the gate it already holds.
+        std::fs::write(&project_models, "[models.\"p1/m1\"]\nmodel = \"new\"\n").unwrap();
+        drop(held);
+        let api_result = factory.reload_config();
+        assert!(
+            matches!(
+                api_result,
+                ReloadResult::Reloaded | ReloadResult::ReloadedNoSource
+            ),
+            "{api_result:?}"
+        );
+        let (watcher_result, watcher_model) = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the watcher reload completes after the gate opens");
+        assert!(
+            watcher_result.starts_with("Reloaded"),
+            "the watcher's own reload is not discarded: {watcher_result}"
+        );
+        assert_eq!(watcher_model, "new", "it published what the API published");
+        handle.join().unwrap();
+        assert_eq!(
+            factory
+                .current_config()
+                .unwrap()
+                .resolve_profile("p1/m1")
+                .unwrap()
+                .model,
+            "new"
+        );
+
+        unsafe {
+            match previous_xdg {
+                Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+                None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+            match previous_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
             }
         }
     }
