@@ -1279,6 +1279,7 @@ async function main(){
       // stack：自己号空间里的一个对象，`layers` 是 REST `/stacks/N` 的
       // `pull_requests` 顺序（底 → 顶）。
       const stackUrl="https://github.com/acme/widget/stack/10811";
+      const layerUrl=(n)=>"https://github.com/acme/widget/pull/"+n;
       const stackStatus={
         state:"draft", state_line:"草稿 · 4 层 · 4 草稿 · 底层 #10803 草稿",
         layers:[
@@ -1287,6 +1288,22 @@ async function main(){
           {number:10691, state:"draft", draft:true},
           {number:10810, state:"draft", draft:true},
         ],
+      };
+      // 层是**真的链接**：前端读到 `layers` 之后把它们 POST 进 `refs`（见下面的
+      // 「层进 refs」用例），所以层在这里就是 `refs` 里的四条普通 PR 链接，各自
+      // 有 `/refs/status` 的一条状态。`layers[i].state` 只是 stack 文档自己的投影
+      // —— chip 上的点读的是它自己那条状态。
+      const layerRef=(n)=>({kind:"pr", url:layerUrl(n), label:"acme/widget#"+n, short:"#"+n});
+      const layerStatus=(title)=>{
+        const row={state:"draft", state_line:"草稿"};
+        if (title) row.title=title;
+        return row;
+      };
+      const layerStatuses={
+        [layerUrl(10803)]:layerStatus("第一层：加一层缓存"),
+        [layerUrl(10804)]:layerStatus("第二层：复用那个缓存"),
+        [layerUrl(10691)]:layerStatus(),
+        [layerUrl(10810)]:layerStatus(),
       };
       state.workspace={id:"refs-ws", name:"Refs", url:"", token:""};
       state.token="";
@@ -1303,8 +1320,10 @@ async function main(){
           {kind:"pr", url:neverUrl, label:"acme/widget#29", short:"#29"},
           {kind:"link", url:plainUrl, label:"example.org/docs/x"},
           {kind:"stack", url:stackUrl, label:"acme/widget⧉10811", short:"⧉10811"},
+          layerRef(10803), layerRef(10804), layerRef(10691), layerRef(10810),
         ],
-        statuses:{[prUrl]:ready, [unknownUrl]:unknown, [stackUrl]:stackStatus},
+        statuses:Object.assign({[prUrl]:ready, [unknownUrl]:unknown,
+          [stackUrl]:stackStatus}, layerStatuses),
         editorOpen:false, draft:"", error:"", busy:false, retrying:"", refreshing:false,
       };
       renderChatRefs();
@@ -1422,13 +1441,15 @@ async function main(){
       };
       // `renderChatRefs` 之后条带里的第一手节点（后面会有重建，先抓住）。
       const chips9=chips;
-      focusedChk("one chip per LINKED ref, and a stack adds one per layer",
-        chips9.filter((c)=>c.getAttribute("data-ref-url")).length===5
+      focusedChk("one chip per LINKED ref (a stack layer IS one of them, drawn in its group)",
+        chips9.filter((c)=>c.getAttribute("data-ref-url")).length===9
         && chips9.length===9, "got "+chips9.length);
       /* stack：**四颗各自独立的 chip** —— `(⧉ 10811): (● 10803) -> (● 10804) -> …`。
          stack 自己一颗（`.chat-ref-chip.stack`，`⧉` 和号之间有一个空格），紧跟一个
-         纯文本 `:`（在 chip 外面），之后每层一颗今天的 PR chip（`.chat-ref-chip.pr`、
-         自己的点、自己的状态、链到 /pull/N），层与层之间是纯文本 `→`。 */
+         纯文本 `:`（在 chip 外面），之后每层一颗**真的 PR chip**（`.chat-ref-chip.pr`：
+         自己的 `data-ref-url`、自己的点、自己的 `×`、链到 /pull/N），层与层之间是
+         纯文本 `→`。层不是替身 —— 它就是 `refs` 里的那一条链接，只是画在它所属
+         的那一组里。 */
       const stackGroup=host.querySelector(".chat-ref-stack-group");
       const stackChip=chipFor(stackUrl);
       const groupKids=stackGroup ? stackGroup.children : [];
@@ -1445,37 +1466,43 @@ async function main(){
       focusedChk("the `:` right behind the stack chip is plain text, outside every chip",
         !!groupKids[1] && !(groupKids[1] instanceof El) && groupKids[1].text===":",
         kidText(groupKids[1]||{}));
-      focusedChk("the layers are separated by plain text `→` only",
+      focusedChk("the layers are separated by plain text `→` only, in the stack's own order",
         [3,5,7].every((i)=>groupKids[i] && !(groupKids[i] instanceof El) && groupKids[i].text==="→"),
         kidText(groupKids[3]||{})+" / "+kidText(groupKids[5]||{}));
       focusedChk("the stack chip prints `⧉ 10811` (⧉ is a marker, not part of the number)",
         (stackChip.querySelector(".chat-ref-link")||{}).textContent==="⧉ 10811",
         (stackChip.querySelector(".chat-ref-link")||{}).textContent);
-      focusedChk("every layer is an ordinary PR chip linking to that pull request",
-        layerChips.map((c)=>(c.querySelector(".chat-ref-link")||{}).textContent).join("|")
+      focusedChk("every layer is the REAL ref of that pull request (data-ref-url, /pull/N)",
+        layerChips.map((c)=>c.getAttribute("data-ref-url")).join("|")
+          ===[10803,10804,10691,10810].map(layerUrl).join("|")
+        && layerChips.map((c)=>(c.querySelector(".chat-ref-link")||{}).textContent).join("|")
           ==="#10803|#10804|#10691|#10810"
         && layerChips.map((c)=>(c.querySelector(".chat-ref-link")||{}).getAttribute("href")).join("|")
-          ==="https://github.com/acme/widget/pull/10803|https://github.com/acme/widget/pull/10804"
-            +"|https://github.com/acme/widget/pull/10691|https://github.com/acme/widget/pull/10810"
-        && layerChips.map((c)=>c.getAttribute("data-layer-pr")).join("|")==="10803|10804|10691|10810",
-        layerChips.map((c)=>(c.querySelector(".chat-ref-link")||{}).getAttribute("href")).join("|"));
-      focusedChk("each layer chip paints its OWN dot from that layer's state",
+          ===[10803,10804,10691,10810].map(layerUrl).join("|"),
+        layerChips.map((c)=>c.getAttribute("data-ref-url")).join("|"));
+      focusedChk("…each with its OWN dot, from that link's own /refs/status row",
         layerChips.map((c)=>(c.querySelector(".chat-ref-dot")||{}).className).join("|")
           ==="chat-ref-dot draft|chat-ref-dot draft|chat-ref-dot draft|chat-ref-dot draft",
         layerChips.map((c)=>(c.querySelector(".chat-ref-dot")||{}).className).join("|"));
-      focusedChk("a layer chip carries no `×` and no status button (a layer is not a link)",
-        layerChips.every((c)=>!c.querySelector(".chat-ref-remove"))
-        && layerChips.every((c)=>!c.querySelector(".chat-ref-popover-action")));
-      focusedChk("a layer chip's tooltip is the layer title (when read) + the state word",
-        layerChips[0].title==="第一层：加一层缓存 · 草稿"
-        && layerChips[2].title==="草稿", layerChips[0].title+" / "+layerChips[2].title);
+      focusedChk("…and its OWN `×`: a layer is a link you can drop on its own",
+        layerChips.every((c)=>!!c.querySelector(".chat-ref-remove")));
+      const chipCountFor=(url)=>host.querySelectorAll(".chat-ref-chip")
+        .filter((c)=>c.getAttribute("data-ref-url")===url).length;
+      focusedChk("a layer is drawn ONCE (in its group), never again as a top-level chip",
+        chipCountFor(layerUrl(10803))===1
+        && host.querySelectorAll(".chat-ref-stack-group").length===1);
+      focusedChk("a layer chip's tooltip is the ordinary PR tooltip (state word)",
+        layerChips[0].title==="草稿" && layerChips[2].title==="草稿",
+        layerChips[0].title+" / "+layerChips[2].title);
       const layerPop=layerChips[0].querySelector(".chat-ref-popover");
       for (const fn of layerChips[0]._listeners["focusin"]||[]) fn({type:"focusin"});
       focusedChk("a layer popover is the ordinary PR shape: title row → the PR, state word",
         (layerPop.querySelector("a.chat-ref-popover-title")||{}).textContent==="第一层：加一层缓存"
         && (layerPop.querySelector("a.chat-ref-popover-title")||{}).getAttribute("href")
-          ==="https://github.com/acme/widget/pull/10803"
-        && (layerPop.querySelector(".chat-ref-popover-state")||{}).textContent==="草稿",
+          ===layerUrl(10803)
+        && (layerPop.querySelector(".chat-ref-popover-state")||{}).textContent==="草稿"
+        // 有状态就没有「重试/查询状态」那一行：它是一条普通链接，不是替身。
+        && !layerPop.querySelector(".chat-ref-popover-action"),
         layerPop.textContent);
       for (const fn of layerChips[0]._listeners["keydown"]||[]) fn({key:"Escape", preventDefault(){}, stopPropagation(){}});
       focusedChk("the stack chip still carries exactly ONE dot (the stack's own)",
@@ -1493,40 +1520,216 @@ async function main(){
         && !stackPop.textContent.includes("10691"),
         stackTitle && stackTitle.textContent);
       for (const fn of stackChip._listeners["keydown"]||[]) fn({key:"Escape", preventDefault(){}, stopPropagation(){}});
-      /* 心跳（2 秒一拍，就地）：某层的 `state` 变了 → 那一颗层 chip 的点原地改成
-         新类名，同一颗点节点、同一颗 chip、同一颗 stack chip。不做任何额外状态
-         请求：层状态就在 stack 自己那次缓存答案里。 */
+      /* 心跳（2 秒一拍，就地）：某一层自己的状态从 draft 变成 merged → 那一颗层
+         chip 的点原地改类名，同一颗点节点、同一颗 chip、同一颗 stack chip，也不
+         重建条带（层现在是真链接，它的状态来自 `/refs/status` 里它自己那条）。 */
       const keptLayerChip=layerChips[1];
       const keptLayerDot=keptLayerChip.querySelector(".chat-ref-dot");
-      state.sessionRefs.statuses[stackUrl]=Object.assign({}, stackStatus, {layers:[
-        stackStatus.layers[0],
-        Object.assign({}, stackStatus.layers[1], {state:"merged"}),
-        stackStatus.layers[2],
-        stackStatus.layers[3],
-      ]});
+      state.sessionRefs.statuses[layerUrl(10804)]=
+        Object.assign({}, layerStatuses[layerUrl(10804)], {state:"merged", state_line:"已合并"});
       applyChatRefStatuses(state.sessionRefs);
       focusedChk("the heartbeat repaints ONE layer dot in place (same chip / dot / stack chip)",
         chipFor(stackUrl)===stackChip
-        && layerChips[1].parentNode===stackGroup
+        && chipFor(layerUrl(10804))===keptLayerChip
+        && keptLayerChip.parentNode===stackGroup
         && keptLayerChip.querySelector(".chat-ref-dot")===keptLayerDot
         && keptLayerDot.className==="chat-ref-dot merged"
-        && keptLayerChip.title==="第二层：复用那个缓存 · 已合并"
+        && keptLayerChip.title==="已合并"
         && layerChips[0].querySelector(".chat-ref-dot").className==="chat-ref-dot draft",
         keptLayerDot.className+" / "+keptLayerChip.title);
-      /* 层集合变了（stack 上加了一层）：那是另一次观测到的对象变化，不是一次颜色
-         变化 —— 这一组整体重画，链上多一颗 PR chip。 */
-      state.sessionRefs.statuses[stackUrl]=Object.assign({}, stackStatus, {layers:
+      state.sessionRefs.statuses[layerUrl(10804)]=layerStatuses[layerUrl(10804)];
+      applyChatRefStatuses(state.sessionRefs);
+      /* 单独取消一层（`×` → DELETE → refs 少了它）：那一颗从组里消失，stack 自己
+         那颗不动。stack 文档里还有这一层 —— 取消 = 我不关心这一层，所以不能因为
+         文档里还有就再画一颗，也不能自动把它加回来（见下面的关联用例）。 */
+      const refsBeforeDrop=state.sessionRefs.refs;
+      state.sessionRefs.refs=refsBeforeDrop.filter((r)=>r.url!==layerUrl(10691));
+      applyChatRefStatuses(state.sessionRefs);
+      const afterDrop=[...host.querySelectorAll(".chat-ref-stack-group .chat-ref-chip.pr")]
+        .map((c)=>c.getAttribute("data-ref-url"));
+      focusedChk("dropping one layer's link removes exactly that chip from the group",
+        afterDrop.length===3 && !afterDrop.includes(layerUrl(10691))
+        && !!chipFor(stackUrl) && !!host.querySelector(".chat-ref-stack-group")
+        && host.querySelectorAll(".chat-ref-stack-group").length===1,
+        afterDrop.join("|"));
+      state.sessionRefs.refs=refsBeforeDrop;
+      applyChatRefStatuses(state.sessionRefs);
+      /* stack 文档里多了一层、但那一层还没进 `refs`：组里不多画一颗（层是真链接，
+         没有链接就没有 chip）；它被关联进 refs 之后（下一次心跳前后）才画出来。 */
+      const grownStatus=Object.assign({}, stackStatus, {layers:
         stackStatus.layers.concat([{number:10812, state:"open", draft:false}])});
+      state.sessionRefs.statuses[stackUrl]=grownStatus;
+      applyChatRefStatuses(state.sessionRefs);
+      focusedChk("a layer that is not linked yet gets no chip (no invented layer)",
+        host.querySelectorAll(".chat-ref-stack-group .chat-ref-chip.pr").length===4
+        && chipCountFor(layerUrl(10812))===0);
+      state.sessionRefs.statuses[layerUrl(10812)]={state:"open", state_line:"进行中"};
+      state.sessionRefs.refs=refsBeforeDrop.concat([layerRef(10812)]);
       applyChatRefStatuses(state.sessionRefs);
       const regrown=[...host.querySelectorAll(".chat-ref-stack-group .chat-ref-chip.pr")];
-      focusedChk("a NEW layer redraws the group: 5 PR chips, the last one open",
+      focusedChk("a NEW layer redraws the group once it is a real link: 5 PR chips",
         regrown.length===5
-        && regrown[4].getAttribute("data-layer-pr")==="10812"
+        && regrown[4].getAttribute("data-ref-url")===layerUrl(10812)
         && regrown[4].querySelector(".chat-ref-dot").className==="chat-ref-dot open"
         && host.querySelector(".chat-ref-stack-group").children.length===11,
         "n="+regrown.length);
       state.sessionRefs.statuses[stackUrl]=stackStatus;
+      delete state.sessionRefs.statuses[layerUrl(10812)];
+      state.sessionRefs.refs=refsBeforeDrop;
       applyChatRefStatuses(state.sessionRefs);
+      /* 层进 refs：读到一条 stack 的 `layers` 之后，前端把每一层关联进这个会话的
+         `refs` —— 一层一次 `POST /api/sessions/{id}/refs`（和 `+ 链接` 同一个端点：
+         服务端自己规范化 URL，响应里就是新的链接表）。已经在 `refs` 里的（同一条
+         canonical URL）不发第二次，心跳每 2 秒读到同一份 stack 文档也不重复发。 */
+      const savedRefsState=state.sessionRefs;
+      const savedSessionId=state.sessionId;
+      const beforeLinkFetch=globalThis.fetch;
+      {
+        const posts=[];
+        const linkStackUrl="https://github.com/acme/widget/stack/10900";
+        const linkStackStatus={state:"open", state_line:"进行中 · 3 层 · 底层 #10901 进行中",
+          layers:[{number:10901,state:"open",draft:false},
+                  {number:10902,state:"open",draft:false},
+                  {number:10903,state:"open",draft:false}]};
+        const layerOpen=(n)=>({state:"open", state_line:"进行中"});
+        const linkStatuses={
+          [linkStackUrl]:linkStackStatus,
+          [layerUrl(10901)]:layerOpen(10901),
+          [layerUrl(10902)]:layerOpen(10902),
+          [layerUrl(10903)]:layerOpen(10903),
+          [layerUrl(10904)]:layerOpen(10904),
+        };
+        state.sessionId="refs-layers";
+        state.sessionRefs={
+          id:"refs-layers", wsId:"refs-ws", supported:true,
+          // 一条只有 stack 自己的链接表：三层都还没关联。
+          refs:[{kind:"stack", url:linkStackUrl, label:"acme/widget⧉10900", short:"⧉10900"}],
+          statuses:linkStatuses,
+          editorOpen:false, draft:"", error:"", busy:false, retrying:"", refreshing:false,
+        };
+        globalThis.fetch=(url,opts={})=>{
+          const text=String(url);
+          const method=(opts.method||"GET").toUpperCase();
+          if (method==="POST" && text.indexOf("/api/sessions/refs-layers/refs")===0) {
+            const body=JSON.parse(opts.body||"{}");
+            posts.push(body.url);
+            const n=Number(String(body.url).split("/").pop());
+            state.sessionRefs.refs=state.sessionRefs.refs.concat([layerRef(n)]);
+            return resp(200, JSON.stringify({supported:true, refs:state.sessionRefs.refs}),
+              opts.signal);
+          }
+          if (text.indexOf("/api/sessions/refs-layers/refs/status")===0) {
+            return resp(200, JSON.stringify({supported:true, statuses:linkStatuses}), opts.signal);
+          }
+          return beforeLinkFetch(url, opts);
+        };
+        renderChatRefs();
+        await fetchChatRefStatuses("refs-layers");
+        await flush();
+        focusedChk("reading a stack's 3 layers links each one: 3 POST /refs, URLs = /pull/N",
+          posts.join("|")===[10901,10902,10903].map(layerUrl).join("|"), JSON.stringify(posts));
+        const linkedChips=[...host.querySelectorAll(".chat-ref-stack-group .chat-ref-chip.pr")]
+          .map((c)=>c.getAttribute("data-ref-url"));
+        focusedChk("…and each newly linked layer is a real chip in its group",
+          linkedChips.join("|")===[10901,10902,10903].map(layerUrl).join("|"),
+          linkedChips.join("|"));
+        // 同一份 stack 文档再来一次（心跳）：一条都不再发 —— 层已经在 refs 里。
+        await fetchChatRefStatuses("refs-layers");
+        await flush();
+        focusedChk("…the next heartbeat re-reads the same layers and posts nothing",
+          posts.length===3, JSON.stringify(posts));
+        // 已经在 refs 里的层（用户自己链过）永远不会被再发一次，哪怕它刚出现在
+        // stack 文档里。
+        state.sessionRefs.refs=state.sessionRefs.refs.concat([layerRef(10904)]);
+        // 服务端那一份 stack 文档也长了一层（mock 返回的就是这个对象）。
+        linkStatuses[linkStackUrl]=Object.assign({}, linkStackStatus, {layers:
+          linkStackStatus.layers.concat([{number:10904,state:"open",draft:false}])});
+        applyChatRefStatuses(state.sessionRefs);
+        await fetchChatRefStatuses("refs-layers");
+        await flush();
+        focusedChk("…a layer already linked is never sent again (no duplicate association)",
+          posts.length===3 && state.sessionRefs.refs.filter((r)=>r.url===layerUrl(10904)).length===1
+          && host.querySelectorAll(".chat-ref-stack-group .chat-ref-chip.pr").length===4,
+          JSON.stringify(posts));
+        // 用户把某一层单独 `×` 掉：下一拍不会把它默默加回来。
+        state.sessionRefs.refs=state.sessionRefs.refs.filter((r)=>r.url!==layerUrl(10902));
+        applyChatRefStatuses(state.sessionRefs);
+        await fetchChatRefStatuses("refs-layers");
+        await flush();
+        focusedChk("a layer the user dropped is not re-linked by the next heartbeat",
+          posts.length===3
+          && !host.querySelectorAll(".chat-ref-chip")
+            .filter((c)=>c.getAttribute("data-ref-url")===layerUrl(10902)).length,
+          JSON.stringify(posts));
+      }
+      globalThis.fetch=beforeLinkFetch;
+      state.sessionId=savedSessionId;
+      state.sessionRefs=savedRefsState;
+      renderChatRefs();
+      /* `×` 的两种含义：一层 = 只移除那一层；stack 自己那颗 = 取消整组（stack +
+         它的每一层）。层是真链接，所以「取消整组」只是多发几条 DELETE，没有新的
+         后端语义。 */
+      {
+        const beforeDropFetch=globalThis.fetch;
+        const drops=[];
+        const dropStackUrl="https://github.com/acme/widget/stack/10950";
+        const dropStatus={state:"open", state_line:"进行中 · 4 层 · 底层 #10951 进行中",
+          layers:[{number:10951,state:"open",draft:false},
+                  {number:10952,state:"open",draft:false},
+                  {number:10953,state:"open",draft:false},
+                  {number:10954,state:"open",draft:false}]};
+        state.sessionId="refs-drop";
+        state.sessionRefs={
+          id:"refs-drop", wsId:"refs-ws", supported:true,
+          refs:[{kind:"stack", url:dropStackUrl, label:"acme/widget⧉10950", short:"⧉10950"}]
+            .concat([10951,10952,10953,10954].map(layerRef)),
+          statuses:{[dropStackUrl]:dropStatus},
+          editorOpen:false, draft:"", error:"", busy:false, retrying:"", refreshing:false,
+        };
+        globalThis.fetch=(url,opts={})=>{
+          const text=String(url);
+          const method=(opts.method||"GET").toUpperCase();
+          if (method==="DELETE" && text.indexOf("/api/sessions/refs-drop/refs")===0) {
+            const gone=decodeURIComponent(text.split("url=")[1]||"");
+            drops.push(gone);
+            state.sessionRefs.refs=state.sessionRefs.refs.filter((r)=>r.url!==gone);
+            return resp(200, JSON.stringify({supported:true, refs:state.sessionRefs.refs}),
+              opts.signal);
+          }
+          if (text.indexOf("/api/sessions/refs-drop/refs/status")===0) {
+            return resp(200, JSON.stringify({supported:true,
+              statuses:{[dropStackUrl]:dropStatus}}), opts.signal);
+          }
+          return beforeDropFetch(url, opts);
+        };
+        renderChatRefs();
+        const clickRemove=(chip)=>{
+          const btn=chip && chip.querySelector(".chat-ref-remove");
+          if (btn) btn._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
+        };
+        // 一条层：只删它自己那条链接（stack 组里少一颗，别的都不动）。
+        clickRemove(chipFor(layerUrl(10952)));
+        await flush();
+        focusedChk("a layer's `×` removes just that one link (one DELETE)",
+          drops.join("|")===layerUrl(10952)
+          && !chipFor(layerUrl(10952))
+          && host.querySelectorAll(".chat-ref-stack-group .chat-ref-chip.pr").length===3,
+          JSON.stringify(drops));
+        // stack 自己那颗：整组都删（stack + 剩下的三层）。
+        clickRemove(chipFor(dropStackUrl));
+        await flush();
+        focusedChk("the stack chip's `×` drops the whole group (its stack link + its layers)",
+          drops.length===5
+          && drops.slice(1).sort().join("|")
+            ===[dropStackUrl, layerUrl(10951), layerUrl(10953), layerUrl(10954)]
+              .sort().join("|")
+          && !chipFor(dropStackUrl) && host.querySelectorAll(".chat-ref-chip").length===0,
+          JSON.stringify(drops));
+        globalThis.fetch=beforeDropFetch;
+      }
+      state.sessionId=savedSessionId;
+      state.sessionRefs=savedRefsState;
+      renderChatRefs();
       const prChip=chipFor(prUrl);
       const prLink=prChip.querySelector(".chat-ref-link");
       const pop=prChip.querySelector(".chat-ref-popover");

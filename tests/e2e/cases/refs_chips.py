@@ -25,11 +25,13 @@
          （对照：同一窗口里 `/api/sessions` 确实轮询了 ≥2 次，心跳真的在跑）。
       7. stack：一组**各自独立**的 chip —— `(⧉ 10811): (● 10803) -> (● 10804)`
          `-> (● 10691) -> (● 10810)`。stack 自己一颗（`.chat-ref-chip.stack`、
-         自己的点），紧跟一个纯文本 `:`，之后每层一颗今天的 PR chip
-         （`.chat-ref-chip.pr`、自己的点、自己的状态、链到 `/pull/N`），层间是纯
-         文本 `→`；每层 chip 的点来自 `layers[i].state`（draft/open/merged/
-         closed），不为层发任何额外状态请求。被关掉一层的 stack 里，stack 自己
-         是 `open + blocked`（空心蓝环带 + 右半橙块），层 chip 各自照常画自己的点。
+         自己的点），紧跟一个纯文本 `:`，之后每层一颗**真正的 PR chip**
+         （`.chat-ref-chip.pr`、自己的 `data-ref-url`、自己的 `×`、链到 `/pull/N`），
+         层间是纯文本 `→`。每一层都是这条会话真的链接（读到 stack 文档的 `layers`
+         之后，前端对每一层各自 `POST /api/sessions/{id}/refs` 一次，已经在
+         `refs` 里的不重复发），所以层 chip 的点来自 `/refs/status` 里**它自己那
+         一条**，心跳改一层就只动那一颗。被关掉一层的 stack 里，stack 自己是
+         `open + blocked`（空心蓝环带 + 右半橙块），层 chip 各自照常画自己的点。
 
 为什么放在 e2e：这些断言要的是**真实产品链路** —— mock 的 `/refs`、`/refs/status`
 响应经过胶囊渲染、`pollRound` 的 2 秒 tick、`applyChatRefStatus` 的就地同步，
@@ -69,6 +71,19 @@ BLOCKED_STACK_LAYERS = [
     {"number": 10798, "state": "closed", "draft": False},
     {"number": 10799, "state": "draft", "draft": True},
 ]
+# 每一层在 `refs` 里的样子：一条普通的 PR 链接（canonical URL 就是
+# `https://github.com/<owner>/<repo>/pull/<n>`）。前端读到 stack 的 layers 之后
+# 自己 POST 出这些条目 —— mock 的 `/refs` 初始**不含**它们，链接请求因此可观察。
+ALL_STACK_LAYERS = STACK_LAYERS + BLOCKED_STACK_LAYERS
+
+
+def layer_url(number):
+    return REPO + "/pull/%d" % number
+
+
+def layer_ref(number):
+    return {"url": layer_url(number), "kind": "pr",
+            "label": "acme/widget#%d" % number, "short": "#%d" % number}
 
 # 五条 PR + 两条 stack + 六条普通链接：普通链接只为把条带撑到溢出（滚轮用例），
 # 没有状态也没有点。
@@ -86,14 +101,11 @@ MAIN_REFS = [
     for n in range(1, 7)
 ]
 
-def chip_count(refs):
-    """一条 stack 链接画成 1 颗 stack chip + 每层一颗 PR chip（层不单独 link）。"""
-    layers = {URL_S: len(STACK_LAYERS), URL_T: len(BLOCKED_STACK_LAYERS)}
-    return sum(1 + layers.get(r["url"], 0) for r in refs)
-
-
-# 条带上的 chip 数（不是链接数）：普通链接/PR 一条一颗，stack 一条 = 1 + 层数颗。
-MAIN_CHIPS = chip_count(MAIN_REFS)
+# 条带上的 chip 数（不是链接数）：普通链接/PR 一条一颗；stack 一条 = stack 自己一颗
+# + 每一层一颗，而那一层是前端读到 `layers` 之后自己关联进来的**真链接**（见
+# `LINKED_MAIN_REFS`），所以最终是初始 13 条 + 7 层 = 20 颗。
+LINKED_MAIN_REFS = MAIN_REFS + [layer_ref(l["number"]) for l in ALL_STACK_LAYERS]
+MAIN_CHIPS = len(LINKED_MAIN_REFS)
 
 PLAIN_REFS = [
     {"url": "https://docs.acme.dev/guide/web-ui", "kind": "link",
@@ -176,6 +188,12 @@ def statuses(phase):
         URL_T: ST("open", "进行中 · 层已关闭 · 3 层 · 底层 #10797 进行中",
                   blocked=True, blockers=["层已关闭"], layers=BLOCKED_STACK_LAYERS),
     }
+    # 每一层自己的状态：层在前端是**真链接**，chip 上那颗点读的是这一条，不是
+    # stack 文档里 `layers[i].state` 的投影（那条只决定 stack 自己那颗点）。
+    for layer in ALL_STACK_LAYERS:
+        out[layer_url(layer["number"])] = ST(
+            layer["state"], {"draft": "草稿", "open": "进行中",
+                             "closed": "已关闭", "merged": "已合并"}[layer["state"]])
     if phase >= 2:
         out[URL_A] = ST("open", "进行中 · 合并冲突", blocked=True,
                         failing=["ci/e2e"], unresolved=2)
@@ -188,10 +206,13 @@ def statuses(phase):
         out[URL_E] = ST("closed", "已关闭", blocked=True)
     if phase >= 5:
         # stack 10811 的第二层合并了：层的 state 变了，整条 stack 仍是 draft
-        # （底层还没动）。层 chip 的点跟着那一层走，stack 自己那颗不变。
+        # （底层还没动）。层 chip 的点跟着那一层走，stack 自己那颗不变 —— 而层
+        # chip 的点读的是**它自己那条链接**的状态（`refs` 里的 `/pull/10804`），
+        # 所以那条也要跟着变：一条链接只有一份状态，chip 和侧栏说同一件事。
         out[URL_S] = ST("draft", "草稿 · 4 层 · 3 草稿 · 1 已合并 · 底层 #10803 草稿",
                         layers=[STACK_LAYERS[0], dict(STACK_LAYERS[1], state="merged"),
                                 STACK_LAYERS[2], STACK_LAYERS[3]])
+        out[layer_url(10804)] = ST("merged", "已合并")
     return out
 
 
@@ -219,11 +240,33 @@ async def run_refs_chips(c):
         return await route.fulfill(status=200, content_type="application/json",
                                    body=json.dumps(body))
 
+    # 每个会话当前存着的链接：POST 会往里加一条（服务端就是这样追加的），之后
+    # 任何一次 GET `/refs` 都读到同一份 —— 前端「同一条 canonical URL 不发第二
+    # 次」靠的正是这一份，而不是它自己的记忆。
+    refs_by_sid = {MAIN: list(MAIN_REFS), PLAIN: list(PLAIN_REFS)}
+    add_posts = []   # 每一次 POST /refs 的 body（关联层用的就是它）
+
     async def on_refs(route, url, method):
         sid = url.split("/api/sessions/", 1)[1].split("/refs", 1)[0]
-        refs = {MAIN: MAIN_REFS, PLAIN: PLAIN_REFS}.get(sid, [])
-        return await route.fulfill(status=200, content_type="application/json",
-                                   body=json.dumps({"supported": True, "refs": refs}))
+        return await route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"supported": True, "refs": refs_by_sid.get(sid, [])}))
+
+    async def on_add_ref(route, url, method):
+        """`POST /api/sessions/{id}/refs` —— 「关联一条链接」，和 `+ 链接`
+        手动加一条走的是同一个端点：body 是一个选择器，服务端规范化 URL 之后
+        返回整张新的链接表。"""
+        sid = url.split("/api/sessions/", 1)[1].split("/refs", 1)[0]
+        body = json.loads(route.request.post_data or "{}")
+        add_posts.append({"sid": sid, "body": body})
+        refs = refs_by_sid.setdefault(sid, [])
+        only = body.get("url")
+        if only and not any(r["url"] == only for r in refs):
+            number = int(only.rsplit("/", 1)[1])
+            refs.append(layer_ref(number))
+        return await route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"supported": True, "refs": refs}))
 
     c.sessions = sessions_payload
     c.extra_handlers = [
@@ -231,6 +274,8 @@ async def run_refs_chips(c):
          on_status),
         (lambda url, method: method == "GET" and url.split("?")[0].endswith("/refs"),
          on_refs),
+        (lambda url, method: method == "POST" and url.split("?")[0].endswith("/refs"),
+         on_add_ref),
     ]
 
     # ---- 小工具 -----------------------------------------------------------
@@ -320,6 +365,34 @@ async def run_refs_chips(c):
     c.check("chip 顺序与 /refs 一致（前五条是五条 PR）",
             order[:5] == [URL_A, URL_B, URL_C, URL_D, URL_E], str(order[:5]))
 
+    # ---- 层进 refs：每一层都是一个真的链接 -------------------------------
+    # 读到一条 stack 的 `layers` 之后，前端把每一层各自关联进这个会话的 `refs`
+    # （`POST /api/sessions/{id}/refs`，和 `+ 链接` 手动加一条同一个端点、同一份
+    # 存储）。层因此不是替身：它有 `data-ref-url`、有自己的 `×`、有自己的状态，
+    # 也自然出现在侧栏的链接行里。
+    main_posts = [p["body"].get("url") for p in add_posts if p["sid"] == MAIN]
+    c.check("前端为 stack 的每一层各发一次 POST /refs（7 层 → 7 次，URL 就是 /pull/N）",
+            main_posts == [layer_url(l["number"]) for l in ALL_STACK_LAYERS],
+            str(main_posts))
+    c.check("…没有一条链接被画两次（20 颗 chip = 13 条原有链接 + 7 层，各画在自己的组里）",
+            len(order) == len(set(order)) == MAIN_CHIPS == len(LINKED_MAIN_REFS),
+            "order=%d unique=%d chips=%d" % (len(order), len(set(order)), MAIN_CHIPS))
+    layer_urls = [layer_url(l["number"]) for l in ALL_STACK_LAYERS]
+    c.check("…链接表里每一层只有一条（同一条 canonical URL 不重复关联）",
+            await c.ev("() => {"
+                       "  const refs = (state.sessionRefs && state.sessionRefs.refs) || [];"
+                       "  const layerUrls = %s;"
+                       "  return layerUrls.every((u) =>"
+                       "    refs.filter((r) => r.url === u).length === 1);"
+                       "}" % json.dumps(layer_urls)),
+            "refs=%r" % (await c.ev("() => ((state.sessionRefs || {}).refs || []).length"),))
+    beat_before = beats()
+    posts_before = len(main_posts)
+    await wait_py(lambda: beats() > beat_before, timeout=10)
+    c.check("…之后每一拍心跳都不再发关联请求（层已经在 refs 里，不重复发）",
+            len([p for p in add_posts if p["sid"] == MAIN]) == posts_before,
+            "posts=%d" % len([p for p in add_posts if p["sid"] == MAIN]))
+
     dA = await dot(URL_A)
     c.check("ready：#1 的点类是 chat-ref-dot ready，整圆实心绿 %s，直径 8px" % GREEN,
             dA["cls"] == "chat-ref-dot ready" and dA["bg"] == GREEN
@@ -364,7 +437,7 @@ async def run_refs_chips(c):
           ? el.querySelector('.chat-ref-link').getAttribute('href') : '',
         target: (el.querySelector('.chat-ref-link') || {}).getAttribute
           ? el.querySelector('.chat-ref-link').getAttribute('target') : '',
-        layer: el.getAttribute('data-layer-pr'),
+        url: el.getAttribute('data-ref-url'),
         cls: el.className,
         dots: [...el.querySelectorAll('.chat-ref-dot')].map((d) => d.className),
         removes: el.querySelectorAll('.chat-ref-remove').length,
@@ -394,17 +467,19 @@ async def run_refs_chips(c):
             stack["linkText"] == "\u29c9 10811", repr(stack["linkText"]))
     c.check("每一层就是今天那颗 PR chip：`#N`、链到 /pull/N、新标签页打开",
             [(l["text"], l["href"], l["target"]) for l in stack["layers"]]
-            == [("#%d" % n, REPO + "/pull/%d" % n, "_blank")
+            == [("#%d" % n, layer_url(n), "_blank")
                 for n in (10803, 10804, 10691, 10810)]
-            and [l["layer"] for l in stack["layers"]]
-            == ["10803", "10804", "10691", "10810"]
             and [l["cls"] for l in stack["layers"]] == ["chat-ref-chip pr"] * 4,
             str([(l["text"], l["href"]) for l in stack["layers"]]))
-    c.check("每颗层 chip 自己的点来自那一层的 state（4 层全 draft → 4 颗灰实心）",
+    c.check("每颗层 chip 都是**真链接**：`data-ref-url` 就是那条 PR 的 canonical URL",
+            [l["url"] for l in stack["layers"]]
+            == [layer_url(n) for n in (10803, 10804, 10691, 10810)],
+            str([l["url"] for l in stack["layers"]]))
+    c.check("每颗层 chip 自己的点来自它自己那条 `/refs/status`（4 层全 draft → 4 颗灰实心）",
             [l["dots"] for l in stack["layers"]]
             == [["chat-ref-dot draft"]] * 4, str([l["dots"] for l in stack["layers"]]))
-    c.check("层 chip 没有 `×`（层不是一个可以移除的链接）",
-            [l["removes"] for l in stack["layers"]] == [0, 0, 0, 0],
+    c.check("层 chip 各有自己的 `×`（层是真链接，可以单独取消）",
+            [l["removes"] for l in stack["layers"]] == [1, 1, 1, 1],
             str([l["removes"] for l in stack["layers"]]))
     c.check("stack chip 自己只有一颗点（层 chip 不寄生在它身上）",
             stack["chipDots"] == 1 and stack["dotCls"] == "chat-ref-dot draft",
