@@ -208,15 +208,6 @@ impl ModelsFile {
         }
         Ok(body)
     }
-
-    /// Load one file; `None` when it does not exist.
-    pub fn load(path: &Path) -> anyhow::Result<Option<Self>> {
-        match std::fs::read_to_string(path) {
-            Ok(source) => Ok(Some(Self::parse(&source, path)?)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
-        }
-    }
 }
 
 /// A cheap identity for one file revision: an edit made between two reads is
@@ -294,11 +285,15 @@ impl EditError {
 }
 
 /// A staged whole-file rewrite: `begin` reads, applies the caller's edit and
-/// renders the new content; `commit` re-checks the snapshot and writes;
-/// `rollback` restores the exact previous bytes.
+/// renders the new content; `commit` takes the inter-process lock, re-checks
+/// the snapshot and writes; the returned [`CommittedEdit`] can roll the write
+/// back (and refuses to when the file changed again).
 pub struct PendingEdit {
     path: PathBuf,
-    base: FileSignature,
+    /// The signature this server last LOADED. `None` is a real base ("I
+    /// observed the file is absent"), not "no opinion": a models.toml that
+    /// appeared since then is somebody else's and must not be overwritten.
+    base: Option<FileSignature>,
     before: Option<Vec<u8>>,
     after: String,
     /// The mutated document, so the caller can validate a candidate config
@@ -308,7 +303,7 @@ pub struct PendingEdit {
 
 impl PendingEdit {
     /// Read `path`, compare it with the signature this server last loaded
-    /// (`loaded`, when known), and apply `mutate`.
+    /// (`loaded`), and apply `mutate`.
     pub fn begin(
         path: &Path,
         loaded: Option<FileSignature>,
@@ -317,10 +312,9 @@ impl PendingEdit {
         let snapshot = FileSnapshot::read(path).map_err(EditError::Io)?;
         // The signature this server last loaded is the base the edit expects:
         // a file that changed (or appeared/disappeared) since then means
-        // another writer got there first.
-        if let Some(loaded) = loaded
-            && snapshot.signature != Some(loaded)
-        {
+        // another writer got there first. `None == None` passes (both
+        // observed "absent"); anything else is a conflict.
+        if snapshot.signature != loaded {
             return Err(EditError::Conflict);
         }
         let text = snapshot.text().unwrap_or("");
@@ -330,11 +324,7 @@ impl PendingEdit {
         let after = file.to_managed_string().map_err(EditError::Io)?;
         Ok(PendingEdit {
             path: path.to_path_buf(),
-            base: snapshot.signature.unwrap_or(FileSignature {
-                len: 0,
-                mtime: None,
-                sha256: [0; 32],
-            }),
+            base: snapshot.signature,
             before: snapshot.bytes,
             after,
             file,
@@ -352,31 +342,54 @@ impl PendingEdit {
         Ok(())
     }
 
-    /// The new file content (for diagnostics/tests).
-    pub fn rendered(&self) -> &str {
-        &self.after
-    }
-
-    /// Re-check that nobody wrote the file since [`PendingEdit::begin`], then
-    /// write the staged content through a temporary file + rename.
-    pub fn commit(&self) -> Result<(), EditError> {
+    /// Take the inter-process lock, re-check that nobody wrote the file since
+    /// [`PendingEdit::begin`], then write the staged content through an
+    /// excl-creates temporary file plus `rename`.
+    pub fn commit(self) -> Result<CommittedEdit, EditError> {
+        // The lock covers "final compare → rename": two workspace servers
+        // editing the same global file are serialized here, so the second one
+        // always sees the first one's bytes and reports a 409 instead of
+        // silently clobbering them.
+        let _lock = FileLock::acquire(&self.path).map_err(EditError::Io)?;
         let current = FileSnapshot::read(&self.path).map_err(EditError::Io)?;
-        let current_signature = current.signature.unwrap_or(FileSignature {
-            len: 0,
-            mtime: None,
-            sha256: [0; 32],
-        });
-        if current_signature != self.base {
+        if current.signature != self.base {
             return Err(EditError::Conflict);
         }
-        write_atomically(&self.path, self.after.as_bytes()).map_err(EditError::Io)
+        let signature =
+            write_atomically(&self.path, self.after.as_bytes()).map_err(EditError::Io)?;
+        Ok(CommittedEdit {
+            path: self.path,
+            before: self.before,
+            after: signature,
+        })
     }
+}
 
+/// A write that reached the disk, plus what it replaced. Only
+/// [`CommittedEdit::rollback`] may undo it, and only while the file still
+/// holds exactly what this edit wrote.
+pub struct CommittedEdit {
+    path: PathBuf,
+    before: Option<Vec<u8>>,
+    after: FileSignature,
+}
+
+impl CommittedEdit {
     /// Restore the pre-edit bytes (or delete a file this edit created). Used
-    /// when the post-write reload rejects the new state.
+    /// when the post-write reload rejects the new state. Refuses to touch a
+    /// file that changed again in the meantime — that is someone else's edit,
+    /// not this one's to revert.
     pub fn rollback(&self) -> anyhow::Result<()> {
+        let _lock = FileLock::acquire(&self.path)?;
+        let current = FileSnapshot::read(&self.path)?;
+        if current.signature != Some(self.after) {
+            return Err(anyhow!(
+                "refusing to roll back {}: it changed again after this edit was written",
+                self.path.display()
+            ));
+        }
         match &self.before {
-            Some(bytes) => write_atomically(&self.path, bytes),
+            Some(bytes) => write_atomically(&self.path, bytes).map(|_| ()),
             None => match std::fs::remove_file(&self.path) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -388,7 +401,47 @@ impl PendingEdit {
     }
 }
 
-fn write_atomically(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+/// The advisory inter-process lock guard for one models file. The lock lives
+/// in `<models.toml>.lock` beside the file and is never deleted (an unlink
+/// would race with a second server that already opened it); the file itself is
+/// empty and harmless.
+struct FileLock {
+    /// Dropping the handle releases the `flock`.
+    _file: std::fs::File,
+}
+
+impl FileLock {
+    fn acquire(path: &Path) -> anyhow::Result<Self> {
+        let mut lock_path = path.to_path_buf();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| MODELS_FILE_NAME.to_owned());
+        lock_path.set_file_name(format!("{name}.lock"));
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create {}", parent.display()))?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("cannot open lock file {}", lock_path.display()))?;
+        #[cfg(unix)]
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+            .with_context(|| format!("cannot lock {}", lock_path.display()))?;
+        // Not `unix`: no advisory lock is taken, so two concurrent servers
+        // rely on the compare-and-write alone (documented in the README).
+        Ok(FileLock { _file: file })
+    }
+}
+
+/// Write `bytes` to `path` atomically: an exclusively created temporary file
+/// (random nonce, `O_EXCL`) in the same directory, flushed, then renamed over
+/// the target. Returns the signature of what is now on disk.
+fn write_atomically(path: &Path, bytes: &[u8]) -> anyhow::Result<FileSignature> {
     use std::io::Write;
     let parent = path
         .parent()
@@ -399,23 +452,60 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| MODELS_FILE_NAME.to_owned());
-    let temporary = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
+    // A random nonce, so two writers never pick the same temporary name; the
+    // exclusive create below makes a collision an error instead of a silent
+    // overwrite of the other writer's staging file.
+    let mut temporary = None;
+    let mut handle = None;
+    for _ in 0..16 {
+        let nonce: u64 = rand::random();
+        let candidate = parent.join(format!(".{file_name}.{nonce:016x}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(opened) => {
+                temporary = Some(candidate);
+                handle = Some(opened);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("cannot create {}", candidate.display()));
+            }
+        }
+    }
+    let (temporary, mut handle) = match (temporary, handle) {
+        (Some(temporary), Some(handle)) => (temporary, handle),
+        _ => bail!(
+            "cannot create a temporary file beside {} (16 exclusive names collided)",
+            path.display()
+        ),
+    };
     let result = (|| -> anyhow::Result<()> {
-        let mut handle = std::fs::File::create(&temporary)
-            .with_context(|| format!("cannot create {}", temporary.display()))?;
         handle
             .write_all(bytes)
             .with_context(|| format!("cannot write {}", temporary.display()))?;
         handle
             .sync_all()
             .with_context(|| format!("cannot flush {}", temporary.display()))?;
+        drop(handle);
         std::fs::rename(&temporary, path)
             .with_context(|| format!("cannot replace {}", path.display()))
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
+        result?;
     }
-    result
+    Ok(FileSignature {
+        len: bytes.len() as u64,
+        mtime: std::fs::metadata(path)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok()),
+        sha256: Sha256::digest(bytes).into(),
+    })
 }
 
 #[cfg(test)]

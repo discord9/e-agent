@@ -635,8 +635,14 @@ impl Workspace {
     }
 
     /// Delete a file (used by undo for a `write_file` that created it).
+    /// Policy-protected files are refused exactly like a write: deleting the
+    /// policy or the model definitions is just as much a self-relaxation as
+    /// rewriting them.
     pub fn remove_file(&self, input: &str) -> Result<(), String> {
-        match self.resolve_path(input, true)? {
+        self.reject_policy_write(Path::new(input))?;
+        let resolved = self.resolve_path(input, true)?;
+        self.reject_protected_capability(&resolved)?;
+        match resolved {
             Resolved::Workspace { remainder } => self
                 .dir
                 .remove_file(&remainder)
@@ -670,7 +676,9 @@ impl Workspace {
     fn write_inner(&self, input: &str, content: &[u8], mode: WriteMode) -> Result<(), String> {
         let path = Path::new(input);
         self.reject_policy_write(path)?;
-        match self.resolve_path(input, true)? {
+        let resolved = self.resolve_path(input, true)?;
+        self.reject_protected_capability(&resolved)?;
+        match resolved {
             Resolved::Workspace { remainder } => {
                 secure_dir_write(&self.dir, &remainder, content, mode)
             }
@@ -726,17 +734,54 @@ impl Workspace {
         if is_policy {
             return Err(".e-agent/config.toml controls sandbox and file capabilities; it must be modified by the user outside the agent".into());
         }
-        // The two models.toml files are owned by the user / the web model
-        // panel, exactly like the config policy file. A path that does not
+        // The models.toml files are owned by the user / the web model panel,
+        // exactly like the config policy file. The set is derived from the
+        // STARTUP anchor (a rerooted workspace keeps it, but changes `root`)
+        // plus every global config-dir candidate, and a path that does not
         // exist yet is compared lexically (the first `write` must be refused
         // too, not only a later overwrite).
-        if crate::config::models_file_paths(&self.root)
+        if self
+            .protected_models_paths()
             .iter()
             .any(|models| same_file(&target, models))
         {
-            return Err(
-                "models.toml is the model panel's file; edit it from the user side (the web UI or an editor) instead of the agent's file tools".into(),
-            );
+            return Err(models_write_message());
+        }
+        Ok(())
+    }
+
+    /// The write-protected `models.toml` set of this workspace:
+    /// - `<startup root>/.e-agent/models.toml` (the sibling of the STARTUP
+    ///   policy anchor, so a rerooted delegate protects the file the SERVER
+    ///   reads rather than the file under its own new root), and
+    /// - every global config-dir candidate's `models.toml` (the winning one
+    ///   exists today; a config.toml appearing in another candidate dir would
+    ///   make that one effective, so all of them are protected).
+    fn protected_models_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        paths.push(
+            self.policy_anchor
+                .with_file_name(crate::models_toml::MODELS_FILE_NAME),
+        );
+        paths.extend(crate::config::global_models_candidates());
+        paths
+    }
+
+    /// Reject a write whose SELECTED capability source materializes a
+    /// protected models.toml: `reject_policy_write` compares the requested
+    /// path, while an external root's canonical source can name the same file
+    /// through a different (alias) path.
+    fn reject_protected_capability(&self, resolved: &Resolved<'_>) -> Result<(), String> {
+        let host = match resolved {
+            Resolved::Workspace { remainder } => self.root.join(remainder),
+            Resolved::External { root, remainder } => root.source.join(remainder),
+        };
+        if self
+            .protected_models_paths()
+            .iter()
+            .any(|models| same_file(&host, models))
+        {
+            return Err(models_write_message());
         }
         Ok(())
     }
@@ -1242,13 +1287,41 @@ fn secure_dir_write(
 #[cfg(test)]
 mod tests;
 
+/// Canonicalize `path`, falling back to "canonicalize the deepest existing
+/// ancestor and re-join the rest" for a path that does not exist yet. Both
+/// sides of a comparison then agree on symlinked ancestors without creating
+/// anything — which is what catches a not-yet-created protected file reached
+/// through a symlinked capability source.
+pub(crate) fn canonical_deepest(path: &Path) -> PathBuf {
+    if let Ok(canonical) = crate::canonicalize_path(path) {
+        return canonical;
+    }
+    let mut existing = path;
+    let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
+    while let Some(parent) = existing.parent() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        suffix.push(name);
+        if let Ok(canonical) = crate::canonicalize_path(parent) {
+            let mut result = canonical;
+            for part in suffix.iter().rev() {
+                result.push(part);
+            }
+            return result;
+        }
+        existing = parent;
+    }
+    path.to_path_buf()
+}
+
+fn models_write_message() -> String {
+    "models.toml is the model panel's file; edit it from the user side (the web UI or an editor) instead of the agent's file tools".to_owned()
+}
+
 /// Whether two paths name the same file: lexical equality always counts (so a
 /// not-yet-created path is protected), and so does a canonical match when both
 /// exist (a symlink into the file).
 fn same_file(left: &Path, right: &Path) -> bool {
-    left == right
-        || crate::canonicalize_path(left)
-            .ok()
-            .zip(crate::canonicalize_path(right).ok())
-            .is_some_and(|(left, right)| left == right)
+    left == right || canonical_deepest(left) == canonical_deepest(right)
 }

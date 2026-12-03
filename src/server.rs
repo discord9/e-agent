@@ -2329,27 +2329,43 @@ async fn commit_models_edit(
             format!("the edited models.toml would not resolve: {failure:#}"),
         ));
     }
-    edit.commit().map_err(models_edit_error)?;
+    let committed = edit.commit().map_err(models_edit_error)?;
     let result = state.factory.reload_config();
     if let crate::session_factory::ReloadResult::Rejected(reason) = result {
-        let rollback = edit.rollback();
+        let rollback = committed.rollback();
         // Restore the in-memory signatures/sources of the rolled-back file.
-        let _ = state.factory.reload_config();
-        if let Err(failure) = rollback {
-            return Err((
+        // This second reload is part of the answer: if it fails too, the disk
+        // and the running state disagree and the response says so.
+        let restore = state.factory.reload_config();
+        let path = models_scope_path(state, scope)
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "<models.toml>".to_owned());
+        return Err(match (rollback, restore) {
+            (Ok(()), crate::session_factory::ReloadResult::Rejected(again)) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!(
-                    "the reload rejected the new models.toml ({reason}) and restoring {} failed: {failure:#}",
-                    models_scope_path(state, scope)
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_else(|_| "<models.toml>".to_owned())
+                    "the new models.toml was rejected by the reload ({reason}) and rolled back, but the runtime reload of the restored file also failed: {again}"
                 ),
-            ));
-        }
-        return Err(error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("the reload rejected the new models.toml and it was rolled back: {reason}"),
-        ));
+            ),
+            (Ok(()), _) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "the new models.toml was rejected by the reload and rolled back on disk: {reason}"
+                ),
+            ),
+            (Err(failure), restore) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!(
+                    "the reload rejected the new models.toml ({reason}); rolled back on disk but restoring {path} failed: {failure:#}; runtime reload after the failed rollback: {}",
+                    match restore {
+                        crate::session_factory::ReloadResult::Rejected(again) => {
+                            format!("rejected ({again})")
+                        }
+                        _ => "succeeded".to_owned(),
+                    }
+                ),
+            ),
+        });
     }
     Ok(())
 }
@@ -16716,5 +16732,90 @@ api_key_file = "missing-key"
         let (status, body) = request(&app, "GET", "/api/providers/locked/models", None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert!(body.contains("api_key_file"), "{body}");
+    }
+
+    /// P1-2: two servers that BOTH loaded "no global models.toml" cannot both
+    /// create it. `None` is a real base ("I observed absent"), so the second
+    /// writer gets a 409 instead of silently replacing the first one's file.
+    #[tokio::test]
+    async fn two_servers_that_both_loaded_absent_cannot_both_create_the_file() {
+        let env = ModelsEnv::new(Some(&models_config("")));
+        assert!(!env.global_models().exists());
+        let first = env.state();
+        let second = env.state();
+        let first_app = router(first);
+        let second_app = router(second);
+
+        let (status, body) = request(
+            &first_app,
+            "PUT",
+            "/api/models",
+            Some(r#"{"scope":"global","profile":"p1/m1","model":"from-a"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let after_a = std::fs::read_to_string(env.global_models()).unwrap();
+        assert!(after_a.contains("from-a"), "{after_a}");
+
+        let (status, body) = request(
+            &second_app,
+            "PUT",
+            "/api/models",
+            Some(r#"{"scope":"global","profile":"p1/m1","model":"from-b"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(
+            std::fs::read_to_string(env.global_models()).unwrap(),
+            after_a,
+            "the losing server never overwrites the file it never observed"
+        );
+    }
+
+    /// P1-3: a reload that rejects the just-written file rolls the DISK back
+    /// to its exact previous bytes, reports that in the response, and leaves
+    /// the runtime on the previous state.
+    #[tokio::test]
+    async fn reload_rejection_after_the_write_rolls_the_disk_back() {
+        let env = ModelsEnv::new(Some(&models_config("")));
+        let project = "[models.\"p1/m2\"]\nmodel = \"m2\"\n";
+        std::fs::write(env.project_models(), project).unwrap();
+        let state = env.state();
+        let app = router(state.clone());
+
+        // The pre-write validation passes; the reload that follows the commit
+        // is the one that fails.
+        crate::session_factory::FAIL_NEXT_RELOAD.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (status, body) = request(
+            &app,
+            "PUT",
+            "/api/models",
+            Some(r#"{"scope":"project","profile":"p1/m3","model":"m3"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(body.contains("rolled back on disk"), "{body}");
+        assert!(body.contains("injected reload failure"), "{body}");
+        assert_eq!(
+            std::fs::read_to_string(env.project_models()).unwrap(),
+            project,
+            "the rejected write is reverted byte for byte"
+        );
+        let config = state.factory.current_config().expect("config");
+        assert!(
+            config.resolve_profile("p1/m3").is_err(),
+            "the runtime never adopts the rejected profile"
+        );
+        assert_eq!(config.resolve_profile("p1/m2").unwrap().model, "m2");
+        // The rollback restored the runtime signatures too: a normal write
+        // works immediately afterwards.
+        let (status, body) = request(
+            &app,
+            "PUT",
+            "/api/models",
+            Some(r#"{"scope":"project","profile":"p1/m3","model":"m3"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 }

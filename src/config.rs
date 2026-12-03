@@ -737,6 +737,17 @@ pub fn global_models_path() -> Option<PathBuf> {
         .map(|path| path.with_file_name(crate::models_toml::MODELS_FILE_NAME))
 }
 
+/// Every global `models.toml` candidate, one per [`config_paths`] directory
+/// (they may not exist yet). The write-protection set uses all of them: a
+/// `config.toml` appearing in another candidate directory makes that
+/// directory's `models.toml` the effective one.
+pub fn global_models_candidates() -> Vec<PathBuf> {
+    config_paths()
+        .into_iter()
+        .map(|path| path.with_file_name(crate::models_toml::MODELS_FILE_NAME))
+        .collect()
+}
+
 /// Both models files, as the write-protection sets want them (they may not
 /// exist yet).
 pub fn models_file_paths(workspace: &Path) -> Vec<PathBuf> {

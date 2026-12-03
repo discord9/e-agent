@@ -25,6 +25,28 @@ does not yet follow semantic versioning strictly.
 
 ### Added
 
+- **`models.toml` writes are serialized and sandbox-protected** — a same-host
+  advisory `flock` on `<models.toml>.lock` now spans "compare → rename", and
+  "I observed the file absent" is a real base value, so two workspace servers
+  can no longer both create or both overwrite the shared global file (the
+  second gets a 409). The staged temporary file is created exclusively
+  (`O_EXCL`) under a random nonce, and a rollback only reverts a file that
+  still holds exactly the bytes that edit wrote. A reload that rejects a
+  just-written file reports the disk rollback (and any failure of the follow-up
+  runtime reload) in the response instead of hiding it.
+  Sandboxed `bash` now protects the GLOBAL `models.toml` independently of
+  `protect_git`: every writable view of the global config directory (workspace,
+  explicit writable root, writable alias destination, shared `/tmp`) gets a
+  read-only projection of that directory, so a shell cannot create, rewrite or
+  delete the file that decides its own model routing — with a fail-closed plan
+  when the workspace itself is that directory. `models.toml` in the project
+  `.e-agent` stays read-only through the existing policy-parent projection, and
+  the file tools now also refuse DELETING either file and resolve a symlinked
+  capability source before comparing. The hot-reload reader no longer reads
+  the disk before taking the state lock: read and publish are sequenced, so a
+  watcher read that started before an API write can never publish over the
+  newer state.
+
 - **Model profiles move to `models.toml`, with four sources and a web panel** —
   profiles can live in `~/.config/e-agent/models.toml` and
   `<workspace>/.e-agent/models.toml` (`[defaults]` plus

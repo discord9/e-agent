@@ -136,15 +136,27 @@ every rewrite regenerates the whole file with `toml::to_string`, so **comments
 are not preserved** (the file starts with `# Managed by e-agent; comments are
 not preserved`), only the submitted fields of an existing entry are updated, and
 a write that arrives while another workspace server already changed the file is
-refused with a `409` conflict. Every write is validated (main profile + every
-routed role + the touched profile) before it lands and rolled back if the
-hot reload rejects it.
+refused with a `409` conflict ("I observed this exact revision" — including
+"I observed the file absent"). The compare-and-rename runs under an advisory
+`flock` on `<models.toml>.lock`, so two workspace servers editing the same
+global file are serialized instead of racing. Every write is validated (main
+profile + every routed role + the touched profile) before it lands and rolled
+back if the hot reload rejects it (the rollback only touches a file that still
+holds exactly the bytes this edit wrote).
 
-The file tools refuse to write either `models.toml` (a not-yet-created one is
-protected too), and a sandboxed `bash` sees `<workspace>/.e-agent/models.toml`
+The file tools refuse to write or delete either `models.toml` (a not-yet-created
+one is protected too, and a symlinked capability source is resolved before the
+comparison), and a sandboxed `bash` sees `<workspace>/.e-agent/models.toml`
 read-only (the whole `.e-agent` projection is sealed read-only, so a missing file
-cannot be created). Without `[sandbox] enabled = true` the shell is **not**
-confined and can write those files: there is no promise there.
+cannot be created). The GLOBAL models file is protected independently of
+`protect_git` (which is a subagent option about `.git`): whenever the global
+config directory is writable inside the sandbox — through the workspace, an
+explicit writable root, a writable alias destination or the shared `/tmp` bind —
+that directory is mounted read-only over itself (and created empty first, so
+`models.toml` stays absent and uncreatable). A configuration whose workspace
+*is* the global config directory fails the plan closed rather than silently
+revoking the workspace's write authority. Without `[sandbox] enabled = true` the
+shell is **not** confined and can write those files: there is no promise there.
 
 ## Safety boundaries
 
@@ -1058,9 +1070,11 @@ starts.
 - No idle-runner GC, no shell-command classifier, and no forced turn ending for
   background waits.
 - `models.toml` has no migration tool, no comment-preserving rewrite, no
-  automatic "import every provider model as a profile" sweep, no per-profile
-  schema beyond the documented fields, and no lock file: concurrent editors are
-  handled by the read-compare-write 409, not by locking.
+  automatic "import every provider model as a profile" sweep, and no per-profile
+  schema beyond the documented fields. Concurrent editors are handled by an
+  advisory `models.toml.lock` (`flock`) around "compare → rename" plus the
+  read-compare-write 409 — a same-host mutex, not a distributed lock (an NFS or
+  SMB mount that ignores `flock` falls back to the compare alone).
 - MCP is local stdio servers only; no remote HTTP/SSE, OAuth, resources,
   prompts, or server restart.
 - Session links have no webhooks, no dedicated scheduler or process, and no
