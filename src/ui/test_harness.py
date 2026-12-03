@@ -982,6 +982,14 @@ async function main(){
           { kind: "pr", url: "https://github.com/acme/other/pull/47", label: "acme/other#47", short: "#47" }]),
         // 非 GitHub 的那一条跳过，同行的 GitHub 链接照画。
         sbRow("sid-nongithub", "非 GitHub 的 PR", [sbNonGithub, sbRef(33)]),
+        // 配了 `[ref_abbr]` 的仓库：服务端给的 `short` 是 `EE#123`，行内整串照印
+        // （不压缩、不去掉名字）；tooltip 仍是完整 `owner/repo#123`。
+        sbRow("sid-abbr", "简称仓库", [
+          { kind: "pr",
+            url: "https://github.com/GreptimeTeam/greptimedb-enterprise/pull/123",
+            label: "GreptimeTeam/greptimedb-enterprise#123", short: "EE#123" },
+          sbRef(21),
+        ]),
         sbRow("sid-plain", "没有链接的会话", []),
         // title 是可空的手工字段：无标题不代表「不是主会话」。
         sbRow("sid-no-title", null, [sbRef(31)]),
@@ -1058,6 +1066,15 @@ async function main(){
       focusedChk("the same number in two repos is two links, both drawn",
         sbDrawn(sbRowFor("跨仓库同号")) === "●47●47",
         "drawn=" + JSON.stringify(sbDrawn(sbRowFor("跨仓库同号"))));
+      const sbAbbrRow = sbRowFor("简称仓库");
+      const sbAbbrItems = sbAbbrRow ? sbAbbrRow.querySelectorAll(".tree-ref") : [];
+      focusedChk("[ref_abbr] the sidebar row prints the configured name (EE#123), tooltip keeps the full repo",
+        sbDrawn(sbAbbrRow) === "●EE#123●21"
+        && sbAbbrItems.length === 2
+        && sbAbbrItems[0].title === "GreptimeTeam/greptimedb-enterprise#123"
+        && sbAbbrItems[1].title === "#21",
+        "drawn=" + JSON.stringify(sbDrawn(sbAbbrRow))
+        + " tip=" + JSON.stringify(sbAbbrItems[0] && sbAbbrItems[0].title));
       focusedChk("a compressed item's tooltip still names the whole #number",
         (() => {
           const line = (sbRowFor("两个相邻编号") || { querySelector: () => null }).querySelector(".tree-refs");
@@ -1444,6 +1461,91 @@ async function main(){
       focusedChk("one chip per LINKED ref (a stack layer IS one of them, drawn in its group)",
         chips9.filter((c)=>c.getAttribute("data-ref-url")).length===9
         && chips9.length===9, "got "+chips9.length);
+      /* ---- `[ref_abbr]`：短名只在 chip 正文 --------------------------------
+         服务端在链接的仓库配了简称时给的 `short` 是 `EE#123` / `EE⧉66`；`label`
+         仍是完整身份（`owner/repo#123`）。chip 正文印短名（`⧉` 后照旧插一个
+         空格：`EE⧉ 66`），aria-label 和浮层的标题行保留完整仓库名 —— 短名只
+         替换 `owner/repo` 这一层前缀，任何地方都不冒充完整仓库名。 */
+      {
+        const abbrUrl="https://github.com/GreptimeTeam/greptimedb-enterprise/pull/123";
+        const abbrStackUrl="https://github.com/GreptimeTeam/greptimedb-enterprise/stack/66";
+        const savedRefs=state.sessionRefs.refs, savedStatuses=state.sessionRefs.statuses;
+        // #72 之后层是**真 PR 链接**（前端把每一层关联进 `refs`），所以这里
+        // 直接给两条真 PR ref：它们的 `short` 由后端 `ref_short` 给出
+        // （跨仓库 + 配了简称 → `EE#63`），`label` 是完整身份。
+        const eeLayerUrl=(n)=>"https://github.com/GreptimeTeam/greptimedb-enterprise/pull/"+n;
+        state.sessionRefs.refs=[
+          {kind:"pr", url:abbrUrl, label:"GreptimeTeam/greptimedb-enterprise#123", short:"EE#123"},
+          {kind:"stack", url:abbrStackUrl, label:"GreptimeTeam/greptimedb-enterprise⧉66", short:"EE⧉66"},
+          {kind:"pr", url:eeLayerUrl(63), label:"GreptimeTeam/greptimedb-enterprise#63", short:"EE#63"},
+          {kind:"pr", url:eeLayerUrl(64), label:"GreptimeTeam/greptimedb-enterprise#64", short:"EE#64"},
+        ];
+        // stack 文档的 `layers` 决定「哪几层的 PR 属于它」（顺序底 → 顶）；
+        // 层 chip 自己那颗点读的是它自己那条 `/refs/status`。
+        state.sessionRefs.statuses={
+          [abbrStackUrl]: {state:"open", state_line:"进行中",
+            layers:[{number:63,state:"open"},{number:64,state:"draft"}]},
+          [eeLayerUrl(63)]: {state:"open", state_line:"进行中"},
+          [eeLayerUrl(64)]: {state:"draft", state_line:"草稿"},
+        };
+        renderChatRefs();
+        const abbrChip=chipFor(abbrUrl);
+        const abbrLink=abbrChip ? abbrChip.querySelector(".chat-ref-link") : null;
+        const abbrPopLabel=abbrChip ? abbrChip.querySelector(".chat-ref-popover-label") : null;
+        const abbrStackChip=chipFor(abbrStackUrl);
+        const abbrStackLink=abbrStackChip ? abbrStackChip.querySelector(".chat-ref-link") : null;
+        focusedChk("[ref_abbr] prints the configured name in the chip body (EE#123)",
+          !!abbrLink && String(abbrLink.textContent)==="EE#123",
+          "text="+JSON.stringify(abbrLink && abbrLink.textContent));
+        focusedChk("[ref_abbr] keeps the whole repository in the aria-label and the popover title",
+          !!abbrLink && String(abbrLink.getAttribute("aria-label")||"").includes("greptimedb-enterprise")
+          && !!abbrPopLabel && String(abbrPopLabel.textContent||"").includes("greptimedb-enterprise"),
+          "aria="+JSON.stringify(abbrLink && abbrLink.getAttribute("aria-label"))
+          +" pop="+JSON.stringify(abbrPopLabel && abbrPopLabel.textContent));
+        focusedChk("[ref_abbr] a stack chip prints EE⧉ 66 (marker and name, one space)",
+          !!abbrStackLink && String(abbrStackLink.textContent)==="EE⧉ 66",
+          "text="+JSON.stringify(abbrStackLink && abbrStackLink.textContent));
+        const abbrGroup=abbrStackChip ? abbrStackChip.closest(".chat-ref-stack-group") : null;
+        const abbrLayerChips=abbrGroup ? [...abbrGroup.querySelectorAll(".chat-ref-chip.pr")] : [];
+        const abbrLayerTexts=abbrLayerChips.map((c)=>{
+          const a=c.querySelector(".chat-ref-link");
+          return a ? String(a.textContent) : "";
+        });
+        focusedChk("[ref_abbr] a cross-repo stack's layer chips carry the same name (EE#63 → EE#64)",
+          abbrLayerTexts.join("→")==="EE#63→EE#64",
+          "layers="+JSON.stringify(abbrLayerTexts));
+        const abbrLayerHrefs=abbrLayerChips.map((c)=>{
+          const a=c.querySelector(".chat-ref-link");
+          return a ? String(a.getAttribute("href")||"") : "";
+        });
+        focusedChk("[ref_abbr] that stack's layer chips are the REAL PR refs of its repository",
+          abbrLayerHrefs.join("|")
+            ==="https://github.com/GreptimeTeam/greptimedb-enterprise/pull/63"
+             +"|https://github.com/GreptimeTeam/greptimedb-enterprise/pull/64"
+          && abbrLayerChips.map((c)=>String(c.getAttribute("data-ref-url")||"")).join("|")
+            ===eeLayerUrl(63)+"|"+eeLayerUrl(64),
+          "hrefs="+JSON.stringify(abbrLayerHrefs)
+          +" urls="+JSON.stringify(abbrLayerChips.map((c)=>c.getAttribute("data-ref-url"))));
+        const abbrLayerArias=abbrLayerChips.map((c)=>{
+          const a=c.querySelector(".chat-ref-link");
+          return a ? String(a.getAttribute("aria-label")||"") : "";
+        });
+        const abbrLayerIdentities=abbrLayerChips.map((c)=>{
+          const row=c.querySelector(".chat-ref-popover-label");
+          return row ? String(row.textContent||"") : "";
+        });
+        focusedChk("[ref_abbr] a layer chip's identity row keeps the full owner/repo#N",
+          abbrLayerIdentities.join("|")
+            ==="GreptimeTeam/greptimedb-enterprise#63|GreptimeTeam/greptimedb-enterprise#64",
+          "identities="+JSON.stringify(abbrLayerIdentities));
+        focusedChk("[ref_abbr] a layer chip's aria-label keeps the full identity too",
+          abbrLayerArias.join("|")
+            ==="打开 GreptimeTeam/greptimedb-enterprise#63|打开 GreptimeTeam/greptimedb-enterprise#64",
+          "arias="+JSON.stringify(abbrLayerArias));
+        state.sessionRefs.refs=savedRefs;
+        state.sessionRefs.statuses=savedStatuses;
+        renderChatRefs();
+      }
       /* stack：**四颗各自独立的 chip** —— `(⧉ 10811): (● 10803) -> (● 10804) -> …`。
          stack 自己一颗（`.chat-ref-chip.stack`，`⧉` 和号之间有一个空格），紧跟一个
          纯文本 `:`（在 chip 外面），之后每层一颗**真的 PR chip**（`.chat-ref-chip.pr`：

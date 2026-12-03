@@ -1487,11 +1487,23 @@ fn apply_list_sessions_exclude(merged: &mut Vec<SessionMeta>, exclude: Option<&s
 /// derived label (`host/path`, `host/owner/repo#21`) for anything else,
 /// because a bare number there would name no object. (The sidebar row itself
 /// still draws PRs and issues only; a stack's number is carried, not shown.)
-fn session_ref_short(link: &crate::session_store::SessionRef) -> String {
+///
+/// `[ref_abbr]` replaces the `owner/repo` prefix with the configured name, so
+/// a cross-repository link reads `EE#21` / `EE⧉10811` instead of an
+/// unqualified number. The sidebar has no per-session `origin` (that would be
+/// one git read per row per 2 s poll), so it applies the abbreviation by
+/// REPOSITORY alone: unlike a chip it cannot carve out the session's own
+/// repository, and it keeps today's bare-number form when no name is
+/// configured.
+fn session_ref_short(
+    link: &crate::session_store::SessionRef,
+    abbr: &crate::config::RefAbbr,
+) -> String {
     crate::link_status::target(&link.kind, &link.url)
         .map(|target| {
+            let name = abbr.name_for_repo(&target.repo).unwrap_or_default();
             format!(
-                "{}{}",
+                "{name}{}{}",
                 crate::link_status::number_marker(&link.kind),
                 target.number
             )
@@ -1516,6 +1528,7 @@ fn session_ref_short(link: &crate::session_store::SessionRef) -> String {
 fn apply_session_refs(
     merged: &mut [SessionMeta],
     links: HashMap<String, Vec<crate::session_store::SessionRef>>,
+    abbr: &crate::config::RefAbbr,
 ) {
     for meta in merged {
         let Some(rows) = links.get(&meta.id) else {
@@ -1534,7 +1547,7 @@ fn apply_session_refs(
                 SessionRefRow {
                     url: link.url.clone(),
                     label: link.label.clone(),
-                    short: session_ref_short(link),
+                    short: session_ref_short(link, abbr),
                     kind: link.kind.clone(),
                     state: known.as_ref().map(|known| known.state.to_owned()),
                     // The SECOND axis of the same observation: the sidebar row
@@ -1798,6 +1811,10 @@ async fn list_sessions(
     }
     timing.merge_ms = merge_start.elapsed().as_millis();
     let phase_start = std::time::Instant::now();
+    // The `[ref_abbr]` names the rows print (`EE#21`) — one live snapshot for
+    // the whole list, taken from the factory's reloadable cell so a config
+    // edit shows up on the next poll without a restart.
+    let abbr = state.factory.ref_abbr().snapshot();
     // The sidebar row's PR/issue line: ONE batched read for the whole
     // workspace (never one query per session), cache-only for its state
     // tokens. It reads through the request's already-open store — the read
@@ -1829,7 +1846,7 @@ async fn list_sessions(
         }
     };
     match refs_result {
-        Ok(links) => apply_session_refs(&mut merged, links),
+        Ok(links) => apply_session_refs(&mut merged, links, &abbr),
         Err(error) => {
             tracing::warn!("e-agent: cannot list session links: {error:#}");
             degraded = true;
@@ -2199,6 +2216,7 @@ async fn session_btw(
             context_window: state.factory.main_context_window(),
             workspace: state.factory.workspace().clone(),
             sandbox: state.factory.sandbox_policy(),
+            ref_abbr: state.factory.ref_abbr(),
             read_only: state.factory.read_only(),
             background: session.background.clone(),
             sessions: session.sessions.clone(),
@@ -2579,9 +2597,12 @@ async fn session_goal_post(
 // ----------------------------------------------------------------------
 
 /// One chip. `label` is the full identity — the tooltip, `unlink_ref`, and the
-/// model-facing tool all use it; `short` is what the chip prints when the link
-/// lives in the session's OWN repository (`#27`, `#22`), because that
-/// session's `origin` already says which repository it is.
+/// model-facing tool all use it; `short` is what the chip prints: `#27` for a
+/// link in the session's OWN repository (that session's `origin` already says
+/// which repository it is), `EE#27` when the link's repository carries a
+/// `[ref_abbr]` name. The full repository name therefore stays in `label` —
+/// the popover and the `title` keep it — and the abbreviation only ever
+/// replaces the `owner/repo` prefix of the printed text.
 #[derive(Serialize)]
 struct RefChip {
     kind: String,
@@ -2599,17 +2620,19 @@ struct SessionLinksView {
     refs: Vec<RefChip>,
 }
 
-/// Chips for one session's rows: shorten exactly the links that point at the
-/// session's own repository. An unresolvable origin shortens nothing — "same
-/// repository" is a claim that needs evidence.
+/// Chips for one session's rows: shorten the links that point at the session's
+/// own repository (`#27`) or at a repository that has a `[ref_abbr]` name
+/// (`EE#27`). An unresolvable origin shortens nothing — "same repository" is a
+/// claim that needs evidence.
 async fn ref_chips(
     workspace: Option<&std::path::Path>,
     refs: Vec<crate::session_store::SessionRef>,
+    abbr: &crate::config::RefAbbr,
 ) -> Vec<RefChip> {
     let own = crate::tools::link_ref::origin_repo(workspace).await;
     refs.into_iter()
         .map(|link| RefChip {
-            short: crate::link_status::same_repo_short(&link.kind, &link.url, own.as_deref()),
+            short: crate::link_status::ref_short(&link.kind, &link.url, own.as_deref(), abbr),
             kind: link.kind,
             url: link.url,
             label: link.label,
@@ -2651,9 +2674,10 @@ async fn session_links(
         .await
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     let workspace = session_git_workspace(&state, live(&state, &id).ok().as_ref());
+    let abbr = state.factory.ref_abbr().snapshot();
     Ok(Json(SessionLinksView {
         supported: true,
-        refs: ref_chips(workspace.as_deref(), refs).await,
+        refs: ref_chips(workspace.as_deref(), refs, &abbr).await,
     }))
 }
 
@@ -2992,9 +3016,10 @@ async fn add_session_link(
         .add_ref(root, &id, &kind, &url)
         .await
         .map_err(|e| error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let abbr = state.factory.ref_abbr().snapshot();
     Ok(Json(SessionLinksView {
         supported: true,
-        refs: ref_chips(workspace.as_deref(), refs).await,
+        refs: ref_chips(workspace.as_deref(), refs, &abbr).await,
     }))
 }
 
@@ -3023,9 +3048,10 @@ async fn remove_session_link(
         crate::link_status::forget(&id, &removed.kind, &removed.url);
     }
     let workspace = session_git_workspace(&state, live(&state, &id).ok().as_ref());
+    let abbr = state.factory.ref_abbr().snapshot();
     Ok(Json(SessionLinksView {
         supported: true,
-        refs: ref_chips(workspace.as_deref(), refs).await,
+        refs: ref_chips(workspace.as_deref(), refs, &abbr).await,
     }))
 }
 
@@ -5209,7 +5235,7 @@ mod tests {
             map
         };
         let mut rows = vec![sample_meta("stopped-row", None, true, false, false)];
-        apply_session_refs(&mut rows, links());
+        apply_session_refs(&mut rows, links(), &crate::config::RefAbbr::default());
 
         let refs = &rows[0].refs;
         assert_eq!(refs.len(), 2, "both links are listed");
@@ -5230,7 +5256,7 @@ mod tests {
         // observation any more, so its ring and its reason go away. The state
         // stays — it is still the last thing this process saw.
         crate::ref_watch::stop_for_test("pr", stopped, true);
-        apply_session_refs(&mut rows, links());
+        apply_session_refs(&mut rows, links(), &crate::config::RefAbbr::default());
         let refs = &rows[0].refs;
         assert!(refs[0].blocked, "the live link keeps its ring");
         assert_eq!(refs[0].blockers, [BLOCKER_WORDS[1]]);
@@ -9785,7 +9811,12 @@ model = "deepseek-chat"
             ),
             link("link", "https://example.org/docs/x", "example.org/docs/x"),
         ];
-        let chips = ref_chips(Some(temp.path()), refs.clone()).await;
+        let chips = ref_chips(
+            Some(temp.path()),
+            refs.clone(),
+            &crate::config::RefAbbr::default(),
+        )
+        .await;
         assert_eq!(chips[0].short.as_deref(), Some("#27"));
         assert_eq!(chips[1].short.as_deref(), Some("#22"));
         assert_eq!(chips[2].short, None, "another repository keeps the prefix");
@@ -9793,7 +9824,7 @@ model = "deepseek-chat"
         assert_eq!(chips[4].short, None, "a plain link is never shortened");
         assert_eq!(chips[0].label, "acme/widget#27", "the full identity stays");
         assert!(
-            ref_chips(None, refs.clone())
+            ref_chips(None, refs.clone(), &crate::config::RefAbbr::default())
                 .await
                 .iter()
                 .all(|chip| chip.short.is_none()),
@@ -9801,12 +9832,118 @@ model = "deepseek-chat"
         );
         let bare = tempfile::tempdir().unwrap();
         assert!(
-            ref_chips(Some(bare.path()), refs)
+            ref_chips(Some(bare.path()), refs, &crate::config::RefAbbr::default())
                 .await
                 .iter()
                 .all(|chip| chip.short.is_none()),
             "a workspace without a GitHub origin shortens nothing"
         );
+    }
+
+    /// `[ref_abbr]` replaces exactly the `owner/repo` prefix a chip prints: a
+    /// configured repository reads `EE#123` / `EE⧉66`, the session's OWN
+    /// repository keeps its bare number, and a third repository with no
+    /// configured name keeps the qualified label. `label` (the popover, the
+    /// tooltip, `unlink_ref` and the model-facing tool) never changes — the
+    /// abbreviation is display and input only, and the URL stays canonical.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn ref_abbr_names_chips_and_sidebar_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["remote", "add", "origin", "git@github.com:acme/widget.git"],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(temp.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let link = |kind: &str, url: &str, label: &str| crate::session_store::SessionRef {
+            kind: kind.into(),
+            url: url.into(),
+            label: label.into(),
+        };
+        let refs = vec![
+            link(
+                "pr",
+                "https://github.com/greptimeteam/greptimedb-enterprise/pull/123",
+                "greptimeteam/greptimedb-enterprise#123",
+            ),
+            link(
+                "pr",
+                "https://github.com/acme/widget/pull/27",
+                "acme/widget#27",
+            ),
+            link("pr", "https://github.com/acme/other/pull/5", "acme/other#5"),
+            link(
+                "stack",
+                "https://github.com/greptimeteam/greptimedb-enterprise/stack/66",
+                "greptimeteam/greptimedb-enterprise\u{29c9}66",
+            ),
+        ];
+        let abbr = crate::config::RefAbbr::parse(
+            &[(
+                "EE".to_owned(),
+                "https://github.com/GreptimeTeam/greptimedb-enterprise".to_owned(),
+            )]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
+        let chips = ref_chips(Some(temp.path()), refs.clone(), &abbr).await;
+        assert_eq!(chips[0].short.as_deref(), Some("EE#123"));
+        assert_eq!(
+            chips[1].short.as_deref(),
+            Some("#27"),
+            "the session's own repository keeps its bare number"
+        );
+        assert_eq!(
+            chips[2].short, None,
+            "a repository with no abbreviation keeps the qualified label"
+        );
+        assert_eq!(
+            chips[3].short.as_deref(),
+            Some("EE\u{29c9}66"),
+            "a stack wears its own marker, and the name replaces its prefix"
+        );
+        assert_eq!(
+            chips[0].label, "greptimeteam/greptimedb-enterprise#123",
+            "the full identity the popover and `unlink_ref` use is untouched"
+        );
+        assert_eq!(
+            chips[0].url, "https://github.com/greptimeteam/greptimedb-enterprise/pull/123",
+            "the stored identity is still the canonical URL"
+        );
+
+        // The sidebar row has no per-session `origin`, so it applies the
+        // abbreviation by repository alone: the same links read `EE#123`,
+        // `#27` (no name configured for `acme/widget`), `#5` (today's bare
+        // number) and `EE⧉66`.
+        let rows: Vec<String> = refs
+            .iter()
+            .map(|link| session_ref_short(link, &abbr))
+            .collect();
+        assert_eq!(rows, ["EE#123", "#27", "#5", "EE\u{29c9}66"]);
+        // An abbreviated repository that IS the session's own keeps the bare
+        // number on a chip (same-repo wins) while the sidebar, which cannot
+        // resolve an origin, prints the name.
+        let own_abbr = crate::config::RefAbbr::parse(
+            &[("me".to_owned(), "acme/widget".to_owned())]
+                .into_iter()
+                .collect(),
+        )
+        .unwrap();
+        let own = link(
+            "pr",
+            "https://github.com/acme/widget/pull/27",
+            "acme/widget#27",
+        );
+        let own_chips = ref_chips(Some(temp.path()), vec![own.clone()], &own_abbr).await;
+        assert_eq!(own_chips[0].short.as_deref(), Some("#27"));
+        assert_eq!(session_ref_short(&own, &own_abbr), "me#27");
     }
 
     /// The chip label of the session's OWN repository survives a MIXED-CASE
@@ -9861,6 +9998,7 @@ model = "deepseek-chat"
                 Some(temp.path()),
                 "mixed",
                 &arguments,
+                &crate::config::RefAbbr::default(),
             )
             .await
             .expect("add");
@@ -9873,7 +10011,7 @@ model = "deepseek-chat"
             ["acme/widget#27", "acme/other#27"],
             "the number form stored the mixed-case origin's repo canonically"
         );
-        let chips = ref_chips(Some(temp.path()), refs).await;
+        let chips = ref_chips(Some(temp.path()), refs, &crate::config::RefAbbr::default()).await;
         assert_eq!(
             chips[0].short.as_deref(),
             Some("#27"),

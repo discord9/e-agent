@@ -438,6 +438,9 @@ pub struct Delegate {
     /// The session factory's `[sandbox]` cell, inherited by every subagent's
     /// bash tool.
     sandbox: crate::config::SandboxPolicy,
+    /// The session factory's `[ref_abbr]` cell, inherited by every subagent's
+    /// `link_ref` tool.
+    ref_abbr: crate::config::RefAbbrPolicy,
     /// Parent session's background-task record (workspace root + session
     /// name + the store that owns the record), so subagent delegates are
     /// recorded alongside bash background tasks and trigger the "killed on
@@ -516,6 +519,27 @@ struct RolePlan {
     protect_git: bool,
 }
 
+/// The ONE place a CHILD runner (delegate, btw fork, `fork: true`) is bound to
+/// its session context:
+///
+/// - Git resolution reads the child's own workspace — a child working in repo
+///   B must never record repo A's pull request because the parent's
+///   persistence root happens to be repo A;
+/// - `[ref_abbr]` is the PARENT's live cell, so every child accepts the same
+///   names and follows the same reloads (the runner snapshots it per
+///   `link_ref` call).
+///
+/// Both halves are one function so the three child paths can never drift.
+pub(crate) fn bind_child_runner(
+    runner: crate::runner::SessionRunner,
+    workspace_root: std::path::PathBuf,
+    ref_abbr: crate::config::RefAbbrPolicy,
+) -> crate::runner::SessionRunner {
+    runner
+        .with_link_workspace(workspace_root)
+        .with_ref_abbr(ref_abbr)
+}
+
 /// A delegated task plus the role template (if any) that shapes the
 /// subagent's system prompt.
 struct DelegatedTask {
@@ -533,6 +557,9 @@ struct DelegatedTask {
     /// enforce the protection and fails closed instead.
     protect_git: bool,
     sandbox: crate::config::SandboxPolicy,
+    /// The factory's `[ref_abbr]` cell: the child's `link_ref` accepts the
+    /// same abbreviations the parent's does, and follows the same reloads.
+    ref_abbr: crate::config::RefAbbrPolicy,
     /// True for a btw fork: an interactive side conversation, not a one-shot
     /// delegated task. Swaps the system instructions (no "return a concise
     /// final answer" — the user keeps replying) and pairs with a
@@ -615,6 +642,7 @@ impl Delegate {
             subagent_model_source: self.subagent_model_source.clone(),
             roles_root: self.roles_root.clone(),
             sandbox: self.sandbox.clone(),
+            ref_abbr: self.ref_abbr.clone(),
             record_in: self.record_in.clone(),
             local_sessions: self.local_sessions.clone(),
             persist_backend: self.persist_backend.clone(),
@@ -726,6 +754,7 @@ impl Delegate {
             subagent_model_source: None,
             roles_root: None,
             sandbox: crate::config::SandboxPolicy::fixed(None),
+            ref_abbr: crate::config::RefAbbrPolicy::default(),
             record_in: None,
             local_sessions: crate::session_factory::LocalSessionRegistry::default(),
             persist_backend: SessionBackend::default(),
@@ -799,6 +828,13 @@ impl Delegate {
     /// tool (a snapshot is never converted back into a cell here).
     pub fn with_sandbox(mut self, sandbox: crate::config::SandboxPolicy) -> Self {
         self.sandbox = sandbox;
+        self
+    }
+
+    /// Share the session factory's `[ref_abbr]` cell with every subagent's
+    /// `link_ref` tool (a snapshot per call, so reloads are live).
+    pub fn with_ref_abbr(mut self, ref_abbr: crate::config::RefAbbrPolicy) -> Self {
+        self.ref_abbr = ref_abbr;
         self
     }
 
@@ -1021,7 +1057,7 @@ impl Delegate {
         // but its Git resolution must read its own workspace: a child working
         // in repo B must never record repo A's pull request because the
         // parent's persistence root happens to be repo A.
-        let runner = runner.with_link_workspace(link_workspace);
+        let runner = bind_child_runner(runner, link_workspace, task.ref_abbr.clone());
         let runner = runner.with_background_tasks(background.clone());
         let runner_task = runner.start(Some(task.task));
         Ok((handle, runner_task))
@@ -1220,9 +1256,16 @@ impl Delegate {
         )
         .await
         .map_err(|e| format!("fork failed: {e:#}"))?;
-        // Same rule as a plain delegate: rows under the persistence root,
-        // Git resolution in the child's own workspace.
-        let runner = runner.with_link_workspace(workspace.root().to_path_buf());
+        // Same rule as a plain delegate (one place, `bind_child_runner`):
+        // rows under the persistence root, Git resolution in the child's own
+        // workspace, and the PARENT's live `[ref_abbr]` cell — so this fork's
+        // `link_ref` accepts the same names, and a reload reaches a running
+        // fork on its next call.
+        let runner = bind_child_runner(
+            runner,
+            workspace.root().to_path_buf(),
+            self.ref_abbr.clone(),
+        );
         // The fork child's own background bash tasks are projected onto its
         // session by its runner (main's single writer), exactly like
         // `start_runner`/btw: the registry lives in the shared parent
@@ -1456,6 +1499,9 @@ pub struct BtwContext {
     /// The parent's `[sandbox]` cell (a fork shares it, so a later reload
     /// applies to the fork's next command too).
     pub sandbox: crate::config::SandboxPolicy,
+    /// The parent's `[ref_abbr]` cell: the fork's `link_ref` reads the same
+    /// abbreviations, live.
+    pub ref_abbr: crate::config::RefAbbrPolicy,
     /// Read-only policy inherited from the parent session.
     pub read_only: bool,
     /// Shared running-task registry: the btw task-panel entry and the
@@ -1541,6 +1587,7 @@ pub async fn spawn_btw_subagent(
         context_window,
         workspace,
         sandbox,
+        ref_abbr,
         read_only,
         background,
         sessions,
@@ -1616,6 +1663,7 @@ pub async fn spawn_btw_subagent(
             // subagent default (protect .git).
             protect_git: true,
             sandbox,
+            ref_abbr,
             interactive: true,
         },
         persist,
@@ -2171,8 +2219,9 @@ impl Tool for Delegate {
         let meta_role = role.clone();
         let parent_session_id = self.record_in.as_ref().map(|record| record.session.clone());
         let persist_root = persist.root.clone();
-        // The subagent shares the parent's cell, so it follows reloads.
+        // The subagent shares the parent's cells, so it follows reloads.
         let task_sandbox = self.sandbox.clone();
+        let task_ref_abbr = self.ref_abbr.clone();
         let parent_endpoint = self.parent_endpoint.clone();
         // The same live parent endpoint registers this child's task id in the
         // parent's Goal-admission set from the `on_id` hook below — before the
@@ -2191,6 +2240,7 @@ impl Tool for Delegate {
                 read_only,
                 protect_git,
                 sandbox: task_sandbox,
+                ref_abbr: task_ref_abbr,
                 interactive: false,
             },
             persist,

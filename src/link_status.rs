@@ -486,20 +486,40 @@ pub(crate) fn number_marker(kind: &str) -> &'static str {
     if kind == "stack" { "\u{29c9}" } else { "#" }
 }
 
-/// `#27` (`⧉10811` for a stack) when this link names a GitHub object in
-/// `own_repo` (the session's own origin), `None` otherwise: another repo or
-/// host keeps the qualified label, and without a resolvable origin nothing is
-/// shortened — "same repository" is a claim that needs evidence.
+/// The chip's short text for one GitHub object, or `None` when the link keeps
+/// its qualified label (`owner/repo#27`):
+///
+/// - `#27` (`⧉10811` for a stack) when the link is in `own_repo`, the
+///   session's own origin — that session's `origin` already says which
+///   repository it is;
+/// - `EE#27` when the link's repository has a `[ref_abbr]` name, which
+///   replaces exactly the `owner/repo` prefix of the label (an abbreviation
+///   is a display alias; the stored URL is untouched);
+/// - otherwise nothing: another repository without an abbreviation (or a
+///   foreign host) keeps the full label, and without a resolvable origin
+///   nothing is shortened — "same repository" is a claim that needs evidence.
+///
+/// The own-repository comparison wins over an abbreviation: the same-repo
+/// rule is what keeps this session's own PRs readable as `#27`, and a user
+/// who abbreviates their own repository still sees the bare number.
 ///
 /// The comparison is ASCII-case-insensitive because a GitHub `owner/repo` is:
 /// the stored link is canonicalized to lowercase, while the origin remote keeps
 /// the case the human typed (`git@github.com:Acme/Widget.git` → `Acme/Widget`),
 /// and an exact compare would keep the prefix on the session's OWN repository.
-pub(crate) fn same_repo_short(kind: &str, url: &str, own_repo: Option<&str>) -> Option<String> {
+pub(crate) fn ref_short(
+    kind: &str,
+    url: &str,
+    own_repo: Option<&str>,
+    abbr: &crate::config::RefAbbr,
+) -> Option<String> {
     let target = target(kind, url)?;
-    own_repo
-        .is_some_and(|own| own.eq_ignore_ascii_case(&target.repo))
-        .then(|| format!("{}{}", number_marker(kind), target.number))
+    let name = if own_repo.is_some_and(|own| own.eq_ignore_ascii_case(&target.repo)) {
+        String::new()
+    } else {
+        abbr.name_for_repo(&target.repo)?.to_owned()
+    };
+    Some(format!("{name}{}{}", number_marker(kind), target.number))
 }
 
 /// Ask `gh` about one link.
@@ -3077,12 +3097,13 @@ mod tests {
     /// and a PR/issue number keeps its `#`.
     #[test]
     fn a_stack_number_wears_its_own_marker() {
+        let none = crate::config::RefAbbr::default();
         let stack = "https://github.com/acme/widget/stack/10811";
         assert_eq!(
-            same_repo_short("stack", stack, Some("acme/widget")).as_deref(),
+            ref_short("stack", stack, Some("acme/widget"), &none).as_deref(),
             Some("\u{29c9}10811")
         );
-        assert_eq!(same_repo_short("stack", stack, Some("acme/other")), None);
+        assert_eq!(ref_short("stack", stack, Some("acme/other"), &none), None);
         assert_eq!(number_marker("stack"), "\u{29c9}");
         assert_eq!(number_marker("pr"), "#");
         assert_eq!(number_marker("issue"), "#");
@@ -3090,17 +3111,84 @@ mod tests {
 
     #[test]
     fn only_the_sessions_own_repository_is_shortened() {
+        let none = crate::config::RefAbbr::default();
         let url = "https://github.com/acme/widget/pull/27";
         assert_eq!(
-            same_repo_short("pr", url, Some("acme/widget")).as_deref(),
+            ref_short("pr", url, Some("acme/widget"), &none).as_deref(),
             Some("#27")
         );
-        assert_eq!(same_repo_short("pr", url, Some("acme/other")), None);
+        assert_eq!(ref_short("pr", url, Some("acme/other"), &none), None);
         // No resolvable origin: no claim of "same repository".
-        assert_eq!(same_repo_short("pr", url, None), None);
+        assert_eq!(ref_short("pr", url, None, &none), None);
         // A plain link or a foreign host is never shortened.
         assert_eq!(
-            same_repo_short("link", "https://acme/widget/pull/27", Some("acme/widget")),
+            ref_short(
+                "link",
+                "https://acme/widget/pull/27",
+                Some("acme/widget"),
+                &none
+            ),
+            None
+        );
+    }
+
+    /// `[ref_abbr]` replaces exactly the `owner/repo` prefix — a configured
+    /// repository reads `EE#27` / `EE⧉10811`, an unconfigured one keeps `None`
+    /// (the caller then prints the full label), and the session's OWN
+    /// repository keeps the bare number even when it is abbreviated.
+    #[test]
+    fn a_configured_abbreviation_replaces_the_repository_prefix() {
+        let abbr = crate::config::RefAbbr::parse(
+            &[
+                ("EE".to_owned(), "acme/widget".to_owned()),
+                (
+                    "gt".to_owned(),
+                    "https://github.com/GreptimeTeam/greptimedb".to_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap();
+        assert_eq!(
+            ref_short("pr", "https://github.com/acme/widget/pull/123", None, &abbr).as_deref(),
+            Some("EE#123")
+        );
+        assert_eq!(
+            ref_short(
+                "pr",
+                "https://github.com/acme/widget/pull/123",
+                Some("acme/else"),
+                &abbr
+            )
+            .as_deref(),
+            Some("EE#123")
+        );
+        // The session's own repository beats the abbreviation: `same_repo`
+        // is what makes a branch's own `#27` readable.
+        assert_eq!(
+            ref_short(
+                "pr",
+                "https://github.com/acme/widget/pull/123",
+                Some("Acme/Widget"),
+                &abbr
+            )
+            .as_deref(),
+            Some("#123")
+        );
+        assert_eq!(
+            ref_short(
+                "stack",
+                "https://github.com/greptimeteam/greptimedb/stack/66",
+                None,
+                &abbr
+            )
+            .as_deref(),
+            Some("gt\u{29c9}66")
+        );
+        // A third repository with no configured name keeps the full label.
+        assert_eq!(
+            ref_short("pr", "https://github.com/acme/other/pull/5", None, &abbr),
             None
         );
     }

@@ -1953,6 +1953,9 @@ frame_height = 208
 idle_row = 0
 idle_frames = 8
 loop_ms = 1200
+
+[ref_abbr]
+EE = "https://github.com/GreptimeTeam/greptimedb-enterprise"
 "#,
     ))
     .unwrap();
@@ -1972,6 +1975,10 @@ loop_ms = 1200
     assert!(config.bash.is_some());
     assert!(config.tui.is_some());
     assert!(config.pet.is_some());
+    assert_eq!(
+        config.ref_abbr().unwrap().repo("EE"),
+        Some("greptimeteam/greptimedb-enterprise")
+    );
 }
 
 #[test]
@@ -3115,6 +3122,8 @@ enabled = false
 timeout_secs = 9
 [background]
 timeout_secs = 11
+[ref_abbr]
+EE = "acme/enterprise"
 "#,
     )
     .unwrap();
@@ -3151,6 +3160,11 @@ timeout_secs = 11
     assert_eq!(
         resolve_background_timeout(Some(&merged), &ws).unwrap(),
         Some(Duration::from_secs(11))
+    );
+    // ref_abbr: merged by name, so a project-only name is a project name.
+    assert_eq!(
+        merged.ref_abbr().unwrap().repo("EE"),
+        Some("acme/enterprise")
     );
 }
 
@@ -3829,4 +3843,263 @@ model = "k3"
     )
     .unwrap();
     assert!(config.merged_with_project(&project).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// `[ref_abbr]` — short names for the repositories this user links often.
+// ---------------------------------------------------------------------------
+
+/// The table is read in BOTH directions: a name resolves to the repository a
+/// `ref` binds to, and a repository resolves to the name a chip prints.
+#[test]
+fn ref_abbr_parses_both_directions_and_normalizes_bare_values() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = Config::from_path(&write_config(
+        temp.path(),
+        r#"
+[ref_abbr]
+EE = "https://github.com/GreptimeTeam/greptimedb-enterprise"
+gt = "GreptimeTeam/greptimedb"
+plain = "owner/repo"
+dotgit = "https://github.com/owner/thing.git"
+trailing = "https://github.com/Owner/Trailing/"
+"#,
+    ))
+    .unwrap();
+    let abbr = config.ref_abbr().unwrap();
+    // Every value ends up as the canonical lowercase `owner/repo`.
+    assert_eq!(
+        abbr.repo("EE"),
+        Some("greptimeteam/greptimedb-enterprise"),
+        "a full URL is lowercased like every stored identity"
+    );
+    assert_eq!(
+        abbr.repo("gt"),
+        Some("greptimeteam/greptimedb"),
+        "the `github.com/owner/repo` spelling is accepted"
+    );
+    assert_eq!(abbr.repo("plain"), Some("owner/repo"), "so is `owner/repo`");
+    assert_eq!(
+        abbr.repo("dotgit"),
+        Some("owner/thing"),
+        "`.git` is dropped"
+    );
+    assert_eq!(abbr.repo("trailing"), Some("owner/trailing"));
+    // Reverse lookup is case-insensitive, because the alias is configured
+    // however the user typed it while the stored URL is lowercase.
+    assert_eq!(
+        abbr.name_for_repo("greptimeteam/greptimedb-enterprise"),
+        Some("EE")
+    );
+    assert_eq!(
+        abbr.name_for_repo("GreptimeTeam/Greptimedb-Enterprise"),
+        Some("EE")
+    );
+    assert_eq!(abbr.name_for_repo("nobody/else"), None);
+    assert_eq!(abbr.repo("ee"), None, "names are case-sensitive keys");
+}
+
+/// A project `[ref_abbr]` merges **by name**, like `[models]`: the project
+/// replaces the same-named entry and keeps every global name it does not
+/// mention.
+#[test]
+fn ref_abbr_merges_by_name_with_the_project_layer() {
+    let temp = tempfile::tempdir().unwrap();
+    let global = Config::from_path(&write_config(
+        temp.path(),
+        r#"
+[ref_abbr]
+EE = "https://github.com/GreptimeTeam/greptimedb-enterprise"
+gt = "https://github.com/GreptimeTeam/greptimedb"
+"#,
+    ))
+    .unwrap();
+    let ws = temp.path().join("ws");
+    std::fs::create_dir_all(ws.join(".e-agent")).unwrap();
+    std::fs::write(
+        ws.join(".e-agent/config.toml"),
+        "[ref_abbr]\nEE = \"https://github.com/acme/enterprise\"\nmine = \"acme/widget\"\n",
+    )
+    .unwrap();
+    let merged = global.merged_with_project(&ws).unwrap();
+    let abbr = merged.ref_abbr().unwrap();
+    assert_eq!(
+        abbr.repo("EE"),
+        Some("acme/enterprise"),
+        "the project replaces the same-named abbreviation"
+    );
+    assert_eq!(
+        abbr.repo("gt"),
+        Some("greptimeteam/greptimedb"),
+        "a global abbreviation the project does not name survives"
+    );
+    assert_eq!(abbr.repo("mine"), Some("acme/widget"));
+    assert_eq!(
+        abbr.name_for_repo("greptimeteam/greptimedb-enterprise"),
+        None,
+        "the replaced global repository no longer has a name"
+    );
+
+    // No project `[ref_abbr]` keeps the global table untouched.
+    std::fs::write(ws.join(".e-agent/config.toml"), "").unwrap();
+    let inherited = global.merged_with_project(&ws).unwrap().ref_abbr().unwrap();
+    assert_eq!(
+        inherited.repo("EE"),
+        Some("greptimeteam/greptimedb-enterprise")
+    );
+    assert_eq!(inherited.repo("mine"), None);
+}
+
+/// An unusable name refuses startup and NAMES the key: `#`, `/` and spaces
+/// are the separators that spell `owner/repo#N`, so a name carrying one could
+/// not be told apart from it.
+#[test]
+fn ref_abbr_refuses_an_unusable_name_and_names_the_key() {
+    for (name, why) in [
+        ("\"E E\"", "a space"),
+        ("\"E/E\"", "a slash"),
+        ("\"E#E\"", "a hash"),
+        ("\"\"", "an empty name"),
+        ("\"ABCDEFGHIJKLMNOPQ\"", "17 characters"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let error = Config::from_path(&write_config(
+            temp.path(),
+            &format!("[ref_abbr]\n{name} = \"https://github.com/acme/widget\"\n"),
+        ))
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("not a usable abbreviation"),
+            "{why} must be refused: {message}"
+        );
+        assert!(
+            message.contains("1-16"),
+            "the refusal says what a name may be: {message}"
+        );
+    }
+    // 16 characters is still accepted.
+    let temp = tempfile::tempdir().unwrap();
+    let config = Config::from_path(&write_config(
+        temp.path(),
+        "[ref_abbr]\nABCDEFGHIJKLMNOP = \"https://github.com/acme/widget\"\n",
+    ))
+    .unwrap();
+    assert_eq!(
+        config.ref_abbr().unwrap().repo("ABCDEFGHIJKLMNOP"),
+        Some("acme/widget")
+    );
+}
+
+/// A value must be a repository ROOT: the abbreviation stands for a
+/// repository, and a value that silently kept a tail would make `EE#1` and
+/// `EE/pull/1` disagree.
+#[test]
+fn ref_abbr_refuses_a_value_that_is_not_a_repository_root() {
+    for (value, why) in [
+        ("\"https://github.com/acme/widget/pull/27\"", "a PR URL"),
+        (
+            "\"https://github.com/acme/widget/issues/27\"",
+            "an issue URL",
+        ),
+        ("\"https://github.com/acme\"", "no repository"),
+        (
+            "\"https://github.com/acme/widget/tree/main\"",
+            "a deeper path",
+        ),
+        ("\"https://gitlab.com/acme/widget\"", "another host"),
+        (
+            "\"https://github.com:8443/acme/widget\"",
+            "a port is not github.com",
+        ),
+        (
+            "\"https://github.com/acme/widget?tab=readme\"",
+            "a query is not the identity",
+        ),
+        ("\"not a url\"", "not a URL at all"),
+        ("\"\"", "empty"),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let error = Config::from_path(&write_config(
+            temp.path(),
+            &format!("[ref_abbr]\nEE = {value}\n"),
+        ))
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("[ref_abbr] EE"),
+            "{why} must be refused and the key named: {message}"
+        );
+    }
+}
+
+/// One abbreviation per repository: two names for one repository would make
+/// the reverse lookup (what a chip prints) arbitrary.
+#[test]
+fn ref_abbr_refuses_two_names_for_one_repository() {
+    let temp = tempfile::tempdir().unwrap();
+    let error = Config::from_path(&write_config(
+        temp.path(),
+        r#"
+[ref_abbr]
+EE = "https://github.com/GreptimeTeam/greptimedb-enterprise"
+ee = "GreptimeTeam/greptimedb-enterprise"
+"#,
+    ))
+    .unwrap_err();
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("one abbreviation per repository"),
+        "{message}"
+    );
+}
+
+/// A project `[ref_abbr]` that duplicates a global repository is a parse-time
+/// failure too: the merged table is validated, not the two halves.
+#[test]
+fn ref_abbr_project_duplicate_repository_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let global = Config::from_path(&write_config(
+        temp.path(),
+        "[ref_abbr]\nEE = \"https://github.com/GreptimeTeam/greptimedb-enterprise\"\n",
+    ))
+    .unwrap();
+    let ws = temp.path().join("ws");
+    std::fs::create_dir_all(ws.join(".e-agent")).unwrap();
+    std::fs::write(
+        ws.join(".e-agent/config.toml"),
+        "[ref_abbr]\nmine = \"greptimeteam/greptimedb-enterprise\"\n",
+    )
+    .unwrap();
+    let error = global.merged_with_project(&ws).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("one abbreviation per repository"),
+        "{error:#}"
+    );
+}
+
+/// The `[ref_abbr]` section is part of the parsed-sections fixture: an
+/// unknown key inside it still fails `deny_unknown_fields`, and a project
+/// file may carry it (it is merged, not refused).
+#[test]
+fn ref_abbr_section_is_known_at_both_layers() {
+    let temp = tempfile::tempdir().unwrap();
+    let global = Config::from_path(&write_config(
+        temp.path(),
+        "[ref_abbr]\nEE = \"https://github.com/acme/widget\"\n",
+    ))
+    .unwrap();
+    assert!(global.ref_abbr.is_some());
+    let ws = temp.path().join("ws");
+    std::fs::create_dir_all(ws.join(".e-agent")).unwrap();
+    std::fs::write(
+        ws.join(".e-agent/config.toml"),
+        "[ref_abbr]\n[ref_abbr.extra]\n",
+    )
+    .unwrap();
+    let error = global.merged_with_project(&ws).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("cannot parse project config"),
+        "{error:#}"
+    );
 }

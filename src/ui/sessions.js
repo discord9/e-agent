@@ -4636,24 +4636,30 @@ function sidebarRefPrefixLen(prev, next) {
    （`gitlab.example.com/acme/widget#14`）——把尾巴上的 `14` 当编号画成 `●14`
    就是在说一个不存在的对象，所以这一条跳过，不是「退化成数字」。 */
 const SIDEBAR_REF_NUMBER = /^#?(\d+)$/;
+/* `[ref_abbr]` 形式：短名 + `#` + 号（`EE#123`）。服务端在链接的仓库配了简称
+   时给的就是这一种 `short`；正文照印整串，只有纯编号才做前缀压缩。 */
+const SIDEBAR_REF_ABBR = /^[A-Za-z0-9_-]{1,16}#(\d+)$/;
 
-/* 一条链接的编号；不是编号就返回空串。 */
+/* 一条链接的编号：`#21` 和 `EE#123` 都给出号；不是编号就返回空串。 */
 function sidebarRefNumber(ref) {
-  const match = SIDEBAR_REF_NUMBER.exec(String((ref && ref.short) || "").trim());
+  const short = String((ref && ref.short) || "").trim();
+  const match = SIDEBAR_REF_NUMBER.exec(short) || SIDEBAR_REF_ABBR.exec(short);
   return match ? match[1] : "";
 }
 
 /* 侧边栏行里要不要画的编号：只收 GitHub PR/issue（普通 URL 链接不进这一行），
-   且 `short` 必须整串是编号；完全相同的编号只出现一次。 */
+   且 `short` 必须整串是编号；完全相同的编号只出现一次。`qualified` 是配了
+   `[ref_abbr]` 时的整串短名（`EE#123`），纯编号条目为 null。 */
 function sidebarRefEntries(refs) {
   const out = [];
   for (const ref of Array.isArray(refs) ? refs : []) {
     if (!ref || typeof ref !== "object") continue;
     if (ref.kind !== "pr" && ref.kind !== "issue") continue;
+    const short = String((ref && ref.short) || "").trim();
     const number = sidebarRefNumber(ref);
     // URL 才是链接的身份：不同仓库的 #47 是两条链接，不能按编号去重（那会藏掉一条）。
     if (!number || out.some((entry) => entry.ref.url === ref.url)) continue;
-    out.push({ ref, number });
+    out.push({ ref, number, qualified: SIDEBAR_REF_ABBR.test(short) ? short : null });
   }
   return out;
 }
@@ -4762,7 +4768,11 @@ function sidebarRefTip(wsId, sessionId, ref) {
   // 状态词来自这一行自己的 `state`，不依赖 memo：否则列表有状态、memo 没命中时
   // tooltip 会只剩一个编号。
   const word = CHAT_REF_STATE_WORDS[ref.state] || "";
-  let tip = "#" + number + (word ? " " + word : "");
+  // `[ref_abbr]` 只改行内正文：tooltip 用完整 label（`owner/repo#123`），
+  // 短名不冒充完整仓库名。
+  const qualified = SIDEBAR_REF_ABBR.test(String((ref && ref.short) || "").trim());
+  const full = String((ref && ref.label) || "");
+  let tip = (qualified && full ? full : "#" + number) + (word ? " " + word : "");
   // 原因只来自**这一行自己的那次观测**：服务端把同一条 last-known 的
   // `blockers` 放在 refs[] 里（和 `state`、`blocked` 同一份），这里只读它。
   // memo 只补充未解决评论数；从别处的 state_line 里猜原因会把另一次观测的
@@ -4828,12 +4838,16 @@ function buildSidebarRefs(s, wsId) {
   const line = el("div", "tree-refs");
   const tips = [];
   let prev = "";
-  for (const { ref, number } of entries) {
+  for (const { ref, number, qualified } of entries) {
+    // 配了 `[ref_abbr]` 的链接印整串 `EE#123`：短名是仓库的身份，压掉前缀就
+    // 没人知道那是什么号了（压缩只做在纯编号上）。
     // 第一个写全；之后的共同前缀够长才省略（对比紧邻的上一个「编号」本身）。
-    const shared = prev ? sidebarRefPrefixLen(prev, number) : 0;
+    const shared = qualified || !prev ? 0 : sidebarRefPrefixLen(prev, number);
     // 共同前缀吃掉整个编号（跨仓库同号）时不省：`●…` 会读不出数字。
-    const drawn = shared >= 2 && number.length > shared ? "\u2026" + number.slice(shared) : number;
-    prev = number;
+    const drawn = qualified
+      ? qualified
+      : (shared >= 2 && number.length > shared ? "\u2026" + number.slice(shared) : number);
+    prev = qualified ? "" : number;
     const item = el("span", "tree-ref");
     // 没观测过也有一颗空心灰环：编号从不单独出现，也不冒充某种状态。类名和
     // 胶囊走同一个 chatRefDotClass（state + blocked + stale），两处不会漂移。

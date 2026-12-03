@@ -32,6 +32,11 @@
          `refs` 里的不重复发），所以层 chip 的点来自 `/refs/status` 里**它自己那
          一条**，心跳改一层就只动那一颗。被关掉一层的 stack 里，stack 自己是
          `open + blocked`（空心蓝环带 + 右半橙块），层 chip 各自照常画自己的点。
+      8. `[ref_abbr]`：配了简称的跨仓库仓库，它的 PR chip 正文印 `EE#123`、
+         浮层身份行 / `aria-label` 仍是完整 `owner/repo#123`；一条跨仓库的简称
+         stack（`EE⧉66`）的每一层同样是**真链接**，所以层 chip 直接印后端给的
+         `EE#63 → EE#64`（`ref_short` 的答案），浮层身份行同样保留完整
+         `owner/repo#63`。
 
 为什么放在 e2e：这些断言要的是**真实产品链路** —— mock 的 `/refs`、`/refs/status`
 响应经过胶囊渲染、`pollRound` 的 2 秒 tick、`applyChatRefStatus` 的就地同步，
@@ -87,6 +92,17 @@ def layer_ref(number):
 
 # 五条 PR + 两条 stack + 六条普通链接：普通链接只为把条带撑到溢出（滚轮用例），
 # 没有状态也没有点。
+# `[ref_abbr]`：服务端给配了简称的仓库返回 `short` = `EE#123`，`label` 仍是完整
+# 身份（`owner/repo#123`）。它排在最后：前面的序/计数断言都按位置取值。
+URL_EE = "https://github.com/GreptimeTeam/greptimedb-enterprise/pull/123"
+# 跨仓库的简称 stack：层 PR 和 stack 在**同一个仓库**，所以层 chip 也带简称
+# （`EE#63 → EE#64`）；同仓库的 stack（上面两条）仍是 `#10803 → …`。
+URL_EE_STACK = "https://github.com/GreptimeTeam/greptimedb-enterprise/stack/66"
+EE_STACK_LAYERS = [
+    {"number": 63, "state": "open", "draft": False},
+    {"number": 64, "state": "draft", "draft": True},
+]
+
 MAIN_REFS = [
     {"url": URL_A, "kind": "pr", "label": "acme/widget#1", "short": "#1"},
     {"url": URL_B, "kind": "pr", "label": "acme/widget#2", "short": "#2"},
@@ -99,12 +115,50 @@ MAIN_REFS = [
     {"url": "https://docs.acme.dev/rfc/%02d-refs-chips" % n, "kind": "link",
      "label": "docs.acme.dev/rfc/%02d" % n, "short": "docs/rfc-%02d-chips" % n}
     for n in range(1, 7)
+] + [
+    {"url": URL_EE, "kind": "pr",
+     "label": "GreptimeTeam/greptimedb-enterprise#123", "short": "EE#123"},
+    {"url": URL_EE_STACK, "kind": "stack",
+     "label": "GreptimeTeam/greptimedb-enterprise\u29c966", "short": "EE\u29c966"},
 ]
 
-# 条带上的 chip 数（不是链接数）：普通链接/PR 一条一颗；stack 一条 = stack 自己一颗
-# + 每一层一颗，而那一层是前端读到 `layers` 之后自己关联进来的**真链接**（见
-# `LINKED_MAIN_REFS`），所以最终是初始 13 条 + 7 层 = 20 颗。
-LINKED_MAIN_REFS = MAIN_REFS + [layer_ref(l["number"]) for l in ALL_STACK_LAYERS]
+# ── `[ref_abbr]` 的层：跨仓库 stack 的每一层同样是**真链接**，它的 `short` 由
+# 后端 `ref_short` 给（跨仓库 + 配了简称 → `EE#63`），`label` 是完整身份
+# （`GreptimeTeam/greptimedb-enterprise#63`）。前端不再需要任何前缀逻辑。
+def ee_layer_url(number):
+    return URL_EE_STACK.rsplit("/stack/", 1)[0] + "/pull/" + str(number)
+
+
+def ee_layer_ref(number):
+    return {"url": ee_layer_url(number), "kind": "pr",
+            "label": "GreptimeTeam/greptimedb-enterprise#" + str(number),
+            "short": "EE#" + str(number)}
+
+
+def ref_for_layer_url(url):
+    """哪一条层链接落进 `refs` 时是什么样（服务端会这么回答）。"""
+    number = int(url.rsplit("/", 1)[1])
+    if url.startswith(URL_EE_STACK.rsplit("/stack/", 1)[0] + "/"):
+        return ee_layer_ref(number)
+    return layer_ref(number)
+
+
+# 层的 canonical PR URL，按前端关联的顺序（`refs` 顺序：URL_S → URL_T →
+# URL_EE_STACK）。
+ALL_LAYER_URLS = [layer_url(l["number"]) for l in ALL_STACK_LAYERS] \
+    + [ee_layer_url(l["number"]) for l in EE_STACK_LAYERS]
+ALL_LAYER_REFS = [ref_for_layer_url(url) for url in ALL_LAYER_URLS]
+# (canonical URL, layer)：`/refs/status` 给每一层发一行状态。
+ALL_LAYER_ROWS = [(layer_url(l["number"]), l) for l in ALL_STACK_LAYERS] \
+    + [(ee_layer_url(l["number"]), l) for l in EE_STACK_LAYERS]
+# 一层自己的状态词（层是真链接，chip 上那颗点读的是它自己那条 `/refs/status`）。
+STATE_WORDS = {"draft": "草稿", "open": "进行中",
+               "closed": "已关闭", "merged": "已合并"}
+
+# 条带上的 chip 数（不是链接数）：普通链接/PR 一条一颗；stack 一条 = stack 自己
+# 一颗 + 每一层一颗，而那一层是前端读到 `layers` 之后自己关联进来的**真链接**
+# （见 `LINKED_MAIN_REFS`）。
+LINKED_MAIN_REFS = MAIN_REFS + ALL_LAYER_REFS
 MAIN_CHIPS = len(LINKED_MAIN_REFS)
 
 PLAIN_REFS = [
@@ -187,13 +241,16 @@ def statuses(phase):
                   layers=STACK_LAYERS),
         URL_T: ST("open", "进行中 · 层已关闭 · 3 层 · 底层 #10797 进行中",
                   blocked=True, blockers=["层已关闭"], layers=BLOCKED_STACK_LAYERS),
+        # 配了 `[ref_abbr]` 的跨仓库 stack：它自己的 `short` 是 `EE⧉66`，层 chip
+        # 的前缀跟着它（见 `chatRefAbbrPrefix`）。
+        URL_EE_STACK: ST("open", "进行中 · 2 层 · 底层 #63 进行中",
+                         layers=EE_STACK_LAYERS),
     }
     # 每一层自己的状态：层在前端是**真链接**，chip 上那颗点读的是这一条，不是
     # stack 文档里 `layers[i].state` 的投影（那条只决定 stack 自己那颗点）。
-    for layer in ALL_STACK_LAYERS:
-        out[layer_url(layer["number"])] = ST(
-            layer["state"], {"draft": "草稿", "open": "进行中",
-                             "closed": "已关闭", "merged": "已合并"}[layer["state"]])
+    # 两条同仓库 stack 的 7 层 + 跨仓库简称 stack（URL_EE_STACK）的 2 层。
+    for url, layer in ALL_LAYER_ROWS:
+        out[url] = ST(layer["state"], STATE_WORDS[layer["state"]])
     if phase >= 2:
         out[URL_A] = ST("open", "进行中 · 合并冲突", blocked=True,
                         failing=["ci/e2e"], unresolved=2)
@@ -262,8 +319,9 @@ async def run_refs_chips(c):
         refs = refs_by_sid.setdefault(sid, [])
         only = body.get("url")
         if only and not any(r["url"] == only for r in refs):
-            number = int(only.rsplit("/", 1)[1])
-            refs.append(layer_ref(number))
+            # 服务端给回来的就是那一行真 PR 链接：同仓库的 `#N`，跨仓库简称仓库
+            # 的 `EE#N`（`ref_short` 的答案，label 是完整 `owner/repo#N`）。
+            refs.append(ref_for_layer_url(only))
         return await route.fulfill(
             status=200, content_type="application/json",
             body=json.dumps({"supported": True, "refs": refs}))
@@ -371,13 +429,15 @@ async def run_refs_chips(c):
     # 存储）。层因此不是替身：它有 `data-ref-url`、有自己的 `×`、有自己的状态，
     # 也自然出现在侧栏的链接行里。
     main_posts = [p["body"].get("url") for p in add_posts if p["sid"] == MAIN]
-    c.check("前端为 stack 的每一层各发一次 POST /refs（7 层 → 7 次，URL 就是 /pull/N）",
-            main_posts == [layer_url(l["number"]) for l in ALL_STACK_LAYERS],
-            str(main_posts))
-    c.check("…没有一条链接被画两次（20 颗 chip = 13 条原有链接 + 7 层，各画在自己的组里）",
+    c.check("前端为 stack 的每一层各发一次 POST /refs（%d 层 → %d 次，URL 就是那一层的"
+            " canonical /pull/N，跨仓库 stack 也走同一条路）"
+            % (len(ALL_LAYER_URLS), len(ALL_LAYER_URLS)),
+            main_posts == ALL_LAYER_URLS, str(main_posts))
+    c.check("…没有一条链接被画两次（%d 颗 chip = %d 条初始链接 + %d 层，各画在自己的组里）"
+            % (MAIN_CHIPS, len(MAIN_REFS), len(ALL_LAYER_URLS)),
             len(order) == len(set(order)) == MAIN_CHIPS == len(LINKED_MAIN_REFS),
             "order=%d unique=%d chips=%d" % (len(order), len(set(order)), MAIN_CHIPS))
-    layer_urls = [layer_url(l["number"]) for l in ALL_STACK_LAYERS]
+    layer_urls = list(ALL_LAYER_URLS)
     c.check("…链接表里每一层只有一条（同一条 canonical URL 不重复关联）",
             await c.ev("() => {"
                        "  const refs = (state.sessionRefs && state.sessionRefs.refs) || [];"
@@ -418,6 +478,81 @@ async def run_refs_chips(c):
         ".chat-ref-chip.link .chat-ref-dot", "els => els.length")
     c.check("普通链接（kind=link）没有状态点：从未观测不等于 unknown",
             plain_dots == 0, "dots=%d" % plain_dots)
+
+    # ---- `[ref_abbr]`：短名只在 chip 正文，完整仓库名留在 tooltip/浮层 -----
+    abbr = await c.page.evaluate("""() => {
+      const chip = document.querySelector('.chat-ref-chip[data-ref-url="%s"]');
+      if (!chip) return null;
+      const link = chip.querySelector('.chat-ref-link');
+      const pop = chip.querySelector('.chat-ref-popover-label');
+      return {
+        text: link ? link.textContent : null,
+        aria: link ? link.getAttribute('aria-label') : null,
+        pop: pop ? pop.textContent : null,
+      };
+    }""" % URL_EE)
+    c.check("[ref_abbr] chip 正文印简称 `EE#123`（不是 owner/repo#123）",
+            bool(abbr) and abbr["text"] == "EE#123", str(abbr))
+    c.check("[ref_abbr] 完整仓库名保留在 tooltip（aria-label）与浮层标题行里",
+            bool(abbr) and "greptimedb-enterprise" in (abbr["aria"] or "")
+            and "greptimedb-enterprise" in (abbr["pop"] or ""), str(abbr))
+
+    # ---- 跨仓库的简称 stack：它自己的 chip 和每一层（真链接）都带简称 ------
+    # #72 之后层是真 PR 链接（前端 POST 进来的 `/refs` 行），所以层 chip 的
+    # `short` 就是后端 `ref_short` 给出的 `EE#63` —— 前端不再有前缀逻辑。
+    # 同仓库的 stack（URL_S）仍是 `#10803 → …`。
+    abbr_stack = await c.page.evaluate("""() => {
+      const chip = document.querySelector('.chat-ref-chip[data-ref-url="%s"]');
+      const group = chip && chip.closest('.chat-ref-stack-group');
+      if (!group || !chip) return null;
+      const layers = [...group.querySelectorAll('.chat-ref-chip.pr')];
+      const text = (n) => {
+        const a = n.querySelector('.chat-ref-link');
+        return a ? a.textContent : '';
+      };
+      const aria = (n) => {
+        const a = n.querySelector('.chat-ref-link');
+        return a ? a.getAttribute('aria-label') : '';
+      };
+      const identity = (n) => {
+        const row = n.querySelector('.chat-ref-popover-label');
+        return row ? row.textContent : '';
+      };
+      return {
+        stack: text(chip),
+        layers: layers.map(text),
+        urls: layers.map((n) => n.getAttribute('data-ref-url')),
+        arias: layers.map(aria),
+        identities: layers.map(identity),
+        removes: layers.map((n) => n.querySelectorAll('.chat-ref-remove').length),
+        hrefs: layers
+          .map((n) => (n.querySelector('.chat-ref-link') || {}).getAttribute
+            ? n.querySelector('.chat-ref-link').getAttribute('href') : ''),
+      };
+    }""" % URL_EE_STACK)
+    c.check("[ref_abbr] 跨仓库 stack 的 chip 印 `EE⧉ 66`",
+            bool(abbr_stack) and abbr_stack["stack"] == "EE\u29c9 66", str(abbr_stack))
+    c.check("[ref_abbr] 它的层是无简称前缀的**真 PR 链接**：`EE#63 → EE#64`，"
+            "每条有自己的 data-ref-url 和 `×`",
+            bool(abbr_stack) and abbr_stack["layers"] == ["EE#63", "EE#64"]
+            and abbr_stack["urls"] == [ee_layer_url(63), ee_layer_url(64)]
+            and abbr_stack["removes"] == [1, 1],
+            str(abbr_stack))
+    c.check("[ref_abbr] 层 chip 的浮层身份行是完整 `owner/repo#63`（不是裸 `#63`）",
+            bool(abbr_stack) and abbr_stack["identities"]
+            == ["GreptimeTeam/greptimedb-enterprise#63",
+                "GreptimeTeam/greptimedb-enterprise#64"],
+            str(abbr_stack))
+    c.check("[ref_abbr] 层 chip 的 aria-label 也保留完整身份（短名只在 chip 正文）",
+            bool(abbr_stack) and abbr_stack["arias"]
+            == ["打开 GreptimeTeam/greptimedb-enterprise#63",
+                "打开 GreptimeTeam/greptimedb-enterprise#64"],
+            str(abbr_stack))
+    c.check("[ref_abbr] 层 chip 仍链到那个仓库的真实 PR",
+            bool(abbr_stack) and abbr_stack["hrefs"]
+            == ["https://github.com/GreptimeTeam/greptimedb-enterprise/pull/63",
+                "https://github.com/GreptimeTeam/greptimedb-enterprise/pull/64"],
+            str(abbr_stack))
 
     # ---- stack：一组 chip（stack 自己一颗 + 每层一颗 PR chip）------------
     # 形状：`(⧉ 10811): (● 10803) -> (● 10804) -> (● 10691) -> (● 10810)`。

@@ -58,6 +58,14 @@ pub struct Config {
     /// a project-level section replaces the global section wholesale.
     #[serde(default)]
     pet: Option<PetConfig>,
+    /// Optional `[ref_abbr]` map: a short name for a repository this user
+    /// links often (`EE = "https://github.com/GreptimeTeam/greptimedb-enterprise"`).
+    /// Display and input alias only — the stored link stays its canonical
+    /// URL. Merged **by name**, like `[models]`: a project name replaces the
+    /// same-named global one, other names survive. Validated by
+    /// [`Config::ref_abbr`], which every consumer goes through.
+    #[serde(default)]
+    ref_abbr: Option<HashMap<String, String>>,
     #[serde(skip)]
     path: PathBuf,
     /// Sanitized source snapshots retained solely for reload diagnostics.
@@ -284,6 +292,106 @@ impl SandboxPolicy {
     /// Install an already-validated policy (config reload).
     pub fn replace(&self, policy: Option<Sandbox>) {
         *self.0.write().unwrap() = policy;
+    }
+}
+
+/// The validated `[ref_abbr]` map: a short name for a repository this user
+/// links often, both directions.
+///
+/// The alias is DISPLAY AND INPUT ONLY. A stored link is still its canonical
+/// URL (`https://github.com/owner/repo/pull/123`), so renaming or dropping an
+/// abbreviation never rewrites a row: the map only decides what a chip prints
+/// (`EE#123`) and what `link_ref`'s `ref` accepts (`EE#123`,
+/// `EE/issues/45`, `EE/stack/66`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RefAbbr {
+    /// Short name -> `owner/repo` (lowercased, like every stored identity).
+    by_name: HashMap<String, String>,
+    /// `owner/repo` -> short name, for display.
+    by_repo: HashMap<String, String>,
+}
+
+/// The longest accepted abbreviation. The charset and the length are what
+/// keep a name unambiguous against the `owner/repo#N` readings of `ref`.
+pub const REF_ABBR_MAX_LEN: usize = 16;
+
+impl RefAbbr {
+    /// Validate one `[ref_abbr]` table into its two lookups.
+    ///
+    /// A name is 1..=[`REF_ABBR_MAX_LEN`] characters of `A-Z a-z 0-9 _ -`: no
+    /// `#`, `/` or space, because those are the separators that spell
+    /// `owner/repo#N` — a name carrying one could not be told apart from it.
+    /// A value must be a GitHub repository ROOT (see
+    /// `session_store::canonical_repo_root`). One abbreviation per
+    /// repository: two names for one repository would make the reverse
+    /// lookup arbitrary.
+    pub fn parse(raw: &HashMap<String, String>) -> anyhow::Result<Self> {
+        let mut abbr = Self::default();
+        // Sorted, so a bad table always reports the same key first.
+        let mut names: Vec<&String> = raw.keys().collect();
+        names.sort();
+        for name in names {
+            let usable = !name.is_empty()
+                && name.len() <= REF_ABBR_MAX_LEN
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if !usable {
+                bail!(
+                    "[ref_abbr] key {name:?} is not a usable abbreviation: use 1-{REF_ABBR_MAX_LEN} \
+                     characters of A-Z a-z 0-9 `_` `-` (no `#`, `/` or spaces)"
+                );
+            }
+            let repo = crate::session_store::canonical_repo_root(&raw[name])
+                .map_err(|why| anyhow!("[ref_abbr] {name} = {:?}: {why}", raw[name]))?;
+            if let Some(other) = abbr.by_repo.get(&repo) {
+                bail!(
+                    "[ref_abbr] {name:?} and {other:?} both name the repository {repo}: one \
+                     abbreviation per repository"
+                );
+            }
+            abbr.by_name.insert(name.clone(), repo.clone());
+            abbr.by_repo.insert(repo, name.clone());
+        }
+        Ok(abbr)
+    }
+
+    /// The `owner/repo` a short name stands for, if it is configured.
+    pub fn repo(&self, name: &str) -> Option<&str> {
+        self.by_name.get(name).map(String::as_str)
+    }
+
+    /// The short name a repository is displayed as, if one is configured.
+    /// `owner/repo` is case-insensitive (the alias is configured however the
+    /// user typed it, the stored URL is lowercase).
+    pub fn name_for_repo(&self, repo: &str) -> Option<&str> {
+        self.by_repo
+            .get(&repo.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+}
+
+/// Shared `[ref_abbr]` cell, exactly like [`SandboxPolicy`]: the session
+/// factory owns one and replaces it in place on a config reload, the link
+/// tools and the web chip/sidebar renderers take a snapshot per call — so a
+/// newly added abbreviation is live without a restart.
+#[derive(Clone, Debug, Default)]
+pub struct RefAbbrPolicy(Arc<RwLock<RefAbbr>>);
+
+impl RefAbbrPolicy {
+    /// A cell nobody reloads (tests, subagent forks built directly).
+    pub fn fixed(abbr: RefAbbr) -> Self {
+        Self(Arc::new(RwLock::new(abbr)))
+    }
+
+    /// The map in force right now.
+    pub fn snapshot(&self) -> RefAbbr {
+        self.0.read().unwrap().clone()
+    }
+
+    /// Install an already-validated map (config reload).
+    pub fn replace(&self, abbr: RefAbbr) {
+        *self.0.write().unwrap() = abbr;
     }
 }
 
@@ -628,6 +736,10 @@ impl Config {
     /// - `[pet]`: replaced **wholesale**, matching `[tui]`; omitted fields
     ///   use the built-in sprite defaults, while an absent project section
     ///   keeps the global pet section.
+    /// - `[ref_abbr]`: merged **by name**, like `[models]` — a project
+    ///   abbreviation replaces the same-named global one (and its repository
+    ///   is re-validated against the merged table), abbreviations the project
+    ///   does not define keep their global values.
     ///
     /// `[sandbox]`, `[background]` and `[bash]` are not merged here: they
     /// keep their workspace-aware resolvers (`resolve_sandbox`,
@@ -687,7 +799,28 @@ impl Config {
         if let Some(pet) = project.pet {
             merged.pet = Some(pet);
         }
+        if let Some(abbr) = project.ref_abbr {
+            merged
+                .ref_abbr
+                .get_or_insert_with(HashMap::new)
+                .extend(abbr);
+            // Validate the MERGED table: a project name that duplicates a
+            // global repository (or a bad project value) must fail here, not
+            // on the first chip that tries to render it.
+            merged.ref_abbr()?;
+        }
         Ok(merged)
+    }
+
+    /// The validated `[ref_abbr]` map. Validation happens on load (see
+    /// [`Config::from_path`]) so a bad key or a non-root value refuses
+    /// startup — this re-runs it for callers that only hold an in-memory
+    /// config, and never caches: a hot reload swaps the whole config.
+    pub fn ref_abbr(&self) -> anyhow::Result<RefAbbr> {
+        match &self.ref_abbr {
+            Some(raw) => RefAbbr::parse(raw),
+            None => Ok(RefAbbr::default()),
+        }
     }
 
     pub(crate) fn diagnostic_sources(&self) -> (Option<&toml::Value>, Option<&toml::Value>) {
@@ -706,6 +839,13 @@ impl Config {
             .with_context(|| format!("cannot parse config diagnostics {}", path.display()))?;
         config.path = path.to_path_buf();
         config.diagnostic_global = Some(sanitize_diagnostic_source(diagnostic));
+        // `[ref_abbr]` is validated HERE, not at first use: an unusable name
+        // or a value that is not a repository root refuses startup with the
+        // key named, instead of surfacing later as a chip that renders
+        // wrongly or a `ref` that cannot be read.
+        config
+            .ref_abbr()
+            .with_context(|| format!("cannot use [ref_abbr] in {}", path.display()))?;
         Ok(config)
     }
 
@@ -1411,7 +1551,7 @@ pub fn resolve_background_timeout(
 /// silent ignore — the file is an override layer, so a misspelled section
 /// would otherwise be silently dropped. Every legal section is declared
 /// below: the merged ones (`default`, `[models]`, `[mcp]`, `[roles]`,
-/// `[tui]`, `[pet]`) are applied by `merged_with_project`; `[sandbox]`, `[bash]`,
+/// `[tui]`, `[pet]`, `[ref_abbr]`) are applied by `merged_with_project`; `[sandbox]`, `[bash]`,
 /// `[background]` is consumed by its own workspace-aware resolver; and `[providers]`, `[web_search]`,
 /// `[session]` are white-listed for compatibility — they parse but stay
 /// global-only and are silently ignored by the project layer (a project
@@ -1443,6 +1583,9 @@ struct ProjectConfig {
     tui: Option<TuiConfig>,
     /// Whole-section `[pet]` replacement; absent keeps the global section.
     pet: Option<PetConfig>,
+    /// `[ref_abbr]` entries, merged **by name** over the global table (see
+    /// `merged_with_project`).
+    ref_abbr: Option<HashMap<String, String>>,
     /// Global-only sections white-listed for compatibility: parsed so the
     /// project file does not fail `deny_unknown_fields`, but never merged
     /// into the effective config (see the struct doc).

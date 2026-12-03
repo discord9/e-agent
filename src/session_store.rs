@@ -1011,6 +1011,102 @@ pub(crate) fn canonical_ref_url(raw: &str) -> Result<String, String> {
     })
 }
 
+/// The `owner/repo` (lowercased, like every stored identity) a `[ref_abbr]`
+/// value names: a GitHub repository ROOT.
+///
+/// The two bare spellings a `repo` argument already accepts — `owner/repo`
+/// and `github.com/owner/repo` — are normalized to a URL first and then read
+/// by the same URL parser everything else uses, so a configured value can
+/// never mean something this crate would not accept as that repository.
+/// Anything that is not EXACTLY the root — `/pull/N`, `/pull/N/files`, a
+/// deeper path, a port, a query, a fragment, another host — is refused: the
+/// abbreviation stands for a repository, not for an object, and a value that
+/// silently kept a tail would make `EE#1` and `EE/pull/1` disagree.
+pub(crate) fn canonical_repo_root(raw: &str) -> Result<String, String> {
+    let text = raw.trim().trim_end_matches('/');
+    if text.is_empty() {
+        return Err("must be a GitHub repository root, e.g. https://github.com/owner/repo".into());
+    }
+    let normalized = if text.contains("://") {
+        text.to_owned()
+    } else {
+        let bare = text.trim_start_matches('/');
+        // A bare host prefix is matched CASE-INSENSITIVELY: `GITHUB.COM/o/r`
+        // names the same repository as `github.com/o/r`, exactly like the
+        // `repo` argument and the `origin` remote already accept it. Only the
+        // prefix is compared this way — the path keeps its own case (and is
+        // lowercased below, like every stored identity).
+        let lowered = bare.to_ascii_lowercase();
+        let path = ["github.com/", "www.github.com/"]
+            .iter()
+            .find_map(|prefix| {
+                lowered
+                    .starts_with(prefix)
+                    .then(|| bare.get(prefix.len()..).unwrap_or_default())
+            })
+            .unwrap_or(bare);
+        format!("https://github.com/{path}")
+    };
+    // An EXPLICIT port is refused by reading the authority of the RAW text:
+    // `url::Url` drops a default port (`https://github.com:443/o/r` parses
+    // with `port() == None`), so a check on the parsed URL alone would accept
+    // a spelling the `repo` argument refuses. After normalization there is
+    // always a scheme, and the authority is everything before the first `/`,
+    // `?` or `#` (any `user@` is refused later, by `parse_ref_url`).
+    //
+    // The raw authority must BE github.com, spelled exactly: `url::Url`
+    // normalizes away what this check is for — it drops a `:443`, skips extra
+    // slashes (`https:///github.com:8443/…`) and treats backslashes as
+    // slashes (`https://\/github.com:443/…`) — so a port check written
+    // against the raw text can be bypassed by a spelling the parser accepts.
+    // The raw authority is split on `/`, `\`, `?` and `#` and must equal the
+    // host (case-insensitively); everything else — a port, a user, any other
+    // spelling — is not a repository root. The parsed check below stays as
+    // the second gate.
+    let raw_authority = normalized
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or_default()
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if !raw_authority.eq_ignore_ascii_case("github.com")
+        && !raw_authority.eq_ignore_ascii_case("www.github.com")
+    {
+        return Err(
+            "must be a GitHub repository root with no port, user or odd spelling, e.g. https://github.com/owner/repo"
+                .into(),
+        );
+    }
+    let parsed = parse_ref_url(&normalized)?;
+    // The second gate: a NON-DEFAULT port `Url` kept (the default one is
+    // dropped by `Url`, which is why the raw check above exists).
+    if parsed.port().is_some() || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(
+            "must be a repository root: no port, query or fragment, e.g. https://github.com/owner/repo"
+                .into(),
+        );
+    }
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    if host.strip_prefix("www.").unwrap_or(&host) != "github.com" {
+        return Err("must be a github.com repository (another host is not served here, and its URL shape differs)".into());
+    }
+    let segments = url_segments(&parsed);
+    let [owner, repo] = segments.as_slice() else {
+        return Err(
+            "must be a repository ROOT such as https://github.com/owner/repo, with no /pull/N or deeper path"
+                .into(),
+        );
+    };
+    // A clone URL (`.../widget.git`) names the same repository — the same
+    // rule the `repo` argument and the `origin` remote already follow.
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    if repo.is_empty() {
+        return Err("must be a repository root, e.g. https://github.com/owner/repo".into());
+    }
+    Ok(format!("{owner}/{repo}").to_ascii_lowercase())
+}
+
 /// The kind a stored row must be UPGRADED to, when a later build learned to
 /// read what its URL denotes.
 ///
@@ -5971,6 +6067,98 @@ mod shared_helpers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `[ref_abbr]` value names a repository ROOT, and the two spellings the
+    /// `repo` argument accepts are read exactly the same way — including a
+    /// bare host in ANOTHER CASE (`GITHUB.COM/o/r`), which is one repository
+    /// spelled two ways.
+    #[test]
+    fn a_repo_root_accepts_the_bare_spellings_and_any_host_case() {
+        for (raw, expected) in [
+            ("https://github.com/acme/widget", "acme/widget"),
+            ("https://www.github.com/acme/widget", "acme/widget"),
+            ("owner/repo", "owner/repo"),
+            ("/owner/repo", "owner/repo"),
+            ("github.com/owner/repo", "owner/repo"),
+            ("www.github.com/owner/repo", "owner/repo"),
+            // Host case is not the repository's identity: the `repo` argument
+            // and the `origin` remote already accept `GITHUB.COM`.
+            ("GITHUB.COM/Owner/Widget", "owner/widget"),
+            ("WWW.GitHub.Com/owner/repo", "owner/repo"),
+            ("GitHub.com/owner/repo", "owner/repo"),
+            // A clone URL and a trailing slash name the same root.
+            ("https://github.com/owner/widget.git", "owner/widget"),
+            ("owner/repo/", "owner/repo"),
+        ] {
+            assert_eq!(canonical_repo_root(raw).unwrap(), expected, "{raw}");
+        }
+        for (raw, why) in [
+            (
+                "https://github.com:443/acme/widget",
+                "an explicit default port",
+            ),
+            ("https://github.com:8443/acme/widget", "an explicit port"),
+            ("github.com:443/acme/widget", "an explicit port, bare"),
+            // The port check reads the RAW authority, and `url::Url` SKIPS
+            // extra slashes: without an empty-authority check `:8443` survives
+            // parsing and `:443` is silently dropped, so both used to pass.
+            (
+                "https:///github.com:443/acme/widget",
+                "an empty authority hiding a default port",
+            ),
+            (
+                "https:///github.com:8443/acme/widget",
+                "an empty authority hiding a port",
+            ),
+            (
+                "https:////github.com:8443/acme/widget",
+                "an empty authority hiding a port",
+            ),
+            // `Url` treats a backslash as a slash for https, so the raw
+            // authority is `\\` — non-empty, no colon — and the parser
+            // reads github.com:443 and drops the default port.
+            (
+                "https://\\/github.com:443/acme/widget",
+                "a backslash authority hiding a default port",
+            ),
+            (
+                "https://user@github.com/acme/widget",
+                "a user in the authority",
+            ),
+            (
+                "https://github.com:443/acme/widget",
+                "an explicit default port",
+            ),
+            ("https://github.com/acme/widget/pull/27", "a PR URL"),
+            ("https://github.com/acme", "no repository"),
+            ("https://gitlab.com/acme/widget", "another host"),
+            ("https://github.com/acme/widget?tab=readme", "a query"),
+            ("not a url", "not a URL"),
+            ("", "empty"),
+        ] {
+            assert!(
+                canonical_repo_root(raw).is_err(),
+                "{why} must be refused: {raw}"
+            );
+        }
+        // These are refused by the RAW-authority gate, not by a lucky parse
+        // error: `url::Url` normalizes extra slashes and backslashes away and
+        // drops a default port, so the gate has to see the raw text first.
+        for raw in [
+            "https:///github.com:443/acme/widget",
+            "https:///github.com:8443/acme/widget",
+            "https:////github.com:8443/acme/widget",
+            "https://\\/github.com:443/acme/widget",
+            "https://user@github.com/acme/widget",
+            "https://github.com:443/acme/widget",
+        ] {
+            let error = canonical_repo_root(raw).unwrap_err();
+            assert!(
+                error.contains("repository root with no port"),
+                "{raw} must be refused by the authority gate: {error}"
+            );
+        }
+    }
 
     #[test]
     fn session_ref_labels_identify_the_repository() {
