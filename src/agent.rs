@@ -166,7 +166,20 @@ pub enum CompactionMode {
 /// Compaction summary prompt. The trailing sentence is a positive
 /// constraint: output the summary body directly, never narrate the plan to
 /// summarize (the metadiscourse-stub accident shape).
-const COMPACTION_SUMMARY_PROMPT: &str = "Summarize the earlier conversation. Preserve the user's goals, decisions made, files changed, and unfinished work. Be concise and use Chinese or English to match the conversation language. Output a plain-text summary only: no tool calls, no XML/DSML/function-call markup, no code blocks. Start directly with the summary content. Do not describe what you are about to do, do not introduce the summary, do not use phrases like 'here is a summary' or 'I will summarize' or 'this is a compaction request' — output only the summary itself.";
+///
+/// The summary STARTS with a fixed five-field checkpoint written in a fixed
+/// English label set (content language follows the conversation). It stays a
+/// plain-text summary: nothing parses it, and it needs no new session entry —
+/// a compaction summary already leads the context on resume/fork, so the
+/// checkpoint rides along for free.
+const COMPACTION_SUMMARY_PROMPT: &str = "Summarize the earlier conversation. Output a structured checkpoint block FIRST, then the rest of the summary after it:
+## Checkpoint
+- Objective: <the current goal in one sentence>
+- Done: <what is finished, with the evidence: commands, files, test results — cite only evidence visible in this conversation, write `unverified` when it was not verified, and never invent a command or a result>
+- Abandoned: <paths tried and given up, and why>
+- Next: <the next step>
+- Environment: <environment facts: paths, services, references to credentials — never a secret's value>
+Keep the five labels exactly Objective, Done, Abandoned, Next, and Environment in English; write each label's content in Chinese or English to match the conversation language. After the checkpoint, preserve the user's goals, decisions made, files changed, and unfinished work. Be concise. Output a plain-text summary only: no tool calls, no XML/DSML/function-call markup, no code blocks, no markdown fences. Start directly with the `## Checkpoint` heading. Do not describe what you are about to do, do not introduce the summary, do not use phrases like 'here is a summary' or 'I will summarize' or 'this is a compaction request' — output only the checkpoint and the summary itself.";
 
 /// Request-copy notice appended to the immediate retry after a live
 /// image-related provider rejection. The provider diagnostic is JSON-quoted
@@ -787,6 +800,12 @@ pub fn goal_projection_text(goal: &GoalSnapshot) -> String {
     }
     preview(&text, LIMIT)
 }
+
+/// Fixed memory-protocol preamble projected into EVERY provider call, right
+/// after the session goal. It is unconditional on purpose: `notes` is in
+/// every builtin tool set (main and subagent), so no tool-presence check and
+/// no config switch is warranted.
+const MEMORY_PROTOCOL_TEXT: &str = "[memory] When this session has the notes tool, check before working whether earlier notes cover the task. When it can write notes, record decisions, abandoned paths with their reasons, and environment facts worth keeping. Assume your context may be compacted at any time: anything not written down may be lost.";
 
 /// Full machine-usable goal snapshot as pretty JSON (`get_goal` tool). Every
 /// field the model needs for a CAS update round trip is present: id,
@@ -2025,11 +2044,12 @@ impl Agent {
         repair_item_pairs(self.context_items())
     }
 
-    /// One item per provider message, in context order, carrying the
-    /// located key of the source entry (when one exists), the eligible
-    /// field, the never-bounded message prefix, and the actual-user flag
-    /// that marks real user prompts (compaction provenance).
-    fn context_items(&self) -> Vec<ContextItem> {
+    /// The fixed system prelude projected into EVERY provider call, in order:
+    /// the context prefix (when set), the session goal (or the explicit
+    /// "none (cleared)" override), and the memory protocol block. All three
+    /// precede history, so they survive compaction and resume. Its LENGTH is
+    /// the offset the compaction/fork clamp must skip — never a hand count.
+    fn preamble_items(&self) -> Vec<ContextItem> {
         let mut items = Vec::new();
         if let Some(prefix) = &self.context_prefix {
             items.push(ContextItem::system(Message::System {
@@ -2050,6 +2070,20 @@ impl Agent {
                 content: "[session goal]\nnone (cleared)".into(),
             }));
         }
+        // The memory protocol follows the goal (present whether or not a
+        // goal exists). Exactly one block per request.
+        items.push(ContextItem::system(Message::System {
+            content: MEMORY_PROTOCOL_TEXT.into(),
+        }));
+        items
+    }
+
+    /// One item per provider message, in context order, carrying the
+    /// located key of the source entry (when one exists), the eligible
+    /// field, the never-bounded message prefix, and the actual-user flag
+    /// that marks real user prompts (compaction provenance).
+    fn context_items(&self) -> Vec<ContextItem> {
+        let mut items = self.preamble_items();
         items.extend(Self::history_items(
             &self.history,
             &self.entry_locations,
@@ -2503,15 +2537,15 @@ impl Agent {
                 .len()
             };
             // `split` indexes the REPAIRED `items`, which does NOT include the
-            // history alone: the context prefix and the goal (or its cleared
-            // override) are prepended as system messages. Count those
-            // directly — deriving the offset as
-            // `items.len() - history_items(..).len()` is wrong whenever
-            // `repair_item_pairs` drops (or inserts) a tool result, which
-            // silently shifts the inherited boundary and lets a parent message
-            // into `retained`.
-            let non_history = usize::from(self.context_prefix.is_some())
-                + usize::from(self.goal.is_some() || self.goal_cleared);
+            // history alone: the preamble ([`Self::preamble_items`]: prefix,
+            // goal or its cleared override, memory protocol) is prepended as
+            // system messages. Take that length from the code — a hand count
+            // drifts the moment a preamble item is added. Deriving the offset
+            // as `items.len() - history_items(..).len()` is the other wrong
+            // answer: `repair_item_pairs` can drop (or insert) a tool result,
+            // silently shifting the boundary and letting a parent message into
+            // `retained`.
+            let non_history = self.preamble_items().len();
             // First item this session OWNS (`items` and `context` align 1:1).
             // Clamped defensively: repairing the inherited prefix alone can
             // insert a synthetic result the whole-context repair does not, so
