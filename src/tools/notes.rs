@@ -14,6 +14,12 @@ use crate::workspace::Workspace;
 
 const DEFAULT_LIMIT: usize = 100;
 const READ_LIMIT: usize = 64 * 1024;
+/// Notes root, relative to the workspace.
+const NOTES_ROOT: &str = ".e-agent/notes";
+/// Topic notes are derived deterministically under this directory.
+const TOPICS_DIR: &str = "topics";
+/// Previous versions of a topic note; never listed or searched.
+const HISTORY_DIR: &str = ".history";
 /// A single search hit's content preview is capped at this many bytes.
 const SEARCH_HIT_LIMIT: usize = 4 * 1024;
 /// A single search stops accumulating matches after this many bytes.
@@ -218,6 +224,10 @@ impl Notes {
         let mut paths = Vec::new();
         let mut errors = Vec::new();
         Self::list_files(&directory, scope, &mut paths, &mut errors);
+        // Archived topic versions are an audit trail, not notes: they must
+        // never pollute `list`/`search` (or any size accounting derived from
+        // these paths). `read` still addresses them by path.
+        paths.retain(|path| !Path::new(path).starts_with(HISTORY_DIR));
         paths.sort();
         Ok(Some(Files { paths, errors }))
     }
@@ -429,15 +439,73 @@ impl Notes {
         ))
     }
 
+    /// A topic note, as `(derived path under the notes root, history dir)`.
+    /// `topic` and `path` are mutually exclusive, and a topic is a single
+    /// file name — never a directory — so the derived path is deterministic.
+    fn topic(value: Option<&Value>) -> Result<Option<(PathBuf, PathBuf)>, String> {
+        let Some(value) = value.filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        let text = value
+            .as_str()
+            .ok_or("notes `topic` must be a non-empty string")?;
+        let topic = text.trim();
+        if topic.is_empty() {
+            return Err("notes `topic` must be a non-empty string".into());
+        }
+        if topic.contains('/')
+            || topic.contains('\\')
+            || topic.contains("..")
+            || topic.chars().any(char::is_control)
+        {
+            return Err(format!(
+                "notes `topic` `{topic}` must be a single file name: no `/`, `\\`, `..`, or control characters"
+            ));
+        }
+        Ok(Some((
+            Path::new(TOPICS_DIR).join(format!("{topic}.md")),
+            Path::new(HISTORY_DIR).join(topic),
+        )))
+    }
+
     fn write(&self, object: &serde_json::Map<String, Value>) -> Result<ToolOutput, String> {
-        let path = Self::path(object.get("path"), true)?;
+        let topic = Self::topic(object.get("topic"))?;
+        let path = Self::path(object.get("path"), false)?;
+        let path = match (&topic, path.as_os_str().is_empty()) {
+            (None, false) => path,
+            (Some((derived, _)), true) => derived.clone(),
+            (Some(_), false) => {
+                return Err(
+                    "notes `path` and `topic` are mutually exclusive: pass exactly one".into(),
+                );
+            }
+            (None, true) => {
+                return Err("notes write needs exactly one of `path` or `topic`".into());
+            }
+        };
         let content = object
             .get("content")
             .and_then(Value::as_str)
             .ok_or("notes `content` must be a string")?;
-        let logical = Path::new(".e-agent/notes").join(&path);
-        self.workspace
-            .write(&logical.to_string_lossy(), content.as_bytes())?;
+        let logical = Path::new(NOTES_ROOT)
+            .join(&path)
+            .to_string_lossy()
+            .into_owned();
+        // Archive before overwriting: a topic note keeps every earlier version
+        // under `.e-agent/notes/.history/<topic>/`. `Workspace::write` creates
+        // the parent directories.
+        if let Some((_, history)) = &topic
+            && self.workspace.exists(&logical)?
+        {
+            let previous = self.workspace.read(&logical)?;
+            let archived = Path::new(NOTES_ROOT)
+                .join(history)
+                .join(format!("{}.md", unix_millis()))
+                .to_string_lossy()
+                .into_owned();
+            self.workspace.write(&archived, previous)?;
+        }
+        self.workspace.write(&logical, content.as_bytes())?;
         Ok(ToolOutput::text(
             json!({"written": path.to_string_lossy()}).to_string(),
         ))
@@ -457,10 +525,11 @@ impl Tool for Notes {
         });
         if !self.read_only {
             properties["content"] = json!({"type":"string"});
+            properties["topic"] = json!({"type":"string", "description":"write only, mutually exclusive with `path`: a single topic name (trimmed; no `/`, `\\`, `..`, or control characters). The note path is derived as .e-agent/notes/topics/<topic>.md and any previous version is archived to .e-agent/notes/.history/<topic>/<unix ms>.md before the overwrite"});
         }
         ToolSpec {
             name: "notes".into(),
-            description: "Project-shared UTF-8 notes rooted at .e-agent/notes. List and search return deterministic pages with one process-local cursor per tool instance; a new list or search replaces it, and cursors are not persisted. Continuations accept only action, cursor, and limit. Search matches the query as a case-insensitive substring of each line; a hit's content is previewed up to 4 KiB and marked `…[truncated]`, and one search stops after 1 MiB of matches with `incomplete` plus an error, so narrow the query and search again. Read uses stateless UTF-8 byte paging. Write replaces a complete note and is unavailable to read-only roles.".into(),
+            description: "Project-shared UTF-8 notes rooted at .e-agent/notes. List and search return deterministic pages with one process-local cursor per tool instance; a new list or search replaces it, and cursors are not persisted. Continuations accept only action, cursor, and limit. Search matches the query as a case-insensitive substring of each line; a hit's content is previewed up to 4 KiB and marked `…[truncated]`, and one search stops after 1 MiB of matches with `incomplete` plus an error, so narrow the query and search again. Read uses stateless UTF-8 byte paging. Write replaces a complete note and is unavailable to read-only roles. Write takes exactly one of `path` (an explicit path under the notes root) or `topic` (a durable subject note derived at .e-agent/notes/topics/<topic>.md, with the previous version archived under .e-agent/notes/.history/<topic>/); asking for both or neither is an error. Archived versions never appear in list or search.".into(),
             parameters: json!({"type":"object", "properties":properties, "required":["action"]}),
         }
     }
@@ -481,13 +550,22 @@ impl Tool for Notes {
                 self.read(object)
             }
             "write" if !self.read_only => {
-                Self::fields(object, &["action", "path", "content"])?;
+                Self::fields(object, &["action", "path", "topic", "content"])?;
                 self.write(object)
             }
             "write" => Err("notes write is unavailable to read-only roles".into()),
             _ => Err("notes action must be one of: list, read, search, write".into()),
         }
     }
+}
+
+/// Wall-clock milliseconds since the Unix epoch, used to name an archived
+/// topic-note version. A clock before the epoch degrades to `0`.
+fn unix_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0)
 }
 
 /// Cap a search hit at `limit` bytes on a UTF-8 boundary, appending a marker.
@@ -705,6 +783,153 @@ mod tests {
             )["content"],
             "replaced"
         );
+    }
+
+    /// A topic note's path as the tool reports it (platform separators).
+    fn topic_note_path(name: &str) -> String {
+        Path::new(TOPICS_DIR)
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// Archived topic versions under `<topic>/`, newest-name order irrelevant.
+    fn archived(root: &Path, topic: &str) -> Vec<String> {
+        let directory = root.join(".history").join(topic);
+        if !directory.exists() {
+            return Vec::new();
+        }
+        let mut versions = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect::<Vec<_>>();
+        versions.sort();
+        versions
+    }
+
+    #[tokio::test]
+    async fn notes_topic_write_archives_the_previous_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = tool(&temp, false);
+        let root = temp.path().join(".e-agent/notes");
+        // The first write creates the note; the second archives the first.
+        notes
+            .execute(json!({"action":"write","topic":"rust","content":"first"}))
+            .await
+            .unwrap();
+        assert!(archived(&root, "rust").is_empty());
+        // A trimmed topic maps onto the same derived path.
+        let written = output(
+            notes
+                .execute(json!({"action":"write","topic":" rust ","content":"second"}))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(written["written"], json!(topic_note_path("rust.md")));
+        assert_eq!(
+            fs::read_to_string(root.join("topics/rust.md")).unwrap(),
+            "second"
+        );
+        assert_eq!(archived(&root, "rust"), vec!["first".to_owned()]);
+        // The archived file is named `<unix millis>.md`.
+        let name = fs::read_dir(root.join(".history/rust"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name();
+        let name = name.to_string_lossy();
+        assert!(
+            name.strip_suffix(".md")
+                .is_some_and(|stem| !stem.is_empty() && stem.chars().all(|c| c.is_ascii_digit())),
+            "{name}"
+        );
+    }
+
+    #[tokio::test]
+    async fn notes_topics_are_independent_and_listed_without_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = tool(&temp, false);
+        let root = temp.path().join(".e-agent/notes");
+        for (topic, content) in [("a", "a1"), ("b", "b1"), ("a", "a2")] {
+            notes
+                .execute(json!({"action":"write","topic":topic,"content":content}))
+                .await
+                .unwrap();
+        }
+        assert_eq!(fs::read_to_string(root.join("topics/a.md")).unwrap(), "a2");
+        assert_eq!(fs::read_to_string(root.join("topics/b.md")).unwrap(), "b1");
+        assert_eq!(archived(&root, "a"), vec!["a1".to_owned()]);
+        assert!(archived(&root, "b").is_empty());
+
+        // Topic notes are ordinary listed paths: no `.history` entry leaks in.
+        let listed = output(notes.execute(json!({"action":"list"})).await.unwrap());
+        assert_eq!(
+            listed["notes"],
+            json!([topic_note_path("a.md"), topic_note_path("b.md")])
+        );
+        // Search sees the current versions only.
+        notes
+            .execute(json!({"action":"write","topic":"b","content":"mentions a1 text"}))
+            .await
+            .unwrap();
+        let searched = output(
+            notes
+                .execute(json!({"action":"search","query":"a1"}))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            searched["results"],
+            json!([format!("{}:1: mentions a1 text", topic_note_path("b.md"))])
+        );
+        // A topic note reads back by its listed path.
+        let read = output(
+            notes
+                .execute(json!({"action":"read","path":"topics/a.md"}))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(read["content"], "a2");
+    }
+
+    #[tokio::test]
+    async fn notes_topic_rejects_path_shaped_names_and_writes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = tool(&temp, false);
+        for topic in [
+            "a/b",
+            "..",
+            "a..b",
+            "..\\escape",
+            "a\\b",
+            "",
+            "   ",
+            "a\u{7}b",
+        ] {
+            assert!(
+                notes
+                    .execute(json!({"action":"write","topic":topic,"content":"x"}))
+                    .await
+                    .is_err(),
+                "topic `{topic}` must be rejected"
+            );
+        }
+        assert!(!temp.path().join(".e-agent").exists());
+    }
+
+    #[tokio::test]
+    async fn notes_write_takes_exactly_one_of_path_and_topic() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = tool(&temp, false);
+        for arguments in [
+            json!({"action":"write","path":"p","topic":"t","content":"x"}),
+            json!({"action":"write","content":"x"}),
+        ] {
+            let error = notes.execute(arguments.clone()).await.unwrap_err();
+            assert!(error.contains("exactly one"), "{arguments}: {error}");
+        }
+        assert!(!temp.path().join(".e-agent").exists());
     }
 
     #[tokio::test]

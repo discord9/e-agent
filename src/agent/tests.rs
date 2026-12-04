@@ -866,20 +866,20 @@ fn restore_history_migrates_legacy_placeholders_end_to_end() {
         .into(),
     ]);
     let context = agent.context();
-    assert_eq!(context.len(), 4);
+    assert_eq!(context.len(), 5);
     assert!(matches!(
-        &context[0],
+        &context[1],
         Message::User { content, .. }
             if content == "[compacted summary of earlier conversation]\nold summary"
     ));
-    assert!(matches!(&context[1], Message::User { .. }));
+    assert!(matches!(&context[2], Message::User { .. }));
     assert!(matches!(
-        &context[2],
+        &context[3],
         Message::Assistant(message)
             if message.tool_calls == vec![call("call-1", "bash", r#"{"command":"make"}"#)]
     ));
     assert!(matches!(
-        &context[3],
+        &context[4],
         Message::Tool { call_id, content, is_error: false, synthetic: false, .. }
             if call_id == "call-1" && content == "real result"
     ));
@@ -947,20 +947,20 @@ fn context_pairs_real_result_across_a_compaction_snapshot() {
         .into(),
     ]);
     let context = agent.context();
-    assert_eq!(context.len(), 4);
+    assert_eq!(context.len(), 5);
     assert!(matches!(
-        &context[0],
+        &context[1],
         Message::User { content, .. }
             if content == "[compacted summary of earlier conversation]\nsummary text"
     ));
-    assert!(matches!(&context[1], Message::User { .. }));
+    assert!(matches!(&context[2], Message::User { .. }));
     assert!(matches!(
-        &context[2],
+        &context[3],
         Message::Assistant(message)
             if message.tool_calls == vec![call("call-1", "bash", r#"{"command":"make"}"#)]
     ));
     assert!(matches!(
-        &context[3],
+        &context[4],
         Message::Tool { call_id, content, is_error: false, synthetic: false, .. }
             if call_id == "call-1" && content == "real result"
     ));
@@ -1094,11 +1094,11 @@ async fn feeds_assistant_calls_and_results_back_to_the_model() {
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     assert!(matches!(
-        &requests[1][1],
+        &requests[1][2],
         Message::Assistant(message) if message.tool_calls == vec![call("call-1", "echo", r#"{"value":"ok"}"#)]
     ));
     assert!(matches!(
-        &requests[1][2],
+        &requests[1][3],
         Message::Tool { call_id, name, content, is_error: false, .. }
             if call_id == "call-1" && name == "echo" && content == "\"ok\""
     ));
@@ -1128,18 +1128,18 @@ async fn keeps_transcript_across_runs() {
     assert_eq!(agent.run("one".into()).await.unwrap(), "first");
     assert_eq!(agent.run("two".into()).await.unwrap(), "second");
     let requests = requests.lock().unwrap();
-    assert_eq!(requests[0].len(), 1);
-    assert_eq!(requests[1].len(), 3);
+    assert_eq!(requests[0].len(), 2); // memory preamble + the prompt
+    assert_eq!(requests[1].len(), 4);
     assert!(matches!(
-        &requests[1][0],
+        &requests[1][1],
         Message::User { content, .. } if content == "one"
     ));
     assert!(matches!(
-        &requests[1][1],
+        &requests[1][2],
         Message::Assistant(message) if message.content.as_deref() == Some("first")
     ));
     assert!(matches!(
-        &requests[1][2],
+        &requests[1][3],
         Message::User { content, .. } if content == "two"
     ));
 }
@@ -1497,11 +1497,11 @@ async fn returns_invalid_arguments_and_execution_failures_to_the_model() {
     assert_eq!(agent.run("hello".into()).await.unwrap(), "recovered");
     let requests = requests.lock().unwrap();
     assert!(matches!(
-        &requests[1][2],
+        &requests[1][3],
         Message::Tool { is_error: true, content, .. } if content.contains("invalid JSON")
     ));
     assert!(matches!(
-        &requests[2][4],
+        &requests[2][5],
         Message::Tool { is_error: true, content, .. } if content == "execution failed"
     ));
 }
@@ -1640,17 +1640,17 @@ async fn injects_background_completion_before_the_next_prompt_and_forwards_it() 
     ));
     let requests = requests.lock().unwrap();
     assert!(matches!(
-        &requests[1][2],
+        &requests[1][3],
         Message::Tool { content, is_error: false, .. } if content.starts_with("started background task 1:")
     ));
     // The completion is injected as a BackgroundCompletion, which
     // context() surfaces as a Message::User so the model sees it.
     assert!(matches!(
-        &requests[2][4],
+        &requests[2][5],
         Message::User { content, .. } if content.starts_with("[background task 1 completed]\n")
     ));
     assert!(matches!(
-        &requests[2][5],
+        &requests[2][6],
         Message::User { content, .. } if content == "second"
     ));
 }
@@ -1860,16 +1860,16 @@ async fn compacts_everything_before_the_bounded_tail() {
     assert_eq!(*current_prompt_at, Some(transcript.len() - 5 - split));
     // The derived context is the summary plus the retained tail.
     let context = agent.context();
-    assert_eq!(context.len(), retained.len() + 1);
+    assert_eq!(context.len(), retained.len() + 2);
     assert!(matches!(
-        &context[0],
+        &context[1],
         Message::User { content, .. } if content == "[compacted summary of earlier conversation]\nThe user's original goal was to build the project; the assistant ran the make build and its tests through bash before moving on to the latest user turn."
     ));
-    assert_eq!(&context[1..], retained.as_slice());
+    assert_eq!(&context[2..], retained.as_slice());
     let requests = requests.lock().unwrap();
     // The request is the replaced prefix only: the current prompt lives in
     // the retained tail, so the summarizer never sees it.
-    assert_eq!(requests[0].len(), split + 1);
+    assert_eq!(requests[0].len(), split + 2);
     assert!(!requests[0].iter().any(|message| matches!(
         message,
         Message::User { content, .. } if content == "recent request"
@@ -1923,7 +1923,7 @@ async fn short_context_compacts_half_of_itself() {
     assert_eq!(*current_prompt_at, Some(retained.len() - 2));
     // The summary request carries the replaced prefix only.
     let request = &requests.lock().unwrap()[0];
-    assert_eq!(request.len(), split + 1);
+    assert_eq!(request.len(), split + 2);
     assert!(request.iter().any(|message| matches!(
         message,
         Message::User { content, .. } if content == "filler task 0"
@@ -1972,9 +1972,9 @@ async fn context_repairs_unanswered_tool_calls_from_interrupted_turns() {
     );
     agent.restore_history(interrupted.into_iter().map(Into::into).collect());
     let context = agent.context();
-    assert_eq!(context.len(), 4);
+    assert_eq!(context.len(), 5);
     assert!(matches!(
-        &context[3],
+        &context[4],
         Message::Tool { call_id, is_error: true, content, .. }
             if call_id == "call-2" && content.contains("interrupted")
     ));
@@ -2373,12 +2373,12 @@ fn context_formats_background_completion_with_label_variants() {
             cancellation_source: None,
         }]);
         let msgs = agent.context();
-        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs.len(), 2);
         let expected = format!("{expected_header}\nfull output text\nwith multiple\nlines");
         assert!(
-            matches!(&msgs[0], Message::User { content, .. } if content == &expected),
+            matches!(&msgs[1], Message::User { content, .. } if content == &expected),
             "label={label_val:?}: expected {expected:?}, got {:?}",
-            match &msgs[0] {
+            match &msgs[1] {
                 Message::User { content, .. } => content,
                 _ => "(wrong variant)",
             }
@@ -2429,8 +2429,8 @@ fn context_tags_delegate_completion_notice_with_session_id() {
             cancellation_source: None,
         }]);
         let msgs = agent.context();
-        assert_eq!(msgs.len(), 1);
-        let content = match &msgs[0] {
+        assert_eq!(msgs.len(), 2);
+        let content = match &msgs[1] {
             Message::User { content, .. } => content,
             _ => panic!("expected a user-shaped completion notice"),
         };
@@ -2477,13 +2477,13 @@ fn background_completion_and_notice_coexist_in_context() {
         },
     ]);
     let msgs = agent.context();
-    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs.len(), 3);
     assert!(matches!(
-        &msgs[0],
+        &msgs[1],
         Message::User { content, .. } if content.contains("old style")
     ));
     assert!(matches!(
-        &msgs[1],
+        &msgs[2],
         Message::User { content, .. } if content == "[background task 2 completed]\nnew style"
     ));
 }
@@ -2541,9 +2541,9 @@ fn context_is_full_and_lossless_for_background_completions() {
         cancellation_source: None,
     }]);
     let msgs = agent.context();
-    assert_eq!(msgs.len(), 1);
-    let Message::User { content, .. } = &msgs[0] else {
-        panic!("expected a user message, got {:?}", msgs[0]);
+    assert_eq!(msgs.len(), 2);
+    let Message::User { content, .. } = &msgs[1] else {
+        panic!("expected a user message, got {:?}", msgs[1]);
     };
     assert_eq!(
         *content,
@@ -2573,11 +2573,11 @@ fn context_is_full_for_notices_and_compaction_summaries() {
         SessionEntry::Notice { text: huge.clone() },
     ]);
     let msgs = agent.context();
-    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs.len(), 3);
     assert!(
-        matches!(&msgs[0], Message::User { content, .. } if content == &format!("[compacted summary of earlier conversation]\n{huge}"))
+        matches!(&msgs[1], Message::User { content, .. } if content == &format!("[compacted summary of earlier conversation]\n{huge}"))
     );
-    assert!(matches!(&msgs[1], Message::User { content, .. } if content == &huge));
+    assert!(matches!(&msgs[2], Message::User { content, .. } if content == &huge));
 }
 
 #[test]
@@ -2630,9 +2630,9 @@ fn context_request_passes_small_outputs_through_byte_identical() {
         vec![Some(location)],
     );
     let msgs = agent.context_request();
-    assert_eq!(msgs.len(), 1);
-    let Message::User { content, .. } = &msgs[0] else {
-        panic!("expected a user message, got {:?}", msgs[0]);
+    assert_eq!(msgs.len(), 2);
+    let Message::User { content, .. } = &msgs[1] else {
+        panic!("expected a user message, got {:?}", msgs[1]);
     };
     assert_eq!(*content, format!("[background task 1 completed]\n{output}"));
     assert!(!content.contains("ref=eout1."));
@@ -2688,9 +2688,9 @@ fn context_request_bounds_oversized_background_completion_with_receipt() {
         vec![Some(location.clone())],
     );
     let msgs = agent.context_request();
-    assert_eq!(msgs.len(), 1);
-    let Message::User { content, .. } = &msgs[0] else {
-        panic!("expected a user message, got {:?}", msgs[0]);
+    assert_eq!(msgs.len(), 2);
+    let Message::User { content, .. } = &msgs[1] else {
+        panic!("expected a user message, got {:?}", msgs[1]);
     };
     // Header is retained verbatim, middle is gone, marker reports the
     // omitted bytes and embeds the receipt.
@@ -2770,7 +2770,7 @@ fn context_request_bounds_oversized_tool_content_with_receipt() {
         vec![None, Some(location)],
     );
     let msgs = agent.context_request();
-    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs.len(), 3);
     let Message::Tool {
         content: bounded,
         call_id,
@@ -2779,9 +2779,9 @@ fn context_request_bounds_oversized_tool_content_with_receipt() {
         synthetic,
         images,
         ..
-    } = &msgs[1]
+    } = &msgs[2]
     else {
-        panic!("expected a tool message, got {:?}", msgs[1]);
+        panic!("expected a tool message, got {:?}", msgs[2]);
     };
     assert!(bounded.starts_with(&"a".repeat(PROJECTION_HEAD_BYTES)));
     assert!(bounded.ends_with(&"b".repeat(PROJECTION_TAIL_BYTES)));
@@ -2832,19 +2832,19 @@ fn context_request_bounds_notice_and_historical_user_content() {
         vec![Some(loc_user), Some(loc_notice), None],
     );
     let msgs = agent.context_request();
-    assert_eq!(msgs.len(), 3);
-    let Message::User { content, .. } = &msgs[0] else {
-        panic!("expected user, got {:?}", msgs[0]);
+    assert_eq!(msgs.len(), 4);
+    let Message::User { content, .. } = &msgs[1] else {
+        panic!("expected user, got {:?}", msgs[1]);
     };
     assert!(content.contains("ref=eout1."));
     assert!(!content.contains(&huge));
-    let Message::User { content, .. } = &msgs[1] else {
-        panic!("expected notice user, got {:?}", msgs[1]);
+    let Message::User { content, .. } = &msgs[2] else {
+        panic!("expected notice user, got {:?}", msgs[2]);
     };
     assert!(content.contains("ref=eout1."));
     assert!(content.starts_with(&"z".repeat(PROJECTION_HEAD_BYTES)));
-    let Message::User { content, .. } = &msgs[2] else {
-        panic!("expected current user, got {:?}", msgs[2]);
+    let Message::User { content, .. } = &msgs[3] else {
+        panic!("expected current user, got {:?}", msgs[3]);
     };
     assert_eq!(content, "current prompt");
 }
@@ -2883,10 +2883,10 @@ fn context_request_bounds_oversized_current_prompt_with_receipt() {
         crate::session_store::entry_payload_hash(&serde_json::to_string(&current).unwrap());
     agent.restore_located(vec![current], vec![Some(loc)]);
     let msgs = agent.context_request();
-    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs.len(), 3);
     assert!(matches!(&msgs[0], Message::System { content } if content == "SYSTEM-PREFIX"));
-    let Message::User { content, .. } = &msgs[1] else {
-        panic!("expected the current user, got {:?}", msgs[1]);
+    let Message::User { content, .. } = &msgs[2] else {
+        panic!("expected the current user, got {:?}", msgs[2]);
     };
     assert!(content.starts_with(&"y".repeat(PROJECTION_HEAD_BYTES)));
     assert!(content.ends_with(&"t".repeat(PROJECTION_TAIL_BYTES)));
@@ -2945,9 +2945,9 @@ fn context_request_keeps_goal_tool_calls_and_reasoning_exact() {
         vec![Some(loc), None, None],
     );
     let msgs = agent.context_request();
-    assert_eq!(msgs.len(), 3);
-    let Message::Assistant(bounded) = &msgs[0] else {
-        panic!("expected assistant, got {:?}", msgs[0]);
+    assert_eq!(msgs.len(), 4);
+    let Message::Assistant(bounded) = &msgs[1] else {
+        panic!("expected assistant, got {:?}", msgs[1]);
     };
     assert!(
         bounded.content.as_ref().unwrap().contains("ref=eout1."),
@@ -2975,12 +2975,12 @@ fn context_request_leaves_unlocated_fields_full() {
     );
     agent.restore_history(vec![SessionEntry::Notice { text: huge.clone() }]);
     let msgs = agent.context_request();
-    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs.len(), 2);
     assert!(
-        matches!(&msgs[0], Message::User { content, .. } if content == &huge),
+        matches!(&msgs[1], Message::User { content, .. } if content == &huge),
         "unlocated oversized field must stay full (no unusable ref)"
     );
-    assert!(!format!("{:?}", msgs[0]).contains("eout1."));
+    assert!(!format!("{:?}", msgs[1]).contains("eout1."));
 }
 
 #[test]
@@ -3003,7 +3003,7 @@ fn context_request_with_location_uses_direct_ref() {
     agent.restore_located(vec![entry], vec![Some(loc)]);
     let msgs = agent.context_request();
     assert!(
-        matches!(&msgs[0], Message::User { content, .. } if content.contains("ref=eout1.0.n") && !content.contains(&huge)),
+        matches!(&msgs[1], Message::User { content, .. } if content.contains("ref=eout1.0.n") && !content.contains(&huge)),
         "persisted location should issue a direct ref"
     );
 }
@@ -3167,7 +3167,7 @@ async fn compaction_retained_stays_full_and_request_is_bounded() {
         Message::User { content, .. } if content == "original goal"
     )));
     // Replaced prefix + the summary prompt.
-    assert_eq!(request.len(), history_len - RETAIN_TAIL + 1);
+    assert_eq!(request.len(), history_len - RETAIN_TAIL + 2);
 
     // The NEXT request (after the compaction): the retained projection
     // uses the persisted provenance — the current prompt is the actual
@@ -3177,9 +3177,9 @@ async fn compaction_retained_stays_full_and_request_is_bounded() {
     // `context_request_bounds_second_retained_projection` and
     // `main_compaction_provenance_ignores_background_completion`).
     let next = agent.context_request();
-    assert_eq!(next.len(), retained.len() + 1); // summary + retained tail
+    assert_eq!(next.len(), retained.len() + 2); // memory + summary + retained tail
     assert!(matches!(
-        &next[1 + current_prompt_at.unwrap()],
+        &next[2 + current_prompt_at.unwrap()],
         Message::User { content, .. } if content == "original goal"
     ));
     let Message::User { content, .. } = next.last().unwrap() else {
@@ -3273,7 +3273,7 @@ async fn main_compaction_provenance_ignores_background_completion() {
     assert!(!*no_current_prompt);
     // The request is the replaced prefix: it never carries the prompt.
     let request = &requests.lock().unwrap()[0];
-    assert_eq!(request.len(), history_len - RETAIN_TAIL + 1);
+    assert_eq!(request.len(), history_len - RETAIN_TAIL + 2);
     assert!(!request.iter().any(|message| matches!(
         message,
         Message::User { content, .. } if content == "the actual prompt"
@@ -3288,14 +3288,14 @@ async fn main_compaction_provenance_ignores_background_completion() {
         .filter(|(_, item)| item.actual_user)
         .map(|(index, _)| index)
         .collect();
-    assert_eq!(actual, vec![1 + RETAIN_TAIL - 3]);
+    assert_eq!(actual, vec![2 + RETAIN_TAIL - 3]);
     assert!(matches!(
-        &items[1 + RETAIN_TAIL - 1].message,
+        &items[2 + RETAIN_TAIL - 1].message,
         Message::User { content, .. } if content.starts_with("[background task 7 completed]")
     ));
-    assert!(!items[1 + RETAIN_TAIL - 1].actual_user);
+    assert!(!items[2 + RETAIN_TAIL - 1].actual_user);
     assert!(
-        !items[1 + RETAIN_TAIL - 3].keep_full,
+        !items[2 + RETAIN_TAIL - 3].keep_full,
         "no keep_full exemption"
     );
     // The provenance index survives real serialization (not only the
@@ -3353,11 +3353,11 @@ fn resumed_projection_keeps_actual_user_provenance() {
     agent.restore_located(vec![compaction], vec![Some(loc)]);
     let msgs = agent.context_request();
     // Summary + the two retained messages.
-    assert_eq!(msgs.len(), 3);
+    assert_eq!(msgs.len(), 4);
     // The background completion (retained[0]) is NOT the current prompt:
     // it is bounded with a receipt, not kept full.
-    let Message::User { content, .. } = &msgs[1] else {
-        panic!("expected the completion projection, got {:?}", msgs[1]);
+    let Message::User { content, .. } = &msgs[2] else {
+        panic!("expected the completion projection, got {:?}", msgs[2]);
     };
     assert!(
         content.contains("ref=eout1.") && !content.contains(&huge),
@@ -3365,7 +3365,7 @@ fn resumed_projection_keeps_actual_user_provenance() {
     );
     // The ACTUAL prompt (retained[1]) is the current prompt: full.
     assert!(matches!(
-        &msgs[2],
+        &msgs[3],
         Message::User { content, .. } if content == "the actual prompt"
     ));
     // And the receipt resolves against the compaction_retained field.
@@ -3414,12 +3414,12 @@ fn context_request_bounds_second_retained_projection() {
         crate::session_store::entry_payload_hash(&serde_json::to_string(&compaction).unwrap());
     agent.restore_located(vec![compaction], vec![Some(loc)]);
     let msgs = agent.context_request();
-    assert_eq!(msgs.len(), 3); // compaction summary + prompt + projection
+    assert_eq!(msgs.len(), 4); // compaction summary + prompt + projection
     assert!(matches!(
-        &msgs[1], Message::User { content, .. } if content == "current prompt"
+        &msgs[2], Message::User { content, .. } if content == "current prompt"
     ));
-    let Message::User { content, .. } = &msgs[2] else {
-        panic!("expected the projected completion, got {:?}", msgs[2]);
+    let Message::User { content, .. } = &msgs[3] else {
+        panic!("expected the projected completion, got {:?}", msgs[3]);
     };
     assert!(content.contains("ref=eout1."), "{content:?}");
     assert!(!content.contains(&huge));
@@ -3475,9 +3475,9 @@ async fn compaction_request_bounds_oversized_old_prompt() {
 
     // The compaction request carries the BOUNDED prompt projection.
     let request = &requests.lock().unwrap()[0];
-    assert_eq!(request.len(), history_len - RETAIN_TAIL + 1);
-    let Message::User { content, .. } = &request[0] else {
-        panic!("expected the prompt projection, got {:?}", request[0]);
+    assert_eq!(request.len(), history_len - RETAIN_TAIL + 2);
+    let Message::User { content, .. } = &request[1] else {
+        panic!("expected the prompt projection, got {:?}", request[1]);
     };
     assert!(content.starts_with(&"h".repeat(PROJECTION_HEAD_BYTES)));
     assert!(content.ends_with(&"t".repeat(PROJECTION_TAIL_BYTES)));
@@ -3563,9 +3563,9 @@ async fn context_request_retained_receipt_binds_the_full_retained_array() {
     agent.restore_located(vec![compaction.clone()], vec![Some(loc)]);
     let msgs = agent.context_request();
     // Compaction summary user + retained assistant + retained tool.
-    assert_eq!(msgs.len(), 3);
-    let Message::Tool { content, .. } = &msgs[2] else {
-        panic!("expected retained tool message, got {:?}", msgs[2]);
+    assert_eq!(msgs.len(), 4);
+    let Message::Tool { content, .. } = &msgs[3] else {
+        panic!("expected retained tool message, got {:?}", msgs[3]);
     };
     assert!(content.contains("ref=eout1."));
     assert!(!content.contains(&huge));
@@ -4030,9 +4030,9 @@ fn forked_from_marker_serde_roundtrip_and_context_skip() {
         .into(),
     ]);
     let msgs = agent.context();
-    assert_eq!(msgs.len(), 2, "forked_from must not appear in context");
+    assert_eq!(msgs.len(), 3, "forked_from must not appear in context");
     assert!(matches!(
-        &msgs[0],
+        &msgs[1],
         Message::User { content, .. } if content == "q1"
     ));
     assert!(!format!("{msgs:?}").contains("src-123"));
@@ -5037,7 +5037,7 @@ async fn compaction_of_a_fresh_fork_keeps_an_empty_retained_tail() {
     assert_eq!(*current_prompt_at, None);
     assert!(*no_current_prompt);
     let context = agent.context();
-    assert_eq!(context.len(), 1, "only the summary survives: {context:?}");
+    assert_eq!(context.len(), 2, "only the summary survives: {context:?}");
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     let sent: Vec<String> = requests[0].iter().map(message_text).collect();
@@ -5859,7 +5859,7 @@ async fn single_user_session_compacts_tool_history() {
         Some(Message::System { content }) if content.starts_with("You are a subagent")
     ));
     assert!(matches!(
-        calls[0].get(1),
+        calls[0].get(2),
         Some(Message::User { content, .. }) if content == "initial subagent task"
     ));
     assert!(matches!(
@@ -6040,12 +6040,12 @@ async fn main_long_tool_loop_retains_bounded_tail_without_prompt() {
     assert!(!retained.iter().any(|m| matches!(m, Message::User { .. })));
     assert_complete_tool_pairs(retained);
     agent.apply_entry(output.entry);
-    // The derived context is the summary plus that tail: the sole prompt
-    // now lives only in the summary.
+    // The derived context is the memory preamble, the summary, and that
+    // tail: the sole prompt now lives only in the summary.
     let context = agent.context();
-    assert_eq!(context.len(), RETAIN_TAIL + 1);
+    assert_eq!(context.len(), RETAIN_TAIL + 2);
     assert!(matches!(
-        &context[0],
+        &context[1],
         Message::User { content, .. } if content.contains("compacted summary")
     ));
     assert!(!context.iter().any(|m| matches!(
@@ -6055,10 +6055,10 @@ async fn main_long_tool_loop_retains_bounded_tail_without_prompt() {
     // The request replaced everything before the cut, prompt included.
     let request = &requests.lock().unwrap()[0];
     assert!(matches!(
-        request.first(),
-        Some(Message::User { content, .. }) if content == "original goal"
+        &request[1],
+        Message::User { content, .. } if content == "original goal"
     ));
-    assert_eq!(request.len(), 61 - RETAIN_TAIL + 1);
+    assert_eq!(request.len(), 61 - RETAIN_TAIL + 2);
 }
 
 #[tokio::test]
@@ -6134,7 +6134,7 @@ async fn retained_tail_extends_back_to_the_opening_assistant_across_notices() {
     assert!(*no_current_prompt);
     // The summary request is the replaced prefix only.
     let request = &requests.lock().unwrap()[0];
-    assert_eq!(request.len(), 3); // goal + assistant + summary prompt
+    assert_eq!(request.len(), 4); // goal + memory + assistant + summary prompt
     assert!(!request.iter().any(|message| matches!(
         message,
         Message::User { content, .. } if content.starts_with("notice")
@@ -6442,11 +6442,11 @@ fn single_task_retained_background_completion_is_not_the_current_prompt() {
     agent.restore_located(vec![compaction], vec![Some(loc)]);
     let msgs = agent.context_request();
     // Summary + retained assistant + retained tool + retained completion.
-    assert_eq!(msgs.len(), 4);
+    assert_eq!(msgs.len(), 5);
     // The completion is NOT treated as the current prompt: it is bounded
     // with a receipt instead of kept full.
-    let Message::User { content, .. } = &msgs[3] else {
-        panic!("expected the projected completion, got {:?}", msgs[3]);
+    let Message::User { content, .. } = &msgs[4] else {
+        panic!("expected the projected completion, got {:?}", msgs[4]);
     };
     assert!(
         content.contains("ref=eout1.") && !content.contains(&huge),
@@ -6462,7 +6462,7 @@ fn single_task_retained_background_completion_is_not_the_current_prompt() {
         .into(),
     );
     let msgs = agent.context_request();
-    assert_eq!(msgs.len(), 5);
+    assert_eq!(msgs.len(), 6);
     assert!(matches!(
         msgs.last().unwrap(),
         Message::User { content, .. } if content == "continue the task"
@@ -6677,8 +6677,8 @@ fn context_includes_user_images() {
         .into(),
     ]);
     let context = agent.context();
-    assert_eq!(context.len(), 1);
-    match &context[0] {
+    assert_eq!(context.len(), 2);
+    match &context[1] {
         Message::User { content, images } => {
             assert_eq!(content, "look at this");
             assert_eq!(images.len(), 1);
@@ -7317,6 +7317,93 @@ fn clear_tombstone_beats_older_snapshots_and_never_set_is_distinct() {
     }));
 }
 
+#[test]
+fn compaction_summary_prompt_requests_a_checkpoint_first() {
+    // The checkpoint block is requested BEFORE the ordinary summary body,
+    // with the five fixed English labels (their content follows the
+    // conversation language). The plain-text / no-metadiscourse tail
+    // survives.
+    assert!(COMPACTION_SUMMARY_PROMPT.contains("## Checkpoint"));
+    assert!(
+        COMPACTION_SUMMARY_PROMPT.contains("checkpoint block FIRST"),
+        "{COMPACTION_SUMMARY_PROMPT}"
+    );
+    for label in ["Objective", "Done", "Abandoned", "Next", "Environment"] {
+        assert!(
+            COMPACTION_SUMMARY_PROMPT.contains(&format!("- {label}:")),
+            "missing checkpoint label `{label}`: {COMPACTION_SUMMARY_PROMPT}"
+        );
+    }
+    assert!(COMPACTION_SUMMARY_PROMPT.contains("no code blocks"));
+    assert!(COMPACTION_SUMMARY_PROMPT.contains("no markdown fences"));
+    assert!(COMPACTION_SUMMARY_PROMPT.contains("Do not describe what you are about to do"));
+}
+
+#[test]
+fn memory_protocol_block_is_injected_once_after_the_goal() {
+    // The memory protocol rides in EVERY provider request exactly once, and
+    // sits after the `[session goal]` block when one exists.
+    let memory_positions = |agent: &Agent| {
+        agent
+            .context()
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| {
+                matches!(message, Message::System { content } if content.starts_with("[memory]"))
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>()
+    };
+    let goal_positions = |agent: &Agent| {
+        agent
+            .context()
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| {
+                matches!(message, Message::System { content } if content.starts_with("[session goal]"))
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>()
+    };
+    let mut agent = Agent::new(
+        Box::new(ScriptedModel {
+            replies: vec![],
+            requests: Arc::new(Mutex::new(Vec::new())),
+            delays: Default::default(),
+        }),
+        vec![],
+    );
+
+    // No goal: the block exists and is the only system preamble.
+    agent.restore_history(vec![
+        Message::User {
+            content: "x".into(),
+            images: vec![],
+        }
+        .into(),
+    ]);
+    assert!(goal_positions(&agent).is_empty());
+    assert_eq!(memory_positions(&agent), vec![0]);
+
+    // With a goal: exactly one memory block, immediately after the goal.
+    agent.restore_history(vec![
+        SessionEntry::GoalUpdated {
+            goal: Some(goal_fixture()),
+        },
+        Message::User {
+            content: "x".into(),
+            images: vec![],
+        }
+        .into(),
+    ]);
+    assert_eq!(goal_positions(&agent), vec![0]);
+    assert_eq!(memory_positions(&agent), vec![1]);
+    assert!(matches!(
+        &agent.context()[1],
+        Message::System { content } if content == MEMORY_PROTOCOL_TEXT
+    ));
+}
+
 #[tokio::test]
 async fn clear_after_compaction_overrides_summary_in_context_after_resume() {
     // create -> compact -> clear -> resume: the compaction summary mentions
@@ -7678,14 +7765,14 @@ fn compaction_reminder_is_projected_after_header_and_survives_context_rebuild() 
     }];
     agent.restore_history(history.clone());
     assert!(matches!(
-        &agent.context()[0],
+        &agent.context()[1],
         Message::User { content, .. }
             if content == "[compacted summary of earlier conversation]\n\n[standing directive: Keep delegation central.]\n\nsummary text"
     ));
 
     agent.restore_history(history);
     assert!(matches!(
-        &agent.context()[0],
+        &agent.context()[1],
         Message::User { content, .. }
             if content == "[compacted summary of earlier conversation]\n\n[standing directive: Keep delegation central.]\n\nsummary text"
     ));
@@ -7708,7 +7795,7 @@ fn compaction_without_reminder_keeps_existing_projection_bytes() {
         no_current_prompt: false,
     }]);
     assert!(matches!(
-        &agent.context()[0],
+        &agent.context()[1],
         Message::User { content, .. }
             if content == "[compacted summary of earlier conversation]\nsummary text"
     ));
@@ -7753,7 +7840,7 @@ fn latest_read_output_result_stays_full_in_request_context() {
         ],
         vec![Some(location.clone()), Some(location)],
     );
-    let Message::Tool { content, .. } = &agent.context_request()[1] else {
+    let Message::Tool { content, .. } = &agent.context_request()[2] else {
         panic!("expected tool result")
     };
     assert_eq!(content, &huge);

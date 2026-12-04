@@ -166,7 +166,20 @@ pub enum CompactionMode {
 /// Compaction summary prompt. The trailing sentence is a positive
 /// constraint: output the summary body directly, never narrate the plan to
 /// summarize (the metadiscourse-stub accident shape).
-const COMPACTION_SUMMARY_PROMPT: &str = "Summarize the earlier conversation. Preserve the user's goals, decisions made, files changed, and unfinished work. Be concise and use Chinese or English to match the conversation language. Output a plain-text summary only: no tool calls, no XML/DSML/function-call markup, no code blocks. Start directly with the summary content. Do not describe what you are about to do, do not introduce the summary, do not use phrases like 'here is a summary' or 'I will summarize' or 'this is a compaction request' — output only the summary itself.";
+///
+/// The summary STARTS with a fixed five-field checkpoint written in a fixed
+/// English label set (content language follows the conversation). It stays a
+/// plain-text summary: nothing parses it, and it needs no new session entry —
+/// a compaction summary already leads the context on resume/fork, so the
+/// checkpoint rides along for free.
+const COMPACTION_SUMMARY_PROMPT: &str = "Summarize the earlier conversation. Output a structured checkpoint block FIRST, then the rest of the summary after it:
+## Checkpoint
+- Objective: <the current goal in one sentence>
+- Done: <what is finished, with the evidence: commands, files, test results>
+- Abandoned: <paths tried and given up, and why>
+- Next: <the next step>
+- Environment: <environment facts: paths, services, references to credentials — never a secret's value>
+Keep the five labels exactly Objective, Done, Abandoned, Next, and Environment in English; write each label's content in Chinese or English to match the conversation language. After the checkpoint, preserve the user's goals, decisions made, files changed, and unfinished work. Be concise. Output a plain-text summary only: no tool calls, no XML/DSML/function-call markup, no code blocks, no markdown fences. Start directly with the `## Checkpoint` heading. Do not describe what you are about to do, do not introduce the summary, do not use phrases like 'here is a summary' or 'I will summarize' or 'this is a compaction request' — output only the checkpoint and the summary itself.";
 
 /// Request-copy notice appended to the immediate retry after a live
 /// image-related provider rejection. The provider diagnostic is JSON-quoted
@@ -787,6 +800,12 @@ pub fn goal_projection_text(goal: &GoalSnapshot) -> String {
     }
     preview(&text, LIMIT)
 }
+
+/// Fixed memory-protocol preamble projected into EVERY provider call, right
+/// after the session goal. It is unconditional on purpose: `notes` is in
+/// every builtin tool set (main and subagent), so no tool-presence check and
+/// no config switch is warranted.
+const MEMORY_PROTOCOL_TEXT: &str = "[memory] You have a notes tool for durable notes. Before working, check whether earlier notes cover this task (notes list/search). As you work, record decisions, abandoned paths with their reasons, and environment facts worth keeping. Assume your context may be compacted at any time: anything not written down may be lost.";
 
 /// Full machine-usable goal snapshot as pretty JSON (`get_goal` tool). Every
 /// field the model needs for a CAS update round trip is present: id,
@@ -2050,6 +2069,12 @@ impl Agent {
                 content: "[session goal]\nnone (cleared)".into(),
             }));
         }
+        // The memory protocol follows the goal (present whether or not a
+        // goal exists) and precedes history, so it survives compaction and
+        // resume like the goal does. Exactly one block per request.
+        items.push(ContextItem::system(Message::System {
+            content: MEMORY_PROTOCOL_TEXT.into(),
+        }));
         items.extend(Self::history_items(
             &self.history,
             &self.entry_locations,
@@ -2503,15 +2528,16 @@ impl Agent {
                 .len()
             };
             // `split` indexes the REPAIRED `items`, which does NOT include the
-            // history alone: the context prefix and the goal (or its cleared
-            // override) are prepended as system messages. Count those
-            // directly — deriving the offset as
+            // history alone: the context prefix, the goal (or its cleared
+            // override), and the fixed memory protocol block are prepended as
+            // system messages. Count those directly — deriving the offset as
             // `items.len() - history_items(..).len()` is wrong whenever
             // `repair_item_pairs` drops (or inserts) a tool result, which
             // silently shifts the inherited boundary and lets a parent message
             // into `retained`.
             let non_history = usize::from(self.context_prefix.is_some())
-                + usize::from(self.goal.is_some() || self.goal_cleared);
+                + usize::from(self.goal.is_some() || self.goal_cleared)
+                + 1; // [`MEMORY_PROTOCOL_TEXT`]
             // First item this session OWNS (`items` and `context` align 1:1).
             // Clamped defensively: repairing the inherited prefix alone can
             // insert a synthetic result the whole-context repair does not, so

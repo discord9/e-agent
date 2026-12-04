@@ -6079,14 +6079,20 @@ async fn fork_request_carries_the_parent_goal_system_message() {
         }),
         "the fork's first request must carry the identical goal system message"
     );
+    assert!(
+        messages[2]["content"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("[memory]")),
+        "the fixed memory protocol block follows the goal: {messages:?}"
+    );
     // Prefix equality: the parent's completed history follows the head, and
     // the child's own task prompt is the only appended user message.
     assert_eq!(
-        messages[2],
+        messages[3],
         json!({"role": "user", "content": "parent question"})
     );
     assert_eq!(
-        messages[3],
+        messages[4],
         json!({"role": "assistant", "content": "parent answer"})
     );
 }
@@ -6168,14 +6174,15 @@ async fn fork_carries_a_goal_set_before_the_parents_last_compaction() {
 
     // The materialized context starts at the parent's last compaction, so the
     // request is the summary followed by the post-compaction turn — the
-    // pre-compaction turn is never replayed alongside it.
+    // pre-compaction turn is never replayed alongside it. The system head is
+    // the parent prefix, the goal, and the fixed memory protocol block.
     assert_eq!(
         messages.len(),
-        6,
-        "prefix (2 system) + summary + one turn + the child's own prompt: {messages:?}"
+        7,
+        "prefix (3 system) + summary + one turn + the child's own prompt: {messages:?}"
     );
     assert!(
-        messages[2]["content"]
+        messages[3]["content"]
             .as_str()
             .is_some_and(|text| text.starts_with("[compacted summary")),
         "the inherited context starts at the compaction summary: {messages:?}"
@@ -6274,15 +6281,19 @@ async fn fork_of_an_uncompacted_fork_keeps_the_ancestor_turn() {
 
     let body = captured_request_body(&captured);
     let messages = body["messages"].as_array().expect("messages array");
-    // The ancestor's completed turn leads, then the mid fork's own marker and
-    // its turn, then the child's own prompt.
+    // The fixed memory preamble leads, then the ancestor's completed turn,
+    // then the mid fork's own marker and its turn, then the child's own prompt.
     let texts: Vec<String> = messages
         .iter()
         .map(|message| message["content"].as_str().unwrap_or_default().to_owned())
         .collect();
+    assert!(
+        texts[0].starts_with("[memory]"),
+        "the memory preamble leads the head: {messages:?}"
+    );
     assert_eq!(
-        texts,
-        vec![
+        texts[1..],
+        [
             "parent question".to_owned(),
             "parent answer".to_owned(),
             "mid question".to_owned(),
