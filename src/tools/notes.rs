@@ -250,6 +250,17 @@ impl Notes {
                 Self::path_label(scope)
             ));
         }
+        // Same Windows 8.3 short-name hazard as the write side: `LOCKS~1`
+        // may be the internal `.locks` directory.
+        if Self::short_name_alias(
+            Self::first_component(scope).unwrap_or_default(),
+            cfg!(windows),
+        ) {
+            return Err(format!(
+                "notes scope `{}`: a first component containing `~` may be an 8.3 short-name alias of a reserved directory on Windows ({TOPICS_DIR}/{HISTORY_DIR}/{LOCKS_DIR}); scope the long directory name instead",
+                Self::path_label(scope)
+            ));
+        }
         let Some(root) = self
             .workspace
             .try_open_dir(NOTES_ROOT)
@@ -532,14 +543,33 @@ impl Notes {
     /// case-sensitive check would let such a path slip past the derived
     /// namespace, the per-topic lock, and the archive.
     fn reserved_root(path: &Path) -> Option<&'static str> {
-        let Some(Component::Normal(first)) = path.components().next() else {
-            return None;
-        };
-        let first = first.to_str()?;
+        let first = Self::first_component(path)?;
         RESERVED_WRITE_DIRS
             .iter()
             .copied()
             .find(|dir| first.eq_ignore_ascii_case(dir))
+    }
+
+    /// `path`'s first component as text, when it is a normal one.
+    fn first_component(path: &Path) -> Option<&str> {
+        match path.components().next() {
+            Some(Component::Normal(first)) => first.to_str(),
+            _ => None,
+        }
+    }
+
+    /// Whether a first component may be an NTFS 8.3 SHORT NAME: `.locks` and
+    /// `.history` lead with a dot, which is not a legal 8.3 name, so a volume
+    /// that generates short names gives them one (`LOCKS~1`, `HISTOR~1`). Such
+    /// a component would alias a reserved directory while matching no reserved
+    /// spelling, so on Windows a `path` (or a list/search scope) whose first
+    /// component contains `~` is rejected with a "use the long name" error.
+    ///
+    /// Pure and platform-parameterized on purpose — the caller passes
+    /// `cfg!(windows)`, so both branches are testable on any host. Unix is
+    /// deliberately untouched: `foo~` is an ordinary file name there.
+    fn short_name_alias(first: &str, windows: bool) -> bool {
+        windows && first.contains('~')
     }
 
     /// A note's workspace-relative path: the notes root plus its derived path.
@@ -573,6 +603,18 @@ impl Notes {
                 if let Some(dir) = Self::reserved_root(&path) {
                     return Err(format!(
                         "notes path `{}` is inside `{dir}`, which the tool derives itself: topic notes use `topic:`; those directories are derived/internal",
+                        Self::path_label(&path)
+                    ));
+                }
+                // Windows 8.3 SHORT NAMES can alias one of those reserved
+                // roots (`.locks` is not a legal 8.3 name, so the volume may
+                // call it `LOCKS~1`), which no reserved spelling matches.
+                if Self::short_name_alias(
+                    Self::first_component(&path).unwrap_or_default(),
+                    cfg!(windows),
+                ) {
+                    return Err(format!(
+                        "notes path `{}`: a first component containing `~` may be an 8.3 short-name alias of a reserved directory on Windows ({TOPICS_DIR}/{HISTORY_DIR}/{LOCKS_DIR}); write the long directory name instead",
                         Self::path_label(&path)
                     ));
                 }
@@ -1370,6 +1412,43 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(read["content"], "one");
+    }
+
+    #[test]
+    fn notes_short_name_alias_policy_branches() {
+        // The policy is pure and platform-parameterized, so BOTH branches are
+        // pinned on any host: only Windows treats a `~` first component as a
+        // possible 8.3 alias (Unix `foo~` is an ordinary name).
+        assert!(Notes::short_name_alias("LOCKS~1", true));
+        assert!(!Notes::short_name_alias("topics", true));
+        assert!(!Notes::short_name_alias("LOCKS~1", false));
+    }
+
+    #[tokio::test]
+    async fn notes_short_name_path_and_scope_follow_the_platform_rule() {
+        let (_temp, notes, root) = fixture();
+        let write = notes
+            .execute(json!({"action":"write","path":"LOCKS~1/x.lock","content":"x"}))
+            .await;
+        let scope = notes
+            .execute(json!({"action":"list","path":"LOCKS~1"}))
+            .await;
+        if cfg!(windows) {
+            // Windows: an 8.3 alias may point at `.locks`, so both sides are
+            // refused with a "use the long name" error and nothing is written.
+            for error in [write.unwrap_err(), scope.unwrap_err()] {
+                assert!(error.contains("8.3"), "{error}");
+                assert!(error.contains("long"), "{error}");
+            }
+            assert!(!root.join("LOCKS~1").exists());
+        } else {
+            // Unix: `LOCKS~1` is a plain directory name, so the write is an
+            // ordinary note and the scope lists it — the rule never leaks into
+            // Unix behaviour.
+            write.unwrap();
+            let listed = output(scope.unwrap());
+            assert_eq!(listed["notes"], json!(["LOCKS~1/x.lock"]));
+        }
     }
 
     #[tokio::test]
