@@ -555,11 +555,15 @@ impl Notes {
             self.workspace.write(&logical, content.as_bytes())?;
             return Ok(ToolOutput::text(written));
         };
-        // The whole topic transaction (lock retries, read, archive, write)
-        // BLOCKS while it waits for the lock, so it runs off the async worker.
+        // The lock WAIT runs here on the async side: a cancelled call simply
+        // drops this future instead of continuing into the write once the
+        // holder releases the lock. Only the short read→archive→write
+        // transaction below is moved onto a blocking thread, and the guard
+        // travels with it (released on that thread).
+        let lock = TopicLock::acquire(&self.workspace, &name).await?;
         let workspace = self.workspace.clone();
         tokio::task::spawn_blocking(move || {
-            write_topic(&workspace, &logical, &history, &name, &content)
+            write_locked(&workspace, &logical, &history, lock, &content)
         })
         .await
         .map_err(|error| format!("notes topic write task failed: {error}"))??;
@@ -567,18 +571,19 @@ impl Notes {
     }
 }
 
-/// The whole topic write transaction, run on a blocking thread: take the
-/// per-topic lock, read the previous version, archive it exclusively, then
-/// replace the note. Any failure leaves the note untouched, and the guard
-/// releases the lock on every exit path.
-fn write_topic(
+/// The short locked transaction, run on a blocking thread: read the previous
+/// version, archive it exclusively, then replace the note. The caller already
+/// holds the per-topic lock; the guard is OWNED here so it is released on this
+/// thread when the transaction ends — success or failure — and any failure
+/// leaves the note untouched.
+fn write_locked(
     workspace: &Workspace,
     logical: &str,
     history: &Path,
-    topic: &str,
+    lock: TopicLock,
     content: &str,
 ) -> Result<(), String> {
-    let _lock = TopicLock::acquire(workspace, topic)?;
+    let _lock = lock;
     if workspace.exists(logical)? {
         let previous = workspace.read(logical)?;
         archive(workspace, history, &previous)?;
@@ -617,12 +622,22 @@ fn archive(workspace: &Workspace, history: &Path, previous: &[u8]) -> Result<(),
 
 /// Windows reserves these device names (case-insensitive and
 /// extension-insensitive: `CON`, `con.txt`): such a note could not exist on a
-/// Windows workspace, so the topic is rejected on EVERY platform.
+/// Windows workspace, so the topic is rejected on EVERY platform. Windows also
+/// counts the superscript digits `¹²³` as digits in device names (`COM¹`,
+/// `LPT³.ext`), so they are normalized before matching.
 fn reserved_topic_name(topic: &str) -> bool {
     let stem = topic
         .split('.')
         .next()
         .unwrap_or(topic)
+        .chars()
+        .map(|letter| match letter {
+            '¹' => '1',
+            '²' => '2',
+            '³' => '3',
+            other => other,
+        })
+        .collect::<String>()
         .to_ascii_uppercase();
     if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
         return true;
@@ -644,9 +659,13 @@ struct TopicLock {
 impl TopicLock {
     /// Acquire `.locks/<topic>.lock` with an exclusive create (whose content
     /// is the current unix ms). Another writer holds it when the file already
-    /// exists: retry every [`LOCK_RETRY`] and fail explicitly after
-    /// [`LOCK_TIMEOUT`] with the path to remove.
-    fn acquire(workspace: &Workspace, topic: &str) -> Result<Self, String> {
+    /// exists: await [`LOCK_RETRY`] and fail explicitly after [`LOCK_TIMEOUT`]
+    /// with the path to remove.
+    ///
+    /// The wait is ASYNC on purpose: a cancelled tool call must stop waiting,
+    /// never wake up later and start modifying the note once the holder lets
+    /// go. No blocking-thread retry loop exists anywhere.
+    async fn acquire(workspace: &Workspace, topic: &str) -> Result<Self, String> {
         let path = Path::new(NOTES_ROOT)
             .join(LOCKS_DIR)
             .join(format!("{topic}.lock"))
@@ -668,7 +687,7 @@ impl TopicLock {
                             LOCK_TIMEOUT.as_secs()
                         ));
                     }
-                    std::thread::sleep(LOCK_RETRY);
+                    tokio::time::sleep(LOCK_RETRY).await;
                 }
                 Err(error) => return Err(format!("notes topic lock `{path}` failed: {error}")),
             }
@@ -695,7 +714,7 @@ impl Tool for Notes {
         });
         if !self.read_only {
             properties["content"] = json!({"type":"string"});
-            properties["topic"] = json!({"type":"string", "description":"write only, mutually exclusive with `path` (pass exactly one): a single normal file name (trimmed; no `/`, `\\`, `:`, `..`, `.`, or control characters). The note path is derived as .e-agent/notes/topics/<topic>.md, and under a per-topic lock the previous version is archived to a unique file under .e-agent/notes/.history/<topic>/ before the overwrite"});
+            properties["topic"] = json!({"type":"string", "description":"write only, mutually exclusive with `path` (pass exactly one): a single file name, used verbatim — leading or trailing whitespace is rejected (also no `/`, `\\`, `:`, `..`, trailing `.`, reserved device names, or control characters). The note path is derived as .e-agent/notes/topics/<topic>.md, and under a per-topic lock the previous version is archived to a unique file under .e-agent/notes/.history/<topic>/ before the overwrite"});
         }
         ToolSpec {
             name: "notes".into(),
@@ -1088,6 +1107,8 @@ mod tests {
             "NUL",
             "com1",
             "LPT9",
+            "COM\u{b9}",
+            "LPT\u{b3}.ext",
         ] {
             assert!(
                 notes
@@ -1098,6 +1119,16 @@ mod tests {
             );
         }
         assert!(!temp.path().join(".e-agent").exists());
+        // Boundary: only COM1-9/LPT1-9 are reserved, so `com10` is a normal
+        // topic name and must be accepted.
+        notes
+            .execute(json!({"action":"write","topic":"com10","content":"ok"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(temp.path().join(".e-agent/notes/topics/com10.md")).unwrap(),
+            "ok"
+        );
     }
 
     #[tokio::test]
@@ -1138,33 +1169,23 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn notes_concurrent_topic_writes_lose_nothing() {
-        // Two+ independent `Notes` instances (i.e. two sessions) writing the
-        // same topic at once: the per-topic lock serializes them, so the
-        // current version plus the archive hold EVERY write.
+        // Four writers (i.e. four sessions) hitting the same topic at once:
+        // the per-topic lock serializes them, so the current version plus the
+        // archive hold EVERY write.
         let temp = tempfile::tempdir().unwrap();
-        let workspace = Workspace::new(temp.path()).unwrap();
         let root = temp.path().join(".e-agent/notes");
-        let handles: Vec<_> = (0..4)
-            .map(|index| {
-                let workspace = workspace.clone();
-                let content = format!("writer-{index}");
-                std::thread::spawn(move || {
-                    write_topic(
-                        &workspace,
-                        ".e-agent/notes/topics/shared.md",
-                        Path::new(".history/shared"),
-                        "shared",
-                        &content,
-                    )
-                    .unwrap();
-                })
-            })
-            .collect();
-        for handle in handles {
-            handle.join().unwrap();
-        }
+        let (a, b, c, d) = tokio::join!(
+            writer(&temp, "shared", "writer-0"),
+            writer(&temp, "shared", "writer-1"),
+            writer(&temp, "shared", "writer-2"),
+            writer(&temp, "shared", "writer-3"),
+        );
+        a.unwrap();
+        b.unwrap();
+        c.unwrap();
+        d.unwrap();
         let mut written = archived(&root, "shared");
         written.push(fs::read_to_string(root.join("topics/shared.md")).unwrap());
         written.sort();
@@ -1172,6 +1193,59 @@ mod tests {
             written,
             vec!["writer-0", "writer-1", "writer-2", "writer-3"]
         );
+    }
+
+    /// One topic write through the async tool entry point (its own instance,
+    /// i.e. its own session).
+    async fn writer(temp: &tempfile::TempDir, topic: &str, content: &str) -> Result<(), String> {
+        tool(temp, false)
+            .execute(json!({"action":"write","topic":topic,"content":content}))
+            .await
+            .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn notes_cancelled_lock_wait_never_writes() {
+        // A cancelled call must STOP waiting: releasing the lock afterwards
+        // must not let the dropped call wake up and modify the note.
+        let temp = tempfile::tempdir().unwrap();
+        let notes = tool(&temp, false);
+        let root = temp.path().join(".e-agent/notes");
+        // 1. Another writer holds the lock.
+        notes
+            .workspace
+            .write_new(".e-agent/notes/.locks/t.lock", "0")
+            .unwrap();
+        // 2. The current version exists.
+        notes
+            .execute(json!({"action":"write","path":"topics/t.md","content":"first"}))
+            .await
+            .unwrap();
+        // 3. Cancel a topic write while it waits for the lock.
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            notes.execute(json!({"action":"write","topic":"t","content":"second"})),
+        )
+        .await;
+        assert!(
+            cancelled.is_err(),
+            "the write must still be waiting for the lock"
+        );
+        // 4. The holder releases the lock.
+        fs::remove_file(root.join(".locks/t.lock")).unwrap();
+        // 5. Give any lingering task a chance to run before asserting.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        // 6. The cancelled call wrote and archived nothing.
+        assert_eq!(
+            fs::read_to_string(root.join("topics/t.md")).unwrap(),
+            "first",
+            "a cancelled call must never write the note"
+        );
+        assert!(
+            archived(&root, "t").is_empty(),
+            "a cancelled call must never archive a version"
+        );
+        assert!(!root.join(".locks/t.lock").exists(), "no lock left behind");
     }
 
     #[tokio::test]
