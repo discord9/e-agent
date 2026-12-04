@@ -257,7 +257,7 @@ impl Notes {
             cfg!(windows),
         ) {
             return Err(format!(
-                "notes scope `{}`: a first component containing `~` may be an 8.3 short-name alias of a reserved directory on Windows ({TOPICS_DIR}/{HISTORY_DIR}/{LOCKS_DIR}); scope the long directory name instead",
+                "notes scope `{}`: a first component containing `~` may be an 8.3 short-name alias of a reserved directory on Windows ({TOPICS_DIR}/{HISTORY_DIR}/{LOCKS_DIR}); scope the long directory name instead (if a legitimate root name itself contains `~`, pick one without it)",
                 Self::path_label(scope)
             ));
         }
@@ -614,7 +614,7 @@ impl Notes {
                     cfg!(windows),
                 ) {
                     return Err(format!(
-                        "notes path `{}`: a first component containing `~` may be an 8.3 short-name alias of a reserved directory on Windows ({TOPICS_DIR}/{HISTORY_DIR}/{LOCKS_DIR}); write the long directory name instead",
+                        "notes path `{}`: a first component containing `~` may be an 8.3 short-name alias of a reserved directory on Windows ({TOPICS_DIR}/{HISTORY_DIR}/{LOCKS_DIR}); write the long directory name instead (if a legitimate root name itself contains `~`, pick one without it)",
                         Self::path_label(&path)
                     ));
                 }
@@ -1424,6 +1424,11 @@ mod tests {
         assert!(!Notes::short_name_alias("LOCKS~1", false));
     }
 
+    // A successful secure write is only supported on these platforms; on
+    // macOS/BSD the workspace fails closed by design, so the integration
+    // branch (which writes a note) must not run there. The pure policy test
+    // above stays platform-independent.
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
     #[tokio::test]
     async fn notes_short_name_path_and_scope_follow_the_platform_rule() {
         let (_temp, notes, root) = fixture();
