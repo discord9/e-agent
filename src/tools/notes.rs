@@ -216,8 +216,13 @@ impl Notes {
             if kind.is_dir() {
                 // Tool bookkeeping lives at the notes ROOT only; it is
                 // skipped BEFORE descending, so it is never a note and an
-                // enumeration error inside it cannot leak into a result.
-                if prefix.as_os_str().is_empty() && INTERNAL_DIRS.contains(&name) {
+                // enumeration error inside it cannot leak into a result. The
+                // name is matched by the SAME case-insensitive predicate as
+                // the write and scope checks: a `.HISTORY` directory is the
+                // archive on a case-insensitive volume.
+                if prefix.as_os_str().is_empty()
+                    && Self::reserved_root(&path).is_some_and(|dir| INTERNAL_DIRS.contains(&dir))
+                {
                     continue;
                 }
                 match entry.open_dir() {
@@ -518,13 +523,23 @@ impl Notes {
 
     /// The tool's own root directory a path/scope starts with, if any:
     /// `topics` (derived by `topic:` writes) or the internal `.history` /
-    /// `.locks`. ONE predicate serves both the write-side rejection and the
-    /// list/search scope check, so the two can never disagree.
+    /// `.locks`, returned as the CANONICAL spelling. ONE predicate serves the
+    /// write-side rejection, the list/search scope check, and the root
+    /// traversal skip, so the three can never disagree.
+    ///
+    /// The comparison is ASCII-case-insensitive: on a default Windows volume
+    /// `TOPICS/t.md` IS `topics/t.md` (and `.HISTORY` IS `.history`), so a
+    /// case-sensitive check would let such a path slip past the derived
+    /// namespace, the per-topic lock, and the archive.
     fn reserved_root(path: &Path) -> Option<&'static str> {
+        let Some(Component::Normal(first)) = path.components().next() else {
+            return None;
+        };
+        let first = first.to_str()?;
         RESERVED_WRITE_DIRS
             .iter()
             .copied()
-            .find(|dir| path.starts_with(dir))
+            .find(|dir| first.eq_ignore_ascii_case(dir))
     }
 
     /// A note's workspace-relative path: the notes root plus its derived path.
@@ -1307,6 +1322,13 @@ mod tests {
             ".history",
             ".locks/t.lock",
             ".locks",
+            // Case variants: on a default Windows volume these ARE the same
+            // directories, so they must be rejected identically.
+            "TOPICS/t.md",
+            "Topics",
+            ".HISTORY/t/1.md",
+            ".History",
+            ".LoCkS/x",
         ] {
             let error = notes
                 .execute(json!({"action":"write","path":path,"content":"x"}))
@@ -1428,8 +1450,12 @@ mod tests {
     async fn notes_nested_internal_dir_names_are_ordinary_notes() {
         // Only the notes ROOT skips `.history`/`.locks`: a nested directory
         // with the same name is a normal note scope.
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
+        let (_temp, notes, _root) = fixture();
+        // One derived topic note, so `topics/` exists and is listable below.
+        notes
+            .execute(json!({"action":"write","topic":"listed","content":"body"}))
+            .await
+            .unwrap();
         let nested = Path::new("project").join(".history").join("x.md");
         notes
             .execute(json!({"action":"write","path":"project/.history/x.md","content":"deep"}))
@@ -1444,14 +1470,43 @@ mod tests {
             "a nested internal name is a plain note: {listed}"
         );
         // The root-level internal directories are not a scope — both of them,
-        // reported the same way.
-        for scope in [".history", ".locks", ".history/live"] {
+        // reported the same way, in any CASE (Windows resolves `.HISTORY` to
+        // the same directory).
+        for scope in [
+            ".history",
+            ".locks",
+            ".history/live",
+            ".History",
+            ".LOCKS/x",
+            ".hIsToRy",
+        ] {
             let error = notes
                 .execute(json!({"action":"list","path":scope}))
                 .await
                 .unwrap_err();
             assert!(error.contains("inside the internal"), "{scope}: {error}");
         }
+        // `topics` is a DERIVED namespace, not internal: a mixed-case scope is
+        // never rejected as internal. Whether it resolves to the same
+        // directory is the filesystem's business (case-insensitive volumes
+        // list it; a case-sensitive one reports a plain open error).
+        let mixed_case = notes
+            .execute(json!({"action":"list","path":"TOPICS"}))
+            .await;
+        if let Err(error) = mixed_case {
+            assert!(
+                !error.contains("inside the internal"),
+                "`TOPICS` is not internal: {error}"
+            );
+        }
+        // The canonical derived namespace lists the topic notes.
+        let topics = output(
+            notes
+                .execute(json!({"action":"list","path":"topics"}))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(topics["notes"], json!([topic_note_path("listed.md")]));
     }
 
     #[tokio::test]
@@ -1512,6 +1567,10 @@ mod tests {
         // never listed, never searched, and never reported as an error.
         fs::create_dir_all(root.join(".history/live/deep")).unwrap();
         fs::write(root.join(".history/live/deep/old.md"), "archived body").unwrap();
+        // A case-variant archive directory is the SAME directory on a
+        // case-insensitive volume: it is skipped as well.
+        fs::create_dir_all(root.join(".HISTORY/live")).unwrap();
+        fs::write(root.join(".HISTORY/live/old.md"), "archived body").unwrap();
         let listed = output(notes.execute(json!({"action":"list"})).await.unwrap());
         assert_eq!(listed["notes"], json!([topic_note_path("live.md")]));
         assert_eq!(listed["errors"], json!([]));

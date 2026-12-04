@@ -1723,10 +1723,6 @@ fn reroot_exact_file_source_rejects_without_fallback_to_broader_rw() {
     assert_eq!(workspace.reroot(&sub).unwrap().root(), sub);
 }
 
-/// Successful-write test: `secure_dir_write` is fail-closed on macOS/BSD
-/// (`secure directory writes require Linux`), so it only runs where real
-/// secure writes are implemented.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 /// A parent component occupied by a plain FILE is a real failure, never a
 /// benign "someone else created the directory" race: the Linux write path
 /// ignores `EEXIST` from `mkdirat` only, so the following directory open still
@@ -1749,6 +1745,10 @@ fn write_reports_a_parent_component_that_is_a_file() {
     assert!(!temp.path().join("blocked/other.md").exists());
 }
 
+/// Successful-write test: `secure_dir_write` is fail-closed on macOS/BSD
+/// (`secure directory writes require Linux`), so it only runs where real
+/// secure writes are implemented.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
 #[test]
 fn write_new_creates_exclusively_while_write_still_replaces() {
     let temp = tempfile::tempdir().unwrap();
