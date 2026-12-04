@@ -1046,8 +1046,15 @@ fn secure_dir_write(dir: &Dir, path: &Path, content: &[u8], mode: WriteMode) -> 
         let opened = match openat2(&parent, *name, flags, Mode::empty(), resolve) {
             Ok(fd) => fd,
             Err(error) if error == rustix::io::Errno::NOENT => {
-                mkdirat(&parent, *name, Mode::RWXU)
-                    .map_err(|error| format!("create directory failed: {error}"))?;
+                // A concurrent writer may create the same parent first: an
+                // existing directory is the success case (`create_dir_all`
+                // semantics), so EEXIST is not an error here.
+                match mkdirat(&parent, *name, Mode::RWXU) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(error) => {
+                        return Err(format!("create directory failed: {error}"));
+                    }
+                }
                 openat2(&parent, *name, flags, Mode::empty(), resolve)
                     .map_err(|error| format!("create directory failed: {error}"))?
             }
@@ -1116,8 +1123,14 @@ fn secure_dir_write_android_impl(
         let opened = match openat(&parent, *name, flags, Mode::empty()) {
             Ok(fd) => fd,
             Err(error) if error == rustix::io::Errno::NOENT => {
-                mkdirat(&parent, *name, Mode::RWXU)
-                    .map_err(|error| format!("create directory failed: {error}"))?;
+                // Same benign-race rule as the Linux path: an existing
+                // directory means another writer won the creation.
+                match mkdirat(&parent, *name, Mode::RWXU) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(error) => {
+                        return Err(format!("create directory failed: {error}"));
+                    }
+                }
                 openat(&parent, *name, flags, Mode::empty())
                     .map_err(|error| format!("create directory failed: {error}"))?
             }
@@ -1176,9 +1189,14 @@ fn secure_dir_write(dir: &Dir, path: &Path, content: &[u8], mode: WriteMode) -> 
     // authorized directory. Other non-Linux platforms (macOS etc.) keep the
     // fail-closed error below — the C plan only covers Windows.
     // Keeps the same signature and error type as the Linux path.
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        dir.create_dir_all(parent)
-            .map_err(|error| format!("create directory failed: {error}"))?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Err(error) = dir.create_dir_all(parent)
+    {
+        // `create_dir_all` semantics: a directory another writer created
+        // first is success, not a failure.
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(format!("create directory failed: {error}"));
+        }
     }
     let mut options = OpenOptions::new();
     options.write(true);
