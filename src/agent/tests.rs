@@ -7404,6 +7404,22 @@ fn memory_protocol_block_is_injected_once_after_the_goal() {
         &agent.context()[1],
         Message::System { content } if content == MEMORY_PROTOCOL_TEXT
     ));
+
+    // A CLEARED goal with no current goal: the explicit "none (cleared)"
+    // override is a preamble item too, and the memory block still follows it.
+    agent.restore_goal_projection(Some(None));
+    assert!(agent.goal_cleared() && agent.goal().is_none());
+    assert_eq!(
+        agent.preamble_items().len(),
+        2,
+        "cleared override + memory block"
+    );
+    assert_eq!(goal_positions(&agent), vec![0]);
+    assert_eq!(memory_positions(&agent), vec![1]);
+    assert!(matches!(
+        &agent.context()[0],
+        Message::System { content } if content == "[session goal]\nnone (cleared)"
+    ));
 }
 
 #[tokio::test]

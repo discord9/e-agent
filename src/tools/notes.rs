@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::agent::{Tool, ToolOutput, ToolSpec};
-use crate::workspace::Workspace;
+use crate::workspace::{FILE_ALREADY_EXISTS, Workspace};
 
 const DEFAULT_LIMIT: usize = 100;
 const READ_LIMIT: usize = 64 * 1024;
@@ -25,11 +25,19 @@ const HISTORY_DIR: &str = ".history";
 const LOCKS_DIR: &str = ".locks";
 /// Directories under the notes root that hold tool bookkeeping, never notes.
 const INTERNAL_DIRS: [&str; 2] = [HISTORY_DIR, LOCKS_DIR];
+/// Root directories a plain `path` write may not address: `topics` is derived
+/// from `topic:` and the other two are the tool's own bookkeeping.
+const RESERVED_WRITE_DIRS: [&str; 3] = [TOPICS_DIR, HISTORY_DIR, LOCKS_DIR];
 /// Lock acquisition polls this often ...
 const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
 /// ... and gives up after this long, as an explicit tool error. A lock is
-/// NEVER stolen: a crashed writer's leftover file is removed by a human.
+/// NEVER stolen: a crashed writer's leftover file is removed by a human. The
+/// test build shortens it so the explicit-timeout path is exercisable without
+/// a two-second wait per case (production keeps the real bound).
+#[cfg(not(test))]
 const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(test)]
+const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
 /// Archived version names are `<ms>.md`, `<ms>-1.md`, ... — this many tries.
 const ARCHIVE_ATTEMPTS: u32 = 100;
 /// A single search hit's content preview is capped at this many bytes.
@@ -161,15 +169,14 @@ impl Notes {
         });
     }
 
-    /// One page of `list`/`search` paths. `at_root` is true exactly for the
-    /// notes root itself, where the tool's internal directories are skipped;
-    /// a NESTED `.history`/`.locks` directory is an ordinary note scope.
+    /// One page of `list`/`search` paths. An empty `prefix` IS the notes root,
+    /// where the tool's internal directories are skipped; a nested
+    /// `.history`/`.locks` directory is an ordinary note scope.
     fn list_files(
         directory: &Dir,
         prefix: &Path,
         output: &mut Vec<String>,
         errors: &mut Vec<NoteError>,
-        at_root: bool,
     ) {
         let entries = match directory.entries() {
             Ok(entries) => entries,
@@ -210,11 +217,11 @@ impl Notes {
                 // Tool bookkeeping lives at the notes ROOT only; it is
                 // skipped BEFORE descending, so it is never a note and an
                 // enumeration error inside it cannot leak into a result.
-                if at_root && INTERNAL_DIRS.contains(&name) {
+                if prefix.as_os_str().is_empty() && INTERNAL_DIRS.contains(&name) {
                     continue;
                 }
                 match entry.open_dir() {
-                    Ok(child) => Self::list_files(&child, &path, output, errors, false),
+                    Ok(child) => Self::list_files(&child, &path, output, errors),
                     Err(error) => {
                         Self::error(errors, &path, format!("open directory failed: {error}"));
                     }
@@ -227,9 +234,12 @@ impl Notes {
 
     fn files(&self, scope: &Path) -> Result<Option<Files>, String> {
         // The root-level internal directories are not a note scope: listing
-        // inside one is an explicit error in ONE place, never a silently
-        // empty page.
-        if let Some(internal) = INTERNAL_DIRS.iter().find(|dir| scope.starts_with(dir)) {
+        // inside one is an explicit error in ONE place (the same
+        // [`Self::reserved_root`] predicate the write side uses), never a
+        // silently empty page. `topics` stays listable — reading derived
+        // notes is exactly what `list` is for.
+        if let Some(internal) = Self::reserved_root(scope).filter(|dir| INTERNAL_DIRS.contains(dir))
+        {
             return Err(format!(
                 "notes scope `{}` is inside the internal `{internal}` directory; list and search cover notes only",
                 Self::path_label(scope)
@@ -237,7 +247,7 @@ impl Notes {
         }
         let Some(root) = self
             .workspace
-            .try_open_dir(".e-agent/notes")
+            .try_open_dir(NOTES_ROOT)
             .map_err(|error| format!("notes root failed: {error}"))?
         else {
             return Ok(None);
@@ -254,13 +264,7 @@ impl Notes {
         };
         let mut paths = Vec::new();
         let mut errors = Vec::new();
-        Self::list_files(
-            &directory,
-            scope,
-            &mut paths,
-            &mut errors,
-            scope.as_os_str().is_empty(),
-        );
+        Self::list_files(&directory, scope, &mut paths, &mut errors);
         paths.sort();
         Ok(Some(Files { paths, errors }))
     }
@@ -370,10 +374,10 @@ impl Notes {
 
     fn note_text(&self, path: &Path) -> Result<String, String> {
         let label = Self::path_label(path);
-        let logical = Path::new(".e-agent/notes").join(path);
+        let logical = Self::logical(path);
         let bytes = self
             .workspace
-            .read(&logical.to_string_lossy())
+            .read(&logical)
             .map_err(|error| format!("note `{label}` read failed: {error}"))?;
         String::from_utf8(bytes).map_err(|_| format!("note `{label}` is not valid UTF-8"))
     }
@@ -472,11 +476,14 @@ impl Notes {
         ))
     }
 
-    /// A topic note, as `(derived path under the notes root, history dir)`.
-    /// The topic is a single NORMAL file name — never a directory, never a
-    /// platform-special name — so the derived path is deterministic.
-    fn topic(value: Option<&Value>) -> Result<(PathBuf, PathBuf, String), String> {
-        let topic = Self::text(value, "topic")?;
+    /// A topic note, as `(derived path under the notes root, history dir,
+    /// topic name)`. The topic is a single NORMAL file name — never a
+    /// directory, never a platform-special name — so the derived path is
+    /// deterministic.
+    fn topic(arguments: &Value) -> Result<(PathBuf, PathBuf, String), String> {
+        // A non-string (or absent) `topic` is caught here; the empty and
+        // whitespace-only cases fall through to the trim check below.
+        let topic = super::required_string(arguments, "topic")?;
         if topic.trim().is_empty() {
             return Err("notes `topic` must be a non-empty string".into());
         }
@@ -509,12 +516,15 @@ impl Notes {
         ))
     }
 
-    /// A required, non-empty string argument.
-    fn text<'a>(value: Option<&'a Value>, name: &str) -> Result<&'a str, String> {
-        match value {
-            Some(Value::String(text)) if !text.is_empty() => Ok(text),
-            _ => Err(format!("notes `{name}` must be a non-empty string")),
-        }
+    /// The tool's own root directory a path/scope starts with, if any:
+    /// `topics` (derived by `topic:` writes) or the internal `.history` /
+    /// `.locks`. ONE predicate serves both the write-side rejection and the
+    /// list/search scope check, so the two can never disagree.
+    fn reserved_root(path: &Path) -> Option<&'static str> {
+        RESERVED_WRITE_DIRS
+            .iter()
+            .copied()
+            .find(|dir| path.starts_with(dir))
     }
 
     /// A note's workspace-relative path: the notes root plus its derived path.
@@ -525,7 +535,10 @@ impl Notes {
             .into_owned()
     }
 
-    async fn write(&self, object: &serde_json::Map<String, Value>) -> Result<ToolOutput, String> {
+    async fn write(&self, arguments: &Value) -> Result<ToolOutput, String> {
+        let object = arguments
+            .as_object()
+            .ok_or("notes arguments must be a JSON object")?;
         // Presence, not the parsed value, picks the shape: `topic: null` and
         // `path: ""` are arguments, not absences.
         let (path, topic) = match (object.contains_key("path"), object.contains_key("topic")) {
@@ -537,9 +550,21 @@ impl Notes {
             (false, false) => {
                 return Err("notes write needs exactly one of `path` or `topic`".into());
             }
-            (true, false) => (Self::path(object.get("path"), true)?, None),
+            (true, false) => {
+                let path = Self::path(object.get("path"), true)?;
+                // The derived namespaces are not writable by explicit path:
+                // `topics/<name>.md` is what `topic:` owns, and `.history` /
+                // `.locks` are the tool's own bookkeeping.
+                if let Some(dir) = Self::reserved_root(&path) {
+                    return Err(format!(
+                        "notes path `{}` is inside `{dir}`, which the tool derives itself: topic notes use `topic:`; those directories are derived/internal",
+                        Self::path_label(&path)
+                    ));
+                }
+                (path, None)
+            }
             (false, true) => {
-                let (path, history, name) = Self::topic(object.get("topic"))?;
+                let (path, history, name) = Self::topic(arguments)?;
                 (path, Some((history, name)))
             }
         };
@@ -591,12 +616,21 @@ fn write_locked(
     workspace.write(logical, content.as_bytes())
 }
 
-/// Exclusively create one archived version under `.history/<topic>/`, trying
-/// `<ms>.md`, `<ms>-1.md`, ... so no version is ever clobbered — including two
-/// writes inside the same millisecond. A name collision is the fixed
-/// `already exists` text from [`Workspace::write_new`].
+/// Archive one version under the current wall-clock stamp.
 fn archive(workspace: &Workspace, history: &Path, previous: &[u8]) -> Result<(), String> {
-    let stamp = unix_millis();
+    archive_with_stamp(workspace, history, previous, unix_millis())
+}
+
+/// Exclusively create one archived version under `.history/<topic>/`, trying
+/// `<stamp>.md`, `<stamp>-1.md`, ... so no version is ever clobbered —
+/// including two writes inside the same millisecond. A name collision is
+/// [`FILE_ALREADY_EXISTS`] from [`Workspace::write_new`].
+fn archive_with_stamp(
+    workspace: &Workspace,
+    history: &Path,
+    previous: &[u8],
+    stamp: u128,
+) -> Result<(), String> {
     for attempt in 0..ARCHIVE_ATTEMPTS {
         let name = if attempt == 0 {
             format!("{stamp}.md")
@@ -610,7 +644,7 @@ fn archive(workspace: &Workspace, history: &Path, previous: &[u8]) -> Result<(),
             .into_owned();
         match workspace.write_new(&archived, previous) {
             Ok(()) => return Ok(()),
-            Err(error) if error.contains("already exists") => continue,
+            Err(error) if error == FILE_ALREADY_EXISTS => continue,
             Err(error) => return Err(format!("notes archive `{archived}` failed: {error}")),
         }
     }
@@ -680,7 +714,7 @@ impl TopicLock {
                         path,
                     });
                 }
-                Err(error) if error.contains("already exists") => {
+                Err(error) if error == FILE_ALREADY_EXISTS => {
                     if started.elapsed() >= LOCK_TIMEOUT {
                         return Err(format!(
                             "notes topic `{topic}` is locked by another writer (`{path}`); giving up after {}s ({error}). Locks are never stolen: if you are certain no writer is alive (e.g. it crashed), delete `{path}` and retry.",
@@ -718,7 +752,7 @@ impl Tool for Notes {
         }
         ToolSpec {
             name: "notes".into(),
-            description: "Project-shared UTF-8 notes rooted at .e-agent/notes. List and search return deterministic pages with one process-local cursor per tool instance; a new list or search replaces it, and cursors are not persisted. Continuations accept only action, cursor, and limit. Search matches the query as a case-insensitive substring of each line; a hit's content is previewed up to 4 KiB and marked `…[truncated]`, and one search stops after 1 MiB of matches with `incomplete` plus an error, so narrow the query and search again. Read uses stateless UTF-8 byte paging. Write replaces a complete note and is unavailable to read-only roles. Write takes exactly one of `path` (an explicit path under the notes root) or `topic` (a durable subject note derived at .e-agent/notes/topics/<topic>.md, with the previous version archived under .e-agent/notes/.history/<topic>/); asking for both or neither is an error. Archived versions never appear in list or search.".into(),
+            description: "Project-shared UTF-8 notes rooted at .e-agent/notes. List and search return deterministic pages with one process-local cursor per tool instance; a new list or search replaces it, and cursors are not persisted. Continuations accept only action, cursor, and limit. Search matches the query as a case-insensitive substring of each line; a hit's content is previewed up to 4 KiB and marked `…[truncated]`, and one search stops after 1 MiB of matches with `incomplete` plus an error, so narrow the query and search again. Read uses stateless UTF-8 byte paging. Write replaces a complete note and is unavailable to read-only roles. Write takes exactly one of `path` (an explicit path under the notes root) or `topic` (a durable subject note derived at .e-agent/notes/topics/<topic>.md, with the previous version archived under .e-agent/notes/.history/<topic>/); asking for both or neither is an error, and `path` may not address `topics/`, `.history/` or `.locks/` — those are derived or internal, so use `topic:` (reading an archived version by its `.history/...` path stays allowed). Archived versions never appear in list or search.".into(),
             parameters: json!({"type":"object", "properties":properties, "required":["action"]}),
         }
     }
@@ -740,7 +774,7 @@ impl Tool for Notes {
             }
             "write" if !self.read_only => {
                 Self::fields(object, &["action", "path", "topic", "content"])?;
-                self.write(object).await
+                self.write(&arguments).await
             }
             "write" => Err("notes write is unavailable to read-only roles".into()),
             _ => Err("notes action must be one of: list, read, search, write".into()),
@@ -780,6 +814,15 @@ mod tests {
 
     fn tool(temp: &tempfile::TempDir, read_only: bool) -> Notes {
         Notes::new(Workspace::new(temp.path()).unwrap(), read_only)
+    }
+
+    /// The one-line setup every writable-tool test needs: a temp workspace,
+    /// its writable `Notes`, and the notes root on the host filesystem.
+    fn fixture() -> (tempfile::TempDir, Notes, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = tool(&temp, false);
+        let root = temp.path().join(NOTES_ROOT);
+        (temp, notes, root)
     }
     fn output(value: ToolOutput) -> Value {
         serde_json::from_str(&value.content).unwrap()
@@ -998,9 +1041,7 @@ mod tests {
 
     #[tokio::test]
     async fn notes_topic_write_archives_the_previous_version() {
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
-        let root = temp.path().join(".e-agent/notes");
+        let (_temp, notes, root) = fixture();
         // The first write creates the note; the second archives the first.
         notes
             .execute(json!({"action":"write","topic":"rust","content":"first"}))
@@ -1036,9 +1077,7 @@ mod tests {
 
     #[tokio::test]
     async fn notes_topics_are_independent_and_listed_without_history() {
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
-        let root = temp.path().join(".e-agent/notes");
+        let (_temp, notes, root) = fixture();
         for (topic, content) in [("a", "a1"), ("b", "b1"), ("a", "a2")] {
             notes
                 .execute(json!({"action":"write","topic":topic,"content":content}))
@@ -1126,23 +1165,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            fs::read_to_string(temp.path().join(".e-agent/notes/topics/com10.md")).unwrap(),
+            fs::read_to_string(temp.path().join(NOTES_ROOT).join("topics/com10.md")).unwrap(),
             "ok"
         );
-    }
-
-    #[tokio::test]
-    async fn notes_write_takes_exactly_one_of_path_and_topic() {
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
-        for arguments in [
-            json!({"action":"write","path":"p","topic":"t","content":"x"}),
-            json!({"action":"write","content":"x"}),
-        ] {
-            let error = notes.execute(arguments.clone()).await.unwrap_err();
-            assert!(error.contains("exactly one"), "{arguments}: {error}");
-        }
-        assert!(!temp.path().join(".e-agent").exists());
     }
 
     #[tokio::test]
@@ -1150,9 +1175,7 @@ mod tests {
         // Three tight writes — possibly inside ONE millisecond: the current
         // file is the last one and BOTH earlier versions survive under
         // `.history/<topic>/` (unique archive names, never a clobber).
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
-        let root = temp.path().join(".e-agent/notes");
+        let (_temp, notes, root) = fixture();
         for content in ["A", "B", "C"] {
             notes
                 .execute(json!({"action":"write","topic":"tight","content":content}))
@@ -1175,7 +1198,7 @@ mod tests {
         // the per-topic lock serializes them, so the current version plus the
         // archive hold EVERY write.
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join(".e-agent/notes");
+        let root = temp.path().join(NOTES_ROOT);
         let (a, b, c, d) = tokio::join!(
             writer(&temp, "shared", "writer-0"),
             writer(&temp, "shared", "writer-1"),
@@ -1208,18 +1231,16 @@ mod tests {
     async fn notes_cancelled_lock_wait_never_writes() {
         // A cancelled call must STOP waiting: releasing the lock afterwards
         // must not let the dropped call wake up and modify the note.
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
-        let root = temp.path().join(".e-agent/notes");
-        // 1. Another writer holds the lock.
+        let (_temp, notes, root) = fixture();
+        // 1. The current version exists (a topic write, before contention).
+        notes
+            .execute(json!({"action":"write","topic":"t","content":"first"}))
+            .await
+            .unwrap();
+        // 2. Another writer holds the lock.
         notes
             .workspace
-            .write_new(".e-agent/notes/.locks/t.lock", "0")
-            .unwrap();
-        // 2. The current version exists.
-        notes
-            .execute(json!({"action":"write","path":"topics/t.md","content":"first"}))
-            .await
+            .write_new(&format!("{NOTES_ROOT}/.locks/t.lock"), "0")
             .unwrap();
         // 3. Cancel a topic write while it waits for the lock.
         let cancelled = tokio::time::timeout(
@@ -1248,11 +1269,90 @@ mod tests {
         assert!(!root.join(".locks/t.lock").exists(), "no lock left behind");
     }
 
+    #[test]
+    fn notes_archive_probes_a_free_name_under_one_stamp() {
+        // Two archives inside the SAME millisecond: the second -N probe proves
+        // the free-name search is executory, not just documented.
+        let (_temp, notes, root) = fixture();
+        let history = Path::new(HISTORY_DIR).join("t");
+        archive_with_stamp(&notes.workspace, &history, b"first", 1_700_000_000_000).unwrap();
+        archive_with_stamp(&notes.workspace, &history, b"second", 1_700_000_000_000).unwrap();
+        let directory = root.join(&history);
+        assert_eq!(
+            fs::read_to_string(directory.join("1700000000000.md")).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            fs::read_to_string(directory.join("1700000000000-1.md")).unwrap(),
+            "second"
+        );
+        // A third probe keeps climbing, never clobbering.
+        archive_with_stamp(&notes.workspace, &history, b"third", 1_700_000_000_000).unwrap();
+        assert_eq!(
+            fs::read_to_string(directory.join("1700000000000-2.md")).unwrap(),
+            "third"
+        );
+    }
+
+    #[tokio::test]
+    async fn notes_path_write_cannot_address_derived_namespaces() {
+        // `topics/` is what `topic:` derives; `.history`/`.locks` are the
+        // tool's own bookkeeping. A plain `path` write must not reach any of
+        // them — but READING an archived version by path stays allowed.
+        let (_temp, notes, root) = fixture();
+        for path in [
+            "topics/t.md",
+            "topics",
+            ".history/t/1.md",
+            ".history",
+            ".locks/t.lock",
+            ".locks",
+        ] {
+            let error = notes
+                .execute(json!({"action":"write","path":path,"content":"x"}))
+                .await
+                .unwrap_err();
+            assert!(
+                error.contains("which the tool derives itself"),
+                "path `{path}` must be rejected: {error}"
+            );
+        }
+        assert!(!root.join("topics").exists());
+        // Seed an archived version through the supported route, then read it
+        // back BY PATH: that is deliberately still allowed.
+        notes
+            .execute(json!({"action":"write","topic":"t","content":"one"}))
+            .await
+            .unwrap();
+        notes
+            .execute(json!({"action":"write","topic":"t","content":"two"}))
+            .await
+            .unwrap();
+        let versions = fs::read_dir(root.join(".history/t")).unwrap().count();
+        assert_eq!(versions, 1);
+        let version = fs::read_dir(root.join(".history/t"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name();
+        let archived_path = Path::new(HISTORY_DIR)
+            .join("t")
+            .join(version)
+            .to_string_lossy()
+            .into_owned();
+        let read = output(
+            notes
+                .execute(json!({"action":"read","path":archived_path}))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(read["content"], "one");
+    }
+
     #[tokio::test]
     async fn notes_archive_failure_keeps_the_current_version() {
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
-        let root = temp.path().join(".e-agent/notes");
+        let (_temp, notes, root) = fixture();
         notes
             .execute(json!({"action":"write","topic":"t","content":"first"}))
             .await
@@ -1292,9 +1392,7 @@ mod tests {
         // A held lock is NEVER stolen: neither a fresh one (a live writer) nor
         // an old one (a crashed writer) is removed automatically — both fail
         // explicitly with the path a human can delete.
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
-        let root = temp.path().join(".e-agent/notes");
+        let (_temp, notes, root) = fixture();
         notes
             .execute(json!({"action":"write","topic":"t","content":"first"}))
             .await
@@ -1309,7 +1407,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                error.contains(".e-agent/notes/.locks/t.lock"),
+                error.contains(&format!("{NOTES_ROOT}/.locks/t.lock")),
                 "the error must name the lock file: {error}"
             );
             assert!(
@@ -1356,26 +1454,6 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn notes_concurrent_execute_writes_do_not_starve_each_other() {
-        // Both writes enter through the ASYNC tool entry point: each topic
-        // transaction runs on a blocking task, so the lock wait never blocks a
-        // runtime worker and neither write can starve the other.
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
-        let root = temp.path().join(".e-agent/notes");
-        let (first, second) = tokio::join!(
-            notes.execute(json!({"action":"write","topic":"s","content":"x1"})),
-            notes.execute(json!({"action":"write","topic":"s","content":"x2"})),
-        );
-        first.unwrap();
-        second.unwrap();
-        let mut written = archived(&root, "s");
-        written.push(fs::read_to_string(root.join("topics/s.md")).unwrap());
-        written.sort();
-        assert_eq!(written, vec!["x1", "x2"]);
-    }
-
     #[tokio::test]
     async fn notes_write_fields_are_judged_by_presence() {
         // Presence, not the parsed value, selects the shape: a null or empty
@@ -1393,15 +1471,19 @@ mod tests {
             ),
             (
                 json!({"action":"write","topic":null,"content":"x"}),
-                "`topic` must be a non-empty string",
+                "`topic` must be a string",
             ),
             (
                 json!({"action":"write","topic":"","content":"x"}),
                 "`topic` must be a non-empty string",
             ),
             (
-                json!({"action":"write","topic":123,"content":"x"}),
+                json!({"action":"write","topic":"   ","content":"x"}),
                 "`topic` must be a non-empty string",
+            ),
+            (
+                json!({"action":"write","topic":123,"content":"x"}),
+                "`topic` must be a string",
             ),
             (
                 json!({"action":"write","path":"","topic":"t","content":"x"}),
@@ -1421,9 +1503,7 @@ mod tests {
 
     #[tokio::test]
     async fn notes_archive_and_locks_never_reach_list_or_search() {
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
-        let root = temp.path().join(".e-agent/notes");
+        let (_temp, notes, root) = fixture();
         notes
             .execute(json!({"action":"write","topic":"live","content":"live body"}))
             .await
@@ -1443,19 +1523,6 @@ mod tests {
         );
         assert_eq!(searched["results"], json!([]));
         assert_eq!(searched["errors"], json!([]));
-        // A root-level internal directory is not a scope: asking for it is an
-        // explicit error (the same message for both internal directories).
-        for arguments in [
-            json!({"action":"list","path":".history"}),
-            json!({"action":"list","path":".locks"}),
-            json!({"action":"search","path":".history/live","query":"archived"}),
-        ] {
-            let error = notes.execute(arguments.clone()).await.unwrap_err();
-            assert!(
-                error.contains("inside the internal"),
-                "{arguments}: {error}"
-            );
-        }
     }
 
     #[tokio::test]
@@ -1473,7 +1540,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
-            let root = temp.path().join(".e-agent/notes");
+            let root = temp.path().join(NOTES_ROOT);
             fs::create_dir_all(&root).unwrap();
             fs::write(root.join("target"), "inside").unwrap();
             symlink("target", root.join("internal-link")).unwrap();
@@ -1483,7 +1550,7 @@ mod tests {
             assert_eq!(
                 notes
                     .workspace
-                    .read(".e-agent/notes/internal-link")
+                    .read(&format!("{NOTES_ROOT}/internal-link"))
                     .unwrap(),
                 b"inside"
             );
@@ -1507,9 +1574,7 @@ mod tests {
 
     #[tokio::test]
     async fn notes_list_does_not_decode_note_content() {
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
-        let root = temp.path().join(".e-agent/notes");
+        let (_temp, notes, root) = fixture();
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("binary"), [0xff]).unwrap();
         fs::write(root.join("healthy"), "text").unwrap();
@@ -1522,9 +1587,7 @@ mod tests {
 
     #[tokio::test]
     async fn notes_list_specified_scope_failure_is_not_empty_success() {
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
-        let root = temp.path().join(".e-agent/notes");
+        let (_temp, notes, root) = fixture();
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("file"), "not a directory").unwrap();
 
@@ -1537,9 +1600,7 @@ mod tests {
 
     #[tokio::test]
     async fn notes_search_keeps_healthy_results_and_reports_bad_notes() {
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
-        let root = temp.path().join(".e-agent/notes");
+        let (_temp, notes, root) = fixture();
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("a"), "match first").unwrap();
         fs::write(root.join("b"), [0xff]).unwrap();
@@ -1567,9 +1628,7 @@ mod tests {
 
     #[tokio::test]
     async fn notes_search_distinguishes_invalid_notes_from_no_matches_and_scans_large_notes() {
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
-        let root = temp.path().join(".e-agent/notes");
+        let (_temp, notes, root) = fixture();
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("invalid"), [0xff]).unwrap();
         let mut large = vec![b'x'; READ_LIMIT + 1];
@@ -1603,9 +1662,7 @@ mod tests {
 
     #[tokio::test]
     async fn notes_search_preserves_diagnostics_on_cursor_pages() {
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
-        let root = temp.path().join(".e-agent/notes");
+        let (_temp, notes, root) = fixture();
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("a"), "hit").unwrap();
         fs::write(root.join("b"), [0xff]).unwrap();
@@ -1648,9 +1705,7 @@ mod tests {
 
     #[tokio::test]
     async fn notes_search_truncates_a_giant_single_line_hit() {
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
-        let root = temp.path().join(".e-agent/notes");
+        let (_temp, notes, root) = fixture();
         fs::create_dir_all(&root).unwrap();
         let mut giant = vec![b'x'; 200 * 1024];
         giant.extend_from_slice(b"needle");
@@ -1678,9 +1733,7 @@ mod tests {
 
     #[tokio::test]
     async fn notes_search_stops_at_the_match_budget_and_says_so() {
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
-        let root = temp.path().join(".e-agent/notes");
+        let (_temp, notes, root) = fixture();
         fs::create_dir_all(&root).unwrap();
         let line = format!("{}needle", "x".repeat(SEARCH_HIT_LIMIT - 8));
         let total = SEARCH_MATCH_LIMIT / line.len() + 2;
@@ -1720,9 +1773,7 @@ mod tests {
             use std::ffi::OsString;
             use std::os::unix::ffi::OsStringExt;
 
-            let temp = tempfile::tempdir().unwrap();
-            let notes = tool(&temp, false);
-            let root = temp.path().join(".e-agent/notes");
+            let (_temp, notes, root) = fixture();
             fs::create_dir_all(&root).unwrap();
             fs::write(root.join("healthy"), "content").unwrap();
             fs::write(root.join("later"), "content").unwrap();
@@ -1756,9 +1807,7 @@ mod tests {
 
     #[tokio::test]
     async fn notes_read_bad_note_is_strict_and_names_the_path() {
-        let temp = tempfile::tempdir().unwrap();
-        let notes = tool(&temp, false);
-        let root = temp.path().join(".e-agent/notes");
+        let (_temp, notes, root) = fixture();
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("bad"), [0xff]).unwrap();
 

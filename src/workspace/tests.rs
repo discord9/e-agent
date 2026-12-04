@@ -1727,6 +1727,28 @@ fn reroot_exact_file_source_rejects_without_fallback_to_broader_rw() {
 /// (`secure directory writes require Linux`), so it only runs where real
 /// secure writes are implemented.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "windows"))]
+/// A parent component occupied by a plain FILE is a real failure, never a
+/// benign "someone else created the directory" race: the Linux write path
+/// ignores `EEXIST` from `mkdirat` only, so the following directory open still
+/// reports the collision instead of a vaguer error later.
+#[cfg(unix)]
+#[test]
+fn write_reports_a_parent_component_that_is_a_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    fs::write(temp.path().join("blocked"), "not a directory").unwrap();
+    let error = workspace.write("blocked/note.md", b"x").unwrap_err();
+    assert!(error.contains("write failed:"), "{error}");
+    assert_eq!(
+        fs::read(temp.path().join("blocked")).unwrap(),
+        b"not a directory"
+    );
+    // The exclusive create reports it too, and leaves the blocker alone.
+    let error = workspace.write_new("blocked/other.md", b"y").unwrap_err();
+    assert!(error.contains("write failed:"), "{error}");
+    assert!(!temp.path().join("blocked/other.md").exists());
+}
+
 #[test]
 fn write_new_creates_exclusively_while_write_still_replaces() {
     let temp = tempfile::tempdir().unwrap();
@@ -1745,7 +1767,7 @@ fn write_new_creates_exclusively_while_write_still_replaces() {
     );
     // `write_new` refuses to replace and leaves the bytes untouched.
     let error = workspace.write_new("art/new.png", b"third").unwrap_err();
-    assert!(error.contains("already exists"), "{error}");
+    assert_eq!(error, crate::workspace::FILE_ALREADY_EXISTS);
     assert_eq!(
         fs::read(temp.path().join("art/new.png")).unwrap(),
         b"second"

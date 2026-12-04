@@ -2044,11 +2044,12 @@ impl Agent {
         repair_item_pairs(self.context_items())
     }
 
-    /// One item per provider message, in context order, carrying the
-    /// located key of the source entry (when one exists), the eligible
-    /// field, the never-bounded message prefix, and the actual-user flag
-    /// that marks real user prompts (compaction provenance).
-    fn context_items(&self) -> Vec<ContextItem> {
+    /// The fixed system prelude projected into EVERY provider call, in order:
+    /// the context prefix (when set), the session goal (or the explicit
+    /// "none (cleared)" override), and the memory protocol block. All three
+    /// precede history, so they survive compaction and resume. Its LENGTH is
+    /// the offset the compaction/fork clamp must skip — never a hand count.
+    fn preamble_items(&self) -> Vec<ContextItem> {
         let mut items = Vec::new();
         if let Some(prefix) = &self.context_prefix {
             items.push(ContextItem::system(Message::System {
@@ -2070,11 +2071,19 @@ impl Agent {
             }));
         }
         // The memory protocol follows the goal (present whether or not a
-        // goal exists) and precedes history, so it survives compaction and
-        // resume like the goal does. Exactly one block per request.
+        // goal exists). Exactly one block per request.
         items.push(ContextItem::system(Message::System {
             content: MEMORY_PROTOCOL_TEXT.into(),
         }));
+        items
+    }
+
+    /// One item per provider message, in context order, carrying the
+    /// located key of the source entry (when one exists), the eligible
+    /// field, the never-bounded message prefix, and the actual-user flag
+    /// that marks real user prompts (compaction provenance).
+    fn context_items(&self) -> Vec<ContextItem> {
+        let mut items = self.preamble_items();
         items.extend(Self::history_items(
             &self.history,
             &self.entry_locations,
@@ -2528,16 +2537,15 @@ impl Agent {
                 .len()
             };
             // `split` indexes the REPAIRED `items`, which does NOT include the
-            // history alone: the context prefix, the goal (or its cleared
-            // override), and the fixed memory protocol block are prepended as
-            // system messages. Count those directly — deriving the offset as
-            // `items.len() - history_items(..).len()` is wrong whenever
-            // `repair_item_pairs` drops (or inserts) a tool result, which
-            // silently shifts the inherited boundary and lets a parent message
-            // into `retained`.
-            let non_history = usize::from(self.context_prefix.is_some())
-                + usize::from(self.goal.is_some() || self.goal_cleared)
-                + 1; // [`MEMORY_PROTOCOL_TEXT`]
+            // history alone: the preamble ([`Self::preamble_items`]: prefix,
+            // goal or its cleared override, memory protocol) is prepended as
+            // system messages. Take that length from the code — a hand count
+            // drifts the moment a preamble item is added. Deriving the offset
+            // as `items.len() - history_items(..).len()` is the other wrong
+            // answer: `repair_item_pairs` can drop (or insert) a tool result,
+            // silently shifting the boundary and letting a parent message into
+            // `retained`.
+            let non_history = self.preamble_items().len();
             // First item this session OWNS (`items` and `context` align 1:1).
             // Clamped defensively: repairing the inherited prefix alone can
             // insert a synthetic result the whole-context repair does not, so
