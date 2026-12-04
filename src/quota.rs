@@ -87,6 +87,7 @@ enum Source {
     Kimi,
     OpenCode,
     ChatGpt,
+    MiniMax,
 }
 
 impl Source {
@@ -99,6 +100,7 @@ impl Source {
             Self::Kimi => "Kimi Code",
             Self::OpenCode => "OpenCode Go",
             Self::ChatGpt => "ChatGPT",
+            Self::MiniMax => "MiniMax",
         }
     }
 }
@@ -123,6 +125,15 @@ fn endpoint(host: &str) -> Option<(&'static str, Source)> {
         ),
         "api.kimi.com" => ("https://api.kimi.com/coding/v1/usages", Source::Kimi),
         "api.kimi.ai" => ("https://api.kimi.ai/coding/v1/usages", Source::Kimi),
+        // The quota host differs from the chat host: chat goes to
+        // `api.minimax.cn`, the subscription plan endpoint lives on
+        // `www.minimax.cn`. The international station (`api.minimax.io` ->
+        // `www.minimax.io`) is deliberately not mapped: the config only ever
+        // carries the mainland host.
+        "api.minimax.cn" => (
+            "https://www.minimax.cn/v1/token_plan/remains",
+            Source::MiniMax,
+        ),
         "opencode.ai" | "api.opencode.ai" => {
             ("https://opencode.ai/zen/go/v1/usage", Source::OpenCode)
         }
@@ -299,6 +310,7 @@ fn parse(
         Source::Kimi => parse_kimi(value, id, label),
         Source::OpenCode => parse_opencode(value, now, id, label),
         Source::ChatGpt => parse_chatgpt(value, now, id, label),
+        Source::MiniMax => parse_minimax(value, now, id, label),
     }
 }
 
@@ -555,6 +567,101 @@ fn chatgpt_window(window: &Value, label: String, now: DateTime<Utc>) -> Option<Q
         used_percent,
         reset_at,
     })
+}
+
+/// `{"base_resp":{"status_code":0,...},"model_remains":[{"model_name":"general",...}]}`
+///
+/// The envelope comes from third-party observation (`mmx quota show`), not
+/// from official documentation, so every field is optional here. Only the
+/// percent fields are trusted: the `*_count` fields have unreliable semantics
+/// and are read solely to detect a model outside the plan.
+fn parse_minimax(
+    value: &Value,
+    now: DateTime<Utc>,
+    id: &str,
+    label: &str,
+) -> Result<ProviderQuota, String> {
+    // 2057 = not an M Plan key, 2062 = no subscription / over speed. Any
+    // non-zero code is an error card, never a quota card. A missing envelope
+    // is not a failure by itself: the row data below then decides.
+    if value
+        .get("base_resp")
+        .and_then(|base_resp| base_resp.get("status_code"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        != 0
+    {
+        return Err(parse_error());
+    }
+    let row = value
+        .get("model_remains")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row.get("model_name").and_then(Value::as_str) == Some("general"))
+        })
+        .ok_or_else(parse_error)?;
+    let windows = minimax_windows(row, now);
+    if windows.is_empty() {
+        return Err(parse_error());
+    }
+    Ok(ProviderQuota::quota(id, label, None, windows))
+}
+
+/// The two plan windows of one `model_remains` row, in card order. A window is
+/// dropped — never rendered as a fake 100% remaining — when the model is
+/// outside the plan or its percent is missing; the card becomes an error only
+/// when both windows are gone (same style as `parse_kimi`).
+fn minimax_windows(row: &Value, now: DateTime<Utc>) -> Vec<QuotaWindow> {
+    // One row-level `remains_time` covers both windows; it is a duration in
+    // milliseconds until the reset. Missing or non-positive leaves the reset
+    // unset instead of inventing one.
+    let reset_at = row
+        .get("remains_time")
+        .and_then(number)
+        .filter(|millis| *millis > 0.0)
+        .and_then(|millis| rfc3339_after(now, (millis / 1000.0) as i64));
+    let mut windows = Vec::new();
+    for (percent_key, status_key, usage_key, total_key, label) in [
+        (
+            "current_interval_remaining_percent",
+            "current_interval_status",
+            "current_interval_usage_count",
+            "current_interval_total_count",
+            "5 小时",
+        ),
+        (
+            "current_weekly_remaining_percent",
+            "current_weekly_status",
+            "current_weekly_usage_count",
+            "current_weekly_total_count",
+            "每周",
+        ),
+    ] {
+        if minimax_outside_plan(row, status_key, usage_key, total_key) {
+            continue;
+        }
+        let Some(remaining) = row.get(percent_key).and_then(number) else {
+            continue;
+        };
+        windows.push(QuotaWindow {
+            label: label.to_owned(),
+            used_percent: 100.0 - remaining,
+            reset_at: reset_at.clone(),
+        });
+    }
+    windows
+}
+
+/// `status` 3 marks a model outside the M Plan; a window whose usage and total
+/// counts are both 0 was never provisioned. Either one would otherwise paint a
+/// fake 100%-remaining window, so such a window is skipped.
+fn minimax_outside_plan(row: &Value, status_key: &str, usage_key: &str, total_key: &str) -> bool {
+    if row.get(status_key).and_then(number) == Some(3.0) {
+        return true;
+    }
+    let zero = |key: &str| row.get(key).and_then(number) == Some(0.0);
+    zero(usage_key) && zero(total_key)
 }
 
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -943,6 +1050,181 @@ mod tests {
         );
     }
 
+    const MINIMAX: &str = r#"{"base_resp":{"status_code":0,"status_msg":"success"},"model_remains":[{"model_name":"general","start_time":1760000000000,"end_time":1760003600000,"remains_time":3600000,"current_interval_usage_count":10,"current_interval_total_count":100,"current_weekly_usage_count":20,"current_weekly_total_count":100,"current_interval_status":1,"current_weekly_status":1,"current_interval_remaining_percent":90,"current_weekly_remaining_percent":80}]}"#;
+
+    #[test]
+    fn minimax_general_row_becomes_two_windows() {
+        let card = parse_value(Source::MiniMax, MINIMAX).unwrap();
+        assert_eq!(card.kind, QuotaKind::Quota);
+        assert_eq!(card.plan, None);
+        assert_eq!(labels(&card.windows), ["5 小时", "每周"]);
+        // used = 100 - remaining percent, never derived from the counts.
+        assert!(close(card.windows[0].used_percent, 10.0));
+        assert!(close(card.windows[1].used_percent, 20.0));
+        // `remains_time` is milliseconds; now = 2025-10-09T08:53:20Z.
+        assert_eq!(
+            card.windows[0].reset_at.as_deref(),
+            Some("2025-10-09T09:53:20Z")
+        );
+        assert_eq!(card.windows[1].reset_at, card.windows[0].reset_at);
+        assert_eq!(Source::MiniMax.label(), "MiniMax");
+    }
+
+    #[test]
+    fn minimax_string_percents_are_accepted() {
+        let body = json!({"base_resp":{"status_code":0},"model_remains":[{
+            "model_name":"general",
+            "current_interval_remaining_percent":"87.5",
+            "current_weekly_remaining_percent":0
+        }]});
+        let card = parse(
+            Source::MiniMax,
+            &body,
+            at(1_760_000_000),
+            "test",
+            Source::MiniMax.label(),
+        )
+        .unwrap();
+        assert_eq!(labels(&card.windows), ["5 小时", "每周"]);
+        assert!(close(card.windows[0].used_percent, 12.5));
+        assert!(close(card.windows[1].used_percent, 100.0));
+        assert_eq!(card.windows[0].reset_at, None);
+    }
+
+    #[test]
+    fn minimax_non_zero_base_resp_is_an_error_card() {
+        // 2057 = not an M Plan key, 2062 = no subscription / over speed.
+        for code in [2057, 2062] {
+            let body = json!({
+                "base_resp":{"status_code":code,"status_msg":"invalid api key"},
+                "model_remains":[{
+                    "model_name":"general",
+                    "current_interval_remaining_percent":100,
+                    "current_weekly_remaining_percent":100
+                }]
+            });
+            assert_eq!(
+                parse(
+                    Source::MiniMax,
+                    &body,
+                    at(1_760_000_000),
+                    "test",
+                    Source::MiniMax.label(),
+                )
+                .unwrap_err(),
+                "响应格式无法解析"
+            );
+        }
+    }
+
+    #[test]
+    fn minimax_without_a_general_row_is_an_error_card() {
+        let body = json!({"base_resp":{"status_code":0},"model_remains":[
+            {"model_name":"video",
+             "current_interval_remaining_percent":100,
+             "current_weekly_remaining_percent":100}
+        ]});
+        assert_eq!(
+            parse(
+                Source::MiniMax,
+                &body,
+                at(1_760_000_000),
+                "test",
+                Source::MiniMax.label(),
+            )
+            .unwrap_err(),
+            "响应格式无法解析"
+        );
+    }
+
+    #[test]
+    fn minimax_model_outside_the_plan_is_an_error_card() {
+        // status 3 plus all-zero counts means the model is not in the plan:
+        // the percents must never surface as a fake 100%-remaining card.
+        let body = json!({"base_resp":{"status_code":0},"model_remains":[{
+            "model_name":"general",
+            "current_interval_usage_count":0,"current_interval_total_count":0,
+            "current_weekly_usage_count":0,"current_weekly_total_count":0,
+            "current_interval_status":3,"current_weekly_status":3,
+            "current_interval_remaining_percent":100,
+            "current_weekly_remaining_percent":100
+        }]});
+        assert_eq!(
+            parse(
+                Source::MiniMax,
+                &body,
+                at(1_760_000_000),
+                "test",
+                Source::MiniMax.label(),
+            )
+            .unwrap_err(),
+            "响应格式无法解析"
+        );
+    }
+
+    #[test]
+    fn minimax_window_outside_the_plan_is_dropped_not_faked() {
+        let body = json!({"base_resp":{"status_code":0},"model_remains":[{
+            "model_name":"general",
+            "current_interval_status":3,
+            "current_interval_remaining_percent":100,
+            "current_weekly_status":1,
+            "current_weekly_remaining_percent":80
+        }]});
+        let card = parse(
+            Source::MiniMax,
+            &body,
+            at(1_760_000_000),
+            "test",
+            Source::MiniMax.label(),
+        )
+        .unwrap();
+        assert_eq!(labels(&card.windows), ["每周"]);
+        assert!(close(card.windows[0].used_percent, 20.0));
+    }
+
+    #[test]
+    fn minimax_partial_fields_do_not_panic() {
+        for body in [
+            json!({}),
+            json!({"base_resp":{}}),
+            json!({"base_resp":{"status_code":0}}),
+            json!({"model_remains":[{"model_name":"general"}]}),
+            json!({"base_resp":{"status_code":0},"model_remains":[{}, "not-an-object", null]}),
+        ] {
+            // No usable percent anywhere: an error card, never a panic.
+            assert_eq!(
+                parse(
+                    Source::MiniMax,
+                    &body,
+                    at(1_760_000_000),
+                    "test",
+                    Source::MiniMax.label(),
+                )
+                .unwrap_err(),
+                "响应格式无法解析"
+            );
+        }
+        // Only the interval window exists: keep it, and leave the shared
+        // reset unset.
+        let body = json!({"base_resp":{"status_code":0},"model_remains":[{
+            "model_name":"general",
+            "current_interval_remaining_percent":42,
+            "remains_time":null
+        }]});
+        let card = parse(
+            Source::MiniMax,
+            &body,
+            at(1_760_000_000),
+            "test",
+            Source::MiniMax.label(),
+        )
+        .unwrap();
+        assert_eq!(labels(&card.windows), ["5 小时"]);
+        assert!(close(card.windows[0].used_percent, 58.0));
+        assert_eq!(card.windows[0].reset_at, None);
+    }
+
     #[test]
     fn unresolved_credential_becomes_an_explicit_error_card() {
         let target = Target {
@@ -1098,6 +1380,22 @@ mod tests {
             targets[2].url,
             "https://api.z.ai/api/monitor/usage/quota/limit"
         );
+    }
+
+    #[test]
+    fn minimax_host_maps_to_the_quota_host() {
+        let accounts = [account("minimax", "https://api.minimax.cn/v1")];
+        let targets = targets(&accounts);
+        assert_eq!(targets.len(), 1);
+        // The chat host maps to the subscription quota host; the path prefix
+        // on `base_url` is ignored like for every other provider.
+        assert_eq!(
+            targets[0].url,
+            "https://www.minimax.cn/v1/token_plan/remains"
+        );
+        assert_eq!(targets[0].source, Source::MiniMax);
+        assert_eq!(targets[0].source.label(), "MiniMax");
+        assert_eq!(targets[0].api_key, "key-minimax");
     }
 
     #[test]
