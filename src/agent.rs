@@ -175,7 +175,7 @@ pub enum CompactionMode {
 const COMPACTION_SUMMARY_PROMPT: &str = "Summarize the earlier conversation. Output a structured checkpoint block FIRST, then the rest of the summary after it:
 ## Checkpoint
 - Objective: <the current goal in one sentence>
-- Done: <what is finished, with the evidence: commands, files, test results>
+- Done: <what is finished, with the evidence: commands, files, test results — cite only evidence visible in this conversation, write `unverified` when it was not verified, and never invent a command or a result>
 - Abandoned: <paths tried and given up, and why>
 - Next: <the next step>
 - Environment: <environment facts: paths, services, references to credentials — never a secret's value>
@@ -805,7 +805,7 @@ pub fn goal_projection_text(goal: &GoalSnapshot) -> String {
 /// after the session goal. It is unconditional on purpose: `notes` is in
 /// every builtin tool set (main and subagent), so no tool-presence check and
 /// no config switch is warranted.
-const MEMORY_PROTOCOL_TEXT: &str = "[memory] You have a notes tool for durable notes. Before working, check whether earlier notes cover this task (notes list/search). As you work, record decisions, abandoned paths with their reasons, and environment facts worth keeping. Assume your context may be compacted at any time: anything not written down may be lost.";
+const MEMORY_PROTOCOL_TEXT: &str = "[memory] When this session has the notes tool, check before working whether earlier notes cover the task. When it can write notes, record decisions, abandoned paths with their reasons, and environment facts worth keeping. Assume your context may be compacted at any time: anything not written down may be lost.";
 
 /// Full machine-usable goal snapshot as pretty JSON (`get_goal` tool). Every
 /// field the model needs for a CAS update round trip is present: id,

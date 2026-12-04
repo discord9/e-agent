@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
     Mutex,
@@ -18,8 +19,22 @@ const READ_LIMIT: usize = 64 * 1024;
 const NOTES_ROOT: &str = ".e-agent/notes";
 /// Topic notes are derived deterministically under this directory.
 const TOPICS_DIR: &str = "topics";
-/// Previous versions of a topic note; never listed or searched.
+/// Previous versions of a topic note; never traversed, listed, or searched.
 const HISTORY_DIR: &str = ".history";
+/// Per-topic write locks (an exclusive-create file each); internal.
+const LOCKS_DIR: &str = ".locks";
+/// Directories under the notes root that hold tool bookkeeping, never notes.
+const INTERNAL_DIRS: [&str; 2] = [HISTORY_DIR, LOCKS_DIR];
+/// A topic lock is stolen after this long (a crashed writer never released it).
+const LOCK_STALE_MILLIS: u128 = 10_000;
+/// Lock acquisition polls this often ...
+const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(25);
+/// ... and gives up after this long, as an explicit tool error.
+const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Archived version names are `<ms>.md`, `<ms>-1.md`, ... — this many tries.
+const ARCHIVE_ATTEMPTS: u32 = 100;
+/// Retries for a write whose parent directory another writer is creating.
+const DIRECTORY_RACE_ATTEMPTS: u32 = 3;
 /// A single search hit's content preview is capped at this many bytes.
 const SEARCH_HIT_LIMIT: usize = 4 * 1024;
 /// A single search stops accumulating matches after this many bytes.
@@ -191,6 +206,12 @@ impl Notes {
             };
             let path = prefix.join(name);
             if kind.is_dir() {
+                // Tool bookkeeping (archived versions, write locks) is skipped
+                // BEFORE descending: it is never a note, and an enumeration
+                // error inside it must not leak into a normal result.
+                if INTERNAL_DIRS.contains(&name) {
+                    continue;
+                }
                 match entry.open_dir() {
                     Ok(child) => Self::list_files(&child, &path, output, errors),
                     Err(error) => {
@@ -204,6 +225,14 @@ impl Notes {
     }
 
     fn files(&self, scope: &Path) -> Result<Option<Files>, String> {
+        // The archive is an audit trail, not a note scope: listing inside it
+        // is an explicit error, never a silently empty page.
+        if scope.starts_with(HISTORY_DIR) {
+            return Err(format!(
+                "notes scope `{}` is inside the archive ({HISTORY_DIR}); list and search cover live notes only",
+                Self::path_label(scope)
+            ));
+        }
         let Some(root) = self
             .workspace
             .try_open_dir(".e-agent/notes")
@@ -224,10 +253,6 @@ impl Notes {
         let mut paths = Vec::new();
         let mut errors = Vec::new();
         Self::list_files(&directory, scope, &mut paths, &mut errors);
-        // Archived topic versions are an audit trail, not notes: they must
-        // never pollute `list`/`search` (or any size accounting derived from
-        // these paths). `read` still addresses them by path.
-        paths.retain(|path| !Path::new(path).starts_with(HISTORY_DIR));
         paths.sort();
         Ok(Some(Files { paths, errors }))
     }
@@ -440,47 +465,174 @@ impl Notes {
     }
 
     /// A topic note, as `(derived path under the notes root, history dir)`.
-    /// `topic` and `path` are mutually exclusive, and a topic is a single
-    /// file name — never a directory — so the derived path is deterministic.
-    fn topic(value: Option<&Value>) -> Result<Option<(PathBuf, PathBuf)>, String> {
-        let Some(value) = value.filter(|value| !value.is_null()) else {
-            return Ok(None);
-        };
-        let text = value
-            .as_str()
-            .ok_or("notes `topic` must be a non-empty string")?;
+    /// The topic is a single NORMAL file name — never a directory, never a
+    /// platform-special name — so the derived path is deterministic.
+    fn topic(value: Option<&Value>) -> Result<(PathBuf, PathBuf, String), String> {
+        let text = Self::text(value, "topic")?;
         let topic = text.trim();
         if topic.is_empty() {
             return Err("notes `topic` must be a non-empty string".into());
         }
-        if topic.contains('/')
+        // `.` names a directory; `:` makes a drive/stream name on Windows;
+        // separators, `..`, and control characters escape or corrupt the
+        // derived path. The `file_name` check is the platform-neutral gate.
+        if topic == "."
+            || topic.contains('/')
             || topic.contains('\\')
+            || topic.contains(':')
             || topic.contains("..")
             || topic.chars().any(char::is_control)
+            || Path::new(topic).file_name() != Some(OsStr::new(topic))
         {
             return Err(format!(
-                "notes `topic` `{topic}` must be a single file name: no `/`, `\\`, `..`, or control characters"
+                "notes `topic` `{topic}` must be a single normal file name: no `/`, `\\`, `:`, `..`, `.`, or control characters"
             ));
         }
-        Ok(Some((
+        Ok((
             Path::new(TOPICS_DIR).join(format!("{topic}.md")),
             Path::new(HISTORY_DIR).join(topic),
-        )))
+            topic.to_owned(),
+        ))
+    }
+
+    /// A required, non-empty string argument.
+    fn text<'a>(value: Option<&'a Value>, name: &str) -> Result<&'a str, String> {
+        match value {
+            Some(Value::String(text)) if !text.is_empty() => Ok(text),
+            _ => Err(format!("notes `{name}` must be a non-empty string")),
+        }
+    }
+
+    /// Write (or exclusively create) a file, retrying briefly across the
+    /// benign "two writers created the same parent directory at once" race:
+    /// cap-std's `create_dir_all` can surface that `EEXIST` as "File exists".
+    /// Any other error — including "already exists" for an exclusive create —
+    /// is returned unchanged to the caller.
+    fn write_retrying(&self, path: &str, content: &[u8], exclusive: bool) -> Result<(), String> {
+        let mut races = 0;
+        loop {
+            let attempt = if exclusive {
+                self.workspace.write_new(path, content)
+            } else {
+                self.workspace.write(path, content)
+            };
+            match attempt {
+                Ok(()) => return Ok(()),
+                Err(error) if error.contains("File exists") && races < DIRECTORY_RACE_ATTEMPTS => {
+                    races += 1;
+                    std::thread::sleep(LOCK_RETRY);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Take the per-topic write lock. The lock is an exclusively created file
+    /// (`write_new`) whose content is the current unix ms, so two writers can
+    /// never both hold it; a lock older than [`LOCK_STALE_MILLIS`] is stolen
+    /// once (a crashed writer). Failure is always an explicit tool error, and
+    /// the returned guard removes the file on every exit path.
+    fn lock(&self, topic: &str) -> Result<TopicLock, String> {
+        let path = Path::new(NOTES_ROOT)
+            .join(LOCKS_DIR)
+            .join(format!("{topic}.lock"))
+            .to_string_lossy()
+            .into_owned();
+        let started = std::time::Instant::now();
+        let mut stole_stale = false;
+        loop {
+            match self.workspace.write_new(&path, unix_millis().to_string()) {
+                Ok(()) => {
+                    return Ok(TopicLock {
+                        workspace: self.workspace.clone(),
+                        path,
+                    });
+                }
+                Err(error) => {
+                    let held = error.contains("already exists");
+                    if held && !stole_stale && self.stale_lock(&path)? {
+                        stole_stale = true;
+                        let _ = self.workspace.remove_file(&path);
+                        continue;
+                    }
+                    // "File exists" is the OTHER first-writer race: two
+                    // writers creating the `.locks` directory itself collide
+                    // inside the exclusive-create helper. Retry like a held
+                    // lock; anything else is a real failure.
+                    if !held && !error.contains("File exists") {
+                        return Err(format!("notes topic lock `{path}` failed: {error}"));
+                    }
+                    if started.elapsed() >= LOCK_TIMEOUT {
+                        return Err(format!(
+                            "notes topic `{topic}` is locked by another writer (`{path}`); gave up after {}s: {error}",
+                            LOCK_TIMEOUT.as_secs()
+                        ));
+                    }
+                    std::thread::sleep(LOCK_RETRY);
+                }
+            }
+        }
+    }
+
+    /// Whether the lock file records a timestamp older than
+    /// [`LOCK_STALE_MILLIS`] (or records nothing usable at all — a writer that
+    /// died mid-create).
+    fn stale_lock(&self, path: &str) -> Result<bool, String> {
+        let recorded = match self.workspace.read_to_string(path) {
+            Ok(text) => text.trim().parse::<u128>().ok(),
+            Err(_) => None,
+        };
+        Ok(recorded
+            .is_none_or(|recorded| unix_millis().saturating_sub(recorded) > LOCK_STALE_MILLIS))
+    }
+
+    /// Archive one version under `.history/<topic>/`, exclusively creating
+    /// `<ms>.md`, then `<ms>-1.md`, ... so a version is never clobbered —
+    /// including two writes inside the same millisecond. Returns an error
+    /// (leaving the note untouched) when no free name is found.
+    fn archive(&self, history: &Path, previous: &[u8]) -> Result<(), String> {
+        let stamp = unix_millis();
+        for attempt in 0..ARCHIVE_ATTEMPTS {
+            let name = if attempt == 0 {
+                format!("{stamp}.md")
+            } else {
+                format!("{stamp}-{attempt}.md")
+            };
+            let archived = Path::new(NOTES_ROOT)
+                .join(history)
+                .join(name)
+                .to_string_lossy()
+                .into_owned();
+            match self.write_retrying(&archived, previous, true) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.contains("already exists") => continue,
+                Err(error) => {
+                    return Err(format!("notes archive `{archived}` failed: {error}"));
+                }
+            }
+        }
+        Err(format!(
+            "notes archive for `{}` failed: no free version name after {ARCHIVE_ATTEMPTS} attempts",
+            Self::path_label(history)
+        ))
     }
 
     fn write(&self, object: &serde_json::Map<String, Value>) -> Result<ToolOutput, String> {
-        let topic = Self::topic(object.get("topic"))?;
-        let path = Self::path(object.get("path"), false)?;
-        let path = match (&topic, path.as_os_str().is_empty()) {
-            (None, false) => path,
-            (Some((derived, _)), true) => derived.clone(),
-            (Some(_), false) => {
+        // Presence, not the parsed value, picks the shape: `topic: null` and
+        // `path: ""` are arguments, not absences.
+        let (path, topic) = match (object.contains_key("path"), object.contains_key("topic")) {
+            (true, true) => {
                 return Err(
                     "notes `path` and `topic` are mutually exclusive: pass exactly one".into(),
                 );
             }
-            (None, true) => {
+            (false, false) => {
                 return Err("notes write needs exactly one of `path` or `topic`".into());
+            }
+            (true, false) => (Self::path(object.get("path"), true)?, None),
+            (false, true) => {
+                let (path, history, name) = Self::topic(object.get("topic"))?;
+                (path, Some((history, name)))
             }
         };
         let content = object
@@ -491,24 +643,37 @@ impl Notes {
             .join(&path)
             .to_string_lossy()
             .into_owned();
-        // Archive before overwriting: a topic note keeps every earlier version
-        // under `.e-agent/notes/.history/<topic>/`. `Workspace::write` creates
-        // the parent directories.
-        if let Some((_, history)) = &topic
-            && self.workspace.exists(&logical)?
-        {
+        let Some((history, name)) = topic else {
+            // A plain path write keeps its historical last-writer-wins shape.
+            self.write_retrying(&logical, content.as_bytes(), false)?;
+            return Ok(ToolOutput::text(
+                json!({"written": path.to_string_lossy()}).to_string(),
+            ));
+        };
+        let _lock = self.lock(&name)?;
+        // Locked: read the previous version, archive it exclusively, then
+        // replace the note. Any failure above leaves the note untouched.
+        if self.workspace.exists(&logical)? {
             let previous = self.workspace.read(&logical)?;
-            let archived = Path::new(NOTES_ROOT)
-                .join(history)
-                .join(format!("{}.md", unix_millis()))
-                .to_string_lossy()
-                .into_owned();
-            self.workspace.write(&archived, previous)?;
+            self.archive(&history, &previous)?;
         }
-        self.workspace.write(&logical, content.as_bytes())?;
+        self.write_retrying(&logical, content.as_bytes(), false)?;
         Ok(ToolOutput::text(
             json!({"written": path.to_string_lossy()}).to_string(),
         ))
+    }
+}
+
+/// Exclusive per-topic write lock; removing the lock file on drop covers both
+/// the success and every error path.
+struct TopicLock {
+    workspace: Workspace,
+    path: String,
+}
+
+impl Drop for TopicLock {
+    fn drop(&mut self) {
+        let _ = self.workspace.remove_file(&self.path);
     }
 }
 
@@ -525,7 +690,7 @@ impl Tool for Notes {
         });
         if !self.read_only {
             properties["content"] = json!({"type":"string"});
-            properties["topic"] = json!({"type":"string", "description":"write only, mutually exclusive with `path`: a single topic name (trimmed; no `/`, `\\`, `..`, or control characters). The note path is derived as .e-agent/notes/topics/<topic>.md and any previous version is archived to .e-agent/notes/.history/<topic>/<unix ms>.md before the overwrite"});
+            properties["topic"] = json!({"type":"string", "description":"write only, mutually exclusive with `path` (pass exactly one): a single normal file name (trimmed; no `/`, `\\`, `:`, `..`, `.`, or control characters). The note path is derived as .e-agent/notes/topics/<topic>.md, and under a per-topic lock the previous version is archived to a unique file under .e-agent/notes/.history/<topic>/ before the overwrite"});
         }
         ToolSpec {
             name: "notes".into(),
@@ -906,6 +1071,9 @@ mod tests {
             "",
             "   ",
             "a\u{7}b",
+            ".",
+            "C:foo",
+            "a:b",
         ] {
             assert!(
                 notes
@@ -930,6 +1098,157 @@ mod tests {
             assert!(error.contains("exactly one"), "{arguments}: {error}");
         }
         assert!(!temp.path().join(".e-agent").exists());
+    }
+
+    #[tokio::test]
+    async fn notes_topic_consecutive_writes_keep_every_version() {
+        // Three tight writes — possibly inside ONE millisecond: the current
+        // file is the last one and BOTH earlier versions survive under
+        // `.history/<topic>/` (unique archive names, never a clobber).
+        let temp = tempfile::tempdir().unwrap();
+        let notes = tool(&temp, false);
+        let root = temp.path().join(".e-agent/notes");
+        for content in ["A", "B", "C"] {
+            notes
+                .execute(json!({"action":"write","topic":"tight","content":content}))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("topics/tight.md")).unwrap(),
+            "C"
+        );
+        assert_eq!(
+            archived(&root, "tight"),
+            vec!["A".to_owned(), "B".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn notes_concurrent_topic_writes_lose_nothing() {
+        // Two+ independent `Notes` instances (i.e. two sessions) writing the
+        // same topic at once: the per-topic lock serializes them, so the
+        // current version plus the archive hold EVERY write.
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = Workspace::new(temp.path()).unwrap();
+        let root = temp.path().join(".e-agent/notes");
+        let handles: Vec<_> = (0..4)
+            .map(|index| {
+                let notes = Notes::new(workspace.clone(), false);
+                let content = format!("writer-{index}");
+                std::thread::spawn(move || {
+                    let arguments = json!({"action":"write","topic":"shared","content":content});
+                    let object = arguments.as_object().unwrap().clone();
+                    notes.write(&object).unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let mut written = archived(&root, "shared");
+        written.push(fs::read_to_string(root.join("topics/shared.md")).unwrap());
+        written.sort();
+        assert_eq!(
+            written,
+            vec!["writer-0", "writer-1", "writer-2", "writer-3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn notes_archive_failure_keeps_the_current_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = tool(&temp, false);
+        let root = temp.path().join(".e-agent/notes");
+        notes
+            .execute(json!({"action":"write","topic":"t","content":"first"}))
+            .await
+            .unwrap();
+        // `.history` is a FILE here, so the archive step cannot create the
+        // version directory: the write fails and the note stays untouched.
+        fs::write(root.join(".history"), "not a directory").unwrap();
+        let error = notes
+            .execute(json!({"action":"write","topic":"t","content":"second"}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("archive"), "{error}");
+        assert_eq!(
+            fs::read_to_string(root.join("topics/t.md")).unwrap(),
+            "first"
+        );
+    }
+
+    #[tokio::test]
+    async fn notes_write_fields_are_judged_by_presence() {
+        // Presence, not the parsed value, selects the shape: a null or empty
+        // `topic` is an argument, never an absence.
+        let temp = tempfile::tempdir().unwrap();
+        let notes = tool(&temp, false);
+        for (arguments, needle) in [
+            (
+                json!({"action":"write","path":"p","topic":"t","content":"x"}),
+                "mutually exclusive",
+            ),
+            (
+                json!({"action":"write","path":"p","topic":null,"content":"x"}),
+                "mutually exclusive",
+            ),
+            (
+                json!({"action":"write","topic":null,"content":"x"}),
+                "`topic` must be a non-empty string",
+            ),
+            (
+                json!({"action":"write","topic":"","content":"x"}),
+                "`topic` must be a non-empty string",
+            ),
+            (
+                json!({"action":"write","topic":123,"content":"x"}),
+                "`topic` must be a non-empty string",
+            ),
+            (
+                json!({"action":"write","path":"","content":"x"}),
+                "`path` must be a non-empty string",
+            ),
+            (json!({"action":"write","content":"x"}), "exactly one"),
+        ] {
+            let error = notes.execute(arguments.clone()).await.unwrap_err();
+            assert!(error.contains(needle), "{arguments}: {error}");
+        }
+        assert!(!temp.path().join(".e-agent").exists());
+    }
+
+    #[tokio::test]
+    async fn notes_archive_and_locks_never_reach_list_or_search() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = tool(&temp, false);
+        let root = temp.path().join(".e-agent/notes");
+        notes
+            .execute(json!({"action":"write","topic":"live","content":"live body"}))
+            .await
+            .unwrap();
+        // A DEEP file under the archive: skipped BEFORE descending, so it is
+        // never listed, never searched, and never reported as an error.
+        fs::create_dir_all(root.join(".history/live/deep")).unwrap();
+        fs::write(root.join(".history/live/deep/old.md"), "archived body").unwrap();
+        let listed = output(notes.execute(json!({"action":"list"})).await.unwrap());
+        assert_eq!(listed["notes"], json!([topic_note_path("live.md")]));
+        assert_eq!(listed["errors"], json!([]));
+        let searched = output(
+            notes
+                .execute(json!({"action":"search","query":"archived"}))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(searched["results"], json!([]));
+        assert_eq!(searched["errors"], json!([]));
+        // The archive is not a scope: asking for it is an explicit error.
+        for arguments in [
+            json!({"action":"list","path":".history"}),
+            json!({"action":"search","path":".history/live","query":"archived"}),
+        ] {
+            let error = notes.execute(arguments.clone()).await.unwrap_err();
+            assert!(error.contains("inside the archive"), "{arguments}: {error}");
+        }
     }
 
     #[tokio::test]

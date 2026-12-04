@@ -4828,10 +4828,11 @@ async fn compaction_clamp_counts_the_non_history_prefix_messages() {
     );
     agent.restore_history(history);
     agent.set_inherited_prefix(4);
-    // items = [system, iq0, ia0, iq1, ia1, own a0, own q, own a1] → keep 4 →
-    // the nominal split lands on the inherited `ia1`. The raw inherited count
-    // (4) would accept that split; the correct bound is 1 system message + 4 =
-    // 5, so the tail is clamped up to the own `own a0`.
+    // items = [system, memory, iq0, ia0, iq1, ia1, own a0, own q, own a1] →
+    // keep 4 → the nominal split lands on the inherited `ia1`. The raw
+    // inherited count (4) would accept that split; the correct bound is the 2
+    // leading system messages (prefix + memory protocol) + 4 = 6, so the tail
+    // is clamped up to the own `own a0`.
     assert_eq!(agent.compact().await.unwrap(), "fork summary");
     let SessionEntry::Compaction {
         retained,
@@ -4945,10 +4946,11 @@ async fn compaction_clamp_is_not_shifted_by_a_dropped_own_tool_result() {
     );
     agent.restore_history(history);
     agent.set_inherited_prefix(4);
-    // Repaired items = [system, iq0, ia0, iq1, ia1, own q0, own q1, own a1] →
-    // keep 4 → the nominal split lands on the inherited `ia1`. The correct
-    // bound is 1 system message + 4 = 5, so the tail is clamped up to this
-    // session's own `own a1`.
+    // Repaired items = [system, memory, iq0, ia0, iq1, ia1, own q0, own q1,
+    // own a1] → keep 4 → the nominal split lands on the inherited `ia1`. The
+    // correct bound is the 2 leading system messages (prefix + memory
+    // protocol) + 4 = 6, so the tail is clamped up to this session's own
+    // `own a1`.
     assert_eq!(agent.compact().await.unwrap(), "fork summary");
     let SessionEntry::Compaction {
         retained,
