@@ -123,8 +123,12 @@ port_owned_by_child() {
   local port="$1"
   local hex inode fd target
   hex=$(printf '%04X' "$port")
-  inode=$(awk -v want="0100007F:$hex" '$2 == want && $4 == "0A" { print $10; exit }' /proc/net/tcp 2>/dev/null)
+  # EXACTLY one listener may hold the port: two sockets on one port would make
+  # "the child owns the endpoint" ambiguous (SO_REUSEPORT), so refuse it rather
+  # than pick the first line.
+  inode=$(awk -v want="0100007F:$hex" '$2 == want && $4 == "0A" { print $10 }' /proc/net/tcp 2>/dev/null)
   [ -n "$inode" ] || return 1
+  [ "$(printf '%s\n' "$inode" | grep -c .)" -eq 1 ] || return 1
   for fd in /proc/"$PID"/fd/*; do
     target=$(readlink "$fd" 2>/dev/null) || continue
     [ "$target" = "socket:[$inode]" ] && return 0
@@ -210,7 +214,7 @@ PY
 }
 
 sql_body() {
-  curl -sS -m 30 -X POST "http://127.0.0.1:$HTTP_PORT/v1/sql?db=$2" \
+  curl -q -sS --noproxy '*' -m 30 -X POST "http://127.0.0.1:$HTTP_PORT/v1/sql?db=$2" \
     --data-urlencode "sql=$1"
 }
 
@@ -281,7 +285,7 @@ wait_http_ready() {
   local deadline=$((READY_TIMEOUT_SECS * 2))
   local i=0
   while [ "$i" -lt "$deadline" ]; do
-    if curl -fsS -m 3 -X POST "http://127.0.0.1:$HTTP_PORT/v1/sql?db=public" \
+    if curl -q -fsS --noproxy '*' -m 3 -X POST "http://127.0.0.1:$HTTP_PORT/v1/sql?db=public" \
       --data-urlencode "sql=select 1" >/dev/null 2>&1; then
       return 0
     fi
