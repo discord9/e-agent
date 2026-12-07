@@ -988,6 +988,37 @@ The default backend stores sessions in `<workspace>/.e-agent/sessions.db`
 sessions in GreptimeDB instead; the server must be running before e-agent
 starts.
 
+### Testing the Greptime backend against a throwaway instance
+
+The Greptime integration tests skip themselves unless `GREPTIME_PG` is set, so a
+plain `cargo test` never proves them and exporting it by hand points the run at
+whatever server that string names — typically one that holds real transcripts. Both
+scripts below own a throwaway instance instead (a temp `data_home`, random free
+ports, and a fresh `e_agent_test` database), so a test run cannot read or write a
+production store and never needs a hand-exported `GREPTIME_PG`.
+
+```sh
+# The suite against a fresh instance. GREPTIME_BIN overrides the binary
+# (default ~/.local/share/e-agent/greptimedb/greptime); --keep keeps the temp
+# dir; every other argument is passed to `cargo test`.
+scripts/greptime-test.sh
+scripts/greptime-test.sh -- --test-threads=4 history
+
+# Rehearse a SERVER upgrade before doing it for real: run the suite on the old
+# binary, stop it while KEEPING its data_home, start the new binary on that same
+# data_home, then re-run the suite and print one report (old/new version(),
+# `count(*) FROM session_entries` before/after — it must not change — both test
+# runs, and whether the newer JSON functions exist).
+scripts/greptime-upgrade-test.sh \
+  --from ~/.local/share/e-agent/greptimedb/old/greptime \
+  --to   ~/.local/share/e-agent/greptimedb/greptime
+```
+
+Both scripts need `curl` and `python3` (free ports, result parsing) and exit with
+the `cargo test` status (the upgrade rehearsal also fails on a changed row count);
+they stop the instance on the way out, and print the instance log tail when it
+never becomes ready.
+
 ## Non-goals
 
 - No daemon, JSONL protocol, subagent framework, permission framework, plugin

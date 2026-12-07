@@ -938,7 +938,9 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
         .query_history(&HistoryQuery {
             workspace_id: Some(session.workspace_id.clone()),
             session_id: Some(session.session_id.clone()),
-            query: Some(needle.into()),
+            terms: vec![needle.into()],
+            match_all: true,
+            main_sessions_only: false,
             after: None,
             after_event_time: None,
             exact_seq: None,
@@ -954,7 +956,9 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
         .query_history(&HistoryQuery {
             workspace_id: Some(session.workspace_id.clone()),
             session_id: Some(session.session_id.clone()),
-            query: Some(needle.into()),
+            terms: vec![needle.into()],
+            match_all: true,
+            main_sessions_only: false,
             after: Some((session.workspace_id.clone(), session.session_id.clone(), 6)),
             after_event_time: None,
             exact_seq: None,
@@ -973,7 +977,9 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
         .query_history(&HistoryQuery {
             workspace_id: Some(session.workspace_id.clone()),
             session_id: Some(session.session_id.clone()),
-            query: Some("42".into()),
+            terms: vec!["42".into()],
+            match_all: true,
+            main_sessions_only: false,
             after: None,
             after_event_time: None,
             exact_seq: None,
@@ -989,7 +995,9 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
         .query_history(&HistoryQuery {
             workspace_id: Some(session.workspace_id.clone()),
             session_id: Some(session.session_id.clone()),
-            query: None,
+            terms: vec![],
+            match_all: true,
+            main_sessions_only: false,
             after: None,
             after_event_time: None,
             exact_seq: Some(9),
@@ -1054,7 +1062,9 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
         .query_history(&HistoryQuery {
             workspace_id: Some(session.workspace_id.clone()),
             session_id: Some(session.session_id.clone()),
-            query: Some("toolneedle".into()),
+            terms: vec!["toolneedle".into()],
+            match_all: true,
+            main_sessions_only: false,
             after: None,
             after_event_time: None,
             exact_seq: None,
@@ -1073,7 +1083,9 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
         .query_history(&HistoryQuery {
             workspace_id: Some(session.workspace_id.clone()),
             session_id: Some(session.session_id.clone()),
-            query: Some(r#""path":"/tmp/x""#.into()),
+            terms: vec![r#""path":"/tmp/x""#.into()],
+            match_all: true,
+            main_sessions_only: false,
             after: None,
             after_event_time: None,
             exact_seq: None,
@@ -1093,7 +1105,9 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
         .query_history(&HistoryQuery {
             workspace_id: Some(session.workspace_id.clone()),
             session_id: Some(session.session_id.clone()),
-            query: Some("contentonlymarker".into()),
+            terms: vec!["contentonlymarker".into()],
+            match_all: true,
+            main_sessions_only: false,
             after: None,
             after_event_time: None,
             exact_seq: None,
@@ -1113,7 +1127,9 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
         .query_history(&HistoryQuery {
             workspace_id: Some(session.workspace_id.clone()),
             session_id: Some(session.session_id.clone()),
-            query: Some("reasononly".into()),
+            terms: vec!["reasononly".into()],
+            match_all: true,
+            main_sessions_only: false,
             after: None,
             after_event_time: None,
             exact_seq: None,
@@ -1131,7 +1147,9 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
         .query_history(&HistoryQuery {
             workspace_id: Some(session.workspace_id.clone()),
             session_id: Some(session.session_id.clone()),
-            query: Some(r#""quoted reasoning""#.into()),
+            terms: vec![r#""quoted reasoning""#.into()],
+            match_all: true,
+            main_sessions_only: false,
             after: None,
             after_event_time: None,
             exact_seq: None,
@@ -1178,7 +1196,9 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
         .query_history(&HistoryQuery {
             workspace_id: Some(session.workspace_id.clone()),
             session_id: Some(session.session_id.clone()),
-            query: Some("toolneedle".into()),
+            terms: vec!["toolneedle".into()],
+            match_all: true,
+            main_sessions_only: false,
             after: None,
             after_event_time: None,
             exact_seq: None,
@@ -1201,7 +1221,9 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
         .query_history(&HistoryQuery {
             workspace_id: Some(session.workspace_id.clone()),
             session_id: Some(session.session_id.clone()),
-            query: Some("not-json".into()),
+            terms: vec!["not-json".into()],
+            match_all: true,
+            main_sessions_only: false,
             after: None,
             after_event_time: None,
             exact_seq: None,
@@ -1221,7 +1243,9 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
         .query_history(&HistoryQuery {
             workspace_id: Some(session.workspace_id.clone()),
             session_id: Some(session.session_id.clone()),
-            query: Some("mixedneedle".into()),
+            terms: vec!["mixedneedle".into()],
+            match_all: true,
+            main_sessions_only: false,
             after: None,
             after_event_time: None,
             exact_seq: None,
@@ -1252,7 +1276,9 @@ async fn history_query_pages_logical_entries_across_superseded_versions() {
                 .query_history(&HistoryQuery {
                     workspace_id: Some(session.workspace_id.clone()),
                     session_id: Some(session.session_id.clone()),
-                    query: None,
+                    terms: vec![],
+                    match_all: true,
+                    main_sessions_only: false,
                     after: arguments_after.clone(),
                     after_event_time: None,
                     exact_seq: None,
@@ -1324,7 +1350,9 @@ async fn history_query_finds_background_completion_output_and_label() {
             .query_history(&HistoryQuery {
                 workspace_id: Some(session.workspace_id.clone()),
                 session_id: Some(session.session_id.clone()),
-                query: Some(query.to_owned()),
+                terms: vec![query.to_owned()],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
@@ -1385,7 +1413,9 @@ async fn history_query_separates_assistant_content_from_tool_call_name() {
             .query_history(&HistoryQuery {
                 workspace_id: Some(session.workspace_id.clone()),
                 session_id: Some(session.session_id.clone()),
-                query: Some(query.to_owned()),
+                terms: vec![query.to_owned()],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
@@ -1471,6 +1501,204 @@ async fn history_query_separates_assistant_content_from_tool_call_name() {
         seqs(&session, "\nbaz\n{\"path\":\"bazargs\"}").await,
         vec![1],
         "the contentless projection is newline + name + newline + arguments"
+    );
+}
+
+/// `terms` + `match_all` are the AND/OR join of the same exact literals: each
+/// term keeps its own `instr` over the shared projection, so `all` returns only
+/// rows carrying every term and `any` returns rows carrying at least one. Both
+/// stay literal and case-sensitive, and the cursor parameters follow the term
+/// count.
+#[tokio::test]
+async fn history_query_joins_terms_with_and_or() {
+    async fn seqs(session: &SqliteSession, terms: &[&str], match_all: bool) -> Vec<i64> {
+        session
+            .query_history(&HistoryQuery {
+                workspace_id: Some(session.workspace_id.clone()),
+                session_id: Some(session.session_id.clone()),
+                terms: terms.iter().map(|term| (*term).to_owned()).collect(),
+                match_all,
+                main_sessions_only: false,
+                after: None,
+                after_event_time: None,
+                exact_seq: None,
+                limit: 8,
+            })
+            .await
+            .unwrap()
+            .iter()
+            .map(|entry| entry.seq)
+            .collect()
+    }
+    let (_dir, session, _sid) = fresh_session().await;
+    session
+        .append(&[
+            SessionEntry::Notice {
+                text: "tsid hash both".into(),
+            },
+            SessionEntry::Notice {
+                text: "tsid only".into(),
+            },
+            SessionEntry::Notice {
+                text: "hash only".into(),
+            },
+            SessionEntry::Notice {
+                text: "neither".into(),
+            },
+            // Case still matters: neither term occurs in this literal spelling.
+            SessionEntry::Notice {
+                text: "TSID HASH upper".into(),
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(seqs(&session, &["tsid", "hash"], true).await, vec![0]);
+    assert_eq!(
+        seqs(&session, &["tsid", "hash"], false).await,
+        vec![2, 1, 0],
+        "OR keeps every row carrying either literal"
+    );
+    assert_eq!(
+        seqs(&session, &["tsid"], true).await,
+        vec![1, 0],
+        "a single term is unchanged by the join mode"
+    );
+    assert_eq!(seqs(&session, &["TSID", "HASH"], true).await, vec![4]);
+
+    // Paging across a term-count change: the cursor parameters are numbered
+    // after the terms, so one term's cursor keeps working under two.
+    let first = session
+        .query_history(&HistoryQuery {
+            workspace_id: Some(session.workspace_id.clone()),
+            session_id: Some(session.session_id.clone()),
+            terms: vec!["tsid".into()],
+            match_all: true,
+            main_sessions_only: false,
+            after: None,
+            after_event_time: None,
+            exact_seq: None,
+            limit: 1,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        first.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+        vec![1]
+    );
+    let next = session
+        .query_history(&HistoryQuery {
+            workspace_id: Some(session.workspace_id.clone()),
+            session_id: Some(session.session_id.clone()),
+            terms: vec!["tsid".into(), "hash".into()],
+            match_all: false,
+            main_sessions_only: false,
+            after: Some((
+                first[0].workspace_id.clone(),
+                first[0].session_id.clone(),
+                first[0].seq,
+            )),
+            after_event_time: None,
+            exact_seq: None,
+            limit: 4,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        next.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+        vec![0],
+        "the cursor is applied after the new term predicates"
+    );
+}
+
+/// A workspace/global history query covers MAIN sessions unless
+/// `main_sessions_only` is off: a subagent transcript (`sub-…`) is dropped while
+/// every main session in the workspace stays. The condition is a constant
+/// predicate, so the term/cursor parameter numbering is the same either way —
+/// the two-term + cursor assertions below pin that.
+#[tokio::test]
+async fn history_query_hides_subagent_sessions_by_default() {
+    let (_dir, path) = temp_db();
+    let wid = workspace_id();
+    let parent = SqliteSession::connect(path.to_str().unwrap(), &wid, "parent")
+        .await
+        .unwrap();
+    let child = SqliteSession::connect(path.to_str().unwrap(), &wid, "sub-child")
+        .await
+        .unwrap();
+    for session in [&parent, &child] {
+        session
+            .append(&[
+                SessionEntry::Notice {
+                    text: "9276 tsid hash".into(),
+                },
+                SessionEntry::Notice {
+                    text: "9276 tsid".into(),
+                },
+            ])
+            .await
+            .unwrap();
+    }
+    let page = |terms: &[&str], main_sessions_only: bool, after: Option<(String, String, i64)>| {
+        let terms = terms
+            .iter()
+            .map(|term| (*term).to_owned())
+            .collect::<Vec<_>>();
+        let parent = &parent;
+        async move {
+            parent
+                .query_history(&HistoryQuery {
+                    workspace_id: Some(parent.workspace_id.clone()),
+                    session_id: None,
+                    terms,
+                    match_all: true,
+                    main_sessions_only,
+                    after,
+                    after_event_time: None,
+                    exact_seq: None,
+                    limit: 8,
+                })
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| (entry.session_id, entry.seq))
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        page(&["9276"], true, None).await,
+        vec![("parent".to_owned(), 1), ("parent".to_owned(), 0)],
+        "only the main session is in a default page"
+    );
+    assert_eq!(
+        page(&["9276"], false, None).await,
+        vec![
+            ("parent".to_owned(), 1),
+            ("parent".to_owned(), 0),
+            ("sub-child".to_owned(), 1),
+            ("sub-child".to_owned(), 0),
+        ],
+        "subagent transcripts are back when they are requested"
+    );
+    // Two terms, the filter ON, and a cursor: every `?k` still lines up (seq 0
+    // is the only row carrying both literals, in either session).
+    assert_eq!(
+        page(&["9276", "hash"], true, None).await,
+        vec![("parent".to_owned(), 0)]
+    );
+    assert_eq!(
+        page(&["9276", "hash"], false, None).await,
+        vec![("parent".to_owned(), 0), ("sub-child".to_owned(), 0)],
+        "without the filter the same two-term query reaches the child too"
+    );
+    assert_eq!(
+        page(
+            &["9276", "hash"],
+            true,
+            Some((parent.workspace_id.clone(), "parent".to_owned(), 0))
+        )
+        .await,
+        Vec::<(String, i64)>::new(),
+        "the cursor past the only two-term main-session row ends the page"
     );
 }
 

@@ -818,11 +818,15 @@ impl GreptimeSession {
     ///   (`NOT EXISTS`/`DISTINCT ON` over the whole scope) cost 2x on the first
     ///   page, and folding only inside the keyset window is WRONG for a group
     ///   that straddles the cursor (it would crown the older version).
-    /// - **Candidates are a superset, never a subset.** The predicate is the
-    ///   JSON-escaped longest non-empty needle line PLUS the fixed `\uXXXX` /
-    ///   `\/` patterns, so a payload written as `"\u0041BC"` is still a
-    ///   candidate for the needle `ABC`; Rust then keeps exactly
-    ///   [`crate::tools::history::searchable_content`] matches.
+    /// - **Candidates are a superset, never a subset.** For EACH term the
+    ///   predicate is that term's JSON-escaped longest non-empty line PLUS the
+    ///   fixed `\uXXXX` / `\/` patterns, so a payload written as
+    ///   `"\u0041BC"` is still a candidate for the needle `ABC`; the per-term
+    ///   clauses are joined by the request's AND/OR rule, and Rust then keeps
+    ///   exactly [`crate::tools::history::terms_match`] matches over
+    ///   [`crate::tools::history::searchable_content`]. With
+    ///   [`HistoryQuery::main_sessions_only`] subagent transcripts are dropped
+    ///   in SQL as well.
     ///
     /// Paging is keyset-only on `(event_time, workspace_id, session_id, seq)`,
     /// in both session and session-less scope: a continuation never re-walks the
@@ -884,29 +888,44 @@ impl GreptimeSession {
             }
             return Ok(out);
         }
-        let needle = query.query.as_deref();
-        // One fixed candidate: the JSON-escaped longest non-empty needle line
-        // occurs in every canonically written exact match's raw payload, even
-        // when a real newline joins two fields (each side keeps its own line).
-        // An all-newline needle has no line, stays a full scan, and Rust
-        // decides exactly.
-        let candidate = needle.map(|needle| {
-            let longest = needle
-                .split('\n')
-                .filter(|line| !line.is_empty())
-                .max_by_key(|line| line.len())
-                .unwrap_or("");
-            let escaped = serde_json::to_string(longest).expect("a string always serializes");
-            escaped[1..escaped.len() - 1].to_owned()
-        });
+        let needle = query.terms.as_slice();
+        // One fixed candidate PER TERM: the JSON-escaped longest non-empty
+        // needle line occurs in every canonically written exact match's raw
+        // payload, even when a real newline joins two fields (each side keeps
+        // its own line). An all-newline needle has no line, stays a full scan,
+        // and Rust decides exactly.
+        let candidates = needle
+            .iter()
+            .map(|needle| {
+                let longest = needle
+                    .split('\n')
+                    .filter(|line| !line.is_empty())
+                    .max_by_key(|line| line.len())
+                    .unwrap_or("");
+                let escaped = serde_json::to_string(longest).expect("a string always serializes");
+                escaped[1..escaped.len() - 1].to_owned()
+            })
+            .collect::<Vec<_>>();
         // Candidate pages stay bounded (Rust filters them); a plain list keeps
         // its single fetch because every row is a result.
-        let page = if needle.is_some() {
-            Self::HISTORY_CANDIDATE_PAGE
-        } else {
+        let page = if needle.is_empty() {
             limit.max(1)
+        } else {
+            Self::HISTORY_CANDIDATE_PAGE
         };
-        let predicate = history_candidate_predicate(candidate.as_deref());
+        let predicate = history_candidate_predicate(needle, query.match_all);
+        // Parameter numbering follows the term count: `$1` workspace, `$2`
+        // session, `$3..` one candidate per term, then the keyset cursor (up to
+        // four), and the page size.
+        let after = needle.len() + 3;
+        let (after_time_at, after_workspace_at, after_session_at) = (after, after + 1, after + 2);
+        let after_seq_at = after + 3;
+        let page_at = after + 4;
+        // Main-session filtering is a CONSTANT predicate (no bound value), so it
+        // never moves a `$k` placeholder: terms and the keyset cursor keep their
+        // numbering whether or not subagent transcripts are in scope.
+        let main_only =
+            crate::session_store::main_session_filter("e.session_id", query.main_sessions_only);
         // One keyset SQL for both scopes: the `(event_time, workspace_id,
         // session_id, seq)` order is the page order, and every row that would
         // be returned is then checked against a newer version of its own
@@ -915,13 +934,13 @@ impl GreptimeSession {
         // one.
         let sql = format!(
             r#"SELECT e.workspace_id,e.session_id,e.seq,e.event_time,e.payload FROM session_entries e
-WHERE ($1::string IS NULL OR e.workspace_id=$1::string) AND ($2::string IS NULL OR e.session_id=$2::string){predicate}
-AND ($4::timestamp(9) IS NULL
- OR e.event_time<$4::timestamp(9)
- OR (e.event_time=$4::timestamp(9) AND (e.workspace_id<$5::string
- OR (e.workspace_id=$5::string AND (e.session_id<$6::string
- OR (e.session_id=$6::string AND e.seq<$7::bigint))))))
-ORDER BY e.event_time DESC,e.workspace_id DESC,e.session_id DESC,e.seq DESC LIMIT $8::bigint"#
+WHERE ($1::string IS NULL OR e.workspace_id=$1::string) AND ($2::string IS NULL OR e.session_id=$2::string){main_only}{predicate}
+AND (${after_time_at}::timestamp(9) IS NULL
+ OR e.event_time<${after_time_at}::timestamp(9)
+ OR (e.event_time=${after_time_at}::timestamp(9) AND (e.workspace_id<${after_workspace_at}::string
+ OR (e.workspace_id=${after_workspace_at}::string AND (e.session_id<${after_session_at}::string
+ OR (e.session_id=${after_session_at}::string AND e.seq<${after_seq_at}::bigint))))))
+ORDER BY e.event_time DESC,e.workspace_id DESC,e.session_id DESC,e.seq DESC LIMIT ${page_at}::bigint"#
         );
         let mut out = Vec::new();
         let mut after_time = query.after_event_time;
@@ -930,19 +949,27 @@ ORDER BY e.event_time DESC,e.workspace_id DESC,e.session_id DESC,e.seq DESC LIMI
         let mut after_seq = query.after.as_ref().map(|entry| entry.2);
         let mut scanned = 0usize;
         loop {
-            let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[
-                &workspace,
-                &session,
-                &candidate.as_deref(),
-                &after_time,
-                &after_workspace.as_deref(),
-                &after_session.as_deref(),
+            // `Option<&str>` temporaries need a named home before they are
+            // borrowed into the parameter list.
+            let (after_workspace_ref, after_session_ref) =
+                (after_workspace.as_deref(), after_session.as_deref());
+            let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+                vec![&workspace, &session];
+            params.extend(
+                candidates
+                    .iter()
+                    .map(|candidate| candidate as &(dyn tokio_postgres::types::ToSql + Sync)),
+            );
+            params.extend([
+                &after_time as &(dyn tokio_postgres::types::ToSql + Sync),
+                &after_workspace_ref,
+                &after_session_ref,
                 &after_seq,
                 &page,
-            ];
+            ]);
             let rows = self
                 .client
-                .query(&sql, params)
+                .query(&sql, &params)
                 .await
                 .context("cannot query session history")?;
             let fetched = rows.len();
@@ -960,9 +987,9 @@ ORDER BY e.event_time DESC,e.workspace_id DESC,e.session_id DESC,e.seq DESC LIMI
                 if out.len() as i64 >= limit {
                     break;
                 }
-                if let Some(needle) = needle {
+                if !needle.is_empty() {
                     let payload: String = row.get("payload");
-                    if !history_payload_matches(&payload, needle) {
+                    if !history_payload_matches(&payload, needle, query.match_all) {
                         continue;
                     }
                 }
@@ -3639,31 +3666,50 @@ fn page_already_emits(
     })
 }
 
-/// The SQL candidate predicate for one needle.
+/// The SQL candidate predicate for a search's literal terms, one `$k`
+/// placeholder per term starting at `$3` (after `$1` workspace and `$2`
+/// session).
 ///
-/// It must be a SUPERSET of the exact matches, never a subset: the escaped
-/// needle line covers every canonically written payload, and the unconditional
-/// `\u` / `\/` alternatives cover the other legal JSON spellings of the same
-/// text (a writer may emit `"\u0041BC"` where the needle is `ABC`). Gating them
-/// on the needle's own characters would drop such a row BEFORE Rust can decide,
-/// i.e. turn the candidate set into a subset — the false negatives this
-/// predicate exists to prevent. `None` (a plain list) binds `$3` anyway so the
-/// driver still has a type for it.
-fn history_candidate_predicate(candidate: Option<&str>) -> String {
-    match candidate {
-        Some(_) => " AND (strpos(e.payload,$3::string)>0 OR strpos(e.payload,chr(92)||'u')>0 OR strpos(e.payload,chr(92)||'/')>0)".to_owned(),
-        None => " AND ($3::string IS NULL OR $3::string IS NOT NULL)".to_owned(),
+/// Each term's clause must be a SUPERSET of that term's exact matches, never a
+/// subset: the escaped term line covers every canonically written payload, and
+/// the unconditional `\u` / `\/` alternatives cover the other legal JSON
+/// spellings of the same text (a writer may emit `"\u0041BC"` where the needle
+/// is `ABC`). Gating them on the needle's own characters would drop such a row
+/// BEFORE Rust can decide, i.e. turn the candidate set into a subset — the false
+/// negatives this predicate exists to prevent. The per-term clauses are joined
+/// by AND for `match_all` and OR otherwise, mirroring the exact filter.
+///
+/// No terms (a plain list) is an empty predicate: no term placeholder exists,
+/// so the cursor parameters keep their `$3..` numbering.
+fn history_candidate_predicate(terms: &[String], match_all: bool) -> String {
+    if terms.is_empty() {
+        return String::new();
     }
+    let clauses = terms
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            let k = index + 3;
+            format!(
+                "(strpos(e.payload,${k}::string)>0 OR strpos(e.payload,chr(92)||'u')>0 OR strpos(e.payload,chr(92)||'/')>0)"
+            )
+        })
+        .collect::<Vec<_>>();
+    format!(
+        " AND ({})",
+        clauses.join(if match_all { " AND " } else { " OR " })
+    )
 }
 
 /// Decode one candidate payload and keep it only when the exact search
-/// surface (the projection every backend shares) contains the needle.
-/// Undecodable payloads are unsearchable, exactly like the other backends.
-fn history_payload_matches(payload: &str, needle: &str) -> bool {
+/// surface (the projection every backend shares) satisfies the terms under the
+/// same AND/OR rule as the SQL. Undecodable payloads are unsearchable, exactly
+/// like the other backends.
+fn history_payload_matches(payload: &str, terms: &[String], match_all: bool) -> bool {
     serde_json::from_str::<SessionEntry>(payload)
         .ok()
         .and_then(|entry| crate::tools::history::searchable_content(&entry))
-        .is_some_and(|text| text.contains(needle))
+        .is_some_and(|text| crate::tools::history::terms_match(&text, terms, match_all))
 }
 
 /// Decode one selected physical row; the error text is the read path's
@@ -5716,8 +5762,21 @@ mod tests {
         assert_eq!(bytes, b"variant");
     }
 
+    /// The tolerances of the direct history search, on raw stored payloads:
+    ///
+    /// - a needle carrying `%`, `_`, a backslash, a real newline and a
+    ///   multi-byte character still matches EXACTLY — the SQL side is only a
+    ///   candidate superset (JSON-escaped lines plus the `\u` / `\/` spellings),
+    ///   and Rust decides;
+    /// - a payload that is not JSON at all (seq 9) neither breaks the query nor
+    ///   matches: it is simply unsearchable, while an EXACT `seq` read of it
+    ///   still reports the decode error;
+    /// - logical-entry semantics hold: seq 4 keeps an older needle-matching
+    ///   version and a newer `replacement`, and only the WINNER can be a
+    ///   result — so the superseded match must not surface (the sibling
+    ///   `history_search_does_not_count_a_superseded_match` pins the same rule).
     #[tokio::test]
-    async fn history_query_uses_tolerant_bytea_json_search() {
+    async fn history_search_matches_escapes_tolerates_bad_json_and_keeps_winners() {
         let conn = conn_str();
         if conn == "skipped" {
             return;
@@ -5738,7 +5797,9 @@ mod tests {
             "INSERT INTO session_entries (workspace_id,session_id,seq,event_time,entry_kind,payload,schema_version,is_error) VALUES ($1,$2,9,$3,'message',$4,1,false)",
             &[&wid,&sid,&us_to_datetime(next_event_time_us()),&"not json"],
         ).await.unwrap();
-        // Direct history search keeps matching physical versions, including old ones.
+        // Two physical versions of seq 4: the OLD one carries the needle, the NEW
+        // one is `replacement`. Append mode keeps both rows, but a search returns
+        // LOGICAL entries, so only the winner can match — and it does not.
         let old = us_to_datetime(next_event_time_us());
         let new = us_to_datetime(next_event_time_us());
         session.client.execute(
@@ -5763,7 +5824,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid.clone()),
                 session_id: Some(sid.clone()),
-                query: Some(needle.into()),
+                terms: vec![needle.into()],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
@@ -5771,12 +5834,34 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(found.iter().any(|entry| entry.seq == 4));
+        // Every matching, non-superseded entry is present exactly once — seq 3's
+        // notice, seq 2's assistant text, the folded tied pair at seq 1 and the
+        // appended User turn at seq 0 — while the superseded needle version at
+        // seq 4 and the undecodable row at seq 9 are not. The page is ordered by
+        // event time (this session's timestamps are allocated by the test), so
+        // the assertion is on the SET, not on that incidental order.
+        let mut found_seqs = found.iter().map(|entry| entry.seq).collect::<Vec<_>>();
+        found_seqs.sort_unstable();
+        assert_eq!(
+            found_seqs,
+            vec![0, 1, 2, 3],
+            "exactly the logical winners of the matching entries are returned, once each"
+        );
+        assert!(
+            !found.iter().any(|entry| entry.seq == 4),
+            "a superseded version never stands in for its winner"
+        );
+        assert!(
+            !found.iter().any(|entry| entry.seq == 9),
+            "an undecodable payload is unsearchable, not a result"
+        );
         let first = session
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid.clone()),
                 session_id: Some(sid.clone()),
-                query: Some(needle.into()),
+                terms: vec![needle.into()],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
@@ -5788,7 +5873,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid.clone()),
                 session_id: Some(sid.clone()),
-                query: Some(needle.into()),
+                terms: vec![needle.into()],
+                match_all: true,
+                main_sessions_only: false,
                 after: Some((wid.clone(), sid.clone(), first[0].seq)),
                 after_event_time: first[0].event_time,
                 exact_seq: None,
@@ -5806,7 +5893,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: None,
                 session_id: None,
-                query: Some(needle.into()),
+                terms: vec![needle.into()],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
@@ -5818,7 +5907,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: None,
                 session_id: None,
-                query: Some(needle.into()),
+                terms: vec![needle.into()],
+                match_all: true,
+                main_sessions_only: false,
                 after: Some((
                     cross_first[0].workspace_id.clone(),
                     cross_first[0].session_id.clone(),
@@ -5907,7 +5998,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid.clone()),
                 session_id: Some(sid.clone()),
-                query: Some("toolneedle".into()),
+                terms: vec!["toolneedle".into()],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
@@ -5926,7 +6019,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid.clone()),
                 session_id: Some(sid.clone()),
-                query: Some(r#""path":"/tmp/x""#.into()),
+                terms: vec![r#""path":"/tmp/x""#.into()],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
@@ -5976,7 +6071,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid.clone()),
                 session_id: Some(sid.clone()),
-                query: Some("idonlymarker".into()),
+                terms: vec!["idonlymarker".into()],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
@@ -5992,7 +6089,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid.clone()),
                 session_id: Some(sid.clone()),
-                query: Some("tool_calls".into()),
+                terms: vec!["tool_calls".into()],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
@@ -6011,7 +6110,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid.clone()),
                 session_id: Some(sid.clone()),
-                query: Some("content".into()),
+                terms: vec!["content".into()],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
@@ -6068,7 +6169,9 @@ mod tests {
                 .query_history(&HistoryQuery {
                     workspace_id: Some(wid.clone()),
                     session_id: Some(sid.clone()),
-                    query: Some(needle.into()),
+                    terms: vec![needle.into()],
+                    match_all: true,
+                    main_sessions_only: false,
                     after: None,
                     after_event_time: None,
                     exact_seq: None,
@@ -6086,7 +6189,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid.clone()),
                 session_id: Some(sid.clone()),
-                query: Some("contentonlymarker".into()),
+                terms: vec!["contentonlymarker".into()],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
@@ -6106,7 +6211,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid.clone()),
                 session_id: Some(sid.clone()),
-                query: Some("reasononly".into()),
+                terms: vec!["reasononly".into()],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
@@ -6124,7 +6231,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid.clone()),
                 session_id: Some(sid.clone()),
-                query: Some(r#""quoted reasoning""#.into()),
+                terms: vec![r#""quoted reasoning""#.into()],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
@@ -6141,7 +6250,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid),
                 session_id: Some(sid),
-                query: None,
+                terms: vec![],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: Some(9),
@@ -6210,7 +6321,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: None,
                 session_id: Some(sid.clone()),
-                query: None,
+                terms: vec![],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: Some(0),
@@ -6243,7 +6356,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(second.clone()),
                 session_id: Some(sid.clone()),
-                query: None,
+                terms: vec![],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: Some(0),
@@ -6295,7 +6410,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid.clone()),
                 session_id: Some(sid.clone()),
-                query: None,
+                terms: vec![],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: Some(0),
@@ -6388,7 +6505,9 @@ mod tests {
                 .query_history(&HistoryQuery {
                     workspace_id: Some(wid.clone()),
                     session_id: Some(sid.clone()),
-                    query: Some("needle".into()),
+                    terms: vec!["needle".into()],
+                    match_all: true,
+                    main_sessions_only: false,
                     after: after.clone(),
                     after_event_time: after_time,
                     exact_seq: None,
@@ -6461,7 +6580,9 @@ mod tests {
                 .query_history(&HistoryQuery {
                     workspace_id: Some(wid.clone()),
                     session_id: Some(same_sid.clone()),
-                    query: None,
+                    terms: vec![],
+                    match_all: true,
+                    main_sessions_only: false,
                     after: after.clone(),
                     after_event_time: after_time,
                     exact_seq: None,
@@ -6486,7 +6607,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid.clone()),
                 session_id: Some(same_sid.clone()),
-                query: None,
+                terms: vec![],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
@@ -6559,7 +6682,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid),
                 session_id: Some(divergent_sid),
-                query: None,
+                terms: vec![],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
@@ -6607,7 +6732,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid.clone()),
                 session_id: Some(sid.clone()),
-                query: None,
+                terms: vec![],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: Some(1),
@@ -6624,7 +6751,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: None,
                 session_id: Some(sid.clone()),
-                query: None,
+                terms: vec![],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: Some(1),
@@ -6686,7 +6815,9 @@ mod tests {
                 .query_history(&HistoryQuery {
                     workspace_id: Some(wid.clone()),
                     session_id: Some(sid.clone()),
-                    query: None,
+                    terms: vec![],
+                    match_all: true,
+                    main_sessions_only: false,
                     after: after.clone(),
                     after_event_time: after_time,
                     exact_seq: None,
@@ -6745,7 +6876,8 @@ mod tests {
     /// them on the needle's own characters would silently drop those rows.
     #[test]
     fn candidate_predicate_never_loses_alt_encodings() {
-        let predicate = history_candidate_predicate(Some("ABC"));
+        let terms = vec!["ABC".to_owned()];
+        let predicate = history_candidate_predicate(&terms, true);
         for required in [
             "strpos(e.payload,$3::string)>0",
             "chr(92)||'u'",
@@ -6756,8 +6888,282 @@ mod tests {
                 "the candidate set must stay a superset, missing {required}: {predicate}"
             );
         }
-        // A plain list still binds `$3` so the driver keeps a type for it.
-        assert!(history_candidate_predicate(None).contains("$3::string"));
+        // A plain list has no term placeholder at all, so the cursor keeps its
+        // `$3..` numbering.
+        assert_eq!(history_candidate_predicate(&[], true), "");
+        // Each further term gets its own numbered clause, joined by the
+        // request's AND/OR rule.
+        let pairs = vec!["tsid".to_owned(), "hash".to_owned()];
+        let and = history_candidate_predicate(&pairs, true);
+        let or = history_candidate_predicate(&pairs, false);
+        for predicate in [&and, &or] {
+            assert!(
+                predicate.contains("strpos(e.payload,$3::string)>0"),
+                "{predicate}"
+            );
+            assert!(
+                predicate.contains("strpos(e.payload,$4::string)>0"),
+                "{predicate}"
+            );
+        }
+        assert!(and.contains(") AND (strpos(e.payload,$4"), "{and}");
+        assert!(or.contains(") OR (strpos(e.payload,$4"), "{or}");
+        // Every term's clause carries the escape alternatives on its own; a
+        // shared `\u` alternative would make OR stricter than the exact filter.
+        assert_eq!(and.matches("chr(92)||'u'").count(), 2, "{and}");
+        assert_eq!(or.matches("chr(92)||'/").count(), 2, "{or}");
+    }
+
+    /// `terms` + `match_all` are the AND/OR join of the same exact literals: the
+    /// SQL candidate clauses are joined identically, and the Rust exact filter
+    /// reproduces it. A term-count change moves every cursor/page placeholder, so
+    /// this also pins the `$k` numbering.
+    ///
+    /// Every paging case carries the row's `after_event_time` as well as its
+    /// `(workspace, session, seq)`: the keyset is event-time ordered, so a cursor
+    /// without the timestamp has `$n::timestamp(9) IS NULL` true and is ignored
+    /// entirely — a real caller always has both, and this test must too.
+    #[tokio::test]
+    async fn history_search_joins_terms_with_and_or() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let wid = workspace_id();
+        let sid = format!("test-gt-history-terms-{}", crate::session::new_id());
+        let session = GreptimeSession::connect(&conn, &wid, &sid).await.unwrap();
+        let rows = [
+            "tsid hash both",
+            "tsid only",
+            "hash only",
+            "neither",
+            "TSID HASH upper",
+        ];
+        for (seq, text) in rows.iter().enumerate() {
+            session
+                .client
+                .execute(
+                    "INSERT INTO session_entries (workspace_id,session_id,seq,event_time,entry_kind,payload,schema_version,is_error) VALUES ($1,$2,$3,$4,'notice',$5,1,false)",
+                    &[
+                        &wid,
+                        &sid,
+                        &(seq as i64),
+                        &us_to_datetime(next_event_time_us()),
+                        &serde_json::to_string(&SessionEntry::Notice {
+                            text: (*text).to_owned(),
+                        })
+                        .unwrap(),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        // One bounded page of ENTRIES, so a cursor can reuse the last hit's
+        // exact `(workspace, session, seq, event_time)` key.
+        async fn page(
+            session: &GreptimeSession,
+            wid: &str,
+            sid: &str,
+            terms: &[&str],
+            match_all: bool,
+            after: Option<&HistoryEntry>,
+            limit: usize,
+        ) -> Vec<HistoryEntry> {
+            session
+                .query_history(&HistoryQuery {
+                    workspace_id: Some(wid.to_owned()),
+                    session_id: Some(sid.to_owned()),
+                    terms: terms.iter().map(|term| (*term).to_owned()).collect(),
+                    match_all,
+                    main_sessions_only: false,
+                    after: after
+                        .map(|hit| (hit.workspace_id.clone(), hit.session_id.clone(), hit.seq)),
+                    after_event_time: after.and_then(|hit| hit.event_time),
+                    exact_seq: None,
+                    limit,
+                })
+                .await
+                .unwrap()
+        }
+        async fn seqs(
+            session: &GreptimeSession,
+            wid: &str,
+            sid: &str,
+            terms: &[&str],
+            match_all: bool,
+        ) -> Vec<i64> {
+            page(session, wid, sid, terms, match_all, None, 8)
+                .await
+                .iter()
+                .map(|entry| entry.seq)
+                .collect()
+        }
+        let both = ["tsid", "hash"];
+        assert_eq!(
+            seqs(&session, &wid, &sid, &both, true).await,
+            vec![0],
+            "AND keeps only the row carrying every literal"
+        );
+        assert_eq!(
+            seqs(&session, &wid, &sid, &both, false).await,
+            vec![2, 1, 0],
+            "OR keeps every row carrying either literal"
+        );
+        assert_eq!(
+            seqs(&session, &wid, &sid, &["tsid"], true).await,
+            vec![1, 0],
+            "a single term is unchanged by the join mode"
+        );
+        assert_eq!(
+            seqs(&session, &wid, &sid, &["TSID", "HASH"], true).await,
+            vec![4],
+            "terms stay case-sensitive"
+        );
+        // The cursor keeps working when the term count grows: the `$k`
+        // numbering follows the terms instead of reusing fixed positions.
+        let newest = page(&session, &wid, &sid, &["tsid"], true, None, 1).await;
+        assert_eq!(newest.len(), 1);
+        assert_eq!(newest[0].seq, 1);
+        let rest = page(&session, &wid, &sid, &["tsid"], true, Some(&newest[0]), 8).await;
+        assert_eq!(
+            rest.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![0],
+            "the cursor resumes strictly after the row it names"
+        );
+        let rest = page(&session, &wid, &sid, &both, false, Some(&newest[0]), 8).await;
+        assert_eq!(
+            rest.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![0],
+            "the same cursor is valid for a two-term OR page"
+        );
+        // The main-session filter is a constant predicate: with it ON, the same
+        // two-term page still resolves every `$k` correctly.
+        let filtered = session
+            .query_history(&HistoryQuery {
+                workspace_id: Some(wid.clone()),
+                session_id: Some(sid.clone()),
+                terms: both.iter().map(|term| (*term).to_owned()).collect(),
+                match_all: false,
+                main_sessions_only: true,
+                after: None,
+                after_event_time: None,
+                exact_seq: None,
+                limit: 8,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            filtered.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![2, 1, 0],
+            "a main-session search is unchanged for main-session rows"
+        );
+    }
+
+    /// A workspace/global search covers MAIN sessions unless the caller asks for
+    /// subagents: the `SUBAGENT_SESSION_PREFIX` fragment is a constant predicate,
+    /// so the `$k` numbering of the term candidates and the keyset cursor is
+    /// identical either way (this test runs the same two-term page both ways).
+    #[tokio::test]
+    async fn history_search_hides_subagent_sessions_by_default() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let wid = workspace_id();
+        let marker = format!("mainonly-{}", crate::session::new_id());
+        let parent = format!("test-gt-main-{}", crate::session::new_id());
+        let child = format!("sub-gt-child-{}", crate::session::new_id());
+        let session = GreptimeSession::connect(&conn, &wid, &parent)
+            .await
+            .unwrap();
+        for sid in [&parent, &child] {
+            session
+                .client
+                .execute(
+                    "INSERT INTO session_entries (workspace_id,session_id,seq,event_time,entry_kind,payload,schema_version,is_error) VALUES ($1,$2,0,$3,'notice',$4,1,false)",
+                    &[
+                        &wid,
+                        sid,
+                        &us_to_datetime(next_event_time_us()),
+                        &serde_json::to_string(&SessionEntry::Notice {
+                            text: format!("{marker} main"),
+                        })
+                        .unwrap(),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        let scan = |main_sessions_only: bool, include_term: bool| {
+            let session = &session;
+            let marker = marker.clone();
+            let wid = wid.clone();
+            async move {
+                session
+                    .query_history(&HistoryQuery {
+                        workspace_id: Some(wid),
+                        session_id: None,
+                        terms: if include_term {
+                            vec![marker, "main".to_owned()]
+                        } else {
+                            vec![marker]
+                        },
+                        match_all: true,
+                        main_sessions_only,
+                        after: None,
+                        after_event_time: None,
+                        exact_seq: None,
+                        limit: 8,
+                    })
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|entry| entry.session_id.clone())
+                    // The page order is event-time first; compare as a set so a
+                    // timestamp tie cannot make this test flaky.
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            }
+        };
+        let mut both = [parent.clone(), child.clone()];
+        both.sort();
+        assert_eq!(
+            scan(true, false).await,
+            vec![parent.clone()],
+            "only the main session is in a default page"
+        );
+        assert_eq!(
+            scan(false, false).await,
+            both.to_vec(),
+            "subagent transcripts are back when they are requested"
+        );
+        // Two terms: the fragment must not disturb the numbered candidates.
+        assert_eq!(scan(true, true).await, vec![parent.clone()]);
+        assert_eq!(
+            scan(false, true).await,
+            both.to_vec(),
+            "the constant filter leaves the candidate numbering untouched"
+        );
+        // A session-scoped read names its session, so the filter is not applied
+        // there — a `sub-` session's own entries stay readable.
+        let named = session
+            .query_history(&HistoryQuery {
+                workspace_id: Some(wid),
+                session_id: Some(child),
+                terms: vec![marker],
+                match_all: true,
+                main_sessions_only: false,
+                after: None,
+                after_event_time: None,
+                exact_seq: None,
+                limit: 8,
+            })
+            .await
+            .unwrap();
+        assert_eq!(named.len(), 1, "a named subagent session is still readable");
     }
 
     /// A payload written with `\uXXXX` escapes stays searchable for the plain
@@ -6793,7 +7199,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid.clone()),
                 session_id: Some(sid.clone()),
-                query: Some(format!("ABC-{marker}")),
+                terms: vec![format!("ABC-{marker}")],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
@@ -6830,7 +7238,9 @@ mod tests {
             .query_history(&HistoryQuery {
                 workspace_id: Some(wid.clone()),
                 session_id: Some(bare_sid.clone()),
-                query: Some("ABC".into()),
+                terms: vec!["ABC".into()],
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
@@ -6887,7 +7297,9 @@ mod tests {
                 .query_history(&HistoryQuery {
                     workspace_id: Some(wid.to_owned()),
                     session_id: Some(sid.to_owned()),
-                    query: Some(query.to_owned()),
+                    terms: vec![query.to_owned()],
+                    match_all: true,
+                    main_sessions_only: false,
                     after: None,
                     after_event_time: None,
                     exact_seq: None,
