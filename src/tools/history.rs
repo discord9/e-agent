@@ -58,7 +58,7 @@ impl Tool for History {
                 "oneOf": [
                     {"type":"object","properties":{"action":{"const":"list"},"limit":{"type":"integer","minimum":1,"maximum":100},"scope":{"enum":["global","workspace","session"]},"workspace_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1},"cursor":{"type":"string","minLength":1}},"required":["action"],"additionalProperties":false},
                     {"type":"object","properties":{"action":{"const":"read"},"seq":{"type":"integer"},"scope":{"const":"session"},"workspace_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1}},"required":["action","seq"],"additionalProperties":false},
-                    {"type":"object","properties":{"action":{"const":"search"},"query":{"type":"string","minLength":1},"all":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},"any":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},"include_subagents":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":100},"scope":{"enum":["global","workspace","session"]},"workspace_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1},"cursor":{"type":"string","minLength":1}},"required":["action"],"additionalProperties":false}
+                    {"type":"object","properties":{"action":{"const":"search"},"query":{"type":"string","minLength":1},"all":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},"any":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},"include_subagents":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":100},"scope":{"enum":["global","workspace","session"]},"workspace_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1},"cursor":{"type":"string","minLength":1}},"required":["action"],"oneOf":[{"required":["query"]},{"required":["all"]},{"required":["any"]}],"additionalProperties":false}
                 ]
             }),
         }
@@ -1852,7 +1852,10 @@ mod tests {
     async fn search_hides_subagent_sessions_unless_requested() {
         let temp = tempfile::tempdir().unwrap();
         let store = SessionStore::Jsonl;
-        for session in ["current", "sub-child"] {
+        // `sub-child` is a subagent transcript; `Sub-team` merely reads like one
+        // (the prefix is a naming convention, not an identity) and stays a main
+        // session, exactly as the SQL backends' case-sensitive predicate keeps it.
+        for session in ["current", "sub-child", "Sub-team"] {
             store
                 .append(temp.path(), session, &[notice("9276 marker")])
                 .await
@@ -1878,15 +1881,19 @@ mod tests {
         for scope in ["workspace", "global"] {
             assert_eq!(
                 sessions(json!({"action":"search","scope":scope,"query":"9276"})).await,
-                vec!["current".to_owned()],
-                "a default page holds main sessions only"
+                vec!["Sub-team".to_owned(), "current".to_owned()],
+                "a default page holds main sessions only, case-sensitively"
             );
             assert_eq!(
                 sessions(
                     json!({"action":"search","scope":scope,"query":"9276","include_subagents":true})
                 )
                 .await,
-                vec!["current".to_owned(), "sub-child".to_owned()],
+                vec![
+                    "Sub-team".to_owned(),
+                    "current".to_owned(),
+                    "sub-child".to_owned()
+                ],
                 "the flag brings the child transcripts back"
             );
         }
@@ -1911,6 +1918,212 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read["text"], json!("9276 marker"));
+    }
+
+    /// The emitted JSON schema has to say what the parser enforces: a search
+    /// states `oneOf` over the three selector spellings, so a provider-side
+    /// validator rejects "none" and "several" BEFORE the call is made instead of
+    /// leaving it to a tool error.
+    ///
+    /// The check below evaluates the schema's own JSON (`oneOf`, `required`,
+    /// `additionalProperties`, `minLength`, `minItems`) for the same inputs the
+    /// parser sees, so the two surfaces cannot drift apart silently.
+    #[test]
+    fn schema_and_parser_agree_on_the_three_way_selector() {
+        let parameters = History.spec().parameters;
+        let search = &parameters["oneOf"][2];
+        let branches = search["oneOf"]
+            .as_array()
+            .expect("the search variant declares its three-way choice");
+        assert_eq!(branches.len(), 3, "{search}");
+        for (branch, key) in branches.iter().zip(["query", "all", "any"]) {
+            assert_eq!(branch["required"], json!([key]), "{branch}");
+        }
+
+        for arguments in [
+            json!({"action":"search"}),
+            json!({"action":"search","query":"x"}),
+            json!({"action":"search","all":["x"]}),
+            json!({"action":"search","any":["x"]}),
+            json!({"action":"search","query":"x","all":["y"]}),
+            json!({"action":"search","all":["y"],"any":["z"]}),
+            json!({"action":"search","query":"x","all":["y"],"any":["z"]}),
+            json!({"action":"search","query":""}),
+            json!({"action":"search","all":[]}),
+            json!({"action":"search","any":[""]}),
+            json!({"action":"search","all":"x"}),
+            json!({"action":"search","query":"x","exclude_session":true}),
+            json!({"action":"search","any":["a","b"],"limit":3}),
+        ] {
+            let schema_ok = schema_allows_search(search, &arguments);
+            let parser_ok = parse_arguments(&arguments).is_ok();
+            assert_eq!(
+                schema_ok, parser_ok,
+                "schema and parser disagree on {arguments}: schema {schema_ok}, parser {parser_ok}"
+            );
+        }
+    }
+
+    /// Evaluate the schema keywords that decide a search's shape, straight from
+    /// the emitted JSON: `additionalProperties`, `required`, the selector
+    /// constraints (`minLength` / `minItems` / item `minLength`) and the
+    /// three-way `oneOf`. A full JSON-Schema implementation is not needed here —
+    /// only the part the parser also enforces.
+    fn schema_allows_search(search: &Value, arguments: &Value) -> bool {
+        let Some(object) = arguments.as_object() else {
+            return false;
+        };
+        let properties = search["properties"].as_object().expect("properties");
+        if object.keys().any(|key| !properties.contains_key(key)) {
+            return false;
+        }
+        for key in search["required"].as_array().expect("required") {
+            if !object.contains_key(key.as_str().expect("required key")) {
+                return false;
+            }
+        }
+        for key in ["query", "all", "any"] {
+            let Some(value) = object.get(key) else {
+                continue;
+            };
+            let property = &properties[key];
+            let min_length = |value: &Value, keyword: &str| {
+                value.as_str().is_some_and(|text| {
+                    text.chars().count() >= property[keyword].as_u64().unwrap_or(0) as usize
+                })
+            };
+            match key {
+                "query" => {
+                    if !min_length(value, "minLength") {
+                        return false;
+                    }
+                }
+                _ => {
+                    let Some(items) = value.as_array() else {
+                        return false;
+                    };
+                    if items.len() < property["minItems"].as_u64().unwrap_or(0) as usize {
+                        return false;
+                    }
+                    let item_min = property["items"]["minLength"].as_u64().unwrap_or(0) as usize;
+                    if items.iter().any(|item| {
+                        item.as_str()
+                            .is_none_or(|text| text.chars().count() < item_min)
+                    }) {
+                        return false;
+                    }
+                }
+            }
+        }
+        // `oneOf`: exactly one of the three `required` branches may hold.
+        let satisfied = search["oneOf"]
+            .as_array()
+            .expect("oneOf")
+            .iter()
+            .filter(|branch| {
+                branch["required"]
+                    .as_array()
+                    .expect("branch required")
+                    .iter()
+                    .all(|key| object.contains_key(key.as_str().expect("branch key")))
+            })
+            .count();
+        satisfied == 1
+    }
+
+    /// A workspace whose subagent transcripts spill past ONE key page (the JSONL
+    /// scan fetches 32 session keys at a time) must still reach the main sessions
+    /// behind them. Skipping a `sub-` session advances the paging key, so a
+    /// default search neither loses a page nor loops on the same key batch; with
+    /// `include_subagents` the same pages must reach every transcript.
+    #[tokio::test]
+    async fn default_search_pages_past_more_than_one_key_page() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::Jsonl;
+        // 40 subagent transcripts, all sorting BEFORE the one main session, so a
+        // scan that fails to advance past the skipped keys never reaches it.
+        for index in 0..40 {
+            store
+                .append(
+                    temp.path(),
+                    &format!("sub-{index:02}"),
+                    &[notice("9276 child")],
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .append(temp.path(), "z-main", &[notice("9276 main")])
+            .await
+            .unwrap();
+        let mut cursor: Option<String> = None;
+        let mut hits = Vec::new();
+        // Bounded: a scan that loops forever would also fail here instead of
+        // hanging the suite.
+        for _ in 0..10 {
+            let mut arguments =
+                json!({"action":"search","scope":"workspace","query":"9276","limit":5});
+            if let Some(cursor) = &cursor {
+                arguments["cursor"] = json!(cursor);
+            }
+            let value: Value = serde_json::from_str(
+                &execute(&SessionStore::Jsonl, temp.path(), "z-main", &arguments)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            hits.extend(
+                value["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|entry| entry["session_id"].as_str().unwrap().to_owned()),
+            );
+            match value["next_cursor"].as_str() {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => break,
+            }
+        }
+        assert_eq!(
+            hits,
+            vec!["z-main".to_owned()],
+            "one page past the subagent keys, no repeats, no lost page"
+        );
+
+        // The same workspace with subagents included pages through all 41.
+        let mut cursor: Option<String> = None;
+        let mut sessions = Vec::new();
+        for _ in 0..16 {
+            let mut arguments = json!({"action":"search","scope":"workspace","query":"9276","limit":10,"include_subagents":true});
+            if let Some(cursor) = &cursor {
+                arguments["cursor"] = json!(cursor);
+            }
+            let value: Value = serde_json::from_str(
+                &execute(&SessionStore::Jsonl, temp.path(), "z-main", &arguments)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            sessions.extend(
+                value["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|entry| entry["session_id"].as_str().unwrap().to_owned()),
+            );
+            match value["next_cursor"].as_str() {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => break,
+            }
+        }
+        sessions.sort();
+        sessions.dedup();
+        assert_eq!(
+            sessions.len(),
+            41,
+            "every transcript is reachable once the subagents are in scope"
+        );
+        assert!(sessions.contains(&"z-main".to_owned()));
     }
 
     /// `query` / `all` / `any` are three spellings of one filter and exactly one

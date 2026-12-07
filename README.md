@@ -1014,10 +1014,17 @@ scripts/greptime-upgrade-test.sh \
   --to   ~/.local/share/e-agent/greptimedb/greptime
 ```
 
-Both scripts need `curl` and `python3` (free ports, result parsing) and exit with
-the `cargo test` status (the upgrade rehearsal also fails on a changed row count);
-they stop the instance on the way out, and print the instance log tail when it
-never becomes ready.
+Both scripts need `curl` and `python3` (free ports, the postgres probe, result
+parsing) and exit with the `cargo test` status (the upgrade rehearsal also fails
+on a changed row count); they stop the instance on the way out, and print the
+instance log tail when it never becomes ready. Before any DDL or test runs, each
+phase proves the instance owns BOTH endpoints: the child is alive, HTTP answers
+`select 1`, and the postgres endpoint answers `select 1` on the database the HTTP
+endpoint just created — a port grabbed by someone else therefore cannot receive a
+`CREATE DATABASE` or a test run, and a failed bind is retried once with a fresh
+port group. The suite runs serially by default (the Greptime tests share one
+database and a few readers aggregate workspace-wide); an explicit
+`--test-threads` wins.
 
 ## Non-goals
 

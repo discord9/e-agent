@@ -1612,20 +1612,25 @@ async fn history_query_joins_terms_with_and_or() {
 
 /// A workspace/global history query covers MAIN sessions unless
 /// `main_sessions_only` is off: a subagent transcript (`sub-…`) is dropped while
-/// every main session in the workspace stays. The condition is a constant
-/// predicate, so the term/cursor parameter numbering is the same either way —
-/// the two-term + cursor assertions below pin that.
+/// every main session in the workspace stays.
+///
+/// The predicate is `substr(session_id,1,4) = 'sub-'`, NOT `LIKE 'sub-%'`:
+/// SQLite's `LIKE` folds ASCII case, so `Sub-team` (a main session whose name
+/// merely reads like an agent one — the prefix is a naming convention, not an
+/// identity credential) must survive the default filter, exactly as the Rust
+/// side's case-sensitive check keeps it.
+///
+/// The condition is a constant predicate, so the term/cursor parameter numbering
+/// is identical either way — the two-term + cursor assertions below pin that.
 #[tokio::test]
 async fn history_query_hides_subagent_sessions_by_default() {
     let (_dir, path) = temp_db();
     let wid = workspace_id();
-    let parent = SqliteSession::connect(path.to_str().unwrap(), &wid, "parent")
-        .await
-        .unwrap();
-    let child = SqliteSession::connect(path.to_str().unwrap(), &wid, "sub-child")
-        .await
-        .unwrap();
-    for session in [&parent, &child] {
+    let mut sessions = Vec::new();
+    for name in ["parent", "sub-team", "Sub-team"] {
+        let session = SqliteSession::connect(path.to_str().unwrap(), &wid, name)
+            .await
+            .unwrap();
         session
             .append(&[
                 SessionEntry::Notice {
@@ -1637,13 +1642,14 @@ async fn history_query_hides_subagent_sessions_by_default() {
             ])
             .await
             .unwrap();
+        sessions.push(session);
     }
+    let parent = &sessions[0];
     let page = |terms: &[&str], main_sessions_only: bool, after: Option<(String, String, i64)>| {
         let terms = terms
             .iter()
             .map(|term| (*term).to_owned())
             .collect::<Vec<_>>();
-        let parent = &parent;
         async move {
             parent
                 .query_history(&HistoryQuery {
@@ -1666,28 +1672,39 @@ async fn history_query_hides_subagent_sessions_by_default() {
     };
     assert_eq!(
         page(&["9276"], true, None).await,
-        vec![("parent".to_owned(), 1), ("parent".to_owned(), 0)],
-        "only the main session is in a default page"
+        vec![
+            ("Sub-team".to_owned(), 1),
+            ("Sub-team".to_owned(), 0),
+            ("parent".to_owned(), 1),
+            ("parent".to_owned(), 0),
+        ],
+        "a default page holds the main sessions only, case-sensitively"
     );
     assert_eq!(
         page(&["9276"], false, None).await,
         vec![
+            ("Sub-team".to_owned(), 1),
+            ("Sub-team".to_owned(), 0),
             ("parent".to_owned(), 1),
             ("parent".to_owned(), 0),
-            ("sub-child".to_owned(), 1),
-            ("sub-child".to_owned(), 0),
+            ("sub-team".to_owned(), 1),
+            ("sub-team".to_owned(), 0),
         ],
         "subagent transcripts are back when they are requested"
     );
     // Two terms, the filter ON, and a cursor: every `?k` still lines up (seq 0
-    // is the only row carrying both literals, in either session).
+    // is the only row carrying both literals, in every session).
     assert_eq!(
         page(&["9276", "hash"], true, None).await,
-        vec![("parent".to_owned(), 0)]
+        vec![("Sub-team".to_owned(), 0), ("parent".to_owned(), 0)]
     );
     assert_eq!(
         page(&["9276", "hash"], false, None).await,
-        vec![("parent".to_owned(), 0), ("sub-child".to_owned(), 0)],
+        vec![
+            ("Sub-team".to_owned(), 0),
+            ("parent".to_owned(), 0),
+            ("sub-team".to_owned(), 0),
+        ],
         "without the filter the same two-term query reaches the child too"
     );
     assert_eq!(
@@ -1698,7 +1715,7 @@ async fn history_query_hides_subagent_sessions_by_default() {
         )
         .await,
         Vec::<(String, i64)>::new(),
-        "the cursor past the only two-term main-session row ends the page"
+        "the cursor after the last main-session row ends the page"
     );
 }
 

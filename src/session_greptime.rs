@@ -4429,6 +4429,18 @@ mod tests {
         )))
     }
 
+    /// A workspace id no other run can share. Tests whose assertions count rows
+    /// the store returns WORKSPACE-WIDE (`usage_summary`, `all_subagent_labels`)
+    /// must use this: the upgrade rehearsal runs the same suite twice against one
+    /// database, and a fixed workspace would show the first phase's rows to the
+    /// second one's "empty at start" / exact-count assertions.
+    fn unique_workspace_id() -> String {
+        derive_workspace_id(Path::new(&format!(
+            "/tmp/e-agent-test-{}",
+            crate::session::new_id()
+        )))
+    }
+
     fn test_entries() -> Vec<SessionEntry> {
         vec![
             Message::System {
@@ -4726,7 +4738,10 @@ mod tests {
             eprintln!("skipping: GREPTIME_PG not set");
             return;
         }
-        let wid = workspace_id();
+        // `usage_summary()` aggregates over the WHOLE workspace, so the test owns
+        // a fresh one: otherwise a second run against the same database (an
+        // upgrade rehearsal) starts with the previous run's groups.
+        let wid = unique_workspace_id();
         let sid = format!("test-gt-usage-{}", crate::session::new_id());
         let session = GreptimeSession::connect(&conn, &wid, &sid).await.unwrap();
 
@@ -7075,10 +7090,15 @@ mod tests {
         let marker = format!("mainonly-{}", crate::session::new_id());
         let parent = format!("test-gt-main-{}", crate::session::new_id());
         let child = format!("sub-gt-child-{}", crate::session::new_id());
+        // Same name with a capital `S`: the convention is case-sensitive, so this
+        // is a MAIN session even though it reads like an agent one. (A main
+        // session may be NAMED anything, `sub-…` included: the prefix is a
+        // convention, not an identity.)
+        let capital = format!("Sub-gt-main-{}", crate::session::new_id());
         let session = GreptimeSession::connect(&conn, &wid, &parent)
             .await
             .unwrap();
-        for sid in [&parent, &child] {
+        for sid in [&parent, &child, &capital] {
             session
                 .client
                 .execute(
@@ -7128,23 +7148,25 @@ mod tests {
                     .collect::<Vec<_>>()
             }
         };
-        let mut both = [parent.clone(), child.clone()];
-        both.sort();
+        let mut mains = [parent.clone(), capital.clone()];
+        mains.sort();
+        let mut all = [parent.clone(), child.clone(), capital.clone()];
+        all.sort();
         assert_eq!(
             scan(true, false).await,
-            vec![parent.clone()],
-            "only the main session is in a default page"
+            mains.to_vec(),
+            "a default page holds the main sessions — including the capital-`S`              name — and no subagent transcript"
         );
         assert_eq!(
             scan(false, false).await,
-            both.to_vec(),
+            all.to_vec(),
             "subagent transcripts are back when they are requested"
         );
         // Two terms: the fragment must not disturb the numbered candidates.
-        assert_eq!(scan(true, true).await, vec![parent.clone()]);
+        assert_eq!(scan(true, true).await, mains.to_vec());
         assert_eq!(
             scan(false, true).await,
-            both.to_vec(),
+            all.to_vec(),
             "the constant filter leaves the candidate numbering untouched"
         );
         // A session-scoped read names its session, so the filter is not applied
@@ -9116,7 +9138,9 @@ mod tests {
             eprintln!("skipping: GREPTIME_PG not set");
             return;
         }
-        let wid = workspace_id();
+        // `all_subagent_labels()` reads every row of the workspace, so this test
+        // owns a fresh one and cannot see another run's labels.
+        let wid = unique_workspace_id();
         let subagent = format!("sub-all-labels-{}", crate::session::new_id());
         let session = GreptimeSession::connect(&conn, &wid, &subagent)
             .await

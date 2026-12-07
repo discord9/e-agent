@@ -1502,9 +1502,19 @@ pub fn is_subagent_session(session_id: &str) -> bool {
 /// must never shift a backend's `$k` / `?k` numbering (terms and the keyset
 /// cursor are numbered from the outside), and the prefix is an internal
 /// literal, never caller text.
+///
+/// `substr(...) = 'sub-'`, never `NOT LIKE 'sub-%'`: SQLite's `LIKE` folds ASCII
+/// case, so it would also drop a main session named `Sub-team` while the Rust
+/// side ([`is_subagent_session`]) keeps it. `=` on text is a byte comparison in
+/// SQLite and case-sensitive in PostgreSQL, so all three backends agree.
+///
+/// This is a NAMING CONVENTION, not an identity credential: the CLI lets a main
+/// session be created with any valid name, including one that starts with
+/// `sub-`. It only decides the default scope of a workspace/global search.
 pub(crate) fn main_session_filter(column: &str, main_sessions_only: bool) -> String {
     if main_sessions_only {
-        format!(" AND {column} NOT LIKE '{SUBAGENT_SESSION_PREFIX}%'")
+        let len = SUBAGENT_SESSION_PREFIX.chars().count();
+        format!(" AND substr({column},1,{len}) <> '{SUBAGENT_SESSION_PREFIX}'")
     } else {
         String::new()
     }
@@ -5972,6 +5982,35 @@ mod shared_helpers {
     }
 
     // --- format_conflict_error ------------------------------------------
+
+    /// The subagent prefix is a NAMING convention shared by three backends, so
+    /// the Rust test and the SQL predicate must agree on it EXACTLY — including
+    /// case, which `LIKE` would fold in SQLite.
+    #[test]
+    fn subagent_session_detection_is_case_sensitive_and_matches_the_sql() {
+        assert_eq!(SUBAGENT_SESSION_PREFIX, "sub-");
+        assert!(is_subagent_session("sub-team"));
+        assert!(is_subagent_session("sub-20260101-120000-abcd"));
+        assert!(
+            !is_subagent_session("Sub-team"),
+            "a main session may be NAMED with a capital S; the convention is not an identity"
+        );
+        assert!(
+            !is_subagent_session("web-sub-x"),
+            "the prefix must be leading"
+        );
+        assert!(!is_subagent_session("fork-1"));
+
+        // The SQL side predicates on `substr(column,1,4) = 'sub-'`: an equality,
+        // not `LIKE`, so the database and Rust cannot disagree about case.
+        let filter = main_session_filter("e.session_id", true);
+        assert!(
+            filter.contains("substr(e.session_id,1,4) <> 'sub-'"),
+            "{filter}"
+        );
+        assert!(!filter.contains("LIKE"), "{filter}");
+        assert_eq!(main_session_filter("e.session_id", false), "");
+    }
 
     #[test]
     fn format_conflict_error_keeps_the_main_contract_substring() {
