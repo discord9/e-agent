@@ -1781,6 +1781,25 @@ pub async fn spawn_btw_subagent(
     Ok(session_id)
 }
 
+/// One-line role disclosures for the delegate description and the `role`
+/// property: `name — description` when the role template's frontmatter
+/// declares one, otherwise the bare name. A role with no description (or an
+/// unreadable template) is disclosed by name ONLY — it must never borrow a
+/// neighbouring role's description, which would let the model attach that
+/// persona to the wrong role.
+fn role_disclosures(roles_root: Option<&std::path::Path>, roles: &[String]) -> Vec<String> {
+    roles
+        .iter()
+        .map(|name| {
+            roles_root
+                .and_then(|root| crate::roles::role_template(root, name).ok().flatten())
+                .and_then(|template| template.description)
+                .map(|description| format!("{name} — {description}"))
+                .unwrap_or_else(|| name.clone())
+        })
+        .collect()
+}
+
 #[async_trait]
 impl Tool for Delegate {
     fn spec(&self) -> ToolSpec {
@@ -1812,27 +1831,17 @@ impl Tool for Delegate {
             .as_deref()
             .map(crate::roles::available_roles)
             .unwrap_or_default();
-        let role_disclosures = roles
-            .iter()
-            .map(|name| {
-                self.roles_root
-                    .as_deref()
-                    .and_then(|root| crate::roles::role_template(root, name).ok().flatten())
-                    .and_then(|template| template.description)
-                    .map(|description| format!("{name} — {description}"))
-                    .unwrap_or_else(|| name.clone())
-            })
-            .collect::<Vec<_>>();
+        let disclosures = role_disclosures(self.roles_root.as_deref(), &roles);
         if !roles.is_empty() {
             description.push_str(&format!(
                 " Pass `role` to give the subagent a specialized persona/model; available roles: {}. Pass `label` to set a short (≤ 40 chars) title for the task panel; defaults to the role name or a preview of the task.",
-                role_disclosures.join(", ")
+                disclosures.join(", ")
             ));
         }
         let role_property = if roles.is_empty() {
             json!({"type": "string", "description": "specialized role for the subagent"})
         } else {
-            json!({"type": "string", "enum": roles, "description": format!("specialized role for the subagent; available roles: {}", role_disclosures.join(", "))})
+            json!({"type": "string", "enum": roles, "description": format!("specialized role for the subagent; available roles: {}", disclosures.join(", "))})
         };
         let mut properties = json!({
             "workspace": {"type": "string", "description": "REQUIRED — working directory for the subagent (e.g. /home/user/project or C:\\Users\\user\\project). May be absolute or relative: relative paths are resolved against YOUR workspace root (e.g. `.e-agent/worktrees/wt-x`) and must stay inside it or an authorized external directory."},

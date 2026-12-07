@@ -867,6 +867,85 @@ async fn malformed_role_is_plainly_disclosed_and_explicit_roles_fail_closed() {
     unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
 }
 
+/// A role with no frontmatter `description` must be disclosed by its bare
+/// name: never with an invented suffix, and never carrying another role's
+/// description (the failure mode that lets a model pin the skeptic persona on
+/// seer).
+#[test]
+fn undescribed_role_is_disclosed_by_bare_name_without_another_role_description() {
+    let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    // Isolate the global layer too: a host-level role must not add noise.
+    let xdg = temp.path().join("xdg");
+    std::fs::create_dir_all(xdg.join("e-agent/agents")).unwrap();
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
+    let agents = temp.path().join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::create_dir_all(temp.path().join(".e-agent/agents")).unwrap();
+    std::fs::write(
+        agents.join("described.md"),
+        "---\ndescription = \"DESCRIBED-ROLE-MARKER\"\n---\nDescribed prompt",
+    )
+    .unwrap();
+    // No frontmatter at all, and a frontmatter whose description is blank:
+    // both resolve to `description = None`.
+    std::fs::write(agents.join("bare.md"), "Bare prompt, no frontmatter").unwrap();
+    std::fs::write(
+        agents.join("blank.md"),
+        "---\ndescription = \"   \"\n---\nBlank prompt",
+    )
+    .unwrap();
+
+    let root = temp.path().to_path_buf();
+    let expected = vec![
+        "bare".to_owned(),
+        "blank".to_owned(),
+        "described — DESCRIBED-ROLE-MARKER".to_owned(),
+    ];
+    assert_eq!(
+        role_disclosures(
+            Some(&root),
+            &[
+                "bare".to_owned(),
+                "blank".to_owned(),
+                "described".to_owned()
+            ]
+        ),
+        expected,
+        "an undescribed role contributes its name only"
+    );
+
+    let spec = delegate(temp.path()).with_roles_root(root).spec();
+    let role = &spec.parameters["properties"]["role"];
+    assert_eq!(role["enum"], json!(["bare", "blank", "described"]));
+    let disclosure = role["description"].as_str().unwrap();
+    assert!(
+        disclosure.ends_with("available roles: bare, blank, described — DESCRIBED-ROLE-MARKER"),
+        "role property must list undescribed roles by bare name, got: {disclosure}"
+    );
+    // The tool description carries the same list, and the one real description
+    // appears exactly once — it is not copied onto the undescribed roles.
+    assert!(
+        spec.description
+            .contains("available roles: bare, blank, described — DESCRIBED-ROLE-MARKER."),
+        "tool description must disclose roles the same way, got: {}",
+        spec.description
+    );
+    assert_eq!(
+        spec.description.matches("DESCRIBED-ROLE-MARKER").count(),
+        1,
+        "only the role that declares the description may carry it: {}",
+        spec.description
+    );
+    assert!(
+        !spec.description.contains("bare —") && !spec.description.contains("blank —"),
+        "undescribed roles must not gain a description of their own: {}",
+        spec.description
+    );
+
+    unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+}
+
 #[test]
 fn spec_exposes_no_background_parameter() {
     let temp = tempfile::tempdir().unwrap();
