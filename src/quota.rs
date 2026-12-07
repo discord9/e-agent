@@ -584,26 +584,42 @@ fn parse_minimax(
     // 2057 = not an M Plan key, 2062 = no subscription / over speed. Any
     // non-zero code is an error card, never a quota card. A missing envelope
     // is not a failure by itself: the row data below then decides.
-    if value
+    let base_code = value
         .get("base_resp")
         .and_then(|base_resp| base_resp.get("status_code"))
         .and_then(Value::as_i64)
-        .unwrap_or(0)
-        != 0
-    {
-        return Err(parse_error());
+        .unwrap_or(0);
+    if base_code != 0 {
+        // 2057 = a pay-as-you-go key, 2062 = no subscription / over speed.
+        // Say which one the provider reported instead of a generic parse error:
+        // the operator's fix differs completely between them.
+        let hint = match base_code {
+            2057 => "（这把 key 不是 M Plan 订阅 key）",
+            2062 => "（未订阅 M Plan 或超出其速率限制）",
+            _ => "",
+        };
+        let message = value
+            .get("base_resp")
+            .and_then(|base_resp| base_resp.get("status_msg"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        return Err(format!("MiniMax base_resp {base_code}{hint}: {message}"));
     }
-    let row = value
+    let Some(row) = value
         .get("model_remains")
         .and_then(Value::as_array)
         .and_then(|rows| {
             rows.iter()
                 .find(|row| row.get("model_name").and_then(Value::as_str) == Some("general"))
         })
-        .ok_or_else(parse_error)?;
+    else {
+        return Err("MiniMax 响应里没有 model_remains 的 general 行".into());
+    };
     let windows = minimax_windows(row, now);
     if windows.is_empty() {
-        return Err(parse_error());
+        // Both windows were skipped: status 3 / zero counts mean the model is
+        // outside the plan, which must never render as a 100%-remaining card.
+        return Err("MiniMax general 行没有可用窗口（status=3 或缺少百分比字段）".into());
     }
     Ok(ProviderQuota::quota(id, label, None, windows))
 }
@@ -613,32 +629,36 @@ fn parse_minimax(
 /// outside the plan or its percent is missing; the card becomes an error only
 /// when both windows are gone (same style as `parse_kimi`).
 fn minimax_windows(row: &Value, now: DateTime<Utc>) -> Vec<QuotaWindow> {
-    // One row-level `remains_time` covers both windows; it is a duration in
-    // milliseconds until the reset. Missing or non-positive leaves the reset
-    // unset instead of inventing one.
-    let reset_at = row
-        .get("remains_time")
-        .and_then(number)
-        .filter(|millis| *millis > 0.0)
-        .and_then(|millis| rfc3339_after(now, (millis / 1000.0) as i64));
+    // Each window owns its own reset duration: `remains_time` for the 5-hour
+    // interval, `weekly_remains_time` for the weekly one (a live M Plan
+    // response carries both). A missing fallback prefers the interval value;
+    // non-positive or missing leaves the reset unset instead of inventing one.
+    let reset_at = |key: &str, fallback: &str| {
+        row.get(key)
+            .and_then(number)
+            .or_else(|| row.get(fallback).and_then(number))
+            .filter(|millis| *millis > 0.0)
+            .and_then(|millis| rfc3339_after(now, (millis / 1000.0) as i64))
+    };
     let mut windows = Vec::new();
-    for (percent_key, status_key, usage_key, total_key, label) in [
+    for (percent_key, status_key, reset_key, label) in [
         (
             "current_interval_remaining_percent",
             "current_interval_status",
-            "current_interval_usage_count",
-            "current_interval_total_count",
+            "remains_time",
             "5 小时",
         ),
         (
             "current_weekly_remaining_percent",
             "current_weekly_status",
-            "current_weekly_usage_count",
-            "current_weekly_total_count",
+            "weekly_remains_time",
             "每周",
         ),
     ] {
-        if minimax_outside_plan(row, status_key, usage_key, total_key) {
+        // The count columns are NOT an presence signal: a live M Plan row
+        // reports percents (100 / 98) with every count at 0. Only the
+        // documented status 3 ("model not in the plan") hides a window.
+        if row.get(status_key).and_then(number) == Some(3.0) {
             continue;
         }
         let Some(remaining) = row.get(percent_key).and_then(number) else {
@@ -647,21 +667,10 @@ fn minimax_windows(row: &Value, now: DateTime<Utc>) -> Vec<QuotaWindow> {
         windows.push(QuotaWindow {
             label: label.to_owned(),
             used_percent: 100.0 - remaining,
-            reset_at: reset_at.clone(),
+            reset_at: reset_at(reset_key, "remains_time"),
         });
     }
     windows
-}
-
-/// `status` 3 marks a model outside the M Plan; a window whose usage and total
-/// counts are both 0 was never provisioned. Either one would otherwise paint a
-/// fake 100%-remaining window, so such a window is skipped.
-fn minimax_outside_plan(row: &Value, status_key: &str, usage_key: &str, total_key: &str) -> bool {
-    if row.get(status_key).and_then(number) == Some(3.0) {
-        return true;
-    }
-    let zero = |key: &str| row.get(key).and_then(number) == Some(0.0);
-    zero(usage_key) && zero(total_key)
 }
 
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1103,17 +1112,19 @@ mod tests {
                     "current_weekly_remaining_percent":100
                 }]
             });
-            assert_eq!(
-                parse(
-                    Source::MiniMax,
-                    &body,
-                    at(1_760_000_000),
-                    "test",
-                    Source::MiniMax.label(),
-                )
-                .unwrap_err(),
-                "响应格式无法解析"
+            let error = parse(
+                Source::MiniMax,
+                &body,
+                at(1_760_000_000),
+                "test",
+                Source::MiniMax.label(),
+            )
+            .unwrap_err();
+            assert!(
+                error.contains(&format!("MiniMax base_resp {code}")),
+                "{error}"
             );
+            assert!(error.contains("invalid api key"), "{error}");
         }
     }
 
@@ -1133,14 +1144,14 @@ mod tests {
                 Source::MiniMax.label(),
             )
             .unwrap_err(),
-            "响应格式无法解析"
+            "MiniMax 响应里没有 model_remains 的 general 行"
         );
     }
 
     #[test]
     fn minimax_model_outside_the_plan_is_an_error_card() {
-        // status 3 plus all-zero counts means the model is not in the plan:
-        // the percents must never surface as a fake 100%-remaining card.
+        // status 3 means the model is not in the plan; the percents must
+        // never surface as a fake 100%-remaining card.
         let body = json!({"base_resp":{"status_code":0},"model_remains":[{
             "model_name":"general",
             "current_interval_usage_count":0,"current_interval_total_count":0,
@@ -1158,8 +1169,44 @@ mod tests {
                 Source::MiniMax.label(),
             )
             .unwrap_err(),
-            "响应格式无法解析"
+            "MiniMax general 行没有可用窗口（status=3 或缺少百分比字段）"
         );
+    }
+
+    /// The exact shape a live M Plan account returns (captured 2026-12-07):
+    /// status 1, percents meaningful, and EVERY count column at 0. Counts must
+    /// never act as an presence signal — treating zero counts as "not in the
+    /// plan" hid both windows and turned a healthy subscription into a parse
+    /// error.
+    #[test]
+    fn minimax_live_m_plan_row_with_zero_counts_renders_both_windows() {
+        let body = json!({
+            "model_remains":[{
+                "start_time":1796631556327i64,"end_time":1796649556327i64,
+                "remains_time":17999993i64,
+                "current_interval_total_count":0,"current_interval_usage_count":0,
+                "model_name":"general",
+                "current_weekly_total_count":0,"current_weekly_usage_count":0,
+                "weekly_remains_time":591957208i64,
+                "current_interval_status":1,"current_weekly_status":1,
+                "current_interval_remaining_percent":100,
+                "current_weekly_remaining_percent":98
+            }],
+            "base_resp":{"status_code":0,"status_msg":"success"}
+        });
+        let card = parse(
+            Source::MiniMax,
+            &body,
+            at(1_760_000_000),
+            "test",
+            Source::MiniMax.label(),
+        )
+        .unwrap();
+        assert_eq!(labels(&card.windows), ["5 小时", "每周"]);
+        assert!(close(card.windows[0].used_percent, 0.0));
+        assert!(close(card.windows[1].used_percent, 2.0));
+        // Each window resets on its own duration, not the interval's.
+        assert_ne!(card.windows[0].reset_at, card.windows[1].reset_at);
     }
 
     #[test]
@@ -1189,10 +1236,9 @@ mod tests {
             json!({}),
             json!({"base_resp":{}}),
             json!({"base_resp":{"status_code":0}}),
-            json!({"model_remains":[{"model_name":"general"}]}),
             json!({"base_resp":{"status_code":0},"model_remains":[{}, "not-an-object", null]}),
         ] {
-            // No usable percent anywhere: an error card, never a panic.
+            // No general row anywhere: an error card that says so, never a panic.
             assert_eq!(
                 parse(
                     Source::MiniMax,
@@ -1202,9 +1248,21 @@ mod tests {
                     Source::MiniMax.label(),
                 )
                 .unwrap_err(),
-                "响应格式无法解析"
+                "MiniMax 响应里没有 model_remains 的 general 行"
             );
         }
+        // A general row with no percent fields: an error card, never a panic.
+        assert_eq!(
+            parse(
+                Source::MiniMax,
+                &json!({"model_remains":[{"model_name":"general"}]}),
+                at(1_760_000_000),
+                "test",
+                Source::MiniMax.label(),
+            )
+            .unwrap_err(),
+            "MiniMax general 行没有可用窗口（status=3 或缺少百分比字段）"
+        );
         // Only the interval window exists: keep it, and leave the shared
         // reset unset.
         let body = json!({"base_resp":{"status_code":0},"model_remains":[{
