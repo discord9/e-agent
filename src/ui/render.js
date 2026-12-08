@@ -1751,7 +1751,11 @@ function chooseWaitingOption(waiting, question, optionId) {
   if (entry) {
     if (entry.input) entry.input.value = "";
     for (const button of entry.root.querySelectorAll(".pending-question-option")) {
-      button.classList.toggle("chosen", button.getAttribute("data-option-id") === optionId);
+      const chosen = button.getAttribute("data-option-id") === optionId;
+      button.classList.toggle("chosen", chosen);
+      // 点击走的是这条就地更新路径（不重绘），所以 aria 状态也必须在这里同步，
+      // 否则视觉选中了、读屏仍报未选中。
+      button.setAttribute("aria-pressed", String(chosen));
     }
   }
   syncWaitingSubmitButton();
@@ -1797,7 +1801,11 @@ function renderWaitingCard(waiting, question) {
         choice.setAttribute("aria-description", option.description);
       }
       choice.disabled = !!state.waitingSubmit;
-      choice.classList.toggle("chosen", state.waitingChoices[key] === option.id);
+      const chosen = state.waitingChoices[key] === option.id;
+      choice.classList.toggle("chosen", chosen);
+      // The same fact for assistive tech: the visual fill alone would leave a
+      // screen reader without the selection.
+      choice.setAttribute("aria-pressed", String(chosen));
       choice.addEventListener("click", () => chooseWaitingOption(waiting, question, option.id));
       list.appendChild(choice);
     }
@@ -1822,6 +1830,7 @@ function renderWaitingCard(waiting, question) {
         delete state.waitingChoices[key];
         for (const button of card.querySelectorAll(".pending-question-option")) {
           button.classList.remove("chosen");
+          button.setAttribute("aria-pressed", "false");
         }
       }
       syncWaitingSubmitButton();
