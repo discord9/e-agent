@@ -9984,3 +9984,42 @@ async fn sandboxed_command_leaves_no_setsid_child_behind() {
         "the `setsid` child outlived its bwrap instance and kept writing"
     );
 }
+
+/// A `NotFound` from spawning the shell means three different things; the
+/// message must name the right one. A removed workspace (a deleted worktree)
+/// fails `spawn` before `bwrap` is ever looked up, so blaming bubblewrap is
+/// what sent a subagent chasing a package that was installed.
+#[test]
+fn spawn_not_found_names_the_missing_workspace_before_bubblewrap() {
+    let temp = tempfile::tempdir().unwrap();
+    let gone = temp.path().join("removed-worktree");
+    let error = std::io::Error::from(std::io::ErrorKind::NotFound);
+
+    let message = super::bash::spawn_not_found_message(&gone, true, true, &error);
+    assert!(message.contains("does not exist"), "{message}");
+    assert!(message.contains("removed-worktree"), "{message}");
+    assert!(!message.contains("bwrap"), "{message}");
+
+    // A live workspace with bubblewrap missing keeps the original diagnosis.
+    let message = super::bash::spawn_not_found_message(temp.path(), true, false, &error);
+    assert!(message.contains("bwrap not found"), "{message}");
+
+    // A live workspace with bubblewrap present is just a spawn failure.
+    let message = super::bash::spawn_not_found_message(temp.path(), true, true, &error);
+    assert!(message.contains("failed to start shell"), "{message}");
+    assert!(!message.contains("bwrap"), "{message}");
+}
+
+/// The `PATH` half of the bubblewrap probe, without touching the process
+/// environment (tests run in parallel).
+#[test]
+fn bwrap_resolution_follows_the_given_path() {
+    assert!(!super::bash::bwrap_on_path_in(None));
+    let temp = tempfile::tempdir().unwrap();
+    assert!(!super::bash::bwrap_on_path_in(Some(
+        temp.path().as_os_str()
+    )));
+    let candidate = temp.path().join("bwrap");
+    std::fs::write(&candidate, b"#!/bin/sh\n").unwrap();
+    assert!(super::bash::bwrap_on_path_in(Some(temp.path().as_os_str())));
+}
