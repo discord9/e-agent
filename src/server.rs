@@ -11428,6 +11428,7 @@ model = "deepseek-chat"
             state: crate::link_status::READY,
             blocked: false,
             blockers: Vec::new(),
+            author: None,
             detail: "READY".to_owned(),
             state_line: "READY".to_owned(),
             title: None,
