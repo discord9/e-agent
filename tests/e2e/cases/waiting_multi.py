@@ -74,6 +74,34 @@ async def run_waiting_multi(c):
             and "chosen" in (await region.locator(".pending-question-option").first.get_attribute("class") or ""),
             "%s %s" % (await send.is_disabled(), c.records["prompt"]))
 
+    # 选中态必须是看得见的：只看 class 会在"只改了边框色、和 hover 分不出"
+    # 的回归里照样变绿，所以这里比的是 computed style 与无障碍状态。先把指针
+    # 移开——否则量到的是 :hover，选中态会被 hover 掩盖（这正是第一版修复的
+    # 失败原因）。
+    await c.page.mouse.move(0, 0)
+    chosen_style = await region.locator(".pending-question-option").first.evaluate(
+        "el => { const s = getComputedStyle(el);"
+        " return {bg: s.backgroundColor, color: s.color, shadow: s.boxShadow,"
+        " weight: s.fontWeight, mark: getComputedStyle(el, \"::before\").content}; }")
+    other_style = await region.locator(".pending-question-option").nth(1).evaluate(
+        "el => { const s = getComputedStyle(el);"
+        " return {bg: s.backgroundColor, color: s.color, shadow: s.boxShadow}; }")
+    c.check("选中项有可见高亮（填充/文字/内环/勾号，和未选中项不同）",
+            chosen_style["bg"] != other_style["bg"]
+            and chosen_style["shadow"] != other_style["shadow"]
+            and "✓" in (chosen_style["mark"] or "")
+            and await region.locator(".pending-question-option").first.get_attribute("aria-pressed") == "true"
+            and await region.locator(".pending-question-option").nth(1).get_attribute("aria-pressed") == "false",
+            "%s vs %s" % (chosen_style, other_style))
+
+    # 填写自由文本即放弃刚点选的选项：高亮和 aria 都要退回未选中。
+    await region.locator(".pending-question-input").fill("自己写一个")
+    c.check("输入自由文本后选中态清除",
+            "chosen" not in (await region.locator(".pending-question-option").first.get_attribute("class") or "")
+            and await region.locator(".pending-question-option").first.get_attribute("aria-pressed") == "false", "")
+    await region.locator(".pending-question-input").fill("")
+    await region.locator(".pending-question-option").first.click()
+
     # 第二张卡还空着：按钮仍然 disabled，回车也不会提交半份答案。
     await window.locator(".pending-question-input").press("Enter")
     c.check("只填一张卡仍不可提交",

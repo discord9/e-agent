@@ -1783,7 +1783,22 @@
     padding: 6px 10px;
   }
   .pending-question-option:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
-  .pending-question-option.chosen { border-color: var(--cyan); }
+  /* A selected option must LOOK selected. Border-only left it indistinguishable
+     from hover (hover already turns the background cyan), so the chosen state
+     gets its own fill, a dark-on-bright text color, an inset ring and a check
+     mark; hover alone never draws the ring or the check. */
+  /* `button.primary:hover:not(:disabled)` is (0,3,1); these selectors match that
+     weight and come later in the file, so the chosen look survives a pointer
+     that is still resting on the button after the click. */
+  button.pending-question-option.chosen,
+  button.pending-question-option.chosen:hover {
+    background: var(--cyan);
+    border-color: var(--cyan);
+    color: var(--base03);
+    font-weight: 600;
+    box-shadow: inset 0 0 0 2px var(--base03);
+  }
+  .pending-question-option.chosen::before { content: "✓ "; }
   .pending-question-status { margin: 5px 0 0; color: var(--base01); font-size: 12px; }
   .pending-question-status:empty { display: none; }
   .pending-question-card.submitted .pending-question-status {
