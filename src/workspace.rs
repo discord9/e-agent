@@ -56,6 +56,20 @@ pub(crate) struct LinkedWorktreeMetadata {
     pub(crate) admin: Arc<Dir>,
     pub(crate) admin_path: PathBuf,
     pub(crate) pointer: Arc<Mutex<File>>,
+    /// The main checkout `R` this worktree belongs to, read-only for the
+    /// bash sandbox only. `Some` only when `R` is exactly the caller's own
+    /// workspace root and the admin `gitdir` back-pointer names this
+    /// worktree's `.git`; the directory fd is the caller's retained
+    /// capability, never re-opened from `.git` or a pathname.
+    pub(crate) main_checkout: Option<MainCheckout>,
+}
+
+/// The read-only main-checkout view released to a linked worktree's bash
+/// sandbox. `dir` is the caller's already-held workspace capability.
+#[derive(Clone, Debug)]
+pub(crate) struct MainCheckout {
+    pub(crate) path: PathBuf,
+    pub(crate) dir: Arc<Dir>,
 }
 
 /// One logical external entry: the capability is opened from the canonical
@@ -365,6 +379,7 @@ impl Workspace {
                     format!("linked worktree .git pointer is unauthorized: {error}")
                 })?,
             );
+            let main_checkout = authorized_main_checkout(caller, &self, main_git, &admin)?;
             self.reject_writable_metadata_overlap(main_git)?;
             let pointer = Arc::new(Mutex::new(pointer));
             let metadata = Arc::new(main);
@@ -388,15 +403,140 @@ impl Workspace {
                 admin,
                 admin_path: main_git.join("worktrees").join(name),
                 pointer,
+                main_checkout,
             });
             Ok(self)
         }
     }
+}
 
+/// Retain the main checkout a linked worktree belongs to, or fail closed.
+///
+/// The admin `gitdir` back-pointer must name THIS worktree's `.git` — the
+/// pointer shape and the `.git` / `worktrees` / `<name>` naming alone are
+/// never trusted. The released directory must be exactly the caller's own
+/// workspace root; anything else leaves `main_checkout` empty (the `.git`
+/// metadata protection still applies). The directory fd is the caller's
+/// retained capability, not a new pathname open.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn authorized_main_checkout(
+    caller: &Workspace,
+    child: &Workspace,
+    main_git: &Path,
+    admin: &Dir,
+) -> Result<Option<MainCheckout>, String> {
+    let Some(backpointer) = read_admin_gitdir(admin)? else {
+        // Not a real linked worktree. Keep the retained metadata for `.git`
+        // protection but release nothing.
+        return Ok(None);
+    };
+    if backpointer != child.root.join(".git") {
+        return Err("linked worktree admin gitdir does not point back at this workspace".into());
+    }
+    if main_git != caller.root.join(".git") {
+        return Ok(None);
+    }
+    // An unsafe checkout (/, /home, HOME, at/under a base mount or /tmp) is
+    // simply not releasable: keep the metadata protection, grant no view.
+    if main_checkout_allowed(caller.root()).is_err() {
+        return Ok(None);
+    }
+    let canonical = std::fs::canonicalize(caller.root()).map_err(|error| {
+        format!(
+            "fail closed: cannot canonicalize the linked-worktree main checkout {}: {error}",
+            caller.root().display()
+        )
+    })?;
+    if canonical != caller.root() {
+        return Err(format!(
+            "fail closed: linked-worktree main checkout {} is not a canonical directory",
+            caller.root().display()
+        ));
+    }
+    let dir = caller.dir.try_clone().map_err(|error| {
+        format!(
+            "fail closed: cannot retain the linked-worktree main checkout {}: {error}",
+            caller.root().display()
+        )
+    })?;
+    Ok(Some(MainCheckout {
+        path: caller.root().to_path_buf(),
+        dir: Arc::new(dir),
+    }))
+}
+
+/// The admin `gitdir` file (written by Git inside
+/// `<main>/.git/worktrees/<name>/`) names the worktree's `.git` path.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_admin_gitdir(admin: &Dir) -> Result<Option<PathBuf>, String> {
+    let Some(fd) = open_regular_file_nofollow(admin, Path::new("gitdir"))
+        .map_err(|error| format!("linked worktree admin gitdir is unauthorized: {error}"))?
+    else {
+        return Ok(None);
+    };
+    let mut file = File::from(fd);
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|error| format!("cannot read linked worktree admin gitdir: {error}"))?;
+    let target = Path::new(text.trim());
+    if !target.is_absolute()
+        || target.components().any(|part| {
+            !matches!(
+                part,
+                Component::RootDir | Component::Prefix(_) | Component::Normal(_)
+            )
+        })
+        || target.file_name() != Some(std::ffi::OsStr::new(".git"))
+    {
+        return Err("linked worktree admin gitdir is malformed".into());
+    }
+    Ok(Some(target.to_path_buf()))
+}
+
+/// Reject a main checkout whose read-only mount would shadow the sandbox's
+/// fixed base mounts or the user's home directory. `/`, `/home`, and HOME
+/// itself or an ancestor of HOME are never releasable.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn main_checkout_allowed(path: &Path) -> Result<(), String> {
+    let home = std::env::var_os("HOME").map(|home| {
+        let home = PathBuf::from(home);
+        std::fs::canonicalize(&home).unwrap_or(home)
+    });
+    if path == Path::new("/")
+        || path == Path::new("/home")
+        || home
+            .as_deref()
+            .is_some_and(|home| home == path || home.starts_with(path))
+    {
+        return Err(format!(
+            "fail closed: {} is not a releasable linked-worktree main checkout",
+            path.display()
+        ));
+    }
+    // The base system mounts are installed before every policy mount. A
+    // checkout at/under a read-only base tree stays visible through that
+    // base mount (so its `.e-agent` could not be masked), and one at/under
+    // `/tmp` stays visible through the deliberate host-tmp bind. `/home`
+    // itself would re-import the host home tree over the sandbox tmpfs;
+    // checkouts *under* /home are safe because that tmpfs replaces it.
+    for base in [
+        "/dev", "/proc", "/usr", "/bin", "/lib", "/lib64", "/etc", "/tmp", "/run",
+    ] {
+        if path.starts_with(base) || Path::new(base).starts_with(path) {
+            return Err(format!(
+                "fail closed: linked-worktree main checkout {} overlaps the base mount {}",
+                path.display(),
+                base
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl Workspace {
     pub(crate) fn linked_metadata(&self) -> Option<&LinkedWorktreeMetadata> {
         self.linked_metadata.as_ref()
     }
-
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn open_authorized_dir_nofollow(&self, absolute: &Path) -> Result<Dir, String> {
         // Unlike rerooting, retained metadata needs only read authority.

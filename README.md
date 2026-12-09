@@ -212,10 +212,26 @@ On Linux/Android, the workspace `.git` entry depends on the role: the main agent
 leaves it writable for repository operations, while delegated subagents/fixers
 bind it read-only (for a linked worktree, the `.git` pointer plus the
 caller-authorized main-worktree metadata and administrative paths, with
-writable aliases rejected) and normal workspace files stay writable. This does
-not authorize other repositories or external object stores. Background commands
-inherit the parent's role. The tests that pin this guard execute REAL sandboxed
-bash (the `delegate::tests::sandbox_*` cases plus
+writable aliases rejected) and normal workspace files stay writable. A
+subagent whose linked worktree belongs to the caller's OWN main checkout (the
+caller workspace root is that checkout, and the admin `gitdir` back-pointer
+names this worktree's `.git`) also gets the main checkout mounted read-only:
+absolute paths and relative traversal read the parent version. That view is
+deliberately narrow — the main checkout's `.e-agent` state directory is
+replaced by an EMPTY read-only tmpfs, so its sessions/database, key files,
+notes, policy `config.toml`, and every other worktree stay invisible; only the
+skeleton path leading to the child workspace exists. Starting e-agent directly
+inside the worktree grants no main-checkout view, and the file tools never see
+the main checkout (only the retained Git metadata). A checkout that would
+remain visible through a base mount (for example one under `/tmp`, `/usr`, or
+`HOME` itself) is not released at all. A sandbox grant that
+would conflict with this view — a source, destination, or writable alias that
+would expose the checkout or `.e-agent`, including one added by a live
+`[sandbox]` reload — fails that command closed instead of silently dropping
+the grant. This does not authorize other repositories or external object
+stores. Background commands inherit the parent's role. The tests that pin this guard execute REAL sandboxed
+bash (the `delegate::tests::sandbox_*` cases, the
+`tools::tests::sandbox_linked_worktree_*` cases, and
 `resume_of_a_finished_fork_refuses_a_write_to_git`), so the Linux acceptance
 environment must have a working `bwrap`: when it is missing those tests fail
 with installation guidance instead of passing on an assertion that never ran,
@@ -1021,5 +1037,10 @@ starts.
 - No cross-forge link canonicalization: only GitHub PR/issue/stack object URLs
   are folded into one row. A GitLab or plain URL keeps the text it was given, so
   two spellings of it remain two links.
+- No generic "read the parent directory" or "read the main checkout" sandbox
+  switch: the read-only main-checkout view exists only for a same-repository
+  linked worktree whose parent caller is rooted exactly at that main checkout,
+  and it never exposes `.e-agent`, other repositories, or a nested worktree's
+  main checkout.
 - The web server has no multi-user model: one token, one workspace per process.
 - Windows support is narrower than Linux (see the sandbox notes above).

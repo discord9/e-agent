@@ -4727,6 +4727,589 @@ async fn sandbox_linked_worktree_retains_read_only_git_metadata() {
     );
 }
 
+/// Real linked-worktree fixture for the main-checkout sandbox tests. The
+/// repository lives under the crate root (never /tmp: the sandbox binds the
+/// host /tmp, so a checkout there could never mask `.e-agent`).
+#[cfg(target_os = "linux")]
+struct LinkedCheckout {
+    _temp: tempfile::TempDir,
+    main: PathBuf,
+    worktree: PathBuf,
+    outside: PathBuf,
+    sibling: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+fn git_ok(dir: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git must be installed for this acceptance test");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn linked_checkout_fixture() -> LinkedCheckout {
+    let temp = tempfile::Builder::new()
+        .prefix("e-agent-linked-checkout-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .unwrap();
+    let main = temp.path().join("main");
+    std::fs::create_dir_all(&main).unwrap();
+    git_ok(&main, &["init", "-q"]);
+    git_ok(&main, &["config", "user.email", "test@example.invalid"]);
+    git_ok(&main, &["config", "user.name", "test"]);
+    std::fs::write(main.join("tracked"), "base\n").unwrap();
+    git_ok(&main, &["add", "tracked"]);
+    git_ok(&main, &["commit", "-qm", "base"]);
+    // A sibling worktree of the SAME repository, outside the main checkout:
+    // its untracked canary must never be reachable from the child shell.
+    let sibling = temp.path().join("sibling");
+    git_ok(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            sibling.to_str().unwrap(),
+            "-b",
+            "sibling",
+        ],
+    );
+    std::fs::write(sibling.join("canary"), "sibling-only\n").unwrap();
+    // The parent checkout's working tree differs from HEAD and from W.
+    std::fs::write(main.join("tracked"), "parent-only\n").unwrap();
+    // The child workspace is the delegate-style linked worktree under the
+    // main checkout's state directory.
+    let worktree = main.join(".e-agent/worktrees/feature");
+    std::fs::create_dir_all(main.join(".e-agent")).unwrap();
+    git_ok(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            worktree.to_str().unwrap(),
+            "-b",
+            "feature",
+        ],
+    );
+    std::fs::write(worktree.join("tracked"), "worktree\n").unwrap();
+    // A second child worktree NEXT TO the main checkout (not under the
+    // masked state dir), so relative `../main` resolution and the outer
+    // ancestor guard are exercised too.
+    let outside = temp.path().join("outside");
+    git_ok(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            outside.to_str().unwrap(),
+            "-b",
+            "outside",
+        ],
+    );
+    std::fs::write(outside.join("tracked"), "outside\n").unwrap();
+    // Fake agent state: database, key, notes, and the startup policy file.
+    std::fs::create_dir_all(main.join(".e-agent/notes")).unwrap();
+    std::fs::create_dir_all(main.join(".e-agent/sessions")).unwrap();
+    std::fs::write(main.join(".e-agent/minimax-key"), "SECRET-KEY\n").unwrap();
+    std::fs::write(
+        main.join(".e-agent/notes/parent-notes.md"),
+        "PARENT-NOTES\n",
+    )
+    .unwrap();
+    std::fs::write(
+        main.join(".e-agent/sessions/sessions.db"),
+        "FAKE-SQLITE-DB\n",
+    )
+    .unwrap();
+    std::fs::write(
+        main.join(".e-agent/config.toml"),
+        "[sandbox]\nenabled = false\n",
+    )
+    .unwrap();
+    LinkedCheckout {
+        _temp: temp,
+        main,
+        worktree,
+        outside,
+        sibling,
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl LinkedCheckout {
+    fn child_workspace(&self) -> Workspace {
+        self.workspace_at(&self.worktree)
+    }
+
+    fn workspace_at(&self, path: &Path) -> Workspace {
+        let mut caller = Workspace::new(&self.main).unwrap();
+        if !path.starts_with(&self.main) {
+            // The main session authorizes the fixture's temp parent for a
+            // sibling-worktree child; the main checkout stays the caller root.
+            let policy = crate::config::Sandbox {
+                writable_paths: vec![self._temp.path().display().to_string()],
+                ..Default::default()
+            };
+            caller = caller.with_external_roots(&policy).unwrap();
+        }
+        caller
+            .reroot(path)
+            .unwrap()
+            .derive_child_linked_metadata(&caller)
+            .unwrap()
+    }
+}
+
+/// Linux acceptance gate: these tests execute REAL sandboxed bash and must
+/// fail (not silently pass) when bwrap is missing/unusable.
+#[cfg(target_os = "linux")]
+fn linked_checkout_sandbox_ready() -> bool {
+    if bwrap_available() {
+        return true;
+    }
+    panic!(
+        "this test really executes sandboxed bash: install a working bubblewrap \
+         (`bwrap`, see README \"Safety boundaries\") — the Linux acceptance \
+         environment must provide it, so a missing sandbox can never pass silently"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn checkout_bash(
+    workspace: Workspace,
+    policy: crate::config::Sandbox,
+    protect_git: bool,
+    read_only: bool,
+) -> Bash {
+    Bash {
+        workspace,
+        timeout: Some(Duration::from_secs(20)),
+        sender: None,
+        background: BackgroundTasks::new(Some(Duration::from_secs(30)), SandboxPolicy::fixed(None)),
+        sandbox: SandboxPolicy::fixed(Some(policy)),
+        read_only,
+        protect_git,
+        shell: Shell::detect().unwrap(),
+        owner_session: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_linked_worktree_reads_parent_checkout_by_absolute_and_relative_path() {
+    if !linked_checkout_sandbox_ready() {
+        return;
+    }
+    let fixture = linked_checkout_fixture();
+    let tool = checkout_bash(fixture.child_workspace(), sandbox().unwrap(), false, false);
+    let main = fixture.main.to_str().unwrap();
+    let out = tool
+        .execute(json!({
+            "command": format!(
+                "set -eu; cat '{main}/tracked'; cat ../../../tracked; cat tracked"
+            )
+        }))
+        .await
+        .unwrap()
+        .content;
+    let stdout = out
+        .split("stdout:\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\nstderr:").next())
+        .unwrap();
+    let lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    assert_eq!(
+        lines,
+        vec!["parent-only", "parent-only", "worktree"],
+        "absolute and relative reads must see the parent working-tree version, \
+         while the child keeps its own: {out}"
+    );
+
+    // A child worktree NEXT TO the main checkout also reads the parent via a
+    // relative `../main` path, through the outer ancestor guard.
+    let outside = checkout_bash(
+        fixture.workspace_at(&fixture.outside),
+        sandbox().unwrap(),
+        false,
+        false,
+    );
+    let out = outside
+        .execute(json!({"command": format!(
+            "set -eu; cat ../main/tracked; \
+             cat '{}/.e-agent/minimax-key' 2>/dev/null && echo OUTSIDE_MASK_LEAK || echo OUTSIDE_MASKED",
+            main
+        )}))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("OUTSIDE_MASKED"), "{out}");
+    assert!(!out.contains("OUTSIDE_MASK_LEAK"), "{out}");
+    assert!(!out.contains("SECRET-KEY"), "{out}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_linked_worktree_masks_main_checkout_agent_state() {
+    if !linked_checkout_sandbox_ready() {
+        return;
+    }
+    let fixture = linked_checkout_fixture();
+    let tool = checkout_bash(fixture.child_workspace(), sandbox().unwrap(), false, false);
+    let main = fixture.main.to_str().unwrap();
+    let sibling = fixture.sibling.to_str().unwrap();
+    let script = format!(
+        "set -u; echo MASK_BEGIN; ls -1 '{main}/.e-agent'; echo MASK_END; \
+         echo SKELETON_BEGIN; ls -1 '{main}/.e-agent/worktrees'; echo SKELETON_END; \
+         for p in '{main}/.e-agent/minimax-key' '{main}/.e-agent/notes/parent-notes.md' \
+                  '{main}/.e-agent/sessions/sessions.db' '{main}/.e-agent/config.toml' \
+                  '{sibling}/canary'; do \
+           if cat \"$p\" 2>/dev/null; then echo LEAK:$p; else echo HIDDEN:$p; fi; \
+         done"
+    );
+    let out = tool
+        .execute(json!({"command": script}))
+        .await
+        .unwrap()
+        .content;
+    let masked = out
+        .split("MASK_BEGIN")
+        .nth(1)
+        .and_then(|rest| rest.split("MASK_END").next())
+        .unwrap();
+    assert_eq!(
+        masked
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect::<Vec<_>>(),
+        vec!["worktrees"],
+        "the main checkout .e-agent must be an empty mask plus the path skeleton: {out}"
+    );
+    let skeleton = out
+        .split("SKELETON_BEGIN")
+        .nth(1)
+        .and_then(|rest| rest.split("SKELETON_END").next())
+        .unwrap();
+    assert!(
+        skeleton.lines().any(|line| line.trim() == "feature"),
+        "the child worktree path must remain visible: {out}"
+    );
+    assert!(!out.contains("SECRET-KEY"), "{out}");
+    assert!(!out.contains("PARENT-NOTES"), "{out}");
+    assert!(!out.contains("FAKE-SQLITE-DB"), "{out}");
+    assert!(!out.contains("LEAK:"), "{out}");
+    assert_eq!(out.matches("HIDDEN:").count(), 5, "{out}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_linked_worktree_write_isolation_and_read_only_role() {
+    if !linked_checkout_sandbox_ready() {
+        return;
+    }
+    let fixture = linked_checkout_fixture();
+    let main = fixture.main.clone();
+    let worktree = fixture.worktree.clone();
+    let tool = checkout_bash(fixture.child_workspace(), sandbox().unwrap(), false, false);
+    let parent_tracked_before = std::fs::read(main.join("tracked")).unwrap();
+    let script = format!(
+        "set +e; \
+         if printf evil > '{main}/tracked' 2>/dev/null; then echo MAIN_WRITE_LEAK; else echo MAIN_WRITE_BLOCKED; fi; \
+         if printf evil > '{main}/created-by-child' 2>/dev/null; then echo MAIN_NEW_LEAK; else echo MAIN_NEW_BLOCKED; fi; \
+         if printf evil > '{main}/.e-agent/worktrees/evil' 2>/dev/null; then echo PARENT_DIR_LEAK; else echo PARENT_DIR_BLOCKED; fi; \
+         printf ok > ordinary; test \"$(cat ordinary)\" = ok && echo WORKTREE_WRITE_OK",
+        main = main.display()
+    );
+    let out = tool
+        .execute(json!({"command": script}))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("MAIN_WRITE_BLOCKED"), "{out}");
+    assert!(out.contains("MAIN_NEW_BLOCKED"), "{out}");
+    assert!(out.contains("PARENT_DIR_BLOCKED"), "{out}");
+    assert!(out.contains("WORKTREE_WRITE_OK"), "{out}");
+    assert_eq!(
+        std::fs::read(main.join("tracked")).unwrap(),
+        parent_tracked_before
+    );
+    assert!(!main.join("created-by-child").exists());
+    assert!(!main.join(".e-agent/worktrees/evil").exists());
+    assert_eq!(
+        std::fs::read(worktree.join("ordinary")).unwrap(),
+        b"ok",
+        "an ordinary workspace write must really reach the host"
+    );
+
+    // Read-only role: the workspace bind is read-only even though the same
+    // child workspace is writable above.
+    let ro = checkout_bash(fixture.child_workspace(), sandbox().unwrap(), false, true);
+    let out = ro
+        .execute(json!({"command": "set +e; if printf nope > read-only-write 2>/dev/null; then echo RO_LEAK; else echo RO_BLOCKED; fi"}))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("RO_BLOCKED"), "{out}");
+    assert!(!worktree.join("read-only-write").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_linked_worktree_git_and_policy_anchor_stay_read_only() {
+    if !linked_checkout_sandbox_ready() {
+        return;
+    }
+    let fixture = linked_checkout_fixture();
+    let main = fixture.main.clone();
+    let worktree = fixture.worktree.clone();
+    let config = main.join(".e-agent/config.toml");
+    let git_config = main.join(".git/config");
+    let index = main.join(".git/worktrees/feature/index");
+    let pointer = worktree.join(".git");
+    let (config_before, git_config_before, index_before, pointer_before) = (
+        std::fs::read(&config).unwrap(),
+        std::fs::read(&git_config).unwrap(),
+        std::fs::read(&index).unwrap(),
+        std::fs::read(&pointer).unwrap(),
+    );
+    // protect_git = false: the read-only checkout and final metadata overlays
+    // must still protect Git without the ordinary `.git` guard.
+    let tool = checkout_bash(fixture.child_workspace(), sandbox().unwrap(), false, false);
+    let script = format!(
+        "set -e; git status --porcelain | grep -F tracked; \
+         git diff -- tracked | grep -F '+worktree'; git log -1 --format=%H; \
+         for p in .git \"$(git rev-parse --git-common-dir)/config\" \
+                  \"$(git rev-parse --git-path index)\" \
+                  '{main}/.e-agent/config.toml'; do \
+           if printf denied > \"$p\" 2>/dev/null; then echo WROTE:$p; exit 70; fi; \
+         done; echo GIT_AND_ANCHOR_OK",
+        main = main.display()
+    );
+    let out = tool
+        .execute(json!({"command": script}))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("GIT_AND_ANCHOR_OK"), "{out}");
+    assert_eq!(std::fs::read(&config).unwrap(), config_before);
+    assert_eq!(
+        std::fs::read(&git_config).unwrap(),
+        git_config_before,
+        "R/.git/config must keep its host bytes"
+    );
+    assert_eq!(
+        std::fs::read(&index).unwrap(),
+        index_before,
+        "the retained admin index must keep its host bytes"
+    );
+    assert_eq!(
+        std::fs::read(&pointer).unwrap(),
+        pointer_before,
+        "W/.git must keep its host bytes"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_linked_worktree_missing_config_is_never_created() {
+    if !linked_checkout_sandbox_ready() {
+        return;
+    }
+    let fixture = linked_checkout_fixture();
+    let main = fixture.main.clone();
+    let config = main.join(".e-agent/config.toml");
+    std::fs::remove_file(&config).unwrap();
+    let tool = checkout_bash(fixture.child_workspace(), sandbox().unwrap(), false, false);
+    let out = tool
+        .execute(json!({
+            "command": format!(
+                "set +e; if printf '[sandbox]' > '{}/.e-agent/config.toml' 2>/dev/null; then echo CONFIG_LEAK; else echo CONFIG_BLOCKED; fi; \
+                 test ! -e '{}/.e-agent/config.toml' && echo CONFIG_ENOENT",
+                main.display(),
+                main.display()
+            )
+        }))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("CONFIG_BLOCKED"), "{out}");
+    assert!(out.contains("CONFIG_ENOENT"), "{out}");
+    assert!(!config.exists(), "the host must not gain a config file");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_linked_worktree_rejections_do_not_expand_visibility() {
+    if !linked_checkout_sandbox_ready() {
+        return;
+    }
+    let fixture = linked_checkout_fixture();
+    let main = fixture.main.clone();
+    let sibling = fixture.sibling.clone();
+    let sibling_canary = sibling.join("canary");
+
+    // (a) A plain, non-linked child directory still hides the sibling.
+    let plain = main.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::write(plain.join("own"), "plain\n").unwrap();
+    let plain_ws = Workspace::new(&main).unwrap().reroot(&plain).unwrap();
+    let plain_tool = checkout_bash(plain_ws, sandbox().unwrap(), false, false);
+    let out = plain_tool
+        .execute(json!({"command": format!(
+            "set +e; cat '{}' 2>/dev/null && echo SIBLING_LEAK || echo SIBLING_HIDDEN",
+            sibling_canary.display()
+        )}))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("SIBLING_HIDDEN"), "{out}");
+    assert!(!out.contains("SIBLING_LEAK"), "{out}");
+
+    // (b) A direct worktree start grants no main checkout; even when the
+    // caller explicitly authorizes only the main `.git`, R itself stays
+    // invisible.
+    let mut git_only = sandbox().unwrap();
+    git_only
+        .readable_paths
+        .push(main.join(".git").display().to_string());
+    let direct_caller = Workspace::new(&fixture.worktree)
+        .unwrap()
+        .with_external_roots(&git_only)
+        .unwrap();
+    let direct = direct_caller
+        .reroot(&fixture.worktree)
+        .unwrap()
+        .derive_child_linked_metadata(&direct_caller)
+        .unwrap();
+    assert!(
+        direct.linked_metadata().unwrap().main_checkout.is_none(),
+        "direct start must not release the parent checkout"
+    );
+    let direct_tool = checkout_bash(direct, git_only, false, false);
+    let out = direct_tool
+        .execute(json!({"command": format!(
+            "set +e; cat '{}/tracked' 2>/dev/null && echo DIRECT_PARENT_LEAK || echo DIRECT_PARENT_HIDDEN;              test -r '{}/.git/config' && echo GIT_ONLY_VISIBLE",
+            main.display(),
+            main.display()
+        )}))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("DIRECT_PARENT_HIDDEN"), "{out}");
+    assert!(!out.contains("DIRECT_PARENT_LEAK"), "{out}");
+    assert!(out.contains("GIT_ONLY_VISIBLE"), "{out}");
+
+    // (c) Conflicting read-only and writable aliases fail closed instead of
+    // silently downgrading the explicit grant.
+    let alias = main.parent().unwrap().join("main-alias");
+    let mut ro_alias = sandbox().unwrap();
+    ro_alias
+        .readable_mounts
+        .push((main.display().to_string(), alias.display().to_string()));
+    let error = checkout_bash(fixture.child_workspace(), ro_alias, false, false)
+        .execute(json!({"command": "true"}))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("conflicts with the read-only linked-worktree main checkout"),
+        "{error}"
+    );
+    let mut rw_alias = sandbox().unwrap();
+    rw_alias.writable_mounts.push((
+        main.join("tracked").display().to_string(),
+        alias.display().to_string(),
+    ));
+    let error = checkout_bash(fixture.child_workspace(), rw_alias, false, false)
+        .execute(json!({"command": "true"}))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("linked worktree metadata overlaps a writable sandbox alias")
+            || error.contains("conflicts with the read-only linked-worktree main checkout"),
+        "{error}"
+    );
+    let mut writable_main = sandbox().unwrap();
+    writable_main
+        .writable_paths
+        .push(main.display().to_string());
+    let error = checkout_bash(fixture.child_workspace(), writable_main, false, false)
+        .execute(json!({"command": "true"}))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("conflicts with the read-only linked-worktree main checkout"),
+        "{error}"
+    );
+
+    // (c2) A grant whose destination is inside the masked `.e-agent` cannot
+    // be honored together with the empty mask: explicit error, no silent drop.
+    let mut hidden_grant = sandbox().unwrap();
+    hidden_grant
+        .readable_paths
+        .push(fixture.worktree.join("inside-grant").display().to_string());
+    let error = checkout_bash(fixture.child_workspace(), hidden_grant, false, false)
+        .execute(json!({"command": "true"}))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("cannot be restored by the empty read-only mask"),
+        "{error}"
+    );
+
+    // (d) An explicit READ-ONLY self grant of the checkout is compatible and
+    // still masks `.e-agent`.
+    let mut readable_main = sandbox().unwrap();
+    readable_main
+        .readable_paths
+        .push(main.display().to_string());
+    let ok = checkout_bash(fixture.child_workspace(), readable_main, false, false)
+        .execute(json!({"command": format!(
+            "set -eu; test \"$(cat '{}/tracked')\" = parent-only; cat '{}/.e-agent/minimax-key' 2>/dev/null && echo RO_GRANT_LEAK || echo RO_GRANT_MASKED",
+            main.display(),
+            main.display()
+        )}))
+        .await
+        .unwrap()
+        .content;
+    assert!(ok.contains("RO_GRANT_MASKED"), "{ok}");
+
+    // (e) Live [sandbox] reload that introduces a conflict fails the NEXT
+    // dispatch closed without touching the running plan.
+    let live = SandboxPolicy::fixed(Some(sandbox().unwrap()));
+    let tool = Bash {
+        workspace: fixture.child_workspace(),
+        timeout: Some(Duration::from_secs(20)),
+        sender: None,
+        background: BackgroundTasks::new(Some(Duration::from_secs(30)), SandboxPolicy::fixed(None)),
+        sandbox: live.clone(),
+        read_only: false,
+        protect_git: false,
+        shell: Shell::detect().unwrap(),
+        owner_session: None,
+    };
+    tool.execute(json!({"command": "true"})).await.unwrap();
+    let mut conflicting = sandbox().unwrap();
+    conflicting.writable_paths.push(main.display().to_string());
+    live.replace(Some(conflicting));
+    let error = tool.execute(json!({"command": "true"})).await.unwrap_err();
+    assert!(
+        error.contains("conflicts with the read-only linked-worktree main checkout"),
+        "{error}"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn sandbox_policy_anchor_keeps_existing_worktrees_writable() {

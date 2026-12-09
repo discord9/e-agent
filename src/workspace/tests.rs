@@ -525,6 +525,139 @@ fn linked_worktree_metadata_requires_authorized_literal_admin_path() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn linked_worktree_main_checkout_requires_admin_gitdir_and_caller_root() {
+    // Keep the fixture outside /tmp: the sandbox deliberately binds the host
+    // /tmp, so a checkout there is never releasable.
+    let temp = tempfile::Builder::new()
+        .prefix("linked-main-checkout-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .unwrap();
+    let main = temp.path().join("main");
+    let child = main.join(".e-agent/worktrees/feature");
+    let admin = main.join(".git/worktrees/feature");
+    fs::create_dir_all(&child).unwrap();
+    fs::create_dir_all(&admin).unwrap();
+    fs::write(child.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+
+    // A real linked worktree's admin `gitdir` points back at THIS worktree.
+    fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", child.join(".git").display()),
+    )
+    .unwrap();
+    let caller = Workspace::new(&main).unwrap();
+    let derived = caller
+        .reroot(&child)
+        .unwrap()
+        .derive_child_linked_metadata(&caller)
+        .unwrap();
+    assert_eq!(
+        derived
+            .linked_metadata()
+            .unwrap()
+            .main_checkout
+            .as_ref()
+            .expect("caller-rooted, back-pointer-checked worktree releases the checkout")
+            .path,
+        main
+    );
+
+    // Directly starting in the worktree: the caller holds no main checkout
+    // capability, so the linked metadata cannot be derived at all — fail
+    // closed rather than fabricate an ambient authority.
+    let direct = Workspace::new(&child).unwrap();
+    assert!(
+        direct
+            .reroot(&child)
+            .unwrap()
+            .derive_child_linked_metadata(&direct)
+            .is_err(),
+        "a direct worktree start must not release the main checkout"
+    );
+
+    // Nested delegation: the caller itself runs in a worktree. Even when it
+    // can retain the main `.git` metadata, its root is not the main
+    // checkout, so the grandchild gets no main-checkout view.
+    let nested = main.join(".e-agent/worktrees/nested");
+    let nested_admin = main.join(".git/worktrees/nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(&nested_admin).unwrap();
+    fs::write(
+        nested.join(".git"),
+        format!("gitdir: {}\n", nested_admin.display()),
+    )
+    .unwrap();
+    fs::write(
+        nested_admin.join("gitdir"),
+        format!("{}\n", nested.join(".git").display()),
+    )
+    .unwrap();
+    let git_only = crate::config::Sandbox {
+        readable_paths: vec![main.join(".git").display().to_string()],
+        // The caller's existing write authority over its worktree parent lets
+        // it reroot into a nested worktree; it does not widen the main-checkout
+        // release.
+        writable_paths: vec![main.join(".e-agent/worktrees").display().to_string()],
+        ..Default::default()
+    };
+    let worktree_caller = Workspace::new(&child)
+        .unwrap()
+        .with_external_roots(&git_only)
+        .unwrap();
+    let grandchild = worktree_caller
+        .reroot(&nested)
+        .unwrap()
+        .derive_child_linked_metadata(&worktree_caller)
+        .unwrap();
+    assert!(
+        grandchild
+            .linked_metadata()
+            .unwrap()
+            .main_checkout
+            .is_none(),
+        "nested worktree delegation must not release the main checkout"
+    );
+
+    // A missing back-pointer keeps `.git` protection but releases nothing.
+    fs::remove_file(admin.join("gitdir")).unwrap();
+    let derived = caller
+        .reroot(&child)
+        .unwrap()
+        .derive_child_linked_metadata(&caller)
+        .unwrap();
+    assert!(derived.linked_metadata().unwrap().main_checkout.is_none());
+    // A wrong back-pointer is an explicit fail-closed error.
+    fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", main.join(".git").display()),
+    )
+    .unwrap();
+    assert!(
+        caller
+            .reroot(&child)
+            .unwrap()
+            .derive_child_linked_metadata(&caller)
+            .is_err()
+    );
+    fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", child.join(".git").display()),
+    )
+    .unwrap();
+
+    // Never releasable roots.
+    assert!(main_checkout_allowed(Path::new("/")).is_err());
+    assert!(main_checkout_allowed(Path::new("/home")).is_err());
+    assert!(main_checkout_allowed(Path::new("/tmp/checkout")).is_err());
+    assert!(main_checkout_allowed(Path::new("/usr/checkout")).is_err());
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        assert!(main_checkout_allowed(&home).is_err());
+    }
+    assert!(main_checkout_allowed(&main).is_ok());
+}
+
 #[test]
 fn rejects_parent_absolute_and_current_directory_paths() {
     let temp = tempfile::tempdir().unwrap();
