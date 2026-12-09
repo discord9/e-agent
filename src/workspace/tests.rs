@@ -692,6 +692,100 @@ fn linked_worktree_main_checkout_requires_admin_gitdir_and_caller_root() {
     assert!(main_checkout_allowed(&main).is_ok());
 }
 
+/// A real-looking admin directory that merely LACKS `gitdir` must not turn an
+/// unsafe caller root into "nothing to release": the pointer SHAPE already
+/// says this is a worktree of `caller.root()/.git`, and a root under `/tmp`
+/// stays visible through the sandbox's host-/tmp bind, so the sandbox has to
+/// refuse. The derive itself still succeeds — the `.git` metadata protection
+/// is retained and only the view is withheld.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn linked_worktree_missing_back_pointer_still_records_an_unsafe_caller_root() {
+    let temp = tempfile::Builder::new()
+        .prefix("linked-missing-back-pointer-")
+        .tempdir_in("/tmp")
+        .expect("this test needs a writable /tmp: the sandbox binds it");
+    let main = temp.path().join("main");
+    let child = main.join(".e-agent/worktrees/feature");
+    let admin = main.join(".git/worktrees/feature");
+    fs::create_dir_all(&child).unwrap();
+    fs::create_dir_all(&admin).unwrap();
+    fs::write(child.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+    let caller = Workspace::new(&main).unwrap();
+    let derived = caller
+        .reroot(&child)
+        .unwrap()
+        .derive_child_linked_metadata(&caller)
+        .unwrap();
+    let metadata = derived.linked_metadata().expect("linked worktree metadata");
+    assert!(
+        metadata.main_checkout.is_none(),
+        "nothing is released without a back-pointer"
+    );
+    assert_eq!(metadata.path, main.join(".git"));
+    let (blocked, reason) = metadata
+        .main_checkout_blocked
+        .as_ref()
+        .expect("an unreleasable caller root is recorded without the back-pointer");
+    assert_eq!(blocked, &main);
+    assert!(reason.contains("base mount /tmp"), "{reason}");
+}
+
+/// The missing-back-pointer Blocked result is about the RELEASE CANDIDATE
+/// only: an admin directory authorized through some OTHER root must not record
+/// an unrelated (unsafe) caller root as blocked, or it would disable sandbox
+/// commands for a root that pointer never named.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn linked_worktree_unrelated_admin_without_back_pointer_blocks_nothing() {
+    let temp = tempfile::Builder::new()
+        .prefix("linked-unrelated-admin-")
+        .tempdir_in("/tmp")
+        .expect("this test needs a writable /tmp: the sandbox binds it");
+    // The caller root is unsafe (under /tmp) but it is NOT the root this admin
+    // directory belongs to.
+    let root = temp.path().join("caller");
+    let child = root.join(".e-agent/worktrees/feature");
+    let other_git = temp.path().join("other/.git");
+    let admin = other_git.join("worktrees/feature");
+    fs::create_dir_all(&child).unwrap();
+    fs::create_dir_all(&admin).unwrap();
+    assert!(
+        !admin.join("gitdir").exists(),
+        "the fixture must lack the back-pointer"
+    );
+    fs::write(child.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+    // Read authority over the foreign `.git` is all the caller holds.
+    let policy = crate::config::Sandbox {
+        readable_paths: vec![other_git.display().to_string()],
+        ..Default::default()
+    };
+    let caller = Workspace::new(&root)
+        .unwrap()
+        .with_external_roots(&policy)
+        .unwrap();
+    assert!(
+        main_checkout_allowed(caller.root()).is_err(),
+        "the fixture caller root must itself be unreleasable"
+    );
+    let derived = caller
+        .reroot(&child)
+        .unwrap()
+        .derive_child_linked_metadata(&caller)
+        .unwrap();
+    let metadata = derived.linked_metadata().expect("linked worktree metadata");
+    assert!(
+        metadata.main_checkout.is_none(),
+        "nothing is released without a back-pointer"
+    );
+    assert_eq!(metadata.path, other_git);
+    assert!(
+        metadata.main_checkout_blocked.is_none(),
+        "an unrelated admin directory must not block this caller root: {:?}",
+        metadata.main_checkout_blocked
+    );
+}
+
 #[test]
 fn rejects_parent_absolute_and_current_directory_paths() {
     let temp = tempfile::tempdir().unwrap();

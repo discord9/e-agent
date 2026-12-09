@@ -5293,33 +5293,47 @@ async fn sandbox_linked_worktree_rejections_do_not_expand_visibility() {
         "{error}"
     );
 
-    // (c4) A plain grant ENTIRELY INSIDE the worktree — which the nested
-    // layout puts lexically under `R/.e-agent` — is part of the workspace
-    // subtree, installed after the mask, and must be allowed with the mode it
-    // was granted (never filtered away as a policy-parent destination).
+    // (c4) A grant ENTIRELY INSIDE the worktree — which the nested layout
+    // puts lexically under `R/.e-agent` — is a destination under the empty
+    // mask like any other: the mask REPLACES the projection, so the grant
+    // cannot be restored and must fail closed. Never honored: a writable
+    // workspace could swap a configured grant's source pathname for a symlink
+    // between two commands.
     let vendor = fixture.worktree.join("vendor");
     std::fs::create_dir_all(&vendor).unwrap();
     std::fs::write(vendor.join("dep.txt"), "vendored\n").unwrap();
-    let scratch = fixture.worktree.join("scratch");
-    std::fs::create_dir_all(&scratch).unwrap();
     let mut inside = sandbox().unwrap();
     inside.readable_paths.push(vendor.display().to_string());
-    inside.writable_paths.push(scratch.display().to_string());
-    let out = checkout_bash(fixture.child_workspace(), inside, false, false)
-        .execute(json!({"command": format!(
-            "set -eu; test \"$(cat '{vendor}/dep.txt')\" = vendored; \
-             if printf nope > '{vendor}/denied' 2>/dev/null; then echo VENDOR_WRITE_LEAK; else echo VENDOR_READ_ONLY; fi; \
-             printf ok > '{scratch}/written'; test \"$(cat '{scratch}/written')\" = ok && echo INSIDE_W_OK",
-            vendor = vendor.display(),
-            scratch = scratch.display()
-        )}))
+    let error = checkout_bash(fixture.child_workspace(), inside, false, false)
+        .execute(json!({"command": "true"}))
         .await
-        .unwrap()
-        .content;
-    assert!(out.contains("VENDOR_READ_ONLY"), "{out}");
-    assert!(out.contains("INSIDE_W_OK"), "{out}");
-    assert!(!vendor.join("denied").exists(), "{out}");
-    assert_eq!(std::fs::read(scratch.join("written")).unwrap(), b"ok");
+        .unwrap_err();
+    assert!(
+        error.contains("cannot be restored by the empty read-only mask"),
+        "{error}"
+    );
+    assert!(
+        error.contains(&vendor.display().to_string()),
+        "the conflict must name the destination: {error}"
+    );
+    let scratch = fixture.worktree.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut writable_inside = sandbox().unwrap();
+    writable_inside
+        .writable_paths
+        .push(scratch.display().to_string());
+    let error = checkout_bash(fixture.child_workspace(), writable_inside, false, false)
+        .execute(json!({"command": "true"}))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains(&scratch.display().to_string()),
+        "the conflict must name the destination: {error}"
+    );
+    assert!(
+        !scratch.join("written").exists() && !vendor.join("denied").exists(),
+        "a rejected grant must install nothing"
+    );
 
     // (d) An explicit READ-ONLY self grant of the checkout is compatible and
     // still masks `.e-agent`.
@@ -5361,6 +5375,181 @@ async fn sandbox_linked_worktree_rejections_do_not_expand_visibility() {
         error.contains("conflicts with the read-only linked-worktree main checkout"),
         "{error}"
     );
+}
+
+/// The EXACT workspace self-grant is not a filtered policy destination: the
+/// nested layout puts the workspace itself lexically under `R/.e-agent`, but
+/// the workspace bind already installs the same source, destination and mode,
+/// so the plan must not fail closed. Subpaths stay filtered (see the
+/// rejections test above).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_linked_worktree_exact_self_grant_is_satisfied_by_workspace_bind() {
+    if !linked_checkout_sandbox_ready() {
+        return;
+    }
+    let fixture = linked_checkout_fixture();
+    let worktree = fixture.worktree.clone();
+    // A writable workspace with a writable self grant: identical mode.
+    let mut writable = sandbox().unwrap();
+    writable.workspace_writable = true;
+    writable.writable_paths.push(worktree.display().to_string());
+    let out = checkout_bash(fixture.child_workspace(), writable, false, false)
+        .execute(json!({"command": format!(
+            "set -eu; printf ok > '{w}/self-grant'; test \"$(cat '{w}/self-grant')\" = ok && echo SELF_GRANT_OK",
+            w = worktree.display()
+        )}))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("SELF_GRANT_OK"), "{out}");
+    assert_eq!(std::fs::read(worktree.join("self-grant")).unwrap(), b"ok");
+    // A read-only workspace with a read-only self grant: identical mode.
+    let mut readable = sandbox().unwrap();
+    readable.workspace_writable = false;
+    readable.readable_paths.push(worktree.display().to_string());
+    let out = checkout_bash(fixture.child_workspace(), readable, false, false)
+        .execute(json!({"command": format!(
+            "set +e; test \"$(cat '{w}/tracked')\" = worktree && echo SELF_GRANT_READ; \
+             if printf no > '{w}/denied' 2>/dev/null; then echo SELF_GRANT_LEAK; else echo SELF_GRANT_RO; fi",
+            w = worktree.display()
+        )}))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("SELF_GRANT_READ"), "{out}");
+    assert!(out.contains("SELF_GRANT_RO"), "{out}");
+    assert!(!out.contains("SELF_GRANT_LEAK"), "{out}");
+    assert!(!worktree.join("denied").exists(), "{out}");
+}
+
+/// Plan-only linked-worktree fixture: `main` is the caller's own canonical
+/// checkout (outside `/tmp`, so it is releasable) and `child` is its nested
+/// worktree under the masked `.e-agent` state dir. A hand-written pointer and
+/// admin metadata are enough for plan construction, and the caller's policy
+/// anchor stays `main/.e-agent/config.toml`, so the empty mask is active.
+#[cfg(target_os = "linux")]
+fn plan_checkout_fixture() -> (tempfile::TempDir, Workspace) {
+    let temp = tempfile::Builder::new()
+        .prefix("e-agent-plan-checkout-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .expect("a checkout under the crate root is releasable");
+    let main = temp.path().join("main");
+    let child = main.join(".e-agent/worktrees/feature");
+    let admin = main.join(".git/worktrees/feature");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::create_dir_all(&admin).unwrap();
+    std::fs::write(child.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+    std::fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", child.join(".git").display()),
+    )
+    .unwrap();
+    let caller = Workspace::new(&main).unwrap();
+    let workspace = caller
+        .reroot(&child)
+        .unwrap()
+        .derive_child_linked_metadata(&caller)
+        .unwrap();
+    let metadata = workspace
+        .linked_metadata()
+        .expect("linked worktree metadata");
+    assert!(
+        metadata.main_checkout.is_some(),
+        "the fixture checkout must be releasable"
+    );
+    (temp, workspace)
+}
+
+/// Build a plan without executing anything; `Err` is the fail-closed text.
+#[cfg(target_os = "linux")]
+fn plan_only(workspace: &Workspace, policy: &crate::config::Sandbox) -> Result<(), String> {
+    let chdir = workspace.root().to_string_lossy().into_owned();
+    super::bash::build_bwrap_plan(workspace, policy, false, true, &chdir, None).map(|_| ())
+}
+
+/// With the empty mask active, a grant whose SOURCE lies strictly below the
+/// workspace is a workspace-controlled pathname: the child can swap a
+/// component for a symlink between two dispatches, and `--ro-bind-try` /
+/// `--bind-try` would then re-resolve it on the HOST. A destination OUTSIDE
+/// the mask is invisible to every destination filter, so the SOURCE has to be
+/// rejected instead.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_linked_worktree_readable_mount_source_inside_workspace_is_rejected() {
+    let (_temp, workspace) = plan_checkout_fixture();
+    let deps = workspace.root().join("deps");
+    std::fs::create_dir_all(&deps).unwrap();
+    let policy = crate::config::Sandbox {
+        enabled: true,
+        network: true,
+        workspace_writable: true,
+        readable_mounts: vec![(deps.display().to_string(), "/opt/x".into())],
+        ..Default::default()
+    };
+    let error = plan_only(&workspace, &policy).expect_err("the plan must fail closed");
+    assert!(
+        error.contains("fail closed: sandbox grant source"),
+        "{error}"
+    );
+    assert!(error.contains(&deps.display().to_string()), "{error}");
+    assert!(error.contains("swap it for a symlink"), "{error}");
+    assert!(
+        error.contains("import an arbitrary host directory"),
+        "{error}"
+    );
+}
+
+/// The resolved shape of the same hole: the resolver compacted the child
+/// source out of `writable_paths`, but its `W/deps -> /opt/x` mount entry
+/// remains. The destination is outside the mask, so only the SOURCE still
+/// identifies the grant as workspace-controlled: reject it.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_linked_worktree_writable_mount_source_inside_workspace_is_rejected() {
+    let (_temp, workspace) = plan_checkout_fixture();
+    let deps = workspace.root().join("deps");
+    std::fs::create_dir_all(&deps).unwrap();
+    let policy = crate::config::Sandbox {
+        enabled: true,
+        network: true,
+        workspace_writable: true,
+        writable_mounts: vec![(deps.display().to_string(), "/opt/x".into())],
+        ..Default::default()
+    };
+    assert!(policy.writable_paths.is_empty());
+    let error = plan_only(&workspace, &policy).expect_err("the plan must fail closed");
+    assert!(
+        error.contains("fail closed: sandbox grant source"),
+        "{error}"
+    );
+    assert!(error.contains(&deps.display().to_string()), "{error}");
+    assert!(error.contains("swap it for a symlink"), "{error}");
+}
+
+/// The exact workspace self-grant stays honored: it is the workspace bind
+/// itself (source == dest == W), not a source below it, so it still plans.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_linked_worktree_exact_self_grant_still_plans() {
+    let (_temp, workspace) = plan_checkout_fixture();
+    let root = workspace.root().to_string_lossy().into_owned();
+    let policy = crate::config::Sandbox {
+        enabled: true,
+        network: true,
+        workspace_writable: true,
+        writable_paths: vec![root.clone()],
+        ..Default::default()
+    };
+    plan_only(&workspace, &policy).expect("the exact self-grant still plans");
+    let readable = crate::config::Sandbox {
+        enabled: true,
+        network: true,
+        workspace_writable: false,
+        readable_paths: vec![root],
+        ..Default::default()
+    };
+    plan_only(&workspace, &readable).expect("the read-only self-grant still plans");
 }
 
 /// A main checkout under `/tmp` is positively identified (the admin

@@ -596,9 +596,9 @@ pub(super) struct BwrapPlan {
 ///   policy projection when P is the startup policy parent. A configured
 ///   grant whose effective source/destination would expose, shadow, or be
 ///   hidden by the checkout fails closed instead of silently dropping it.
-///   A grant strictly inside the workspace is installed after the mask and
-///   keeps its granted mode; a writable one at the workspace's own `.git`
-///   is rejected, because the final Git overlay would silently narrow it.
+///   A writable grant at the workspace's own `.git` is rejected, because the
+///   final Git overlay would silently narrow it; any other destination at or
+///   under the empty mask is filtered and fails the plan closed.
 /// - A positively identified main checkout that is not releasable, and a
 ///   workspace at or above the `.e-agent` mask, fail the plan closed: the
 ///   first would otherwise stay exposed through the base mount that made it
@@ -771,53 +771,58 @@ pub(super) fn build_bwrap_plan(
         }
     }
     let mut mounts = Vec::new();
-    let under_workspace = |dest: &str| {
-        let dest = Path::new(dest);
-        dest != root && dest.starts_with(root)
-    };
-    let policy_is_mask = mask_path
-        .as_deref()
-        .is_some_and(|mask| policy_parent.as_deref() == Some(mask));
     // Any configured destination at or under the policy parent is excluded
     // from the generic pathname mount loop: that subtree is owned by the
     // fd-pinned projection below, so no pathname bind can project over the
     // policy file. Every filtered destination MUST be restored by the
-    // projection; if the projection cannot run, the plan fails closed instead
-    // of silently hiding the filtered destinations. The one exception is the
-    // empty `.e-agent` mask, which REPLACES the projection: a destination
-    // strictly inside the workspace is then installed by step 4, after the
-    // mask and on top of the workspace bind, and keeps the mode it was
-    // granted — the nested worktree layout puts the workspace itself lexically
-    // below `R/.e-agent`.
-    let policy_owns = |dest: &str| {
-        dest_is_policy_subtree(dest, policy_parent.as_deref())
-            && !(policy_is_mask && under_workspace(dest))
+    // projection; if the projection cannot run, the plan fails closed
+    // instead of silently hiding the filtered destinations. A destination
+    // inside the workspace is filtered like any other — the workspace keeps
+    // its own mode and granting a nested subtree is not part of the released
+    // view. The one exception is the exact workspace self-grant: the
+    // workspace bind below installs the same source, destination and mode.
+    // Scoped to the mask: only there does the workspace bind replace the
+    // projection for this destination, so without the mask the pre-existing
+    // uncovered-parent behavior is unchanged.
+    let workspace_self_grant = |source: &str, dest: &str, writable: bool| {
+        mask_path.is_some()
+            && Path::new(source) == root
+            && Path::new(dest) == root
+            && writable == sandbox.workspace_writable
     };
-    let mut filtered_policy_dests = false;
+    let mut filtered_policy_dests: Vec<&str> = Vec::new();
     for (source, dest) in &sandbox.readable_mounts {
-        if policy_owns(dest) {
-            filtered_policy_dests = true;
+        if dest_is_policy_subtree(dest, policy_parent.as_deref()) {
+            if !workspace_self_grant(source, dest, false) {
+                filtered_policy_dests.push(dest);
+            }
         } else if allow_mount(dest) {
             mounts.push((source.as_str(), dest.as_str(), "--ro-bind-try", false));
         }
     }
     for (source, dest) in &sandbox.writable_mounts {
-        if policy_owns(dest) {
-            filtered_policy_dests = true;
+        if dest_is_policy_subtree(dest, policy_parent.as_deref()) {
+            if !workspace_self_grant(source, dest, true) {
+                filtered_policy_dests.push(dest);
+            }
         } else if allow_mount(dest) {
             mounts.push((source.as_str(), dest.as_str(), "--bind-try", false));
         }
     }
     for path in &sandbox.readable_paths {
-        if policy_owns(path) {
-            filtered_policy_dests = true;
+        if dest_is_policy_subtree(path, policy_parent.as_deref()) {
+            if !workspace_self_grant(path, path, false) {
+                filtered_policy_dests.push(path);
+            }
         } else if allow_mount(path) {
             mounts.push((path.as_str(), path.as_str(), "--ro-bind-try", false));
         }
     }
     for path in &sandbox.writable_paths {
-        if policy_owns(path) {
-            filtered_policy_dests = true;
+        if dest_is_policy_subtree(path, policy_parent.as_deref()) {
+            if !workspace_self_grant(path, path, true) {
+                filtered_policy_dests.push(path);
+            }
         } else if allow_mount(path) {
             mounts.push((path.as_str(), path.as_str(), "--bind-try", false));
         }
@@ -889,6 +894,10 @@ pub(super) fn build_bwrap_plan(
         }
     }
     let ancestor_guards = ancestor_guards(root, &configured)?;
+    let under_workspace = |dest: &str| {
+        let dest = Path::new(dest);
+        dest != root && dest.starts_with(root)
+    };
     let mut fds: Vec<rustix::fd::OwnedFd> = Vec::new();
     // 1+2: guard tmpfs first (bwrap needs it mounted before it can create
     // mount points below it), then every configured mount except the
@@ -994,14 +1003,50 @@ pub(super) fn build_bwrap_plan(
                 .iter()
                 .any(|(_, guard)| parent.starts_with(guard))
     });
-    if policy_is_mask && filtered_policy_dests {
+    let policy_is_mask = mask_path
+        .as_deref()
+        .is_some_and(|mask| policy_parent.as_deref() == Some(mask));
+    if policy_is_mask && !filtered_policy_dests.is_empty() {
         return Err(format!(
-            "fail closed: sandbox destinations under the hidden linked-worktree .e-agent {} cannot be restored by the empty read-only mask; remove or narrow them",
+            "fail closed: sandbox destinations {} under the hidden linked-worktree .e-agent {} cannot be restored by the empty read-only mask; remove or narrow them",
+            filtered_policy_dests.join(", "),
             mask_path
                 .as_deref()
                 .expect("policy_is_mask implies a mask path")
                 .display()
         ));
+    }
+    // With the empty mask active, a configured grant whose SOURCE lies
+    // strictly below the workspace is a workspace-controlled pathname: the
+    // sandboxed child can replace a component of it with a symlink between
+    // two dispatches, and `--bind-try`/`--ro-bind-try` would re-resolve that
+    // path on the HOST, importing an arbitrary host directory (a writable
+    // grant imports it writable). This survives the resolver compacting the
+    // child source out of `writable_paths` while keeping a mount entry to a
+    // destination outside the mask, which is why neither the exact-self-grant
+    // exception nor the destination filters can catch it: reject it by SOURCE,
+    // regardless of destination and mode. The exact workspace self-grant is
+    // the workspace bind itself (`source == dest == root`), never a source
+    // below it. Checked per dispatch, so a live reload cannot slip past it.
+    if mask_path.is_some() {
+        let grants = sandbox
+            .readable_paths
+            .iter()
+            .map(|path| (path, path))
+            .chain(sandbox.writable_paths.iter().map(|path| (path, path)))
+            .chain(sandbox.readable_mounts.iter().map(|(s, d)| (s, d)))
+            .chain(sandbox.writable_mounts.iter().map(|(s, d)| (s, d)));
+        for (source, dest) in grants {
+            let source_path = Path::new(source);
+            if source_path != root && source_path.starts_with(root) {
+                return Err(format!(
+                    "fail closed: sandbox grant source {} -> {} lies inside the workspace {}, which could swap it for a symlink and import an arbitrary host directory; remove or narrow it",
+                    source_path.display(),
+                    dest,
+                    root.display()
+                ));
+            }
+        }
     }
     // Another startup anchor may not straddle the main checkout: a
     // projection inside it would either re-create the `.e-agent` contents
@@ -1046,10 +1091,10 @@ pub(super) fn build_bwrap_plan(
             sandbox,
             &mut args,
             &mut fds,
-            filtered_policy_dests,
+            !filtered_policy_dests.is_empty(),
             tmp_covers,
         )?;
-    } else if filtered_policy_dests {
+    } else if !filtered_policy_dests.is_empty() {
         return Err(format!(
             "fail closed: sandbox policy destinations under {} are excluded from the generic mount loop, but no bind in this plan covers the policy parent (policy anchor {}), so the projection cannot restore them",
             policy_parent

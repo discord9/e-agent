@@ -437,9 +437,10 @@ enum MainCheckoutRelease {
 
 /// Retain the main checkout a linked worktree belongs to, or fail closed.
 ///
-/// The admin `gitdir` back-pointer must name THIS worktree's `.git` — the
-/// pointer shape and the `.git` / `worktrees` / `<name>` naming alone are
-/// never trusted. The released directory must be exactly the caller's own
+/// The `.git` / `worktrees` / `<name>` pointer shape already says this is a
+/// worktree of the caller's own repository; the admin `gitdir` back-pointer
+/// must still name THIS worktree's `.git`, and without it nothing is
+/// released. The released directory must be exactly the caller's own
 /// workspace root; anything else leaves `main_checkout` empty (the `.git`
 /// metadata protection still applies), and a checkout that would stay
 /// visible through a base mount is recorded as blocked so the sandbox fails
@@ -452,22 +453,39 @@ fn authorized_main_checkout(
     main_git: &Path,
     admin: &Dir,
 ) -> Result<MainCheckoutRelease, String> {
-    let Some(backpointer) = read_admin_gitdir(admin)? else {
+    let backpointer = read_admin_gitdir(admin)?;
+    // An unsafe checkout (/, /home, HOME, at/under a base mount or /tmp) is
+    // not releasable: keep the metadata protection, grant no view, and
+    // record why so the sandbox refuses instead of leaving the caller's own
+    // tree exposed through that base mount. This is decided from the pointer
+    // SHAPE, not from the back-pointer: a real-looking admin directory that
+    // merely lacks `gitdir` must not degrade into "nothing to release" — for
+    // the release candidate (`main_git == caller.root()/.git`) only.
+    let unreleasable = main_checkout_allowed(caller.root()).err();
+    // The release candidate is exactly the caller's own checkout. An admin
+    // directory authorized through some OTHER root must never speak for an
+    // unrelated caller root, so every decision below is gated on this.
+    let release_candidate = main_git == caller.root.join(".git");
+    let Some(backpointer) = backpointer else {
         // Not a real linked worktree. Keep the retained metadata for `.git`
-        // protection but release nothing.
-        return Ok(MainCheckoutRelease::Nothing);
+        // protection but release nothing. Only the release candidate itself
+        // can be recorded as blocked: an unsafe caller root reached through a
+        // foreign admin directory has nothing to release, so it must not
+        // disable sandbox commands for a root this pointer never named.
+        return Ok(match unreleasable {
+            Some(reason) if release_candidate => {
+                MainCheckoutRelease::Blocked(caller.root().to_path_buf(), reason)
+            }
+            _ => MainCheckoutRelease::Nothing,
+        });
     };
     if backpointer != child.root.join(".git") {
         return Err("linked worktree admin gitdir does not point back at this workspace".into());
     }
-    if main_git != caller.root.join(".git") {
+    if !release_candidate {
         return Ok(MainCheckoutRelease::Nothing);
     }
-    // An unsafe checkout (/, /home, HOME, at/under a base mount or /tmp) is
-    // not releasable: keep the metadata protection, grant no view, and
-    // record why so the sandbox refuses instead of leaving the caller's own
-    // tree exposed through that base mount.
-    if let Err(reason) = main_checkout_allowed(caller.root()) {
+    if let Some(reason) = unreleasable {
         return Ok(MainCheckoutRelease::Blocked(
             caller.root().to_path_buf(),
             reason,
