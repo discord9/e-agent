@@ -596,6 +596,13 @@ pub(super) struct BwrapPlan {
 ///   policy projection when P is the startup policy parent. A configured
 ///   grant whose effective source/destination would expose, shadow, or be
 ///   hidden by the checkout fails closed instead of silently dropping it.
+///   A grant strictly inside the workspace is installed after the mask and
+///   keeps its granted mode; a writable one at the workspace's own `.git`
+///   is rejected, because the final Git overlay would silently narrow it.
+/// - A positively identified main checkout that is not releasable, and a
+///   workspace at or above the `.e-agent` mask, fail the plan closed: the
+///   first would otherwise stay exposed through the base mount that made it
+///   unreleasable, the second would land on top of the mask.
 /// - Construction failures fail closed: an Err is returned and nothing
 ///   spawns.
 #[cfg(unix)]
@@ -680,10 +687,37 @@ pub(super) fn build_bwrap_plan(
     for (source, dest) in &sandbox.writable_mounts {
         writable_policy_view_guard(anchor, source, dest)?;
     }
+    // A main checkout that was positively identified but is not releasable
+    // stays visible through the base mount that made it unreleasable, so
+    // releasing nothing would silently keep the caller's own tree — its
+    // `.e-agent` state included — mounted writable. Fail the plan closed.
+    if let Some((path, reason)) = workspace
+        .linked_metadata()
+        .and_then(|metadata| metadata.main_checkout_blocked.as_ref())
+    {
+        return Err(format!(
+            "fail closed: linked-worktree main checkout {} is not releasable ({reason}); move the repository or run without the sandbox",
+            path.display()
+        ));
+    }
     let main_checkout = workspace
         .linked_metadata()
         .and_then(|metadata| metadata.main_checkout.as_ref());
     let mask_path = main_checkout.map(|main| main.path.join(".e-agent"));
+    // A workspace at or above the mask would land its own bind on top of the
+    // empty `.e-agent` tmpfs: the masked state becomes visible read-only and
+    // the workspace loses the mode it was granted. Only a workspace strictly
+    // below the mask (the normal `R/.e-agent/worktrees/<name>` layout) can be
+    // honored. Checked per dispatch, so a live reload cannot slip past it.
+    if let Some(mask) = mask_path.as_deref()
+        && (root == mask || mask.starts_with(root))
+    {
+        return Err(format!(
+            "fail closed: linked-worktree workspace {} covers the main checkout .e-agent mask {}; the workspace mount would re-expose the masked state",
+            root.display(),
+            mask.display()
+        ));
+    }
     // The retained `.git` metadata may not be exposed at another destination
     // by a writable alias. This check stays ahead of the new main-checkout
     // conflict rules so its specific diagnosis keeps precedence.
@@ -737,36 +771,52 @@ pub(super) fn build_bwrap_plan(
         }
     }
     let mut mounts = Vec::new();
+    let under_workspace = |dest: &str| {
+        let dest = Path::new(dest);
+        dest != root && dest.starts_with(root)
+    };
+    let policy_is_mask = mask_path
+        .as_deref()
+        .is_some_and(|mask| policy_parent.as_deref() == Some(mask));
     // Any configured destination at or under the policy parent is excluded
     // from the generic pathname mount loop: that subtree is owned by the
     // fd-pinned projection below, so no pathname bind can project over the
     // policy file. Every filtered destination MUST be restored by the
-    // projection; if the projection cannot run, the plan fails closed
-    // instead of silently hiding the filtered destinations.
+    // projection; if the projection cannot run, the plan fails closed instead
+    // of silently hiding the filtered destinations. The one exception is the
+    // empty `.e-agent` mask, which REPLACES the projection: a destination
+    // strictly inside the workspace is then installed by step 4, after the
+    // mask and on top of the workspace bind, and keeps the mode it was
+    // granted — the nested worktree layout puts the workspace itself lexically
+    // below `R/.e-agent`.
+    let policy_owns = |dest: &str| {
+        dest_is_policy_subtree(dest, policy_parent.as_deref())
+            && !(policy_is_mask && under_workspace(dest))
+    };
     let mut filtered_policy_dests = false;
     for (source, dest) in &sandbox.readable_mounts {
-        if dest_is_policy_subtree(dest, policy_parent.as_deref()) {
+        if policy_owns(dest) {
             filtered_policy_dests = true;
         } else if allow_mount(dest) {
             mounts.push((source.as_str(), dest.as_str(), "--ro-bind-try", false));
         }
     }
     for (source, dest) in &sandbox.writable_mounts {
-        if dest_is_policy_subtree(dest, policy_parent.as_deref()) {
+        if policy_owns(dest) {
             filtered_policy_dests = true;
         } else if allow_mount(dest) {
             mounts.push((source.as_str(), dest.as_str(), "--bind-try", false));
         }
     }
     for path in &sandbox.readable_paths {
-        if dest_is_policy_subtree(path, policy_parent.as_deref()) {
+        if policy_owns(path) {
             filtered_policy_dests = true;
         } else if allow_mount(path) {
             mounts.push((path.as_str(), path.as_str(), "--ro-bind-try", false));
         }
     }
     for path in &sandbox.writable_paths {
-        if dest_is_policy_subtree(path, policy_parent.as_deref()) {
+        if policy_owns(path) {
             filtered_policy_dests = true;
         } else if allow_mount(path) {
             mounts.push((path.as_str(), path.as_str(), "--bind-try", false));
@@ -839,10 +889,6 @@ pub(super) fn build_bwrap_plan(
         }
     }
     let ancestor_guards = ancestor_guards(root, &configured)?;
-    let under_workspace = |dest: &str| {
-        let dest = Path::new(dest);
-        dest != root && dest.starts_with(root)
-    };
     let mut fds: Vec<rustix::fd::OwnedFd> = Vec::new();
     // 1+2: guard tmpfs first (bwrap needs it mounted before it can create
     // mount points below it), then every configured mount except the
@@ -948,9 +994,6 @@ pub(super) fn build_bwrap_plan(
                 .iter()
                 .any(|(_, guard)| parent.starts_with(guard))
     });
-    let policy_is_mask = mask_path
-        .as_deref()
-        .is_some_and(|mask| policy_parent.as_deref() == Some(mask));
     if policy_is_mask && filtered_policy_dests {
         return Err(format!(
             "fail closed: sandbox destinations under the hidden linked-worktree .e-agent {} cannot be restored by the empty read-only mask; remove or narrow them",
@@ -1172,8 +1215,20 @@ fn linked_main_checkout_conflict(
         ));
     }
     // Grants inside the child workspace are installed after the workspace
-    // bind and stay under its effective mode.
+    // bind and stay under its effective mode — except at the final read-only
+    // Git overlays (the worktree's own `.git` pointer and, when it lies inside
+    // the workspace, the retained main `.git` metadata), which are installed
+    // last and would silently make such a grant read-only.
     if in_workspace(dest) {
+        for git in [workspace.join(".git"), main.join(".git")] {
+            if writable && under(dest, &git) {
+                return Some(format!(
+                    "writable destination {} lies under the read-only Git overlay {}",
+                    dest.display(),
+                    git.display()
+                ));
+            }
+        }
         return None;
     }
     if under(dest, &mask) {

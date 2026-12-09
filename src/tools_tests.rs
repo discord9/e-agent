@@ -4649,7 +4649,12 @@ async fn sandbox_linked_worktree_retains_read_only_git_metadata() {
         eprintln!("bwrap unavailable; skipping sandbox test");
         return;
     }
-    let temp = tempfile::tempdir().unwrap();
+    // Keep the fixture outside /tmp: the sandbox binds the host /tmp, so a
+    // main checkout there is never releasable and the plan fails closed.
+    let temp = tempfile::Builder::new()
+        .prefix("e-agent-git-metadata-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .unwrap();
     let main = temp.path().join("main");
     std::fs::create_dir(&main).unwrap();
     let git = |args: &[&str]| {
@@ -4768,8 +4773,10 @@ fn linked_checkout_fixture() -> LinkedCheckout {
     std::fs::write(main.join("tracked"), "base\n").unwrap();
     git_ok(&main, &["add", "tracked"]);
     git_ok(&main, &["commit", "-qm", "base"]);
-    // A sibling worktree of the SAME repository, outside the main checkout:
-    // its untracked canary must never be reachable from the child shell.
+    // A sibling worktree of the SAME repository, stored OUTSIDE the main
+    // checkout (`temp/sibling`, not `temp/main`): its untracked canary is
+    // unreachable only because of that placement — a worktree stored inside
+    // `main` is visible read-only as part of main's own checkout view.
     let sibling = temp.path().join("sibling");
     git_ok(
         &main,
@@ -5253,20 +5260,66 @@ async fn sandbox_linked_worktree_rejections_do_not_expand_visibility() {
         "{error}"
     );
 
-    // (c2) A grant whose destination is inside the masked `.e-agent` cannot
-    // be honored together with the empty mask: explicit error, no silent drop.
+    // (c2) A writable grant at the workspace's own `.git` would be silently
+    // downgraded to read-only by the final pointer/metadata overlay: explicit
+    // error, never a quiet narrowing.
+    let mut git_grant = sandbox().unwrap();
+    git_grant
+        .writable_paths
+        .push(fixture.worktree.join(".git").display().to_string());
+    let error = checkout_bash(fixture.child_workspace(), git_grant, false, false)
+        .execute(json!({"command": "true"}))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("conflicts with the read-only linked-worktree main checkout"),
+        "{error}"
+    );
+    assert!(error.contains("read-only Git overlay"), "{error}");
+
+    // (c3) A grant whose destination is inside the masked `.e-agent` but
+    // OUTSIDE the workspace cannot be honored together with the empty mask:
+    // explicit error, no silent drop.
     let mut hidden_grant = sandbox().unwrap();
     hidden_grant
         .readable_paths
-        .push(fixture.worktree.join("inside-grant").display().to_string());
+        .push(main.join(".e-agent/notes").display().to_string());
     let error = checkout_bash(fixture.child_workspace(), hidden_grant, false, false)
         .execute(json!({"command": "true"}))
         .await
         .unwrap_err();
     assert!(
-        error.contains("cannot be restored by the empty read-only mask"),
+        error.contains("lies inside the empty .e-agent mask"),
         "{error}"
     );
+
+    // (c4) A plain grant ENTIRELY INSIDE the worktree — which the nested
+    // layout puts lexically under `R/.e-agent` — is part of the workspace
+    // subtree, installed after the mask, and must be allowed with the mode it
+    // was granted (never filtered away as a policy-parent destination).
+    let vendor = fixture.worktree.join("vendor");
+    std::fs::create_dir_all(&vendor).unwrap();
+    std::fs::write(vendor.join("dep.txt"), "vendored\n").unwrap();
+    let scratch = fixture.worktree.join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let mut inside = sandbox().unwrap();
+    inside.readable_paths.push(vendor.display().to_string());
+    inside.writable_paths.push(scratch.display().to_string());
+    let out = checkout_bash(fixture.child_workspace(), inside, false, false)
+        .execute(json!({"command": format!(
+            "set -eu; test \"$(cat '{vendor}/dep.txt')\" = vendored; \
+             if printf nope > '{vendor}/denied' 2>/dev/null; then echo VENDOR_WRITE_LEAK; else echo VENDOR_READ_ONLY; fi; \
+             printf ok > '{scratch}/written'; test \"$(cat '{scratch}/written')\" = ok && echo INSIDE_W_OK",
+            vendor = vendor.display(),
+            scratch = scratch.display()
+        )}))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("VENDOR_READ_ONLY"), "{out}");
+    assert!(out.contains("INSIDE_W_OK"), "{out}");
+    assert!(!vendor.join("denied").exists(), "{out}");
+    assert_eq!(std::fs::read(scratch.join("written")).unwrap(), b"ok");
 
     // (d) An explicit READ-ONLY self grant of the checkout is compatible and
     // still masks `.e-agent`.
@@ -5308,6 +5361,132 @@ async fn sandbox_linked_worktree_rejections_do_not_expand_visibility() {
         error.contains("conflicts with the read-only linked-worktree main checkout"),
         "{error}"
     );
+}
+
+/// A main checkout under `/tmp` is positively identified (the admin
+/// `gitdir` back-pointer names this worktree and `R/.git` is the caller's own
+/// root) but never releasable, because the sandbox binds the host `/tmp`
+/// writable. It must fail the plan closed instead of silently leaving `R`
+/// — `.e-agent` included — exposed. Hand-written pointer/metadata is enough:
+/// a fixture inside the repository could never be unreleasable.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_linked_worktree_blocked_main_checkout_fails_closed() {
+    let temp = tempfile::Builder::new()
+        .prefix("e-agent-blocked-checkout-")
+        .tempdir_in("/tmp")
+        .expect("this test needs a writable /tmp: the sandbox binds it");
+    let main = temp.path().join("main");
+    let child = main.join(".e-agent/worktrees/feature");
+    let admin = main.join(".git/worktrees/feature");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::create_dir_all(&admin).unwrap();
+    std::fs::write(child.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+    std::fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", child.join(".git").display()),
+    )
+    .unwrap();
+    let caller = Workspace::new(&main).unwrap();
+    let workspace = caller
+        .reroot(&child)
+        .unwrap()
+        .derive_child_linked_metadata(&caller)
+        .unwrap();
+
+    // The derive itself still succeeds: the `.git` metadata protection is
+    // retained and file tools keep working, but no view is released.
+    let metadata = workspace
+        .linked_metadata()
+        .expect("linked worktree metadata");
+    assert!(
+        metadata.main_checkout.is_none(),
+        "an unreleasable checkout must not be released"
+    );
+    assert_eq!(metadata.path, main.join(".git"));
+    let (blocked, reason) = metadata
+        .main_checkout_blocked
+        .as_ref()
+        .expect("the identified but unreleasable checkout is recorded");
+    assert_eq!(blocked, &main);
+    assert!(reason.contains("base mount /tmp"), "{reason}");
+
+    // The sandbox, however, must refuse to plan at all.
+    let policy = crate::config::Sandbox {
+        enabled: true,
+        network: true,
+        workspace_writable: true,
+        ..Default::default()
+    };
+    let root_str = workspace.root().to_string_lossy().into_owned();
+    let error = super::bash::build_bwrap_plan(&workspace, &policy, false, true, &root_str, None)
+        .err()
+        .expect("the plan must fail closed");
+    assert!(
+        error.contains("fail closed: linked-worktree main checkout"),
+        "{error}"
+    );
+    assert!(error.contains(&main.display().to_string()), "{error}");
+    assert!(
+        error.contains("is not releasable (it overlaps the base mount /tmp)"),
+        "{error}"
+    );
+    assert!(
+        error.contains("move the repository or run without the sandbox"),
+        "{error}"
+    );
+}
+
+/// A workspace whose root is the main checkout's `.e-agent` state directory
+/// (or an ancestor of it) would land its own bind on top of the empty mask,
+/// re-exposing the masked state and losing the workspace's own mode. Reject
+/// it at plan time; the normal nested layout stays below the mask.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_linked_worktree_workspace_covering_the_mask_is_rejected() {
+    let fixture = linked_checkout_fixture();
+    let main = fixture.main.clone();
+    // A worktree rooted exactly at the masked state directory: a real
+    // pointer/admin pair is enough for the release to be identified.
+    let masked = main.join(".e-agent");
+    let admin = main.join(".git/worktrees/masked");
+    std::fs::create_dir_all(&admin).unwrap();
+    std::fs::write(
+        masked.join(".git"),
+        format!("gitdir: {}\n", admin.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        admin.join("gitdir"),
+        format!("{}\n", masked.join(".git").display()),
+    )
+    .unwrap();
+    let workspace = fixture.workspace_at(&masked);
+    assert!(
+        workspace.linked_metadata().unwrap().main_checkout.is_some(),
+        "the main checkout is identified"
+    );
+    let policy = crate::config::Sandbox {
+        enabled: true,
+        network: true,
+        workspace_writable: true,
+        ..Default::default()
+    };
+    let root_str = workspace.root().to_string_lossy().into_owned();
+    let error = super::bash::build_bwrap_plan(&workspace, &policy, false, true, &root_str, None)
+        .err()
+        .expect("the plan must fail closed");
+    assert!(
+        error.contains("covers the main checkout .e-agent mask"),
+        "{error}"
+    );
+    assert!(error.contains("re-expose the masked state"), "{error}");
+
+    // The normal nested layout stays strictly below the mask and plans.
+    let nested = fixture.child_workspace();
+    let root_str = nested.root().to_string_lossy().into_owned();
+    super::bash::build_bwrap_plan(&nested, &policy, false, true, &root_str, None)
+        .expect("a workspace below the mask is the supported layout");
 }
 
 #[cfg(unix)]

@@ -525,6 +525,24 @@ fn linked_worktree_metadata_requires_authorized_literal_admin_path() {
     }
 }
 
+/// Run `git <args>` in `dir`, failing the test loudly: the fixtures below
+/// prove the accept path against a REAL repository shape, not hand-made
+/// directories.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn git_ok(dir: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git must be installed for this linked-worktree test");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn linked_worktree_main_checkout_requires_admin_gitdir_and_caller_root() {
@@ -537,16 +555,27 @@ fn linked_worktree_main_checkout_requires_admin_gitdir_and_caller_root() {
     let main = temp.path().join("main");
     let child = main.join(".e-agent/worktrees/feature");
     let admin = main.join(".git/worktrees/feature");
-    fs::create_dir_all(&child).unwrap();
-    fs::create_dir_all(&admin).unwrap();
-    fs::write(child.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
-
-    // A real linked worktree's admin `gitdir` points back at THIS worktree.
-    fs::write(
-        admin.join("gitdir"),
-        format!("{}\n", child.join(".git").display()),
-    )
-    .unwrap();
+    fs::create_dir_all(&main).unwrap();
+    git_ok(&main, &["init", "-q"]);
+    git_ok(&main, &["config", "user.email", "test@example.invalid"]);
+    git_ok(&main, &["config", "user.name", "test"]);
+    fs::write(main.join("tracked"), "base\n").unwrap();
+    git_ok(&main, &["add", "tracked"]);
+    git_ok(&main, &["commit", "-qm", "base"]);
+    // The REAL linked worktree Git creates: `.git` is the `gitdir:` pointer
+    // and `<main>/.git/worktrees/feature/gitdir` back-points at it.
+    fs::create_dir_all(main.join(".e-agent/worktrees")).unwrap();
+    git_ok(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            child.to_str().unwrap(),
+            "-b",
+            "feature",
+        ],
+    );
     let caller = Workspace::new(&main).unwrap();
     let derived = caller
         .reroot(&child)
@@ -562,6 +591,11 @@ fn linked_worktree_main_checkout_requires_admin_gitdir_and_caller_root() {
             .expect("caller-rooted, back-pointer-checked worktree releases the checkout")
             .path,
         main
+    );
+    assert_eq!(
+        derived.linked_metadata().unwrap().admin_path,
+        admin,
+        "the retained admin directory is the real Git one"
     );
 
     // Directly starting in the worktree: the caller holds no main checkout

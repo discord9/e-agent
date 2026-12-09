@@ -62,6 +62,13 @@ pub(crate) struct LinkedWorktreeMetadata {
     /// worktree's `.git`; the directory fd is the caller's retained
     /// capability, never re-opened from `.git` or a pathname.
     pub(crate) main_checkout: Option<MainCheckout>,
+    /// A positively identified main checkout (the admin back-pointer names
+    /// this worktree's `.git` and `R/.git` is the caller's own root) that is
+    /// NOT releasable: `(checkout path, cause)`. The `.git` metadata
+    /// protection is still retained, but no view is released — and the bash
+    /// sandbox fails closed on this instead of silently leaving the caller's
+    /// own tree (its `.e-agent` included) exposed through a base mount.
+    pub(crate) main_checkout_blocked: Option<(PathBuf, String)>,
 }
 
 /// The read-only main-checkout view released to a linked worktree's bash
@@ -380,6 +387,11 @@ impl Workspace {
                 })?,
             );
             let main_checkout = authorized_main_checkout(caller, &self, main_git, &admin)?;
+            let (main_checkout, main_checkout_blocked) = match main_checkout {
+                MainCheckoutRelease::Nothing => (None, None),
+                MainCheckoutRelease::View(main) => (Some(main), None),
+                MainCheckoutRelease::Blocked(path, reason) => (None, Some((path, reason))),
+            };
             self.reject_writable_metadata_overlap(main_git)?;
             let pointer = Arc::new(Mutex::new(pointer));
             let metadata = Arc::new(main);
@@ -404,10 +416,23 @@ impl Workspace {
                 admin_path: main_git.join("worktrees").join(name),
                 pointer,
                 main_checkout,
+                main_checkout_blocked,
             });
             Ok(self)
         }
     }
+}
+
+/// Outcome of the main-checkout authorization: a view to release, nothing to
+/// release, or a positively identified checkout the sandbox must refuse.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+enum MainCheckoutRelease {
+    /// Not a real linked worktree, or not the caller's own checkout.
+    Nothing,
+    /// The caller's own checkout, descriptor-retained.
+    View(MainCheckout),
+    /// The caller's own checkout, identified but not releasable: why.
+    Blocked(PathBuf, String),
 }
 
 /// Retain the main checkout a linked worktree belongs to, or fail closed.
@@ -416,30 +441,37 @@ impl Workspace {
 /// pointer shape and the `.git` / `worktrees` / `<name>` naming alone are
 /// never trusted. The released directory must be exactly the caller's own
 /// workspace root; anything else leaves `main_checkout` empty (the `.git`
-/// metadata protection still applies). The directory fd is the caller's
-/// retained capability, not a new pathname open.
+/// metadata protection still applies), and a checkout that would stay
+/// visible through a base mount is recorded as blocked so the sandbox fails
+/// closed. The directory fd is the caller's retained capability, not a new
+/// pathname open.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn authorized_main_checkout(
     caller: &Workspace,
     child: &Workspace,
     main_git: &Path,
     admin: &Dir,
-) -> Result<Option<MainCheckout>, String> {
+) -> Result<MainCheckoutRelease, String> {
     let Some(backpointer) = read_admin_gitdir(admin)? else {
         // Not a real linked worktree. Keep the retained metadata for `.git`
         // protection but release nothing.
-        return Ok(None);
+        return Ok(MainCheckoutRelease::Nothing);
     };
     if backpointer != child.root.join(".git") {
         return Err("linked worktree admin gitdir does not point back at this workspace".into());
     }
     if main_git != caller.root.join(".git") {
-        return Ok(None);
+        return Ok(MainCheckoutRelease::Nothing);
     }
     // An unsafe checkout (/, /home, HOME, at/under a base mount or /tmp) is
-    // simply not releasable: keep the metadata protection, grant no view.
-    if main_checkout_allowed(caller.root()).is_err() {
-        return Ok(None);
+    // not releasable: keep the metadata protection, grant no view, and
+    // record why so the sandbox refuses instead of leaving the caller's own
+    // tree exposed through that base mount.
+    if let Err(reason) = main_checkout_allowed(caller.root()) {
+        return Ok(MainCheckoutRelease::Blocked(
+            caller.root().to_path_buf(),
+            reason,
+        ));
     }
     let canonical = std::fs::canonicalize(caller.root()).map_err(|error| {
         format!(
@@ -459,7 +491,7 @@ fn authorized_main_checkout(
             caller.root().display()
         )
     })?;
-    Ok(Some(MainCheckout {
+    Ok(MainCheckoutRelease::View(MainCheckout {
         path: caller.root().to_path_buf(),
         dir: Arc::new(dir),
     }))
@@ -495,7 +527,8 @@ fn read_admin_gitdir(admin: &Dir) -> Result<Option<PathBuf>, String> {
 
 /// Reject a main checkout whose read-only mount would shadow the sandbox's
 /// fixed base mounts or the user's home directory. `/`, `/home`, and HOME
-/// itself or an ancestor of HOME are never releasable.
+/// itself or an ancestor of HOME are never releasable. `Err` carries the
+/// short cause; the caller words the fail-closed diagnosis.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn main_checkout_allowed(path: &Path) -> Result<(), String> {
     let home = std::env::var_os("HOME").map(|home| {
@@ -508,10 +541,7 @@ pub(crate) fn main_checkout_allowed(path: &Path) -> Result<(), String> {
             .as_deref()
             .is_some_and(|home| home == path || home.starts_with(path))
     {
-        return Err(format!(
-            "fail closed: {} is not a releasable linked-worktree main checkout",
-            path.display()
-        ));
+        return Err("it is or contains the user's home directory".into());
     }
     // The base system mounts are installed before every policy mount. A
     // checkout at/under a read-only base tree stays visible through that
@@ -523,11 +553,7 @@ pub(crate) fn main_checkout_allowed(path: &Path) -> Result<(), String> {
         "/dev", "/proc", "/usr", "/bin", "/lib", "/lib64", "/etc", "/tmp", "/run",
     ] {
         if path.starts_with(base) || Path::new(base).starts_with(path) {
-            return Err(format!(
-                "fail closed: linked-worktree main checkout {} overlaps the base mount {}",
-                path.display(),
-                base
-            ));
+            return Err(format!("it overlaps the base mount {base}"));
         }
     }
     Ok(())

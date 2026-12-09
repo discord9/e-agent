@@ -219,16 +219,24 @@ names this worktree's `.git`) also gets the main checkout mounted read-only:
 absolute paths and relative traversal read the parent version. That view is
 deliberately narrow — the main checkout's `.e-agent` state directory is
 replaced by an EMPTY read-only tmpfs, so its sessions/database, key files,
-notes, policy `config.toml`, and every other worktree stay invisible; only the
-skeleton path leading to the child workspace exists. Starting e-agent directly
-inside the worktree grants no main-checkout view, and the file tools never see
-the main checkout (only the retained Git metadata). A checkout that would
-remain visible through a base mount (for example one under `/tmp`, `/usr`, or
-`HOME` itself) is not released at all. A sandbox grant that
+notes and policy `config.toml` stay invisible; only the skeleton path leading
+to the child workspace exists. Everything else is the caller's own tree and is
+visible read-only as a whole, so a worktree stored INSIDE the checkout (for
+example `<main>/worktrees/other`) is part of that view; only worktrees stored
+OUTSIDE it are unreachable. Starting e-agent directly inside the worktree
+grants no main-checkout view, and the file tools never see the main checkout
+(only the retained Git metadata). A checkout that would remain visible through
+a base mount (for example one under `/tmp`, `/usr`, or `HOME` itself) is never
+released: the derive still succeeds so file tools and non-sandboxed work keep
+running, but every sandboxed command for that workspace fails closed, because
+releasing nothing would leave the checkout — its `.e-agent` state included —
+exposed through that base mount. A workspace rooted at the checkout's
+`.e-agent` (or above it) is rejected at plan time, since its bind would land on
+top of the empty mask and re-expose the masked state. A sandbox grant that
 would conflict with this view — a source, destination, or writable alias that
 would expose the checkout or `.e-agent`, including one added by a live
-`[sandbox]` reload — fails that command closed instead of silently dropping
-the grant. This does not authorize other repositories or external object
+`[sandbox]` reload, or a writable grant at the workspace's own `.git` — fails
+that command closed instead of silently dropping the grant. This does not authorize other repositories or external object
 stores. Background commands inherit the parent's role. The tests that pin this guard execute REAL sandboxed
 bash (the `delegate::tests::sandbox_*` cases, the
 `tools::tests::sandbox_linked_worktree_*` cases, and
@@ -1041,6 +1049,8 @@ starts.
   switch: the read-only main-checkout view exists only for a same-repository
   linked worktree whose parent caller is rooted exactly at that main checkout,
   and it never exposes `.e-agent`, other repositories, or a nested worktree's
-  main checkout.
+  main checkout. It is not a sibling-isolation boundary: a worktree stored
+  inside the caller's own checkout is visible read-only as part of it, and only
+  worktrees stored outside that checkout are unreachable.
 - The web server has no multi-user model: one token, one workspace per process.
 - Windows support is narrower than Linux (see the sandbox notes above).
