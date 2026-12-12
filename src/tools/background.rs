@@ -566,7 +566,9 @@ pub(crate) struct BackgroundTaskMetadata {
 /// subagent stall watcher sees it (see [`BackgroundTasks::quiet_owned_bash`]).
 pub struct QuietBashTask {
     pub id: u64,
-    /// Short single-line command preview (the registry label).
+    /// Bounded single-line preview of the real command (`full_command`),
+    /// falling back to the registry label only when no full command exists.
+    /// The label is a caller-supplied title, not necessarily the command.
     pub command: String,
     /// How long the command has been running.
     pub run: Duration,
@@ -580,6 +582,53 @@ pub struct QuietBashTask {
     pub tail: String,
     /// The command timeout the task was started with, when it has one.
     pub timeout: Option<Duration>,
+}
+
+/// Bound on the command preview quoted in a stall Notice: a nudge to go look,
+/// not the task panel's full command.
+const QUIET_COMMAND_PREVIEW: usize = 200;
+
+/// The command a stall Notice quotes. `label` is a caller-supplied title, not
+/// necessarily the command, so prefer the full command and flatten it onto one
+/// bounded line.
+fn quiet_command(task: &RunningTask) -> String {
+    let command = task.full_command.as_deref().unwrap_or(&task.label);
+    let one_line = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    preview(&one_line, QUIET_COMMAND_PREVIEW)
+}
+
+/// Build a reportable silent-task snapshot. The caller holds the registry
+/// lock and this task's monitored-state lock; the tail slot is read under the
+/// same registry → monitor → output order used everywhere else.
+fn quiet_snapshot(
+    task: &RunningTask,
+    state: &MonitoredTaskState,
+    now: tokio::time::Instant,
+    min_run: Duration,
+    min_silence: Duration,
+) -> Option<QuietBashTask> {
+    if !state.eligible {
+        return None;
+    }
+    let silence = now.saturating_duration_since(state.last_output);
+    let run = now.saturating_duration_since(task.started_at);
+    if silence < min_silence || run < min_run {
+        return None;
+    }
+    let tail = task
+        .output
+        .as_ref()
+        .map(|slot| slot.lock().unwrap().clone())
+        .unwrap_or_default();
+    Some(QuietBashTask {
+        id: task.id,
+        command: quiet_command(task),
+        run,
+        silence,
+        quiet_since: state.last_output,
+        tail: limited_tail(&tail),
+        timeout: task.timeout,
+    })
 }
 
 impl BackgroundTasks {
@@ -750,33 +799,46 @@ impl BackgroundTasks {
             .filter(|task| task.shell_name.is_some())
             .filter_map(|task| {
                 let state = task.monitored.as_ref()?.lock().unwrap();
-                if !state.eligible {
-                    return None;
-                }
-                let silence = now.saturating_duration_since(state.last_output);
-                let run = now.saturating_duration_since(task.started_at);
-                if silence < min_silence || run < min_run {
-                    return None;
-                }
-                let tail = task
-                    .output
-                    .as_ref()
-                    .map(|slot| slot.lock().unwrap().clone())
-                    .unwrap_or_default();
-                Some(QuietBashTask {
-                    id: task.id,
-                    command: task.label.clone(),
-                    run,
-                    silence,
-                    quiet_since: state.last_output,
-                    tail: limited_tail(&tail),
-                    timeout: task.timeout,
-                })
+                quiet_snapshot(task, &state, now, min_run, min_silence)
             })
             .collect();
         // Stable notice order, independent of registry insertion timing.
         quiet.sort_by_key(|task| task.id);
         quiet
+    }
+
+    /// The final send decision for one [`Self::quiet_owned_bash`] candidate.
+    ///
+    /// The list above is a snapshot; output, exit, cancellation, and owned
+    /// teardown all mutate the same fields under the registry/monitor locks,
+    /// so they can land between "candidate" and "send". This re-reads the
+    /// EXACT candidate (same task id, owner, and silent stretch represented by
+    /// `quiet_since`) and, only while it is still eligible and over both
+    /// thresholds, runs `publish` synchronously under those locks. No await
+    /// may happen inside `publish`; a Notice send is an unbounded enqueue.
+    /// `None` means the candidate is stale and nothing must be sent.
+    pub(crate) fn if_still_quiet<R>(
+        &self,
+        owner_session: &str,
+        id: u64,
+        quiet_since: tokio::time::Instant,
+        min_run: Duration,
+        min_silence: Duration,
+        publish: impl FnOnce(&QuietBashTask) -> R,
+    ) -> Option<R> {
+        let now = tokio::time::Instant::now();
+        let running = self.registry.running.lock().unwrap();
+        let task = running.iter().find(|task| {
+            task.id == id
+                && task.owner_session.as_deref() == Some(owner_session)
+                && task.shell_name.is_some()
+        })?;
+        let state = task.monitored.as_ref()?.lock().unwrap();
+        if state.last_output != quiet_since {
+            return None;
+        }
+        let snapshot = quiet_snapshot(task, &state, now, min_run, min_silence)?;
+        Some(publish(&snapshot))
     }
 
     /// Test hook: feed `chunk` to a running bash task exactly as the work

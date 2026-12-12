@@ -114,26 +114,38 @@ fn spawn_delegate_stall_watch(
         // interval per wake and could skip the instant a task becomes
         // reportable.
         let mut next_check = started + thresholds.recheck;
-        // The continuous-idle streak, and the silent stretch each task has
-        // already been reported for.
-        let mut idle_since: Option<tokio::time::Instant> = None;
+        // The silent stretch each task has already been reported for.
         let mut reported: std::collections::HashMap<u64, tokio::time::Instant> =
             std::collections::HashMap::new();
+        // The final send decision's outcomes. Only `Sent` records the silent
+        // stretch as reported.
+        enum Delivery {
+            Sent,
+            Stale,
+            Closed,
+            Disarmed,
+        }
         loop {
+            // Clear the notifications observed SO FAR, then read status and
+            // its continuous-idle start as one snapshot under the runner
+            // mutex. The streak lives at the publisher (repeated Idle keeps
+            // it; any other status resets it), not in this watcher's sampling:
+            // a Busy→Idle pair the watch coalesces is still a new stretch. A
+            // transition after the clear is either part of this snapshot or
+            // leaves `changed()` ready, so it cannot be missed either.
+            let _ = status.borrow_and_update();
+            let Some((current, idle_since)) = child.status_and_idle_since() else {
+                return;
+            };
+            let idle_since = match current {
+                SessionStatus::Idle => idle_since,
+                _ => None,
+            };
             let now = tokio::time::Instant::now();
-            // Read the streak from the STATUS VALUE, never from the fact that
-            // a notification arrived: an idle `FinishWhenIdle` session
-            // republishes Idle on every idle tick, and that must not look like
-            // fresh activity (nor like a new wait).
-            if *status.borrow_and_update() == SessionStatus::Idle {
-                idle_since.get_or_insert(now);
-            } else {
-                idle_since = None;
-            }
             let waiting_for = idle_since
-                .map(|since| now.saturating_duration_since(since))
-                .filter(|idle| *idle >= thresholds.idle_wait);
-            if let Some(idle) = waiting_for {
+                .map(|since| (since, now.saturating_duration_since(since)))
+                .filter(|(_, idle)| *idle >= thresholds.idle_wait);
+            if let Some((since, _)) = waiting_for {
                 for task in background.quiet_owned_bash(
                     &session_id,
                     thresholds.task_run,
@@ -145,32 +157,71 @@ fn spawn_delegate_stall_watch(
                         // re-report it) and look at the next task.
                         continue;
                     }
-                    reported.insert(task.id, task.quiet_since);
-                    let timeout = task
-                        .timeout
-                        .map(|timeout| format!(", command timeout {timeout:?}"))
-                        .unwrap_or_default();
-                    let tail = if task.tail.is_empty() {
-                        "no output".to_owned()
-                    } else {
-                        task.tail.clone()
-                    };
-                    let text = format!(
-                        "subagent {label} (session {session_id}, role {role}) has been waiting \
-                         for its own background work for {} minutes (running for {:?}); its task \
-                         {} (`{}`) has run for {:?} with no output for {:?}{timeout}. This is not \
-                         proof that it is stuck — check its transcript or cancel it from the \
-                         task panel. Latest output tail: {tail}",
-                        idle.as_secs() / 60,
-                        now.saturating_duration_since(started),
-                        task.id,
-                        task.command,
-                        task.run,
-                        task.silence,
-                    );
-                    if sender.send(AgentEvent::Notice(text)).is_err() {
-                        // Nobody is listening for parent events any more.
-                        return;
+                    // The candidate snapshot is only a candidate. Decide under
+                    // the runner mutex (same continuous Idle stretch) and the
+                    // registry/monitor locks (same eligible silent stretch):
+                    // no await runs under them, and the lock order is session
+                    // status → registry, matching the only path that touches
+                    // both.
+                    await_stall_decision_gate(&session_id).await;
+                    let decision = child.while_continuously_idle(since, || {
+                        // Disarm is not part of the session status: a child
+                        // cancelled by the task panel may stop without a
+                        // Finished publish, so check the wrapper's own signal
+                        // at the decision point too.
+                        match finished.try_recv() {
+                            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                            _ => return Delivery::Disarmed,
+                        }
+                        match background.if_still_quiet(
+                            &session_id,
+                            task.id,
+                            task.quiet_since,
+                            thresholds.task_run,
+                            thresholds.task_silence,
+                            |task| {
+                                let decision_now = tokio::time::Instant::now();
+                                let timeout = task
+                                    .timeout
+                                    .map(|timeout| format!(", command timeout {timeout:?}"))
+                                    .unwrap_or_default();
+                                let tail = if task.tail.is_empty() {
+                                    "no output".to_owned()
+                                } else {
+                                    task.tail.clone()
+                                };
+                                let text = format!(
+                                    "subagent {label} (session {session_id}, role {role}) has \
+                                     been waiting for its own background work for {} minutes \
+                                     (running for {:?}); its task {} (`{}`) has run for {:?} \
+                                     with no output for {:?}{timeout}. This is not proof that it \
+                                     is stuck — check its transcript or cancel it from the task \
+                                     panel. Latest output tail: {tail}",
+                                    decision_now.saturating_duration_since(since).as_secs() / 60,
+                                    decision_now.saturating_duration_since(started),
+                                    task.id,
+                                    task.command,
+                                    task.run,
+                                    task.silence,
+                                );
+                                sender.send(AgentEvent::Notice(text)).map_err(|_| ())
+                            },
+                        ) {
+                            None => Delivery::Stale,
+                            Some(Ok(())) => Delivery::Sent,
+                            Some(Err(())) => Delivery::Closed,
+                        }
+                    });
+                    match decision {
+                        Some(Delivery::Sent) => {
+                            reported.insert(task.id, task.quiet_since);
+                        }
+                        Some(Delivery::Closed | Delivery::Disarmed) => {
+                            // Nobody is listening, or the child stopped: the
+                            // watch is over.
+                            return;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -240,6 +291,41 @@ async fn await_cleanup_gate(session_id: &str) {
 /// No gate in a production build: nothing to park on.
 #[cfg(not(test))]
 async fn await_cleanup_gate(_session_id: &str) {}
+
+/// Test-only rendezvous between candidate COLLECTION and the final send
+/// decision. The named child's watcher parks here after [`quiet_owned_bash`]
+/// returned a candidate and before the re-check, so a test can deterministically
+/// make that candidate stale (new output, cancellation, exit, status change,
+/// disarm) and prove no Notice is published. Keyed by child session id so
+/// parallel watchers for other sessions never park here. Production has no
+/// gate.
+#[cfg(test)]
+async fn await_stall_decision_gate(session_id: &str) {
+    // Cloned out first: the gate's mutex must never be held across the await
+    // below.
+    let gate = STALL_DECISION_GATE.lock().unwrap().clone();
+    if let Some((gated, gate)) = gate
+        && gated == session_id
+    {
+        gate.reached.notify_one();
+        gate.release.notified().await;
+    }
+}
+
+/// No gate in a production build: the decision runs immediately.
+#[cfg(not(test))]
+async fn await_stall_decision_gate(_session_id: &str) {}
+
+#[cfg(test)]
+static STALL_DECISION_GATE: std::sync::Mutex<Option<(String, StallDecisionGate)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+#[derive(Clone)]
+struct StallDecisionGate {
+    reached: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
 
 /// Test-only gate between the disarm above and the wrapper's cleanup: the
 /// named child's wrapper parks after disarming until the test releases it, so
