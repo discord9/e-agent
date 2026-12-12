@@ -562,8 +562,19 @@ pub(crate) struct BackgroundTaskMetadata {
     pub subagent_session_id: Option<String>,
 }
 
-/// One of a session's own long-running, silent bash tasks, as the parent-side
-/// subagent stall watcher sees it (see [`BackgroundTasks::quiet_owned_bash`]).
+/// One candidate from [`BackgroundTasks::quiet_owned_bash`]: identity plus the
+/// silent-stretch token. Command, run/silence, and output tail are built only
+/// by the final decision, so a candidate that goes stale never reads (or
+/// acts on) data the Notice would no longer quote.
+pub struct QuietBashCandidate {
+    pub id: u64,
+    /// Identity of THIS silent stretch: it changes exactly when new output
+    /// arrives, so a caller can report one stretch once and only once.
+    pub quiet_since: tokio::time::Instant,
+}
+
+/// The final, revalidated view of a silent task used to build a stall Notice
+/// (see [`BackgroundTasks::if_still_quiet`]).
 pub struct QuietBashTask {
     pub id: u64,
     /// Bounded single-line preview of the real command (`full_command`),
@@ -575,9 +586,6 @@ pub struct QuietBashTask {
     /// How long since its last byte of output (from the start when it has
     /// never printed anything).
     pub silence: Duration,
-    /// Identity of THIS silent stretch: it changes exactly when new output
-    /// arrives, so a caller can report one stretch once and only once.
-    pub quiet_since: tokio::time::Instant,
     /// Limited tail of the combined stdout+stderr (empty = no output yet).
     pub tail: String,
     /// The command timeout the task was started with, when it has one.
@@ -625,7 +633,6 @@ fn quiet_snapshot(
         command: quiet_command(task),
         run,
         silence,
-        quiet_since: state.last_output,
         tail: limited_tail(&tail),
         timeout: task.timeout,
     })
@@ -790,21 +797,48 @@ impl BackgroundTasks {
         owner_session: &str,
         min_run: Duration,
         min_silence: Duration,
-    ) -> Vec<QuietBashTask> {
+    ) -> Vec<QuietBashCandidate> {
         let now = tokio::time::Instant::now();
         let running = self.registry.running.lock().unwrap();
-        let mut quiet: Vec<QuietBashTask> = running
+        let mut quiet: Vec<QuietBashCandidate> = running
             .iter()
             .filter(|task| task.owner_session.as_deref() == Some(owner_session))
             .filter(|task| task.shell_name.is_some())
             .filter_map(|task| {
                 let state = task.monitored.as_ref()?.lock().unwrap();
-                quiet_snapshot(task, &state, now, min_run, min_silence)
+                if !state.eligible {
+                    return None;
+                }
+                let silence = now.saturating_duration_since(state.last_output);
+                let run = now.saturating_duration_since(task.started_at);
+                (silence >= min_silence && run >= min_run).then_some(QuietBashCandidate {
+                    id: task.id,
+                    quiet_since: state.last_output,
+                })
             })
             .collect();
         // Stable notice order, independent of registry insertion timing.
         quiet.sort_by_key(|task| task.id);
         quiet
+    }
+
+    /// Whether this child's parent delegate/fork wrapper was already
+    /// cancelled. The wrapper is the registry entry carrying the child session
+    /// id in its display metadata; `cancel_matching` records the accepted
+    /// cancellation in `cancellation_source` under the SAME registry lock that
+    /// [`Self::if_still_quiet`] holds, before it aborts the child runner. So a
+    /// cancellation that won before this read suppresses the candidate, and
+    /// one accepted after the read is ordered after the Notice.
+    fn parent_delegate_cancelled(running: &[RunningTask], child_session: &str) -> bool {
+        running.iter().any(|task| {
+            task.cancel_target.is_some()
+                && task.cancellation_source.is_some()
+                && task
+                    .display_meta
+                    .as_ref()
+                    .and_then(|meta| meta.subagent_session_id.as_deref())
+                    == Some(child_session)
+        })
     }
 
     /// The final send decision for one [`Self::quiet_owned_bash`] candidate.
@@ -813,10 +847,11 @@ impl BackgroundTasks {
     /// teardown all mutate the same fields under the registry/monitor locks,
     /// so they can land between "candidate" and "send". This re-reads the
     /// EXACT candidate (same task id, owner, and silent stretch represented by
-    /// `quiet_since`) and, only while it is still eligible and over both
-    /// thresholds, runs `publish` synchronously under those locks. No await
-    /// may happen inside `publish`; a Notice send is an unbounded enqueue.
-    /// `None` means the candidate is stale and nothing must be sent.
+    /// `quiet_since`), verifies its parent delegate/fork wrapper was not
+    /// already cancelled, and — only while the task is still eligible and over
+    /// both thresholds — runs `publish` synchronously under those locks. No
+    /// await may happen inside `publish`; a Notice send is an unbounded
+    /// enqueue. `None` means the candidate is stale and nothing must be sent.
     pub(crate) fn if_still_quiet<R>(
         &self,
         owner_session: &str,
@@ -828,6 +863,9 @@ impl BackgroundTasks {
     ) -> Option<R> {
         let now = tokio::time::Instant::now();
         let running = self.registry.running.lock().unwrap();
+        if Self::parent_delegate_cancelled(&running, owner_session) {
+            return None;
+        }
         let task = running.iter().find(|task| {
             task.id == id
                 && task.owner_session.as_deref() == Some(owner_session)

@@ -1886,7 +1886,16 @@ pub struct SessionRunner {
 
 impl Drop for SessionRunner {
     fn drop(&mut self) {
-        self.shared.lock().unwrap().commands_open = false;
+        {
+            let mut shared = self.shared.lock().unwrap();
+            shared.commands_open = false;
+            // Leaving the runner ends its wait. Clear the continuous-idle
+            // streak under the SAME lock `while_continuously_idle` checks: an
+            // abort keeps a SessionHandle (and therefore Shared) alive, and a
+            // stall watcher that already collected a candidate must not publish
+            // it after the runner is gone just because status still reads Idle.
+            shared.idle_since = None;
+        }
         // The PR watcher is a registry task, and the registry outlives one
         // session (it is shared by the whole process). Its lifecycle is tied
         // here: whatever ends the runner also ends the watcher.

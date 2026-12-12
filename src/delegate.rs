@@ -165,52 +165,58 @@ fn spawn_delegate_stall_watch(
                     // both.
                     await_stall_decision_gate(&session_id).await;
                     let decision = child.while_continuously_idle(since, || {
-                        // Disarm is not part of the session status: a child
-                        // cancelled by the task panel may stop without a
-                        // Finished publish, so check the wrapper's own signal
-                        // at the decision point too.
-                        match finished.try_recv() {
-                            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-                            _ => return Delivery::Disarmed,
-                        }
-                        match background.if_still_quiet(
-                            &session_id,
-                            task.id,
-                            task.quiet_since,
-                            thresholds.task_run,
-                            thresholds.task_silence,
-                            |task| {
-                                let decision_now = tokio::time::Instant::now();
-                                let timeout = task
-                                    .timeout
-                                    .map(|timeout| format!(", command timeout {timeout:?}"))
-                                    .unwrap_or_default();
-                                let tail = if task.tail.is_empty() {
-                                    "no output".to_owned()
-                                } else {
-                                    task.tail.clone()
-                                };
-                                let text = format!(
-                                    "subagent {label} (session {session_id}, role {role}) has \
-                                     been waiting for its own background work for {} minutes \
-                                     (running for {:?}); its task {} (`{}`) has run for {:?} \
-                                     with no output for {:?}{timeout}. This is not proof that it \
-                                     is stuck — check its transcript or cancel it from the task \
-                                     panel. Latest output tail: {tail}",
-                                    decision_now.saturating_duration_since(since).as_secs() / 60,
-                                    decision_now.saturating_duration_since(started),
-                                    task.id,
-                                    task.command,
-                                    task.run,
-                                    task.silence,
-                                );
-                                sender.send(AgentEvent::Notice(text)).map_err(|_| ())
-                            },
-                        ) {
-                            None => Delivery::Stale,
-                            Some(Ok(())) => Delivery::Sent,
-                            Some(Err(())) => Delivery::Closed,
-                        }
+                        background
+                            .if_still_quiet(
+                                &session_id,
+                                task.id,
+                                task.quiet_since,
+                                thresholds.task_run,
+                                thresholds.task_silence,
+                                |task| {
+                                    // Final publish critical section. Disarm is
+                                    // not part of the session status: a child
+                                    // cancelled by the task panel may stop
+                                    // without a Finished publish. The registry
+                                    // lock is already held here, so this check
+                                    // is ordered with parent cancellation (see
+                                    // `if_still_quiet`), not before it.
+                                    match finished.try_recv() {
+                                        Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                                        _ => return Delivery::Disarmed,
+                                    }
+                                    let decision_now = tokio::time::Instant::now();
+                                    let timeout = task
+                                        .timeout
+                                        .map(|timeout| format!(", command timeout {timeout:?}"))
+                                        .unwrap_or_default();
+                                    let tail = if task.tail.is_empty() {
+                                        "no output".to_owned()
+                                    } else {
+                                        task.tail.clone()
+                                    };
+                                    let text = format!(
+                                        "subagent {label} (session {session_id}, role {role}) has \
+                                         been waiting for its own background work for {} minutes \
+                                         (running for {:?}); its task {} (`{}`) has run for {:?} \
+                                         with no output for {:?}{timeout}. This is not proof that \
+                                         it is stuck — check its transcript or cancel it from the \
+                                         task panel. Latest output tail: {tail}",
+                                        decision_now.saturating_duration_since(since).as_secs()
+                                            / 60,
+                                        decision_now.saturating_duration_since(started),
+                                        task.id,
+                                        task.command,
+                                        task.run,
+                                        task.silence,
+                                    );
+                                    if sender.send(AgentEvent::Notice(text)).is_ok() {
+                                        Delivery::Sent
+                                    } else {
+                                        Delivery::Closed
+                                    }
+                                },
+                            )
+                            .unwrap_or(Delivery::Stale)
                     });
                     match decision {
                         Some(Delivery::Sent) => {

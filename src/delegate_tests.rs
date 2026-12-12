@@ -7252,6 +7252,214 @@ async fn stall_notice_drops_when_the_child_finishes_after_the_candidate_snapshot
     );
 }
 
+/// A REAL runner abort between candidate collection and the decision. The
+/// SessionHandle and the wrapper's disarm sender are both kept alive, and the
+/// child's silent bash task is still eligible: only `SessionRunner::drop`
+/// clearing the continuous-idle start under Shared can suppress the old
+/// candidate. (Abort + join guarantees Drop has run.)
+#[tokio::test(start_paused = true)]
+async fn stall_notice_drops_when_the_real_runner_is_aborted_after_the_candidate_snapshot() {
+    let _serial = STALL_GATE_TEST_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let workspace = Workspace::new(&root).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let session = "sub-stall-gate-runner-abort";
+    let model = ConfiguredModel::chat(
+        crate::model::OpenAiModel::new(
+            "http://localhost".into(),
+            "test-key".into(),
+            "test-model".into(),
+            None,
+        )
+        .unwrap(),
+    );
+    let (runner, handle) = SessionRunner::new(
+        Agent::new(Box::new(model), vec![]),
+        SessionStore::Jsonl,
+        root,
+        session.into(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner_task = runner.start(None);
+    let (sink, _alive) = tokio::sync::mpsc::unbounded_channel();
+    let task = quiet_task(
+        &background,
+        &workspace,
+        Some(session),
+        "sleep 600",
+        "runner-abort",
+        sink,
+    );
+    let (sender, mut notices) = tokio::sync::mpsc::unbounded_channel();
+    let (disarm, finished) = tokio::sync::oneshot::channel::<()>();
+    spawn_delegate_stall_watch(
+        sender,
+        "slow-fixer".into(),
+        session.into(),
+        Some("fixer".into()),
+        handle.downgrade(),
+        background.clone(),
+        finished,
+        DELEGATE_STALL,
+    );
+    // The wrapper never gets to disarm: only the runner's own exit may
+    // suppress the already-collected candidate.
+    let _disarm = disarm;
+    let (reached, release) = arm_stall_decision_gate(session);
+    let _reset = StallDecisionGateReset;
+    // Let the real runner task actually start, then reach the watcher gate.
+    tokio::task::yield_now().await;
+    tokio::time::advance(DELEGATE_STALL.task_run + DELEGATE_STALL.recheck).await;
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("the watcher must park between candidate collection and the decision");
+
+    // Real abort: join resolves only after the runner task (and its Drop) is
+    // gone. The handle keeps Shared alive, the disarm sender stays alive, and
+    // the child's bash task remains registered and eligible.
+    let abort = runner_task.abort_handle();
+    abort.abort();
+    let joined = runner_task.join().await;
+    assert!(joined.is_err(), "the runner task was aborted");
+    assert!(
+        handle.downgrade().status().is_some(),
+        "the kept SessionHandle must keep Shared alive"
+    );
+    assert!(
+        background.running().iter().any(|info| info.id == task),
+        "the child's task must still be registered and eligible"
+    );
+    release.notify_one();
+
+    assert!(
+        notices_after(&mut notices, Duration::from_secs(60 * 60))
+            .await
+            .is_empty(),
+        "a runner that exited must not publish the candidate collected before its Drop"
+    );
+}
+
+/// Parent delegate cancellation accepted after the disarm bit was sampled but
+/// before the final registry read. Cancellation uses the registry lock (not
+/// SessionRunner::drop), so a live child runner and an undisarmed wrapper can
+/// still be between cancellation and abort. The final registry check must
+/// order the accepted cancellation BEFORE the Notice.
+#[tokio::test(start_paused = true)]
+async fn stall_notice_drops_when_the_parent_wrapper_is_cancelled_after_the_candidate_snapshot() {
+    let _serial = STALL_GATE_TEST_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let workspace = Workspace::new(&root).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let session = "sub-stall-gate-parent-cancel";
+    let model = ConfiguredModel::chat(
+        crate::model::OpenAiModel::new(
+            "http://localhost".into(),
+            "test-key".into(),
+            "test-model".into(),
+            None,
+        )
+        .unwrap(),
+    );
+    let (runner, handle) = SessionRunner::new(
+        Agent::new(Box::new(model), vec![]),
+        SessionStore::Jsonl,
+        root,
+        session.into(),
+        IdlePolicy::WaitForInput,
+    );
+    let _runner_task = runner.start(None);
+    let (sink, _alive) = tokio::sync::mpsc::unbounded_channel();
+    let task = quiet_task(
+        &background,
+        &workspace,
+        Some(session),
+        "sleep 600",
+        "parent-cancel",
+        sink,
+    );
+    // A delegate-shaped parent wrapper: the registry entry the task panel
+    // cancels (display metadata names this child, cancel_target makes
+    // cancellation keep the row and record its source under the registry
+    // lock). The target is a dummy so the real child runner stays alive: this
+    // freezes the exact "cancellation accepted, abort not observed yet" window
+    // deterministically.
+    let dummy = tokio::spawn(std::future::pending::<()>());
+    let wrapper_slot = Arc::new(Mutex::new(None::<u64>));
+    let wrapper_hook = wrapper_slot.clone();
+    let (wrapper_sink, _wrapper_alive) = tokio::sync::mpsc::unbounded_channel();
+    background
+        .spawn_with_id_target(
+            Some(wrapper_sink),
+            "parent-wrapper".into(),
+            None,
+            None,
+            Some(crate::tools::TaskDisplayMeta {
+                background: true,
+                workspace: None,
+                subagent_session_id: Some(session.into()),
+                resume: None,
+            }),
+            new_exit_slot(),
+            Some(dummy.abort_handle()),
+            move |id| *wrapper_hook.lock().unwrap() = Some(id),
+            || async move { std::future::pending::<String>().await },
+        )
+        .expect("the delegate-shaped wrapper starts");
+    let wrapper_id = wrapper_slot
+        .lock()
+        .unwrap()
+        .expect("the wrapper's task id was allocated");
+
+    let (sender, mut notices) = tokio::sync::mpsc::unbounded_channel();
+    let (disarm, finished) = tokio::sync::oneshot::channel::<()>();
+    spawn_delegate_stall_watch(
+        sender,
+        "slow-fixer".into(),
+        session.into(),
+        Some("fixer".into()),
+        handle.downgrade(),
+        background.clone(),
+        finished,
+        DELEGATE_STALL,
+    );
+    let _disarm = disarm;
+    let (reached, release) = arm_stall_decision_gate(session);
+    let _reset = StallDecisionGateReset;
+    tokio::task::yield_now().await;
+    tokio::time::advance(DELEGATE_STALL.task_run + DELEGATE_STALL.recheck).await;
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("the watcher must park between candidate collection and the decision");
+
+    assert!(
+        background
+            .cancel_with_source(wrapper_id, crate::agent::CancellationSource::System)
+            .is_some(),
+        "the parent wrapper accepts the cancellation"
+    );
+    assert!(
+        background
+            .running()
+            .iter()
+            .any(|info| info.id == wrapper_id),
+        "the cancelled wrapper is still the registry row cancellation recorded on"
+    );
+    assert!(
+        background.running().iter().any(|info| info.id == task),
+        "the child's task is still registered and eligible"
+    );
+    release.notify_one();
+
+    assert!(
+        notices_after(&mut notices, Duration::from_secs(60 * 60))
+            .await
+            .is_empty(),
+        "a parent cancellation accepted before the final registry read must suppress the Notice"
+    );
+}
+
 /// Disarming the watcher between collection and the decision must suppress
 /// the collected candidate even when the session status did not publish
 /// Finished (the task-panel cancellation path).
