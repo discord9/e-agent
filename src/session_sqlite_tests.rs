@@ -84,6 +84,7 @@ fn test_entries() -> Vec<SessionEntry> {
             text: "[background task 1 completed]\nexit: 0".into(),
         },
         SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id: 2,
             output: "exit code: 0\nstdout:\nbuilt successfully\nstderr:\n".into(),
             label: None,
@@ -97,6 +98,7 @@ fn test_entries() -> Vec<SessionEntry> {
         },
         // Entry with a label to verify serde roundtrip with label.
         SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id: 3,
             output: "some output".into(),
             label: Some("build project".into()),
@@ -1340,6 +1342,7 @@ async fn history_query_finds_background_completion_output_and_label() {
     session
         .append(&[
             SessionEntry::BackgroundCompletion {
+                archived_only: false,
                 id: 1,
                 output: "child receipt: fixed in history.rs".into(),
                 label: Some("review the diff".into()),
@@ -3752,6 +3755,7 @@ async fn finished_tasks_reads_background_completion_entries_newest_first() {
     // id 3（delegate completed）。
     let entries = vec![
         SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id: 1,
             output: "old".into(),
             label: None,
@@ -3764,6 +3768,7 @@ async fn finished_tasks_reads_background_completion_entries_newest_first() {
             cancellation_source: None,
         },
         SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id: 2,
             output: "exit code: 3\nstdout:\n\nstderr:\n".into(),
             label: Some("build".into()),
@@ -3776,6 +3781,7 @@ async fn finished_tasks_reads_background_completion_entries_newest_first() {
             cancellation_source: None,
         },
         SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id: 3,
             output: "subagent session: sub-1\nanswer".into(),
             label: Some("fix lints".into()),

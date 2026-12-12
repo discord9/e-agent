@@ -8616,6 +8616,7 @@ async fn unfinished_background_bash_blocks_finish_when_idle_until_completion() {
         .as_ref()
         .expect("agent must wire the bash completion sender")
         .send(AgentEvent::BackgroundCompleted {
+            archived_only: false,
             id: 9,
             output: "build ok".into(),
             label: Some("cargo build".into()),
@@ -8651,6 +8652,615 @@ async fn unfinished_background_bash_blocks_finish_when_idle_until_completion() {
         entry,
         SessionEntry::BackgroundCompletion { id, output, .. } if *id == 9 && output == "build ok"
     )));
+}
+
+/// A tool that emits two MAIN-session completions (unmarked, exactly what the
+/// production bash/delegate tools send) and optionally queues a user prompt in
+/// the same tool call.
+struct BatchCompletionBash {
+    sender: Arc<Mutex<Option<mpsc::UnboundedSender<AgentEvent>>>>,
+    handle: Arc<Mutex<Option<crate::runner::SessionHandle>>>,
+    queue_user_prompt: bool,
+}
+
+impl BatchCompletionBash {
+    fn new(queue_user_prompt: bool) -> Self {
+        Self {
+            sender: Arc::new(Mutex::new(None)),
+            handle: Arc::new(Mutex::new(None)),
+            queue_user_prompt,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for BatchCompletionBash {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "bash".into(),
+            description: "test only".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }
+    }
+    async fn execute(&self, _: Value) -> Result<ToolOutput, String> {
+        let sender = self
+            .sender
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("completion sender");
+        sender
+            .send(AgentEvent::BackgroundCompleted {
+                archived_only: false,
+                id: 31,
+                output: format!("HEAD-MARKER\n{}\nMIDDLE-REPORT-MARKER", "b".repeat(2048)),
+                label: Some("build".into()),
+                started_at_ms: None,
+                duration_ms: None,
+                exit_code: None,
+                signal: None,
+                status: None,
+                kind: Some("bash".into()),
+                cancellation_source: None,
+            })
+            .unwrap();
+        sender
+            .send(AgentEvent::BackgroundCompleted {
+                archived_only: false,
+                id: 32,
+                output: "second report body".into(),
+                label: Some("audit".into()),
+                started_at_ms: None,
+                duration_ms: None,
+                exit_code: None,
+                signal: None,
+                status: None,
+                kind: Some("bash".into()),
+                cancellation_source: None,
+            })
+            .unwrap();
+        if self.queue_user_prompt
+            && let Some(handle) = self.handle.lock().unwrap().clone()
+        {
+            handle.prompt("user follow-up");
+        }
+        Ok(ToolOutput {
+            content: "started background task 31: build".into(),
+            images: Vec::new(),
+            background_started: true,
+        })
+    }
+    fn set_event_sender(&mut self, sender: mpsc::UnboundedSender<AgentEvent>) {
+        *self.sender.lock().unwrap() = Some(sender);
+    }
+    fn set_session_handle(&mut self, _: &str, handle: crate::runner::SessionHandle) {
+        *self.handle.lock().unwrap() = Some(handle);
+    }
+}
+
+fn context_text(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => Some(content.clone()),
+            Message::System { content } => Some(content.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn batch_tool_call() -> AssistantMessage {
+    AssistantMessage {
+        content: Some("working".into()),
+        tool_calls: vec![crate::agent::ToolCall {
+            id: "batch-call-1".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+        }],
+        reasoning: None,
+    }
+}
+
+fn contexts_text(calls: &Arc<Mutex<Vec<Vec<Message>>>>, index: usize) -> String {
+    calls
+        .lock()
+        .unwrap()
+        .get(index)
+        .expect("request")
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => Some(content.clone()),
+            Message::System { content } => Some(content.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// MAIN semantics: completions committed during an active turn never enter
+/// that turn's next tool-continuation request. When the turn ends and nothing
+/// else is queued, ONE automatic turn commits the batched Notice (summary +
+/// read pointers) and the model reacts to it exactly once.
+#[tokio::test]
+async fn main_completions_wait_for_idle_batch_and_never_enter_the_active_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let calls: Arc<Mutex<Vec<Vec<Message>>>> = Arc::new(Mutex::new(Vec::new()));
+    let replies = VecDeque::from(vec![
+        (batch_tool_call(), None),
+        (
+            AssistantMessage {
+                content: Some("turn final".into()),
+                tool_calls: Vec::new(),
+                reasoning: None,
+            },
+            None,
+        ),
+        (
+            AssistantMessage {
+                content: Some("reacted to the batch".into()),
+                tool_calls: Vec::new(),
+                reasoning: None,
+            },
+            None,
+        ),
+    ]);
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies,
+            calls: calls.clone(),
+        }),
+        vec![Box::new(BatchCompletionBash::new(false))],
+    )
+    .with_deferred_background_delivery();
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "main-batch".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let (_, mut live, mut status) = handle.attach();
+    let task = runner.start(Some("go".into()));
+    // Wait for the reaction turn to close.
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(30), live.recv()).await {
+            Ok(Ok(AgentEvent::AssistantText(text))) if text == "reacted to the batch" => break,
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => panic!("reaction turn did not arrive"),
+        }
+    }
+    wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)).await;
+
+    // The active turn's follow-up round never saw the reports; the delivered
+    // batch notice did.
+    let turn_round = contexts_text(&calls, 1);
+    assert!(
+        !turn_round.contains("second report body") && !turn_round.contains("HEAD-MARKER"),
+        "an active turn must not receive the report: {turn_round}"
+    );
+    let batch_round = contexts_text(&calls, 2);
+    assert!(
+        batch_round.contains("[background completions delivered as a batch]"),
+        "the idle batch turn must carry the notice: {batch_round}"
+    );
+    assert!(batch_round.contains("#31 build"), "{batch_round}");
+    assert!(batch_round.contains("#32 audit"), "{batch_round}");
+    assert!(
+        batch_round.contains("read_output ref=eout1."),
+        "the batch must give a reliable read pointer: {batch_round}"
+    );
+    assert!(
+        !batch_round.contains("MIDDLE-REPORT-MARKER"),
+        "the notice preview must stay bounded: {batch_round}"
+    );
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        3,
+        "exactly one automatic batch turn"
+    );
+
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "main-batch")
+        .await
+        .unwrap();
+    let completions = loaded
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                SessionEntry::BackgroundCompletion {
+                    archived_only: true,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(completions, 2, "both reports are persisted and archived");
+    let notices = loaded
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                SessionEntry::Notice { text }
+                    if text.starts_with("[background completions delivered as a batch]")
+            )
+        })
+        .count();
+    assert_eq!(notices, 1, "the batch Notice is persisted exactly once");
+    task.join().await.unwrap();
+}
+
+/// A queued user prompt owns the next turn: the pending batch is NOT folded
+/// into it (the user's request must not consume the reports), and the batch
+/// is delivered by the automatic turn that follows.
+#[tokio::test]
+async fn queued_user_turn_does_not_consume_the_pending_batch() {
+    let temp = tempfile::tempdir().unwrap();
+    let calls: Arc<Mutex<Vec<Vec<Message>>>> = Arc::new(Mutex::new(Vec::new()));
+    let replies = VecDeque::from(vec![
+        (batch_tool_call(), None),
+        (
+            AssistantMessage {
+                content: Some("turn final".into()),
+                tool_calls: Vec::new(),
+                reasoning: None,
+            },
+            None,
+        ),
+        (
+            AssistantMessage {
+                content: Some("user answer".into()),
+                tool_calls: Vec::new(),
+                reasoning: None,
+            },
+            None,
+        ),
+        (
+            AssistantMessage {
+                content: Some("reacted to the batch".into()),
+                tool_calls: Vec::new(),
+                reasoning: None,
+            },
+            None,
+        ),
+    ]);
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies,
+            calls: calls.clone(),
+        }),
+        vec![Box::new(BatchCompletionBash::new(true))],
+    )
+    .with_deferred_background_delivery();
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "user-priority".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let (_, mut live, mut status) = handle.attach();
+    let task = runner.start(Some("go".into()));
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(30), live.recv()).await {
+            Ok(Ok(AgentEvent::AssistantText(text))) if text == "reacted to the batch" => break,
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => panic!("batch turn did not arrive after the user turn"),
+        }
+    }
+    wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)).await;
+    let user_round = contexts_text(&calls, 2);
+    assert!(
+        user_round.contains("user follow-up"),
+        "the queued prompt owns its turn: {user_round}"
+    );
+    assert!(
+        !user_round.contains("[background completions delivered as a batch]"),
+        "a user turn must not consume the pending batch: {user_round}"
+    );
+    let batch_round = contexts_text(&calls, 3);
+    assert!(
+        batch_round.contains("[background completions delivered as a batch]"),
+        "the batch follows the user turn: {batch_round}"
+    );
+    task.join().await.unwrap();
+}
+
+/// Captures its completion sender; each call can optionally emit the MAIN
+/// completion for task 41 while the tool runs.
+struct CaptureSenderBash {
+    sender: Arc<Mutex<Option<mpsc::UnboundedSender<AgentEvent>>>>,
+    emit_completion: Arc<Mutex<bool>>,
+}
+
+impl CaptureSenderBash {
+    fn new() -> Self {
+        Self {
+            sender: Arc::new(Mutex::new(None)),
+            emit_completion: Arc::new(Mutex::new(false)),
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for CaptureSenderBash {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "bash".into(),
+            description: "test only".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }
+    }
+    async fn execute(&self, _: Value) -> Result<ToolOutput, String> {
+        if *self.emit_completion.lock().unwrap() {
+            let sender = self
+                .sender
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("completion sender");
+            sender
+                .send(AgentEvent::BackgroundCompleted {
+                    archived_only: false,
+                    id: 41,
+                    output: "NOTICE-TURN-REPORT".into(),
+                    label: Some("notice-turn".into()),
+                    started_at_ms: None,
+                    duration_ms: None,
+                    exit_code: None,
+                    signal: None,
+                    status: None,
+                    kind: Some("bash".into()),
+                    cancellation_source: None,
+                })
+                .unwrap();
+        }
+        Ok(ToolOutput {
+            content: if *self.emit_completion.lock().unwrap() {
+                "started background task 41: notice-turn".into()
+            } else {
+                "captured".into()
+            },
+            images: Vec::new(),
+            background_started: false,
+        })
+    }
+    fn set_event_sender(&mut self, sender: mpsc::UnboundedSender<AgentEvent>) {
+        *self.sender.lock().unwrap() = Some(sender);
+    }
+}
+
+fn bash_call(call_id: &str) -> AssistantMessage {
+    AssistantMessage {
+        content: Some("working".into()),
+        tool_calls: vec![crate::agent::ToolCall {
+            id: call_id.into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+        }],
+        reasoning: None,
+    }
+}
+
+fn final_answer(text: &str) -> AssistantMessage {
+    AssistantMessage {
+        content: Some(text.into()),
+        tool_calls: Vec::new(),
+        reasoning: None,
+    }
+}
+
+/// Wait for one assistant text on the session's live event stream (a single
+/// persistent receiver: no resubscribe gap that could drop the next event).
+async fn saw_assistant(
+    live: &mut tokio::sync::broadcast::Receiver<AgentEvent>,
+    text: &'static str,
+) {
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(30), live.recv()).await {
+            Ok(Ok(AgentEvent::AssistantText(got))) if got == text => return,
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => panic!("{text} never arrived"),
+        }
+    }
+}
+
+/// The oracle regression: a turn armed by an ordinary Notice must not consume
+/// a completion that arrives while ITS tools run. The continuation round of
+/// that turn stays free of the batch, and the batch gets its own idle turn
+/// afterwards.
+#[tokio::test]
+async fn notice_armed_turn_never_consumes_a_batch_that_arrives_mid_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let calls: Arc<Mutex<Vec<Vec<Message>>>> = Arc::new(Mutex::new(Vec::new()));
+    let tool = CaptureSenderBash::new();
+    let sender_slot = tool.sender.clone();
+    let emit_slot = tool.emit_completion.clone();
+    let replies = VecDeque::from(vec![
+        (bash_call("capture-1"), None),
+        (final_answer("first turn done"), None),
+        // Notice-armed turn: its tool emits the completion while running.
+        (bash_call("emit-41"), None),
+        (final_answer("notice turn done"), None),
+        // Its own idle delivery turn.
+        (final_answer("reacted"), None),
+    ]);
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies,
+            calls: calls.clone(),
+        }),
+        vec![Box::new(tool)],
+    )
+    .with_deferred_background_delivery();
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "notice-turn".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let (_, mut live, mut status) = handle.attach();
+    let task = runner.start(Some("go".into()));
+    saw_assistant(&mut live, "first turn done").await;
+    wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)).await;
+    // An ordinary Notice arrives while idle (the watcher/stall path): it arms
+    // an ordinary turn, NOT a delivery turn.
+    *emit_slot.lock().unwrap() = true;
+    sender_slot
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("completion sender installed")
+        .send(AgentEvent::Notice("external notice".into()))
+        .unwrap();
+    saw_assistant(&mut live, "notice turn done").await;
+    saw_assistant(&mut live, "reacted").await;
+    wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)).await;
+    let snapshots = calls.lock().unwrap().clone();
+    assert_eq!(
+        snapshots.len(),
+        5,
+        "five provider requests expected: {:?}",
+        snapshots
+            .iter()
+            .map(|c| context_text(c))
+            .collect::<Vec<_>>()
+    );
+    let continuation = context_text(&snapshots[3]);
+    assert!(
+        !continuation.contains("[background completions delivered as a batch]"),
+        "the Notice turn's continuation round must not consume the batch: {continuation}"
+    );
+    let delivery = context_text(&snapshots[4]);
+    assert!(
+        delivery.contains("[background completions delivered as a batch]"),
+        "the batch gets its own idle turn: {delivery}"
+    );
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "notice-turn")
+        .await
+        .unwrap();
+    let notices = loaded
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                SessionEntry::Notice { text }
+                    if text.starts_with("[background completions delivered as a batch]")
+            )
+        })
+        .count();
+    assert_eq!(notices, 1, "the batch Notice is written once");
+    task.join().await.unwrap();
+}
+
+/// The oracle regression: a user Cancel must not be revoked by an immediate
+/// automatic delivery turn. The batch keeps its reports and stays eligible,
+/// but the next automatic delivery waits for a normal user turn to end.
+#[tokio::test]
+async fn cancel_does_not_restart_main_with_an_immediate_batch() {
+    struct BlockingRoundModel {
+        calls: Arc<Mutex<Vec<Vec<Message>>>>,
+        gate: Arc<Notify>,
+    }
+    #[async_trait]
+    impl Model for BlockingRoundModel {
+        async fn complete(
+            &mut self,
+            messages: &[Message],
+            _: &[ToolSpec],
+            _: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+        ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+            self.calls.lock().unwrap().push(messages.to_vec());
+            let call = self.calls.lock().unwrap().len();
+            match call {
+                1 => Ok((bash_call("capture-cancel"), None)),
+                2 => {
+                    // Held until the test cancels the turn.
+                    self.gate.notified().await;
+                    Ok((final_answer("cancelled round"), None))
+                }
+                3 => Ok((final_answer("user turn done"), None)),
+                _ => Ok((final_answer("reacted"), None)),
+            }
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let calls: Arc<Mutex<Vec<Vec<Message>>>> = Arc::new(Mutex::new(Vec::new()));
+    let gate = Arc::new(Notify::new());
+    let tool = CaptureSenderBash::new();
+    *tool.emit_completion.lock().unwrap() = true;
+    let agent = Agent::new(
+        Box::new(BlockingRoundModel {
+            calls: calls.clone(),
+            gate: gate.clone(),
+        }),
+        vec![Box::new(tool)],
+    )
+    .with_deferred_background_delivery();
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "cancel-batch".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let (_, mut live, mut status) = handle.attach();
+    let task = runner.start(Some("go".into()));
+    // Wait until the held round is in flight (the completion is committed by
+    // then, at the tool-batch safe point).
+    let mut waited = 0;
+    while calls.lock().unwrap().len() < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        waited += 1;
+        assert!(waited < 3000, "held round never started");
+    }
+    handle.cancel();
+    gate.notify_one();
+    let mut observed = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(400);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(std::time::Duration::from_millis(20), live.recv()).await {
+            Ok(Ok(event)) => observed.push(format!("{event:?}")),
+            _ => {}
+        }
+    }
+    println!("observed events after cancel: {observed:?}");
+    let after_cancel = calls.lock().unwrap().clone();
+    assert_eq!(
+        after_cancel.len(),
+        2,
+        "a Cancel must not be revoked by an immediate delivery turn; requests: {:?}",
+        after_cancel
+            .iter()
+            .map(|c| context_text(c))
+            .collect::<Vec<_>>()
+    );
+    handle.prompt("resume after cancel");
+    let mut waited = 0;
+    while calls.lock().unwrap().len() < 4 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        waited += 1;
+        assert!(waited < 3000, "user turn + delivery turn never ran");
+    }
+    wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)).await;
+    let snapshots = calls.lock().unwrap().clone();
+    let user_turn = context_text(&snapshots[2]);
+    assert!(
+        !user_turn.contains("[background completions delivered as a batch]"),
+        "the user turn must not consume the paused batch: {user_turn}"
+    );
+    let delivery = context_text(&snapshots[3]);
+    assert!(
+        delivery.contains("[background completions delivered as a batch]"),
+        "the batch is delivered once after the user turn: {delivery}"
+    );
+    task.join().await.unwrap();
 }
 
 #[tokio::test]
@@ -9337,6 +9947,7 @@ async fn content_and_tool_calls_in_same_round_still_block_and_complete() {
         .as_ref()
         .expect("agent must wire the bash completion sender")
         .send(AgentEvent::BackgroundCompleted {
+            archived_only: false,
             id: 9,
             output: "build ok".into(),
             label: Some("cargo build".into()),
@@ -9446,6 +10057,7 @@ async fn completion_arriving_during_last_model_round_is_committed_before_finaliz
         .as_ref()
         .expect("agent must wire the bash completion sender")
         .send(AgentEvent::BackgroundCompleted {
+            archived_only: false,
             id: 9,
             output: "build ok".into(),
             label: Some("cargo build".into()),
@@ -9529,6 +10141,7 @@ impl Tool for SelfCompletingBash {
             .as_ref()
             .expect("agent must wire the bash completion sender")
             .send(AgentEvent::BackgroundCompleted {
+                archived_only: false,
                 id: self.id,
                 output: "build ok".into(),
                 label: Some("cargo build".into()),
@@ -9742,6 +10355,7 @@ async fn finish_when_idle_waits_indefinitely_for_blocking_completion() {
         .as_ref()
         .expect("agent must wire the bash completion sender")
         .send(AgentEvent::BackgroundCompleted {
+            archived_only: false,
             id: 9,
             output: "build ok".into(),
             label: Some("cargo build".into()),
@@ -10876,6 +11490,7 @@ async fn steer_cancel_then_prompt_at_idle_with_blocking_background_runs_queued_t
         .as_ref()
         .expect("agent must wire the bash completion sender")
         .send(AgentEvent::BackgroundCompleted {
+            archived_only: false,
             id: 9,
             output: "build ok".into(),
             label: Some("cargo build".into()),
@@ -12984,6 +13599,7 @@ async fn oracle449_runner_persists_notice_before_completion_and_keeps_owner_unti
     assert_eq!(owner[0].task_id, 1);
 
     tx.send(AgentEvent::BackgroundCompleted {
+        archived_only: false,
         id: 1,
         output: "done".into(),
         label: Some("cmd".into()),
@@ -13240,6 +13856,7 @@ async fn oracle449_runner_notice_is_visible_once_to_attached_and_late_views() {
         .as_ref()
         .unwrap()
         .send(AgentEvent::BackgroundCompleted {
+            archived_only: false,
             id: 2,
             output: "done".into(),
             label: None,
@@ -13580,6 +14197,7 @@ async fn goal_continue_idle_background_followup_then_resume() {
         .as_ref()
         .unwrap()
         .send(AgentEvent::BackgroundCompleted {
+            archived_only: false,
             id: 41,
             output: "job done".into(),
             label: Some("job".into()),
@@ -17009,6 +17627,7 @@ async fn oracle718_background_during_answer_compact_keeps_resume(
         .as_ref()
         .unwrap()
         .send(AgentEvent::BackgroundCompleted {
+            archived_only: false,
             id: 9,
             output: "done".into(),
             label: Some("job".into()),
@@ -18571,6 +19190,7 @@ impl Tool for BlockingBackgroundBash {
 
 fn owned_background_completed(id: u64, output: &str, label: &str) -> AgentEvent {
     AgentEvent::BackgroundCompleted {
+        archived_only: false,
         id,
         output: output.into(),
         label: Some(label.into()),

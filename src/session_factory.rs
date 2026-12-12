@@ -1240,7 +1240,13 @@ impl SessionFactory {
             subagent_sessions.clone(),
         )));
         tools.push(Box::new(delegate));
-        let mut agent = Agent::new(Box::new(main_model.clone()), tools);
+        // Main-session background delivery: an ordinary completion is
+        // persisted and shown at once (panel/transcript) but reaches the
+        // model only through the one batched Notice an idle turn commits.
+        // Delegated subagents and btw forks are built in `delegate.rs` and
+        // keep the immediate behavior their contract depends on.
+        let mut agent =
+            Agent::new(Box::new(main_model.clone()), tools).with_deferred_background_delivery();
         let mut context = Vec::new();
         // The main agent's orchestrator template resolves through the same role
         // layers as delegated roles; the highest-priority available template

@@ -1794,6 +1794,18 @@ pub struct SessionRunner {
     /// Goal/Resume driver state: maintenance and a stopped driver must not
     /// consume it, and multiple fresh entries coalesce into one request.
     pending_regular_reaction: bool,
+    /// A deferred main-session completion was committed and its batch has
+    /// not been presented yet. Independent of `pending_regular_reaction` so a
+    /// Notice-armed turn can never consume (or starve) the batch.
+    pending_background_delivery: bool,
+    /// The next Background turn was armed FOR the batch: only such a turn may
+    /// present pending completions. Cleared when the turn starts.
+    background_delivery_armed: bool,
+    /// A user Cancel paused the pending batch: it keeps its reports and its
+    /// eligibility, but no automatic Background turn may start until a normal
+    /// USER turn has ended — a cancel must never be revoked by an immediate
+    /// delivery turn of its own.
+    background_delivery_after_cancel: bool,
     bootstrap: Option<SessionBootstrap>,
     #[cfg(test)]
     before_finalize: Option<Box<dyn FnOnce() + Send>>,
@@ -2131,6 +2143,9 @@ impl SessionRunner {
                 turn_just_ended: false,
                 maintenance_resume: false,
                 pending_regular_reaction: false,
+                pending_background_delivery: false,
+                background_delivery_armed: false,
+                background_delivery_after_cancel: false,
                 goal_notice_unconsumed: false,
                 poll_watch: PollWatch::default(),
                 goal_continuation_remaining: None,
@@ -2305,7 +2320,9 @@ impl SessionRunner {
                 status,
                 kind,
                 cancellation_source,
+                archived_only,
             } => Some(AgentEvent::BackgroundCompletionNotice {
+                archived_only: *archived_only,
                 id: *id,
                 output: output.clone(),
                 label: label.clone(),
@@ -2465,10 +2482,11 @@ impl SessionRunner {
             // The accepted answer's regular request also consumes pending ingress.
             return;
         }
-        if self.pending_regular_reaction {
-            // A fresh durable ingress gets its ordinary reaction before a
-            // continuation can spend another Goal call.
-            self.armed_trigger = Some(RunnerTrigger::Background);
+        if self.pending_regular_reaction || self.deliverable_background_pending() {
+            // A fresh durable ingress (or a pending completion batch) gets
+            // its ordinary reaction before a continuation can spend another
+            // Goal call.
+            self.arm_background_turn();
         } else if !self.goal_owned_background_outstanding() {
             // Continue owns FIFO maintenance already queued before the next
             // provider call. Prompt intake still clears this trigger, so a
@@ -2542,10 +2560,10 @@ impl SessionRunner {
         // Preserve an accepted-input Resume: it is already human-required
         // work and its next regular request consumes fresh ingress in
         // context. Other maintenance leaves the independent reaction armed.
-        if self.pending_regular_reaction
+        if (self.pending_regular_reaction || self.deliverable_background_pending())
             && !(self.armed_trigger == Some(RunnerTrigger::Resume) && self.maintenance_resume)
         {
-            self.armed_trigger = Some(RunnerTrigger::Background);
+            self.arm_background_turn();
         }
         if !matches!(
             self.agent.goal().as_ref().map(|goal| goal.status),
@@ -3259,6 +3277,23 @@ impl SessionRunner {
         }
     }
 
+    /// A pending batch may start its own automatic turn unless a Cancel
+    /// paused it (a later normal user turn re-enables it).
+    fn deliverable_background_pending(&self) -> bool {
+        self.pending_background_delivery && !self.background_delivery_after_cancel
+    }
+
+    /// Arm the one ordinary Background request. A deferred completion batch
+    /// is presented only by a turn armed FOR it: a turn that exists for a
+    /// Notice keeps its own reaction and the batch waits for the next truly
+    /// idle arm.
+    fn arm_background_turn(&mut self) {
+        self.armed_trigger = Some(RunnerTrigger::Background);
+        self.background_delivery_armed = self.pending_background_delivery
+            && !self.pending_regular_reaction
+            && !self.background_delivery_after_cancel;
+    }
+
     /// Cancel disarms the live continuation without affecting background work.
     fn invalidate_trigger_for_cancel(&mut self) {
         if self.goal_continuation_armed {
@@ -3270,6 +3305,14 @@ impl SessionRunner {
         self.turn_just_ended = false;
         self.maintenance_resume = false;
         self.armed_trigger = None;
+        self.background_delivery_armed = false;
+        // A cancel suppresses the pending batch's automatic turn until a
+        // normal user turn has ended: the cancel must not be revoked by an
+        // immediate delivery turn. The flag is set unconditionally because a
+        // completion can still be committed after this point (a tool batch's
+        // safe point, a task that was already finishing); those reports stay
+        // readable and eligible, they just wait for the user's next turn.
+        self.background_delivery_after_cancel = true;
         // An explicit release is the sole non-request consumption path.
         self.pending_regular_reaction = false;
         self.goal_continuation_armed = false;
@@ -3299,6 +3342,13 @@ impl SessionRunner {
                 SessionEntry::BackgroundCompletion { id, .. } => Some(*id),
                 _ => None,
             };
+            let archived_only = matches!(
+                &entry,
+                SessionEntry::BackgroundCompletion {
+                    archived_only: true,
+                    ..
+                }
+            );
             let locations = self
                 .store
                 .append_located(&self.root, &self.session, std::slice::from_ref(&entry))
@@ -3322,7 +3372,9 @@ impl SessionRunner {
                     status,
                     kind,
                     cancellation_source,
+                    archived_only,
                 } => AgentEvent::BackgroundCompletionNotice {
+                    archived_only: *archived_only,
                     id: *id,
                     output: output.clone(),
                     label: label.clone(),
@@ -3354,7 +3406,17 @@ impl SessionRunner {
             if fresh_ingress {
                 // Arm only after append + owner acknowledgement + apply. A
                 // replayed historical row never passes through this path.
-                self.pending_regular_reaction = true;
+                if archived_only {
+                    // Already persisted, fanned out and on the panel. The
+                    // provider sees it only through the one batched Notice an
+                    // idle turn commits; this latch survives queued user work
+                    // and other Notice turns.
+                    self.pending_background_delivery = true;
+                } else {
+                    // Legacy-shaped / subagent completion: enters the very
+                    // next request, exactly as before.
+                    self.pending_regular_reaction = true;
+                }
                 any = true;
             }
         }
@@ -3696,7 +3758,7 @@ impl SessionRunner {
                         // when maintenance is queued. A later real prompt
                         // clears this marker and consumes the completion in
                         // the User turn instead.
-                        self.armed_trigger = Some(RunnerTrigger::Background);
+                        self.arm_background_turn();
                     }
                     Ok(_) => {}
                     Err(error) => {
@@ -3716,7 +3778,7 @@ impl SessionRunner {
                 match self.commit_backgrounds().await {
                     Ok(committed) => {
                         if committed && !self.has_prompt_work() {
-                            self.armed_trigger = Some(RunnerTrigger::Background);
+                            self.arm_background_turn();
                         }
                     }
                     Err(error) => {
@@ -3844,10 +3906,10 @@ impl SessionRunner {
             // request; an accepted human-answer Resume supplies that request
             // itself, preserving answer priority without a second empty turn.
             if self.pending.is_empty()
-                && self.pending_regular_reaction
+                && (self.pending_regular_reaction || self.deliverable_background_pending())
                 && !(self.armed_trigger == Some(RunnerTrigger::Resume) && self.maintenance_resume)
             {
-                self.armed_trigger = Some(RunnerTrigger::Background);
+                self.arm_background_turn();
             }
             if self.pending.is_empty() && goal_boundary {
                 // Finish the Goal precedence boundary exactly once. A
@@ -3856,7 +3918,7 @@ impl SessionRunner {
                 match self.commit_backgrounds().await {
                     Ok(committed) => {
                         if committed {
-                            self.armed_trigger = Some(RunnerTrigger::Background);
+                            self.arm_background_turn();
                         }
                     }
                     Err(error) => {
@@ -3917,7 +3979,7 @@ impl SessionRunner {
                 && self.armed_trigger.is_none()
                 && self.pending_regular_reaction
             {
-                self.armed_trigger = Some(RunnerTrigger::Background);
+                self.arm_background_turn();
                 continue;
             }
             if self.pending.is_empty() && self.armed_trigger.is_none() {
@@ -4007,8 +4069,30 @@ impl SessionRunner {
             let (prompt, image, consumed) = self.take_prompt_batch();
             // A trigger classifies only an empty pending batch. A real user
             // batch always starts a User turn, even when maintenance retained
-            // the Goal trigger behind it.
+            // the Goal trigger behind it. A user turn never consumes the
+            // pending background batch: that latch is cleared only by the
+            // batched Notice below.
+            let user_batch = !consumed.is_empty();
+            if user_batch {
+                // A real user turn is what re-arms a batch a Cancel had
+                // paused. Clearing at the START (not the end) keeps a cancel
+                // observed while the previous turn was still finishing from
+                // being undone by that turn's natural end; the batch is then
+                // delivered once after this user turn.
+                self.background_delivery_after_cancel = false;
+            }
             let trigger = self.armed_trigger.take();
+            // The one delivery turn: an empty prompt batch, the Background
+            // trigger, AND the arm that was taken specifically for the pending
+            // batch (`arm_background_turn`). A turn armed for a Notice keeps
+            // `background_delivery_armed == false`, so a completion that
+            // arrives while its tools run can never be consumed by that
+            // turn's continuation round — it waits for its own idle turn.
+            let delivery_turn = !user_batch
+                && trigger == Some(RunnerTrigger::Background)
+                && self.background_delivery_armed;
+            self.background_delivery_armed = false;
+            let mut background_batch_reported = false;
             let goal_turn = consumed.is_empty() && trigger == Some(RunnerTrigger::Goal);
             let resume_turn = consumed.is_empty()
                 && (trigger == Some(RunnerTrigger::Resume) || self.maintenance_resume);
@@ -4107,10 +4191,12 @@ impl SessionRunner {
                     continue;
                 }
                 self.agent.drain_background_ready();
-                if self.agent.peek_background_entry().is_some() {
+                if self.agent.has_pending_model_ingress() {
                     // Fresh durable ingress must not be consumed by an
                     // automatic Goal call: its ordinary reaction goes first.
-                    self.armed_trigger = Some(RunnerTrigger::Background);
+                    // An inbox completion is not ingress (it never enters the
+                    // model context), so it cannot defer this call.
+                    self.arm_background_turn();
                     continue;
                 }
             }
@@ -4165,6 +4251,29 @@ impl SessionRunner {
                 // ordinary turn): the next fresh automatic turn announces
                 // itself again.
                 self.goal_notice_unconsumed = false;
+                // The one batched delivery, and ONLY on the first provider
+                // request of the delivery turn: every completion this session
+                // has shown becomes ONE durable Notice — summary + read
+                // pointers — committed before this request so it is projected
+                // exactly once. The completion entries themselves stay
+                // panel/archive only. `background_batch_reported` latches the
+                // turn so a completion arriving while its tools run can never
+                // be folded into a later round of the same turn, and a user
+                // turn never reaches here at all.
+                if delivery_turn && !background_batch_reported {
+                    if self.pending_background_delivery
+                        && let Some(text) = self.agent.background_batch_notice()
+                    {
+                        if let Err(error) = self.commit(SessionEntry::Notice { text }).await {
+                            self.terminate(SessionResult::Failed(format!("{error:#}")), Vec::new())
+                                .await;
+                            return;
+                        }
+                        self.agent.mark_background_reported();
+                        self.pending_background_delivery = false;
+                    }
+                    background_batch_reported = true;
+                }
                 let reaction_request = self.pending_regular_reaction && !goal_turn;
                 // The request boundary, rather than a successful provider
                 // response, consumes the already-durable ingress: this call's
@@ -5125,7 +5234,7 @@ impl SessionRunner {
                     && !human_required_continuation
                     && (!requested_compaction || auto_compacted)
                 {
-                    self.armed_trigger = Some(RunnerTrigger::Background);
+                    self.arm_background_turn();
                     break 'turn;
                 }
                 if requested_compaction && !auto_compacted {
@@ -5175,7 +5284,7 @@ impl SessionRunner {
                                 && !human_required_continuation
                                 && self.pending_regular_reaction
                             {
-                                self.armed_trigger = Some(RunnerTrigger::Background);
+                                self.arm_background_turn();
                                 break 'turn;
                             }
                         }
@@ -5223,6 +5332,7 @@ fn entry_event(entry: &SessionEntry) -> Option<AgentEvent> {
         }
         SessionEntry::Notice { text } => Some(AgentEvent::Notice(text.clone())),
         SessionEntry::BackgroundCompletion {
+            archived_only,
             id,
             output,
             label,
@@ -5234,6 +5344,7 @@ fn entry_event(entry: &SessionEntry) -> Option<AgentEvent> {
             kind,
             cancellation_source,
         } => Some(AgentEvent::BackgroundCompletionNotice {
+            archived_only: *archived_only,
             id: *id,
             output: output.clone(),
             label: label.clone(),
