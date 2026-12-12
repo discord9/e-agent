@@ -771,6 +771,7 @@ function newAccumulator() {
     assistantText: "",   // 已累积的原文（唯一真源，用于替换/查重）
     renderedMarkdownText: "",  // assistantBody 最近一次由 renderMarkdown 写入的文本（幂等守卫）
     mdTimer: null,       // 流式 markdown 的挂起节流帧（结束/冻结时撤销）
+    selWaiter: null,     // 选区期间挂起的补排回调（selectionchange 一次性监听）
     thinkingEl: null,    // 当前 thinking 折叠块
     thinkBody: null,
     thinkDot: null,      // 当前 thinking 的圆点元素（缓存：delta 追加不再 querySelector）
@@ -849,10 +850,11 @@ function scheduleScrollBottom() {
 
 /* =====================================================================
  * 流式正文的连续 Markdown 渲染。
- * 唯一真源是原文（acc.assistantText）：body 的 DOM 只是它的投影——每个节流帧
- * 用 renderMarkdown 整段重算一次，帧之间到达的 delta 以纯文本尾巴追加在已排版
- * 内容之后（始终可读、不阻塞、绝不逐 token 重算）。回合结束 / 工具边界由
- * freezeAssistant 立即收尾，所以最终 DOM 与 history 同一条目的渲染结果一致。
+ * 唯一真源是原文（acc.assistantText）：body 的 DOM 只是它的投影——首块 delta
+ * 立即排版一次，之后按节流帧整段重算（帧内多个 delta 合并成一次 renderMarkdown，
+ * 绝不逐 token 重算）。帧与帧之间不往 DOM 里插原文：那会让同一段落掉到块级
+ * 元素之外、每帧闪跳一次。回合结束 / 工具边界由 freezeAssistant 立即收尾，
+ * 所以最终 DOM 与 history 同一条目的渲染结果一致。
  * ===================================================================*/
 /* 在途气泡标记：body[data-streaming="1"]。功能上线前的旧缓存里尚未 markdown
    化的纯文本 body（无元素子节点）同样算在途，作为向后兼容回退。 */
@@ -862,15 +864,14 @@ function isStreamingBody(body) {
   return !body.querySelector("*");
 }
 
-/* 节流间隔随正文长度退避：短回复 ~80ms 跟手，长回复 ~400ms 一次，避免整段
+/* 节流间隔随正文长度退避：短回复 ~60ms 跟手，长回复 ~250ms 一次，避免整段
    重算把主线程拖住（有界刷新：帧数有界，不做每 delta 的 O(n) 重算）。 */
 function streamRenderDelay(len) {
-  return Math.min(400, 80 + Math.floor((len || 0) / 400));
+  return Math.min(250, 60 + Math.floor((len || 0) / 1000));
 }
 
 /* 用户正在正文里选中文字时绝不重写 innerHTML——替换会立即销毁选区。
-   跳过这一帧、稍后重排（尾巴照旧追加原文，内容始终可读）。与 pruneMessages
-   的选择保护同一判定。 */
+   与 pruneMessages 的选择保护同一判定。 */
 function streamingSelectionActive() {
   try {
     const sel = window.getSelection && window.getSelection();
@@ -880,24 +881,24 @@ function streamingSelectionActive() {
   } catch (e) { return false; }
 }
 
-/* 帧间尾巴的落点：优先最后一个块级容器（含 pre>code 这种单层包裹），让同一
-   段落/代码块的行内文本不会因为一次排版就另起一行再弹回去。带换行的 delta
-   退回 body 级——新块本来就该另起一行。 */
-const STREAM_TAIL_HOSTS = /^(p|li|ul|ol|td|th|h[1-6]|blockquote|div|pre|code)$/;
-function streamTailHost(body) {
-  let node = body;
-  for (;;) {
-    const kids = node.children || [];
-    let i = kids.length - 1;
-    for (; i >= 0; i--) {
-      const k = kids[i];
-      if (k && k.tag) break;                              // 元素：就是它
-      if (String((k && k.text) || "").trim()) return node; // 末尾已有实义文本：就地续写
-    }
-    const last = i >= 0 ? kids[i] : null;
-    if (!last || !STREAM_TAIL_HOSTS.test(last.tag)) return node;
-    node = last;
-  }
+/* 有选区时挂起排版：等 selectionchange（用户放手）后立刻补排一次，不轮询。
+   没有该事件（桩环境/极老浏览器）时，下一次 delta 的节流帧会自然追上。 */
+function dropSelectionWaiter(acc) {
+  const fn = acc && acc.selWaiter;
+  if (!fn) return;
+  acc.selWaiter = null;
+  try { document.removeEventListener("selectionchange", fn); } catch (e) { /* 忽略 */ }
+}
+
+function waitForSelectionEnd(acc) {
+  if (acc.selWaiter || typeof document === "undefined" || !document.addEventListener) return;
+  const done = () => {
+    dropSelectionWaiter(acc);
+    if (state.acc === acc) flushStreamRender(acc);   // 选区已结束：追上累积原文
+  };
+  acc.selWaiter = done;
+  try { document.addEventListener("selectionchange", done); }
+  catch (e) { acc.selWaiter = null; }
 }
 
 function scheduleMarkdownRender(acc) {
@@ -915,7 +916,7 @@ function flushStreamRender(acc) {
   if (!body || state.acc !== acc || !acc.assistantText) return;
   if (!body.isConnected) return;
   if (acc.assistantText === acc.renderedMarkdownText) return;
-  if (streamingSelectionActive()) { scheduleMarkdownRender(acc); return; }
+  if (streamingSelectionActive()) { waitForSelectionEnd(acc); return; }
   body.innerHTML = renderMarkdown(acc.assistantText);
   acc.renderedMarkdownText = acc.assistantText;
   // 排版后高度会变：贴底读者重新贴底；上滚/有选择时 scrollBottom 自己不动。
@@ -927,6 +928,7 @@ function flushStreamRender(acc) {
 function finishStreamingAssistant(acc) {
   if (!acc) return;
   if (acc.mdTimer) { clearTimeout(acc.mdTimer); acc.mdTimer = null; }
+  dropSelectionWaiter(acc);
   const body = acc.assistantBody;
   if (!body) return;
   if (body.getAttribute("data-streaming") === "1") body.removeAttribute("data-streaming");
@@ -936,8 +938,8 @@ function finishStreamingAssistant(acc) {
   }
 }
 
-/* 保存会话视图时一并记下在途正文原文：DOM 里只有 markdown 投影 + 纯文本尾巴，
-   textContent 取不回 ** / 表格竖线 / 围栏等标记，切回续写会丢掉排版语义。 */
+/* 保存会话视图时一并记下在途正文原文：DOM 里只有 markdown 投影，textContent
+   取不回 ** / 表格竖线 / 围栏等标记，切回续写会丢掉排版语义。 */
 function inFlightAssistantText(acc) {
   if (!acc || !acc.assistantBody || !acc.assistantBody.isConnected) return "";
   return isStreamingBody(acc.assistantBody) ? (acc.assistantText || "") : "";
@@ -1042,12 +1044,12 @@ function appendAssistantDelta(text, acc) {
   }
   const body = assistantBubble(acc, true);
   acc.assistantText += text;
-  // 在途标记先落，再追加原文尾巴：任何时刻 reattach/快照续写都能看出这块还
-  // 在流式（而不是「已完成的历史条目」）。
+  // 在途标记先落：任何时刻 reattach / 快照续写都能看出这块仍在流式
+  //（而不是「已完成的历史条目」）。
   body.setAttribute("data-streaming", "1");
-  // 原文立刻可见（纯文本尾巴），markdown 排版交给节流帧，绝不逐 token 重算。
-  (text.indexOf("\n") < 0 ? streamTailHost(body) : body).insertAdjacentText("beforeend", text);
-  // 首块（新气泡 / 刚恢复的缓存）立即排版一次，长回合的后续 delta 走节流。
+  // 首块（新气泡 / 刚恢复的缓存）立即排版一次；其后合并到节流帧。帧间不往
+  // DOM 插原文——那会让同一段落掉到块外、每帧闪跳一次，也让 textContent 与
+  // 原文脱节。原文始终完整保存在 acc.assistantText 里。
   if (acc.renderedMarkdownText) scheduleMarkdownRender(acc);
   else flushStreamRender(acc);
   scheduleScrollBottom();   // rAF 批处理：帧内多个 delta 合并为一次滚动

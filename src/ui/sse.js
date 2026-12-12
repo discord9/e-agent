@@ -305,8 +305,8 @@ function cachedInFlightAssistantText(id) {
   // pre-upgrade caches, a plain body that Markdown never touched). Completed
   // AssistantText history renders Markdown child elements instead.
   if (!isStreamingBody(body)) return "";
-  // The cached DOM only holds the Markdown projection plus a raw tail, so the
-  // exact source comes from the cache object; textContent is the legacy path.
+  // The cached DOM only holds the Markdown projection, so the exact source is
+  // the cache object's raw text; textContent is the legacy path.
   return typeof cached.streamText === "string" && cached.streamText
     ? cached.streamText : body.textContent;
 }
@@ -616,6 +616,11 @@ function handleSSEBlock(block, id, wsId, epoch) {
         const payload = (ev && ev.data !== undefined) ? ev.data : (ev || {});
         applyLiveEvent(name, payload);
       }
+      // Replay ends mid-stream: the last deltas are still only in the
+      // accumulator (frames are throttled), and this accumulator is discarded
+      // right after the copy. Render the tail once so the replayed transcript
+      // is complete instead of frozen at its last throttled frame.
+      flushStreamRender(state.acc);
       real.innerHTML = temp.innerHTML;
       els.messages = real;
       // innerHTML 会在 real 下创建全新的节点；重放时 acc 绑定的是离屏 temp

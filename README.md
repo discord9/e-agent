@@ -614,6 +614,40 @@ permission answer must be exactly one of the offered ids. The TUI and the
 title shows `(2/3)`, the REPL prefixes the prompt with `(1/2)`) and submit it only
 after the last answer.
 
+### Streaming Markdown
+
+An assistant reply is Markdown while it streams, not after it: the chat view
+renders the accumulated text through the same `renderMarkdown` call history
+uses, so headings, bold, lists, tables, fenced code and math are already laid
+out before the turn reaches `Idle` (an unclosed fence shows as a code block, an
+unclosed `**` stays literal — always readable, never dropped). The first chunk
+of a bubble renders immediately; further deltas are coalesced into one bounded
+refresh (60–250 ms, growing with reply length) that recomputes the whole bubble
+from the raw text. Nothing is appended to the DOM between frames, so a
+paragraph never splits out of its block and then jumps back, and no incremental
+Markdown parser is involved. Turn end, a tool boundary, an `Idle` status and a
+history entry all finish the bubble immediately, so the final DOM equals the
+history render of the same message.
+
+`acc.assistantText` is the only source of truth; the DOM is its projection. A
+live bubble carries `data-streaming="1"` (the in-flight marker used by
+`reattachInFlight` and snapshot reconciliation) and the session view cache also
+stores that raw text (`streamText`) — the rendered DOM cannot give back `**`,
+table pipes or fence markers, so switching sessions and continuing, or
+reconnecting and applying a `snapshot`, keeps writing into the same bubble
+instead of duplicating or truncating it. A pending refresh never touches
+another session: it is dropped unless the accumulator is still the current one
+and its bubble is still in the document.
+
+While the user has text selected inside the transcript, no streaming refresh
+rewrites the bubble (replacing `innerHTML` would destroy the selection): deltas
+keep accumulating in the raw text and the render catches up on
+`selectionchange`. The single turn-end render still happens (the bubble must
+end up equal to the history render, so a selection made mid-stream does not
+survive the end of the turn — exactly as before this change). A refresh never
+scrolls — the existing follow-bottom rules decide that, so a reader who
+scrolled up stays put.
+
 ### Session links
 
 A session can hold pull-request, issue, and plain links (`link_ref`,
@@ -1130,6 +1164,11 @@ starts.
   bare repository inside the root is released with it. Worktrees below the
   masked `.e-agent` are hidden and siblings outside the root are not reachable
   through this view (the `/tmp` bind or an explicit grant may still reach them).
+- Streaming Markdown has no incremental parser and no per-token re-render:
+  whole-bubble `renderMarkdown` on a bounded throttle, one DOM rewrite per
+  frame, and no raw-text tail interleaved between frames. It is client-side
+  only — the server, the TUI, the REPL and the tool/reasoning views are
+  unchanged, and there is no per-provider or per-model variant.
 - The web server has no multi-user model: one token, one workspace per process.
 - No generic rebinding of a workspace subdirectory under the mask: only the
   same-path `writable_paths`/`readable_paths` form is restored

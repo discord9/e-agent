@@ -317,6 +317,7 @@ const _docEl = new El("html");
 const _docListeners={};
 globalThis.document={ createElement:t=>new El(t), createComment:t=>new El("#comment"), createTextNode:t=>({text:String(t), _parent:null}),
   getElementById:id=>elsById[id], addEventListener(type,fn){ _docListeners[type]=fn; },
+  removeEventListener(type){ delete _docListeners[type]; },
   dispatchEvent(e){ if(_docListeners[e.type]) _docListeners[e.type](e); }, documentElement:_docEl,
   /* 焦点：真实浏览器里移除/重建含焦点的子树会把 activeElement 打回 body
      （这里的 body 就是 null）。「心跳重建浮层会不会把键盘用户踢出去」只能
@@ -5940,6 +5941,11 @@ async function main(){
         "text=" + JSON.stringify(elsById["messages"].textContent));
     handleSSEBlock('event: AssistantDelta\ndata: {"delta":"GHI"}\n\n',
       "stream-switch-a", state.workspace.id, sessionOpenEpoch);
+    // 正文排版是节流帧（最多 ~250ms）：gjs 里定时器不自动到点，手动放行一帧
+    const ghiTimer = state.acc && state.acc.mdTimer;
+    if (ghiTimer && scheduledTimeouts[ghiTimer - 1]) {
+      state.acc.mdTimer = null; scheduledTimeouts[ghiTimer - 1]();
+    }
     chk("restored snapshot tail continues with live GHI",
         elsById["messages"].querySelectorAll(".msg-assistant").length === 1
         && elsById["messages"].textContent.includes("ABCDEFGHI"),
@@ -5972,9 +5978,9 @@ async function main(){
 
     // ---- 流式正文的连续 Markdown 渲染 ----
     // 回合还没结束（没有 Idle / AssistantText）时正文就该按 markdown 排版：
-    // 首块立即排版，其后按节流帧整段重算，帧之间只追加原文尾巴；边界（Idle /
-    // 工具 / 切会话）收尾后与 history 渲染一致。原文（assistantText）是唯一
-    // 真源，DOM 只是它的投影。
+    // 首块立即排版，其后按节流帧整段重算（帧内 delta 合并），帧与帧之间不往
+    // DOM 插原文；边界（Idle / 工具 / 切会话）收尾后与 history 渲染一致。原文
+    // （assistantText）是唯一真源，DOM 只是它的投影。
     testSelection = { isCollapsed: true, anchorNode: null, focusNode: null };
     state.sessionId = "stream-md";
     state.initSource = "history";
@@ -5998,10 +6004,12 @@ async function main(){
         "html=" + mdBody().innerHTML.slice(0, 140));
     appendAssistantDelta("- 项一\n- 项二\n", mdAcc);
     appendAssistantDelta("| 列A | 列B |\n| --- | --- |\n| 1 | 2 |\n", mdAcc);
-    chk("stream 帧间 delta 只追加原文尾巴（不逐 delta 重算）",
+    chk("stream 帧间 delta 合并成一个节流帧（不逐 delta 重算、不插原文到 DOM）",
         mdAcc.mdTimer !== null && !mdBody().querySelector("ul")
         && !mdBody().querySelector("table")
-        && mdBody().textContent.includes("| 列A | 列B |"),
+        && mdBody().textContent.indexOf("项一") < 0        // 帧未到：DOM 仍是上一帧的投影
+        && mdAcc.assistantText.includes("项一")
+        && mdAcc.assistantText.includes("| 列A | 列B |"),
         "timer=" + String(mdAcc.mdTimer) + " html=" + mdBody().innerHTML.slice(0, 140));
     const tickedOnce = runMdTimer();
     chk("stream 节流帧一次性排出列表 + 表格",
@@ -6026,13 +6034,14 @@ async function main(){
         !!mdCodeEl && mdCodeEl.textContent.includes("fn main() {")
         && mdCodeEl.textContent.includes("let x = 1;"),
         "code=" + JSON.stringify(mdCodeEl && mdCodeEl.textContent));
-    // 未闭合的粗体/列表项：可读（原文尾巴照旧显示），不会吞掉后面的文本
+    // 未闭合的粗体/内联语法：按字面可读，不吞掉后面的文本
     appendAssistantDelta("\n未闭合 **粗体与\n- 未闭合列表项", mdAcc);
     runMdTimer();
     chk("stream 未闭合内联语法仍然可读",
         mdBody().textContent.includes("未闭合 **粗体与")
-        && mdBody().textContent.includes("未闭合列表项"),
-        "text=" + JSON.stringify(mdBody().textContent.slice(-80)));
+        && mdBody().textContent.includes("未闭合列表项")
+        && !!mdBody().querySelector("li"),
+        "text=" + JSON.stringify(mdBody().textContent.slice(-90)));
     // 原始 HTML 只当文本（renderMarkdown 的 html() 转义路径），不生成元素
     appendAssistantDelta("\n<img src=x onerror=alert(1)>", mdAcc);
     runMdTimer();
@@ -6040,19 +6049,30 @@ async function main(){
         !mdBody().querySelector("img")
         && mdBody().textContent.includes("<img src=x onerror=alert(1)>"),
         "html=" + mdBody().innerHTML.slice(-160));
-    // 用户选中正文时不重写 innerHTML（替换会立刻销毁选区），只补挂起帧
+    // 用户选中正文时不重写 innerHTML（替换会立刻销毁选区）：DOM 一个字都不动，
+    // 原文继续在 acc 里累积；选区结束时（selectionchange）补排一次，不轮询。
+    const htmlBeforeSel = mdBody().innerHTML;
     testSelection = { isCollapsed: false, anchorNode: mdBody(), focusNode: mdBody() };
-    appendAssistantDelta("\n\n选中时不重排", mdAcc);
+    appendAssistantDelta("\n\n选中时先不重排", mdAcc);
     const ranWhileSelected = runMdTimer();
-    chk("stream 选中正文时跳过重排并保留挂起帧",
-        ranWhileSelected && mdAcc.mdTimer !== null
-        && mdBody().innerHTML.indexOf("<p>选中时不重排</p>") < 0
-        && mdBody().textContent.includes("选中时不重排"),
-        "timer=" + String(mdAcc.mdTimer));
-    testSelection = { isCollapsed: true, anchorNode: null, focusNode: null };
+    chk("stream 选中正文时 DOM 原样不动（选区不被销毁）",
+        ranWhileSelected && mdBody().innerHTML === htmlBeforeSel
+        && mdBody().textContent.indexOf("选中时先不重排") < 0
+        && mdAcc.assistantText.includes("选中时先不重排")
+        && !!mdAcc.selWaiter,
+        "sameHtml=" + (mdBody().innerHTML === htmlBeforeSel)
+        + " waiter=" + !!mdAcc.selWaiter);
+    appendAssistantDelta("（续）", mdAcc);           // 选区期间继续累积
     runMdTimer();
-    chk("stream 选区取消后补一次排版",
-        mdBody().innerHTML.indexOf("<p>选中时不重排</p>") >= 0,
+    chk("stream 选区期间的 delta 不打断选择、只累积原文",
+        mdBody().innerHTML === htmlBeforeSel && mdAcc.assistantText.includes("选中时先不重排（续）"),
+        "text=" + JSON.stringify(mdAcc.assistantText.slice(-16)));
+    testSelection = { isCollapsed: true, anchorNode: null, focusNode: null };
+    document.dispatchEvent({ type: "selectionchange" });   // 用户放手
+    chk("stream 选区取消后立刻追上排版",
+        mdBody().textContent.includes("选中时先不重排（续）")
+        && mdBody().innerHTML.indexOf("<p>选中时先不重排（续）</p>") >= 0
+        && mdAcc.selWaiter === null && mdAcc.mdTimer === null,
         "html=" + mdBody().innerHTML.slice(-160));
     // 回合结束（Idle）：撤挂起帧、清在途标记、最终排版与 history 同源同结果
     const rawFinal = mdAcc.assistantText;
