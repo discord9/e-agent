@@ -326,6 +326,7 @@ fn delegate_replay_background_completion() {
     // handle snapshot must contain BackgroundCompletionNotice events
     // when replayed with BackgroundCompletion entries.
     let _entries = [crate::agent::SessionEntry::BackgroundCompletion {
+        archived_only: false,
         id: 10,
         output: "output from delegate task".into(),
         label: None,

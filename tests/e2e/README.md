@@ -24,6 +24,22 @@ tests/e2e/
 └── README.md
 ```
 
+## Main-session background delivery acceptance
+
+`background_delivery_acceptance.py` runs an isolated real `--serve` server with a
+stdlib mock provider (temporary workspace/HOME/XDG only) and drives the public
+prompt/history API through the production bash and read_output tools. It proves
+that two completions committed during an active turn never enter that turn's
+next tool-continuation request, that exactly one automatic turn then commits the
+batched Notice (ids, labels, bounded previews, `read_output` refs) and the full
+report is still readable through `read_output`, and that a queued user turn keeps
+priority without consuming the pending batch. Build the binary first:
+
+```sh
+CARGO_TARGET_DIR=/mnt/nvme_rust/rust-targets-2/e-agent-bg-delivery cargo build --manifest-path ../../Cargo.toml --bin e-agent
+EAGENT_BIN=/mnt/nvme_rust/rust-targets-2/e-agent-bg-delivery/debug/e-agent python3 background_delivery_acceptance.py
+```
+
 ## Delegate fork prefix acceptance
 
 `delegate_fork_prefix_acceptance.py` runs an isolated real `--serve` server and stdlib mock provider,

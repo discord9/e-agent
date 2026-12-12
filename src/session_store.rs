@@ -5569,6 +5569,7 @@ mod shared_helpers {
 
     fn bg_completion_payload(id: u64, status: &str) -> String {
         serde_json::to_string(&SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id,
             output: format!("exit code: 0\nstdout:\n{status}\nstderr:\n"),
             label: None,
@@ -5840,6 +5841,7 @@ mod shared_helpers {
                 text: "notice".into(),
             },
             SessionEntry::BackgroundCompletion {
+                archived_only: false,
                 id: 7,
                 output: "done".into(),
                 label: None,

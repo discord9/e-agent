@@ -1781,6 +1781,7 @@ fn attached_view_replays_snapshot_and_marks_finished_on_completion() {
     state.push_event(UiEvent {
         session: 0,
         event: AgentEvent::BackgroundCompleted {
+            archived_only: false,
             id: 7,
             output: "done".into(),
             label: None,
@@ -1828,6 +1829,7 @@ fn attached_view_clears_spinner_on_background_completed_from_bridge() {
     state.push_event(UiEvent {
         session: 7,
         event: AgentEvent::BackgroundCompleted {
+            archived_only: false,
             id: 7,
             output: "done".into(),
             label: None,
@@ -1852,6 +1854,7 @@ fn attach_after_completion_marks_finished_from_the_snapshot() {
     let (handle, sink, _source) = crate::runner::session_test_channel();
     sink.emit(AgentEvent::AssistantText("work".into()));
     sink.emit(AgentEvent::BackgroundCompleted {
+        archived_only: false,
         id: 3,
         output: "done".into(),
         label: None,
@@ -1925,6 +1928,7 @@ fn background_completion_notice_populates_finished_task_section() {
     // newest first, capped, trace metadata carried through.
     let mut state = TuiState::default();
     state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        archived_only: false,
         id: 1,
         output: "exit code: 0\nstdout:\nok\n".into(),
         label: Some("build".into()),
@@ -1946,6 +1950,7 @@ fn background_completion_notice_populates_finished_task_section() {
 
     // A second notice lands newest-first.
     state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        archived_only: false,
         id: 2,
         output: "subagent session: sub-1\nanswer".into(),
         label: None,
@@ -1961,6 +1966,81 @@ fn background_completion_notice_populates_finished_task_section() {
     assert_eq!(state.finished_tasks[0].id, 2, "newest first");
     assert_eq!(state.finished_tasks[0].kind.as_deref(), Some("delegate"));
     assert_eq!(state.finished_tasks[1].id, 1);
+}
+
+#[test]
+fn archived_only_completion_updates_the_panel_without_interrupting_chat() {
+    // MAIN session: the notice keeps the finished-task row live but does not
+    // push the report into the scrollback — the batched Notice is the chat
+    // signal. The archive view (persisted-entry replay) still shows it.
+    let mut state = TuiState::default();
+    state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        archived_only: true,
+        id: 3,
+        output: "ARCHIVED-REPORT-BODY".into(),
+        label: Some("audit".into()),
+        started_at_ms: None,
+        duration_ms: None,
+        exit_code: None,
+        signal: None,
+        status: Some("completed".into()),
+        kind: Some("bash".into()),
+        cancellation_source: None,
+    });
+    assert_eq!(state.finished_tasks.len(), 1, "panel row is immediate");
+    assert_eq!(state.finished_tasks[0].id, 3);
+    assert!(
+        !state
+            .lines
+            .iter()
+            .any(|line| line.text.contains("ARCHIVED-REPORT-BODY")),
+        "the main chat must not be interrupted: {:?}",
+        state.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+    );
+
+    // Persisted replay (the transcript/archive view) still renders the report.
+    let replay = super::state::session_entry_to_lines(&SessionEntry::BackgroundCompletion {
+        archived_only: true,
+        id: 3,
+        output: "ARCHIVED-REPORT-BODY".into(),
+        label: Some("audit".into()),
+        started_at_ms: None,
+        duration_ms: None,
+        exit_code: None,
+        signal: None,
+        status: None,
+        kind: None,
+        cancellation_source: None,
+    });
+    assert!(
+        replay
+            .iter()
+            .any(|line| line.text.contains("ARCHIVED-REPORT-BODY")),
+        "the archive replay keeps the full report"
+    );
+
+    // Legacy/subagent notices (unmarked) render inline exactly as before.
+    state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        archived_only: false,
+        id: 4,
+        output: "IMMEDIATE-REPORT-BODY".into(),
+        label: None,
+        started_at_ms: None,
+        duration_ms: None,
+        exit_code: None,
+        signal: None,
+        status: None,
+        kind: None,
+        cancellation_source: None,
+    });
+    assert!(
+        state
+            .lines
+            .iter()
+            .any(|line| line.text == "IMMEDIATE-REPORT-BODY"),
+        "an unmarked completion keeps the immediate rendering"
+    );
+    assert_eq!(state.finished_tasks.len(), 2);
 }
 
 #[test]
@@ -2018,6 +2098,7 @@ fn attached_enter_steers_and_ctrl_c_cancels_through_the_handle() {
     state.push_event(UiEvent {
         session: 0,
         event: AgentEvent::BackgroundCompleted {
+            archived_only: false,
             id: 7,
             output: "done".into(),
             label: None,
@@ -2045,6 +2126,7 @@ fn attached_enter_on_finished_keeps_input_and_sends_nothing() {
     state.push_event(UiEvent {
         session: 0,
         event: AgentEvent::BackgroundCompleted {
+            archived_only: false,
             id: 9,
             output: "done".into(),
             label: None,
@@ -2095,6 +2177,7 @@ fn finish_with_queued_prompts_notes_them_as_unanswered() {
     state.push_event(UiEvent {
         session: 0,
         event: AgentEvent::BackgroundCompleted {
+            archived_only: false,
             id: 11,
             output: "done".into(),
             label: None,
@@ -2919,6 +3002,7 @@ fn attached_title_shows_finished_before_subagent_label() {
     let (_handle, sink, _source) = crate::runner::session_test_channel();
     // Emit a completion so the attach marks the view as finished.
     sink.emit(AgentEvent::BackgroundCompleted {
+        archived_only: false,
         id: 3,
         output: "done".into(),
         label: None,
@@ -3629,6 +3713,7 @@ fn background_completion_ends_stream_lane_so_next_delta_starts_fresh_line() {
     let mut state = TuiState::default();
     state.push_agent_event(AgentEvent::AssistantDelta("```rust\nlet x = 1;".into()));
     state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        archived_only: false,
         id: 7,
         output: "built ok".into(),
         label: Some("build".into()),
@@ -4810,6 +4895,7 @@ fn session_entry_to_lines_maps_persisted_entry_kinds() {
 
     // BackgroundCompletion → header + truncated body, all dim.
     let out = lines(&SessionEntry::BackgroundCompletion {
+        archived_only: false,
         id: 7,
         output: "line1\nline2".into(),
         label: Some("demo".into()),
@@ -4829,6 +4915,7 @@ fn session_entry_to_lines_maps_persisted_entry_kinds() {
     // `send_message` target) in the header, untruncated; a bash one does not.
     let child = "sub-0123456789abcdef0123456789abcdef";
     let out = lines(&SessionEntry::BackgroundCompletion {
+        archived_only: false,
         id: 8,
         output: format!("subagent session: {child}\nanswer"),
         label: Some("demo".into()),

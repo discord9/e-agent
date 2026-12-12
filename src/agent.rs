@@ -276,6 +276,7 @@ fn repair_item_pairs(items: Vec<ContextItem>) -> Vec<ContextItem> {
                 field_total: None,
                 actual_user: false,
                 keep_full: false,
+                model_visible: true,
             });
         }
     }
@@ -864,6 +865,11 @@ pub enum AgentEvent {
         kind: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cancellation_source: Option<CancellationSource>,
+        /// See [`SessionEntry::BackgroundCompletion::archived_only`]: the
+        /// frontends use it to keep a main-session report out of the chat
+        /// while still updating the panel; `false` renders as before.
+        #[serde(default, skip_serializing_if = "is_false")]
+        archived_only: bool,
     },
     /// A structured background completion notice for TUI scrollback display.
     /// Unlike `BackgroundCompleted` (the transient arrival/drain signal),
@@ -888,6 +894,9 @@ pub enum AgentEvent {
         kind: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cancellation_source: Option<CancellationSource>,
+        /// See [`SessionEntry::BackgroundCompletion::archived_only`].
+        #[serde(default, skip_serializing_if = "is_false")]
+        archived_only: bool,
     },
     Usage {
         /// Input tokens of the most recent regular turn, approximating the
@@ -1054,6 +1063,16 @@ pub enum SessionEntry {
         /// entries persisted before cancellation provenance existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cancellation_source: Option<CancellationSource>,
+        /// INTERNAL delivery marker (never a caller parameter): `true` means
+        /// this completion is archive/panel material only — the main
+        /// session's model learns about it through the one batched Notice an
+        /// idle turn commits, never through the report itself. `false`
+        /// (default, and every legacy row) keeps the original behavior: the
+        /// report enters the next provider request. It is per-ENTRY, so an
+        /// upgrade never retroactively hides reports that were already
+        /// delivered, and subagents are simply never marked.
+        #[serde(default, skip_serializing_if = "is_false")]
+        archived_only: bool,
     },
     /// A new session forked from an existing one (provenance only; never
     /// sent to the provider). Two marker generations share this shape:
@@ -1328,6 +1347,11 @@ struct ContextItem {
     actual_user: bool,
     /// Never bound (the newest `read_output` page the model asked for).
     keep_full: bool,
+    /// Whether the provider REQUEST copy may contain this item yet. False
+    /// only for a deferred background completion that no batch marker proves
+    /// delivered; the canonical context (compaction input, transcript) keeps
+    /// the item regardless.
+    model_visible: bool,
 }
 
 impl ContextItem {
@@ -1340,6 +1364,7 @@ impl ContextItem {
             field_total: None,
             actual_user: false,
             keep_full: false,
+            model_visible: true,
         }
     }
 }
@@ -1434,6 +1459,16 @@ pub struct Agent {
     /// from history, and cleared only when the model is replaced
     /// ([`Self::set_model`]).
     omitted_images: HashSet<String>,
+    /// Main-session deferred background delivery: an ordinary completion is
+    /// persisted and shown immediately (task panel / transcript / archive)
+    /// but NEVER enters the provider context — the model reads it through
+    /// the one batched `Notice` summary an idle turn commits. Subagents and
+    /// btw forks keep the immediate behavior and never set this.
+    deferred_background_delivery: bool,
+    /// In-memory cursor over the completions already summarized by a batch
+    /// Notice (never persisted: a restart does not re-report, and the full
+    /// text stays readable through `history`/`read_output`).
+    background_reported_upto: usize,
 }
 
 impl Agent {
@@ -1473,7 +1508,95 @@ impl Agent {
             older_route: None,
             compaction_mode: CompactionMode::Main,
             omitted_images: HashSet::new(),
+            deferred_background_delivery: false,
+            background_reported_upto: 0,
         }
+    }
+
+    /// Enable main-session deferred background delivery (see the field docs).
+    /// The session factory sets it for the main agent only: delegated
+    /// subagents, btw forks and one-shot children keep the immediate
+    /// behavior their `FinishWhenIdle` contract depends on.
+    pub fn with_deferred_background_delivery(mut self) -> Self {
+        self.deferred_background_delivery = true;
+        self.reset_background_reporting();
+        self
+    }
+
+    /// Forget the batch cursor on (re)load: a restarted session does not
+    /// re-report old completions — their full text stays readable through
+    /// `history`/`read_output`.
+    fn reset_background_reporting(&mut self) {
+        self.background_reported_upto = self.history.len();
+    }
+
+    /// The one batched, model-facing summary of every completion this session
+    /// has shown but not yet reported: id + label (+ delegate child session
+    /// id), a short preview, and the `read_output` ref that pages the FULL
+    /// persisted report. It never claims a test result or a success.
+    pub(crate) fn background_batch_notice(&self) -> Option<String> {
+        if !self.deferred_background_delivery {
+            return None;
+        }
+        let mut lines: Vec<String> = Vec::new();
+        for (offset, entry) in self.history[self.background_reported_upto.min(self.history.len())..]
+            .iter()
+            .enumerate()
+        {
+            let SessionEntry::BackgroundCompletion {
+                id,
+                output,
+                label,
+                kind,
+                archived_only: true,
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            if lines.is_empty() {
+                lines.push("[background completions delivered as a batch]".to_owned());
+                lines.push(
+                    "Full reports are persisted in this session (panel + transcript); read one \
+                     with the `read_output` ref below or with the `history` tool."
+                        .to_owned(),
+                );
+            }
+            let tag = background_session_tag(kind.as_deref(), output).unwrap_or_default();
+            let title = match label.as_ref().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+                Some(label) => format!(" #{id} {label}{tag}"),
+                None => format!(" #{id}{tag}"),
+            };
+            lines.push(format!("-{title}"));
+            let index = self.background_reported_upto + offset;
+            match self
+                .entry_locations
+                .get(index)
+                .and_then(|location| location.as_ref())
+            {
+                Some(location) => {
+                    let receipt = crate::output_receipt::issue_direct(location, FieldId::BgOutput);
+                    lines.push(
+                        "  preview (bounded; read the full report before judging the outcome):"
+                            .to_string(),
+                    );
+                    lines.push(format!("  {}", bounded_preview(output)));
+                    lines.push(format!("  full report: read_output ref={receipt}"));
+                }
+                // No located key (legacy/in-memory): nothing pages the report,
+                // so say where the text lives instead of pointing nowhere.
+                None => lines.push(format!(
+                    "  full report: {} bytes persisted in this session (history entry)",
+                    output.len()
+                )),
+            }
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// The batch Notice was committed: those completions are reported.
+    pub(crate) fn mark_background_reported(&mut self) {
+        self.background_reported_upto = self.history.len();
     }
 
     /// A clone of the ingress this agent's tools use for background events.
@@ -1832,6 +1955,7 @@ impl Agent {
         self.inherited = 0;
         self.older_route = None;
         self.history = history;
+        self.reset_background_reporting();
     }
 
     /// Mark the leading history entries inherited read-only from a zero-copy
@@ -2014,6 +2138,9 @@ impl Agent {
     pub fn context_request(&self) -> Vec<Message> {
         self.repaired_items()
             .into_iter()
+            // An undelivered completion is persisted and displayed, but the
+            // provider request must not contain it before its batch turn.
+            .filter(|item| item.model_visible)
             .map(|item| self.project_item(&item))
             .collect()
     }
@@ -2110,6 +2237,7 @@ impl Agent {
                 field_total: None,
                 actual_user: false,
                 keep_full: false,
+                model_visible: true,
             });
             // The compaction's retained tail is persisted inside the
             // compaction entry: its located key is the compaction entry's,
@@ -2146,6 +2274,7 @@ impl Agent {
                     field_total: Some(retained_total),
                     actual_user: is_user && Some(i) == current_prompt_at,
                     keep_full: false,
+                    model_visible: true,
                 });
             }
             start = index + 1;
@@ -2162,6 +2291,7 @@ impl Agent {
                     field_total: None,
                     actual_user: matches!(message, Message::User { .. }),
                     keep_full: false,
+                    model_visible: true,
                 }),
                 // Notices are system-injected events; surface them to the
                 // model as user messages so the model reacts to background
@@ -2179,15 +2309,18 @@ impl Agent {
                     field_total: None,
                     actual_user: false,
                     keep_full: false,
+                    model_visible: true,
                 }),
-                // Structured background completions: same surface as
-                // before, but the header (id + label) is never bounded —
-                // only the output field carries a receipt when oversized.
+                // Structured background completion. The canonical context
+                // keeps the full report; the REQUEST copy may carry it only
+                // when it is NOT archive-only (the main session's completions
+                // are reported by the batched Notice instead).
                 SessionEntry::BackgroundCompletion {
                     id,
                     output,
                     label,
                     kind,
+                    archived_only,
                     ..
                 } => {
                     // Delegate completions also name the child's session id
@@ -2208,6 +2341,11 @@ impl Agent {
                         field_total: None,
                         actual_user: false,
                         keep_full: false,
+                        // Archive-only completions never reach the provider;
+                        // their batched Notice is the model-facing form.
+                        // Legacy and subagent rows (`false`) project exactly
+                        // as before.
+                        model_visible: !archived_only,
                     });
                 }
                 // Fork provenance is audit/display only; never put it on
@@ -2424,7 +2562,15 @@ impl Agent {
         // The canonical FULL context (lossless; never bounded here) and its
         // item metadata. The bounded compaction REQUEST is derived from the
         // same items below; the retained projection is reconstructed below.
-        let items = self.repaired_items();
+        // Undelivered completions are NOT part of the compaction input: they
+        // are preserved outside the summary (`history_items` re-appends them
+        // after it) and delivered later by their own batch turn. Compaction
+        // is never blocked by a pending report.
+        let items: Vec<ContextItem> = self
+            .repaired_items()
+            .into_iter()
+            .filter(|item| item.model_visible)
+            .collect();
         let context: Vec<Message> = items.iter().map(|item| item.message.clone()).collect();
         // Every session — main agent or delegated subagent — selects the SAME
         // bounded tail: the last RETAIN_TAIL messages, with no special case
@@ -2919,7 +3065,11 @@ impl Agent {
                 status,
                 kind,
                 cancellation_source,
+                archived_only: _,
             } => {
+                // The session's own policy decides the delivery marker; the
+                // tool only ever sends `false`.
+                let archived_only = self.deferred_background_delivery;
                 self.pending_background
                     .push_back(SessionEntry::BackgroundCompletion {
                         id,
@@ -2932,6 +3082,7 @@ impl Agent {
                         status: status.clone(),
                         kind: kind.clone(),
                         cancellation_source,
+                        archived_only,
                     });
                 if fanout && let Some(subscriber) = &self.subscriber {
                     let _ = subscriber.send(AgentEvent::BackgroundCompleted {
@@ -2945,6 +3096,7 @@ impl Agent {
                         status: status.clone(),
                         kind: kind.clone(),
                         cancellation_source,
+                        archived_only,
                     });
                 }
                 Some((
@@ -2982,6 +3134,16 @@ impl Agent {
 
     pub(crate) fn peek_background_entry(&self) -> Option<SessionEntry> {
         self.pending_background.front().cloned()
+    }
+
+    /// Whether any queued background ingress must be seen by the model.
+    pub(crate) fn has_pending_model_ingress(&self) -> bool {
+        self.pending_background.iter().any(|entry| {
+            matches!(
+                entry,
+                SessionEntry::Notice { .. } | SessionEntry::BackgroundCompletion { .. }
+            )
+        })
     }
 
     pub(crate) fn ack_background_entry(&mut self) {
@@ -3071,6 +3233,30 @@ pub(crate) fn background_session_tag(kind: Option<&str>, output: &str) -> Option
         .or_else(|| first.strip_prefix("fork session: "))?
         .trim();
     (!id.is_empty()).then(|| format!(" [session: {id}]"))
+}
+
+/// Bytes of a completion's output shown verbatim in the batched Notice. The
+/// Notice is a SIGNAL with a pointer, never a stand-in for the report: a long
+/// build log must not swallow the turn's context, and no preview may be read
+/// as a verdict.
+const BACKGROUND_NOTICE_PREVIEW_BYTES: usize = 512;
+
+/// A short, UTF-8-safe preview of one completion's output for the batch
+/// Notice. It states how much it shows and never asserts a result.
+fn bounded_preview(output: &str) -> String {
+    if output.len() <= BACKGROUND_NOTICE_PREVIEW_BYTES {
+        return output.to_owned();
+    }
+    let shown = crate::output_receipt::utf8_back_boundary(
+        output.as_bytes(),
+        BACKGROUND_NOTICE_PREVIEW_BYTES,
+    );
+    format!(
+        "{}\n  … ({} of {} bytes shown)",
+        &output[..shown],
+        shown,
+        output.len()
+    )
 }
 
 pub fn preview(text: &str, max_chars: usize) -> String {

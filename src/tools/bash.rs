@@ -307,6 +307,7 @@ impl Tool for Bash {
                     // guidance is delivered by the runner as a separate
                     // user-shaped Notice on the next provider request, so a
                     // background task is not followed by sleep/poll busywork.
+                    // An inbox receipt also says how to find the report.
                     ToolOutput {
                         content: receipt,
                         images: Vec::new(),

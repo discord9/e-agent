@@ -4438,6 +4438,7 @@ mod tests {
                 text: "[background task 1 completed]\nexit: 0".into(),
             },
             SessionEntry::BackgroundCompletion {
+                archived_only: false,
                 id: 2,
                 output: "exit code: 0\nstdout:\nbuilt successfully\nstderr:\n".into(),
                 label: None,
@@ -4451,6 +4452,7 @@ mod tests {
             },
             // Entry with a label to verify serde roundtrip with label.
             SessionEntry::BackgroundCompletion {
+                archived_only: false,
                 id: 3,
                 output: "some output".into(),
                 label: Some("build project".into()),
@@ -4508,6 +4510,7 @@ mod tests {
 
         let entries = vec![
             SessionEntry::BackgroundCompletion {
+                archived_only: false,
                 id: 1,
                 output: "old".into(),
                 label: None,
@@ -4520,6 +4523,7 @@ mod tests {
                 cancellation_source: None,
             },
             SessionEntry::BackgroundCompletion {
+                archived_only: false,
                 id: 2,
                 output: "exit code: 3\nstdout:\n\nstderr:\n".into(),
                 label: Some("build".into()),
@@ -4564,6 +4568,7 @@ mod tests {
         // with a different payload (id=2). A second completion lands at
         // seq 1. Physical rows for seq 0: 2 (one superseded, one winning).
         let first = serde_json::to_string(&SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id: 1,
             output: "v1".into(),
             label: None,
@@ -4577,6 +4582,7 @@ mod tests {
         })
         .unwrap();
         let retried = serde_json::to_string(&SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id: 2,
             output: "v2".into(),
             label: None,
@@ -4590,6 +4596,7 @@ mod tests {
         })
         .unwrap();
         let second = serde_json::to_string(&SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id: 3,
             output: "latest".into(),
             label: None,
@@ -6976,6 +6983,7 @@ mod tests {
                 no_current_prompt: false,
             },
             SessionEntry::BackgroundCompletion {
+                archived_only: false,
                 id: 7,
                 output: format!("{marker} {name_marker}"),
                 label: None,

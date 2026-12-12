@@ -547,8 +547,18 @@ async fn consume_stderr_events(mut events: tokio::sync::broadcast::Receiver<Agen
                 preview(&content, 500)
             ),
             AgentEvent::BackgroundCompleted {
-                id, output, label, ..
+                id,
+                output,
+                label,
+                archived_only,
+                ..
             } => {
+                if archived_only {
+                    // Main session: the report is panel/transcript archive
+                    // material. The REPL chat is not interrupted; the batched
+                    // Notice (with the read pointers) arrives when idle.
+                    continue;
+                }
                 let title = label
                     .as_deref()
                     .filter(|l| !l.trim().is_empty())
@@ -557,9 +567,18 @@ async fn consume_stderr_events(mut events: tokio::sync::broadcast::Receiver<Agen
                 eprintln!(
                     "background task {id} finished{title}: {}",
                     preview(&output, 500)
-                )
+                );
             }
-            AgentEvent::BackgroundCompletionNotice { output, .. } => {
+            AgentEvent::BackgroundCompletionNotice {
+                output,
+                archived_only,
+                ..
+            } => {
+                if archived_only {
+                    // See the previous arm: archive-only reports never
+                    // interrupt the REPL chat.
+                    continue;
+                }
                 // REPL/stderr: show a finite preview with middle ellipsis
                 let lines: Vec<&str> = output.lines().collect();
                 if lines.len() <= 8 && output.len() <= 500 {

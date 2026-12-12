@@ -1066,6 +1066,7 @@ impl BackgroundTasks {
                 }
                 ForegroundRoute::Adopted => {
                     let _ = sender.send(AgentEvent::BackgroundCompleted {
+                        archived_only: false,
                         id,
                         output,
                         label: Some(completion_label),
@@ -1161,6 +1162,7 @@ impl BackgroundTasks {
             |_| {},
             move |id, output, trace| {
                 let _ = sender.send(AgentEvent::BackgroundCompleted {
+                    archived_only: false,
                     id,
                     output,
                     label: Some(completion_label.clone()),
@@ -1465,6 +1467,7 @@ impl BackgroundTasks {
             work,
             move |id, output, trace| {
                 let _ = sender.send(AgentEvent::BackgroundCompleted {
+                    archived_only: false,
                     id,
                     output,
                     label: Some(completion_label.clone()),

@@ -655,6 +655,7 @@ async fn concurrent_first_installs_serialize_and_leave_exact_v4_layout() {
                 Some(policy.clone()),
                 None,
                 None,
+                crate::agent::Delivery::Notify,
             )
             .unwrap();
         assert!(started.contains("started background task"), "{started}");

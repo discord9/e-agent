@@ -509,7 +509,8 @@ function handleSSEBlock(block, id, wsId, epoch) {
         user_prompt:"UserPrompt", assistant_text:"AssistantText", assistant_delta:"AssistantDelta",
         reasoning_delta:"ReasoningDelta", tool_call:"ToolCall", tool_result:"ToolResult",
         notice:"Notice", display:"Display", error:"Error", background_completed:"BackgroundCompleted",
-        background_completion_notice:"BackgroundCompletionNotice", goal_updated:"GoalUpdated", usage:"Usage" };
+        background_completion_notice:"BackgroundCompletionNotice",
+        goal_updated:"GoalUpdated", usage:"Usage" };
       const name = TYPE[ev.type];
       if (!name || (!item.transient && !item.after_head)) continue;
       const payload = ev.data !== undefined ? ev.data : ev;
@@ -702,6 +703,12 @@ function applyLiveEvent(name, payload) {
     case "BackgroundCompleted":
     case "BackgroundCompletionNotice": {
       const p = (payload && typeof payload === "object") ? payload : {};
+      // archived_only === true：新 Main 的完成在落库时发出、只服务任务面板
+      // （进入本函数前已按事件 pollTasks），绝不插入聊天、也不 freezeAssistant
+      // ——正在流式输出的回复不会被工具边界的完成事件切成两段。
+      // 字段缺失/false（旧记录、子代理）一律保持旧渲染方式；空闲批量送达是
+      // 普通持久化 Notice，照常走 Notice 分支显示。
+      if (p.archived_only === true) break;
       // delegate 后台完成（output 以 "subagent session: " 开头）走专门渲染，
       // 其余（bash 等）保持 appendNoticeLong 路径
       appendBackgroundCompletion(p.id ?? "?", p.label,

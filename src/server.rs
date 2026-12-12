@@ -4921,6 +4921,7 @@ fn event_payload(event: &AgentEvent) -> serde_json::Value {
             status,
             kind,
             cancellation_source,
+            archived_only,
         }
         | AgentEvent::BackgroundCompletionNotice {
             id,
@@ -4933,6 +4934,7 @@ fn event_payload(event: &AgentEvent) -> serde_json::Value {
             status,
             kind,
             cancellation_source,
+            archived_only,
         } => {
             let mut payload = json!({
                 "id": id,
@@ -4944,6 +4946,10 @@ fn event_payload(event: &AgentEvent) -> serde_json::Value {
                 "signal": signal,
                 "status": status,
                 "kind": kind,
+                // Main-session completions are archive/panel material: the
+                // chat must not insert the report before its batch Notice.
+                // Legacy/subagent events carry `false` and render as before.
+                "archived_only": archived_only,
             });
             if let Some(source) = cancellation_source {
                 payload["cancellation_source"] = json!(source);
@@ -6374,6 +6380,7 @@ mod tests {
         assert_eq!(name(&AgentEvent::Error("x".into())), "Error");
         assert_eq!(
             name(&AgentEvent::BackgroundCompleted {
+                archived_only: false,
                 id: 1,
                 output: "o".into(),
                 label: None,
@@ -6389,6 +6396,7 @@ mod tests {
         );
         assert_eq!(
             name(&AgentEvent::BackgroundCompletionNotice {
+                archived_only: false,
                 id: 1,
                 output: "o".into(),
                 label: None,
@@ -6482,6 +6490,7 @@ mod tests {
         );
         assert_eq!(
             event_payload(&AgentEvent::BackgroundCompleted {
+                archived_only: false,
                 id: 7,
                 output: "ok".into(),
                 label: Some("cargo".into()),
@@ -6496,10 +6505,11 @@ mod tests {
             json!({"id": 7, "output": "ok", "label": "cargo",
                    "started_at_ms": null, "duration_ms": null, "exit_code": null,
                    "signal": null, "status": null, "kind": null,
-                   "cancellation_source": "user"})
+                   "cancellation_source": "user", "archived_only": false})
         );
         assert_eq!(
             event_payload(&AgentEvent::BackgroundCompletionNotice {
+                archived_only: false,
                 id: 7,
                 output: "ok".into(),
                 label: None,
@@ -6513,7 +6523,8 @@ mod tests {
             }),
             json!({"id": 7, "output": "ok", "label": null,
                    "started_at_ms": 1_700_000_000_000u64, "duration_ms": 42, "exit_code": 0,
-                   "signal": null, "status": "completed", "kind": "bash"})
+                   "signal": null, "status": "completed", "kind": "bash",
+                   "archived_only": false})
         );
         assert_eq!(
             event_payload(&AgentEvent::Usage {
@@ -6553,6 +6564,7 @@ mod tests {
             AgentEvent::ReasoningDelta("思考".into()),
             AgentEvent::Notice("后台任务完成".into()),
             AgentEvent::BackgroundCompletionNotice {
+                archived_only: false,
                 id: 1,
                 output: "done".into(),
                 label: None,

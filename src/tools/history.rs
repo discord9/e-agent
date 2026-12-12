@@ -1126,6 +1126,7 @@ mod tests {
             no_current_prompt: false,
         });
         entries.push(SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id: 1,
             output: "needle excluded".into(),
             label: None,
@@ -2203,6 +2204,7 @@ mod tests {
         let entries = vec![
             notice("filler"),
             SessionEntry::BackgroundCompletion {
+                archived_only: false,
                 id: 7,
                 output: receipt.into(),
                 label: Some("review the diff".into()),
@@ -2261,6 +2263,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let output = format!("head-marker\n{}\ntail-marker", "y".repeat(12 * 1024));
         let entry = SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id: 9,
             output: output.clone(),
             label: None,
@@ -2628,6 +2631,7 @@ mod tests {
                 &b,
                 "theirs",
                 &[SessionEntry::BackgroundCompletion {
+                    archived_only: false,
                     id: 3,
                     output: output.clone(),
                     label: None,

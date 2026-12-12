@@ -108,6 +108,7 @@ impl Tool for ScriptedBackgroundTool {
                 gate.notified().await;
             }
             let _ = sender.send(AgentEvent::BackgroundCompleted {
+                archived_only: false,
                 id: 1,
                 output: "exit code: 0\nstdout:\ndone\nstderr:\n".into(),
                 label: None,
@@ -143,6 +144,7 @@ fn send_background_notices(sender: mpsc::UnboundedSender<AgentEvent>, send_compl
     let _ = sender.send(AgentEvent::Notice("stall warning".into()));
     if send_completion {
         let _ = sender.send(AgentEvent::BackgroundCompleted {
+            archived_only: false,
             id: 1,
             output: "done".into(),
             label: Some("cmd".into()),
@@ -2207,6 +2209,7 @@ fn background_completion_entry_serde_old_and_new() {
     );
     // Roundtrip with a label
     let entry = SessionEntry::BackgroundCompletion {
+        archived_only: false,
         id: 43,
         output: "done".into(),
         label: Some("build project".into()),
@@ -2227,6 +2230,7 @@ fn background_completion_entry_serde_old_and_new() {
     assert_eq!(deserialized, entry);
     // Roundtrip with None label (serialized without label field)
     let entry_none = SessionEntry::BackgroundCompletion {
+        archived_only: false,
         id: 44,
         output: "done".into(),
         label: None,
@@ -2283,6 +2287,7 @@ fn background_completion_trace_fields_serde_roundtrip() {
     // New fields serialize (present) and are omitted when None — the wire
     // shape of old sessions stays byte-compatible.
     let full = SessionEntry::BackgroundCompletion {
+        archived_only: false,
         id: 9,
         output: "out".into(),
         label: None,
@@ -2308,6 +2313,7 @@ fn background_completion_trace_fields_serde_roundtrip() {
 
     // None trace fields are skipped entirely (no "duration_ms": null noise).
     let minimal = SessionEntry::BackgroundCompletion {
+        archived_only: false,
         id: 1,
         output: "o".into(),
         label: None,
@@ -2361,6 +2367,7 @@ fn context_formats_background_completion_with_label_variants() {
             vec![],
         );
         agent.restore_history(vec![SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id: 7,
             output: "full output text\nwith multiple\nlines".into(),
             label,
@@ -2417,6 +2424,7 @@ fn context_tags_delegate_completion_notice_with_session_id() {
             vec![],
         );
         agent.restore_history(vec![SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id: 7,
             output,
             label: Some("review".into()),
@@ -2464,6 +2472,7 @@ fn background_completion_and_notice_coexist_in_context() {
             text: "[background task 1 completed]\nold style".into(),
         },
         SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id: 2,
             output: "new style".into(),
             label: None,
@@ -2529,6 +2538,7 @@ fn context_is_full_and_lossless_for_background_completions() {
         vec![],
     );
     agent.restore_history(vec![SessionEntry::BackgroundCompletion {
+        archived_only: false,
         id: 1,
         output: output.clone(),
         label: None,
@@ -2580,12 +2590,274 @@ fn context_is_full_for_notices_and_compaction_summaries() {
     assert!(matches!(&msgs[1], Message::User { content, .. } if content == &huge));
 }
 
+/// A long batch report stays out of the notice (which is bounded) and is
+/// reachable through two `read_output` pages: the default page ends before the
+/// deep marker, and the second hop (its `next_offset`) returns it.
+#[tokio::test]
+async fn long_report_is_reachable_through_two_read_output_pages() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let session = "long-batch".to_owned();
+    let deep = "DEEP-MIDDLE-MARKER";
+    let output = format!("HEAD\n{}{}{}", "x".repeat(13_000), deep, "y".repeat(200));
+    assert!(output.len() > 12_288);
+    let store = crate::session_store::SessionStore::Jsonl;
+    let entry = SessionEntry::BackgroundCompletion {
+        archived_only: true,
+        id: 77,
+        output: output.clone(),
+        label: Some("long".into()),
+        started_at_ms: None,
+        duration_ms: None,
+        exit_code: None,
+        signal: None,
+        status: None,
+        kind: Some("bash".into()),
+        cancellation_source: None,
+    };
+    let locations = store
+        .append_located(root, &session, std::slice::from_ref(&entry))
+        .await
+        .unwrap();
+    let mut agent = Agent::new(
+        Box::new(ScriptedModel {
+            replies: vec![],
+            requests: Arc::new(Mutex::new(Vec::new())),
+            delays: Default::default(),
+        }),
+        vec![],
+    )
+    .with_deferred_background_delivery();
+    agent.apply_entry_located(entry, locations.into_iter().next());
+
+    let notice = agent.background_batch_notice().expect("a batch notice");
+    assert!(
+        notice.len() < 2048,
+        "the notice stays bounded: {}",
+        notice.len()
+    );
+    assert!(!notice.contains(deep), "the deep marker is not previewed");
+    let reference = notice
+        .split("read_output ref=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("a read_output ref")
+        .to_owned();
+
+    let first = crate::tools::output::execute(&store, root, &session, &reference, 0, 12_288)
+        .await
+        .unwrap();
+    assert!(
+        !first.contains(deep),
+        "page one cannot reach the deep marker"
+    );
+    let page: serde_json::Value = serde_json::from_str(&first).unwrap();
+    let next = page["next_offset"].as_u64().expect("a next page");
+    let second =
+        crate::tools::output::execute(&store, root, &session, &reference, next as usize, 12_288)
+            .await
+            .unwrap();
+    assert!(
+        second.contains(deep),
+        "the second hop reaches the middle report"
+    );
+    assert!(
+        second.contains(&"y".repeat(200)),
+        "the whole report is retrievable"
+    );
+}
+
+// ── Deferred main-session delivery (archived_only) ──────────────────
+
+/// A main-session completion is archive/panel material: the canonical
+/// context still holds the whole report (transcript/compaction readers), but
+/// the provider request excludes it entirely — the batched Notice is its
+/// model-facing form.
 #[test]
-fn context_request_passes_small_outputs_through_byte_identical() {
-    // A background-completion output at or below the projection threshold
-    // passes through the REQUEST copy byte-identical — no marker, no
-    // receipt, no truncation (the bounded projection only engages on
-    // oversized fields).
+fn archived_only_completion_never_reaches_the_provider_request() {
+    let mut agent = Agent::new(
+        Box::new(ScriptedModel {
+            replies: vec![],
+            requests: Arc::new(Mutex::new(Vec::new())),
+            delays: Default::default(),
+        }),
+        vec![],
+    )
+    .with_deferred_background_delivery();
+    let root = tempfile::tempdir().unwrap();
+    let session = "archived-only".to_owned();
+    let entry = SessionEntry::BackgroundCompletion {
+        archived_only: true,
+        id: 5,
+        output: "ARCHIVED-REPORT-BODY".into(),
+        label: Some("build".into()),
+        started_at_ms: None,
+        duration_ms: None,
+        exit_code: None,
+        signal: None,
+        status: None,
+        kind: Some("bash".into()),
+        cancellation_source: None,
+    };
+    let payload = serde_json::to_string(&entry).unwrap();
+    let mut location = jsonl_location(root.path(), &session, 0);
+    location.entry_hash = crate::session_store::entry_payload_hash(&payload);
+    agent.apply_entry_located(entry, Some(location));
+
+    // Canonical context (what a transcript reader/compaction sees) is whole.
+    let canonical = agent.context();
+    assert!(
+        canonical.iter().any(|message| matches!(
+            message,
+            Message::User { content, .. } if content.contains("ARCHIVED-REPORT-BODY")
+        )),
+        "canonical context must keep the full report: {canonical:?}"
+    );
+    // The provider request does not contain it, in any form.
+    let request = agent.context_request();
+    assert!(
+        !request.iter().any(|message| matches!(
+            message,
+            Message::User { content, .. } if content.contains("ARCHIVED-REPORT-BODY")
+        )),
+        "an archived completion must never reach the provider: {request:?}"
+    );
+}
+
+/// Every row written before this marker existed (and every subagent row)
+/// deserializes as `archived_only: false` and keeps the original immediate
+/// projection — an upgrade never hides an already-delivered report.
+#[test]
+fn legacy_completion_still_enters_the_provider_request() {
+    let legacy_json =
+        r#"{"type":"background_completion","id":3,"output":"LEGACY-REPORT","label":"old"}"#;
+    let entry: SessionEntry = serde_json::from_str(legacy_json).unwrap();
+    assert!(matches!(
+        &entry,
+        SessionEntry::BackgroundCompletion {
+            archived_only: false,
+            ..
+        }
+    ));
+    let mut agent = Agent::new(
+        Box::new(ScriptedModel {
+            replies: vec![],
+            requests: Arc::new(Mutex::new(Vec::new())),
+            delays: Default::default(),
+        }),
+        vec![],
+    )
+    .with_deferred_background_delivery();
+    agent.restore_history(vec![entry]);
+    // The restored cursor starts after the loaded rows (no resume re-report).
+    assert!(agent.background_batch_notice().is_none());
+    let request = agent.context_request();
+    assert!(
+        request.iter().any(|message| matches!(
+            message,
+            Message::User { content, .. } if content.contains("LEGACY-REPORT")
+        )),
+        "a legacy completion keeps the original projection: {request:?}"
+    );
+}
+
+/// The one batched Notice: id + label (+ delegate child session id), a
+/// bounded preview, and the `read_output` ref that pages the full persisted
+/// report. Each completion is reported exactly once, and the text asserts no
+/// test result or success.
+#[test]
+fn background_batch_notice_summarizes_once_with_read_pointers() {
+    let mut agent = Agent::new(
+        Box::new(ScriptedModel {
+            replies: vec![],
+            requests: Arc::new(Mutex::new(Vec::new())),
+            delays: Default::default(),
+        }),
+        vec![],
+    )
+    .with_deferred_background_delivery();
+    let root = tempfile::tempdir().unwrap();
+    let session = "batch-notice".to_owned();
+    let child = "sub-0123456789abcdef0123456789abcdef";
+    let long_output = format!(
+        "HEAD-MARKER\n{}{}",
+        "x".repeat(2048),
+        "OMITTED-MIDDLE-MARKER"
+    );
+    let entries = vec![
+        SessionEntry::BackgroundCompletion {
+            archived_only: true,
+            id: 21,
+            output: long_output.clone(),
+            label: Some("cargo test".into()),
+            started_at_ms: None,
+            duration_ms: None,
+            exit_code: None,
+            signal: None,
+            status: None,
+            kind: Some("bash".into()),
+            cancellation_source: None,
+        },
+        SessionEntry::BackgroundCompletion {
+            archived_only: true,
+            id: 22,
+            output: format!("subagent session: {child}\nchild answer"),
+            label: Some("fixer".into()),
+            started_at_ms: None,
+            duration_ms: None,
+            exit_code: None,
+            signal: None,
+            status: None,
+            kind: Some("delegate".into()),
+            cancellation_source: None,
+        },
+    ];
+    for (ordinal, entry) in entries.into_iter().enumerate() {
+        let payload = serde_json::to_string(&entry).unwrap();
+        let mut location = jsonl_location(root.path(), &session, ordinal as i64);
+        location.entry_hash = crate::session_store::entry_payload_hash(&payload);
+        agent.apply_entry_located(entry, Some(location));
+    }
+
+    let text = agent.background_batch_notice().expect("a batch notice");
+    assert!(text.contains("#21 cargo test"), "{text}");
+    assert!(
+        text.contains(&format!("#22 fixer [session: {child}]")),
+        "{text}"
+    );
+    assert!(
+        text.contains("HEAD-MARKER"),
+        "a preview must be shown: {text}"
+    );
+    assert!(
+        !text.contains("OMITTED-MIDDLE-MARKER"),
+        "the preview must be bounded: {text}"
+    );
+    assert!(text.contains("read_output ref=eout1.0.b"), "{text}");
+    assert!(text.contains("read_output ref=eout1.1.b"), "{text}");
+    assert!(text.contains("read the full report"), "{text}");
+    for forbidden in ["passed", "succeeded", "success", "failed"] {
+        assert!(
+            !text.to_ascii_lowercase().contains(forbidden),
+            "the notice must not assert a result ({forbidden}): {text}"
+        );
+    }
+    // It also persists as a model-visible Notice, never as a completion.
+    assert!(text.starts_with("[background completions delivered as a batch]"));
+
+    agent.mark_background_reported();
+    assert!(
+        agent.background_batch_notice().is_none(),
+        "each completion is reported exactly once"
+    );
+}
+
+#[test]
+fn context_request_passes_legacy_small_outputs_through_byte_identical() {
+    // A completion that is NOT archive-only (every legacy row, and every
+    // subagent completion) keeps the original request projection: an output
+    // at or below the projection threshold passes through byte-identical —
+    // no marker, no receipt, no truncation.
 
     let output = "small output\n".repeat(10);
     assert!(output.len() <= PROJECTION_THRESHOLD);
@@ -2601,6 +2873,7 @@ fn context_request_passes_small_outputs_through_byte_identical() {
     let session = "proj-small".to_owned();
     let mut location = jsonl_location(root.path(), &session, 0);
     let payload = serde_json::to_string(&SessionEntry::BackgroundCompletion {
+        archived_only: false,
         id: 1,
         output: output.clone(),
         label: None,
@@ -2616,6 +2889,7 @@ fn context_request_passes_small_outputs_through_byte_identical() {
     location.entry_hash = crate::session_store::entry_payload_hash(&payload);
     agent.restore_located(
         vec![SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id: 1,
             output: output.clone(),
             label: None,
@@ -2659,6 +2933,7 @@ fn context_request_bounds_oversized_background_completion_with_receipt() {
     let mut location = jsonl_location(root.path(), &session, 0);
     // The entry hash is the sha256 of the exact persisted payload.
     let payload = serde_json::to_string(&SessionEntry::BackgroundCompletion {
+        archived_only: false,
         id: 1,
         output: output.clone(),
         label: None,
@@ -2674,6 +2949,7 @@ fn context_request_bounds_oversized_background_completion_with_receipt() {
     location.entry_hash = crate::session_store::entry_payload_hash(&payload);
     agent.restore_located(
         vec![SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id: 1,
             output: output.clone(),
             label: None,
@@ -3038,6 +3314,7 @@ async fn compaction_retained_stays_full_and_request_is_bounded() {
     let session = "proj-test".to_owned();
     let mut loc = jsonl_location(root.path(), &session, 0);
     let completion = SessionEntry::BackgroundCompletion {
+        archived_only: false,
         id: 9,
         output: huge.clone(),
         label: None,
@@ -3227,6 +3504,7 @@ async fn main_compaction_provenance_ignores_background_completion() {
         // A background completion AFTER the turn: user-shaped, NOT the
         // current prompt.
         SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id: 7,
             output: "bg output".into(),
             label: None,
@@ -3618,6 +3896,7 @@ fn fork_prefix_default_cuts_at_last_completed_turn_and_drops_tail() {
         text: "[background task 1 completed]\nzzz".into(),
     });
     entries.push(SessionEntry::BackgroundCompletion {
+        archived_only: false,
         id: 9,
         output: "output".into(),
         label: None,
