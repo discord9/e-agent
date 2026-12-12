@@ -3286,12 +3286,17 @@ impl SessionRunner {
     /// Arm the one ordinary Background request. A deferred completion batch
     /// is presented only by a turn armed FOR it: a turn that exists for a
     /// Notice keeps its own reaction and the batch waits for the next truly
-    /// idle arm.
+    /// idle arm. With nothing to present and nothing to react to, nothing is
+    /// armed: a Cancel-paused batch (like one already presented) is
+    /// archive-only until a normal user turn, and a request it woke would
+    /// carry no new context while revoking the cancel.
     fn arm_background_turn(&mut self) {
+        if !self.pending_regular_reaction && !self.deliverable_background_pending() {
+            return;
+        }
         self.armed_trigger = Some(RunnerTrigger::Background);
-        self.background_delivery_armed = self.pending_background_delivery
-            && !self.pending_regular_reaction
-            && !self.background_delivery_after_cancel;
+        self.background_delivery_armed =
+            self.pending_background_delivery && !self.pending_regular_reaction;
     }
 
     /// Cancel disarms the live continuation without affecting background work.

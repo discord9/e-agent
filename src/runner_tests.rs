@@ -9264,6 +9264,250 @@ async fn cancel_does_not_restart_main_with_an_immediate_batch() {
     task.join().await.unwrap();
 }
 
+/// A Cancel that lands BEFORE any report is archived still pauses the deferred
+/// batch: a MAIN completion arriving afterwards is durably archived (never
+/// left unprocessed), but it may not start a provider request of its own — such
+/// a request would present nothing and revoke the cancel. An independent
+/// ordinary Notice still gets its reaction turn and never consumes the paused
+/// batch, and the next real user turn re-arms the batch, which is delivered
+/// exactly once.
+#[tokio::test]
+async fn cancel_does_not_wake_an_empty_request_for_a_late_completion() {
+    struct HeldRoundModel {
+        calls: Arc<Mutex<Vec<Vec<Message>>>>,
+        gate: Arc<Notify>,
+    }
+    #[async_trait]
+    impl Model for HeldRoundModel {
+        async fn complete(
+            &mut self,
+            messages: &[Message],
+            _: &[ToolSpec],
+            _: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+        ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+            self.calls.lock().unwrap().push(messages.to_vec());
+            let call = self.calls.lock().unwrap().len();
+            match call {
+                1 => Ok((bash_call("capture-cancel"), None)),
+                2 => {
+                    // Held until the test cancels the turn.
+                    self.gate.notified().await;
+                    Ok((final_answer("cancelled round"), None))
+                }
+                3 => Ok((final_answer("notice reaction"), None)),
+                4 => Ok((final_answer("user turn done"), None)),
+                _ => Ok((final_answer("batch reaction"), None)),
+            }
+        }
+    }
+    /// Captures the completion sender without emitting anything while it
+    /// runs, so the test can deliver a late completion after the Cancel.
+    struct LateCompletionBash {
+        sender: Arc<Mutex<Option<mpsc::UnboundedSender<AgentEvent>>>>,
+    }
+    #[async_trait]
+    impl Tool for LateCompletionBash {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "bash".into(),
+                description: "test only".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            }
+        }
+        async fn execute(&self, _: Value) -> Result<ToolOutput, String> {
+            Ok(ToolOutput {
+                content: "captured".into(),
+                images: Vec::new(),
+                background_started: false,
+            })
+        }
+        fn set_event_sender(&mut self, sender: mpsc::UnboundedSender<AgentEvent>) {
+            *self.sender.lock().unwrap() = Some(sender);
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let calls: Arc<Mutex<Vec<Vec<Message>>>> = Arc::new(Mutex::new(Vec::new()));
+    let gate = Arc::new(Notify::new());
+    let late_sender: Arc<Mutex<Option<mpsc::UnboundedSender<AgentEvent>>>> =
+        Arc::new(Mutex::new(None));
+    let agent = Agent::new(
+        Box::new(HeldRoundModel {
+            calls: calls.clone(),
+            gate: gate.clone(),
+        }),
+        vec![Box::new(LateCompletionBash {
+            sender: late_sender.clone(),
+        })],
+    )
+    .with_deferred_background_delivery();
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "cancel-late-batch".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let (_, mut live, mut status) = handle.attach();
+    let task = runner.start(Some("go".into()));
+    let mut waited = 0;
+    while calls.lock().unwrap().len() < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        waited += 1;
+        assert!(waited < 3000, "held round never started");
+    }
+    // Cancel with NOTHING archived yet, then let a completion land.
+    handle.cancel();
+    gate.notify_one();
+    wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)).await;
+    let sender = late_sender
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("completion sender");
+    sender
+        .send(AgentEvent::BackgroundCompleted {
+            archived_only: false,
+            id: 77,
+            output: "LATE-REPORT-BODY".into(),
+            label: Some("late-build".into()),
+            started_at_ms: None,
+            duration_ms: None,
+            exit_code: None,
+            signal: None,
+            status: None,
+            kind: Some("bash".into()),
+            cancellation_source: None,
+        })
+        .unwrap();
+    // The late completion is durably archived, not left unprocessed.
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), live.recv()).await {
+            Ok(Ok(AgentEvent::BackgroundCompletionNotice {
+                id: 77,
+                archived_only: true,
+                ..
+            })) => break,
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => panic!("the late completion was never archived"),
+        }
+    }
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "cancel-late-batch")
+        .await
+        .unwrap();
+    assert!(
+        loaded.entries.iter().any(|entry| matches!(
+            entry,
+            SessionEntry::BackgroundCompletion {
+                id: 77,
+                archived_only: true,
+                ..
+            }
+        )),
+        "the late completion must be persisted, not dropped"
+    );
+    // ... and it must NOT wake an empty provider request.
+    let after_cancel = calls.lock().unwrap().clone();
+    assert_eq!(
+        after_cancel.len(),
+        2,
+        "a Cancel-paused batch must not wake an empty request; requests: {:?}",
+        after_cancel
+            .iter()
+            .map(|c| context_text(c))
+            .collect::<Vec<_>>()
+    );
+
+    // An independent ordinary Notice still wakes its own reaction turn.
+    sender
+        .send(AgentEvent::Notice("INDEPENDENT-NOTICE-BODY".into()))
+        .unwrap();
+    let mut waited = 0;
+    while calls.lock().unwrap().len() < 3 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        waited += 1;
+        assert!(waited < 3000, "the Notice never got its reaction turn");
+    }
+    wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)).await;
+    let after_notice = calls.lock().unwrap().clone();
+    assert_eq!(
+        after_notice.len(),
+        3,
+        "exactly one ordinary reaction for the Notice; requests: {:?}",
+        after_notice
+            .iter()
+            .map(|c| context_text(c))
+            .collect::<Vec<_>>()
+    );
+    let notice_turn = context_text(&after_notice[2]);
+    assert!(
+        notice_turn.contains("INDEPENDENT-NOTICE-BODY"),
+        "the Notice reaches the model: {notice_turn}"
+    );
+    assert!(
+        !notice_turn.contains("[background completions delivered as a batch]"),
+        "a Notice reaction must not consume the paused batch: {notice_turn}"
+    );
+
+    // The next real user turn re-arms it: delivered exactly once afterwards.
+    handle.prompt("resume after cancel");
+    let mut waited = 0;
+    while calls.lock().unwrap().len() < 5 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        waited += 1;
+        assert!(waited < 3000, "user turn + delivery turn never ran");
+    }
+    wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)).await;
+    let snapshots = calls.lock().unwrap().clone();
+    assert_eq!(
+        snapshots.len(),
+        5,
+        "the user turn plus exactly one delivery turn; requests: {:?}",
+        snapshots
+            .iter()
+            .map(|c| context_text(c))
+            .collect::<Vec<_>>()
+    );
+    let user_turn = context_text(&snapshots[3]);
+    assert!(user_turn.contains("resume after cancel"), "{user_turn}");
+    assert!(
+        !user_turn.contains("[background completions delivered as a batch]"),
+        "the user turn must not consume the paused batch: {user_turn}"
+    );
+    let delivery = context_text(&snapshots[4]);
+    assert!(
+        delivery.contains("[background completions delivered as a batch]"),
+        "the batch is delivered once after the user turn: {delivery}"
+    );
+    assert!(
+        delivery.contains("#77 late-build"),
+        "the delivered batch is the late report: {delivery}"
+    );
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "cancel-late-batch")
+        .await
+        .unwrap();
+    let batches = loaded
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry,
+                SessionEntry::Notice { text }
+                    if text.starts_with("[background completions delivered as a batch]")
+            )
+        })
+        .count();
+    assert_eq!(batches, 1, "the batch Notice is committed exactly once");
+    // WaitForInput keeps the runner alive until its command channel closes.
+    drop(handle);
+    tokio::time::timeout(std::time::Duration::from_secs(5), task.join())
+        .await
+        .expect("the runner must end once the last session handle is dropped")
+        .unwrap();
+}
+
 #[tokio::test]
 async fn detached_daemon_does_not_block_finish_when_idle() {
     // A detached daemon (background:true, detached:true) runs in the shared
