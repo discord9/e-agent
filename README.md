@@ -253,9 +253,22 @@ inside the workspace and its configured mode is honored — read-only stays
 read-only, writable stays writable. A pathname swapped for a symlink, or an
 entry that no longer exists, fails that dispatch closed with an explicit error
 instead of being followed or silently dropped, and an alias whose source lies
-inside the workspace but whose destination is elsewhere stays fail-closed.
-This does not authorize other repositories or external
-object stores. Background commands inherit the parent's role. The tests that pin
+inside the workspace but whose destination is elsewhere stays fail-closed. This
+restore is scoped to what the mask already allows: a destination at or under the
+masked `.e-agent` (the nested `<main>/.e-agent/worktrees/<name>` layout, where
+the empty mask replaces the projection) is still rejected, never reinstated.
+Because the resolver reports one plain entry as both a canonical root and its
+identical mount pair, the descriptor-pinned form is collapsed to exactly one
+bind per destination; an entry with a different mode, and every alias, stays a
+separate mount. Both kinds of grant — the descriptor-pinned same-path entry and
+a pathname (alias) entry — share ONE stable target-depth mount order, so a
+pinned parent and a deeper child mount keep their own source and mode in either
+direction: `readable_paths = ["<worktree>/vendor"]` with a writable
+`<worktree>/vendor/cache` alias keeps `vendor` read-only while the child stays
+writable and lands in its outside source, and a writable `vendor` with a
+read-only child keeps the child read-only. This does not authorize other
+repositories or external object stores. Background commands inherit the
+parent's role. The tests that pin
 this guard execute REAL sandboxed bash (the `delegate::tests::sandbox_*` cases,
 the `tools::tests::sandbox_linked_worktree_*` cases, and
 `resume_of_a_finished_fork_refuses_a_write_to_git`), so the Linux acceptance

@@ -5669,25 +5669,48 @@ fn sandbox_linked_worktree_same_path_subdir_grants_plan() {
     let resolved_plan =
         super::bash::build_bwrap_plan(&workspace, &resolved, false, true, &root_str, None)
             .expect("the resolver-shaped grant must plan");
-    assert!(
-        resolved_plan
-            .args
-            .iter()
-            .any(|arg| arg == "--ro-bind-fd" || arg == "--bind-fd"),
-        "the resolver-shaped grant must be descriptor-pinned"
-    );
+    let resolved_args: Vec<String> = resolved_plan
+        .args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    // Exactly one bind per destination, in that destination's own mode.
+    for (flag, dest, expected) in [
+        ("--ro-bind-fd", &readable, 1usize),
+        ("--bind-fd", &writable, 1usize),
+        ("--ro-bind-fd", &writable, 0usize),
+        ("--bind-fd", &readable, 0usize),
+    ] {
+        let found = resolved_args
+            .windows(3)
+            .filter(|window| {
+                window[0] == flag && window[1].parse::<i32>().is_ok() && window[2] == *dest
+            })
+            .count();
+        assert_eq!(
+            found, expected,
+            "the real resolver's dual (canonical root + identical mount pair) representation \
+             must collapse to one {flag} bind at {dest}: {resolved_args:?}"
+        );
+    }
     let args: Vec<String> = plan
         .args
         .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    let pinned = |flag: &str, dest: &str| {
-        args.windows(3).any(|window| {
-            window[0] == flag && window[1].parse::<i32>().is_ok() && window[2] == dest
-        })
+    let fd_binds = |args: &[String], flag: &str, dest: &str| {
+        args.windows(3)
+            .filter(|window| {
+                window[0] == flag && window[1].parse::<i32>().is_ok() && window[2] == dest
+            })
+            .count()
     };
-    assert!(pinned("--ro-bind-fd", &readable), "{args:?}");
-    assert!(pinned("--bind-fd", &writable), "{args:?}");
+    // The resolver's canonical root and its identical mount pair are ONE
+    // grant: exactly one descriptor-pinned bind per same-path destination.
+    assert_eq!(fd_binds(&args, "--ro-bind-fd", &readable), 1, "{args:?}");
+    assert_eq!(fd_binds(&args, "--bind-fd", &writable), 1, "{args:?}");
+    assert_eq!(fd_binds(&args, "--ro-bind-fd", &writable), 0, "{args:?}");
+    assert_eq!(fd_binds(&args, "--bind-fd", &readable), 0, "{args:?}");
     for flag in ["--ro-bind-try", "--bind-try"] {
         assert!(
             !args
@@ -5934,6 +5957,198 @@ async fn sandbox_linked_worktree_same_path_subdir_grants_execute() {
         error.contains("fail closed: sandbox grant source"),
         "{error}"
     );
+}
+
+/// The real resolver's OTHER mixed shape, with a same-depth destination
+/// nesting: a read-only SAME-PATH grant (`W/vendor`) as the PARENT and an
+/// OUTSIDE alias mount (`W/vendor/cache` -> a writable cache outside the
+/// repository) as its CHILD. The parent is restored descriptor-pinned while
+/// the child keeps the pre-existing pathname bind, so the shared stable
+/// target-depth order must install the parent FIRST: installing the pinned
+/// parent afterwards silently hides the child grant (the `a30c689`
+/// regression). At resolve time the child is a symlink, so the resolver
+/// reports `(outside cache, W/vendor/cache)`; it is replaced by a real
+/// directory before execution, exactly like a pathname the workspace itself
+/// could recreate between two dispatches.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_linked_worktree_mixed_depth_child_grant_survives_its_pinned_parent() {
+    if !linked_checkout_sandbox_ready() {
+        return;
+    }
+    let fixture = outside_mask_checkout_fixture();
+    let workspace = fixture.granted_workspace();
+    let vendor = workspace.root().join("vendor");
+    let cache = vendor.join("cache");
+    let vendor_s = vendor.display().to_string();
+    let cache_s = cache.display().to_string();
+    let external = fixture.temp.path().join("cache");
+    let external_s = external.display().to_string();
+    std::fs::create_dir_all(&external).unwrap();
+    std::fs::write(external.join("ext.txt"), "external\n").unwrap();
+    std::os::unix::fs::symlink(&external, &cache).unwrap();
+    let global: crate::config::Config = toml::from_str(&format!(
+        "[sandbox]\nenabled = true\nreadable_paths = [\"{vendor_s}\"]\nwritable_paths = [\"{cache_s}\"]\n"
+    ))
+    .unwrap();
+    let resolved = crate::config::resolve_sandbox(Some(&global), workspace.root()).unwrap();
+    assert_eq!(resolved.readable_paths, vec![vendor_s.clone()]);
+    assert_eq!(resolved.writable_paths, vec![external_s.clone()]);
+    assert_eq!(
+        resolved.writable_mounts,
+        vec![(external_s.clone(), cache_s.clone())],
+        "the resolver must report the outside cache as a destination alias"
+    );
+    // Resolve-time symlink -> real directory before execution.
+    std::fs::remove_file(&cache).unwrap();
+    std::fs::create_dir(&cache).unwrap();
+    std::fs::write(cache.join("host-decoy"), "decoy\n").unwrap();
+    let root_str = workspace.root().to_string_lossy().into_owned();
+    let plan = super::bash::build_bwrap_plan(&workspace, &resolved, false, true, &root_str, None)
+        .expect("the mixed-depth plan must succeed");
+    let args: Vec<String> = plan
+        .args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let parent_at = args
+        .iter()
+        .rposition(|arg| arg == &vendor_s)
+        .expect("the pinned parent destination");
+    let child_at = args
+        .windows(3)
+        .position(|window| {
+            window[0] == "--bind-try" && window[1] == external_s && window[2] == cache_s
+        })
+        .expect("the outside cache must stay a pathname mount at W/vendor/cache");
+    assert!(
+        parent_at < child_at,
+        "the pinned parent must be installed BEFORE its child mount, or the child grant is silently hidden: {args:?}"
+    );
+    let tool = checkout_bash(workspace.clone(), resolved, false, false);
+    let out = tool
+        .execute(json!({"command": format!(
+            "set +e; test \"$(cat '{c}/ext.txt')\" = external && echo CHILD_SOURCE_OK; \
+             test -e '{c}/host-decoy' && echo CHILD_SHADOWED; \
+             printf sandbox > '{c}/from-sandbox' && test \"$(cat '{c}/from-sandbox')\" = sandbox && echo CHILD_WRITABLE; \
+             if printf denied > '{v}/dep.txt' 2>/dev/null; then echo PARENT_WRITABLE; else echo PARENT_READ_ONLY; fi",
+            c = cache_s,
+            v = vendor_s
+        )}))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("CHILD_SOURCE_OK"), "{out}");
+    assert!(!out.contains("CHILD_SHADOWED"), "{out}");
+    assert!(out.contains("CHILD_WRITABLE"), "{out}");
+    assert!(out.contains("PARENT_READ_ONLY"), "{out}");
+    assert!(!out.contains("PARENT_WRITABLE"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(external.join("from-sandbox")).unwrap(),
+        "sandbox",
+        "the child write must land in the outside cache"
+    );
+    assert!(
+        !cache.join("from-sandbox").exists(),
+        "the host directory shadowed by the child mount must gain nothing: {out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(vendor.join("dep.txt")).unwrap(),
+        "vendored\n"
+    );
+}
+
+/// The reverse mixed shape: a WRITABLE same-path parent (`workspace_writable
+/// = false` plus `writable_paths = [W/vendor]`) with a READ-ONLY outside
+/// alias child (`W/vendor/cache` -> a directory outside the repository at
+/// resolve time). Same depth order, opposite modes: the parent must stay
+/// writable and the child must still resolve to the outside source, read-only.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_linked_worktree_mixed_depth_read_only_child_keeps_its_source() {
+    if !linked_checkout_sandbox_ready() {
+        return;
+    }
+    let fixture = outside_mask_checkout_fixture();
+    let workspace = fixture.granted_workspace();
+    let vendor = workspace.root().join("vendor");
+    let cache = vendor.join("cache");
+    let vendor_s = vendor.display().to_string();
+    let cache_s = cache.display().to_string();
+    let external = fixture.temp.path().join("read-only-cache");
+    let external_s = external.display().to_string();
+    let decoy = fixture.temp.path().join("vendor-cache-decoy");
+    std::fs::create_dir_all(&external).unwrap();
+    std::fs::write(external.join("ro.txt"), "readonly\n").unwrap();
+    std::os::unix::fs::symlink(&external, &cache).unwrap();
+    let global: crate::config::Config = toml::from_str(&format!(
+        "[sandbox]\nenabled = true\nworkspace_writable = false\nwritable_paths = [\"{vendor_s}\"]\nreadable_paths = [\"{cache_s}\"]\n"
+    ))
+    .unwrap();
+    let resolved = crate::config::resolve_sandbox(Some(&global), workspace.root()).unwrap();
+    assert_eq!(resolved.writable_paths, vec![vendor_s.clone()]);
+    assert_eq!(resolved.readable_paths, vec![external_s.clone()]);
+    assert_eq!(
+        resolved.readable_mounts,
+        vec![(external_s.clone(), cache_s.clone())],
+        "the resolver must report the outside read-only source as a destination alias"
+    );
+    // Resolve-time symlink -> real directory before execution.
+    std::fs::remove_file(&cache).unwrap();
+    std::fs::create_dir(&cache).unwrap();
+    std::fs::write(cache.join("host-decoy"), "decoy\n").unwrap();
+    std::fs::write(decoy.join("unused"), "unused\n").ok();
+    let root_str = workspace.root().to_string_lossy().into_owned();
+    let plan = super::bash::build_bwrap_plan(&workspace, &resolved, false, true, &root_str, None)
+        .expect("the mixed-depth plan must succeed");
+    let args: Vec<String> = plan
+        .args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let parent_at = args
+        .iter()
+        .rposition(|arg| arg == &vendor_s)
+        .expect("the pinned parent destination");
+    let child_at = args
+        .windows(3)
+        .position(|window| {
+            window[0] == "--ro-bind-try" && window[1] == external_s && window[2] == cache_s
+        })
+        .expect("the outside read-only source must stay a pathname mount at W/vendor/cache");
+    assert!(
+        parent_at < child_at,
+        "the pinned parent must be installed BEFORE its child mount, or the child grant is silently hidden: {args:?}"
+    );
+    let tool = checkout_bash(workspace.clone(), resolved, false, false);
+    let out = tool
+        .execute(json!({"command": format!(
+            "set +e; test \"$(cat '{c}/ro.txt')\" = readonly && echo CHILD_RO_SOURCE_OK; \
+             test -e '{c}/host-decoy' && echo CHILD_SHADOWED; \
+             if printf denied > '{c}/denied' 2>/dev/null; then echo CHILD_WRITABLE; else echo CHILD_READ_ONLY; fi; \
+             printf parent > '{v}/own' && test \"$(cat '{v}/own')\" = parent && echo PARENT_WRITABLE; \
+             if printf denied > '{w}/workspace-denied' 2>/dev/null; then echo WORKSPACE_WRITABLE; else echo WORKSPACE_READ_ONLY; fi",
+            c = cache_s,
+            v = vendor_s,
+            w = workspace.root().display()
+        )}))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("CHILD_RO_SOURCE_OK"), "{out}");
+    assert!(!out.contains("CHILD_SHADOWED"), "{out}");
+    assert!(out.contains("CHILD_READ_ONLY"), "{out}");
+    assert!(!out.contains("CHILD_WRITABLE"), "{out}");
+    assert!(out.contains("PARENT_WRITABLE"), "{out}");
+    assert!(out.contains("WORKSPACE_READ_ONLY"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(vendor.join("own")).unwrap(),
+        "parent",
+        "the writable parent grant must land on the host"
+    );
+    assert!(!cache.join("denied").exists());
+    assert!(!external.join("denied").exists());
+    assert!(!workspace.root().join("workspace-denied").exists());
 }
 
 /// The exact workspace self-grant stays honored: it is the workspace bind

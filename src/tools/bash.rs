@@ -606,6 +606,11 @@ pub(super) struct BwrapPlan {
 ///   descended with openat2(RESOLVE_NO_SYMLINKS), so the bound inode is proven
 ///   to lie inside the workspace. An alias shape stays fail-closed, and a
 ///   replaced component is an explicit plan error, never a silent drop.
+/// - Every configured mount — descriptor-pinned or pathname — lives in a single
+///   stable target-depth sequence (source-list order at equal depth, the exact
+///   workspace bind last). A pinned parent and a deeper child mount therefore
+///   keep their own source and mode in both directions; splitting the two
+///   kinds would let a pinned parent silently hide (and re-mode) a child.
 /// - A positively identified main checkout that is not releasable, and a
 ///   workspace at or above the `.e-agent` mask, fail the plan closed: the
 ///   first would otherwise stay exposed through the base mount that made it
@@ -777,17 +782,19 @@ pub(super) fn build_bwrap_plan(
             check(source, dest, true)?;
         }
     }
-    let mut mounts = Vec::new();
+    // One stable target-depth sequence for EVERY configured mount (see the
+    // sort below); each entry is either a pathname bind or a descriptor-pinned
+    // one.
+    let mut mounts: Vec<Mount<'_>> = Vec::new();
     // Same-path grants of ordinary subdirectories INSIDE the workspace, while
-    // the empty `.e-agent` mask is active. The generic loop below would emit
-    // `--ro-bind-try W/sub W/sub` / `--bind-try W/sub W/sub`: a pathname the
-    // sandboxed child controls, which `--bind-try` would re-resolve on the
-    // HOST between two dispatches. These are restored descriptor-pinned
-    // (pinned from the workspace root fd, no symlink component) in the same
-    // mount position instead; the source check below keeps rejecting the alias
-    // shape (source inside the workspace, destination elsewhere).
+    // the empty `.e-agent` mask is active. The generic pathname bind
+    // (`--ro-bind-try W/sub W/sub` / `--bind-try W/sub W/sub`) would re-resolve
+    // a pathname the sandboxed child controls on the HOST between two
+    // dispatches, so such a grant is restored descriptor-pinned (from the
+    // workspace root fd, no symlink component) at its own depth position; the
+    // source check below keeps rejecting the alias shape (source inside the
+    // workspace, destination elsewhere).
     let mask_active = mask_path.is_some();
-    let mut pinned_inside: Vec<(rustix::fd::OwnedFd, PathBuf, bool)> = Vec::new();
     let mut workspace_root_fd: Option<rustix::fd::OwnedFd> = None;
     // Any configured destination at or under the policy parent is excluded
     // from the generic pathname mount loop: that subtree is owned by the
@@ -815,15 +822,16 @@ pub(super) fn build_bwrap_plan(
                 filtered_policy_dests.push(dest);
             }
         } else if allow_mount(dest) {
-            if pinned_inside_grant(root, mask_active, source, dest) {
-                pinned_inside.push((
-                    pin_workspace_grant(root, &mut workspace_root_fd, Path::new(source))?,
-                    PathBuf::from(dest.as_str()),
-                    false,
-                ));
-            } else {
-                mounts.push((source.as_str(), dest.as_str(), "--ro-bind-try", false));
-            }
+            push_grant(
+                &mut mounts,
+                root,
+                mask_active,
+                &mut workspace_root_fd,
+                source,
+                dest,
+                "--ro-bind-try",
+                false,
+            )?;
         }
     }
     for (source, dest) in &sandbox.writable_mounts {
@@ -832,15 +840,16 @@ pub(super) fn build_bwrap_plan(
                 filtered_policy_dests.push(dest);
             }
         } else if allow_mount(dest) {
-            if pinned_inside_grant(root, mask_active, source, dest) {
-                pinned_inside.push((
-                    pin_workspace_grant(root, &mut workspace_root_fd, Path::new(source))?,
-                    PathBuf::from(dest.as_str()),
-                    true,
-                ));
-            } else {
-                mounts.push((source.as_str(), dest.as_str(), "--bind-try", false));
-            }
+            push_grant(
+                &mut mounts,
+                root,
+                mask_active,
+                &mut workspace_root_fd,
+                source,
+                dest,
+                "--bind-try",
+                true,
+            )?;
         }
     }
     for path in &sandbox.readable_paths {
@@ -849,15 +858,16 @@ pub(super) fn build_bwrap_plan(
                 filtered_policy_dests.push(path);
             }
         } else if allow_mount(path) {
-            if pinned_inside_grant(root, mask_active, path, path) {
-                pinned_inside.push((
-                    pin_workspace_grant(root, &mut workspace_root_fd, Path::new(path))?,
-                    PathBuf::from(path.as_str()),
-                    false,
-                ));
-            } else {
-                mounts.push((path.as_str(), path.as_str(), "--ro-bind-try", false));
-            }
+            push_grant(
+                &mut mounts,
+                root,
+                mask_active,
+                &mut workspace_root_fd,
+                path,
+                path,
+                "--ro-bind-try",
+                false,
+            )?;
         }
     }
     for path in &sandbox.writable_paths {
@@ -866,20 +876,37 @@ pub(super) fn build_bwrap_plan(
                 filtered_policy_dests.push(path);
             }
         } else if allow_mount(path) {
-            if pinned_inside_grant(root, mask_active, path, path) {
-                pinned_inside.push((
-                    pin_workspace_grant(root, &mut workspace_root_fd, Path::new(path))?,
-                    PathBuf::from(path.as_str()),
-                    true,
-                ));
-            } else {
-                mounts.push((path.as_str(), path.as_str(), "--bind-try", false));
-            }
+            push_grant(
+                &mut mounts,
+                root,
+                mask_active,
+                &mut workspace_root_fd,
+                path,
+                path,
+                "--bind-try",
+                true,
+            )?;
         }
     }
-    mounts.push((root_str.as_str(), root_str.as_str(), workspace_bind, true));
-    mounts.sort_by_key(|(_, dest, _, workspace)| {
-        (std::path::Path::new(dest).components().count(), *workspace)
+    mounts.push(Mount::Path {
+        flag: workspace_bind,
+        source: root_str.as_str(),
+        dest: root_str.as_str(),
+        workspace: true,
+    });
+    // ONE stable target-depth order for BOTH kinds of grant, exactly like the
+    // former pathname-only loop: a descriptor-pinned same-path grant and a
+    // pathname (alias) grant at a deeper destination must interleave by depth,
+    // in source-list order at equal depth, with the exact workspace bind last.
+    // Installing every pinned grant after the pathname ones would let a pinned
+    // PARENT silently hide a deeper child mount (`W/vendor` over
+    // `W/vendor/cache`), so the kind is chosen per entry when it is installed,
+    // never by splitting the sequence.
+    mounts.sort_by_key(|mount| {
+        (
+            Path::new(mount.dest()).components().count(),
+            mount.is_workspace(),
+        )
     });
     // Close the ancestor-directory escape: `/home` (and any other empty
     // mount above the workspace) is a WRITABLE tmpfs, so without an
@@ -967,12 +994,32 @@ pub(super) fn build_bwrap_plan(
         args.push("--tmpfs".into());
         args.push(dest.as_os_str().into());
     }
-    for (source, dest, bind, workspace_flag) in &mounts {
-        if !workspace_flag && !under_workspace(dest) {
-            args.push((*bind).into());
-            args.push((*source).into());
-            args.push((*dest).into());
+    // Whether any installed destination in the shared sequence covers the
+    // policy parent (read before the sequence is consumed below).
+    let mounts_cover_policy_parent = policy_parent.as_deref().is_some_and(|parent| {
+        mounts
+            .iter()
+            .any(|mount| parent.starts_with(Path::new(mount.dest())))
+    });
+    // Split the single depth-ordered sequence at the exact workspace bind:
+    // every configured mount outside the workspace is installed in the outer
+    // phase, the workspace bind itself explicitly below, and everything at or
+    // under the workspace in the inner phase. Each half keeps the shared
+    // order, and the kind (pathname vs descriptor-pinned) is per entry.
+    let mut outside_mounts: Vec<Mount<'_>> = Vec::new();
+    let mut inner_mounts: Vec<Mount<'_>> = Vec::new();
+    for mount in mounts {
+        if mount.is_workspace() {
+            continue; // installed explicitly between the halves
         }
+        if under_workspace(mount.dest()) {
+            inner_mounts.push(mount);
+        } else {
+            outside_mounts.push(mount);
+        }
+    }
+    for mount in outside_mounts {
+        mount.install(&mut args, &mut fds);
     }
     // 2: the caller-authorized main checkout, descriptor-pinned read-only.
     // Installed after the outer guards and generic mounts, so later (and
@@ -1008,21 +1055,11 @@ pub(super) fn build_bwrap_plan(
     args.push(workspace_bind.into());
     args.push(root_str.as_str().into());
     args.push(root_str.as_str().into());
-    for (source, dest, bind, workspace_flag) in &mounts {
-        if !workspace_flag && under_workspace(dest) {
-            args.push((*bind).into());
-            args.push((*source).into());
-            args.push((*dest).into());
-        }
-    }
-    // 4b: the descriptor-pinned same-path grants of subdirectories inside the
-    // workspace, in the position the generic loop would have used (after the
-    // workspace bind, before the policy projection and the final Git
-    // overlays). Ascending depth, so a nested grant can never shadow its
-    // parent's mount point.
-    pinned_inside.sort_by_key(|(_, dest, _)| dest.components().count());
-    for (fd, dest, writable) in pinned_inside {
-        push_bind(&mut args, &mut fds, fd, dest, writable);
+    // The at/under-workspace half, still in the shared depth order: a parent
+    // grant is installed before any deeper child mount, so a pinned parent can
+    // never hide (and re-mode) a pathname child, or vice versa.
+    for mount in inner_mounts {
+        mount.install(&mut args, &mut fds);
     }
     // Protect the startup policy anchor: a descriptor-pinned projection
     // applied after every other mount so no bind (workspace, alias or
@@ -1144,12 +1181,7 @@ pub(super) fn build_bwrap_plan(
         None => None,
     };
     let policy_visible = policy_parent.as_deref().is_some_and(|parent| {
-        parent.starts_with(root)
-            || tmp_covers
-            || exact_parent_grant
-            || mounts
-                .iter()
-                .any(|(_, dest, _, _)| parent.starts_with(Path::new(dest)))
+        parent.starts_with(root) || tmp_covers || exact_parent_grant || mounts_cover_policy_parent
     });
     if policy_is_mask {
         // The empty tmpfs installed after the read-only checkout is the
@@ -1616,6 +1648,117 @@ fn push_bind(
     args.push(fd.as_raw_fd().to_string().into());
     args.push(dest.into_os_string());
     fds.push(fd);
+}
+
+/// One mount installed by a plan, kept in a SINGLE stable target-depth
+/// sequence so grants of both kinds interleave exactly like the original
+/// pathname-only loop. `Path` is a host pathname bwrap re-resolves when it
+/// spawns; `Pinned` is an inode pinned at plan time and bound by descriptor,
+/// so no pathname is re-resolved between two dispatches.
+#[cfg(unix)]
+enum Mount<'a> {
+    Path {
+        /// `--bind-try`, `--ro-bind-try`, or the workspace bind mode.
+        flag: &'a str,
+        source: &'a str,
+        dest: &'a str,
+        /// The exact workspace bind: installed explicitly between the two
+        /// halves, and sorted last among equal depths.
+        workspace: bool,
+    },
+    Pinned {
+        fd: rustix::fd::OwnedFd,
+        dest: &'a str,
+        writable: bool,
+    },
+}
+
+#[cfg(unix)]
+impl<'a> Mount<'a> {
+    fn dest(&self) -> &'a str {
+        match self {
+            Mount::Path { dest, .. } => dest,
+            Mount::Pinned { dest, .. } => dest,
+        }
+    }
+
+    fn is_workspace(&self) -> bool {
+        matches!(
+            self,
+            Mount::Path {
+                workspace: true,
+                ..
+            }
+        )
+    }
+
+    /// Install this entry at its place in the shared sequence: a pathname
+    /// bind (`flag source dest`) or a descriptor-pinned bind.
+    fn install(self, args: &mut Vec<std::ffi::OsString>, fds: &mut Vec<rustix::fd::OwnedFd>) {
+        match self {
+            Mount::Path {
+                flag, source, dest, ..
+            } => {
+                args.push(flag.into());
+                args.push(source.into());
+                args.push(dest.into());
+            }
+            Mount::Pinned { fd, dest, writable } => {
+                push_bind(args, fds, fd, PathBuf::from(dest), writable)
+            }
+        }
+    }
+}
+
+/// Record one configured grant in the shared stable target-depth mount
+/// sequence: descriptor-pinned when the empty mask makes its same-path
+/// pathname child-controlled, otherwise the pre-existing generic `-try`
+/// pathname bind (aliases included).
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn push_grant<'a>(
+    mounts: &mut Vec<Mount<'a>>,
+    root: &Path,
+    mask_active: bool,
+    root_fd: &mut Option<rustix::fd::OwnedFd>,
+    source: &'a str,
+    dest: &'a str,
+    pathname_flag: &'a str,
+    writable: bool,
+) -> Result<(), String> {
+    if pinned_inside_grant(root, mask_active, source, dest) {
+        // A plain `readable_paths`/`writable_paths` entry reaches the plan
+        // BOTH as a canonical root and as its identical (source, dest) mount
+        // pair, so the same inode would be pinned and bound twice at the same
+        // destination. Collapse exactly the identical same-path grant (the
+        // pinned form always has `source == dest`); a different mode, an alias
+        // and the stable order are all left alone.
+        if mounts.iter().any(|mount| {
+            matches!(
+                mount,
+                Mount::Pinned {
+                    dest: existing,
+                    writable: existing_writable,
+                    ..
+                } if *existing == dest && *existing_writable == writable
+            )
+        }) {
+            return Ok(());
+        }
+        mounts.push(Mount::Pinned {
+            fd: pin_workspace_grant(root, root_fd, Path::new(source))?,
+            dest,
+            writable,
+        });
+    } else {
+        mounts.push(Mount::Path {
+            flag: pathname_flag,
+            source,
+            dest,
+            workspace: false,
+        });
+    }
+    Ok(())
 }
 
 /// True for a grant the empty-mask plan restores DESCRIPTOR-PINNED instead of
