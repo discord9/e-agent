@@ -1822,13 +1822,13 @@ async fn real_http_agent_loop_returns_tool_error_to_provider() {
     let mut agent = Agent::new(Box::new(model), vec![Box::new(FailingTool)]);
     assert_eq!(agent.run("hello".into()).await.unwrap(), "final answer");
     let (first, second) = server.await.unwrap();
-    assert_eq!(first["messages"][0]["content"], "hello");
-    assert_eq!(second["messages"][1]["role"], "assistant");
-    assert_eq!(second["messages"][1]["tool_calls"][0]["id"], "call-fail");
-    assert_eq!(second["messages"][2]["role"], "tool");
-    assert_eq!(second["messages"][2]["tool_call_id"], "call-fail");
+    assert_eq!(first["messages"][1]["content"], "hello");
+    assert_eq!(second["messages"][2]["role"], "assistant");
+    assert_eq!(second["messages"][2]["tool_calls"][0]["id"], "call-fail");
+    assert_eq!(second["messages"][3]["role"], "tool");
+    assert_eq!(second["messages"][3]["tool_call_id"], "call-fail");
     assert!(
-        second["messages"][2]["content"]
+        second["messages"][3]["content"]
             .as_str()
             .unwrap()
             .contains("ERROR: intentional failure")

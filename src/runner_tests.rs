@@ -3117,9 +3117,13 @@ fn error_entry_is_excluded_from_context_but_projected_to_error_event() {
         },
     ]);
     let context = agent.context();
-    assert_eq!(context.len(), 1, "only the user message reaches context");
     assert_eq!(
-        context[0],
+        context.len(),
+        2,
+        "only the user message (after the memory preamble) reaches context"
+    );
+    assert_eq!(
+        context[1],
         Message::User {
             content: "hello".into(),
             images: vec![],
@@ -7016,7 +7020,7 @@ async fn mid_turn_auto_compact_before_tool_result_pairs_real_result() {
         );
         let final_context = &calls[2];
         assert!(matches!(
-            &final_context[0],
+            &final_context[1],
             Message::User { content, .. }
                 if content == "[compacted summary of earlier conversation]\nThe user asked an earlier question and the assistant replied; the conversation then moved on to the latest request, which is still being worked on."
         ));
@@ -7269,7 +7273,7 @@ async fn successful_auto_compact_resets_latch_and_fires_again_on_next_big_round(
     {
         let calls = calls.lock().unwrap();
         assert!(matches!(
-            &calls[4][0],
+            &calls[4][1],
             Message::User { content, .. }
                 if content.contains("Second compaction summary")
         ));
