@@ -553,6 +553,75 @@ pub(super) fn is_executable_file(path: &Path) -> bool {
 
 /// A descriptor-pinned bwrap invocation plan.
 ///
+#[cfg(unix)]
+/// One mount the plan actually installs, in INSTALLATION ORDER (a later entry
+/// is mounted on top, so it wins wherever its destination covers a path —
+/// regardless of depth). `source: None` is a tmpfs: it carries no host content.
+///
+/// The list is recorded as the argv is built, so "what can the shell reach
+/// here, and with which mode" is answered from the real plan instead of being
+/// re-derived from the configuration (which misses the entries the fd-pinned
+/// projection re-installs and the ones a later read-only mount covers).
+#[derive(Clone, Debug)]
+pub(super) struct InstalledBind {
+    pub(super) source: Option<std::path::PathBuf>,
+    pub(super) dest: std::path::PathBuf,
+    pub(super) writable: bool,
+}
+
+#[cfg(unix)]
+impl InstalledBind {
+    /// Test hook: build an installation record directly.
+    #[cfg(all(unix, test))]
+    pub(super) fn host_for_test(
+        source: impl Into<std::path::PathBuf>,
+        dest: impl Into<std::path::PathBuf>,
+        writable: bool,
+    ) -> Self {
+        Self::host(source, dest, writable)
+    }
+
+    fn host(
+        source: impl Into<std::path::PathBuf>,
+        dest: impl Into<std::path::PathBuf>,
+        writable: bool,
+    ) -> Self {
+        InstalledBind {
+            source: Some(source.into()),
+            dest: dest.into(),
+            writable,
+        }
+    }
+
+    fn tmpfs(dest: impl Into<std::path::PathBuf>) -> Self {
+        InstalledBind {
+            source: None,
+            dest: dest.into(),
+            writable: true,
+        }
+    }
+}
+
+#[cfg(unix)]
+/// The bind that is IN EFFECT at `path`: the last installed entry whose
+/// destination covers it (mounts stack in argv order, so "last" wins).
+fn final_mount_at<'a>(installed: &'a [InstalledBind], path: &Path) -> Option<&'a InstalledBind> {
+    installed.iter().rfind(|bind| path.starts_with(&bind.dest))
+}
+
+#[cfg(unix)]
+/// The host path a bind exposes at `alias`, or `None` when it exposes no host
+/// content there (a tmpfs) / does not cover it.
+fn exposed_host_path(bind: &InstalledBind, alias: &Path) -> Option<std::path::PathBuf> {
+    let source = bind.source.as_ref()?;
+    let rel = alias.strip_prefix(&bind.dest).ok()?;
+    Some(if rel.as_os_str().is_empty() {
+        source.clone()
+    } else {
+        source.join(rel)
+    })
+}
+
 /// The policy-parent protection is installed as a projection rebuilt from
 /// fds pinned with `openat2(RESOLVE_NO_SYMLINKS)` + `fstat` (regular files
 /// and directories only) at plan time. The `fds` must be held by the caller
@@ -629,6 +698,16 @@ pub(super) fn build_bwrap_plan(
         "/etc".into(),
         "/etc".into(),
     ];
+    // What the plan actually installs, in argv order (see [`InstalledBind`]).
+    let mut installed: Vec<InstalledBind> = vec![
+        InstalledBind::tmpfs("/dev"),
+        InstalledBind::tmpfs("/proc"),
+        InstalledBind::host("/usr", "/usr", false),
+        InstalledBind::host("/bin", "/bin", false),
+        InstalledBind::host("/lib", "/lib", false),
+        InstalledBind::host("/lib64", "/lib64", false),
+        InstalledBind::host("/etc", "/etc", false),
+    ];
     // systemd-resolved stub so symlinked /etc/resolv.conf works.
     if std::path::Path::new("/run/systemd/resolve").exists() {
         args.push("--dir".into());
@@ -636,18 +715,26 @@ pub(super) fn build_bwrap_plan(
         args.push("--ro-bind".into());
         args.push("/run/systemd/resolve".into());
         args.push("/run/systemd/resolve".into());
+        installed.push(InstalledBind::host(
+            "/run/systemd/resolve",
+            "/run/systemd/resolve",
+            false,
+        ));
     }
     if let Some(scratch) = scratch_bind {
         // run_rust: the private scratch is the sandbox /tmp, deleted afterwards.
         args.extend(["--bind".into(), scratch.into(), "/tmp".into()]);
+        installed.push(InstalledBind::host(scratch, "/tmp", true));
     } else {
         // The sandbox /tmp is the HOST's real /tmp, bound writable by design
         // for main and delegated subagents alike (no private tmpfs, no
         // read-only remount): tools that need a shared writable scratch space
         // (cargo, TMPDIR users) run directly against it.
         args.extend(["--bind".into(), "/tmp".into(), "/tmp".into()]);
+        installed.push(InstalledBind::host("/tmp", "/tmp", true));
     }
     args.extend(["--tmpfs".into(), "/home".into()]);
+    installed.push(InstalledBind::tmpfs("/home"));
     // Ancestors before descendants (workspace last among equals stays
     // authoritative). Any destination at or under the policy parent is
     // excluded here: that subtree is owned by the fd-pinned projection
@@ -667,11 +754,21 @@ pub(super) fn build_bwrap_plan(
     // destination, including the destinations the projection restores deeper
     // from these same sources.
     let anchor = workspace.policy_anchor();
+    // `models.toml` sits beside the policy file and is just as authoritative
+    // about what the agent runs, so a WRITABLE view of it (or of a tree
+    // containing it) is refused for exactly the same reason and in exactly the
+    // same two shapes: only a self entry at/above the policy directory is
+    // safe, because the descriptor-pinned projection forces `models.toml`
+    // read-only inside it. This covers both the project file (the anchor's
+    // sibling) and every global candidate.
+    let project_models = anchor.with_file_name(crate::models_toml::MODELS_FILE_NAME);
     for path in &sandbox.writable_paths {
         writable_policy_view_guard(anchor, path, path)?;
+        writable_project_models_view_guard(&project_models, path, path)?;
     }
     for (source, dest) in &sandbox.writable_mounts {
         writable_policy_view_guard(anchor, source, dest)?;
+        writable_project_models_view_guard(&project_models, source, dest)?;
     }
     let mut mounts = Vec::new();
     // Any configured destination at or under the policy parent is excluded
@@ -789,12 +886,18 @@ pub(super) fn build_bwrap_plan(
         debug_assert_eq!(source, dest, "guard tmpfs sources carry no host path");
         args.push("--tmpfs".into());
         args.push(dest.as_os_str().into());
+        installed.push(InstalledBind::tmpfs(dest));
     }
     for (source, dest, bind, workspace_flag) in &mounts {
         if !workspace_flag && !under_workspace(dest) {
             args.push((*bind).into());
             args.push((*source).into());
             args.push((*dest).into());
+            installed.push(InstalledBind::host(
+                *source,
+                *dest,
+                bind.starts_with("--bind"),
+            ));
         }
     }
     // 3: the exact workspace bind, then mounts strictly under it. These
@@ -805,11 +908,21 @@ pub(super) fn build_bwrap_plan(
     args.push(workspace_bind.into());
     args.push(root_str.as_str().into());
     args.push(root_str.as_str().into());
+    installed.push(InstalledBind::host(
+        root_str.as_str(),
+        root_str.as_str(),
+        sandbox.workspace_writable,
+    ));
     for (source, dest, bind, workspace_flag) in &mounts {
         if !workspace_flag && under_workspace(dest) {
             args.push((*bind).into());
             args.push((*source).into());
             args.push((*dest).into());
+            installed.push(InstalledBind::host(
+                *source,
+                *dest,
+                bind.starts_with("--bind"),
+            ));
         }
     }
     // Protect the startup policy anchor: a descriptor-pinned projection
@@ -865,6 +978,7 @@ pub(super) fn build_bwrap_plan(
             sandbox,
             &mut args,
             &mut fds,
+            &mut installed,
             filtered_policy_dests,
             tmp_covers,
         )?;
@@ -948,9 +1062,26 @@ pub(super) fn build_bwrap_plan(
         if std::path::Path::new(&git_path).exists() {
             args.push("--ro-bind".into());
             args.push(git_path.clone().into());
-            args.push(git_path.into());
+            args.push(git_path.clone().into());
+            installed.push(InstalledBind::host(&git_path, &git_path, false));
         }
     }
+    // The PROJECT models.toml needs no extra bind: it lives in `.e-agent`,
+    // which the policy-parent projection above already rebuilds with
+    // `models.toml` read-only (and, when absent, uncreatable because the whole
+    // projection is remounted read-only).
+    //
+    // The GLOBAL models.toml is a different file in a different directory, so
+    // it is protected here, independently of `protect_git`: `protect_git` is
+    // about a repository's git metadata (a subagent option), while "the agent
+    // must not rewrite its own model routing" holds for every session,
+    // including the main one. No promise without the sandbox:
+    // `[sandbox] enabled = false` runs the shell with full ambient authority.
+    // Writable views the fd-pinned policy projection RESTORES (they were
+    // filtered out of `mounts` because their destination lives under the
+    // policy parent) must count as installed views too, and the implicit host
+    // `/tmp` bind only counts when no ancestor-guard tmpfs shadows it.
+    project_global_config_dir(workspace, &installed, &mut args)?;
 
     // GPU access, opt-in via `[sandbox] gpu = true`. `--dev /dev` starts a
     // minimal devtmpfs, so real devices need `--dev-bind-try` (a `--ro-bind`
@@ -1295,6 +1426,33 @@ fn writable_policy_view_guard(anchor: &Path, source: &str, dest: &str) -> Result
     Ok(())
 }
 
+/// The project `models.toml` is the policy file's sibling and is restored
+/// read-only by the policy-parent projection — but only at its OWN
+/// destination. A writable grant naming the file itself, or an alias of a tree
+/// containing it, is not covered, so it is refused: only a SELF entry
+/// (`source == dest`) at or above the policy directory is safe.
+///
+/// Order matters: an alias of `.e-agent` (or of an ancestor) contains
+/// `config.toml` too, so [`writable_policy_view_guard`] refuses it first; this
+/// guard catches the shapes that one does not (a grant naming the models file).
+#[cfg(unix)]
+fn writable_project_models_view_guard(
+    models: &Path,
+    source: &str,
+    dest: &str,
+) -> Result<(), String> {
+    let source = Path::new(source);
+    let self_entry = source == Path::new(dest);
+    if source == models || (models.starts_with(source) && !self_entry) {
+        return Err(format!(
+            "fail closed: writable mount {dest} exposes the models file {} through its source {}; a sandboxed command could rewrite the agent's own model routing there — remove that mount, narrow its source, or make it read-only",
+            models.display(),
+            source.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Whether a sandboxed command could CREATE the missing policy parent: some
 /// covering mount destination (the workspace bind or a configured root) is
 /// writable, and the deepest such destination decides, exactly like the mount
@@ -1345,11 +1503,158 @@ fn policy_parent_creatable(
 /// so the policy parent is read-only and a missing config file stays ENOENT
 /// (never created; the host gains nothing). Failures fail closed.
 #[cfg(unix)]
+/// Project the WINNING global config directory (the directory of
+/// `~/.config/e-agent/models.toml`) read-only over every WRITABLE view of it
+/// in this plan, so a shell cannot create, rewrite or alias its way into the
+/// file that decides which model the agent runs. Independent of `protect_git`.
+///
+/// Views are read from [`InstalledBind`], the list recorded WHILE the argv was
+/// built: "can the shell write the config dir through this path" is answered by
+/// the mount actually in effect there (the last installed one wins), not by
+/// re-deriving intent from the configuration. That is what makes the two hard
+/// cases correct: a writable alias the fd-pinned policy projection re-installs
+/// (it is in the list because it was really installed), and a deeper READ-ONLY
+/// mount covering the same destination (it wins, so nothing is projected — and
+/// the hidden directory is not re-exposed).
+///
+/// Nothing is created or mounted when no writable view exposes the directory.
+/// A missing writable config directory is created on the host first (same
+/// rationale as [`project_policy_parent`]: the shell could `mkdir -p` it and
+/// author `models.toml` inside), and every projection is a plain `--ro-bind` —
+/// a vanished source is a hard plan error, never a silently skipped mount.
+/// A view that cannot be projected safely (the workspace root itself would
+/// lose ALL write authority) fails the plan closed, and so does a path whose
+/// identity cannot be resolved.
+#[cfg(unix)]
+fn project_global_config_dir(
+    workspace: &Workspace,
+    installed: &[InstalledBind],
+    args: &mut Vec<std::ffi::OsString>,
+) -> Result<(), String> {
+    let Some(models) = crate::config::global_models_path() else {
+        // No config directory candidate at all ($HOME unset): nothing can
+        // name this file, so there is nothing to protect.
+        return Ok(());
+    };
+    project_global_config_dir_at(workspace, &models, installed, args)
+}
+
+/// Test hook: [`project_global_config_dir_at`] from the test module.
+#[cfg(all(unix, test))]
+pub(super) fn project_global_config_dir_at_for_test(
+    workspace: &Workspace,
+    models: &Path,
+    installed: &[InstalledBind],
+    args: &mut Vec<std::ffi::OsString>,
+) -> Result<(), String> {
+    project_global_config_dir_at(workspace, models, installed, args)
+}
+
+/// [`project_global_config_dir`] against an EXPLICIT models path, so the plan
+/// logic can be tested without mutating the process environment (which the
+/// sandbox tests would otherwise have to do, making concurrent plan builds
+/// race on it).
+#[cfg(unix)]
+fn project_global_config_dir_at(
+    workspace: &Workspace,
+    models: &Path,
+    installed: &[InstalledBind],
+    args: &mut Vec<std::ffi::OsString>,
+) -> Result<(), String> {
+    let Some(dir) = models.parent() else {
+        return Ok(());
+    };
+    // Fail closed on an unresolvable identity instead of projecting (or not
+    // projecting) the wrong path.
+    let dir = crate::workspace::canonical_deepest_checked(dir).map_err(|error| {
+        format!("fail closed: cannot resolve the global config directory: {error}")
+    })?;
+    let models = crate::workspace::canonical_deepest_checked(models)
+        .map_err(|error| format!("fail closed: cannot resolve the global models file: {error}"))?;
+    // Candidate aliases: every installed host bind whose SOURCE contains the
+    // target. For each, the mount in effect at that alias decides whether the
+    // target is reachable there, and with which mode.
+    let mut targets: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for bind in installed {
+        let Some(source) = bind.source.as_ref() else {
+            continue;
+        };
+        for target in [&dir, &models] {
+            let Ok(rel) = target.strip_prefix(source) else {
+                continue;
+            };
+            let alias = if rel.as_os_str().is_empty() {
+                bind.dest.clone()
+            } else {
+                bind.dest.join(rel)
+            };
+            let Some(effective) = final_mount_at(installed, &alias) else {
+                continue;
+            };
+            if !effective.writable {
+                // Covered by a read-only mount (or not installed at all):
+                // nothing to protect, and nothing may be re-exposed.
+                continue;
+            }
+            let Some(exposed) = exposed_host_path(effective, &alias) else {
+                // A tmpfs carries no host content.
+                continue;
+            };
+            if exposed != *target {
+                continue;
+            }
+            targets.push((target.clone(), alias));
+        }
+    }
+    if targets.is_empty() {
+        // Not reachable through any installed writable view: leave the
+        // directory exactly as hidden as the rest of the plan made it.
+        return Ok(());
+    }
+    targets.sort();
+    targets.dedup();
+    let workspace_root = crate::canonicalize_path(workspace.root())
+        .unwrap_or_else(|_| workspace.root().to_path_buf());
+    for (_, alias) in &targets {
+        if *alias == workspace_root {
+            return Err(format!(
+                "fail closed: the workspace {} IS the global config directory ({}); a read-only projection would revoke the workspace's write authority, so the shell is refused",
+                workspace_root.display(),
+                dir.display()
+            ));
+        }
+    }
+    // A missing config directory is created here (outside the sandbox) so the
+    // plain `--ro-bind` below always has a source: the shell may not `mkdir -p`
+    // it, and `models.toml` stays absent and uncreatable.
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir).map_err(|error| {
+            format!(
+                "fail closed: cannot create the global config directory {} to keep models.toml uncreatable: {error}",
+                dir.display()
+            )
+        })?;
+    }
+    for (host, alias) in targets {
+        if !host.exists() {
+            // Only a FILE-level grant can land here, and a grant of a missing
+            // file cannot create it.
+            continue;
+        }
+        args.push("--ro-bind".into());
+        args.push(host.into_os_string());
+        args.push(alias.into_os_string());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn project_policy_parent(
     workspace: &Workspace,
     sandbox: &crate::config::Sandbox,
     args: &mut Vec<std::ffi::OsString>,
     fds: &mut Vec<rustix::fd::OwnedFd>,
+    installed: &mut Vec<InstalledBind>,
     filtered_policy_dests: bool,
     tmp_covers: bool,
 ) -> Result<(), String> {
@@ -1449,6 +1754,7 @@ fn project_policy_parent(
     }
     args.push("--tmpfs".into());
     args.push(parent.as_os_str().into());
+    installed.push(InstalledBind::tmpfs(parent));
     // Top-level ordinary children of the policy parent, enumerated from the
     // pinned fd with single-component names (never followed, never lossy).
     let mut children: Vec<(std::ffi::CString, rustix::fd::OwnedFd)> = Vec::new();
@@ -1496,12 +1802,16 @@ fn project_policy_parent(
         let bytes = name.to_bytes();
         let dest = parent.join(std::ffi::OsStr::from_bytes(bytes));
         // The policy file itself is always read-only (an existing config
-        // stays readable; a missing one is never created).
-        let writable = if bytes == b"config.toml" {
+        // stays readable; a missing one is never created). `models.toml` is
+        // the same kind of agent-managed policy input — the model panel owns
+        // it — so it is read-only too, and a not-yet-created one stays
+        // uncreatable (the parent is remounted read-only below).
+        let writable = if bytes == b"config.toml" || bytes == b"models.toml" {
             false
         } else {
             child_writable(&entries, &dest, sandbox.workspace_writable)
         };
+        installed.push(InstalledBind::host(&dest, &dest, writable));
         push_bind(args, fds, child, dest, writable);
     }
     // Explicit descendants strictly below the top level, applied after the
@@ -1548,6 +1858,11 @@ fn project_policy_parent(
                 entry.source.display()
             ));
         }
+        installed.push(InstalledBind::host(
+            &entry.source,
+            &entry.dest,
+            entry.writable,
+        ));
         push_bind(args, fds, source_fd, entry.dest.clone(), entry.writable);
     }
     args.push("--remount-ro".into());

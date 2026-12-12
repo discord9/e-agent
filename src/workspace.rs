@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -635,8 +636,14 @@ impl Workspace {
     }
 
     /// Delete a file (used by undo for a `write_file` that created it).
+    /// Policy-protected files are refused exactly like a write: deleting the
+    /// policy or the model definitions is just as much a self-relaxation as
+    /// rewriting them.
     pub fn remove_file(&self, input: &str) -> Result<(), String> {
-        match self.resolve_path(input, true)? {
+        self.reject_policy_write(Path::new(input))?;
+        let resolved = self.resolve_path(input, true)?;
+        self.reject_protected_capability(&resolved)?;
+        match resolved {
             Resolved::Workspace { remainder } => self
                 .dir
                 .remove_file(&remainder)
@@ -670,7 +677,9 @@ impl Workspace {
     fn write_inner(&self, input: &str, content: &[u8], mode: WriteMode) -> Result<(), String> {
         let path = Path::new(input);
         self.reject_policy_write(path)?;
-        match self.resolve_path(input, true)? {
+        let resolved = self.resolve_path(input, true)?;
+        self.reject_protected_capability(&resolved)?;
+        match resolved {
             Resolved::Workspace { remainder } => {
                 secure_dir_write(&self.dir, &remainder, content, mode)
             }
@@ -725,6 +734,55 @@ impl Workspace {
                 .is_some_and(|(target, policy)| target == policy);
         if is_policy {
             return Err(".e-agent/config.toml controls sandbox and file capabilities; it must be modified by the user outside the agent".into());
+        }
+        // The models.toml files are owned by the user / the web model panel,
+        // exactly like the config policy file. The set is derived from the
+        // STARTUP anchor (a rerooted workspace keeps it, but changes `root`)
+        // plus every global config-dir candidate, and a path that does not
+        // exist yet is compared lexically (the first `write` must be refused
+        // too, not only a later overwrite).
+        if self
+            .protected_models_paths()
+            .iter()
+            .any(|models| protected_match(&target, models))
+        {
+            return Err(models_write_message());
+        }
+        Ok(())
+    }
+
+    /// The write-protected `models.toml` set of this workspace:
+    /// - `<startup root>/.e-agent/models.toml` (the sibling of the STARTUP
+    ///   policy anchor, so a rerooted delegate protects the file the SERVER
+    ///   reads rather than the file under its own new root), and
+    /// - every global config-dir candidate's `models.toml` (the winning one
+    ///   exists today; a config.toml appearing in another candidate dir would
+    ///   make that one effective, so all of them are protected).
+    fn protected_models_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        paths.push(
+            self.policy_anchor
+                .with_file_name(crate::models_toml::MODELS_FILE_NAME),
+        );
+        paths.extend(crate::config::global_models_candidates());
+        paths
+    }
+
+    /// Reject a write whose SELECTED capability source materializes a
+    /// protected models.toml: `reject_policy_write` compares the requested
+    /// path, while an external root's canonical source can name the same file
+    /// through a different (alias) path.
+    fn reject_protected_capability(&self, resolved: &Resolved<'_>) -> Result<(), String> {
+        let host = match resolved {
+            Resolved::Workspace { remainder } => self.root.join(remainder),
+            Resolved::External { root, remainder } => root.source.join(remainder),
+        };
+        if self
+            .protected_models_paths()
+            .iter()
+            .any(|models| protected_match(&host, models))
+        {
+            return Err(models_write_message());
         }
         Ok(())
     }
@@ -1229,3 +1287,112 @@ fn secure_dir_write(
 
 #[cfg(test)]
 mod tests;
+
+/// Resolve `path` to its identity for the write guards: EVERY symlink
+/// component is followed — one used as a parent component included, and one
+/// whose target does not exist yet too — and the components that do not exist
+/// are kept lexically. Nothing is created.
+///
+/// Two properties matter here:
+/// - a DANGLING link is identified by its TARGET, not by the link's name, so
+///   pointing `models.toml` at a not-yet-created file cannot hide a write
+///   behind the link name (and a dangling link used as a *parent* component
+///   resolves to its target directory, so a protected name below it compares
+///   equal to the real location);
+/// - an identity that cannot be established — a symlink cycle, an exhausted
+///   hop budget, an unreadable link — is an `Err`, and every caller REFUSES
+///   the operation instead of authorizing a write whose target it cannot name.
+pub(crate) fn canonical_deepest_checked(path: &Path) -> Result<PathBuf, String> {
+    let mut resolved = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("cannot resolve {}: {error}", path.display()))?
+    };
+    let mut pending: VecDeque<std::ffi::OsString> = VecDeque::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => pending.push_back(name.to_os_string()),
+            Component::ParentDir => pending.push_back("..".into()),
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    // One budget for the WHOLE path: a cycle exhausts it instead of silently
+    // returning a half-resolved name.
+    let mut budget = 40usize;
+    while let Some(name) = pending.pop_front() {
+        if name == ".." {
+            resolved.pop();
+            continue;
+        }
+        let candidate = resolved.join(&name);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                if budget == 0 {
+                    return Err(format!(
+                        "symlink cycle while resolving {} (stopped at {})",
+                        path.display(),
+                        candidate.display()
+                    ));
+                }
+                budget -= 1;
+                let target = std::fs::read_link(&candidate).map_err(|error| {
+                    format!("cannot read symlink {}: {error}", candidate.display())
+                })?;
+                let mut next: VecDeque<std::ffi::OsString> = VecDeque::new();
+                for component in target.components() {
+                    match component {
+                        Component::Normal(name) => next.push_back(name.to_os_string()),
+                        Component::ParentDir => next.push_back("..".into()),
+                        Component::RootDir => resolved = PathBuf::from("/"),
+                        Component::CurDir | Component::Prefix(_) => {}
+                    }
+                }
+                next.extend(pending.drain(..));
+                pending = next;
+            }
+            // Existing, non-link: keep the (already resolved) name.
+            Ok(_) => resolved.push(&name),
+            // Nothing to follow: keep the name lexically; a later component
+            // may still resolve if this one appears as a link after all.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                resolved.push(&name);
+            }
+            Err(error) => {
+                return Err(format!("cannot inspect {}: {error}", candidate.display()));
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+fn models_write_message() -> String {
+    "models.toml is the model panel's file; edit it from the user side (the web UI or an editor) instead of the agent's file tools".to_owned()
+}
+
+/// Whether two paths name the same file. Lexical equality always counts (a
+/// not-yet-created path is protected), and a resolved match counts too.
+///
+/// `None` means "the identity of one side cannot be established" (a symlink
+/// loop, an unreadable link): the caller must then REFUSE the operation —
+/// authorizing a write whose target we cannot name is exactly the mistake this
+/// guard exists to prevent.
+fn same_file(left: &Path, right: &Path) -> Option<bool> {
+    if left == right {
+        return Some(true);
+    }
+    let left = canonical_deepest_checked(left).ok()?;
+    let right = canonical_deepest_checked(right).ok()?;
+    Some(left == right)
+}
+
+/// True when the target may be the protected file OR its identity is unknown:
+/// the fail-closed form used by the write guards.
+fn protected_match(left: &Path, right: &Path) -> bool {
+    !matches!(same_file(left, right), Some(false))
+}

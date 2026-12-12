@@ -43,6 +43,67 @@ does not yet follow semantic versioning strictly.
   bare `#27`, both directions hot-reload, and delegated / `fork: true` / `/btw`
   children are bound to the parent's live table (the link tools themselves stay
   main-session only).
+- **`models.toml` writes are serialized and sandbox-protected** — a same-host
+  advisory `flock` on `<models.toml>.lock` now spans "compare → rename", and
+  "I observed the file absent" is a real base value, so two workspace servers
+  can no longer both create or both overwrite the shared global file (the
+  second gets a 409). The staged temporary file is created exclusively
+  (`O_EXCL`) under a random nonce, and a rollback only reverts a file that
+  still holds exactly the bytes that edit wrote. A reload that rejects a
+  just-written file reports the disk rollback (and any failure of the follow-up
+  runtime reload) in the response instead of hiding it.
+  Sandboxed `bash` now protects the GLOBAL `models.toml` independently of
+  `protect_git`: every writable view of the global config directory (workspace,
+  explicit writable root, writable alias destination, shared `/tmp`) gets a
+  read-only over that directory, so a shell cannot create, rewrite or delete
+  the file that decides its own model routing. The view list is read from the
+  binds the plan ACTUALLY installs (recorded while the argv is built, later
+  mounts winning), so a writable alias the fd-pinned policy projection
+  re-installs is covered while a deeper read-only mount that already covers the
+  directory suppresses the projection entirely — with a fail-closed plan when the
+  workspace itself is that directory. The view list is the FINAL one (the
+  fd-pinned policy projection restores writable aliases the generic mount loop
+  filtered out, and an ancestor-guard tmpfs makes a shadowed destination count
+  as invisible), and nothing is created or re-mounted when no installed view
+  can actually reach the directory. A writable view of the project `models.toml`
+  through an alias source is refused. On a platform without `flock`, editing
+  `models.toml` is refused instead of relying on the compare alone. A
+  `models.toml` that is itself a dangling symlink is identified by its target,
+  so the link name cannot become a write-through hole, and a target whose
+  identity cannot be established (a symlink loop) is refused. `models.toml` in the project
+  `.e-agent` stays read-only through the existing policy-parent projection, and
+  the file tools now also refuse DELETING either file and resolve a symlinked
+  capability source before comparing. The hot-reload reader no longer reads
+  the disk before taking the state lock: read and publish are sequenced, so a
+  watcher read that started before an API write can never publish over the
+  newer state.
+
+- **Model profiles move to `models.toml`, with four sources and a web panel** —
+  profiles can live in `~/.config/e-agent/models.toml` and
+  `<workspace>/.e-agent/models.toml` (`[defaults]` plus
+  `[models."<provider>/<model>"]`), layered low → high as global
+  `config.toml [models]` < global `models.toml` < project
+  `config.toml [models]` < project `models.toml`. Every layer overrides by
+  profile NAME as a whole entry (no field borrowing), and a file's
+  `[defaults]` fills only the profiles that file defines (`model`, `base_url`,
+  `api_key_file`, `api_key_env`, `deepseek_compat` are refused by name). The
+  two legacy `config.toml [models]` tables keep working and log a one-time
+  startup hint. New API: `GET /api/models/definitions` (winning source per
+  profile + both `[defaults]`), `PUT /api/models` (upsert only the submitted
+  fields), `DELETE /api/models/{profile}?scope=` (this scope's file only; 404
+  when absent, 409 for a `default`/`[roles]`-routed profile, returns
+  `effective_source_after`), `PUT /api/model-defaults?scope=`, and
+  `GET /api/providers/{name}/models` (strict credentials, no anonymous
+  fallback, 15 s / 2 MiB, non-200 passed through). Writes validate the
+  candidate config first (409, nothing written) and reload synchronously
+  (rollback on rejection); a stale global file is a 409 (read-compare-write, so
+  two workspace servers cannot clobber each other). The web "模型" panel edits
+  defaults, lists each provider's `/models` ids as checkboxes, labels every
+  definition with its source, and keeps the legacy sources read-only
+  ("migrate it by hand"). Both files are write-protected for the file tools
+  (even before they exist) and read-only inside a sandboxed `bash`; without
+  `[sandbox] enabled = true` there is no such promise.
+
 - **GitHub stacked pull requests are linkable, with one chip per layer** —
 
 - **A delegated subagent that runs past 30 minutes reminds its parent once** —

@@ -90,6 +90,80 @@ A workspace-level `.e-agent/config.toml` may add or override models, roles, MCP
 servers, `[bash]`, and `[background]`; it cannot define providers or the session
 backend. `--model`, `--base-url`, and `--profile` override the file for one run.
 
+### `models.toml`: model definitions
+
+Model profiles live in `models.toml`, next to the global `config.toml`
+(`$XDG_CONFIG_HOME/e-agent/models.toml` or `~/.config/e-agent/models.toml`) and
+per workspace (`<workspace>/.e-agent/models.toml`):
+
+```toml
+[defaults]                    # fills only the profiles THIS file defines
+vision = false                # (allowed: vision, thinking, reasoning_effort,
+context_window = 131072       #  context_window)
+
+[models."deepseek/deepseek-chat"]
+model = "deepseek-chat"
+
+[models."kimi/k3"]
+model = "k3"
+vision = true                 # an explicit field always wins over [defaults]
+```
+
+`[defaults]` may NOT carry `model`, `base_url`, `api_key_file`, `api_key_env` or
+`deepseek_compat`: those are per-profile/per-provider decisions (and
+`deepseek_compat` is an explicit opt-in), so a `[defaults]` that sets one is a
+validation error naming the field.
+
+**Four sources, whole-entry override by name** (low → high):
+
+1. global `config.toml` `[models]` (deprecated — still works, logs a startup hint)
+2. global `models.toml`
+3. project `<workspace>/.e-agent/config.toml` `[models]` (deprecated, same hint)
+4. project `<workspace>/.e-agent/models.toml`
+
+A higher layer replaces the same-named entry **as a whole**: it never borrows a
+field (`context_window`, `vision`, …) from the layer below. Each file's
+`[defaults]` applies to that file's own profiles and nobody else's. The global
+`models.toml` lives in the directory of the winning global `config.toml`, so a
+relative `api_key_file` keeps resolving against that directory. With no global
+`config.toml` at all the project files remain a non-standalone overlay (nothing
+takes effect).
+
+The web "模型" panel edits both files through the server (`PUT /api/models`,
+`DELETE /api/models/{profile}?scope=`, `PUT /api/model-defaults?scope=`) and can
+list a provider's own `/models` ids as checkboxes. The server owns those files:
+every rewrite regenerates the whole file with `toml::to_string`, so **comments
+are not preserved** (the file starts with `# Managed by e-agent; comments are
+not preserved`), only the submitted fields of an existing entry are updated, and
+a write that arrives while another workspace server already changed the file is
+refused with a `409` conflict ("I observed this exact revision" — including
+"I observed the file absent"). The compare-and-rename runs under an advisory
+`flock` on `<models.toml>.lock`, so two workspace servers editing the same
+global file are serialized instead of racing. Every write is validated (main
+profile + every routed role + the touched profile) before it lands and rolled
+back if the hot reload rejects it (the rollback only touches a file that still
+holds exactly the bytes this edit wrote).
+
+The file tools refuse to write or delete either `models.toml` (a not-yet-created
+one is protected too, a symlinked capability source is resolved before the
+comparison, and a link whose target cannot be identified — a symlink loop — is
+refused rather than authorized), and a sandboxed `bash` sees
+`<workspace>/.e-agent/models.toml`
+read-only (the whole `.e-agent` projection is sealed read-only, so a missing file
+cannot be created). The GLOBAL models file is protected independently of
+`protect_git` (which is a subagent option about `.git`): whenever the global
+config directory is writable inside the sandbox — through the workspace, an
+explicit writable root, a writable alias destination or the shared `/tmp` bind —
+that directory is mounted read-only over itself (and created empty first, so
+`models.toml` stays absent and uncreatable). The decision is taken from the
+binds the sandbox plan actually installs (a later mount wins), so a writable
+alias that the policy projection restores is covered, while a deeper read-only
+mount that already covers the directory leaves it alone — nothing is created or
+re-mounted when no writable view can reach it. A configuration whose workspace
+*is* the global config directory fails the plan closed rather than silently
+revoking the workspace's write authority. Without `[sandbox] enabled = true` the
+shell is **not** confined and can write those files: there is no promise there.
+
 ## Safety boundaries
 
 The workspace and configured external capabilities constrain only the agent's
@@ -507,6 +581,11 @@ The `/api` surface (JSON except for the SSE endpoint):
 | POST | `/api/sessions/{id}/cancel` | release: preempt the in-flight turn without terminating the session (with no queued messages a WaitForInput session returns to Idle and stays usable) |
 | POST | `/api/sessions/{id}/compact` | request compaction |
 | GET | `/api/models` | switchable model profile names |
+| GET | `/api/models/definitions` | per-profile winning source (`global-config` / `global-models` / `project-config` / `project-models`) + fields, both `[defaults]` tables, configured providers |
+| PUT | `/api/models` | upsert one `[models."<profile>"]` in one `models.toml` (`{scope, profile, …fields}`; an existing entry keeps every field the body omits) |
+| DELETE | `/api/models/{profile}?scope=` | delete one definition from ONE scope's `models.toml` (404 when that file has none; 409 for a profile `default`/`[roles]` routes to) → `{deleted_from, effective_source_after}` |
+| PUT | `/api/model-defaults?scope=` | replace one scope's `[defaults]` (`vision`, `thinking`, `reasoning_effort`, `context_window`) |
+| GET | `/api/providers/{name}/models` | the provider's own `/models` list (strict credentials, 15 s, 2 MiB, upstream non-200 passed through) |
 | GET | `/api/pet/config` | live desktop pet sprite settings |
 | GET | `/api/pet/sprite` | configured local sprite-sheet bytes |
 | POST | `/api/sessions/{id}/model` | switch the session's model at runtime |
@@ -536,6 +615,22 @@ permission answer must be exactly one of the offered ids. The TUI and the
 `--repl` frontend answer a batch one question at a time (the TUI's input-box
 title shows `(2/3)`, the REPL prefixes the prompt with `(1/2)`) and submit it only
 after the last answer.
+
+### Model panel (models.toml)
+
+The topbar's "模型" button opens a panel (the `#quotaPopover` pattern: anchored
+popover, Esc/outside-click to close) with two halves. The top half edits the
+selected scope's `[defaults]` (`vision` / `thinking` / `reasoning_effort` /
+`context_window`) and saves through `PUT /api/model-defaults`. The bottom half
+groups models per configured provider: each id from the provider's `/models` is
+a checkbox (checking = `PUT /api/models` with the profile key
+`<provider>/<id>` and **only** `model`; unchecking = `DELETE` with that
+definition's own scope), every known profile shows its source tag, and the two
+legacy `config.toml` sources are read-only ("在 config.toml 里，手动迁移").
+Deleting asks first, names the scope, and says what takes over; after a delete
+the panel re-reads the definitions, so a row that is still effective stays with
+its new source tag. Any successful write drops the `/model` autocomplete cache,
+so a freshly checked profile completes immediately.
 
 ### Session links
 
@@ -1008,8 +1103,13 @@ starts.
 - No daemon, JSONL protocol, subagent framework, permission framework, plugin
   host, generic provider/auth framework, parallel tool executor, task
   scheduler, priority system, or concurrency pool.
-- No provider/model catalog fetching, config generation, metadata caching, or
-  context-window inference; TOML profiles are static local settings.
+- Model definitions stay static local TOML (`config.toml` / `models.toml`): no
+  context-window inference, no metadata database, and no catalog cache. The one
+  network catalog read is `GET /api/providers/{name}/models` — a per-request
+  passthrough for the model panel (15 s, 2 MiB, upstream status passed
+  through, nothing stored) — and the one file the server writes is a
+  `models.toml` regenerated from an explicit panel edit (comments are not
+  preserved).
 - `AGENTS.md` loading is workspace-root only: no parent or nested discovery.
 - Subagents are runtime tasks, not processes: no agent-to-agent messaging
   beyond live parent/child `send_message`, no delegation past one level.
@@ -1023,6 +1123,15 @@ starts.
 - Cancellation is a release, not a termination.
 - No idle-runner GC, no shell-command classifier, and no forced turn ending for
   background waits.
+- `models.toml` has no migration tool, no comment-preserving rewrite, no
+  automatic "import every provider model as a profile" sweep, and no per-profile
+  schema beyond the documented fields. Concurrent editors are handled by an
+  advisory `models.toml.lock` (`flock`) around "compare → rename" plus the
+  read-compare-write 409 — a same-host mutex, not a distributed lock (an NFS or
+  SMB mount that ignores `flock` has only the compare to rely on). On a
+  platform without `flock` the API refuses to edit `models.toml` at all
+  ("editing models.toml requires an advisory lock; not available on this
+  platform") rather than pretending the compare alone is safe.
 - MCP is local stdio servers only; no remote HTTP/SSE, OAuth, resources,
   prompts, or server restart.
 - Session links have no webhooks, no dedicated scheduler or process, and no

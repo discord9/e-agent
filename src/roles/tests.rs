@@ -2,7 +2,9 @@ use super::*;
 
 #[test]
 fn workspace_overrides_global_and_unions() {
-    let _guard = XDG_TEST_LOCK.lock().unwrap();
+    let _guard = XDG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let workspace = tempfile::tempdir().unwrap();
     let global = tempfile::tempdir().unwrap();
     let xdg = global.path().join("xdg");
@@ -56,7 +58,9 @@ fn workspace_overrides_global_and_unions() {
 
 #[test]
 fn all_layers_are_scanned_with_canonical_precedence_and_atomic_attributes() {
-    let _guard = XDG_TEST_LOCK.lock().unwrap();
+    let _guard = XDG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let workspace = tempfile::tempdir().unwrap();
     let (global, legacy, canonical) = isolated_layers(&workspace);
 
@@ -110,7 +114,9 @@ fn all_layers_are_scanned_with_canonical_precedence_and_atomic_attributes() {
 
 #[test]
 fn malformed_canonical_role_fails_closed_without_global_fallback() {
-    let _guard = XDG_TEST_LOCK.lock().unwrap();
+    let _guard = XDG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let workspace = tempfile::tempdir().unwrap();
     let (global, _, canonical) = isolated_layers(&workspace);
     std::fs::write(global.join("broken.md"), "global fallback").unwrap();
@@ -152,7 +158,9 @@ fn isolated_layers(
 
 #[test]
 fn frontmatter_read_only_flag_and_prompt_stripping() {
-    let _guard = XDG_TEST_LOCK.lock().unwrap();
+    let _guard = XDG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let workspace = tempfile::tempdir().unwrap();
     let (_, ws_agents, _) = isolated_layers(&workspace);
 
@@ -209,7 +217,9 @@ fn frontmatter_read_only_flag_and_prompt_stripping() {
 
 #[test]
 fn description_is_trimmed_missing_blank_and_rejects_newlines() {
-    let _guard = XDG_TEST_LOCK.lock().unwrap();
+    let _guard = XDG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let workspace = tempfile::tempdir().unwrap();
     let (_, ws_agents, _) = isolated_layers(&workspace);
 
@@ -257,7 +267,9 @@ fn description_is_trimmed_missing_blank_and_rejects_newlines() {
 
 #[test]
 fn frontmatter_flag_comes_from_the_winning_workspace_layer() {
-    let _guard = XDG_TEST_LOCK.lock().unwrap();
+    let _guard = XDG_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let workspace = tempfile::tempdir().unwrap();
     let (global, ws_agents, _) = isolated_layers(&workspace);
     std::fs::write(

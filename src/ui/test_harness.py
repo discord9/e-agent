@@ -17,6 +17,7 @@ JS_FILES = ['app.js', 'render.js', 'sessions.js', 'tasks.js', 'sse.js']
 js = "\n".join(open(os.path.join(HERE, f), encoding='utf-8').read() for f in JS_FILES)
 vendor_js = open(os.path.join(HERE, 'vendor', 'marked.min.js'), encoding='utf-8').read()
 usage_dashboard_js = open(os.path.join(HERE, 'usage-dashboard.js'), encoding='utf-8').read()
+models_js = open(os.path.join(HERE, 'models.js'), encoding='utf-8').read()
 
 MODE = os.environ.get('MODE', 'open')   # 'open' = full suite; 'markdown' = focused DOM-safety/rendering checks; 'composer-history' = focused ArrowUp checks
 DEEP_LINK = os.environ.get('DEEP_LINK', '')
@@ -298,7 +299,11 @@ for(const id of ["topActions","backParentBtn","connState","banner","bannerText",
   "quotaRefreshBtn","quotaPopover","quotaPopoverBtn","quotaPopoverClose","quotaUpdatedAt","quotaCardsRow",
   "usageRefreshBtn","usageCloseBtn","usageFilters","usageFrom","usageTo","usageRootSession",
   "usageModel","usageRole","usageKind","usageBucket","usageResetBtn","usageStatus","usageContent","usageKpis",
-  "usageTrendChart","usageModelChart","usageCompositionChart","usageTable","usageTableNote"]) elsById[id]=new El(id);
+  "usageTrendChart","usageModelChart","usageCompositionChart","usageTable","usageTableNote",
+  "modelsPopoverBtn","modelsPopover","modelsPopoverClose","modelsRefreshBtn","modelsStatus",
+  "modelsUpdatedAt","modelsScope","modelsDefaultsForm","modelsDefaultVision","modelsDefaultThinking",
+  "modelsDefaultEffort","modelsDefaultWindow","modelsDefaultsSave","modelsDefinitionList",
+  "modelsDefinitionCount","modelsProviderList"]) elsById[id]=new El(id);
 elsById["waitingInputPanel"].setAttribute("role", "status");
 elsById["waitingInputPanel"].setAttribute("aria-live", "polite");
 elsById["waitingInputError"].setAttribute("role", "alert");
@@ -12629,7 +12634,7 @@ HARNESS = HARNESS.replace('__DEEP_LINK_SEARCH__', ('?session=' + DEEP_LINK) if D
 
 out = os.path.join(HERE, '.test_harness.js')
 with open(out, 'w', encoding='utf-8') as f:
-    f.write(HARNESS + vendor_js + "\n" + js + "\n" + usage_dashboard_js + TAIL)
+    f.write(HARNESS + vendor_js + "\n" + js + "\n" + usage_dashboard_js + "\n" + models_js + TAIL)
 r = subprocess.run(['gjs', out], capture_output=True, text=True)
 print(r.stdout, end="")
 if r.stderr.strip():
@@ -12931,6 +12936,20 @@ _usage_shell_ok = all(token in _index for token in [
     'id="usageKpis"', 'id="usageTrendChart"', 'id="usageModelChart"',
     'id="usageCompositionChart"', 'id="usageTable"'])
 print(("PASS" if _usage_shell_ok else "FAIL") + " usage dashboard semantic shell and required controls")
+# 模型面板（models.toml）：静态骨架 + 契约文案（GJS 无布局引擎，断言控件与
+# 关键行为字符串；真实交互由 browser 回归用例 models_panel 覆盖）。
+_models_shell_ok = all(token in _index for token in [
+    'id="modelsPopoverBtn"', 'id="modelsPopover"', 'id="modelsScope"',
+    'id="modelsDefaultsForm"', 'id="modelsDefaultVision"', 'id="modelsDefaultThinking"',
+    'id="modelsDefaultEffort"', 'id="modelsDefaultWindow"', 'id="modelsDefaultsSave"',
+    'id="modelsDefinitionList"', 'id="modelsProviderList"', 'id="modelsPopoverClose"',
+    '/*__MODELS_JS__*/'])
+print(("PASS" if _models_shell_ok else "FAIL") + " models panel semantic shell and required controls")
+_models_contract_ok = all(token in models_js for token in [
+    '/api/models/definitions', '/api/model-defaults?scope=', '/api/providers/',
+    'PUT', 'DELETE', '在 config.toml 里，手动迁移',
+    '之后将使用', '定义；之后将使用', 'invalidateModelProfiles', 'encodeURIComponent'])
+print(("PASS" if _models_contract_ok else "FAIL") + " models panel API contract and legacy read-only labeling")
 _vendor_uplot = open(os.path.join(HERE, 'vendor', 'uPlot.iife.min.js'), encoding='utf-8').read()
 _vendor_grid = open(os.path.join(HERE, 'vendor', 'gridjs.umd.js'), encoding='utf-8').read()
 _usage_contract_ok = ('/api/usage/dashboard?' in _usage_js

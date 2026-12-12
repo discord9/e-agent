@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use crossterm::event::KeyModifiers;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,10 +70,133 @@ pub struct Config {
     path: PathBuf,
     /// Sanitized source snapshots retained solely for reload diagnostics.
     /// They are produced before storage and never contain credential values.
+    /// One slot per model/config source (see [`ConfigSources`]).
     #[serde(skip)]
     diagnostic_global: Option<toml::Value>,
     #[serde(skip)]
+    diagnostic_models_global: Option<toml::Value>,
+    #[serde(skip)]
     diagnostic_project: Option<toml::Value>,
+    #[serde(skip)]
+    diagnostic_models_project: Option<toml::Value>,
+    /// Which of the four model sources won each profile name (whole-entry
+    /// override by name). Feeds `GET /api/models/definitions`.
+    #[serde(skip)]
+    model_sources: HashMap<String, ModelSource>,
+    /// The winning definition of each profile exactly as written in its
+    /// source file (after that file's `[defaults]` filling, which is what the
+    /// runtime uses), for the web panel's read view.
+    #[serde(skip)]
+    model_fields: HashMap<String, toml::Value>,
+    /// The two `[defaults]` tables as written (global, project), for the web
+    /// panel: editing a defaults table must not silently materialize the
+    /// fields it inherits.
+    #[serde(skip)]
+    model_defaults: [Option<toml::Value>; 2],
+    /// Signature of each `models.toml` at the moment this config was loaded
+    /// (global, project). The server's write path compares it with the file
+    /// before writing, so a second workspace server editing the same global
+    /// models.toml gets a 409 instead of clobbering the first one's edit.
+    #[serde(skip)]
+    models_signatures: [Option<crate::models_toml::FileSignature>; 2],
+}
+
+/// Which of the four model sources defines a profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelSource {
+    /// Global `config.toml [models]` (deprecated home of model profiles).
+    GlobalConfig,
+    /// Global `models.toml` (next to the winning global `config.toml`).
+    GlobalModels,
+    /// Project `<workspace>/.e-agent/config.toml [models]` (deprecated).
+    ProjectConfig,
+    /// Project `<workspace>/.e-agent/models.toml`.
+    ProjectModels,
+}
+
+impl ModelSource {
+    /// The stable wire name used by `GET /api/models/definitions` and the
+    /// reload diagnostics.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelSource::GlobalConfig => "global-config",
+            ModelSource::GlobalModels => "global-models",
+            ModelSource::ProjectConfig => "project-config",
+            ModelSource::ProjectModels => "project-models",
+        }
+    }
+
+    /// Only the two `models.toml` sources are writable through the API; the
+    /// legacy `config.toml [models]` tables are read-only here ("migrate it by
+    /// hand").
+    pub fn is_models_file(self) -> bool {
+        matches!(self, ModelSource::GlobalModels | ModelSource::ProjectModels)
+    }
+
+    /// Index into the two-slot `models.toml` arrays (global, project).
+    pub fn slot(self) -> Option<usize> {
+        match self {
+            ModelSource::GlobalConfig | ModelSource::ProjectConfig => None,
+            ModelSource::GlobalModels => Some(0),
+            ModelSource::ProjectModels => Some(1),
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "global-config" => Some(ModelSource::GlobalConfig),
+            "global-models" => Some(ModelSource::GlobalModels),
+            "project-config" => Some(ModelSource::ProjectConfig),
+            "project-models" => Some(ModelSource::ProjectModels),
+            _ => None,
+        }
+    }
+}
+
+/// The four config/model sources of one workspace load, as sanitized TOML
+/// snapshots (`None` = the file is absent). One snapshot per source is taken
+/// from the SAME load: a reload replaces all four or none.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ConfigSources {
+    pub global_config: Option<toml::Value>,
+    pub global_models: Option<toml::Value>,
+    pub project_config: Option<toml::Value>,
+    pub project_models: Option<toml::Value>,
+}
+
+impl ConfigSources {
+    /// The four `(origin, snapshot)` pairs in the fixed reload order.
+    pub(crate) fn pairs(&self) -> [(&'static str, Option<&toml::Value>); 4] {
+        [
+            ("global-config", self.global_config.as_ref()),
+            ("global-models", self.global_models.as_ref()),
+            ("project-config", self.project_config.as_ref()),
+            ("project-models", self.project_models.as_ref()),
+        ]
+    }
+
+    /// Snapshot lookup by origin name (the reload diff walks these).
+    fn get(&self, origin: &str) -> Option<&toml::Value> {
+        match origin {
+            "global-config" | "global" => self.global_config.as_ref(),
+            "global-models" => self.global_models.as_ref(),
+            "project-config" | "project" => self.project_config.as_ref(),
+            "project-models" => self.project_models.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The `[models]` table of a source, when the source carries one.
+    fn models(&self, origin: &str) -> Option<&toml::Value> {
+        self.get(origin)?.get("models")
+    }
+
+    fn has_model(&self, origin: &str, name: &str) -> bool {
+        self.models(origin)
+            .and_then(|models| models.get(name))
+            .is_some()
+    }
 }
 
 /// Desktop pet sprite-sheet settings from `[pet]`. The section is optional:
@@ -520,6 +643,16 @@ pub enum WebFetchProvider {
     Deepseek,
 }
 
+/// A provider's resolved endpoint plus credential, for the model-list proxy.
+/// `api_key` is empty for an unauthenticated local provider (vLLM / Ollama /
+/// llama.cpp), which is exactly when the request carries no Authorization
+/// header.
+#[derive(Clone, Debug)]
+pub struct ProviderEndpoint {
+    pub base_url: String,
+    pub api_key: String,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 struct Provider {
     auth: Option<String>,
@@ -539,22 +672,32 @@ pub struct ProviderAccount {
     pub api_key: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// One `[models."<profile>"]` entry, from any of the four model sources
+/// (global/project `config.toml [models]`, global/project `models.toml`).
+/// Every field is optional: a `models.toml` `[defaults]` table may fill the
+/// capability fields for the profiles its own file defines (see
+/// [`crate::models_toml`]). Serialized back out by the web panel's
+/// read-modify-write of a `models.toml`, so an unset field stays unset
+/// instead of being written as `false`/`null`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct ModelProfile {
-    model: Option<String>,
-    reasoning_effort: Option<String>,
+pub(crate) struct ModelProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_effort: Option<String>,
     /// Force the OpenAI-compatible `thinking` switch (`thinking:
     /// {"type": "enabled"}`) on chat requests. DeepSeek V4's `max`
     /// reasoning effort needs the explicit switch (high enables thinking
     /// by default); most other providers ignore unknown top-level fields.
     /// Defaults to false; set `thinking = true` to enable.
-    #[serde(default)]
-    thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) thinking: Option<bool>,
     /// Maximum context window in tokens (e.g. 131072). When set, the agent
     /// auto-compacts when usage exceeds 80% of this value, and the TUI
     /// shows a percentage alongside the token count.
-    context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) context_window: Option<u64>,
     /// Whether the model accepts image input. Defaults to true: user
     /// messages with attached images are sent to the model, including
     /// references already recorded in the session history. A text-only
@@ -564,8 +707,8 @@ struct ModelProfile {
     /// references, and an explicit `/image` attach is refused before
     /// anything is committed — the error is reported and the session stays
     /// alive.
-    #[serde(default)]
-    vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) vision: Option<bool>,
     /// DeepSeek Chat wire compatibility (default false). Solely for
     /// DeepSeek Chat profiles in thinking mode: when `thinking = true`,
     /// assistant turns that carry `tool_calls` echo their original
@@ -573,8 +716,8 @@ struct ModelProfile {
     /// 400s without it), and content-less assistant turns wire as
     /// `content: ""` instead of absent/null. Other providers keep the
     /// default wire and are unaffected.
-    #[serde(default)]
-    deepseek_compat: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) deepseek_compat: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -603,11 +746,125 @@ pub enum AuthMode {
     ChatGpt,
 }
 
+/// One profile as the read view reports it: the winning source, and that
+/// source's fields.
+#[derive(Clone, Debug, Serialize)]
+pub struct ModelDefinition {
+    pub profile: String,
+    pub source: ModelSource,
+    /// The profile's fields as TOML, so the panel renders exactly what the
+    /// file says (with that file's `[defaults]` applied).
+    pub fields: toml::Value,
+}
+
+/// The outcome of one workspace config load: the four source snapshots plus
+/// the project `config.toml` observation the sandbox overlay is parsed from.
+pub(crate) struct LoadedSources {
+    pub sources: ConfigSources,
+    pub project: ProjectSourceObservation,
+}
+
+/// Candidate `models.toml` content substituted for one or both files of a
+/// load. Production always loads from disk; only the web panel's pre-write
+/// validation passes an override.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ModelsOverrides<'a> {
+    pub global: Option<&'a crate::models_toml::ModelsFile>,
+    pub project: Option<&'a crate::models_toml::ModelsFile>,
+}
+
 #[derive(Debug)]
 pub(crate) enum ProjectSourceObservation {
     Observed(toml::Value),
     Absent,
     Unavailable,
+}
+
+/// Load one `models.toml` into (parsed file, sanitized raw snapshot, file
+/// signature); `None` when the file does not exist. An unreadable or
+/// unparseable file is an error: a broken models file refuses startup exactly
+/// like a broken `config.toml`, and a reload keeps the previous four sources.
+fn load_models_file(
+    path: &Path,
+) -> anyhow::Result<
+    Option<(
+        crate::models_toml::ModelsFile,
+        toml::Value,
+        crate::models_toml::FileSignature,
+    )>,
+> {
+    let snapshot = crate::models_toml::FileSnapshot::read(path)?;
+    let Some(bytes) = snapshot.bytes.as_deref() else {
+        return Ok(None);
+    };
+    let signature = snapshot
+        .signature
+        .ok_or_else(|| anyhow!("{} has no signature", path.display()))?;
+    let source = std::str::from_utf8(bytes)
+        .with_context(|| format!("{} is not valid UTF-8", path.display()))?;
+    let file = crate::models_toml::ModelsFile::parse(source, path)?;
+    let raw: toml::Value =
+        toml::from_str(source).with_context(|| format!("cannot parse {}", path.display()))?;
+    Ok(Some((file, raw, signature)))
+}
+
+/// Best-effort sanitized snapshot of one models file for the no-global-config
+/// case (a file that is unreadable or unparseable is simply not observed).
+fn observe_models_source_best_effort(path: &Path) -> Option<toml::Value> {
+    let source = std::fs::read_to_string(path).ok()?;
+    let value: toml::Value = toml::from_str(&source).ok()?;
+    Some(sanitize_diagnostic_source(value))
+}
+
+/// A profile rendered back to TOML for the read view / diff snapshots.
+fn profile_value(profile: &ModelProfile) -> toml::Value {
+    toml::Value::try_from(profile).unwrap_or_else(|_| toml::Value::Table(toml::map::Map::new()))
+}
+
+/// The project `models.toml` path (may not exist yet).
+pub fn project_models_path(workspace: &Path) -> PathBuf {
+    workspace
+        .join(".e-agent")
+        .join(crate::models_toml::MODELS_FILE_NAME)
+}
+
+/// The global `models.toml` path: the directory of the WINNING global
+/// `config.toml` ([`config_paths`] candidates, first existing one). With no
+/// global `config.toml` at all there is no effective global config, so the
+/// first candidate directory is used — the file is inert there and the path
+/// still names the place the user expects.
+pub fn global_models_path() -> Option<PathBuf> {
+    let candidates = config_paths();
+    for path in &candidates {
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Some(path.with_file_name(crate::models_toml::MODELS_FILE_NAME));
+        }
+    }
+    candidates
+        .first()
+        .map(|path| path.with_file_name(crate::models_toml::MODELS_FILE_NAME))
+}
+
+/// Every global `models.toml` candidate, one per [`config_paths`] directory
+/// (they may not exist yet). The write-protection set uses all of them: a
+/// `config.toml` appearing in another candidate directory makes that
+/// directory's `models.toml` the effective one.
+pub fn global_models_candidates() -> Vec<PathBuf> {
+    config_paths()
+        .into_iter()
+        .map(|path| path.with_file_name(crate::models_toml::MODELS_FILE_NAME))
+        .collect()
+}
+
+/// Both models files, as the write-protection sets want them (they may not
+/// exist yet).
+pub fn models_file_paths(workspace: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(global) = global_models_path() {
+        paths.push(global);
+    }
+    paths.push(project_models_path(workspace));
+    paths
 }
 
 fn observe_project_source_best_effort(workspace: &Path) -> ProjectSourceObservation {
@@ -631,6 +888,13 @@ impl Config {
     }
 
     pub fn load() -> anyhow::Result<Option<Self>> {
+        Self::load_with_models(ModelsOverrides::default())
+    }
+
+    /// [`Config::load`] plus the global `models.toml` layer and its sanitized
+    /// snapshot. `overrides` replaces one models file with candidate content
+    /// (the web panel validates a candidate before writing it).
+    fn load_with_models(overrides: ModelsOverrides<'_>) -> anyhow::Result<Option<Self>> {
         for path in config_paths() {
             // ONLY a confirmed absence (`NotFound`, i.e. no entry at all) may
             // read as "no global config" and try the next candidate. A
@@ -670,7 +934,28 @@ impl Config {
                     path.display()
                 ));
             }
-            return Self::from_path(&path).map(Some);
+            let mut config = Self::from_path(&path)?;
+            // Layer 2: the global models.toml lives next to the WINNING
+            // global config.toml, so a relative `api_key_file` still resolves
+            // against the global config directory (`Config::path`).
+            let models_path = path.with_file_name(crate::models_toml::MODELS_FILE_NAME);
+            let (file, snapshot, signature) = match overrides.global {
+                Some(file) => (Some(file.clone()), None, None),
+                None => match load_models_file(&models_path)? {
+                    Some((file, snapshot, signature)) => {
+                        (Some(file), Some(snapshot), Some(signature))
+                    }
+                    None => (None, None, None),
+                },
+            };
+            if let Some(file) = &file {
+                config.apply_models_file(ModelSource::GlobalModels, file);
+            }
+            if let Some(snapshot) = snapshot {
+                config.diagnostic_models_global = Some(sanitize_diagnostic_source(snapshot));
+            }
+            config.models_signatures[0] = signature;
+            return Ok(Some(config));
         }
         Ok(None)
     }
@@ -685,15 +970,27 @@ impl Config {
         Ok(Self::load_for_workspace_with_sources(workspace)?.0)
     }
 
-    /// Load the effective config and the validated project diagnostic source.
-    /// The project source is retained separately only when no global runtime
-    /// config exists; it is never used to create an effective config.
+    /// Load the effective config and its four model/config source snapshots.
+    /// One load produces all four or none: a reload swaps them together, and
+    /// a source that fails to parse rejects the whole load (the previous four
+    /// stay installed).
     pub(crate) fn load_for_workspace_with_sources(
         workspace: &Path,
-    ) -> anyhow::Result<(Option<Self>, ProjectSourceObservation)> {
-        match Self::load()? {
+    ) -> anyhow::Result<(Option<Self>, LoadedSources)> {
+        Self::load_workspace(workspace, ModelsOverrides::default())
+    }
+
+    /// [`Config::load_for_workspace_with_sources`] with candidate content for
+    /// one `models.toml` (the web panel's pre-write validation). The override
+    /// never feeds the recorded file signatures: those always describe what is
+    /// on disk.
+    pub(crate) fn load_workspace(
+        workspace: &Path,
+        overrides: ModelsOverrides<'_>,
+    ) -> anyhow::Result<(Option<Self>, LoadedSources)> {
+        match Self::load_with_models(overrides)? {
             Some(config) => {
-                let merged = config.merged_with_project(workspace)?;
+                let merged = config.merged_with_project_models(workspace, overrides.project)?;
                 let observation = if merged.diagnostic_project.is_some() {
                     ProjectSourceObservation::Observed(
                         merged.diagnostic_project.clone().expect("checked above"),
@@ -701,9 +998,34 @@ impl Config {
                 } else {
                     ProjectSourceObservation::Absent
                 };
-                Ok((Some(merged), observation))
+                let sources = merged.sources();
+                Ok((
+                    Some(merged),
+                    LoadedSources {
+                        sources,
+                        project: observation,
+                    },
+                ))
             }
-            None => Ok((None, observe_project_source_best_effort(workspace))),
+            None => {
+                // No global config: the project files are not a standalone
+                // configuration, so nothing is effective — but their sanitized
+                // snapshots are still observed so a reload diff can explain
+                // an edit that changed nothing.
+                let project = observe_project_source_best_effort(workspace);
+                let sources = ConfigSources {
+                    project_config: match &project {
+                        ProjectSourceObservation::Observed(value) => Some(value.clone()),
+                        ProjectSourceObservation::Absent
+                        | ProjectSourceObservation::Unavailable => None,
+                    },
+                    project_models: observe_models_source_best_effort(&project_models_path(
+                        workspace,
+                    )),
+                    ..ConfigSources::default()
+                };
+                Ok((None, LoadedSources { sources, project }))
+            }
         }
     }
 
@@ -760,18 +1082,33 @@ impl Config {
     /// `api_key_file` paths keep resolving against the global config
     /// directory.
     pub fn merged_with_project(&self, workspace: &Path) -> anyhow::Result<Self> {
-        let Some(project) = project_config(workspace)? else {
-            let mut unchanged = self.clone();
-            unchanged.diagnostic_project = None;
-            return Ok(unchanged);
-        };
+        self.merged_with_project_models(workspace, None)
+    }
+
+    /// [`Config::merged_with_project`] with candidate content for the project
+    /// `models.toml` (the web panel's pre-write validation): the override is
+    /// layered in place of the file on disk, which itself is not re-read.
+    pub(crate) fn merged_with_project_models(
+        &self,
+        workspace: &Path,
+        project_models: Option<&crate::models_toml::ModelsFile>,
+    ) -> anyhow::Result<Self> {
         let mut merged = self.clone();
+        // Every profile that came with this config came from a
+        // `config.toml [models]` table (the global one; the project one is
+        // layered below), so that is its source unless a models.toml wins.
+        merged.seed_model_sources(ModelSource::GlobalConfig);
+        let project = project_config(workspace)?;
+        let Some(project) = project else {
+            merged.diagnostic_project = None;
+            return merged.apply_project_models_file(workspace, project_models);
+        };
         merged.diagnostic_project = project.diagnostic_source;
         if let Some(default) = project.default {
             merged.default = Some(default);
         }
         if let Some(models) = project.models {
-            merged.models.extend(models);
+            merged.apply_models_layer(ModelSource::ProjectConfig, models);
         }
         if let Some(project_mcp) = project.mcp {
             for (name, server) in project_mcp {
@@ -809,7 +1146,7 @@ impl Config {
             // on the first chip that tries to render it.
             merged.ref_abbr()?;
         }
-        Ok(merged)
+        merged.apply_project_models_file(workspace, project_models)
     }
 
     /// The validated `[ref_abbr]` map. Validation happens on load (see
@@ -823,11 +1160,112 @@ impl Config {
         }
     }
 
-    pub(crate) fn diagnostic_sources(&self) -> (Option<&toml::Value>, Option<&toml::Value>) {
-        (
-            self.diagnostic_global.as_ref(),
-            self.diagnostic_project.as_ref(),
-        )
+    /// Layer 4: the project `models.toml`, from `candidate` when the caller is
+    /// validating an edit or from disk otherwise, and record its snapshot and
+    /// file signature.
+    fn apply_project_models_file(
+        mut self,
+        workspace: &Path,
+        candidate: Option<&crate::models_toml::ModelsFile>,
+    ) -> anyhow::Result<Self> {
+        let path = workspace
+            .join(".e-agent")
+            .join(crate::models_toml::MODELS_FILE_NAME);
+        let (file, snapshot, signature) = match candidate {
+            Some(file) => (Some(file.clone()), None, None),
+            None => match load_models_file(&path)? {
+                Some((file, snapshot, signature)) => (Some(file), Some(snapshot), Some(signature)),
+                None => (None, None, None),
+            },
+        };
+        if let Some(file) = &file {
+            self.apply_models_file(ModelSource::ProjectModels, file);
+        }
+        if let Some(snapshot) = snapshot {
+            self.diagnostic_models_project = Some(sanitize_diagnostic_source(snapshot));
+        }
+        self.models_signatures[1] = signature;
+        Ok(self)
+    }
+
+    /// Mark every profile of this config as coming from `source`, unless a
+    /// higher model layer already claimed it.
+    fn seed_model_sources(&mut self, source: ModelSource) {
+        for name in self.models.keys() {
+            self.model_sources.entry(name.clone()).or_insert(source);
+        }
+    }
+
+    /// Override whole entries by name: `layer` replaces the same-named
+    /// profiles and adds the new ones. A profile the layer does not define
+    /// keeps its lower-layer definition (nothing is borrowed field by field).
+    fn apply_models_layer(
+        &mut self,
+        source: ModelSource,
+        layer: impl IntoIterator<Item = (String, ModelProfile)>,
+    ) {
+        for (name, profile) in layer {
+            self.model_sources.insert(name.clone(), source);
+            self.model_fields
+                .insert(name.clone(), profile_value(&profile));
+            self.models.insert(name, profile);
+        }
+    }
+
+    /// Layer one parsed `models.toml`: its own `[defaults]` fill only the
+    /// profiles that file defines, then every entry overrides by name.
+    fn apply_models_file(&mut self, source: ModelSource, file: &crate::models_toml::ModelsFile) {
+        self.apply_models_layer(source, file.filled_layer());
+        if let Some(slot) = source.slot() {
+            self.model_defaults[slot] = file.defaults_value();
+        }
+    }
+
+    /// The four source snapshots of this config (see [`ConfigSources`]).
+    pub(crate) fn sources(&self) -> ConfigSources {
+        ConfigSources {
+            global_config: self.diagnostic_global.clone(),
+            global_models: self.diagnostic_models_global.clone(),
+            project_config: self.diagnostic_project.clone(),
+            project_models: self.diagnostic_models_project.clone(),
+        }
+    }
+
+    /// One row per known profile: its winning source and its fields as the
+    /// runtime sees them (its own file's `[defaults]` applied). Feeds
+    /// `GET /api/models/definitions`.
+    pub fn model_definitions(&self) -> Vec<ModelDefinition> {
+        let mut names: Vec<&String> = self.models.keys().collect();
+        names.sort();
+        names
+            .into_iter()
+            .map(|name| ModelDefinition {
+                profile: name.clone(),
+                source: self
+                    .model_sources
+                    .get(name)
+                    .copied()
+                    .unwrap_or(ModelSource::GlobalConfig),
+                fields: self
+                    .model_fields
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| profile_value(&self.models[name])),
+            })
+            .collect()
+    }
+
+    /// The two `[defaults]` tables as written (global, project).
+    pub fn model_defaults(&self) -> [Option<toml::Value>; 2] {
+        self.model_defaults.clone()
+    }
+
+    /// The `models.toml` signature this config was loaded from, per scope.
+    pub fn models_signature(
+        &self,
+        source: ModelSource,
+    ) -> Option<crate::models_toml::FileSignature> {
+        source.slot().and_then(|slot| self.models_signatures[slot])
     }
 
     fn from_path(path: &Path) -> anyhow::Result<Self> {
@@ -877,6 +1315,58 @@ impl Config {
             }
         }
         Ok(resolved)
+    }
+
+    /// Log once, at startup, that a `config.toml [models]` table is the
+    /// deprecated home of model profiles. Only emitted when such a table
+    /// actually defines a profile (an empty one is not worth a line), and
+    /// never on a reload: the migration hint is a startup-time nudge.
+    pub fn warn_deprecated_models_section(&self) {
+        let mut layers = Vec::new();
+        if self
+            .model_sources
+            .values()
+            .any(|source| *source == ModelSource::GlobalConfig)
+        {
+            layers.push("global config.toml");
+        }
+        if self
+            .model_sources
+            .values()
+            .any(|source| *source == ModelSource::ProjectConfig)
+        {
+            layers.push("project config.toml");
+        }
+        if !layers.is_empty() {
+            tracing::info!(
+                "e-agent: [models] in {} is deprecated; move these model profiles to models.toml ({} or {}) — config.toml [models] still works and participates in the four-source precedence",
+                layers.join(" and "),
+                global_models_path()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "~/.config/e-agent/models.toml".to_owned()),
+                "<workspace>/.e-agent/models.toml",
+            );
+        }
+    }
+
+    /// The profile names a `default` / `[roles]` entry routes to, with where
+    /// they are referenced. Deleting one of these through the API is refused
+    /// even when a lower layer defines the same name: the fallback profile's
+    /// wire model / vision may differ, so the deletion would silently change
+    /// what runs.
+    pub fn profile_references(&self, profile: &str) -> Vec<String> {
+        let mut references = Vec::new();
+        if self.default.as_deref() == Some(profile) {
+            references.push("default".to_owned());
+        }
+        let mut roles: Vec<&String> = self.roles.keys().collect();
+        roles.sort();
+        for role in roles {
+            if self.roles.get(role).map(String::as_str) == Some(profile) {
+                references.push(format!("roles.{role}"));
+            }
+        }
+        references
     }
 
     /// Every switchable model profile name: `[models]` keys plus `[roles]`
@@ -1236,6 +1726,47 @@ impl Config {
             context_window: model_profile.context_window,
             vision: model_profile.vision.unwrap_or(true),
         })
+    }
+
+    /// Resolve a provider's endpoint and credential for
+    /// `GET /api/providers/{name}/models`, with EXACTLY the rules
+    /// [`Config::resolve_profile`] applies: both key fields set is an error, an
+    /// unreadable `api_key_file` is an error (never a silent fall-through to an
+    /// anonymous request), an unset `api_key_env` is an error, and a provider
+    /// with NO key field is a local/unauthenticated endpoint whose key stays
+    /// empty. `auth = "chatgpt"` providers have no `/models` endpoint here and
+    /// are rejected by the caller.
+    pub fn provider_endpoint(&self, provider_name: &str) -> anyhow::Result<ProviderEndpoint> {
+        let provider = self
+            .providers
+            .get(provider_name)
+            .ok_or_else(|| anyhow!("provider `{provider_name}` is not defined"))?;
+        if let Some(auth) = provider.auth.as_deref() {
+            bail!("provider `{provider_name}` uses auth = `{auth}`, which has no models listing");
+        }
+        let base_url = provider
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| anyhow!("provider `{provider_name}` requires `base_url`"))?
+            .to_owned();
+        let configured = provider.api_key_file.is_some() || provider.api_key_env.is_some();
+        let api_key = match (&provider.api_key_file, &provider.api_key_env) {
+            (Some(_), Some(_)) => bail!(
+                "provider `{provider_name}` must set exactly one of `api_key_file` or `api_key_env`"
+            ),
+            (None, None) => String::new(),
+            (Some(file), None) => self.read_key_file(provider_name, file)?,
+            (None, Some(variable)) => std::env::var(variable).with_context(|| {
+                format!("api_key_env `{variable}` for provider `{provider_name}` is not set")
+            })?,
+        };
+        let api_key = api_key.trim().to_owned();
+        if configured && api_key.is_empty() {
+            bail!("credential for provider `{provider_name}` is empty");
+        }
+        Ok(ProviderEndpoint { base_url, api_key })
     }
 
     fn read_key_file(&self, provider_name: &str, file: &Path) -> anyhow::Result<String> {
@@ -1896,36 +2427,44 @@ fn config_paths() -> Vec<PathBuf> {
 /// config created while the server runs is picked up too).
 pub fn config_watch_paths(workspace: &Path) -> Vec<PathBuf> {
     let mut paths = config_paths();
-    let project = workspace.join(".e-agent/config.toml");
-    if !paths.contains(&project) {
-        paths.push(project);
+    // The models files that sit beside them: every global candidate directory
+    // (a global models.toml may exist where the winning config.toml is not
+    // yet) plus the project file.
+    for path in config_paths() {
+        let models = path.with_file_name(crate::models_toml::MODELS_FILE_NAME);
+        if !paths.contains(&models) {
+            paths.push(models);
+        }
+    }
+    for project in [
+        workspace.join(".e-agent/config.toml"),
+        project_models_path(workspace),
+    ] {
+        if !paths.contains(&project) {
+            paths.push(project);
+        }
     }
     paths
 }
 
 /// Emit tracing-only diagnostics for sanitized source edits after a validated swap.
 pub(crate) fn trace_reload_source_edits(
-    old_global: Option<&toml::Value>,
-    old_project: Option<&toml::Value>,
-    new_global: Option<&toml::Value>,
-    new_project: Option<&toml::Value>,
+    old_sources: &ConfigSources,
+    new_sources: &ConfigSources,
     profile: Option<&str>,
 ) -> bool {
     let mut emitted = false;
-    for (origin, before, after) in [
-        ("global", old_global, new_global),
-        ("project", old_project, new_project),
-    ] {
+    for ((origin, before), (_, after)) in old_sources.pairs().iter().zip(new_sources.pairs()) {
+        let origin = *origin;
         let mut edits = Vec::new();
-        diff_toml_source(before, after, &mut Vec::new(), &mut edits);
+        diff_toml_source(*before, after, &mut Vec::new(), &mut edits);
         for (path, before, after) in edits {
             emitted = true;
             let (status, reason) = classify_source_edit_with_snapshots(
                 origin,
                 &path,
-                old_global,
-                new_global,
-                new_project,
+                old_sources,
+                new_sources,
                 profile,
             );
             let path = path
@@ -2127,25 +2666,44 @@ fn classify_source_edit(
     project: Option<&toml::Value>,
     profile: Option<&str>,
 ) -> (&'static str, Option<&'static str>) {
-    classify_source_edit_with_snapshots(origin, path, None, global, project, profile)
+    let sources = ConfigSources {
+        global_config: global.cloned(),
+        project_config: project.cloned(),
+        ..ConfigSources::default()
+    };
+    classify_source_edit_with_snapshots(origin, path, &sources, &sources, profile)
 }
 
+/// Classify one source edit for the reload log. `origin` is one of the four
+/// source names; only the two `config.toml` slots participate in the
+/// `[sandbox]` comparison, while a `[models."<name>"]` edit is shadowed when
+/// ANY higher model layer defines the same profile (whole-entry override by
+/// name across all four sources).
 fn classify_source_edit_with_snapshots(
     origin: &str,
     path: &[String],
-    old_global: Option<&toml::Value>,
-    global: Option<&toml::Value>,
-    project: Option<&toml::Value>,
+    old_sources: &ConfigSources,
+    new_sources: &ConfigSources,
     profile: Option<&str>,
 ) -> (&'static str, Option<&'static str>) {
     let section = path.first().map(String::as_str).unwrap_or("");
-    let has = |root: Option<&toml::Value>, keys: &[&str]| value_at(root, keys).is_some();
     let name = path.get(1).map(String::as_str);
+    let global = new_sources.get("global-config");
+    let project = new_sources.get("project-config");
+    let is_models_file = matches!(origin, "global-models" | "project-models");
+    let is_global = matches!(origin, "global-config" | "global" | "global-models");
+    let is_project = matches!(origin, "project-config" | "project" | "project-models");
+    let has = |root: Option<&toml::Value>, keys: &[&str]| value_at(root, keys).is_some();
     if section == "sandbox" {
+        if is_models_file {
+            // `models.toml` cannot carry `[sandbox]` (deny_unknown_fields), so
+            // this is an unrecognized edit rather than a policy change.
+            return ("unknown", None);
+        }
         // `[sandbox]` is live (the shell policy reloads), but a global SCALAR
         // the project overlay sets is overridden by it. Configured paths keep
         // accumulating/narrowing, so those leaves stay effective.
-        if origin == "global"
+        if is_global
             && matches!(name, Some("enabled" | "network" | "workspace_writable"))
             && let Some(key) = name
             && has(project, &["sandbox", key])
@@ -2157,7 +2715,47 @@ fn classify_source_edit_with_snapshots(
         }
         return ("effective", None);
     }
-    if origin == "project" {
+    if section == "models" && name.is_some() {
+        let name = name.unwrap_or_default();
+        let higher = |origins: &[&str]| {
+            origins
+                .iter()
+                .any(|candidate| new_sources.has_model(candidate, name))
+        };
+        let shadowed = match origin {
+            "global-config" | "global" => {
+                higher(&["global-models", "project-config", "project-models"])
+            }
+            "global-models" => higher(&["project-config", "project-models"]),
+            "project-config" | "project" => higher(&["project-models"]),
+            _ => false,
+        };
+        if shadowed {
+            return (
+                "shadowed",
+                Some(if is_models_file {
+                    "a higher-priority model source defines the same profile"
+                } else if is_global && higher(&["project-config"]) {
+                    "project model table replaces the same-named global model"
+                } else if is_global {
+                    "a higher-priority model source defines the same profile"
+                } else {
+                    "project models.toml replaces the same-named project model"
+                }),
+            );
+        }
+        return ("effective", None);
+    }
+    if section == "defaults" {
+        // A `[defaults]` edit fills only the profiles its OWN file defines and
+        // that leave the field unset; a profile already setting the field (or
+        // one defined by a higher layer) keeps its value.
+        return ("effective", None);
+    }
+    if is_models_file {
+        return ("unknown", None);
+    }
+    if is_project {
         if section == "default" {
             return if profile.is_some() {
                 (
@@ -2209,12 +2807,6 @@ fn classify_source_edit_with_snapshots(
             ("effective", None)
         };
     }
-    if section == "models" && name.is_some() && has(project, &["models", name.unwrap()]) {
-        return (
-            "shadowed",
-            Some("project model table replaces the same-named global model"),
-        );
-    }
     if section == "roles" && name.is_some() && has(project, &["roles", name.unwrap()]) {
         return ("shadowed", Some("project role replaces global role"));
     }
@@ -2229,6 +2821,7 @@ fn classify_source_edit_with_snapshots(
         && section == "mcp"
         && has(project, &["mcp", name])
     {
+        let old_global = old_sources.get("global-config");
         let old_kill = value_at(old_global, &["mcp", name, "enabled"])
             .and_then(toml::Value::as_bool)
             == Some(false);

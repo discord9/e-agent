@@ -3515,7 +3515,11 @@ api_key_file = "credentials"
 "#,
     );
     let config = Config::from_path(&global).unwrap();
-    let (global, project) = config.diagnostic_sources();
+    let sources = config.sources();
+    let (global, project) = (
+        sources.global_config.as_ref(),
+        sources.project_config.as_ref(),
+    );
     assert!(global.is_some());
     assert!(project.is_none());
 
@@ -4101,5 +4105,313 @@ fn ref_abbr_section_is_known_at_both_layers() {
     assert!(
         format!("{error:#}").contains("cannot parse project config"),
         "{error:#}"
+    );
+}
+
+/// The four model sources override by NAME as whole entries, and each file's
+/// `[defaults]` fills only the profiles that file defines (never a
+/// lower-layer entry: nothing is borrowed field by field).
+#[test]
+fn models_toml_four_sources_override_by_name_and_defaults_fill_only_their_own_file() {
+    use crate::config::ModelSource;
+    use crate::models_toml::ModelsFile;
+
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("key"), "key").unwrap();
+    // Layer 1: global config.toml [models].
+    let global = write_config(
+        temp.path(),
+        r#"
+[providers.p1]
+base_url = "https://p1.test/v1"
+api_key_file = "key"
+[models."p1/shared"]
+model = "global-config-model"
+context_window = 1024
+[models."p1/only-config"]
+model = "only-config"
+"#,
+    );
+    // Layer 2: global models.toml, next to the global config.toml.
+    let global_models = ModelsFile::parse(
+        r#"[defaults]
+vision = false
+
+[models."p1/shared"]
+model = "global-models-model"
+[models."p1/only-global-models"]
+model = "only-global-models"
+"#,
+        std::path::Path::new("global-models"),
+    )
+    .unwrap();
+    // Layer 3 + 4: project config.toml [models] and project models.toml.
+    let ws = temp.path().join("ws");
+    std::fs::create_dir_all(ws.join(".e-agent")).unwrap();
+    std::fs::write(
+        ws.join(".e-agent/config.toml"),
+        r#"
+[models."p1/shared"]
+model = "project-config-model"
+[models."p1/only-project-config"]
+model = "only-project-config"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join(".e-agent/models.toml"),
+        r#"[defaults]
+vision = false
+
+[models."p1/shared"]
+model = "project-models-model"
+[models."p1/only-project-models"]
+model = "only-project-models"
+"#,
+    )
+    .unwrap();
+
+    let mut config = Config::from_path(&global).unwrap();
+    config.apply_models_file(ModelSource::GlobalModels, &global_models);
+    let merged = config
+        .merged_with_project_models(&ws, None)
+        .expect("layers merge");
+
+    // Whole-entry override by name: the highest layer wins.
+    let resolved = merged.resolve_profile("p1/shared").unwrap();
+    assert_eq!(resolved.model, "project-models-model");
+    // ... and does not borrow the lower layer's context_window.
+    assert_eq!(resolved.context_window, None, "no field-level borrowing");
+
+    let definitions = merged.model_definitions();
+    let source = |profile: &str| {
+        definitions
+            .iter()
+            .find(|definition| definition.profile == profile)
+            .map(|definition| definition.source)
+    };
+    assert_eq!(source("p1/shared"), Some(ModelSource::ProjectModels));
+    assert_eq!(source("p1/only-config"), Some(ModelSource::GlobalConfig));
+    assert_eq!(
+        source("p1/only-global-models"),
+        Some(ModelSource::GlobalModels)
+    );
+    assert_eq!(
+        source("p1/only-project-config"),
+        Some(ModelSource::ProjectConfig)
+    );
+    assert_eq!(
+        source("p1/only-project-models"),
+        Some(ModelSource::ProjectModels)
+    );
+    // Four layers, each keeping the profiles the others do not define.
+    assert_eq!(definitions.len(), 5);
+
+    // `[defaults]` of a models file reaches only that file's own profiles.
+    let project_only = merged.resolve_profile("p1/only-project-models").unwrap();
+    assert!(!project_only.vision, "project [defaults] vision = false");
+    let global_models_only = merged.resolve_profile("p1/only-global-models").unwrap();
+    assert!(
+        !global_models_only.vision,
+        "global models.toml own [defaults]"
+    );
+    let config_only = merged.resolve_profile("p1/only-config").unwrap();
+    assert!(
+        config_only.vision,
+        "a config.toml profile is not touched by models.toml defaults"
+    );
+
+    // The read view reports both [defaults] tables as written.
+    let defaults = merged.model_defaults();
+    assert!(defaults[0].is_some(), "global models.toml defaults");
+    assert_eq!(
+        defaults[0].as_ref().unwrap()["vision"].as_bool(),
+        Some(false)
+    );
+    assert!(defaults[1].is_some(), "project models.toml defaults");
+
+    // The candidate-override form (the panel's pre-write validation) layers a
+    // not-yet-written project models.toml exactly like the file on disk.
+    let candidate = ModelsFile::parse(
+        "[defaults]\nvision = true\n[models.\"p1/shared\"]\nmodel = \"candidate\"\n",
+        std::path::Path::new("candidate"),
+    )
+    .unwrap();
+    let with_candidate = Config::from_path(&global)
+        .unwrap()
+        .merged_with_project_models(&ws, Some(&candidate))
+        .unwrap();
+    let resolved = with_candidate.resolve_profile("p1/shared").unwrap();
+    assert_eq!(resolved.model, "candidate");
+    assert!(resolved.vision, "the candidate's own [defaults] applies");
+}
+
+/// `[defaults]` may not carry `model` / `deepseek_compat`; loading a broken
+/// models file names the field and refuses (startup and reload both).
+#[test]
+fn models_toml_defaults_reject_per_profile_fields() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("key"), "key").unwrap();
+    let global = write_config(
+        temp.path(),
+        r#"
+default = "p1/m1"
+[providers.p1]
+base_url = "https://p1.test/v1"
+api_key_file = "key"
+[models."p1/m1"]
+model = "m1"
+"#,
+    );
+    let ws = temp.path().join("ws");
+    std::fs::create_dir_all(ws.join(".e-agent")).unwrap();
+    for field in [
+        "model",
+        "deepseek_compat",
+        "base_url",
+        "api_key_file",
+        "api_key_env",
+    ] {
+        let value = if field == "model" || field.starts_with("api_key") {
+            "\"x\""
+        } else {
+            "true"
+        };
+        std::fs::write(
+            ws.join(".e-agent/models.toml"),
+            format!("[defaults]\n{field} = {value}\n"),
+        )
+        .unwrap();
+        let error = format!(
+            "{:#}",
+            Config::from_path(&global)
+                .unwrap()
+                .merged_with_project(&ws)
+                .expect_err("forbidden default must fail")
+        );
+        assert!(error.contains(field), "{field}: {error}");
+        assert!(error.contains("[defaults] must not set"), "{error}");
+    }
+}
+
+/// `global_models_path` sits in the winning global config's directory, and the
+/// project path is always `<workspace>/.e-agent/models.toml` — the two files
+/// the write-protection set covers even before they exist.
+#[test]
+fn models_file_paths_are_beside_the_config_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("ws");
+    let project = crate::config::project_models_path(&workspace);
+    assert_eq!(project, workspace.join(".e-agent/models.toml"));
+    let paths = crate::config::models_file_paths(&workspace);
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert!(paths.contains(&project), "{paths:?}");
+    // The other entry is the global models.toml (its exact directory is
+    // env-dependent — `XDG_CONFIG_HOME`/`HOME` — so only the shape is
+    // asserted here; the endpoint tests pin the directory with a temp XDG).
+    let global = paths
+        .iter()
+        .find(|path| **path != project)
+        .expect("a global models path");
+    assert_eq!(global.file_name().unwrap().to_string_lossy(), "models.toml");
+    assert!(global.is_absolute(), "{global:?}");
+
+    // Watch paths cover both models files (they may not exist yet).
+    let watched = config_watch_paths(&workspace);
+    assert!(watched.contains(&project), "{watched:?}");
+    assert_eq!(
+        watched
+            .iter()
+            .filter(|path| path.file_name() == Some(std::ffi::OsStr::new("models.toml")))
+            .count(),
+        watched
+            .iter()
+            .filter(|path| path.file_name() == Some(std::ffi::OsStr::new("models.toml")))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        "each models.toml appears once: {watched:?}"
+    );
+    assert!(
+        watched.windows(2).all(|pair| pair[0] != pair[1]),
+        "no duplicates"
+    );
+}
+
+/// The reload classifier treats a model-name edit as shadowed when ANY higher
+/// model layer defines the same profile, and keeps `[sandbox]` comparisons to
+/// the two config.toml slots.
+#[test]
+fn reload_source_classification_covers_four_model_slots() {
+    use crate::config::ConfigSources;
+    let global_config: toml::Value = toml::from_str(
+        r#"[models.same]
+model = "global-config"
+"#,
+    )
+    .unwrap();
+    let global_models: toml::Value = toml::from_str(
+        r#"[models.same]
+model = "global-models"
+"#,
+    )
+    .unwrap();
+    let project_models: toml::Value = toml::from_str(
+        r#"[models.same]
+model = "project-models"
+"#,
+    )
+    .unwrap();
+    let sources = ConfigSources {
+        global_config: Some(global_config),
+        global_models: Some(global_models),
+        project_config: None,
+        project_models: Some(project_models),
+    };
+    let path = ["models".to_owned(), "same".to_owned(), "model".to_owned()];
+    assert_eq!(
+        classify_source_edit_with_snapshots("global-config", &path, &sources, &sources, None),
+        (
+            "shadowed",
+            Some("a higher-priority model source defines the same profile")
+        )
+    );
+    assert_eq!(
+        classify_source_edit_with_snapshots("global-models", &path, &sources, &sources, None),
+        (
+            "shadowed",
+            Some("a higher-priority model source defines the same profile")
+        )
+    );
+    assert_eq!(
+        classify_source_edit_with_snapshots("project-models", &path, &sources, &sources, None),
+        ("effective", None)
+    );
+    // A `[defaults]` edit applies to that file's own profiles.
+    assert_eq!(
+        classify_source_edit_with_snapshots(
+            "project-models",
+            &["defaults".to_owned(), "vision".to_owned()],
+            &sources,
+            &sources,
+            None
+        ),
+        ("effective", None)
+    );
+    // `[sandbox]` only exists in the config slots, so a models edit there is
+    // not a policy change.
+    let sandbox: toml::Value = toml::from_str("[sandbox]\nenabled = true\n").unwrap();
+    let with_sandbox = ConfigSources {
+        project_models: Some(sandbox),
+        ..sources.clone()
+    };
+    assert_eq!(
+        classify_source_edit_with_snapshots(
+            "project-models",
+            &["sandbox".to_owned(), "enabled".to_owned()],
+            &with_sandbox,
+            &with_sandbox,
+            None
+        ),
+        ("unknown", None)
     );
 }

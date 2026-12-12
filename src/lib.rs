@@ -7,6 +7,7 @@ pub mod link_status;
 pub mod markdown;
 pub mod mcp;
 pub mod model;
+pub mod models_toml;
 pub mod output_receipt;
 mod poll_score;
 pub mod quota;
