@@ -765,7 +765,7 @@ async function loadHistory(id, wsId, epoch, timeoutMs) {
         const offset = els.messages.scrollHeight - els.messages.scrollTop - els.messages.clientHeight;
         state.acc.toolStack = [];   // 防重：替换后 reattachInFlight 重新收集
         renderHistory(entries, data.locations || []);     // 清空 + 渲染最新尾部
-        reattachInFlight(state.acc);   // 按渲染后的 DOM 现状重绑进行中块（若
+        reattachInFlight(state.acc, state.acc && state.acc.assistantText);   // 按渲染后的 DOM 现状重绑进行中块（若
                                        // 尾部自身含未完成条目），增量续写不中断
         if (offset > 4) {
           els.messages.scrollTop = els.messages.scrollHeight - offset - els.messages.clientHeight;
@@ -2509,6 +2509,9 @@ function saveSessionState() {
   state.sessionStates[state.workspace.id + ":" + state.sessionId] = {
     html: els.messages.innerHTML,
     scrollTop: els.messages.scrollTop,
+    // 在途助手正文的原文：流式中 DOM 是 markdown 投影 + 尾巴，textContent 取不
+    // 回 ** / 竖线 / 围栏等标记；切回续写要靠它把同一气泡写回原文。
+    streamText: inFlightAssistantText(state.acc),
     nextBeforeSeq: state.nextBeforeSeq,
     // The owner of that cursor (a fork ancestor's session) travels with it:
     // restoring a cached cursor with a foreign owner would page the wrong
@@ -2644,7 +2647,7 @@ function openSession(id, onReady, epoch, timeoutMs) {
     state.webGapAnchor = cached.webGapAnchor || null;
     state.acc = newAccumulator();
     els.messages.innerHTML = cached.html;
-    reattachInFlight(state.acc);   // 重新绑定缓存里「进行中」的思考/助手/工具卡片，
+    reattachInFlight(state.acc, cached.streamText);   // 重新绑定缓存里「进行中」的思考/助手/工具卡片，
                                    // 使增量续写而不是新建（防止重复出现多个块）
     pruneMessages();               // 缓存快照也可能超上限（功能上线前的旧快照）：维持有界
     els.messages.scrollTop = cached.scrollTop;

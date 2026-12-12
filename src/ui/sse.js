@@ -301,9 +301,14 @@ function cachedInFlightAssistantText(id) {
   const assistants = holder.querySelectorAll(".msg-assistant");
   const last = assistants[assistants.length - 1];
   const body = last && last.querySelector(".msg-body");
-  // A plain body is the same in-flight marker used by reattachInFlight;
-  // completed AssistantText history has markdown child elements.
-  return body && !body.querySelector("*") ? body.textContent : "";
+  // Same in-flight marker as reattachInFlight: the streaming attribute (or, for
+  // pre-upgrade caches, a plain body that Markdown never touched). Completed
+  // AssistantText history renders Markdown child elements instead.
+  if (!isStreamingBody(body)) return "";
+  // The cached DOM only holds the Markdown projection plus a raw tail, so the
+  // exact source comes from the cache object; textContent is the legacy path.
+  return typeof cached.streamText === "string" && cached.streamText
+    ? cached.streamText : body.textContent;
 }
 
 function reconcileSnapshotAssistantTail(entries, id) {
@@ -315,7 +320,8 @@ function reconcileSnapshotAssistantTail(entries, id) {
   if (!cachedText || !snapshotText || !snapshotText.startsWith(cachedText)) return;
   const current = state.acc;
   const body = current && current.assistantBody;
-  if (body && body.querySelector("*")) {
+  const streaming = !!(body && isStreamingBody(body));
+  if (body && !streaming) {
     // History's completed AssistantText is authoritative. If it already is
     // the complete snapshot projection, do not recreate the cached stream.
     if (current.assistantText === snapshotText || body.textContent === snapshotText) {
@@ -323,12 +329,17 @@ function reconcileSnapshotAssistantTail(entries, id) {
       return;
     }
   }
-  // Continue only a plain in-flight body that still exactly matches the
-  // cached prefix; completed/partially different history must not be merged.
-  if (body && !body.querySelector("*") && current.assistantText === cachedText) {
-    const suffix = snapshotText.slice(cachedText.length);
-    if (suffix) appendAssistantDelta(suffix, current);
-    return;
+  if (body && streaming) {
+    // The live block already carries the whole snapshot run: nothing to merge,
+    // and re-creating it would duplicate the same text in a second bubble.
+    if (current.assistantText === snapshotText) return;
+    // Continue only an in-flight body that still exactly matches the cached
+    // prefix; a live tail beyond it stays as is.
+    if (current.assistantText === cachedText) {
+      const suffix = snapshotText.slice(cachedText.length);
+      if (suffix) appendAssistantDelta(suffix, current);
+      return;
+    }
   }
   // History rendering intentionally replaced only the persisted transcript, so
   // the cached in-flight prefix is no longer in the DOM. Recreate that one

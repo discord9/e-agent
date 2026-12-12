@@ -5398,9 +5398,17 @@ async function main(){
         && tbAfter._children.some((c) => c.text === "续写思考"));
     // assistant delta 续写旧块；ToolResult 填回旧卡片（都不新建）
     handleSSEBlock("event: AssistantDelta\ndata: {\"type\":\"assistant_delta\",\"session_id\":\"s1\",\"seq\":100,\"delta\":\"续写回复\"}\n\n", "s1", state.workspace.id, sessionOpenEpoch);
+    // 旧断言要求「续写回复」是 body 的裸文本子节点——那只成立于流式期间永不
+    // 排版。现在的契约是：仍绑在同一个 body 上（不新建气泡），且正文连续。
     const abAfter = elsById["messages"].querySelector(".msg-assistant").querySelector(".msg-body");
     chk("restored assistant continues", state.acc.assistantBody === abAfter
-        && abAfter._children.some((c) => c.text === "续写回复"));
+        && abAfter.textContent.includes("缓存的助手回复")
+        && abAfter.textContent.includes("续写回复"),
+        "text=" + JSON.stringify(abAfter.textContent));
+    // 恢复后的第一段 delta 立即排版（原文首块），不再等 Idle
+    chk("restored assistant delta renders markdown at once",
+        !!abAfter.querySelector("p") && abAfter.getAttribute("data-streaming") === "1",
+        "html=" + abAfter.innerHTML.slice(0, 120));
     handleSSEBlock("event: ToolResult\ndata: {\"type\":\"tool_result\",\"session_id\":\"s1\",\"seq\":101,\"is_error\":false,\"content\":\"结果内容\"}\n\n", "s1", state.workspace.id, sessionOpenEpoch);
     chk("restored tool result fills old card", state.acc.toolStack.length === 1
         && state.acc.toolStack[0].filled === true
@@ -5961,6 +5969,143 @@ async function main(){
         + " body=" + JSON.stringify(elsById["messages"].querySelector(".msg-assistant")
           .querySelector(".msg-body").textContent));
     state.sessionId = null;
+
+    // ---- 流式正文的连续 Markdown 渲染 ----
+    // 回合还没结束（没有 Idle / AssistantText）时正文就该按 markdown 排版：
+    // 首块立即排版，其后按节流帧整段重算，帧之间只追加原文尾巴；边界（Idle /
+    // 工具 / 切会话）收尾后与 history 渲染一致。原文（assistantText）是唯一
+    // 真源，DOM 只是它的投影。
+    testSelection = { isCollapsed: true, anchorNode: null, focusNode: null };
+    state.sessionId = "stream-md";
+    state.initSource = "history";
+    state.acc = newAccumulator();
+    elsById["messages"].innerHTML = "";
+    const mdAcc = state.acc;
+    const mdBody = () => elsById["messages"].querySelector(".msg-assistant .msg-body");
+    // 触发页面挂起的节流帧（gjs 里定时器不自动到点）：跑真实回调，一次性。
+    const runMdTimer = () => {
+      const t = mdAcc.mdTimer;
+      if (!t || !scheduledTimeouts[t - 1]) return false;
+      const fn = scheduledTimeouts[t - 1];
+      scheduledTimeouts[t - 1] = null;
+      fn();
+      return true;
+    };
+    appendAssistantDelta("## 标题\n\n**粗体**\n", mdAcc);
+    chk("stream 首块未 Idle 就排版（标题 + 粗体）",
+        !!(mdBody().querySelector("h2") && mdBody().querySelector("strong"))
+        && mdBody().getAttribute("data-streaming") === "1",
+        "html=" + mdBody().innerHTML.slice(0, 140));
+    appendAssistantDelta("- 项一\n- 项二\n", mdAcc);
+    appendAssistantDelta("| 列A | 列B |\n| --- | --- |\n| 1 | 2 |\n", mdAcc);
+    chk("stream 帧间 delta 只追加原文尾巴（不逐 delta 重算）",
+        mdAcc.mdTimer !== null && !mdBody().querySelector("ul")
+        && !mdBody().querySelector("table")
+        && mdBody().textContent.includes("| 列A | 列B |"),
+        "timer=" + String(mdAcc.mdTimer) + " html=" + mdBody().innerHTML.slice(0, 140));
+    const tickedOnce = runMdTimer();
+    chk("stream 节流帧一次性排出列表 + 表格",
+        tickedOnce && !!mdBody().querySelector("ul") && !!mdBody().querySelector("table")
+        && mdBody().getAttribute("data-streaming") === "1",
+        "html=" + mdBody().innerHTML.slice(0, 200));
+    // 用户上滚看历史时排版绝不抢滚动（只排 DOM，不动 scrollTop）
+    userScrolled = true;
+    elsById["messages"].scrollTop = 42;
+    appendAssistantDelta("\n\n第四段", mdAcc);
+    runMdTimer();
+    chk("stream 用户上滚时排版不抢滚动",
+        userScrolled === true && elsById["messages"].scrollTop === 42,
+        "scrolled=" + userScrolled + " top=" + elsById["messages"].scrollTop);
+    userScrolled = false;
+    elsById["messages"].scrollTop = 0;
+    // 未闭合围栏：内容可读（渲染成代码块）
+    appendAssistantDelta("\n```rust\nfn main() {\n    let x = 1;\n```\n", mdAcc);
+    runMdTimer();
+    const mdCodeEl = mdBody().querySelector("pre code");
+    chk("stream 围栏代码块排版（内容可读）",
+        !!mdCodeEl && mdCodeEl.textContent.includes("fn main() {")
+        && mdCodeEl.textContent.includes("let x = 1;"),
+        "code=" + JSON.stringify(mdCodeEl && mdCodeEl.textContent));
+    // 未闭合的粗体/列表项：可读（原文尾巴照旧显示），不会吞掉后面的文本
+    appendAssistantDelta("\n未闭合 **粗体与\n- 未闭合列表项", mdAcc);
+    runMdTimer();
+    chk("stream 未闭合内联语法仍然可读",
+        mdBody().textContent.includes("未闭合 **粗体与")
+        && mdBody().textContent.includes("未闭合列表项"),
+        "text=" + JSON.stringify(mdBody().textContent.slice(-80)));
+    // 原始 HTML 只当文本（renderMarkdown 的 html() 转义路径），不生成元素
+    appendAssistantDelta("\n<img src=x onerror=alert(1)>", mdAcc);
+    runMdTimer();
+    chk("stream 原始 HTML 不生成元素（只作为文本）",
+        !mdBody().querySelector("img")
+        && mdBody().textContent.includes("<img src=x onerror=alert(1)>"),
+        "html=" + mdBody().innerHTML.slice(-160));
+    // 用户选中正文时不重写 innerHTML（替换会立刻销毁选区），只补挂起帧
+    testSelection = { isCollapsed: false, anchorNode: mdBody(), focusNode: mdBody() };
+    appendAssistantDelta("\n\n选中时不重排", mdAcc);
+    const ranWhileSelected = runMdTimer();
+    chk("stream 选中正文时跳过重排并保留挂起帧",
+        ranWhileSelected && mdAcc.mdTimer !== null
+        && mdBody().innerHTML.indexOf("<p>选中时不重排</p>") < 0
+        && mdBody().textContent.includes("选中时不重排"),
+        "timer=" + String(mdAcc.mdTimer));
+    testSelection = { isCollapsed: true, anchorNode: null, focusNode: null };
+    runMdTimer();
+    chk("stream 选区取消后补一次排版",
+        mdBody().innerHTML.indexOf("<p>选中时不重排</p>") >= 0,
+        "html=" + mdBody().innerHTML.slice(-160));
+    // 回合结束（Idle）：撤挂起帧、清在途标记、最终排版与 history 同源同结果
+    const rawFinal = mdAcc.assistantText;
+    applyStatus("Idle");
+    const normHtml = (s) => String(s).replace(/>\s+</g, "><").trim();
+    chk("stream 回合结束收尾成与历史一致的 markdown",
+        normHtml(mdBody().innerHTML) === normHtml(renderMarkdown(rawFinal))
+        && mdBody().getAttribute("data-streaming") === null
+        && mdAcc.mdTimer === null,
+        "html=" + mdBody().innerHTML.slice(-160));
+
+    // 切走再切回：缓存保存的是原文（streamText），DOM 里的 markdown 投影不参与
+    // 还原；续写仍落在同一个气泡里，不丢不重。
+    state.acc = newAccumulator();
+    elsById["messages"].innerHTML = "";
+    appendAssistantDelta("## 甲", state.acc);
+    const rawBeforeSave = state.acc.assistantText;
+    saveSessionState();
+    const mdCache = state.sessionStates[state.workspace.id + ":stream-md"];
+    chk("stream 缓存记下在途原文 + 在途标记",
+        !!mdCache && mdCache.streamText === rawBeforeSave && rawBeforeSave === "## 甲"
+        && mdCache.html.indexOf('data-streaming="1"') >= 0,
+        "streamText=" + JSON.stringify(mdCache && mdCache.streamText)
+        + " marked=" + (!!mdCache && mdCache.html.indexOf('data-streaming="1"') >= 0));
+    state.acc = newAccumulator();
+    elsById["messages"].innerHTML = mdCache.html;
+    reattachInFlight(state.acc, mdCache.streamText);
+    chk("stream reattach 用 streamText 还原原文（不是 markdown 投影）",
+        state.acc.assistantText === "## 甲"
+        && !!state.acc.assistantBody
+        && state.acc.assistantBody.getAttribute("data-streaming") === "1",
+        "text=" + JSON.stringify(state.acc.assistantText));
+    const mdAcc2 = state.acc;
+    appendAssistantDelta("\n\n- 乙", mdAcc2);
+    chk("stream 切回续写同一气泡并继续排版",
+        elsById["messages"].querySelectorAll(".msg-assistant").length === 1
+        && mdAcc2.assistantText === "## 甲\n\n- 乙"
+        && !!elsById["messages"].querySelector("h2")
+        && !!elsById["messages"].querySelector("ul li"),
+        "text=" + JSON.stringify(mdAcc2.assistantText));
+    // 防过期回调串会话：切到别的会话后，旧累积器的挂起帧不得写进当前 DOM
+    appendAssistantDelta("\n\n丙", mdAcc2);
+    const staleTimer = mdAcc2.mdTimer;
+    const domBeforeStale = elsById["messages"].innerHTML;
+    state.acc = newAccumulator();
+    if (staleTimer && scheduledTimeouts[staleTimer - 1]) scheduledTimeouts[staleTimer - 1]();
+    chk("stream 切会话后过期节流帧不写 DOM",
+        elsById["messages"].innerHTML === domBeforeStale
+        && elsById["messages"].querySelectorAll(".msg-assistant").length === 1,
+        "html=" + elsById["messages"].innerHTML.slice(0, 120));
+    state.sessionId = null;
+    elsById["messages"].innerHTML = "";
+    state.acc = newAccumulator();
 
     // ---- A: 长内容「预览 + 展开全文」（maybeTruncateEl） ----
     // 用 MCP/未知工具名走 pretty JSON 回退路径（bash 等已改紧凑渲染）
