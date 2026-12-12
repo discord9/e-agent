@@ -9225,9 +9225,10 @@ async fn cancel_does_not_restart_main_with_an_immediate_batch() {
     let mut observed = Vec::new();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(400);
     while tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(std::time::Duration::from_millis(20), live.recv()).await {
-            Ok(Ok(event)) => observed.push(format!("{event:?}")),
-            _ => {}
+        if let Ok(Ok(event)) =
+            tokio::time::timeout(std::time::Duration::from_millis(20), live.recv()).await
+        {
+            observed.push(format!("{event:?}"));
         }
     }
     println!("observed events after cancel: {observed:?}");
