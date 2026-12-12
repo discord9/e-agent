@@ -33,7 +33,7 @@ impl Tool for ReadFile {
     fn spec(&self) -> ToolSpec {
         spec(
             "read_file",
-            "Read a UTF-8-ish file. Absolute paths pointing inside the workspace are accepted and treated as workspace-relative. Relative paths are resolved inside the workspace and NEVER escape it (a capability boundary); external read-only roots — e.g. the main repository of a linked git worktree — are reachable ONLY via their absolute path. Lines are 1-indexed; long files are paged, use `offset` to continue reading.",
+            "Read a UTF-8-ish file. Absolute paths pointing inside the workspace are accepted and treated as workspace-relative. Relative paths are resolved inside the workspace and NEVER escape it (a capability boundary); external read-only roots — e.g. the Git metadata retained for a linked worktree — are reachable ONLY via their absolute path. Lines are 1-indexed; long files are paged, use `offset` to continue reading.",
             json!({
                 "path": {"type": "string", "description": "workspace-relative or authorized external absolute path; absolute paths inside the workspace are also accepted (treated as workspace-relative)"},
                 "offset": {"type": "integer", "description": "first line to read, 1-indexed (default 1)"},

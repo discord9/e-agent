@@ -149,8 +149,13 @@ async fn status_forgery_on_stdout_and_known_wrapper_kill_fail_closed() {
 async fn linked_metadata_plan_fds_stay_cloexec_across_bash_and_run_rust() {
     // The fixture and plan-A CLOEXEC assertion deliberately run before any
     // bwrap/rustc availability gate. It is synthetic only: no Git repository
-    // or real-worktree metadata is touched.
-    let temp = tempfile::tempdir().unwrap();
+    // or real-worktree metadata is touched. It lives outside /tmp like every
+    // other linked-worktree fixture: a caller root under /tmp is positively
+    // identified but never releasable, so its plans fail closed.
+    let temp = tempfile::Builder::new()
+        .prefix("linked-cloexec-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .unwrap();
     let main = temp.path().join("main");
     let nested = main.join("nested");
     let admin = main.join(".git/worktrees/nested");

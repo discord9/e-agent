@@ -2255,35 +2255,11 @@ finalize_wait_secs = 1
 }
 
 #[test]
-fn linked_worktree_main_repo_resolves_gitdir_pointer() {
-    let temp = tempfile::tempdir().unwrap();
-    let main_repo = temp.path().join("main-repo");
-    let git_dir = main_repo.join(".git");
-    std::fs::create_dir_all(git_dir.join("worktrees/feature")).unwrap();
-    let worktree = temp.path().join("worktrees/feature");
-    std::fs::create_dir_all(&worktree).unwrap();
-    std::fs::write(
-        worktree.join(".git"),
-        format!("gitdir: {}\n", git_dir.join("worktrees/feature").display()),
-    )
-    .unwrap();
-
-    let resolved = linked_worktree_main_repo(&worktree).unwrap();
-    assert_eq!(resolved, Some(main_repo), "must resolve the main repo root");
-
-    // A normal repo (.git is a directory) → None.
-    let normal = temp.path().join("normal");
-    std::fs::create_dir_all(normal.join(".git")).unwrap();
-    assert_eq!(linked_worktree_main_repo(&normal).unwrap(), None);
-
-    // No .git at all → None.
-    let bare = temp.path().join("bare");
-    std::fs::create_dir_all(&bare).unwrap();
-    assert_eq!(linked_worktree_main_repo(&bare).unwrap(), None);
-}
-
-#[test]
-fn resolve_sandbox_adds_linked_worktree_main_repo_readonly() {
+fn resolve_sandbox_does_not_auto_add_a_linked_worktree_main_repo() {
+    // A pointer-shaped `.git` is not proof that the workspace belongs to the
+    // pointed-at repository, and the startup resolver's roots are shared with
+    // the file tools. The bash-only release uses the caller-held directory fd
+    // in Workspace::derive_child_linked_metadata instead.
     let temp = tempfile::tempdir().unwrap();
     let main_repo = temp.path().join("main-repo");
     std::fs::create_dir_all(main_repo.join(".git/worktrees/feature")).unwrap();
@@ -2303,98 +2279,18 @@ fn resolve_sandbox_adds_linked_worktree_main_repo_readonly() {
         sandbox
             .readable_paths
             .iter()
-            .any(|p| Path::new(p) == main_repo),
-        "main repo must be in readable_paths, got: {:?}",
+            .all(|path| Path::new(path) != main_repo),
+        "the startup resolver must not add the main repo: {:?}",
         sandbox.readable_paths
     );
     assert!(
         sandbox
-            .writable_paths
+            .readable_mounts
             .iter()
-            .all(|p| Path::new(p) != main_repo),
-        "main repo must NOT be writable, got: {:?}",
-        sandbox.writable_paths
+            .all(|(_, dest)| Path::new(dest) != main_repo),
+        "the startup resolver must not mount the main repo: {:?}",
+        sandbox.readable_mounts
     );
-
-    // A normal workspace gets no extra readable root.
-    let normal = temp.path().join("normal");
-    std::fs::create_dir_all(normal.join(".git")).unwrap();
-    let sandbox = resolve_sandbox(None, &normal).unwrap();
-    assert!(
-        sandbox.readable_paths.is_empty(),
-        "normal repo must have no extra roots, got: {:?}",
-        sandbox.readable_paths
-    );
-}
-
-#[test]
-fn linked_worktree_main_repo_rejects_malicious_pointers() {
-    let temp = tempfile::tempdir().unwrap();
-    let worktree = temp.path().join("wt");
-    std::fs::create_dir_all(&worktree).unwrap();
-
-    // gitdir: pointing at ~/.ssh (or any non-.git/worktrees shape) → None.
-    std::fs::write(
-        worktree.join(".git"),
-        "gitdir: /home/victim/.ssh
-",
-    )
-    .unwrap();
-    assert_eq!(
-        linked_worktree_main_repo(&worktree).unwrap(),
-        None,
-        "non-worktree gitdir shape must be rejected"
-    );
-
-    // Relative pointer → None.
-    std::fs::write(
-        worktree.join(".git"),
-        "gitdir: ../.git/worktrees/x
-",
-    )
-    .unwrap();
-    assert_eq!(linked_worktree_main_repo(&worktree).unwrap(), None);
-
-    // Pointer with .. inside → None.
-    std::fs::write(
-        worktree.join(".git"),
-        "gitdir: /home/victim/.git/worktrees/../../.ssh
-",
-    )
-    .unwrap();
-    assert_eq!(linked_worktree_main_repo(&worktree).unwrap(), None);
-
-    // Pointer to the filesystem root → None.
-    std::fs::write(
-        worktree.join(".git"),
-        "gitdir: /.git/worktrees/x
-",
-    )
-    .unwrap();
-    assert_eq!(linked_worktree_main_repo(&worktree).unwrap(), None);
-
-    // Valid-shaped pointer but <main>/.git is not a directory → None.
-    let main_repo = temp.path().join("main-repo");
-    std::fs::create_dir_all(&main_repo).unwrap();
-    std::fs::write(
-        worktree.join(".git"),
-        format!(
-            "gitdir: {}/.git/worktrees/feature
-",
-            main_repo.display()
-        ),
-    )
-    .unwrap();
-    assert_eq!(
-        linked_worktree_main_repo(&worktree).unwrap(),
-        None,
-        "missing <main>/.git must be rejected"
-    );
-
-    // Valid worktree → Some(main_repo).
-    std::fs::create_dir_all(main_repo.join(".git/worktrees/feature")).unwrap();
-    let resolved = linked_worktree_main_repo(&worktree).unwrap();
-    assert_eq!(resolved, Some(main_repo.canonicalize().unwrap()));
 }
 
 #[test]

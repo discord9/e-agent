@@ -223,7 +223,7 @@ impl Tool for Bash {
                 " These bash mounts follow the live `[sandbox]` policy; read_file/write_file/edit_file keep the readable roots the session was built with.",
             );
                 description.push_str(
-                " In a linked git worktree the main repository is mounted read-only (absolute path); bash can also reach it via relative traversal, but the file tools cannot — use the absolute path with them.",
+                " For a linked-worktree subagent delegated from the same repository's main checkout, that main checkout is mounted read-only (absolute path and relative traversal), but its `.e-agent` state directory is an empty read-only tmpfs: only the skeleton path to this workspace is visible. Starting directly in a worktree mounts no main checkout, and the file tools do not see the main checkout.",
             );
                 if self.protect_git {
                     description.push_str(
@@ -589,6 +589,32 @@ pub(super) struct BwrapPlan {
 ///   keeps its mount point absent (ENOENT) and the host gains nothing.
 /// - No pathname re-bind and no symlink fallback touch the policy parent:
 ///   every bind at/under it is descriptor-pinned.
+/// - A caller-authorized linked-worktree main checkout is bound read-only
+///   from the caller-held directory fd, then its `.e-agent` is replaced by
+///   an EMPTY tmpfs (created/pinned through that same fd) that is sealed
+///   read-only only after the workspace bind. This empty mask replaces the
+///   policy projection when P is the startup policy parent. A configured
+///   grant whose effective source/destination would expose, shadow, or be
+///   hidden by the checkout fails closed instead of silently dropping it.
+///   A writable grant at the workspace's own `.git` is rejected, because the
+///   final Git overlay would silently narrow it; any other destination at or
+///   under the empty mask is filtered and fails the plan closed.
+/// - A same-path grant of an ordinary subdirectory INSIDE the workspace
+///   (W/vendor -> W/vendor), which the mask case must not leave as a
+///   child-controlled pathname bind, is restored descriptor-pinned: the
+///   workspace root is opened once (no symlink component) and the remainder is
+///   descended with openat2(RESOLVE_NO_SYMLINKS), so the bound inode is proven
+///   to lie inside the workspace. An alias shape stays fail-closed, and a
+///   replaced component is an explicit plan error, never a silent drop.
+/// - Every configured mount — descriptor-pinned or pathname — lives in a single
+///   stable target-depth sequence (source-list order at equal depth, the exact
+///   workspace bind last). A pinned parent and a deeper child mount therefore
+///   keep their own source and mode in both directions; splitting the two
+///   kinds would let a pinned parent silently hide (and re-mode) a child.
+/// - A positively identified main checkout that is not releasable, and a
+///   workspace at or above the `.e-agent` mask, fail the plan closed: the
+///   first would otherwise stay exposed through the base mount that made it
+///   unreleasable, the second would land on top of the mask.
 /// - Construction failures fail closed: an Err is returned and nothing
 ///   spawns.
 #[cfg(unix)]
@@ -673,45 +699,214 @@ pub(super) fn build_bwrap_plan(
     for (source, dest) in &sandbox.writable_mounts {
         writable_policy_view_guard(anchor, source, dest)?;
     }
-    let mut mounts = Vec::new();
+    // A main checkout that was positively identified but is not releasable
+    // stays visible through the base mount that made it unreleasable, so
+    // releasing nothing would silently keep the caller's own tree — its
+    // `.e-agent` state included — mounted writable. Fail the plan closed.
+    if let Some((path, reason)) = workspace
+        .linked_metadata()
+        .and_then(|metadata| metadata.main_checkout_blocked.as_ref())
+    {
+        return Err(format!(
+            "fail closed: linked-worktree main checkout {} is not releasable ({reason}); move the repository or run without the sandbox",
+            path.display()
+        ));
+    }
+    let main_checkout = workspace
+        .linked_metadata()
+        .and_then(|metadata| metadata.main_checkout.as_ref());
+    let mask_path = main_checkout.map(|main| main.path.join(".e-agent"));
+    // A workspace at or above the mask would land its own bind on top of the
+    // empty `.e-agent` tmpfs: the masked state becomes visible read-only and
+    // the workspace loses the mode it was granted. Only a workspace strictly
+    // below the mask (the normal `R/.e-agent/worktrees/<name>` layout) can be
+    // honored. Checked per dispatch, so a live reload cannot slip past it.
+    if let Some(mask) = mask_path.as_deref()
+        && (root == mask || mask.starts_with(root))
+    {
+        return Err(format!(
+            "fail closed: linked-worktree workspace {} covers the main checkout .e-agent mask {}; the workspace mount would re-expose the masked state",
+            root.display(),
+            mask.display()
+        ));
+    }
+    // The retained `.git` metadata may not be exposed at another destination
+    // by a writable alias. This check stays ahead of the new main-checkout
+    // conflict rules so its specific diagnosis keeps precedence.
+    if let Some(metadata) = workspace.linked_metadata() {
+        let overlaps = |path: &str| {
+            let path = Path::new(path);
+            path.starts_with(&metadata.path)
+                || metadata.path.starts_with(path)
+                || path.starts_with(root.join(".git"))
+                || root.join(".git").starts_with(path)
+        };
+        if sandbox
+            .writable_mounts
+            .iter()
+            .any(|(source, dest)| source != dest && overlaps(source))
+        {
+            return Err("linked worktree metadata overlaps a writable sandbox alias".into());
+        }
+    }
+    // A configured grant that the read-only main-checkout view and its empty
+    // `.e-agent` mask would shadow is an explicit conflict, never a silent
+    // downgrade into plan B. Checked per dispatch, so a live [sandbox] reload
+    // that adds one fails the next plan closed.
+    if let Some(main) = main_checkout {
+        let check = |source: &str, dest: &str, writable: bool| -> Result<(), String> {
+            if let Some(reason) = linked_main_checkout_conflict(
+                &main.path,
+                root,
+                Path::new(source),
+                Path::new(dest),
+                writable,
+            ) {
+                return Err(format!(
+                    "fail closed: sandbox mount {source} -> {dest} conflicts with the read-only linked-worktree main checkout {}: {reason}; remove or narrow it",
+                    main.path.display()
+                ));
+            }
+            Ok(())
+        };
+        for path in &sandbox.readable_paths {
+            check(path, path, false)?;
+        }
+        for path in &sandbox.writable_paths {
+            check(path, path, true)?;
+        }
+        for (source, dest) in &sandbox.readable_mounts {
+            check(source, dest, false)?;
+        }
+        for (source, dest) in &sandbox.writable_mounts {
+            check(source, dest, true)?;
+        }
+    }
+    // One stable target-depth sequence for EVERY configured mount (see the
+    // sort below); each entry is either a pathname bind or a descriptor-pinned
+    // one.
+    let mut mounts: Vec<Mount<'_>> = Vec::new();
+    // Same-path grants of ordinary subdirectories INSIDE the workspace, while
+    // the empty `.e-agent` mask is active. The generic pathname bind
+    // (`--ro-bind-try W/sub W/sub` / `--bind-try W/sub W/sub`) would re-resolve
+    // a pathname the sandboxed child controls on the HOST between two
+    // dispatches, so such a grant is restored descriptor-pinned (from the
+    // workspace root fd, no symlink component) at its own depth position; the
+    // source check below keeps rejecting the alias shape (source inside the
+    // workspace, destination elsewhere).
+    let mask_active = mask_path.is_some();
+    let mut workspace_root_fd: Option<rustix::fd::OwnedFd> = None;
     // Any configured destination at or under the policy parent is excluded
     // from the generic pathname mount loop: that subtree is owned by the
     // fd-pinned projection below, so no pathname bind can project over the
     // policy file. Every filtered destination MUST be restored by the
     // projection; if the projection cannot run, the plan fails closed
-    // instead of silently hiding the filtered destinations.
-    let mut filtered_policy_dests = false;
+    // instead of silently hiding the filtered destinations. A destination
+    // inside the workspace is filtered like any other — the workspace keeps
+    // its own mode and granting a nested subtree is not part of the released
+    // view. The one exception is the exact workspace self-grant: the
+    // workspace bind below installs the same source, destination and mode.
+    // Scoped to the mask: only there does the workspace bind replace the
+    // projection for this destination, so without the mask the pre-existing
+    // uncovered-parent behavior is unchanged.
+    let workspace_self_grant = |source: &str, dest: &str, writable: bool| {
+        mask_path.is_some()
+            && Path::new(source) == root
+            && Path::new(dest) == root
+            && writable == sandbox.workspace_writable
+    };
+    let mut filtered_policy_dests: Vec<&str> = Vec::new();
     for (source, dest) in &sandbox.readable_mounts {
         if dest_is_policy_subtree(dest, policy_parent.as_deref()) {
-            filtered_policy_dests = true;
+            if !workspace_self_grant(source, dest, false) {
+                filtered_policy_dests.push(dest);
+            }
         } else if allow_mount(dest) {
-            mounts.push((source.as_str(), dest.as_str(), "--ro-bind-try", false));
+            push_grant(
+                &mut mounts,
+                root,
+                mask_active,
+                &mut workspace_root_fd,
+                source,
+                dest,
+                "--ro-bind-try",
+                false,
+            )?;
         }
     }
     for (source, dest) in &sandbox.writable_mounts {
         if dest_is_policy_subtree(dest, policy_parent.as_deref()) {
-            filtered_policy_dests = true;
+            if !workspace_self_grant(source, dest, true) {
+                filtered_policy_dests.push(dest);
+            }
         } else if allow_mount(dest) {
-            mounts.push((source.as_str(), dest.as_str(), "--bind-try", false));
+            push_grant(
+                &mut mounts,
+                root,
+                mask_active,
+                &mut workspace_root_fd,
+                source,
+                dest,
+                "--bind-try",
+                true,
+            )?;
         }
     }
     for path in &sandbox.readable_paths {
         if dest_is_policy_subtree(path, policy_parent.as_deref()) {
-            filtered_policy_dests = true;
+            if !workspace_self_grant(path, path, false) {
+                filtered_policy_dests.push(path);
+            }
         } else if allow_mount(path) {
-            mounts.push((path.as_str(), path.as_str(), "--ro-bind-try", false));
+            push_grant(
+                &mut mounts,
+                root,
+                mask_active,
+                &mut workspace_root_fd,
+                path,
+                path,
+                "--ro-bind-try",
+                false,
+            )?;
         }
     }
     for path in &sandbox.writable_paths {
         if dest_is_policy_subtree(path, policy_parent.as_deref()) {
-            filtered_policy_dests = true;
+            if !workspace_self_grant(path, path, true) {
+                filtered_policy_dests.push(path);
+            }
         } else if allow_mount(path) {
-            mounts.push((path.as_str(), path.as_str(), "--bind-try", false));
+            push_grant(
+                &mut mounts,
+                root,
+                mask_active,
+                &mut workspace_root_fd,
+                path,
+                path,
+                "--bind-try",
+                true,
+            )?;
         }
     }
-    mounts.push((root_str.as_str(), root_str.as_str(), workspace_bind, true));
-    mounts.sort_by_key(|(_, dest, _, workspace)| {
-        (std::path::Path::new(dest).components().count(), *workspace)
+    mounts.push(Mount::Path {
+        flag: workspace_bind,
+        source: root_str.as_str(),
+        dest: root_str.as_str(),
+        workspace: true,
+    });
+    // ONE stable target-depth order for BOTH kinds of grant, exactly like the
+    // former pathname-only loop: a descriptor-pinned same-path grant and a
+    // pathname (alias) grant at a deeper destination must interleave by depth,
+    // in source-list order at equal depth, with the exact workspace bind last.
+    // Installing every pinned grant after the pathname ones would let a pinned
+    // PARENT silently hide a deeper child mount (`W/vendor` over
+    // `W/vendor/cache`), so the kind is chosen per entry when it is installed,
+    // never by splitting the sequence.
+    mounts.sort_by_key(|mount| {
+        (
+            Path::new(mount.dest()).components().count(),
+            mount.is_workspace(),
+        )
     });
     // Close the ancestor-directory escape: `/home` (and any other empty
     // mount above the workspace) is a WRITABLE tmpfs, so without an
@@ -780,24 +975,79 @@ pub(super) fn build_bwrap_plan(
         let dest = Path::new(dest);
         dest != root && dest.starts_with(root)
     };
+    let mut fds: Vec<rustix::fd::OwnedFd> = Vec::new();
     // 1+2: guard tmpfs first (bwrap needs it mounted before it can create
     // mount points below it), then every configured mount except the
     // workspace subtree in ascending depth. The tmpfs imports NO host
     // content and NO pre-existing nested host submounts — only the
     // explicit mounts installed here exist under it.
     for (source, dest) in &ancestor_guards {
+        // A guard at/under the released main checkout is shadowed by the
+        // read-only checkout bind below (which is itself the guard: nothing
+        // there is writable) and cannot be `--remount-ro`ed as a mount point
+        // afterwards. Its masking job is done by the read-only checkout and
+        // the empty `.e-agent` tmpfs instead.
+        if main_checkout.is_some_and(|main| dest.starts_with(&main.path)) {
+            continue;
+        }
         debug_assert_eq!(source, dest, "guard tmpfs sources carry no host path");
         args.push("--tmpfs".into());
         args.push(dest.as_os_str().into());
     }
-    for (source, dest, bind, workspace_flag) in &mounts {
-        if !workspace_flag && !under_workspace(dest) {
-            args.push((*bind).into());
-            args.push((*source).into());
-            args.push((*dest).into());
+    // Whether any installed destination in the shared sequence covers the
+    // policy parent (read before the sequence is consumed below).
+    let mounts_cover_policy_parent = policy_parent.as_deref().is_some_and(|parent| {
+        mounts
+            .iter()
+            .any(|mount| parent.starts_with(Path::new(mount.dest())))
+    });
+    // Split the single depth-ordered sequence at the exact workspace bind:
+    // every configured mount outside the workspace is installed in the outer
+    // phase, the workspace bind itself explicitly below, and everything at or
+    // under the workspace in the inner phase. Each half keeps the shared
+    // order, and the kind (pathname vs descriptor-pinned) is per entry.
+    let mut outside_mounts: Vec<Mount<'_>> = Vec::new();
+    let mut inner_mounts: Vec<Mount<'_>> = Vec::new();
+    for mount in mounts {
+        if mount.is_workspace() {
+            continue; // installed explicitly between the halves
+        }
+        if under_workspace(mount.dest()) {
+            inner_mounts.push(mount);
+        } else {
+            outside_mounts.push(mount);
         }
     }
-    // 3: the exact workspace bind, then mounts strictly under it. These
+    for mount in outside_mounts {
+        mount.install(&mut args, &mut fds);
+    }
+    // 2: the caller-authorized main checkout, descriptor-pinned read-only.
+    // Installed after the outer guards and generic mounts, so later (and
+    // only explicitly checked) mounts may not silently shadow it.
+    if let Some(main) = main_checkout {
+        let fd = rustix::io::fcntl_dupfd_cloexec(main.dir.as_fd(), 0)
+            .map_err(|error| format!("cannot retain linked-worktree main checkout: {error}"))?;
+        push_bind(&mut args, &mut fds, fd, main.path.clone(), false);
+    }
+    // 3: the empty `.e-agent` mask over the read-only checkout. Everything
+    // below is recreated as skeleton only. Sealed read-only after the
+    // workspace and metadata mounts, so a missing mask mount point can
+    // never be created (or replaced) from inside the sandbox.
+    if let Some(mask) = mask_path.as_deref() {
+        args.push("--tmpfs".into());
+        args.push(mask.as_os_str().into());
+        let mut skeleton: Vec<&Path> = root
+            .ancestors()
+            .take_while(|path| *path != mask)
+            .filter(|path| path.starts_with(mask) && *path != root)
+            .collect();
+        skeleton.reverse();
+        for dir in skeleton {
+            args.push("--dir".into());
+            args.push(dir.as_os_str().into());
+        }
+    }
+    // 4: the exact workspace bind, then mounts strictly under it. These
     // must also precede the guard lock: bwrap creates the mount points by
     // mkdir inside the guard tmpfs, which the lock would make read-only
     // (the guard tmpfs starts EMPTY — unlike a host bind it carries no
@@ -805,12 +1055,11 @@ pub(super) fn build_bwrap_plan(
     args.push(workspace_bind.into());
     args.push(root_str.as_str().into());
     args.push(root_str.as_str().into());
-    for (source, dest, bind, workspace_flag) in &mounts {
-        if !workspace_flag && under_workspace(dest) {
-            args.push((*bind).into());
-            args.push((*source).into());
-            args.push((*dest).into());
-        }
+    // The at/under-workspace half, still in the shared depth order: a parent
+    // grant is installed before any deeper child mount, so a pinned parent can
+    // never hide (and re-mode) a pathname child, or vice versa.
+    for mount in inner_mounts {
+        mount.install(&mut args, &mut fds);
     }
     // Protect the startup policy anchor: a descriptor-pinned projection
     // applied after every other mount so no bind (workspace, alias or
@@ -850,25 +1099,104 @@ pub(super) fn build_bwrap_plan(
                 .iter()
                 .any(|(_, guard)| parent.starts_with(guard))
     });
+    let policy_is_mask = mask_path
+        .as_deref()
+        .is_some_and(|mask| policy_parent.as_deref() == Some(mask));
+    if policy_is_mask && !filtered_policy_dests.is_empty() {
+        return Err(format!(
+            "fail closed: sandbox destinations {} under the hidden linked-worktree .e-agent {} cannot be restored by the empty read-only mask; remove or narrow them",
+            filtered_policy_dests.join(", "),
+            mask_path
+                .as_deref()
+                .expect("policy_is_mask implies a mask path")
+                .display()
+        ));
+    }
+    // With the empty mask active, a configured grant whose SOURCE lies
+    // strictly below the workspace is a workspace-controlled pathname: the
+    // sandboxed child can replace a component of it with a symlink between
+    // two dispatches, and `--bind-try`/`--ro-bind-try` would re-resolve that
+    // path on the HOST, importing an arbitrary host directory (a writable
+    // grant imports it writable). This survives the resolver compacting the
+    // child source out of `writable_paths` while keeping a mount entry to a
+    // destination outside the mask, which is why neither the exact-self-grant
+    // exception nor the destination filters can catch it: reject it by SOURCE,
+    // regardless of destination and mode. The exact workspace self-grant is
+    // the workspace bind itself (`source == dest == root`), never a source
+    // below it. Checked per dispatch, so a live reload cannot slip past it.
+    //
+    // The ONE restored shape is the ordinary same-path grant of a
+    // subdirectory inside the workspace (`W/vendor -> W/vendor`, the plain
+    // `readable_paths`/`writable_paths` form, which the resolver also emits as
+    // a (canonical source, configured dest) mount pair): it was installed
+    // descriptor-pinned above, so the bound inode is proven to lie inside the
+    // workspace and a swapped component fails this plan closed instead of
+    // being re-resolved on the host. Aliases keep failing closed here.
+    if mask_path.is_some() {
+        let grants = sandbox
+            .readable_paths
+            .iter()
+            .map(|path| (path, path))
+            .chain(sandbox.writable_paths.iter().map(|path| (path, path)))
+            .chain(sandbox.readable_mounts.iter().map(|(s, d)| (s, d)))
+            .chain(sandbox.writable_mounts.iter().map(|(s, d)| (s, d)));
+        for (source, dest) in grants {
+            let source_path = Path::new(source);
+            if source_path != root
+                && source_path.starts_with(root)
+                && !pinned_inside_grant(root, mask_active, source, dest)
+            {
+                return Err(format!(
+                    "fail closed: sandbox grant source {} -> {} lies inside the workspace {}, which could swap it for a symlink and import an arbitrary host directory; only a same-path grant of an ordinary subdirectory inside the workspace is restored (descriptor-pinned) — remove it, make its destination equal its source, or narrow it",
+                    source_path.display(),
+                    dest,
+                    root.display()
+                ));
+            }
+        }
+    }
+    // Another startup anchor may not straddle the main checkout: a
+    // projection inside it would either re-create the `.e-agent` contents
+    // the mask hides or bind writable entries under a read-only tree. The
+    // one supported anchor is exactly P, handled by the empty mask above.
+    if let (Some(main), Some(mask), Some(parent)) = (
+        main_checkout,
+        mask_path.as_deref(),
+        policy_parent.as_deref(),
+    ) && parent != mask
+        && (parent.starts_with(&main.path) || main.path.starts_with(parent))
+    {
+        return Err(format!(
+            "fail closed: unsupported nesting: the startup policy anchor {} overlaps the read-only linked-worktree main checkout {}; it cannot be protected without enlarging or hiding the main checkout",
+            workspace.policy_anchor().display(),
+            main.path.display()
+        ));
+    }
+    // The mask mount point must be a real directory reachable from the
+    // caller-held checkout fd; a symlink or non-directory is a replaced
+    // mount point and fails closed. Creating a missing `.e-agent` is the
+    // agent's own state directory, never sandbox-visible content.
+    let _mask_dir = match main_checkout {
+        Some(main) => Some(pin_mask_dir(main)?),
+        None => None,
+    };
     let policy_visible = policy_parent.as_deref().is_some_and(|parent| {
-        parent.starts_with(root)
-            || tmp_covers
-            || exact_parent_grant
-            || mounts
-                .iter()
-                .any(|(_, dest, _, _)| parent.starts_with(Path::new(dest)))
+        parent.starts_with(root) || tmp_covers || exact_parent_grant || mounts_cover_policy_parent
     });
-    let mut fds: Vec<rustix::fd::OwnedFd> = Vec::new();
-    if policy_visible {
+    if policy_is_mask {
+        // The empty tmpfs installed after the read-only checkout is the
+        // policy anchor's protection: the projection would restore the very
+        // `.e-agent` entries the mask must hide.
+    } else if policy_visible {
         project_policy_parent(
             workspace,
             sandbox,
             &mut args,
             &mut fds,
-            filtered_policy_dests,
+            !filtered_policy_dests.is_empty(),
             tmp_covers,
         )?;
-    } else if filtered_policy_dests {
+    } else if !filtered_policy_dests.is_empty() {
         return Err(format!(
             "fail closed: sandbox policy destinations under {} are excluded from the generic mount loop, but no bind in this plan covers the policy parent (policy anchor {}), so the projection cannot restore them",
             policy_parent
@@ -884,20 +1212,6 @@ pub(super) fn build_bwrap_plan(
     // otherwise have its ro-bind shadowed by the projection's `--tmpfs
     // parent` plus the top-level writable bind.
     if let Some(metadata) = workspace.linked_metadata() {
-        let overlaps = |path: &str| {
-            let path = Path::new(path);
-            path.starts_with(&metadata.path)
-                || metadata.path.starts_with(path)
-                || path.starts_with(root.join(".git"))
-                || root.join(".git").starts_with(path)
-        };
-        if sandbox
-            .writable_mounts
-            .iter()
-            .any(|(source, dest)| source != dest && overlaps(source))
-        {
-            return Err("linked worktree metadata overlaps a writable sandbox alias".into());
-        }
         // Linked-worktree state is descriptor-pinned from authority held
         // before rerooting. Install after every policy mount, including when
         // a role opted out of ordinary `.git` protection.
@@ -938,9 +1252,20 @@ pub(super) fn build_bwrap_plan(
         push_bind(&mut args, &mut fds, fd, metadata.admin_path.clone(), false);
     }
     // Seal guards after all metadata mountpoint directories are present.
+    // Guards shadowed by the read-only main checkout were never installed.
     for (_, dest) in &ancestor_guards {
+        if main_checkout.is_some_and(|main| dest.starts_with(&main.path)) {
+            continue;
+        }
         args.push("--remount-ro".into());
         args.push(dest.as_os_str().into());
+    }
+    // The empty `.e-agent` mask is sealed only after the workspace bind and
+    // its skeleton are in place: the workspace mount keeps its own mode,
+    // while creating anything new directly under the mask fails.
+    if let Some(mask) = mask_path.as_deref() {
+        args.push("--remount-ro".into());
+        args.push(mask.as_os_str().into());
     }
 
     if protect_git && workspace.linked_metadata().is_none() {
@@ -1007,6 +1332,104 @@ pub(super) fn build_bwrap_plan(
     }
     let numbers = fds.iter().map(|fd| fd.as_raw_fd()).collect();
     Ok(BwrapPlan { args, fds, numbers })
+}
+
+/// Per-dispatch conflict test between one effective configured mount and the
+/// read-only main checkout released for a linked worktree. `Some(reason)` is a
+/// fail-closed conflict: the explicit grant cannot be honored without either
+/// exposing the hidden `.e-agent` mask or silently downgrading the grant.
+#[cfg(unix)]
+fn linked_main_checkout_conflict(
+    main: &Path,
+    workspace: &Path,
+    source: &Path,
+    dest: &Path,
+    writable: bool,
+) -> Option<String> {
+    let mask = main.join(".e-agent");
+    let under = |path: &Path, base: &Path| path == base || path.starts_with(base);
+    let in_workspace = |path: &Path| path == workspace || path.starts_with(workspace);
+    // A canonical read-only self entry at/above the checkout is compatible
+    // with the view: it binds the same host tree read-only and the mask is
+    // installed later. Anything else that names the checkout (or its
+    // `.e-agent`) as a source can expose the masked state elsewhere.
+    let self_read_only = source == dest && !writable;
+    if !in_workspace(source) && !self_read_only && (under(source, main) || main.starts_with(source))
+    {
+        return Some(format!(
+            "source {} exposes the main checkout (or its .e-agent) outside the mask",
+            source.display()
+        ));
+    }
+    // Grants inside the child workspace are installed after the workspace
+    // bind and stay under its effective mode — except at the final read-only
+    // Git overlays (the worktree's own `.git` pointer and, when it lies inside
+    // the workspace, the retained main `.git` metadata), which are installed
+    // last and would silently make such a grant read-only.
+    if in_workspace(dest) {
+        for git in [workspace.join(".git"), main.join(".git")] {
+            if writable && under(dest, &git) {
+                return Some(format!(
+                    "writable destination {} lies under the read-only Git overlay {}",
+                    dest.display(),
+                    git.display()
+                ));
+            }
+        }
+        return None;
+    }
+    if under(dest, &mask) {
+        return Some(format!(
+            "destination {} lies inside the empty .e-agent mask",
+            dest.display()
+        ));
+    }
+    // A read-only self entry at/under the checkout duplicates the read-only
+    // view (and is shadowed harmlessly); a writable one would be silently
+    // downgraded.
+    if under(dest, main) && !self_read_only {
+        return Some(format!(
+            "destination {} lies under the read-only main checkout",
+            dest.display()
+        ));
+    }
+    if writable && main.starts_with(dest) {
+        return Some(format!(
+            "writable destination {} covers the read-only main checkout",
+            dest.display()
+        ));
+    }
+    None
+}
+
+/// Create (if missing) and pin `R/.e-agent` through the caller-held checkout
+/// fd, rejecting a symlink or non-directory mount point.
+#[cfg(unix)]
+fn pin_mask_dir(main: &crate::workspace::MainCheckout) -> Result<rustix::fd::OwnedFd, String> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+    let mask = main.path.join(".e-agent");
+    match rustix::fs::mkdirat(main.dir.as_fd(), ".e-agent", Mode::from(0o755)) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(error) => {
+            return Err(format!(
+                "fail closed: cannot create the linked-worktree .e-agent mask {}: {error}",
+                mask.display()
+            ));
+        }
+    }
+    openat2(
+        main.dir.as_fd(),
+        ".e-agent",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(|error| {
+        format!(
+            "fail closed: cannot pin the linked-worktree .e-agent mask {}: {error}",
+            mask.display()
+        )
+    })
 }
 
 /// Compute the ancestor guards closing the ancestor escape (see
@@ -1225,6 +1648,182 @@ fn push_bind(
     args.push(fd.as_raw_fd().to_string().into());
     args.push(dest.into_os_string());
     fds.push(fd);
+}
+
+/// One mount installed by a plan, kept in a SINGLE stable target-depth
+/// sequence so grants of both kinds interleave exactly like the original
+/// pathname-only loop. `Path` is a host pathname bwrap re-resolves when it
+/// spawns; `Pinned` is an inode pinned at plan time and bound by descriptor,
+/// so no pathname is re-resolved between two dispatches.
+#[cfg(unix)]
+enum Mount<'a> {
+    Path {
+        /// `--bind-try`, `--ro-bind-try`, or the workspace bind mode.
+        flag: &'a str,
+        source: &'a str,
+        dest: &'a str,
+        /// The exact workspace bind: installed explicitly between the two
+        /// halves, and sorted last among equal depths.
+        workspace: bool,
+    },
+    Pinned {
+        fd: rustix::fd::OwnedFd,
+        dest: &'a str,
+        writable: bool,
+    },
+}
+
+#[cfg(unix)]
+impl<'a> Mount<'a> {
+    fn dest(&self) -> &'a str {
+        match self {
+            Mount::Path { dest, .. } => dest,
+            Mount::Pinned { dest, .. } => dest,
+        }
+    }
+
+    fn is_workspace(&self) -> bool {
+        matches!(
+            self,
+            Mount::Path {
+                workspace: true,
+                ..
+            }
+        )
+    }
+
+    /// Install this entry at its place in the shared sequence: a pathname
+    /// bind (`flag source dest`) or a descriptor-pinned bind.
+    fn install(self, args: &mut Vec<std::ffi::OsString>, fds: &mut Vec<rustix::fd::OwnedFd>) {
+        match self {
+            Mount::Path {
+                flag, source, dest, ..
+            } => {
+                args.push(flag.into());
+                args.push(source.into());
+                args.push(dest.into());
+            }
+            Mount::Pinned { fd, dest, writable } => {
+                push_bind(args, fds, fd, PathBuf::from(dest), writable)
+            }
+        }
+    }
+}
+
+/// Record one configured grant in the shared stable target-depth mount
+/// sequence: descriptor-pinned when the empty mask makes its same-path
+/// pathname child-controlled, otherwise the pre-existing generic `-try`
+/// pathname bind (aliases included).
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn push_grant<'a>(
+    mounts: &mut Vec<Mount<'a>>,
+    root: &Path,
+    mask_active: bool,
+    root_fd: &mut Option<rustix::fd::OwnedFd>,
+    source: &'a str,
+    dest: &'a str,
+    pathname_flag: &'a str,
+    writable: bool,
+) -> Result<(), String> {
+    if pinned_inside_grant(root, mask_active, source, dest) {
+        // A plain `readable_paths`/`writable_paths` entry reaches the plan
+        // BOTH as a canonical root and as its identical (source, dest) mount
+        // pair, so the same inode would be pinned and bound twice at the same
+        // destination. Collapse exactly the identical same-path grant (the
+        // pinned form always has `source == dest`); a different mode, an alias
+        // and the stable order are all left alone.
+        if mounts.iter().any(|mount| {
+            matches!(
+                mount,
+                Mount::Pinned {
+                    dest: existing,
+                    writable: existing_writable,
+                    ..
+                } if *existing == dest && *existing_writable == writable
+            )
+        }) {
+            return Ok(());
+        }
+        mounts.push(Mount::Pinned {
+            fd: pin_workspace_grant(root, root_fd, Path::new(source))?,
+            dest,
+            writable,
+        });
+    } else {
+        mounts.push(Mount::Path {
+            flag: pathname_flag,
+            source,
+            dest,
+            workspace: false,
+        });
+    }
+    Ok(())
+}
+
+/// True for a grant the empty-mask plan restores DESCRIPTOR-PINNED instead of
+/// with a generic pathname bind: one path authorized at its own location
+/// (`source == dest`) for an ordinary subdirectory strictly inside the
+/// workspace. Without the mask the generic `-try` pathname bind is unchanged;
+/// anything else whose source lies inside the workspace (an alias with a
+/// destination elsewhere) keeps failing the plan closed.
+#[cfg(unix)]
+fn pinned_inside_grant(root: &Path, mask_active: bool, source: &str, dest: &str) -> bool {
+    let source = Path::new(source);
+    mask_active && source == Path::new(dest) && source != root && source.starts_with(root)
+}
+
+/// Pin one same-path grant of a subdirectory inside the workspace.
+///
+/// Descent starts at an fd opened for the workspace root itself
+/// (`openat2(RESOLVE_NO_SYMLINKS)`) and `pin_relative` rejects every symlink
+/// component of the remainder, so the pinned inode is guaranteed to lie inside
+/// the workspace even though the workspace pathname is writable from inside the
+/// sandbox. A component replaced between two dispatches therefore fails THIS
+/// plan closed (explicitly — never silently dropped, never downgraded to a
+/// pathname re-bind that bwrap would re-resolve on the host).
+#[cfg(unix)]
+fn pin_workspace_grant(
+    root: &Path,
+    root_fd: &mut Option<rustix::fd::OwnedFd>,
+    source: &Path,
+) -> Result<rustix::fd::OwnedFd, String> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+    if root_fd.is_none() {
+        *root_fd = Some(
+            openat2(
+                rustix::fs::CWD,
+                root,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS,
+            )
+            .map_err(|error| {
+                format!(
+                    "fail closed: cannot pin the workspace {} to restore its nested sandbox grants: {error}",
+                    root.display()
+                )
+            })?,
+        );
+    }
+    let relative = source.strip_prefix(root).map_err(|_| {
+        format!(
+            "fail closed: sandbox grant {} is not inside the workspace {}",
+            source.display(),
+            root.display()
+        )
+    })?;
+    pin_relative(
+        root_fd.as_ref().expect("workspace root fd was just opened"),
+        relative,
+    )
+    .map_err(|error| {
+        format!(
+            "fail closed: sandbox grant {} is not an ordinary path inside the workspace {} ({error}); remove or narrow it",
+            source.display(),
+            root.display()
+        )
+    })
 }
 
 /// Pin a single-component (or relative chain) path beneath a pinned parent,
