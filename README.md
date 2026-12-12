@@ -794,7 +794,11 @@ force the wake issues no request and reports the reset instead.
 
 Only transitions become a turn: checks going from all-passing (or pending) to
 failing, a review decision becoming changes-requested or approved, a merge, a
-close, and new comments/reviews. An unchanged state produces nothing — the
+close, and new comments/reviews. Comment-class notices — unresolved review
+threads, new comments, review bodies — are only reported for a ref whose author
+is the signed-in `gh` user: resolving someone else's review comments is not
+something the reader can do, so that reminder would be noise. State, checks and
+the review decision are reported for every linked ref. An unchanged state produces nothing — the
 unresolved-count reminder below is the one deliberate exception, and even that
 never states the same display value twice in a row: it repeats on its period,
 not on every read. Several changes found in one poll coalesce into one message. Merged and closed links are dropped and never polled again.
