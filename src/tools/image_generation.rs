@@ -139,10 +139,16 @@ impl GenerateImage {
                 .get(IMAGEGEN_REQUEST_ID_HEADER)
                 .and_then(|value| value.to_str().ok()),
         );
-        // A failed status is reported by status (+ provider request id) only
-        // and its body is never read, echoed, or retried.
+        // A failed status keeps the provider's explanation (bounded, one line)
+        // next to the status and request id: a bare 400 is unactionable. The
+        // body is read once here, never retried.
         if !status.is_success() {
-            return Err(provider_error(status, provider_request_id.as_deref()));
+            let body = read_bounded(response, ERROR_BODY_LIMIT).await.ok();
+            return Err(provider_error(
+                status,
+                provider_request_id.as_deref(),
+                body.as_deref().and_then(error_body_snippet),
+            ));
         }
         let body = read_bounded(response, self.max_response_bytes).await?;
         decode_single_image(&body, self.max_image_bytes).map(|bytes| (bytes, provider_request_id))
@@ -393,13 +399,62 @@ fn safe_request_id(value: Option<&str>) -> Option<String> {
 /// Bounded, non-reflecting error text: the HTTP status plus the optional
 /// provider request id (and the login hint for 401). The response body, the
 /// request payload, and credentials are never echoed.
-fn provider_error(status: reqwest::StatusCode, request_id: Option<&str>) -> String {
+/// How much of a failed response's body is echoed. A 400 is where the provider
+/// explains itself ("prompt too long", "content policy", …); dropping it left
+/// nothing to act on. Bounded and single-line so a diagnostic can never turn
+/// into a wall of text or a second copy of the prompt.
+const ERROR_BODY_LIMIT: usize = 512;
+
+/// The provider's own explanation, and nothing else from the body.
+///
+/// The body as a whole is never echoed: it can carry the submitted prompt,
+/// an access token, or base64 image data, and this error is persisted in the
+/// session transcript. A JSON error object usually names its reason in one of
+/// `error.message` / `message` / `detail`; only that string is surfaced,
+/// bounded to one control-character-free line. Anything else (a raw body, an
+/// unknown shape) yields `None` and the error stays status + request id.
+fn error_body_snippet(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let message = value
+        .get("error")
+        .and_then(|error| error.get("message"))
+        .or_else(|| value.get("message"))
+        .or_else(|| value.get("detail"))
+        .and_then(serde_json::Value::as_str)?;
+    let cleaned: String = message
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut snippet = cleaned;
+    if snippet.len() > ERROR_BODY_LIMIT {
+        let mut cut = ERROR_BODY_LIMIT;
+        while !snippet.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        snippet.truncate(cut);
+        snippet.push('…');
+    }
+    Some(snippet)
+}
+
+fn provider_error(
+    status: reqwest::StatusCode,
+    request_id: Option<&str>,
+    body: Option<String>,
+) -> String {
     let mut text = format!("image generation request failed with HTTP {status}");
     if let Some(request_id) = request_id {
         text.push_str(&format!(" (request id {request_id})"));
     }
     if status == reqwest::StatusCode::UNAUTHORIZED {
         text.push_str("; run `e-agent login` and try again");
+    }
+    if let Some(body) = body {
+        text.push_str(&format!("; provider said: {body}"));
     }
     text
 }
@@ -774,9 +829,10 @@ mod tests {
             let error = result.unwrap_err();
             let code = status.split(' ').next().unwrap();
             assert!(error.contains(code), "{status}: {error}");
-            // The provider body — even a well-formed JSON error — is never
-            // echoed: status, optional request id, and the login hint only.
-            for secret in ["denied", "ACCESS-SECRET", "PROMPT-SECRET", "B64-SECRET"] {
+            // Only the explanation field is surfaced; the rest of the body
+            // (token, prompt, base64 payload) never reaches the transcript.
+            assert!(error.contains("request denied"), "{status}: {error}");
+            for secret in ["ACCESS-SECRET", "PROMPT-SECRET", "B64-SECRET"] {
                 assert!(!error.contains(secret), "{status}: {error}");
             }
             if code == "401" {
