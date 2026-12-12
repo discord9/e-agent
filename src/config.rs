@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -1405,24 +1405,14 @@ pub(crate) fn resolve_sandbox_with_project(
             canonical_only(global_readable),
         )
     };
-    let (writable, mut readable) = normalize_roots(writable, readable)?;
+    let (writable, readable) = normalize_roots(writable, readable)?;
 
-    // Linked-worktree support: when the workspace is a `git worktree`, its
-    // `.git` is a pointer file (`gitdir: <main-repo>/.git/worktrees/<name>`).
-    // The main repository (with its full object store and other branches)
-    // lives OUTSIDE the workspace, so a subagent (oracle / fixer) running in
-    // the worktree cannot read it — its reads and bash mounts only cover the
-    // workspace. Bind the main repo read-only into the readable roots so
-    // review/comparison against the main branch keeps working.
-    if let Some(main_repo) = linked_worktree_main_repo(workspace)?
-        && !writable.iter().any(|root| root == &main_repo)
-        && !readable.iter().any(|root| root == &main_repo)
-    {
-        readable.push(main_repo.clone());
-        // The main repo was never user-configured under an alias, so its
-        // mount is the canonical self-mount (source == dest == canonical).
-        readable_mounts.push((main_repo.clone(), main_repo));
-    }
+    // Linked-worktree main checkout: deliberately NOT added to the sandbox
+    // roots here. The startup resolver cannot prove "same repository" (a
+    // pointer-shaped `.git` is not evidence) and these roots are shared with
+    // the file tools. The bash-only, caller-authorized release lives in
+    // Workspace::derive_child_linked_metadata (retained directory fd) and is
+    // masked for `.e-agent` by build_bwrap_plan.
 
     // Filter the configured mounts by the FINAL canonical roots. The mounts
     // were collected from the RAW roots before merge/narrowing, so they
@@ -1463,65 +1453,6 @@ pub(crate) fn resolve_sandbox_with_project(
     result.writable_mounts = writable_mounts;
     result.readable_mounts = readable_mounts;
     Ok(result)
-}
-
-/// Resolve the main repository of a linked worktree. When `workspace/.git`
-/// is a regular file starting with `gitdir: `, it points at the main repo's
-/// gitdir (e.g. `<main>/.git/worktrees/<name>`); the main repository root is
-/// that path's grandparent's parent (strip `.git/worktrees/<name>`). Returns
-/// `Ok(None)` for a normal repository (`.git` is a directory or absent).
-fn linked_worktree_main_repo(workspace: &Path) -> anyhow::Result<Option<PathBuf>> {
-    let git_path = workspace.join(".git");
-    let metadata = match std::fs::metadata(&git_path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(error).with_context(|| format!("cannot inspect {}", git_path.display()));
-        }
-    };
-    if metadata.is_dir() {
-        return Ok(None);
-    }
-    let pointer = std::fs::read_to_string(&git_path)
-        .with_context(|| format!("cannot read {}", git_path.display()))?;
-    let Some(target) = pointer.trim().strip_prefix("gitdir:") else {
-        return Ok(None);
-    };
-    let target = PathBuf::from(target.trim());
-    // Structural validation (HIGH-1): the pointer must be an absolute,
-    // component-clean path of the shape <main>/.git/worktrees/<name>. A
-    // malicious project archive could otherwise point gitdir: at ~/.ssh or
-    // / and get that path auto-added as a read-only external root.
-    if !target.is_absolute()
-        || target
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
-        return Ok(None);
-    }
-    // <main>/.git/worktrees/<name>  →  main repo root = <main>
-    let Some(git_dir) = target.parent().and_then(|p| p.parent()) else {
-        return Ok(None);
-    };
-    let Some(main_repo) = git_dir.parent() else {
-        return Ok(None);
-    };
-    // Reject the filesystem root and require <main>/.git to be a real
-    // directory (the gitdir of the main repository).
-    if main_repo.as_os_str().is_empty() || main_repo == Path::new("/") {
-        return Ok(None);
-    }
-    if !git_dir.is_dir() {
-        return Ok(None);
-    }
-    let main_repo = main_repo.to_path_buf();
-    // Canonicalize to defeat symlink tricks and normalize the root (the
-    // Windows `\\?\` verbatim prefix is stripped so the result compares
-    // equal to the roots produced by `canonical_roots`).
-    match crate::canonicalize_path(&main_repo) {
-        Ok(canonical) if canonical.is_dir() => Ok(Some(canonical)),
-        _ => Ok(None),
-    }
 }
 
 /// Resolve the background-task timeout policy for a workspace: workspace

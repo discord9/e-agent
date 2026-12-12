@@ -212,10 +212,65 @@ On Linux/Android, the workspace `.git` entry depends on the role: the main agent
 leaves it writable for repository operations, while delegated subagents/fixers
 bind it read-only (for a linked worktree, the `.git` pointer plus the
 caller-authorized main-worktree metadata and administrative paths, with
-writable aliases rejected) and normal workspace files stay writable. This does
-not authorize other repositories or external object stores. Background commands
-inherit the parent's role. The tests that pin this guard execute REAL sandboxed
-bash (the `delegate::tests::sandbox_*` cases plus
+writable aliases rejected) and normal workspace files stay writable. A
+subagent whose linked worktree belongs to the caller's OWN main checkout (the
+caller workspace root is that checkout, and the admin `gitdir` back-pointer
+names this worktree's `.git`) also gets the main checkout mounted read-only:
+absolute paths and relative traversal read the parent version. That view is
+deliberately narrow — the main checkout's `.e-agent` state directory is replaced
+by an EMPTY read-only tmpfs, so its sessions/database, key files, notes and
+policy `config.toml` stay invisible; only the skeleton path leading to the child
+workspace exists, and worktrees under `<main>/.e-agent/worktrees` other than
+this one are hidden with it. The released unit is the caller's own root,
+read-only as a whole — not a Git "checkout": a worktree stored inside that root
+but outside the mask (for example `<main>/worktrees/other`), or a bare
+repository kept there, is visible read-only as part of it. Sibling checkouts
+stored outside that root are not exposed by this view, though the host `/tmp`
+bind or an explicit grant may still reach them. Starting e-agent directly inside
+the worktree grants no main-checkout view, and the file tools never see the main
+checkout (only the retained Git metadata). A checkout that would remain visible
+through a base mount (for example one under `/tmp`, `/usr`, or `HOME` itself) is
+never released: the derive still succeeds so file tools and non-sandboxed work
+keep running, but every sandboxed command for that workspace fails closed,
+because releasing nothing would leave the checkout — its `.e-agent` state
+included — exposed through that base mount. A workspace rooted at the checkout's
+`.e-agent` (or above it) is rejected at plan time, since its bind would land on
+top of the empty mask and re-expose the masked state. A sandbox grant that would
+conflict with this view — a source, destination, or writable alias that would
+expose the checkout or `.e-agent`, including one added by a live `[sandbox]`
+reload, a writable grant at the workspace's own `.git`, or a destination inside
+a worktree below the masked state (whose source pathname the workspace itself
+could swap for a symlink) — fails that command closed instead of silently
+dropping the grant. The one such grant this view deliberately restores is the
+ordinary same-path form of a subdirectory inside the workspace — the plain
+`writable_paths`/`readable_paths` entry (for example
+`readable_paths = ["<worktree>/vendor"]`, which the resolver reports as both a
+canonical root and a `(source, dest)` mount pair at that same path): the
+workspace root is opened without any symlink component and the entry is then
+descended component-by-component with `openat2(RESOLVE_NO_SYMLINKS)` and bound
+by descriptor (`--ro-bind-fd`/`--bind-fd`), so the bound inode is proven to lie
+inside the workspace and its configured mode is honored — read-only stays
+read-only, writable stays writable. A pathname swapped for a symlink, or an
+entry that no longer exists, fails that dispatch closed with an explicit error
+instead of being followed or silently dropped, and an alias whose source lies
+inside the workspace but whose destination is elsewhere stays fail-closed. This
+restore is scoped to what the mask already allows: a destination at or under the
+masked `.e-agent` (the nested `<main>/.e-agent/worktrees/<name>` layout, where
+the empty mask replaces the projection) is still rejected, never reinstated.
+Because the resolver reports one plain entry as both a canonical root and its
+identical mount pair, the descriptor-pinned form is collapsed to exactly one
+bind per destination; an entry with a different mode, and every alias, stays a
+separate mount. Both kinds of grant — the descriptor-pinned same-path entry and
+a pathname (alias) entry — share ONE stable target-depth mount order, so a
+pinned parent and a deeper child mount keep their own source and mode in either
+direction: `readable_paths = ["<worktree>/vendor"]` with a writable
+`<worktree>/vendor/cache` alias keeps `vendor` read-only while the child stays
+writable and lands in its outside source, and a writable `vendor` with a
+read-only child keeps the child read-only. This does not authorize other
+repositories or external object stores. Background commands inherit the
+parent's role. The tests that pin
+this guard execute REAL sandboxed bash (the `delegate::tests::sandbox_*` cases,
+the `tools::tests::sandbox_linked_worktree_*` cases, and
 `resume_of_a_finished_fork_refuses_a_write_to_git`), so the Linux acceptance
 environment must have a working `bwrap`: when it is missing those tests fail
 with installation guidance instead of passing on an assertion that never ran,
@@ -1039,5 +1094,16 @@ starts.
 - No cross-forge link canonicalization: only GitHub PR/issue/stack object URLs
   are folded into one row. A GitLab or plain URL keeps the text it was given, so
   two spellings of it remain two links.
+- No generic "read the parent directory" or "read the main checkout" sandbox
+  switch: the read-only view exists only for a same-repository linked worktree
+  whose parent caller is rooted exactly at that main checkout, and it releases
+  that caller root read-only with `.e-agent` masked — not a Git "checkout", so a
+  bare repository inside the root is released with it. Worktrees below the
+  masked `.e-agent` are hidden and siblings outside the root are not reachable
+  through this view (the `/tmp` bind or an explicit grant may still reach them).
 - The web server has no multi-user model: one token, one workspace per process.
+- No generic rebinding of a workspace subdirectory under the mask: only the
+  same-path `writable_paths`/`readable_paths` form is restored
+  (descriptor-pinned), never an alias, never a pathname `--bind-try` the child
+  could re-point, and never a silent drop or mode downgrade.
 - Windows support is narrower than Linux (see the sandbox notes above).
