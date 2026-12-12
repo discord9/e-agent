@@ -8720,7 +8720,7 @@ impl Tool for BatchCompletionBash {
             })
             .unwrap();
         if self.queue_user_prompt
-            && let Some(handle) = self.handle.lock().unwrap().clone()
+            && let Some(handle) = self.handle.lock().unwrap().take()
         {
             handle.prompt("user follow-up");
         }
@@ -8734,7 +8734,12 @@ impl Tool for BatchCompletionBash {
         *self.sender.lock().unwrap() = Some(sender);
     }
     fn set_session_handle(&mut self, _: &str, handle: crate::runner::SessionHandle) {
-        *self.handle.lock().unwrap() = Some(handle);
+        // Only the fixture that queues a prompt needs the strong handle; it
+        // must not keep the command channel open when the test only emits
+        // completions (that would hang the WaitForInput join forever).
+        if self.queue_user_prompt {
+            *self.handle.lock().unwrap() = Some(handle);
+        }
     }
 }
 
@@ -8890,7 +8895,11 @@ async fn main_completions_wait_for_idle_batch_and_never_enter_the_active_turn() 
         })
         .count();
     assert_eq!(notices, 1, "the batch Notice is persisted exactly once");
-    task.join().await.unwrap();
+    drop(handle);
+    tokio::time::timeout(std::time::Duration::from_secs(5), task.join())
+        .await
+        .expect("the runner must end once the last session handle is dropped")
+        .unwrap();
 }
 
 /// A queued user prompt owns the next turn: the pending batch is NOT folded
@@ -8902,14 +8911,6 @@ async fn queued_user_turn_does_not_consume_the_pending_batch() {
     let calls: Arc<Mutex<Vec<Vec<Message>>>> = Arc::new(Mutex::new(Vec::new()));
     let replies = VecDeque::from(vec![
         (batch_tool_call(), None),
-        (
-            AssistantMessage {
-                content: Some("turn final".into()),
-                tool_calls: Vec::new(),
-                reasoning: None,
-            },
-            None,
-        ),
         (
             AssistantMessage {
                 content: Some("user answer".into()),
@@ -8952,7 +8953,17 @@ async fn queued_user_turn_does_not_consume_the_pending_batch() {
         }
     }
     wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)).await;
-    let user_round = contexts_text(&calls, 2);
+    let snapshots = calls.lock().unwrap().clone();
+    assert_eq!(
+        snapshots.len(),
+        3,
+        "exactly three provider requests (initial, user priority, idle batch): {:?}",
+        snapshots
+            .iter()
+            .map(|messages| context_text(messages))
+            .collect::<Vec<_>>()
+    );
+    let user_round = context_text(&snapshots[1]);
     assert!(
         user_round.contains("user follow-up"),
         "the queued prompt owns its turn: {user_round}"
@@ -8961,12 +8972,16 @@ async fn queued_user_turn_does_not_consume_the_pending_batch() {
         !user_round.contains("[background completions delivered as a batch]"),
         "a user turn must not consume the pending batch: {user_round}"
     );
-    let batch_round = contexts_text(&calls, 3);
+    let batch_round = context_text(&snapshots[2]);
     assert!(
         batch_round.contains("[background completions delivered as a batch]"),
         "the batch follows the user turn: {batch_round}"
     );
-    task.join().await.unwrap();
+    drop(handle);
+    tokio::time::timeout(std::time::Duration::from_secs(5), task.join())
+        .await
+        .expect("the runner must end once the last session handle is dropped")
+        .unwrap();
 }
 
 /// Captures its completion sender; each call can optionally emit the MAIN
@@ -9156,7 +9171,11 @@ async fn notice_armed_turn_never_consumes_a_batch_that_arrives_mid_turn() {
         })
         .count();
     assert_eq!(notices, 1, "the batch Notice is written once");
-    task.join().await.unwrap();
+    drop(handle);
+    tokio::time::timeout(std::time::Duration::from_secs(5), task.join())
+        .await
+        .expect("the runner must end once the last session handle is dropped")
+        .unwrap();
 }
 
 /// The oracle regression: a user Cancel must not be revoked by an immediate
@@ -9261,7 +9280,11 @@ async fn cancel_does_not_restart_main_with_an_immediate_batch() {
         delivery.contains("[background completions delivered as a batch]"),
         "the batch is delivered once after the user turn: {delivery}"
     );
-    task.join().await.unwrap();
+    drop(handle);
+    tokio::time::timeout(std::time::Duration::from_secs(5), task.join())
+        .await
+        .expect("the runner must end once the last session handle is dropped")
+        .unwrap();
 }
 
 /// A Cancel that lands BEFORE any report is archived still pauses the deferred
