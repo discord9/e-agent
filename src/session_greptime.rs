@@ -4383,6 +4383,13 @@ mod tests {
         )))
     }
 
+    fn unique_workspace_id() -> String {
+        derive_workspace_id(Path::new(&format!(
+            "/tmp/e-agent-test-{}",
+            crate::session::new_id()
+        )))
+    }
+
     fn test_entries() -> Vec<SessionEntry> {
         vec![
             Message::System {
@@ -4680,7 +4687,10 @@ mod tests {
             eprintln!("skipping: GREPTIME_PG not set");
             return;
         }
-        let wid = workspace_id();
+        // `usage_summary()` aggregates over the WHOLE workspace, so the test owns
+        // a fresh one: otherwise a second run against the same database (an
+        // upgrade rehearsal) starts with the previous run's groups.
+        let wid = unique_workspace_id();
         let sid = format!("test-gt-usage-{}", crate::session::new_id());
         let session = GreptimeSession::connect(&conn, &wid, &sid).await.unwrap();
 
@@ -8704,7 +8714,9 @@ mod tests {
             eprintln!("skipping: GREPTIME_PG not set");
             return;
         }
-        let wid = workspace_id();
+        // `all_subagent_labels()` reads every row of the workspace, so this test
+        // owns a fresh one and cannot see another run's labels.
+        let wid = unique_workspace_id();
         let subagent = format!("sub-all-labels-{}", crate::session::new_id());
         let session = GreptimeSession::connect(&conn, &wid, &subagent)
             .await
