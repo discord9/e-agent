@@ -108,9 +108,12 @@ result or user correction challenges an assumption.
   back on the next request — DeepSeek's thinking-mode contract requires it.
   This is per-profile explicit opt-in, never inferred from provider/model
   strings.
-- Background task completions are injected at model-call boundaries within
-  an active turn. When the agent is idle (TUI/REPL), a completion is
-  delivered as a user message that starts a new turn.
+- In Main, archive full background reports and update the task panel at the
+  next runner safe point. Do not inject reports during an active turn, between
+  tool calls, or while waiting for a blocking answer. Queued user prompts go
+  first. Once idle, start one automatic turn with a single batched summary
+  and pointers to the full reports. Subagents keep receiving completions at
+  the next model-call boundary or in a new turn when idle.
 - No task scheduler, priorities, or worker/concurrency pool.
 - MCP support is limited to local stdio servers, tools only. No remote
   HTTP/SSE MCP, MCP OAuth, resources/prompts, notifications, `listChanged`
