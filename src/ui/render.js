@@ -1415,6 +1415,10 @@ function renderEntry(entry, acc, pendingCards) {
     case "display": return appendNotice(entry.text);
     case "error": return appendError(entry.text);
     case "background_completion":
+      // archived_only === true：新 Main 的原始完成报告不回放进聊天（送达摘要
+      // 是普通 Notice 条目，另行渲染）；字段缺失/false（旧记录、子代理）照旧
+      // 从历史渲染，旧报告内容始终可取。
+      if (entry.archived_only === true) return;
       return appendBackgroundCompletion(entry.id ?? "?", entry.label, entry.output || "");
     case "forked_from":
       // 新标记按「物理行」pin 切点（没有位置 at），旧标记才有 1-based at。

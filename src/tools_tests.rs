@@ -8514,6 +8514,7 @@ async fn cancel_overrides_stale_completed_trace_with_killed() {
             },
             move |id, output, trace| {
                 let _ = sender.send(AgentEvent::BackgroundCompleted {
+                    archived_only: false,
                     id,
                     output,
                     label: Some("race probe".into()),

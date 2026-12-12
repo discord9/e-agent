@@ -816,6 +816,7 @@ mod extraction_tests {
             false,
         ));
         entries.push(SessionEntry::BackgroundCompletion {
+            archived_only: false,
             id: 1,
             output: "build ok".to_owned(),
             label: None,

@@ -237,14 +237,36 @@ The `bash` tool accepts `background: true` to run a command without blocking.
 Bash tasks and subagents share one running-task registry with no built-in
 concurrency limit; callers remain responsible for resource use. Background bash
 has the same workspace cwd, process-group handling, and per-stream 64 KiB output
-limit as foreground Bash, with a 30-minute timeout. Completions surface as a TUI
-notification while a turn is active, and the complete output is injected as a
-clearly labelled user message at the next model call — whether that is the next
-round of an active turn or, if the agent is idle, a new turn started by that
-delivery. F2 toggles a tasks panel listing what is running. In one-shot mode a
-still-running task is reported before exit; the process then best-effort
-terminates its process group. Uninjected background results are not persisted in
-sessions.
+limit as foreground Bash, with a 30-minute timeout. F2 toggles a tasks panel
+listing what is running. In one-shot mode a still-running task is reported
+before exit; the process then best-effort terminates its process group.
+Uninjected background results are not persisted in sessions.
+
+Main-session completions (a `background: true` bash command, an adopted
+foreground command, or a `delegate` child) are **persisted and displayed
+immediately**: the full report lands in the session store, the task panel row
+and the transcript replay update at once, and the live completion notice is
+fanned out to every observer. The model does not see that report while the turn
+is active — not at the next tool-batch safe point, not while a blocking question
+is open, and not by riding a queued user turn. When the turn ends naturally and
+nothing else is queued, one automatic turn commits a single batched `Notice` —
+one line per completion with its task id, label, delegate child session id, a
+bounded preview and a `read_output` ref to the full persisted report — and the
+model reacts to that batch once. A queued user prompt keeps its priority: its
+turn never consumes the pending batch, which waits for the next truly idle
+automatic turn. A user Cancel pauses the pending batch instead of being
+revoked by an immediate delivery turn: the reports stay archived and readable,
+and the batch is delivered once after the user's next normal turn ends. The
+notice neither asserts a test result nor a success. This
+deferral is main-agent only: a delegated subagent's own bash completions still
+enter its next request immediately (`FinishWhenIdle` depends on that), and
+`detached` tasks never produce a completion at all. Rows written before this
+behavior existed (and all subagent rows) carry `archived_only: false` and keep
+the original immediate projection, so an upgrade never hides a report that was
+already delivered. While a blocking `request_user_input` question is open the
+tool future borrows the agent, so a completion arriving then is persisted and
+shown at the next safe point — right after the question is answered. The
+question is never ended early to flush it, and the report is never lost.
 
 A foreground command that overruns its residence threshold and is adopted into
 the background is monitored exactly like an explicit `background: true` task —
@@ -308,9 +330,9 @@ a subagent gets MCP tools.
 
 Subagents always run in the background without blocking the main agent; there
 is no foreground mode. The immediate tool result includes both the background
-task number and subagent session ID, and its completion includes that same
-session ID when delivered as a background task completion (waking an idle
-agent). Legacy calls passing a `background` parameter are rejected.
+task number and subagent session ID, and the child's report reaches the parent
+through the main session's batched completion notice (the same session ID is
+part of it). Legacy calls passing a `background` parameter are rejected.
 
 A delegated child that is **still running 30 minutes after it was spawned**
 puts one `Notice` on the parent's event channel: `subagent <label> (session
@@ -1005,6 +1027,13 @@ starts.
 - Cancellation is a release, not a termination.
 - No idle-runner GC, no shell-command classifier, and no forced turn ending for
   background waits.
+- Background completion delivery has no options: no per-task subscription,
+  priority, unread badge/count, inbox table/file, delivery ledger, scheduler,
+  or webhook/push channel. A main-session report is archive/panel material;
+  the model gets one batched `Notice` with `read_output` pointers, and a
+  restart does not re-report old completions (their full text stays readable).
+  A subagent's own completions stay immediate — deferring them would break
+  `FinishWhenIdle` — and `detached` tasks never produce a completion.
 - MCP is local stdio servers only; no remote HTTP/SSE, OAuth, resources,
   prompts, or server restart.
 - Session links have no webhooks, no dedicated scheduler or process, and no

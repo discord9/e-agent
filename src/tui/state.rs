@@ -2057,6 +2057,7 @@ impl TuiState {
                 status,
                 kind,
                 cancellation_source,
+                archived_only,
                 ..
             } => {
                 // End the streaming lane BEFORE the aside lines: a
@@ -2065,7 +2066,13 @@ impl TuiState {
                 // the next delta (the body would merge into the Dim line
                 // and lose its markdown rendering). Same as Notice/Error.
                 self.active_lane = None;
-                self.push_background_completion(id, &output, label.as_deref(), kind.as_deref());
+                // `archived_only` (main sessions): the full report is panel /
+                // transcript archive material — the chat gets the batched
+                // Notice when the session is idle instead. Legacy and
+                // subagent events (`false`) render exactly as before.
+                if !archived_only {
+                    self.push_background_completion(id, &output, label.as_deref(), kind.as_deref());
+                }
                 // Finished section: newest first, capped. The notice fires
                 // only after the durable entry is committed, so this is a
                 // projection of `session_entries`, not a second store.

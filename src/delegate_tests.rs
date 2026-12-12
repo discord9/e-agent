@@ -897,6 +897,17 @@ fn spec_exposes_no_background_parameter() {
         spec.description
             .contains("It always runs in the background")
     );
+    // `resume` is the documented continuation entry point (oracle
+    // regression: an unrelated schema edit must never drop it).
+    let resume = &spec.parameters["properties"]["resume"];
+    assert_eq!(resume["type"], "string");
+    assert!(
+        resume["description"]
+            .as_str()
+            .unwrap()
+            .contains("continue from"),
+        "resume must document continuation, got: {resume}"
+    );
 }
 
 #[tokio::test]
