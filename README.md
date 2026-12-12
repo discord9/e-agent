@@ -241,7 +241,20 @@ expose the checkout or `.e-agent`, including one added by a live `[sandbox]`
 reload, a writable grant at the workspace's own `.git`, or a destination inside
 a worktree below the masked state (whose source pathname the workspace itself
 could swap for a symlink) — fails that command closed instead of silently
-dropping the grant. This does not authorize other repositories or external
+dropping the grant. The one such grant this view deliberately restores is the
+ordinary same-path form of a subdirectory inside the workspace — the plain
+`writable_paths`/`readable_paths` entry (for example
+`readable_paths = ["<worktree>/vendor"]`, which the resolver reports as both a
+canonical root and a `(source, dest)` mount pair at that same path): the
+workspace root is opened without any symlink component and the entry is then
+descended component-by-component with `openat2(RESOLVE_NO_SYMLINKS)` and bound
+by descriptor (`--ro-bind-fd`/`--bind-fd`), so the bound inode is proven to lie
+inside the workspace and its configured mode is honored — read-only stays
+read-only, writable stays writable. A pathname swapped for a symlink, or an
+entry that no longer exists, fails that dispatch closed with an explicit error
+instead of being followed or silently dropped, and an alias whose source lies
+inside the workspace but whose destination is elsewhere stays fail-closed.
+This does not authorize other repositories or external
 object stores. Background commands inherit the parent's role. The tests that pin
 this guard execute REAL sandboxed bash (the `delegate::tests::sandbox_*` cases,
 the `tools::tests::sandbox_linked_worktree_*` cases, and
@@ -1058,4 +1071,8 @@ starts.
   masked `.e-agent` are hidden and siblings outside the root are not reachable
   through this view (the `/tmp` bind or an explicit grant may still reach them).
 - The web server has no multi-user model: one token, one workspace per process.
+- No generic rebinding of a workspace subdirectory under the mask: only the
+  same-path `writable_paths`/`readable_paths` form is restored
+  (descriptor-pinned), never an alias, never a pathname `--bind-try` the child
+  could re-point, and never a silent drop or mode downgrade.
 - Windows support is narrower than Linux (see the sandbox notes above).

@@ -5527,6 +5527,415 @@ fn sandbox_linked_worktree_writable_mount_source_inside_workspace_is_rejected() 
     assert!(error.contains("swap it for a symlink"), "{error}");
 }
 
+/// Real fixture for the worktree layout that is NOT under the masked state
+/// dir: the caller root `R` is the main checkout, `W = R/worktrees/W` is a
+/// REAL Git linked worktree of it, and `W` is outside `<R>/.e-agent`.
+/// `W/vendor` and `W/scratch` are the ordinary subdirectories a policy may
+/// grant at their own path.
+#[cfg(target_os = "linux")]
+struct OutsideMaskCheckout {
+    temp: tempfile::TempDir,
+    main: PathBuf,
+    worktree: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+fn outside_mask_checkout_fixture() -> OutsideMaskCheckout {
+    let temp = tempfile::Builder::new()
+        .prefix("e-agent-outside-mask-")
+        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+        .expect("a checkout under the crate root is releasable");
+    let main = temp.path().join("main");
+    std::fs::create_dir_all(&main).unwrap();
+    git_ok(&main, &["init", "-q"]);
+    git_ok(&main, &["config", "user.email", "test@example.invalid"]);
+    git_ok(&main, &["config", "user.name", "test"]);
+    std::fs::write(main.join("tracked"), "base\n").unwrap();
+    git_ok(&main, &["add", "tracked"]);
+    git_ok(&main, &["commit", "-qm", "base"]);
+    // Fake agent state: the empty `.e-agent` mask must keep hiding it.
+    std::fs::create_dir_all(main.join(".e-agent/notes")).unwrap();
+    std::fs::write(main.join(".e-agent/minimax-key"), "SECRET-KEY\n").unwrap();
+    std::fs::write(
+        main.join(".e-agent/config.toml"),
+        "[sandbox]\nenabled = false\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(main.join("worktrees")).unwrap();
+    let worktree = main.join("worktrees/feature");
+    git_ok(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            worktree.to_str().unwrap(),
+            "-b",
+            "feature",
+        ],
+    );
+    std::fs::create_dir_all(worktree.join("vendor")).unwrap();
+    std::fs::create_dir_all(worktree.join("scratch")).unwrap();
+    std::fs::write(worktree.join("vendor/dep.txt"), "vendored\n").unwrap();
+    OutsideMaskCheckout {
+        temp,
+        main,
+        worktree,
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl OutsideMaskCheckout {
+    /// The child workspace must be the released-main-checkout shape, with the
+    /// mask at `R/.e-agent` and the worktree OUTSIDE it.
+    fn granted_workspace(&self) -> Workspace {
+        let caller = Workspace::new(&self.main).unwrap();
+        let workspace = caller
+            .reroot(&self.worktree)
+            .unwrap()
+            .derive_child_linked_metadata(&caller)
+            .unwrap();
+        let metadata = workspace
+            .linked_metadata()
+            .expect("linked worktree metadata");
+        let main = metadata
+            .main_checkout
+            .as_ref()
+            .expect("the caller's own checkout must be released read-only");
+        assert_eq!(main.path, self.main);
+        let mask = self.main.join(".e-agent");
+        assert!(
+            !workspace.root().starts_with(&mask),
+            "the fixture worktree must stay outside the mask {}",
+            mask.display()
+        );
+        workspace
+    }
+
+    fn policy(&self, workspace: &Workspace) -> crate::config::Sandbox {
+        let readable = workspace.root().join("vendor").display().to_string();
+        let writable = workspace.root().join("scratch").display().to_string();
+        crate::config::Sandbox {
+            enabled: true,
+            network: true,
+            workspace_writable: true,
+            readable_paths: vec![readable.clone()],
+            writable_paths: vec![writable.clone()],
+            // The real resolver always emits the configured
+            // (canonical source, configured dest) pair alongside the
+            // canonical root: both representations must produce the same
+            // descriptor-pinned bind, never a pathname re-bind.
+            readable_mounts: vec![(readable.clone(), readable)],
+            writable_mounts: vec![(writable.clone(), writable)],
+            ..Default::default()
+        }
+    }
+}
+
+/// `readable_paths = [W/vendor]` / `writable_paths = [W/scratch]` are ordinary
+/// same-path grants of subdirectories inside the workspace: with the empty
+/// `<R>/.e-agent` mask active they must be restored DESCRIPTOR-PINNED, not
+/// rejected (the `#105` regression) and not turned into a pathname re-bind the
+/// child could re-point at the host between two dispatches.
+#[cfg(target_os = "linux")]
+#[test]
+fn sandbox_linked_worktree_same_path_subdir_grants_plan() {
+    let fixture = outside_mask_checkout_fixture();
+    let workspace = fixture.granted_workspace();
+    let policy = fixture.policy(&workspace);
+    let readable = workspace.root().join("vendor").display().to_string();
+    let writable = workspace.root().join("scratch").display().to_string();
+    let root_str = workspace.root().to_string_lossy().into_owned();
+    let plan = super::bash::build_bwrap_plan(&workspace, &policy, false, true, &root_str, None)
+        .expect("a same-path grant of an ordinary workspace subdirectory must plan");
+    // The REAL resolver reports such a grant as BOTH a canonical root and a
+    // (canonical source, configured dest) mount pair at that same path; that
+    // exact shape must plan too, with the same descriptor-pinned binds.
+    let global: crate::config::Config = toml::from_str(&format!(
+        "[sandbox]\nenabled = true\nreadable_paths = [\"{readable}\"]\nwritable_paths = [\"{writable}\"]\n"
+    ))
+    .unwrap();
+    let resolved = crate::config::resolve_sandbox(Some(&global), workspace.root()).unwrap();
+    assert!(resolved.readable_paths.contains(&readable), "{resolved:?}");
+    assert!(resolved.writable_paths.contains(&writable), "{resolved:?}");
+    assert_eq!(
+        resolved.readable_mounts,
+        vec![(readable.clone(), readable.clone())]
+    );
+    assert_eq!(
+        resolved.writable_mounts,
+        vec![(writable.clone(), writable.clone())]
+    );
+    let resolved_plan =
+        super::bash::build_bwrap_plan(&workspace, &resolved, false, true, &root_str, None)
+            .expect("the resolver-shaped grant must plan");
+    assert!(
+        resolved_plan
+            .args
+            .iter()
+            .any(|arg| arg == "--ro-bind-fd" || arg == "--bind-fd"),
+        "the resolver-shaped grant must be descriptor-pinned"
+    );
+    let args: Vec<String> = plan
+        .args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let pinned = |flag: &str, dest: &str| {
+        args.windows(3).any(|window| {
+            window[0] == flag && window[1].parse::<i32>().is_ok() && window[2] == dest
+        })
+    };
+    assert!(pinned("--ro-bind-fd", &readable), "{args:?}");
+    assert!(pinned("--bind-fd", &writable), "{args:?}");
+    for flag in ["--ro-bind-try", "--bind-try"] {
+        assert!(
+            !args
+                .windows(3)
+                .any(|window| window[0] == flag && (window[1] == readable || window[1] == writable)),
+            "a workspace-controlled grant must never be a pathname bind ({flag}): {args:?}"
+        );
+    }
+
+    // The ALIAS shape (source inside the workspace, destination elsewhere)
+    // keeps failing closed: only the same-path form is restored.
+    let alias = crate::config::Sandbox {
+        enabled: true,
+        network: true,
+        workspace_writable: true,
+        readable_mounts: vec![(readable.clone(), "/opt/x".into())],
+        ..Default::default()
+    };
+    let error =
+        plan_only(&workspace, &alias).expect_err("an alias of a workspace subdirectory must fail");
+    assert!(
+        error.contains("fail closed: sandbox grant source"),
+        "{error}"
+    );
+    assert!(error.contains(&readable), "{error}");
+
+    // A source pathname swapped for a symlink is refused, never followed —
+    // at plan time, before anything is bound or spawned.
+    let swapped = workspace.root().join("swapped");
+    std::os::unix::fs::symlink(fixture.temp.path().join("outside"), &swapped).unwrap();
+    let symlinked = crate::config::Sandbox {
+        enabled: true,
+        network: true,
+        workspace_writable: true,
+        readable_paths: vec![swapped.display().to_string()],
+        ..Default::default()
+    };
+    let error =
+        plan_only(&workspace, &symlinked).expect_err("a symlinked subdirectory grant must fail");
+    assert!(
+        error.contains("fail closed: sandbox grant"),
+        "the refusal must be explicit, never a silent drop: {error}"
+    );
+    assert!(error.contains(&swapped.display().to_string()), "{error}");
+    assert!(error.contains("not an ordinary path"), "{error}");
+
+    // A missing source is likewise an explicit refusal, not a silent drop.
+    let missing = crate::config::Sandbox {
+        enabled: true,
+        network: true,
+        workspace_writable: true,
+        writable_paths: vec![workspace.root().join("absent").display().to_string()],
+        ..Default::default()
+    };
+    let error = plan_only(&workspace, &missing).expect_err("a missing grant must fail closed");
+    assert!(error.contains("fail closed: sandbox grant"), "{error}");
+    assert!(error.contains("absent"), "{error}");
+}
+
+/// Real Git + real bwrap: the same-path subdirectory grants execute, keep
+/// their modes, and can never be re-pointed between two dispatches.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_linked_worktree_same_path_subdir_grants_execute() {
+    if !linked_checkout_sandbox_ready() {
+        return;
+    }
+    let fixture = outside_mask_checkout_fixture();
+    let workspace = fixture.granted_workspace();
+    let vendor = workspace.root().join("vendor");
+    let scratch = workspace.root().join("scratch");
+    let main = fixture.main.display().to_string();
+    let policy = fixture.policy(&workspace);
+    let tool = checkout_bash(workspace.clone(), policy.clone(), false, false);
+    // (a) `true` runs: an ordinary subdirectory grant no longer fails the
+    // whole command, while the main checkout's agent state stays masked.
+    tool.execute(json!({"command": "true"}))
+        .await
+        .expect("a same-path subdirectory grant must not block a plain command");
+    let out = tool
+        .execute(json!({"command": format!(
+            "set +e; cat '{main}/.e-agent/minimax-key' 2>/dev/null && echo MASK_LEAK || echo MASKED"
+        )}))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("MASKED"), "{out}");
+    assert!(!out.contains("MASK_LEAK"), "{out}");
+    assert!(!out.contains("SECRET-KEY"), "{out}");
+    // (b) vendor is readable and read-only, scratch is writable and lands on
+    // the host; nothing is silently dropped or downgraded.
+    let out = tool
+        .execute(json!({"command": format!(
+            "set -eu; test \"$(cat '{v}/dep.txt')\" = vendored && echo VENDOR_READ; \
+             if printf denied > '{v}/dep.txt' 2>/dev/null; then echo VENDOR_WRITABLE; else echo VENDOR_READ_ONLY; fi; \
+             printf scratch > '{s}/written'; test \"$(cat '{s}/written')\" = scratch && echo SCRATCH_WRITTEN",
+            v = vendor.display(),
+            s = scratch.display()
+        )}))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("VENDOR_READ"), "{out}");
+    assert!(out.contains("VENDOR_READ_ONLY"), "{out}");
+    assert!(!out.contains("VENDOR_WRITABLE"), "{out}");
+    assert!(out.contains("SCRATCH_WRITTEN"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(vendor.join("dep.txt")).unwrap(),
+        "vendored\n",
+        "the host copy must be unchanged"
+    );
+    assert_eq!(
+        std::fs::read_to_string(scratch.join("written")).unwrap(),
+        "scratch"
+    );
+    // (b2) A READ-ONLY workspace keeps the explicit writable child writable
+    // (never silently narrowed to the workspace mode) while ordinary
+    // workspace writes stay denied.
+    let mut read_only_workspace = policy.clone();
+    read_only_workspace.workspace_writable = false;
+    read_only_workspace.readable_paths.clear();
+    read_only_workspace.readable_mounts.clear();
+    let read_only_tool = checkout_bash(workspace.clone(), read_only_workspace, false, false);
+    let out = read_only_tool
+        .execute(json!({"command": format!(
+            "set +e; printf granted > '{s}/ro-written'; test \"$(cat '{s}/ro-written')\" = granted && echo RO_SCRATCH_WRITTEN; \
+             if printf denied > '{r}/ro-denied' 2>/dev/null; then echo RO_WORKSPACE_LEAK; else echo RO_WORKSPACE_READ_ONLY; fi",
+            s = scratch.display(),
+            r = workspace.root().display()
+        )}))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("RO_SCRATCH_WRITTEN"), "{out}");
+    assert!(out.contains("RO_WORKSPACE_READ_ONLY"), "{out}");
+    assert!(!out.contains("RO_WORKSPACE_LEAK"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(scratch.join("ro-written")).unwrap(),
+        "granted"
+    );
+    assert!(!workspace.root().join("ro-denied").exists());
+    // (b3) A READ-ONLY role facade narrows the same policy to read-only: the
+    // restored grant stays readable inside the role without widening it.
+    let read_only_role = checkout_bash(workspace.clone(), policy.clone(), false, true);
+    let out = read_only_role
+        .execute(json!({"command": format!(
+            "set +e; test \"$(cat '{v}/dep.txt')\" = vendored && echo ROLE_VENDOR_READ; \
+             if printf denied > '{v}/dep.txt' 2>/dev/null; then echo ROLE_VENDOR_WRITABLE; else echo ROLE_VENDOR_READ_ONLY; fi; \
+             if printf denied > '{r}/role-denied' 2>/dev/null; then echo ROLE_LEAK; else echo ROLE_WORKSPACE_READ_ONLY; fi",
+            v = vendor.display(),
+            r = workspace.root().display()
+        )}))
+        .await
+        .unwrap()
+        .content;
+    assert!(out.contains("ROLE_VENDOR_READ"), "{out}");
+    assert!(out.contains("ROLE_VENDOR_READ_ONLY"), "{out}");
+    assert!(out.contains("ROLE_WORKSPACE_READ_ONLY"), "{out}");
+    assert!(!out.contains("ROLE_LEAK"), "{out}");
+    assert!(!workspace.root().join("role-denied").exists());
+
+    // (c) Swap the granted directory AFTER the plan pinned its inode but
+    // BEFORE it spawns: the pinned inode is bound, never the tree that
+    // replaced the pathname.
+    use std::io::Read as _;
+    let root_str = workspace.root().to_string_lossy().into_owned();
+    let plan = super::bash::build_bwrap_plan(&workspace, &policy, false, true, &root_str, None)
+        .expect("the pinned plan construction must succeed");
+    let outside = fixture.temp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("dep.txt"), "outside\n").unwrap();
+    std::fs::rename(&vendor, workspace.root().join("vendor.old")).unwrap();
+    std::fs::create_dir_all(&vendor).unwrap();
+    std::fs::write(vendor.join("dep.txt"), "decoy\n").unwrap();
+    let mut child = super::bash::plan_spawn(
+        &plan,
+        &[
+            std::ffi::OsString::from("/bin/cat"),
+            vendor.join("dep.txt").into_os_string(),
+        ],
+    )
+    .unwrap();
+    let mut output = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    let mut errors = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut errors)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "plan spawn failed: {status:?} {errors}");
+    assert_eq!(
+        output, "vendored\n",
+        "the pinned inode must be bound, never the swapped-in tree: {errors}"
+    );
+    // (d) The NEXT dispatch replaces the same configured pathname with a
+    // SYMLINK to an outside directory: it is refused explicitly (never
+    // followed) and the host tree outside the workspace gains nothing.
+    std::fs::remove_dir_all(&vendor).unwrap();
+    std::os::unix::fs::symlink(&outside, &vendor).unwrap();
+    let error = tool
+        .execute(json!({"command": "true"}))
+        .await
+        .expect_err("a swapped-in symlink must fail the next dispatch closed");
+    assert!(
+        error.contains("fail closed: sandbox grant"),
+        "the refusal must be explicit, never a silent drop: {error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("dep.txt")).unwrap(),
+        "outside\n",
+        "the outside tree must gain no side effect"
+    );
+    assert!(!outside.join("written").exists(), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(workspace.root().join("vendor.old/dep.txt")).unwrap(),
+        "vendored\n"
+    );
+
+    // (e) The alias shape (source inside the workspace, destination
+    // elsewhere) still fails closed on a real dispatch.
+    let mut alias = crate::config::Sandbox {
+        enabled: true,
+        network: true,
+        workspace_writable: true,
+        ..Default::default()
+    };
+    alias.readable_mounts.push((
+        workspace.root().join("vendor.old").display().to_string(),
+        "/opt/x".into(),
+    ));
+    let error = checkout_bash(workspace.clone(), alias, false, false)
+        .execute(json!({"command": "true"}))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("fail closed: sandbox grant source"),
+        "{error}"
+    );
+}
+
 /// The exact workspace self-grant stays honored: it is the workspace bind
 /// itself (source == dest == W), not a source below it, so it still plans.
 #[cfg(target_os = "linux")]

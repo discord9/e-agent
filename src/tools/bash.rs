@@ -599,6 +599,13 @@ pub(super) struct BwrapPlan {
 ///   A writable grant at the workspace's own `.git` is rejected, because the
 ///   final Git overlay would silently narrow it; any other destination at or
 ///   under the empty mask is filtered and fails the plan closed.
+/// - A same-path grant of an ordinary subdirectory INSIDE the workspace
+///   (W/vendor -> W/vendor), which the mask case must not leave as a
+///   child-controlled pathname bind, is restored descriptor-pinned: the
+///   workspace root is opened once (no symlink component) and the remainder is
+///   descended with openat2(RESOLVE_NO_SYMLINKS), so the bound inode is proven
+///   to lie inside the workspace. An alias shape stays fail-closed, and a
+///   replaced component is an explicit plan error, never a silent drop.
 /// - A positively identified main checkout that is not releasable, and a
 ///   workspace at or above the `.e-agent` mask, fail the plan closed: the
 ///   first would otherwise stay exposed through the base mount that made it
@@ -771,6 +778,17 @@ pub(super) fn build_bwrap_plan(
         }
     }
     let mut mounts = Vec::new();
+    // Same-path grants of ordinary subdirectories INSIDE the workspace, while
+    // the empty `.e-agent` mask is active. The generic loop below would emit
+    // `--ro-bind-try W/sub W/sub` / `--bind-try W/sub W/sub`: a pathname the
+    // sandboxed child controls, which `--bind-try` would re-resolve on the
+    // HOST between two dispatches. These are restored descriptor-pinned
+    // (pinned from the workspace root fd, no symlink component) in the same
+    // mount position instead; the source check below keeps rejecting the alias
+    // shape (source inside the workspace, destination elsewhere).
+    let mask_active = mask_path.is_some();
+    let mut pinned_inside: Vec<(rustix::fd::OwnedFd, PathBuf, bool)> = Vec::new();
+    let mut workspace_root_fd: Option<rustix::fd::OwnedFd> = None;
     // Any configured destination at or under the policy parent is excluded
     // from the generic pathname mount loop: that subtree is owned by the
     // fd-pinned projection below, so no pathname bind can project over the
@@ -797,7 +815,15 @@ pub(super) fn build_bwrap_plan(
                 filtered_policy_dests.push(dest);
             }
         } else if allow_mount(dest) {
-            mounts.push((source.as_str(), dest.as_str(), "--ro-bind-try", false));
+            if pinned_inside_grant(root, mask_active, source, dest) {
+                pinned_inside.push((
+                    pin_workspace_grant(root, &mut workspace_root_fd, Path::new(source))?,
+                    PathBuf::from(dest.as_str()),
+                    false,
+                ));
+            } else {
+                mounts.push((source.as_str(), dest.as_str(), "--ro-bind-try", false));
+            }
         }
     }
     for (source, dest) in &sandbox.writable_mounts {
@@ -806,7 +832,15 @@ pub(super) fn build_bwrap_plan(
                 filtered_policy_dests.push(dest);
             }
         } else if allow_mount(dest) {
-            mounts.push((source.as_str(), dest.as_str(), "--bind-try", false));
+            if pinned_inside_grant(root, mask_active, source, dest) {
+                pinned_inside.push((
+                    pin_workspace_grant(root, &mut workspace_root_fd, Path::new(source))?,
+                    PathBuf::from(dest.as_str()),
+                    true,
+                ));
+            } else {
+                mounts.push((source.as_str(), dest.as_str(), "--bind-try", false));
+            }
         }
     }
     for path in &sandbox.readable_paths {
@@ -815,7 +849,15 @@ pub(super) fn build_bwrap_plan(
                 filtered_policy_dests.push(path);
             }
         } else if allow_mount(path) {
-            mounts.push((path.as_str(), path.as_str(), "--ro-bind-try", false));
+            if pinned_inside_grant(root, mask_active, path, path) {
+                pinned_inside.push((
+                    pin_workspace_grant(root, &mut workspace_root_fd, Path::new(path))?,
+                    PathBuf::from(path.as_str()),
+                    false,
+                ));
+            } else {
+                mounts.push((path.as_str(), path.as_str(), "--ro-bind-try", false));
+            }
         }
     }
     for path in &sandbox.writable_paths {
@@ -824,7 +866,15 @@ pub(super) fn build_bwrap_plan(
                 filtered_policy_dests.push(path);
             }
         } else if allow_mount(path) {
-            mounts.push((path.as_str(), path.as_str(), "--bind-try", false));
+            if pinned_inside_grant(root, mask_active, path, path) {
+                pinned_inside.push((
+                    pin_workspace_grant(root, &mut workspace_root_fd, Path::new(path))?,
+                    PathBuf::from(path.as_str()),
+                    true,
+                ));
+            } else {
+                mounts.push((path.as_str(), path.as_str(), "--bind-try", false));
+            }
         }
     }
     mounts.push((root_str.as_str(), root_str.as_str(), workspace_bind, true));
@@ -965,6 +1015,15 @@ pub(super) fn build_bwrap_plan(
             args.push((*dest).into());
         }
     }
+    // 4b: the descriptor-pinned same-path grants of subdirectories inside the
+    // workspace, in the position the generic loop would have used (after the
+    // workspace bind, before the policy projection and the final Git
+    // overlays). Ascending depth, so a nested grant can never shadow its
+    // parent's mount point.
+    pinned_inside.sort_by_key(|(_, dest, _)| dest.components().count());
+    for (fd, dest, writable) in pinned_inside {
+        push_bind(&mut args, &mut fds, fd, dest, writable);
+    }
     // Protect the startup policy anchor: a descriptor-pinned projection
     // applied after every other mount so no bind (workspace, alias or
     // explicit descendant) can shadow it. Visibility is decided from THIS
@@ -1028,6 +1087,14 @@ pub(super) fn build_bwrap_plan(
     // regardless of destination and mode. The exact workspace self-grant is
     // the workspace bind itself (`source == dest == root`), never a source
     // below it. Checked per dispatch, so a live reload cannot slip past it.
+    //
+    // The ONE restored shape is the ordinary same-path grant of a
+    // subdirectory inside the workspace (`W/vendor -> W/vendor`, the plain
+    // `readable_paths`/`writable_paths` form, which the resolver also emits as
+    // a (canonical source, configured dest) mount pair): it was installed
+    // descriptor-pinned above, so the bound inode is proven to lie inside the
+    // workspace and a swapped component fails this plan closed instead of
+    // being re-resolved on the host. Aliases keep failing closed here.
     if mask_path.is_some() {
         let grants = sandbox
             .readable_paths
@@ -1038,9 +1105,12 @@ pub(super) fn build_bwrap_plan(
             .chain(sandbox.writable_mounts.iter().map(|(s, d)| (s, d)));
         for (source, dest) in grants {
             let source_path = Path::new(source);
-            if source_path != root && source_path.starts_with(root) {
+            if source_path != root
+                && source_path.starts_with(root)
+                && !pinned_inside_grant(root, mask_active, source, dest)
+            {
                 return Err(format!(
-                    "fail closed: sandbox grant source {} -> {} lies inside the workspace {}, which could swap it for a symlink and import an arbitrary host directory; remove or narrow it",
+                    "fail closed: sandbox grant source {} -> {} lies inside the workspace {}, which could swap it for a symlink and import an arbitrary host directory; only a same-path grant of an ordinary subdirectory inside the workspace is restored (descriptor-pinned) — remove it, make its destination equal its source, or narrow it",
                     source_path.display(),
                     dest,
                     root.display()
@@ -1546,6 +1616,71 @@ fn push_bind(
     args.push(fd.as_raw_fd().to_string().into());
     args.push(dest.into_os_string());
     fds.push(fd);
+}
+
+/// True for a grant the empty-mask plan restores DESCRIPTOR-PINNED instead of
+/// with a generic pathname bind: one path authorized at its own location
+/// (`source == dest`) for an ordinary subdirectory strictly inside the
+/// workspace. Without the mask the generic `-try` pathname bind is unchanged;
+/// anything else whose source lies inside the workspace (an alias with a
+/// destination elsewhere) keeps failing the plan closed.
+#[cfg(unix)]
+fn pinned_inside_grant(root: &Path, mask_active: bool, source: &str, dest: &str) -> bool {
+    let source = Path::new(source);
+    mask_active && source == Path::new(dest) && source != root && source.starts_with(root)
+}
+
+/// Pin one same-path grant of a subdirectory inside the workspace.
+///
+/// Descent starts at an fd opened for the workspace root itself
+/// (`openat2(RESOLVE_NO_SYMLINKS)`) and `pin_relative` rejects every symlink
+/// component of the remainder, so the pinned inode is guaranteed to lie inside
+/// the workspace even though the workspace pathname is writable from inside the
+/// sandbox. A component replaced between two dispatches therefore fails THIS
+/// plan closed (explicitly — never silently dropped, never downgraded to a
+/// pathname re-bind that bwrap would re-resolve on the host).
+#[cfg(unix)]
+fn pin_workspace_grant(
+    root: &Path,
+    root_fd: &mut Option<rustix::fd::OwnedFd>,
+    source: &Path,
+) -> Result<rustix::fd::OwnedFd, String> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+    if root_fd.is_none() {
+        *root_fd = Some(
+            openat2(
+                rustix::fs::CWD,
+                root,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::NO_SYMLINKS,
+            )
+            .map_err(|error| {
+                format!(
+                    "fail closed: cannot pin the workspace {} to restore its nested sandbox grants: {error}",
+                    root.display()
+                )
+            })?,
+        );
+    }
+    let relative = source.strip_prefix(root).map_err(|_| {
+        format!(
+            "fail closed: sandbox grant {} is not inside the workspace {}",
+            source.display(),
+            root.display()
+        )
+    })?;
+    pin_relative(
+        root_fd.as_ref().expect("workspace root fd was just opened"),
+        relative,
+    )
+    .map_err(|error| {
+        format!(
+            "fail closed: sandbox grant {} is not an ordinary path inside the workspace {} ({error}); remove or narrow it",
+            source.display(),
+            root.display()
+        )
+    })
 }
 
 /// Pin a single-component (or relative chain) path beneath a pinned parent,
