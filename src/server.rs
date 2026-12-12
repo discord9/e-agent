@@ -758,8 +758,10 @@ pub struct SessionMeta {
 /// sidebar to print `#21 #20` without a per-session request.
 ///
 /// `short` is the compact form the sidebar prints (the object number for a
-/// GitHub pull request or issue, the full label for any other link — a bare
-/// number there would name nothing). `state` is the chip's state token and
+/// GitHub pull request or issue, the last segment of the URL path for a plain
+/// `link` — the same string the chat chip prints — and the full label for a
+/// row whose URL yields neither, because a bare number there would name
+/// nothing). `state` is the chip's state token and
 /// comes ONLY from the in-memory status cache: the list endpoint never asks
 /// `gh`, or a 2 s sidebar poll would become a GitHub fan-out. It is the LAST
 /// KNOWN observation, not a fresh one — a link checked minutes ago keeps the
@@ -1483,8 +1485,13 @@ fn apply_list_sessions_exclude(merged: &mut Vec<SessionMeta>, exclude: Option<&s
 
 /// The sidebar's compact form of one link: `#21` for a GitHub pull request or
 /// issue, `⧉10811` for a stack — the number is the identity a human reads in a
-/// branch name, and a stack number is a different number space — and the
-/// derived label (`host/path`, `host/owner/repo#21`) for anything else,
+/// branch name, and a stack number is a different number space — and the last
+/// segment of the URL path for a plain `link`
+/// (`pr-1306-pre-ga-state-format`, see
+/// [`crate::session_store::link_chip_short`]), which is exactly what the chat
+/// chip prints for the same row. `label` (`host/path`,
+/// `host/owner/repo#21`) stays the whole identity and is what every tooltip
+/// quotes. Only a row whose URL yields neither falls back to the label,
 /// because a bare number there would name no object. (The sidebar row itself
 /// still draws PRs and issues only; a stack's number is carried, not shown.)
 ///
@@ -1508,6 +1515,7 @@ fn session_ref_short(
                 target.number
             )
         })
+        .or_else(|| crate::session_store::link_chip_short(&link.kind, &link.url))
         .unwrap_or_else(|| link.label.clone())
 }
 
@@ -2600,9 +2608,11 @@ async fn session_goal_post(
 /// model-facing tool all use it; `short` is what the chip prints: `#27` for a
 /// link in the session's OWN repository (that session's `origin` already says
 /// which repository it is), `EE#27` when the link's repository carries a
-/// `[ref_abbr]` name. The full repository name therefore stays in `label` —
-/// the popover and the `title` keep it — and the abbreviation only ever
-/// replaces the `owner/repo` prefix of the printed text.
+/// `[ref_abbr]` name, and the last segment of the URL path for a plain `link`
+/// (`pr-1306-pre-ga-state-format`), where `host/path` would overflow the chip.
+/// The full identity therefore stays in `label` — the popover and the `title`
+/// keep it — and the abbreviation only ever replaces the `owner/repo` prefix
+/// of the printed text.
 #[derive(Serialize)]
 struct RefChip {
     kind: String,
@@ -2620,10 +2630,13 @@ struct SessionLinksView {
     refs: Vec<RefChip>,
 }
 
-/// Chips for one session's rows: shorten the links that point at the session's
-/// own repository (`#27`) or at a repository that has a `[ref_abbr]` name
-/// (`EE#27`). An unresolvable origin shortens nothing — "same repository" is a
-/// claim that needs evidence.
+/// Chips for one session's rows: a NUMBER (`#27`, or `EE#27` under
+/// `[ref_abbr]`) shortens exactly the links that point at the session's own
+/// or a named repository — an unresolvable origin shortens no number, because
+/// "same repository" is a claim that needs evidence — and a plain `link`
+/// narrows to the last segment of its URL path instead of `host/path`. That
+/// last rule needs no repository evidence: it is not a claim about which
+/// repository the link is in, only about how long the chip's one line is.
 async fn ref_chips(
     workspace: Option<&std::path::Path>,
     refs: Vec<crate::session_store::SessionRef>,
@@ -2632,7 +2645,8 @@ async fn ref_chips(
     let own = crate::tools::link_ref::origin_repo(workspace).await;
     refs.into_iter()
         .map(|link| RefChip {
-            short: crate::link_status::ref_short(&link.kind, &link.url, own.as_deref(), abbr),
+            short: crate::link_status::ref_short(&link.kind, &link.url, own.as_deref(), abbr)
+                .or_else(|| crate::session_store::link_chip_short(&link.kind, &link.url)),
             kind: link.kind,
             url: link.url,
             label: link.label,
@@ -5198,6 +5212,59 @@ mod tests {
             label: None,
             refs: Vec::new(),
         }
+    }
+
+    /// The sidebar row and the chat chip print the SAME compact string for the
+    /// same stored link: `#21` for a PR/issue/stack number, and the last
+    /// segment of the URL path for a plain `link` — never `host/path`, which
+    /// is what overflows both. `label` keeps the whole identity either way.
+    #[test]
+    fn a_sidebar_link_row_and_its_chip_agree_on_the_short_form() {
+        let link = |kind: &str, url: &str, label: &str| crate::session_store::SessionRef {
+            kind: kind.into(),
+            url: url.into(),
+            label: label.into(),
+        };
+        let preview = link(
+            "link",
+            "http://127.0.0.1:8765/view/pr-1306-pre-ga-state-format",
+            "127.0.0.1:8765/view/pr-1306-pre-ga-state-format",
+        );
+        assert_eq!(
+            session_ref_short(&preview, &crate::config::RefAbbr::default()),
+            "pr-1306-pre-ga-state-format"
+        );
+        assert_eq!(
+            preview.label, "127.0.0.1:8765/view/pr-1306-pre-ga-state-format",
+            "the label is still the whole identity"
+        );
+        assert_eq!(
+            session_ref_short(
+                &link("link", "https://docs.example.com/", "docs.example.com"),
+                &crate::config::RefAbbr::default()
+            ),
+            "docs.example.com",
+            "an empty path IS the host"
+        );
+        assert_eq!(
+            session_ref_short(
+                &link(
+                    "pr",
+                    "https://github.com/acme/widget/pull/21",
+                    "acme/widget#21"
+                ),
+                &crate::config::RefAbbr::default()
+            ),
+            "#21"
+        );
+        // A row whose URL yields no tail keeps the label: it names SOMETHING.
+        assert_eq!(
+            session_ref_short(
+                &link("link", "not a url", "not a url"),
+                &crate::config::RefAbbr::default()
+            ),
+            "not a url"
+        );
     }
 
     /// The sidebar row paints the SAME two axes the chip does, read from ONE
@@ -9764,10 +9831,11 @@ model = "deepseek-chat"
 
     /// A chip is shortened to `#27` only when the link lives in the session's
     /// OWN repository — the same host AND the same owner/repo. Anywhere else
-    /// the prefix stays: another repository, another host, and a plain link
-    /// (which is never shortened at all). With no evidence — an unknown
-    /// workspace, or one whose `origin` is not a GitHub remote — nothing is
-    /// shortened.
+    /// the prefix stays: another repository, another host. A plain link is
+    /// never a number — its chip prints the last segment of its URL path, and
+    /// that claims nothing about a repository, so it does not need `own` at
+    /// all. With no evidence — an unknown workspace, or one whose `origin` is
+    /// not a GitHub remote — no NUMBER is shortened.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn ref_chips_shorten_only_the_sessions_own_repository() {
@@ -9810,6 +9878,11 @@ model = "deepseek-chat"
                 "gitlab.com/acme/widget#27",
             ),
             link("link", "https://example.org/docs/x", "example.org/docs/x"),
+            link(
+                "link",
+                "http://127.0.0.1:8765/view/pr-1306-pre-ga-state-format",
+                "127.0.0.1:8765/view/pr-1306-pre-ga-state-format",
+            ),
         ];
         let chips = ref_chips(
             Some(temp.path()),
@@ -9821,23 +9894,37 @@ model = "deepseek-chat"
         assert_eq!(chips[1].short.as_deref(), Some("#22"));
         assert_eq!(chips[2].short, None, "another repository keeps the prefix");
         assert_eq!(chips[3].short, None, "another host keeps the prefix");
-        assert_eq!(chips[4].short, None, "a plain link is never shortened");
+        assert_eq!(
+            chips[4].short.as_deref(),
+            Some("x"),
+            "a plain link prints the last path segment"
+        );
+        assert_eq!(
+            chips[5].short.as_deref(),
+            Some("pr-1306-pre-ga-state-format"),
+            "…also on a host:port preview page"
+        );
         assert_eq!(chips[0].label, "acme/widget#27", "the full identity stays");
-        assert!(
-            ref_chips(None, refs.clone(), &crate::config::RefAbbr::default())
-                .await
-                .iter()
-                .all(|chip| chip.short.is_none()),
-            "an unknown workspace shortens nothing"
+        assert_eq!(
+            chips[5].label, "127.0.0.1:8765/view/pr-1306-pre-ga-state-format",
+            "the chip narrows, the label does not"
         );
+        // A link's tail is not a repository claim, so it needs no `own`; a
+        // NUMBER does, and with no evidence none is shortened.
+        let no_evidence = ref_chips(None, refs.clone(), &crate::config::RefAbbr::default()).await;
+        assert!(
+            no_evidence[..4].iter().all(|chip| chip.short.is_none()),
+            "an unknown workspace shortens no number"
+        );
+        assert_eq!(no_evidence[4].short.as_deref(), Some("x"));
         let bare = tempfile::tempdir().unwrap();
+        let bare_chips =
+            ref_chips(Some(bare.path()), refs, &crate::config::RefAbbr::default()).await;
         assert!(
-            ref_chips(Some(bare.path()), refs, &crate::config::RefAbbr::default())
-                .await
-                .iter()
-                .all(|chip| chip.short.is_none()),
-            "a workspace without a GitHub origin shortens nothing"
+            bare_chips[..4].iter().all(|chip| chip.short.is_none()),
+            "a workspace without a GitHub origin shortens no number"
         );
+        assert_eq!(bare_chips[4].short.as_deref(), Some("x"));
     }
 
     /// `[ref_abbr]` replaces exactly the `owner/repo` prefix a chip prints: a

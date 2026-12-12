@@ -620,6 +620,12 @@ URL, so renaming or dropping an abbreviation never rewrites a row:
   is one live cell per session factory, so every child session (delegated,
   `fork: true`, `/btw`) is bound to the same one — even though the three link
   tools themselves stay main-session only.
+- A plain `link` (`kind: "link"`) prints the LAST segment of its URL path
+  (`…/view/pr-1306-pre-ga-state-format` → `pr-1306-pre-ga-state-format`),
+  because `host/path` overflows a chip; the whole `host/path` stays in the
+  tooltip (the hover popover's identity row, the `×` tooltip and the
+  `aria-label`). That rule needs no repository evidence — it is about the
+  chip's length, not about which repository the link is in.
 
 The dot is an 8px **pie**, and it has **two independent axes**, both drawn at
 once. Each colour is one category; a wedge's size says "yes / no", never "how
