@@ -26,84 +26,202 @@ use crate::agent::{Agent, AgentEvent, CompactionMode, Tool, ToolOutput, ToolSpec
 use crate::config::SessionBackend;
 use crate::model::ConfiguredModel;
 use crate::runner::{
-    IdlePolicy, SessionBootstrap, SessionHandle, SessionResult, SessionRunner, WeakSessionHandle,
+    IdlePolicy, SessionBootstrap, SessionHandle, SessionResult, SessionRunner, SessionStatus,
+    WeakSessionHandle,
 };
 use crate::session_store::SessionStore;
 use crate::tools::{BackgroundTasks, TaskExit, new_exit_slot};
 use crate::workspace::Workspace;
 
-/// How long a delegated subagent may run before its PARENT session is told
-/// once that it is still going.
+/// Parent-facing stall alarm thresholds, in ONE place.
 ///
-/// 30 minutes, not the 5-minute background-bash stall threshold: one full
-/// `cargo` build (10–20 minutes of a fixer's very first tool call) is normal
-/// work, so a 5-minute deadline would fire on healthy subagents and train the
-/// parent to ignore it. Past 30 minutes no role is doing routine work any
-/// more; the realistic cause is a child parked on a background task of its
-/// own — an adopted `bash` that never exits keeps `FinishWhenIdle` waiting
-/// forever, so the child neither finishes nor reports anything.
-const DELEGATE_STALL_THRESHOLD: Duration = Duration::from_secs(30 * 60);
+/// A bare deadline on the child's lifetime (the previous 30-minute rule) fires
+/// on healthy work — one `cargo` build is 10–20 minutes of a fixer's very
+/// first tool call — and says nothing about the case it was meant to catch.
+/// The alarm now needs positive evidence of WAITING:
+///
+/// - [`Self::idle_wait`] — the child has been CONTINUOUSLY idle (parked in
+///   `FinishWhenIdle`, waiting for its own background work) this long. Busy,
+///   a running tool, a retry, or a compaction is work, not waiting; a brief
+///   departure from Idle resets the streak, because the evidence is
+///   continuous waiting rather than one sampled instant.
+/// - [`Self::task_run`] — one of its own non-detached bash tasks has been
+///   running this long,
+/// - [`Self::task_silence`] — and has produced no output for this long.
+///   Silence is measured from the task's start, so a command that has never
+///   printed anything counts from the beginning.
+#[derive(Clone, Copy)]
+struct StallThresholds {
+    idle_wait: Duration,
+    task_run: Duration,
+    task_silence: Duration,
+    /// How often the watcher re-reads task state while the child stays idle:
+    /// a task that crosses its own thresholds later must be noticed without
+    /// a status change that may never come.
+    recheck: Duration,
+}
 
-/// Tell the parent session ONCE if a delegated child is still running
-/// `threshold` after its spawn.
+const DELEGATE_STALL: StallThresholds = StallThresholds {
+    idle_wait: Duration::from_secs(10 * 60),
+    task_run: Duration::from_secs(15 * 60),
+    task_silence: Duration::from_secs(10 * 60),
+    recheck: Duration::from_secs(60),
+};
+
+/// Tell the parent session, at most once per silent stretch, that a delegated
+/// child is parked on a long-running, silent background command of its own.
+///
+/// A child under `FinishWhenIdle` that has finished its turn keeps waiting for
+/// its blocking background tasks; a command that never prints and never exits
+/// keeps that wait going forever, so the child never finishes and never
+/// reports. That is what this watches for — and ONLY that: the alarm is armed
+/// by the same rule as the five-minute bash warning (a session-owned,
+/// non-detached task whose monitored state is still eligible), so a detached
+/// task, another session's task, or a main-session task never triggers it.
 ///
 /// `finished` is the receiving half of a channel whose sender is owned by the
 /// child's wrapper future, so it resolves exactly when the child stops
 /// running: normal completion, a cancel (the wrapper future is dropped), or
-/// parent teardown. A child that ends in time therefore never produces a
-/// notice — there is no registry poll and no late race to close.
+/// parent teardown. That is also the disarm: no registry poll survives a
+/// finished child, and nothing here holds a strong handle on the child, so the
+/// watcher can never delay its exit.
 ///
-/// One notice, never a cadence: unlike the background-bash stall warning
-/// (which repeats every five minutes of silence so a long, quiet build stays
-/// visible), a subagent reminder has to reach the parent exactly once. The
-/// parent only needs to be told to go look at the transcript or cancel the
-/// task; repeating it every five minutes would just be noise in a turn that
-/// is already long.
-fn spawn_delegate_stall_notice(
+/// Once per silent stretch, not once per child and not a cadence: the identity
+/// that de-duplicates a report is `(task id, last output instant)`, so one
+/// silence yields exactly one Notice, new output re-arms the rule, and each of
+/// several tasks is judged (and reported) on its own.
+#[allow(clippy::too_many_arguments)]
+fn spawn_delegate_stall_watch(
     sender: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
     label: String,
     session_id: String,
     role: Option<String>,
+    child: WeakSessionHandle,
+    background: BackgroundTasks,
     mut finished: tokio::sync::oneshot::Receiver<()>,
-    threshold: Duration,
+    thresholds: StallThresholds,
 ) {
-    // Captured before the task starts: a clock jump between this call (the
-    // spawn instant) and the task's first poll must not push the deadline out.
-    let deadline = tokio::time::Instant::now() + threshold;
     tokio::spawn(async move {
-        tokio::select! {
-            // A child that already finished wins every tie.
-            biased;
-            _ = &mut finished => {}
-            _ = tokio::time::sleep_until(deadline) => {
-                let minutes = threshold.as_secs() / 60;
-                let _ = sender.send(AgentEvent::Notice(format!(
-                    "subagent {label} (session {session_id}, role {}) has been running for \
-                     {minutes} minutes without finishing; it may be stuck on a background task \
-                     of its own. Check its transcript or cancel it from the task panel.",
-                    role.as_deref().unwrap_or("none"),
-                )));
+        let role = role.as_deref().unwrap_or("none");
+        // Non-owning subscription: this watcher can neither keep the child
+        // alive nor hold up its exit. No runner state = nothing to watch.
+        let Some(mut status) = child.status() else {
+            return;
+        };
+        let started = tokio::time::Instant::now();
+        // Recheck grid, anchored at the spawn instant rather than at the last
+        // poll: a recheck that always re-armed from "now" would drift one
+        // interval per wake and could skip the instant a task becomes
+        // reportable.
+        let mut next_check = started + thresholds.recheck;
+        // The continuous-idle streak, and the silent stretch each task has
+        // already been reported for.
+        let mut idle_since: Option<tokio::time::Instant> = None;
+        let mut reported: std::collections::HashMap<u64, tokio::time::Instant> =
+            std::collections::HashMap::new();
+        loop {
+            let now = tokio::time::Instant::now();
+            // Read the streak from the STATUS VALUE, never from the fact that
+            // a notification arrived: an idle `FinishWhenIdle` session
+            // republishes Idle on every idle tick, and that must not look like
+            // fresh activity (nor like a new wait).
+            if *status.borrow_and_update() == SessionStatus::Idle {
+                idle_since.get_or_insert(now);
+            } else {
+                idle_since = None;
+            }
+            let waiting_for = idle_since
+                .map(|since| now.saturating_duration_since(since))
+                .filter(|idle| *idle >= thresholds.idle_wait);
+            if let Some(idle) = waiting_for {
+                for task in background.quiet_owned_bash(
+                    &session_id,
+                    thresholds.task_run,
+                    thresholds.task_silence,
+                ) {
+                    if reported.get(&task.id) == Some(&task.quiet_since) {
+                        // This exact silent stretch has already been reported:
+                        // keep the record (a later departure from Idle must not
+                        // re-report it) and look at the next task.
+                        continue;
+                    }
+                    reported.insert(task.id, task.quiet_since);
+                    let timeout = task
+                        .timeout
+                        .map(|timeout| format!(", command timeout {timeout:?}"))
+                        .unwrap_or_default();
+                    let tail = if task.tail.is_empty() {
+                        "no output".to_owned()
+                    } else {
+                        task.tail.clone()
+                    };
+                    let text = format!(
+                        "subagent {label} (session {session_id}, role {role}) has been waiting \
+                         for its own background work for {} minutes (running for {:?}); its task \
+                         {} (`{}`) has run for {:?} with no output for {:?}{timeout}. This is not \
+                         proof that it is stuck — check its transcript or cancel it from the \
+                         task panel. Latest output tail: {tail}",
+                        idle.as_secs() / 60,
+                        now.saturating_duration_since(started),
+                        task.id,
+                        task.command,
+                        task.run,
+                        task.silence,
+                    );
+                    if sender.send(AgentEvent::Notice(text)).is_err() {
+                        // Nobody is listening for parent events any more.
+                        return;
+                    }
+                }
+            }
+            let next = match idle_since {
+                // Before the idle deadline the only useful wake is the
+                // deadline itself; afterwards the fixed grid keeps a task that
+                // crosses its own thresholds later from being missed.
+                Some(since) if waiting_for.is_none() => since + thresholds.idle_wait,
+                _ => next_check,
+            };
+            tokio::select! {
+                // A child that stopped running wins every tie: the alarm is
+                // about a LIVE child, so exit/cancel disarms it immediately.
+                biased;
+                _ = &mut finished => return,
+                changed = status.changed() => {
+                    if changed.is_err() {
+                        // The runner state is gone: nothing left to watch.
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep_until(next) => {
+                    // Catch the grid up: every expired slot is consumed, so a
+                    // clock jump cannot leave `next_check` behind in the past
+                    // (which would spin the loop instead of sleeping).
+                    let now = tokio::time::Instant::now();
+                    while next_check <= now {
+                        next_check += thresholds.recheck;
+                    }
+                }
             }
         }
     });
 }
 
-/// The child runner stopped running: disarm its one-shot stall reminder.
+/// The child runner stopped running: end its stall watch.
 ///
 /// Called the moment `runner_result` returns, i.e. BEFORE the wrapper's
 /// cleanup. A wrapper's cleanup is not part of "still running": it joins the
 /// child's own background tasks and writes the terminal task projection, and
 /// that can take arbitrarily long. Disarming only when the wrapper ends would
-/// let a child that finished inside the threshold still produce the reminder
-/// while its cleanup crossed the deadline.
+/// let a child that finished in time still be reported as waiting while its
+/// cleanup ran.
 fn disarm_delegate_stall(stall_done: tokio::sync::oneshot::Sender<()>) {
     drop(stall_done);
 }
 
 /// Test-only gate at the wrapper's cleanup boundary (after the disarm, before
 /// `finish_child_cleanup`): the named child's wrapper parks until the test
-/// releases it, so a test can move the clock past the deadline while a
-/// finished child's cleanup is still running. Production has no gate.
+/// releases it, so a test can move the clock past every stall threshold while
+/// a finished child's cleanup is still running. Production has no gate.
 #[cfg(test)]
 async fn await_cleanup_gate(session_id: &str) {
     // Cloned out first: the gate's mutex must never be held across the await
@@ -125,7 +243,7 @@ async fn await_cleanup_gate(_session_id: &str) {}
 
 /// Test-only gate between the disarm above and the wrapper's cleanup: the
 /// named child's wrapper parks after disarming until the test releases it, so
-/// a test can move the clock past the deadline while cleanup is still running.
+/// a test can move the clock past every threshold while cleanup is still running.
 /// Production never compiles this (there is no gate to acquire).
 #[cfg(test)]
 static CLEANUP_GATE: std::sync::Mutex<Option<(String, CleanupGate)>> = std::sync::Mutex::new(None);
@@ -464,6 +582,12 @@ pub struct Delegate {
     /// delegate can never overwrite the parent's registered sender.
     sender: Option<tokio::sync::mpsc::UnboundedSender<AgentEvent>>,
     fork_child: bool,
+    /// Test hook: the stall-watcher thresholds (default [`DELEGATE_STALL`]),
+    /// so an end-to-end spawn can reach the alarm without waiting real
+    /// minutes. Rule-level tests use the production values with a paused
+    /// clock instead.
+    #[cfg(test)]
+    stall: StallThresholds,
 }
 
 /// Where a subagent writes its own session file.
@@ -654,6 +778,8 @@ impl Delegate {
             // what keeps `Agent::new` from installing one over the parent's.
             sender: self.sender.clone(),
             fork_child: true,
+            #[cfg(test)]
+            stall: self.stall,
         }
     }
 
@@ -763,7 +889,31 @@ impl Delegate {
             fork_model_source: None,
             sender: None,
             fork_child: false,
+            #[cfg(test)]
+            stall: DELEGATE_STALL,
         }
+    }
+
+    /// The stall thresholds this spawn arms: production constants, or the
+    /// test override (see [`Self::with_stall_thresholds`]).
+    fn stall_thresholds(&self) -> StallThresholds {
+        #[cfg(test)]
+        {
+            self.stall
+        }
+        #[cfg(not(test))]
+        {
+            DELEGATE_STALL
+        }
+    }
+
+    /// Test hook: shorten every stall-watcher threshold, so an end-to-end
+    /// spawn (real child runner, real shared registry, real status watch) can
+    /// reach the parent alarm in milliseconds instead of real minutes.
+    #[cfg(test)]
+    fn with_stall_thresholds(mut self, stall: StallThresholds) -> Self {
+        self.stall = stall;
+        self
     }
 
     /// Set the context window for the default subagent model.
@@ -1315,14 +1465,17 @@ impl Delegate {
         let goal_registration = self.parent_endpoint.clone();
         let exit_slot = new_exit_slot();
         let work_exit = exit_slot.clone();
-        // Same one-shot stall reminder as a plain delegate (see
-        // `DELEGATE_STALL_THRESHOLD`): a fork is a one-shot delegated task, so
-        // a parent that never hears from it must be told once. A fork runs
-        // with no role, hence `None` for the role in the notice.
+        // Same stall watcher as a plain delegate (see `spawn_delegate_stall_watch`):
+        // a fork is a one-shot delegated task, so a parent whose fork is parked
+        // on a silent background command must be told. A fork runs with no
+        // role, hence `None` for the role in the notice. The child handle is
+        // only DOWNGRADED: the watcher never keeps a fork alive.
         let (stall_done, stall_finished) = tokio::sync::oneshot::channel::<()>();
         let stall_sender = self.sender.clone();
         let stall_label = title.clone();
         let stall_session_id = session_id.clone();
+        let stall_child = handle.downgrade();
+        let stall_thresholds = self.stall_thresholds();
         // The fork has no implicit workspace argument any more: the child runs
         // wherever its caller asked (the parent root by default). Show that
         // resolved child workspace in the same string form the delegate path
@@ -1394,16 +1547,18 @@ impl Delegate {
                 },
             )
             .map_err(|e| e.to_string())?;
-        // Same reminder as a plain delegate, armed only once the fork is
+        // Same watcher as a plain delegate, armed only once the fork is
         // actually running (a spawn error above returns before this).
         if let Some(stall_sender) = stall_sender {
-            spawn_delegate_stall_notice(
+            spawn_delegate_stall_watch(
                 stall_sender,
                 stall_label,
                 session_id.clone(),
                 None,
+                stall_child,
+                self.background.clone(),
                 stall_finished,
-                DELEGATE_STALL_THRESHOLD,
+                stall_thresholds,
             );
         }
         Ok(session_id)
@@ -2288,14 +2443,18 @@ impl Tool for Delegate {
         let exit_slot = new_exit_slot();
         let work_exit = exit_slot.clone();
         // The stall guard's other half (`stall_done`) is owned by the child's
-        // wrapper future below, so the one-shot reminder stays armed only
-        // while this child's runner is running. Owned clones for the timer
-        // task; the spawn itself consumes `label`/`role`.
+        // wrapper future below, so the watcher stays armed only while this
+        // child's runner is running. Owned clones for the watcher; the spawn
+        // itself consumes `label`/`role`.
         let (stall_done, stall_finished) = tokio::sync::oneshot::channel::<()>();
         let stall_sender = self.sender.clone();
         let stall_label = label.clone();
         let stall_role = role.clone();
         let stall_session_id = session_id.clone();
+        // Downgraded, never cloned strong: the watcher must not keep the child
+        // alive or hold its command channel open.
+        let stall_child = handle.downgrade();
+        let stall_thresholds = self.stall_thresholds();
         let started = self.background.spawn_with_id_target(
             self.sender.clone(),
             label,
@@ -2329,10 +2488,10 @@ impl Tool for Delegate {
                 async move {
                     let _id = cleanup.id.lock().unwrap().expect("delegate id");
                     let result = Self::runner_result(&handle, runner_task).await;
-                    // The child stopped running: disarm its stall reminder now,
-                    // before the cleanup awaits below can cross the deadline.
-                    // The guard is still owned by this future, so a cancel that
-                    // drops it disarms the reminder too.
+                    // The child stopped running: end its stall watch now,
+                    // before the cleanup awaits below can cross a threshold.
+                    // The guard is still owned by this future, so a cancel
+                    // that drops it disarms the watch too.
                     disarm_delegate_stall(stall_done);
                     let (completed, output) = result_output(result);
                     {
@@ -2357,16 +2516,18 @@ impl Tool for Delegate {
                 }
             },
         )?;
-        // Only a live spawn arms the timer; the btw fork (an interactive
+        // Only a live spawn arms the watcher; the btw fork (an interactive
         // conversation the user drives, not a one-shot task) never does.
         if let Some(stall_sender) = stall_sender {
-            spawn_delegate_stall_notice(
+            spawn_delegate_stall_watch(
                 stall_sender,
                 stall_label,
                 session_id.clone(),
                 stall_role,
+                stall_child,
+                self.background.clone(),
                 stall_finished,
-                DELEGATE_STALL_THRESHOLD,
+                stall_thresholds,
             );
         }
         Ok(ToolOutput::text(format!(

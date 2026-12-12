@@ -312,28 +312,43 @@ task number and subagent session ID, and its completion includes that same
 session ID when delivered as a background task completion (waking an idle
 agent). Legacy calls passing a `background` parameter are rejected.
 
-A delegated child that is **still running 30 minutes after it was spawned**
-puts one `Notice` on the parent's event channel: `subagent <label> (session
-<sub-id>, role <role>) has been running for 30 minutes without finishing; it
-may be stuck on a background task of its own. Check its transcript or cancel it
-from the task panel.` A busy parent turn receives it at its next model-call
-boundary; an idle session starts a new turn from it. The threshold is 30
-minutes rather than the 5-minute background-bash stall threshold because one
-full `cargo` build (10–20 minutes) is a normal first tool call for a fixer;
-past 30 minutes no role is doing routine work any more, and the realistic cause
-is a child parked on its own adopted background task — a command that never
-exits keeps the child from finishing and from reporting anything at all. The
-reminder fires exactly once (one notice is enough to send the parent looking,
-so unlike the bash stall warning it never repeats), and it is dropped without
-sending anything as soon as the child **stops running** — normal completion, a
-cancel, or the parent going away. "Still running" means the child's own runner
-is alive: the reminder is disarmed the moment that runner exits, before the
-wrapper's cleanup (joining the child's background tasks, writing the terminal
-task projection) begins, so a child that answered in time can never be reported
-as stuck just because its cleanup is slow. `fork: true` children are one-shot
-delegated tasks too and get the same reminder (with `role none`, since a fork
-runs without a role). A `/btw` fork is an interactive conversation rather than a
-one-shot task and never gets this reminder.
+A delegated child that has been **continuously idle for 10 minutes waiting for
+its own background work**, while one of **its own non-detached `bash` tasks has
+been running for 15 minutes with no output for 10 minutes**, puts one `Notice`
+on the parent's event channel: `subagent <label> (session <sub-id>, role
+<role>) has been waiting for its own background work for N minutes (running for
+…); its task <id> (`<preview>`) has run for … with no output for …[, command
+timeout …]. This is not proof that it is stuck — check its transcript or cancel
+it from the task panel. Latest output tail: <≤1 KiB tail>`. A busy parent turn
+receives it at its next model-call boundary; an idle session starts a new turn
+from it.
+
+The rule is evidence of *waiting*, not of duration — a child that is merely
+running long is never reported. A child under `FinishWhenIdle` that finished
+its turn waits for its blocking background tasks, so a command that never
+prints and never exits keeps it waiting forever; that is the case this alarm
+exists for. Continuous waiting is what counts: a `Busy` child (a model call, a
+running tool, a retry, a compaction) is working, and a brief departure from
+`Idle` restarts the 10-minute streak. The silent-task half uses the same rule as
+the five-minute bash warning (a session-owned, non-detached task whose monitor
+is still eligible), so a main-session task, another session's task, and a
+detached service never trigger it, and each of several tasks is judged — and
+reported — on its own. Silence is measured from the task's start, so a command
+that has never printed anything counts from the beginning.
+
+The Notice fires **once per silent stretch**: the identity that de-duplicates
+it is `(task id, last output instant)`, so one silence is reported once however
+long it lasts, new output re-arms the rule, and a child that keeps waiting is
+not nagged. It is dropped without sending anything as soon as the child
+**stops running** — normal completion, a cancel, or the parent going away —
+which also means the watcher holds no strong handle on the child and can never
+delay its exit. "Stops running" means the child's own runner exits: the watch
+is disarmed before the wrapper's cleanup (joining the child's background tasks,
+writing the terminal task projection) begins, so a child that answered in time
+can never be reported as waiting just because its cleanup is slow. `fork: true`
+children are one-shot delegated tasks too and get the same alarm (with `role
+none`, since a fork runs without a role). A `/btw` fork is an interactive
+conversation rather than a one-shot task and never gets it.
 
 Resuming continues a previous subagent session in place: `resume: "<session
 id>"` loads its transcript as the starting context and appends new turns to the
@@ -998,10 +1013,13 @@ starts.
 - `AGENTS.md` loading is workspace-root only: no parent or nested discovery.
 - Subagents are runtime tasks, not processes: no agent-to-agent messaging
   beyond live parent/child `send_message`, no delegation past one level.
-- A long-running delegate gets one parent Notice after 30 minutes and nothing
-  more: it never cancels, pauses, or restarts the child, never repeats or
-  escalates, has no per-role threshold, and never fires for a `/btw` fork (an
-  interactive conversation is not a one-shot task).
+- A delegate parked on a silent background command gets one parent Notice per
+  silent stretch, and nothing more: it never cancels, pauses, or restarts the
+  child, never escalates, has no per-role threshold, keeps no scheduler or
+  config knob (the thresholds are constants), and never fires for a `/btw`
+  fork (an interactive conversation is not a one-shot task). Running long is
+  not a reason to fire: continuous waiting plus a silent task of the child's
+  own is.
 - Cancellation is a release, not a termination.
 - No idle-runner GC, no shell-command classifier, and no forced turn ending for
   background waits.
