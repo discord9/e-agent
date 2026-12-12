@@ -609,9 +609,7 @@ where
         state.ask_reserved = None;
         state.input_claimed = false;
         state.waiting_input = Some(request.clone());
-        state
-            .status
-            .send_replace(SessionStatus::WaitingInput(request.clone()));
+        state.publish_status(SessionStatus::WaitingInput(request.clone()));
     }
     let outcome = loop {
         tokio::select! {
@@ -661,7 +659,7 @@ where
         let mut state = shared.lock().unwrap();
         state.waiting_input = None;
         state.input_claimed = false;
-        state.status.send_replace(SessionStatus::Busy);
+        state.publish_status(SessionStatus::Busy);
     }
     outcome
 }
@@ -817,6 +815,13 @@ struct Shared {
     web_head: Option<WebHead>,
     events: broadcast::Sender<AgentEvent>,
     status: watch::Sender<SessionStatus>,
+    /// Start of the current CONTINUOUS Idle stretch, maintained by
+    /// [`Self::publish_status`]: every transition into Idle starts a new
+    /// stretch, a repeated Idle publish keeps the existing one, and any other
+    /// status clears it. Readers use this instead of sampling the watch
+    /// value, so a Busy→Idle pair that the watch coalesces still re-arms the
+    /// full wait.
+    idle_since: Option<tokio::time::Instant>,
     /// Process-local pending root human-input request. It is claimed under
     /// the same mutex as command admission, so answer/cancel cannot race
     /// into two winners.
@@ -863,6 +868,31 @@ struct Shared {
     goal_children: std::collections::HashSet<u64>,
 }
 impl Shared {
+    /// Publish a status transition and maintain [`Self::idle_since`].
+    ///
+    /// This is the single writer shape for a status change. `send_replace`
+    /// always publishes (even an unchanged Idle), so the streak rule lives
+    /// here rather than in each caller: a transition INTO Idle starts a new
+    /// continuous stretch, a repeated Idle publish keeps it, and any other
+    /// status clears it. The streak is updated BEFORE the watch value, under
+    /// the same mutex, so a reader that observes Idle can never observe a
+    /// stale or cleared streak.
+    fn publish_status(&mut self, status: SessionStatus) -> SessionStatus {
+        let previous = self.status.borrow().clone();
+        match (&status, &previous) {
+            (SessionStatus::Idle, SessionStatus::Idle) => {
+                self.idle_since
+                    .get_or_insert_with(tokio::time::Instant::now);
+            }
+            (SessionStatus::Idle, _) => {
+                self.idle_since = Some(tokio::time::Instant::now());
+            }
+            _ => self.idle_since = None,
+        }
+        self.status.send_replace(status);
+        previous
+    }
+
     fn set_history_boundary(&mut self, history_boundary: usize) {
         self.history_boundary = history_boundary;
     }
@@ -978,6 +1008,50 @@ pub struct WeakSessionHandle {
 }
 
 impl WeakSessionHandle {
+    /// A live subscription to this session's status watch, or `None` once the
+    /// runner state is gone. Unlike a [`SessionHandle`], the receiver holds no
+    /// strong reference: a watcher parked on `changed()` can never keep the
+    /// session alive, and the channel itself closes with the runner.
+    pub fn status(&self) -> Option<watch::Receiver<SessionStatus>> {
+        Some(self.shared.upgrade()?.lock().unwrap().status.subscribe())
+    }
+
+    /// The current status plus the start of its CONTINUOUS Idle stretch, read
+    /// under the runner mutex (one consistent value). `None` means the runner
+    /// state is gone; the inner `None` means the status is not Idle.
+    pub(crate) fn status_and_idle_since(
+        &self,
+    ) -> Option<(SessionStatus, Option<tokio::time::Instant>)> {
+        let shared = self.shared.upgrade()?;
+        let shared = shared.lock().unwrap();
+        Some((shared.status.borrow().clone(), shared.idle_since))
+    }
+
+    /// Run `decide` only while this session is still in the SAME continuous
+    /// Idle stretch that began at `idle_since`, with the runner mutex held.
+    ///
+    /// That makes the status check and the caller's send decision one step:
+    /// no Busy/Finished transition can interleave after the check. `decide`
+    /// must be synchronous (no await) and must not outlive it; the upgraded
+    /// session state is released before this method returns, so a watcher
+    /// cannot keep a child alive. When `decide` touches the shared background
+    /// registry the lock order is session mutex → registry (never the
+    /// reverse).
+    pub(crate) fn while_continuously_idle<R>(
+        &self,
+        idle_since: tokio::time::Instant,
+        decide: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let shared = self.shared.upgrade()?;
+        let shared = shared.lock().unwrap();
+        if !matches!(*shared.status.borrow(), SessionStatus::Idle)
+            || shared.idle_since != Some(idle_since)
+        {
+            return None;
+        }
+        Some(decide())
+    }
+
     /// The process-local asynchronous questions this session still awaits
     /// (`call_id` order). Losing the runner state yields an empty list.
     pub fn pending_questions(&self) -> Vec<UserInputRequest> {
@@ -1547,7 +1621,7 @@ impl TestSessionEmitter {
             _ => None,
         };
         shared.input_claimed = false;
-        shared.status.send_replace(status);
+        shared.publish_status(status);
     }
     /// Test-only: let this ad-hoc handle answer questions exactly like a root
     /// session (the real gate is installed by `with_user_input_allowed`).
@@ -1587,6 +1661,7 @@ pub(crate) fn session_test_channel() -> (
         web_head: None,
         events,
         status,
+        idle_since: Some(tokio::time::Instant::now()),
         compaction_streaming: false,
         latest_usage: None,
         usage_pre_compaction: false,
@@ -1811,7 +1886,16 @@ pub struct SessionRunner {
 
 impl Drop for SessionRunner {
     fn drop(&mut self) {
-        self.shared.lock().unwrap().commands_open = false;
+        {
+            let mut shared = self.shared.lock().unwrap();
+            shared.commands_open = false;
+            // Leaving the runner ends its wait. Clear the continuous-idle
+            // streak under the SAME lock `while_continuously_idle` checks: an
+            // abort keeps a SessionHandle (and therefore Shared) alive, and a
+            // stall watcher that already collected a candidate must not publish
+            // it after the runner is gone just because status still reads Idle.
+            shared.idle_since = None;
+        }
         // The PR watcher is a registry task, and the registry outlives one
         // session (it is shared by the whole process). Its lifecycle is tied
         // here: whatever ends the runner also ends the watcher.
@@ -2081,6 +2165,7 @@ impl SessionRunner {
             web_head: None,
             events,
             status,
+            idle_since: Some(tokio::time::Instant::now()),
             compaction_streaming: false,
             latest_usage,
             usage_pre_compaction: false,
@@ -2870,9 +2955,7 @@ impl SessionRunner {
         let mut shared = self.shared.lock().unwrap();
         shared.input_claimed = false;
         shared.waiting_input = Some(request.clone());
-        shared
-            .status
-            .send_replace(SessionStatus::WaitingInput(request));
+        shared.publish_status(SessionStatus::WaitingInput(request));
     }
 
     fn clear_waiting_input(&mut self, status: SessionStatus) {
@@ -3039,9 +3122,8 @@ impl SessionRunner {
         // the summary listener relies on seeing those publishes).
         // The store write is never made under the shared mutex.
         let changed = {
-            let shared = self.shared.lock().unwrap();
-            let previous = shared.status.borrow().clone();
-            shared.status.send_replace(status.clone());
+            let mut shared = self.shared.lock().unwrap();
+            let previous = shared.publish_status(status.clone());
             previous != status
         };
         if !(changed && matches!(status, SessionStatus::Idle)) {
@@ -3058,7 +3140,7 @@ impl SessionRunner {
     }
     fn publish_finished(shared: &mut Shared, result: SessionResult) {
         shared.commands_open = false;
-        shared.status.send_replace(SessionStatus::Finished(result));
+        let _ = shared.publish_status(SessionStatus::Finished(result));
     }
 
     fn finalize_when_idle(&mut self, result: SessionResult) -> bool {

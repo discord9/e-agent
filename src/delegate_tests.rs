@@ -6522,9 +6522,10 @@ async fn spawn_fork_rechecks_delivery_before_creating_anything() {
     );
 }
 
-// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-// Delegate stall reminder (one parent-facing Notice)
-// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+// Delegate stall alarm (ONE parent-facing Notice, armed only by a silent task
+// of the child's own — never by the child merely running long)
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 /// Collect the Notices the parent received while `step` of the (paused) clock
 /// went by. Other deliveries a spawn can produce meanwhile — a child's
@@ -6548,136 +6549,1162 @@ async fn notices_after(
     notices
 }
 
-/// The reminder is a single deadline, not a cadence: nothing before 30
-/// minutes, exactly one Notice whose text names what the parent has to act
-/// on, and nothing after it.
-#[tokio::test(start_paused = true)]
-async fn delegate_stall_notice_waits_for_the_deadline_and_fires_once() {
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
-    // The sender stays alive for the whole test: the child never ends.
-    let (_running, finished) = tokio::sync::oneshot::channel::<()>();
-    spawn_delegate_stall_notice(
+/// Let every woken task run before the test continues: yields plus a 1 ms
+/// advance, so a status publish is OBSERVED rather than coalesced away by the
+/// next one. Only for paused-clock tests.
+async fn settle() {
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+}
+
+/// The production rule, reachable in milliseconds. Only the end-to-end spawn
+/// tests need this — they drive a REAL child runner and are not on a paused
+/// clock. Every rule-level test below runs [`DELEGATE_STALL`] itself against a
+/// paused clock, so it tests the values production ships.
+fn short_stall() -> StallThresholds {
+    StallThresholds {
+        idle_wait: Duration::from_millis(300),
+        task_run: Duration::from_millis(300),
+        task_silence: Duration::from_millis(300),
+        recheck: Duration::from_millis(50),
+    }
+}
+
+/// The session id the direct watcher tests watch for.
+const WATCHED_CHILD: &str = "sub-stall";
+
+/// Arm the parent-side watcher against a directly driven child endpoint.
+/// Returns the parent's Notice channel and the disarm half (drop it to end the
+/// watcher exactly like a finished child's wrapper future does).
+fn watch_child(
+    background: &BackgroundTasks,
+    child: &SessionHandle,
+    thresholds: StallThresholds,
+) -> (
+    tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    watch_child_as(WATCHED_CHILD, background, child, thresholds)
+}
+
+/// [`watch_child`] with an explicit child session id: gated tests use their
+/// own id so the process-global decision gate never parks an unrelated
+/// watcher.
+fn watch_child_as(
+    session_id: &str,
+    background: &BackgroundTasks,
+    child: &SessionHandle,
+    thresholds: StallThresholds,
+) -> (
+    tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (sender, notices) = tokio::sync::mpsc::unbounded_channel();
+    let (disarm, finished) = tokio::sync::oneshot::channel::<()>();
+    spawn_delegate_stall_watch(
         sender,
         "slow-fixer".into(),
-        "sub-stall".into(),
+        session_id.into(),
         Some("fixer".into()),
+        child.downgrade(),
+        background.clone(),
         finished,
-        DELEGATE_STALL_THRESHOLD,
+        thresholds,
     );
+    (notices, disarm)
+}
+
+/// Serializes the decision-gate tests: [`STALL_DECISION_GATE`] is one
+/// process-global rendezvous.
+static STALL_GATE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Arm [`STALL_DECISION_GATE`] for `session_id`; returns `(reached, release)`.
+fn arm_stall_decision_gate(session_id: &str) -> (Arc<Notify>, Arc<Notify>) {
+    let reached = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *STALL_DECISION_GATE.lock().unwrap() = Some((
+        session_id.to_owned(),
+        StallDecisionGate {
+            reached: reached.clone(),
+            release: release.clone(),
+        },
+    ));
+    (reached, release)
+}
+
+/// Clears the gate even when an assertion (or timeout) panics, so a failed
+/// gated test cannot park later watchers.
+struct StallDecisionGateReset;
+
+impl Drop for StallDecisionGateReset {
+    fn drop(&mut self) {
+        *STALL_DECISION_GATE.lock().unwrap() = None;
+    }
+}
+
+/// Yield until `task` leaves the shared registry (a real command exited).
+async fn await_task_exit(background: &BackgroundTasks, task: u64) {
+    for _ in 0..500 {
+        if !background.running().iter().any(|info| info.id == task) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the bash task {task} never exited");
+}
+
+/// Start one real, silent bash task owned by `owner` (`None` = main session)
+/// and return its task id. The caller keeps `sink`'s receiver alive: a closed
+/// completion channel clears the task's monitor eligibility.
+fn quiet_task(
+    background: &BackgroundTasks,
+    workspace: &Workspace,
+    owner: Option<&str>,
+    command: &str,
+    title: &str,
+    sink: tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+) -> u64 {
+    background
+        .start_with_sender(
+            workspace.clone(),
+            command.into(),
+            false,
+            Some(sink),
+            None,
+            owner.map(str::to_owned),
+            Some(title.into()),
+        )
+        .expect("a session-owned bash task starts");
+    *background
+        .all_running_ids()
+        .last()
+        .expect("the task is registered")
+}
+
+/// Wait until the child's own silent bash task is registered; returns its id.
+async fn await_own_bash_task(background: &BackgroundTasks, session_id: &str) -> u64 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(task) = background
+            .running()
+            .into_iter()
+            .find(|task| task.kind == "bash" && task.owner_session.as_deref() == Some(session_id))
+        {
+            return task.id;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the child's bash task never appeared in the shared registry"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The next stall Notice on the parent's channel within `window`, skipping
+/// other deliveries (a child's background completion).
+async fn next_stall_notice(
+    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    window: Duration,
+) -> Option<String> {
+    let deadline = std::time::Instant::now() + window;
+    loop {
+        let left = deadline.checked_duration_since(std::time::Instant::now())?;
+        match tokio::time::timeout(left, receiver.recv()).await {
+            Ok(Some(AgentEvent::Notice(text))) => return Some(text),
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(_) => return None,
+        }
+    }
+}
+
+/// The rule, both halves: the child must have been CONTINUOUSLY idle waiting
+/// for its own background work, AND one of its own non-detached bash tasks must
+/// have been running — and silent — long enough. The Notice names the child,
+/// the task and the command, reports run/silence, quotes the (limited) tail or
+/// says there is none, and never claims the child is definitely stuck.
+#[tokio::test(start_paused = true)]
+async fn delegate_stall_alarm_needs_a_long_quiet_task_of_the_child() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let (child, emitter, _commands) = crate::runner::session_test_channel();
+    let (mut notices, _disarm) = watch_child(&background, &child, DELEGATE_STALL);
+    let (sink, _sink_alive) = tokio::sync::mpsc::unbounded_channel();
+    let task = quiet_task(
+        &background,
+        &workspace,
+        Some(WATCHED_CHILD),
+        "sleep 600",
+        "quiet-build",
+        sink,
+    );
+    emitter.set_status(crate::runner::SessionStatus::Idle);
+    settle().await;
+
+    // Quiet from its very first byte-less second, but not quiet LONG enough.
     assert!(
         notices_after(
-            &mut receiver,
-            DELEGATE_STALL_THRESHOLD - Duration::from_secs(1)
+            &mut notices,
+            DELEGATE_STALL.task_run - Duration::from_secs(10)
         )
         .await
         .is_empty(),
-        "the parent must not be reminded before the threshold"
+        "the alarm needs the task to be silent for its full threshold"
     );
-    let notices = notices_after(&mut receiver, Duration::from_secs(2)).await;
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    assert_eq!(
-        notices[0],
-        "subagent slow-fixer (session sub-stall, role fixer) has been running for 30 minutes \
-         without finishing; it may be stuck on a background task of its own. Check its \
-         transcript or cancel it from the task panel."
+    let texts = notices_after(&mut notices, DELEGATE_STALL.recheck).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    let text = &texts[0];
+    assert!(
+        text.starts_with("subagent slow-fixer (session sub-stall, role fixer)"),
+        "{text}"
     );
     assert!(
-        notices_after(&mut receiver, DELEGATE_STALL_THRESHOLD)
+        text.contains(&format!("its task {task} (`sleep 600`)")),
+        "the Notice quotes the real command, not the custom title: {text}"
+    );
+    let listed = background
+        .running()
+        .into_iter()
+        .find(|info| info.id == task)
+        .expect("the quiet task is still listed");
+    assert_eq!(listed.label, "quiet-build", "the custom title is the label");
+    assert_eq!(listed.full_command.as_deref(), Some("sleep 600"));
+    assert!(text.contains("has run for "), "{text}");
+    assert!(text.contains("with no output for "), "{text}");
+    assert!(
+        text.contains("no output\n") || text.ends_with("no output"),
+        "an empty tail says so instead of quoting nothing: {text}"
+    );
+    assert!(
+        text.contains("not proof that it is stuck"),
+        "silence is a signal, not a verdict: {text}"
+    );
+
+    // Still running, still the same silence: one Notice per silent stretch,
+    // never a cadence.
+    assert!(
+        notices_after(&mut notices, Duration::from_secs(60 * 60))
             .await
             .is_empty(),
-        "one reminder, never a cadence"
+        "the same silent stretch is reported exactly once"
+    );
+
+    // New output opens a NEW stretch: the rule re-arms, and the quoted tail is
+    // the new output, not the old (empty) one.
+    background.push_output_for_test(task, b"linking\n");
+    assert!(
+        notices_after(
+            &mut notices,
+            DELEGATE_STALL.task_silence - Duration::from_secs(5)
+        )
+        .await
+        .is_empty(),
+        "silence restarts at the new output"
+    );
+    let texts = notices_after(&mut notices, DELEGATE_STALL.recheck).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(
+        texts[0].contains("Latest output tail: linking"),
+        "the tail follows the newest output: {}",
+        texts[0]
     );
 }
 
-/// A child that ends inside the threshold never reminds the parent: the
-/// reminder's sender lives in the child's wrapper future, so the wrapper
-/// finishing disarms it by dropping that future. (Normal completion and a
-/// cancel both drop it; `cancelled_subagent_never_reminds_the_parent` covers
-/// the cancel path through the real spawn.)
+/// A running child, no matter how long, is not evidence of waiting: a Busy
+/// child (model call, tool, retry, compaction) is working. Nor is accumulated
+/// idle time that was interrupted — the streak restarts, because the evidence
+/// is CONTINUOUS waiting rather than one sampled instant.
 #[tokio::test(start_paused = true)]
-async fn delegate_finishing_before_the_threshold_never_reminds_the_parent() {
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
-    let (running, finished) = tokio::sync::oneshot::channel::<()>();
-    spawn_delegate_stall_notice(
-        sender,
-        "quick-fixer".into(),
-        "sub-quick".into(),
-        Some("fixer".into()),
-        finished,
-        DELEGATE_STALL_THRESHOLD,
+async fn delegate_stall_alarm_needs_continuous_idle_waiting() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let (child, emitter, _commands) = crate::runner::session_test_channel();
+    let (mut notices, _disarm) = watch_child(&background, &child, DELEGATE_STALL);
+    let (sink, _sink_alive) = tokio::sync::mpsc::unbounded_channel();
+    quiet_task(
+        &background,
+        &workspace,
+        Some(WATCHED_CHILD),
+        "sleep 600",
+        "quiet-build",
+        sink,
     );
-    // The child's wrapper future completed before the deadline.
-    drop(running);
-    tokio::task::yield_now().await;
+
+    // Working the whole time: the quiet task is irrelevant, the child is not
+    // waiting for it (the old "still running after 30 minutes" rule fired here).
+    emitter.set_status(crate::runner::SessionStatus::Busy);
     assert!(
-        notices_after(&mut receiver, DELEGATE_STALL_THRESHOLD * 2)
+        notices_after(&mut notices, Duration::from_secs(30 * 60))
             .await
             .is_empty(),
-        "a child that finished in time must not be reported as stuck"
+        "a child that is working is not stalled, however long it runs"
+    );
+
+    // Idle → Busy → Idle: the wait restarts, so the idle time collected before
+    // the interruption buys nothing.
+    emitter.set_status(crate::runner::SessionStatus::Idle);
+    assert!(
+        notices_after(
+            &mut notices,
+            DELEGATE_STALL.idle_wait - Duration::from_secs(30)
+        )
+        .await
+        .is_empty(),
+        "the task is silent, but the child has not been waiting long enough"
+    );
+    emitter.set_status(crate::runner::SessionStatus::Busy);
+    settle().await;
+    emitter.set_status(crate::runner::SessionStatus::Idle);
+    settle().await;
+    assert!(
+        notices_after(
+            &mut notices,
+            DELEGATE_STALL.idle_wait - Duration::from_secs(30)
+        )
+        .await
+        .is_empty(),
+        "a brief departure from Idle resets the continuous wait"
+    );
+    let texts = notices_after(&mut notices, DELEGATE_STALL.recheck).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+}
+
+/// A Busy→Idle pair published back-to-back (no yield, so the watch coalesces
+/// it to the latest Idle) is a REAL departure from waiting. The watcher must
+/// re-arm the full idle threshold instead of trusting its last sample.
+#[tokio::test(start_paused = true)]
+async fn delegate_stall_alarm_counts_a_busy_that_the_watch_never_showed() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let (child, emitter, _commands) = crate::runner::session_test_channel();
+    let (mut notices, _disarm) = watch_child(&background, &child, DELEGATE_STALL);
+    let (sink, _sink_alive) = tokio::sync::mpsc::unbounded_channel();
+    quiet_task(
+        &background,
+        &workspace,
+        Some(WATCHED_CHILD),
+        "sleep 600",
+        "quiet-build",
+        sink,
+    );
+    emitter.set_status(crate::runner::SessionStatus::Idle);
+    settle().await;
+
+    // Bring the original streak to just short of its deadline. The watcher
+    // has now sampled this Idle stretch.
+    assert!(
+        notices_after(
+            &mut notices,
+            DELEGATE_STALL.idle_wait - Duration::from_secs(30)
+        )
+        .await
+        .is_empty()
+    );
+
+    // Busy and then Idle with NO yield in between: the watch channel only
+    // keeps the latest value, so a watcher reading it on the next wake sees
+    // Idle and would otherwise believe the ORIGINAL streak is still running.
+    emitter.set_status(crate::runner::SessionStatus::Busy);
+    emitter.set_status(crate::runner::SessionStatus::Idle);
+
+    // The old deadline is only 30 seconds away. The new Idle stretch has a
+    // full threshold left, so nothing may fire here.
+    assert!(
+        notices_after(
+            &mut notices,
+            DELEGATE_STALL.idle_wait - Duration::from_secs(30)
+        )
+        .await
+        .is_empty(),
+        "the hidden Busy must restart the continuous-idle wait"
+    );
+    let texts = notices_after(&mut notices, DELEGATE_STALL.recheck).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+}
+
+/// The alarm only reads the child's OWN tasks: a main-session command, another
+/// child's command, and a detached service are all invisible to it, and an idle
+/// child with no background work is simply waiting for its next turn.
+#[tokio::test(start_paused = true)]
+async fn delegate_stall_alarm_ignores_tasks_that_are_not_the_childs() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let (child, emitter, _commands) = crate::runner::session_test_channel();
+    let (mut notices, _disarm) = watch_child(&background, &child, DELEGATE_STALL);
+    emitter.set_status(crate::runner::SessionStatus::Idle);
+    assert!(
+        notices_after(&mut notices, Duration::from_secs(20 * 60))
+            .await
+            .is_empty(),
+        "an idle child with no background task is not stalled"
+    );
+    let (main_sink, _main_alive) = tokio::sync::mpsc::unbounded_channel();
+    quiet_task(
+        &background,
+        &workspace,
+        None,
+        "sleep 600",
+        "main-build",
+        main_sink,
+    );
+    let (other_sink, _other_alive) = tokio::sync::mpsc::unbounded_channel();
+    quiet_task(
+        &background,
+        &workspace,
+        Some("sub-other"),
+        "sleep 600",
+        "other-build",
+        other_sink,
+    );
+    // Detached: no completion channel, so no monitor state at all.
+    background
+        .start_detached(
+            workspace.clone(),
+            "sleep 600".into(),
+            Some("service".into()),
+            false,
+            None,
+            Some(WATCHED_CHILD.into()),
+        )
+        .expect("a detached task starts");
+    assert!(
+        notices_after(&mut notices, Duration::from_secs(60 * 60))
+            .await
+            .is_empty(),
+        "only the child's own non-detached bash tasks can raise the alarm"
     );
 }
 
-/// End to end: a child that answers inside the threshold leaves no reminder
-/// behind. The clock runs in real time until the child's completion (its
-/// answer really arrives, so nothing depends on a fake clock during I/O) and
-/// is frozen only afterwards, so the 30-minute deadline skipped here is the
-/// production one.
+/// The alarm waits for the TASK too: an already-waiting child whose command
+/// started a moment ago is not silent for long enough yet, and a task that
+/// crosses its thresholds later is noticed without any further status change.
+#[tokio::test(start_paused = true)]
+async fn delegate_stall_alarm_waits_for_the_task_itself() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let (child, emitter, _commands) = crate::runner::session_test_channel();
+    let (mut notices, _disarm) = watch_child(&background, &child, DELEGATE_STALL);
+    emitter.set_status(crate::runner::SessionStatus::Idle);
+    assert!(
+        notices_after(&mut notices, Duration::from_secs(12 * 60))
+            .await
+            .is_empty(),
+        "a child waiting with no background work of its own is not stalled"
+    );
+    let (sink, _sink_alive) = tokio::sync::mpsc::unbounded_channel();
+    let task = quiet_task(
+        &background,
+        &workspace,
+        Some(WATCHED_CHILD),
+        "sleep 600",
+        "just-started",
+        sink,
+    );
+    // The child has been waiting for 12 minutes already; what it lacks is a
+    // command that has itself been running and silent for long enough.
+    assert!(
+        notices_after(
+            &mut notices,
+            DELEGATE_STALL.task_run - Duration::from_secs(5)
+        )
+        .await
+        .is_empty(),
+        "a command that just started has not been silent long enough"
+    );
+    let texts = notices_after(&mut notices, DELEGATE_STALL.recheck).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(
+        texts[0].contains(&format!("its task {task}")),
+        "{}",
+        texts[0]
+    );
+}
+
+/// New output landing after `quiet_owned_bash` returned the candidate but
+/// before the send decision ends that silent stretch: the old candidate must
+/// be dropped, not reported.
+#[tokio::test(start_paused = true)]
+async fn stall_notice_drops_when_output_lands_after_the_candidate_snapshot() {
+    let _serial = STALL_GATE_TEST_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let (child, emitter, _commands) = crate::runner::session_test_channel();
+    let session = "sub-stall-gate-output";
+    let (mut notices, _disarm) = watch_child_as(session, &background, &child, DELEGATE_STALL);
+    let (sink, _alive) = tokio::sync::mpsc::unbounded_channel();
+    let task = quiet_task(
+        &background,
+        &workspace,
+        Some(session),
+        "sleep 600",
+        "custom-title",
+        sink,
+    );
+    let (reached, release) = arm_stall_decision_gate(session);
+    let _reset = StallDecisionGateReset;
+    emitter.set_status(crate::runner::SessionStatus::Idle);
+    settle().await;
+    tokio::time::advance(DELEGATE_STALL.task_run + DELEGATE_STALL.recheck).await;
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("the watcher must park between candidate collection and the decision");
+    background.push_output_for_test(task, b"late output\n");
+    release.notify_one();
+
+    assert!(
+        notices_after(
+            &mut notices,
+            DELEGATE_STALL.task_silence - Duration::from_secs(5)
+        )
+        .await
+        .is_empty(),
+        "the stale candidate must not be sent; the new silence is not mature"
+    );
+    // The gate has done its job; let the matured new stretch report normally.
+    *STALL_DECISION_GATE.lock().unwrap() = None;
+    let texts = notices_after(&mut notices, DELEGATE_STALL.recheck).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(
+        texts[0].contains("Latest output tail: late output"),
+        "only the NEW silent stretch is reported: {}",
+        texts[0]
+    );
+}
+
+/// Cancellation between candidate collection and the decision clears
+/// eligibility/removes the task, so the collected candidate must not publish.
+#[tokio::test(start_paused = true)]
+async fn stall_notice_drops_when_the_task_is_cancelled_after_the_candidate_snapshot() {
+    let _serial = STALL_GATE_TEST_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let (child, emitter, _commands) = crate::runner::session_test_channel();
+    let session = "sub-stall-gate-cancel";
+    let (mut notices, _disarm) = watch_child_as(session, &background, &child, DELEGATE_STALL);
+    let (sink, _alive) = tokio::sync::mpsc::unbounded_channel();
+    let task = quiet_task(
+        &background,
+        &workspace,
+        Some(session),
+        "sleep 600",
+        "custom-title",
+        sink,
+    );
+    let (reached, release) = arm_stall_decision_gate(session);
+    let _reset = StallDecisionGateReset;
+    emitter.set_status(crate::runner::SessionStatus::Idle);
+    settle().await;
+    tokio::time::advance(DELEGATE_STALL.task_run + DELEGATE_STALL.recheck).await;
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("the watcher must park between candidate collection and the decision");
+    background.cancel_with_source(task, crate::agent::CancellationSource::System);
+    release.notify_one();
+
+    assert!(
+        notices_after(&mut notices, Duration::from_secs(60 * 60))
+            .await
+            .is_empty(),
+        "a cancelled task's collected candidate must never be reported"
+    );
+}
+
+/// A real command that exits between candidate collection and the decision is
+/// removed from the registry (eligibility cleared); the stale candidate must
+/// not be reported.
 #[tokio::test]
-async fn completed_subagent_never_reminds_the_parent() {
+async fn stall_notice_drops_when_the_task_exits_after_the_candidate_snapshot() {
+    let _serial = STALL_GATE_TEST_LOCK.lock().await;
     let temp = tempfile::tempdir().unwrap();
-    let base_url = successful_model("finished answer").await;
-    let mut tool = delegate_with_url(temp.path(), base_url);
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
-    tool.set_event_sender(sender);
-    tool.execute(json!({
-        "task": "quick task",
-        "label": "quick-fixer",
-        "workspace": temp.path().to_str().unwrap()
-    }))
-    .await
-    .unwrap();
-    let answer = await_completion(&mut receiver).await;
-    assert!(answer.contains("subagent session: sub-"), "{answer}");
-    // Everything the spawn armed is already gone with the wrapper future.
-    tokio::time::pause();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let (child, emitter, _commands) = crate::runner::session_test_channel();
+    let session = "sub-stall-gate-exit";
+    let thresholds = short_stall();
+    let (mut notices, _disarm) = watch_child_as(session, &background, &child, thresholds);
+    let (sink, _alive) = tokio::sync::mpsc::unbounded_channel();
+    let marker = temp.path().join("exit-now");
+    let command = format!("while [ ! -e '{}' ]; do sleep 0.01; done", marker.display());
+    let task = quiet_task(
+        &background,
+        &workspace,
+        Some(session),
+        &command,
+        "exit-title",
+        sink,
+    );
+    let (reached, release) = arm_stall_decision_gate(session);
+    let _reset = StallDecisionGateReset;
+    emitter.set_status(crate::runner::SessionStatus::Idle);
+    tokio::time::timeout(Duration::from_secs(10), reached.notified())
+        .await
+        .expect("the watcher must park between candidate collection and the decision");
+    std::fs::write(&marker, b"go").unwrap();
+    await_task_exit(&background, task).await;
+    release.notify_one();
+
     assert!(
-        notices_after(&mut receiver, DELEGATE_STALL_THRESHOLD * 2)
+        next_stall_notice(&mut notices, Duration::from_millis(800))
             .await
-            .is_empty(),
-        "a child that finished in time must never remind its parent"
+            .is_none(),
+        "an exited task's collected candidate must never be reported"
     );
 }
 
-/// End to end: a delegate still running past the threshold puts ONE Notice on
-/// the parent's event channel, naming the task label, the subagent session id
-/// and the role — the three things the parent needs to find the child.
+/// The child resuming work between collection and the decision ends the
+/// waiting streak; the candidate must be dropped and the alarm re-armed only
+/// by a full NEW idle stretch.
 #[tokio::test(start_paused = true)]
-// Test-only env isolation: the std Mutex guard is held across .execute().
-#[allow(clippy::await_holding_lock)]
-async fn subagent_running_past_the_threshold_notifies_the_parent_once() {
-    let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+async fn stall_notice_drops_when_the_child_resumes_after_the_candidate_snapshot() {
+    let _serial = STALL_GATE_TEST_LOCK.lock().await;
     let temp = tempfile::tempdir().unwrap();
-    // Isolate from the developer's real global agents directory.
-    let xdg = temp.path().join("xdg-empty");
-    std::fs::create_dir_all(&xdg).unwrap();
-    unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
-    let roles = temp.path().join("agents");
-    std::fs::create_dir_all(&roles).unwrap();
-    std::fs::write(roles.join("fixer.md"), "You fix things.").unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let (child, emitter, _commands) = crate::runner::session_test_channel();
+    let session = "sub-stall-gate-resume";
+    let (mut notices, _disarm) = watch_child_as(session, &background, &child, DELEGATE_STALL);
+    let (sink, _alive) = tokio::sync::mpsc::unbounded_channel();
+    quiet_task(
+        &background,
+        &workspace,
+        Some(session),
+        "sleep 600",
+        "custom-title",
+        sink,
+    );
+    let (reached, release) = arm_stall_decision_gate(session);
+    let _reset = StallDecisionGateReset;
+    emitter.set_status(crate::runner::SessionStatus::Idle);
+    settle().await;
+    tokio::time::advance(DELEGATE_STALL.task_run + DELEGATE_STALL.recheck).await;
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("the watcher must park between candidate collection and the decision");
+    emitter.set_status(crate::runner::SessionStatus::Busy);
+    release.notify_one();
+    assert!(
+        notices_after(&mut notices, Duration::from_secs(60 * 60))
+            .await
+            .is_empty(),
+        "a resumed child is not waiting; the collected candidate must be dropped"
+    );
+    // Re-arm nothing: the new idle stretch is a fresh decision, not a gated
+    // one.
+    *STALL_DECISION_GATE.lock().unwrap() = None;
+    emitter.set_status(crate::runner::SessionStatus::Idle);
+    let texts = notices_after(
+        &mut notices,
+        DELEGATE_STALL.idle_wait + DELEGATE_STALL.recheck,
+    )
+    .await;
+    assert_eq!(
+        texts.len(),
+        1,
+        "only a full new idle stretch re-arms the alarm: {texts:?}"
+    );
+}
 
-    // A provider that accepts the connection and never answers: the child is
-    // stuck in its first model call, exactly like a child parked on its own
-    // adopted background task.
-    let base_url = hanging_model().await;
-    let mut tool =
-        delegate_with_url(temp.path(), base_url).with_roles_root(temp.path().to_path_buf());
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+/// The child finishing between collection and the decision suppresses the
+/// collected candidate: a finished child is not a live wait.
+#[tokio::test(start_paused = true)]
+async fn stall_notice_drops_when_the_child_finishes_after_the_candidate_snapshot() {
+    let _serial = STALL_GATE_TEST_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let (child, emitter, _commands) = crate::runner::session_test_channel();
+    let session = "sub-stall-gate-finished";
+    let (mut notices, _disarm) = watch_child_as(session, &background, &child, DELEGATE_STALL);
+    let (sink, _alive) = tokio::sync::mpsc::unbounded_channel();
+    quiet_task(
+        &background,
+        &workspace,
+        Some(session),
+        "sleep 600",
+        "custom-title",
+        sink,
+    );
+    let (reached, release) = arm_stall_decision_gate(session);
+    let _reset = StallDecisionGateReset;
+    emitter.set_status(crate::runner::SessionStatus::Idle);
+    settle().await;
+    tokio::time::advance(DELEGATE_STALL.task_run + DELEGATE_STALL.recheck).await;
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("the watcher must park between candidate collection and the decision");
+    emitter.set_status(crate::runner::SessionStatus::Finished(
+        crate::runner::SessionResult::Cancelled,
+    ));
+    release.notify_one();
+
+    assert!(
+        notices_after(&mut notices, Duration::from_secs(60 * 60))
+            .await
+            .is_empty(),
+        "a finished child must never publish its collected candidate"
+    );
+}
+
+/// A REAL runner abort between candidate collection and the decision. The
+/// SessionHandle and the wrapper's disarm sender are both kept alive, and the
+/// child's silent bash task is still eligible: only `SessionRunner::drop`
+/// clearing the continuous-idle start under Shared can suppress the old
+/// candidate. (Abort + join guarantees Drop has run.)
+#[tokio::test(start_paused = true)]
+async fn stall_notice_drops_when_the_real_runner_is_aborted_after_the_candidate_snapshot() {
+    let _serial = STALL_GATE_TEST_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let workspace = Workspace::new(&root).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let session = "sub-stall-gate-runner-abort";
+    let model = ConfiguredModel::chat(
+        crate::model::OpenAiModel::new(
+            "http://localhost".into(),
+            "test-key".into(),
+            "test-model".into(),
+            None,
+        )
+        .unwrap(),
+    );
+    let (runner, handle) = SessionRunner::new(
+        Agent::new(Box::new(model), vec![]),
+        SessionStore::Jsonl,
+        root,
+        session.into(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner_task = runner.start(None);
+    let (sink, _alive) = tokio::sync::mpsc::unbounded_channel();
+    let task = quiet_task(
+        &background,
+        &workspace,
+        Some(session),
+        "sleep 600",
+        "runner-abort",
+        sink,
+    );
+    let (sender, mut notices) = tokio::sync::mpsc::unbounded_channel();
+    let (disarm, finished) = tokio::sync::oneshot::channel::<()>();
+    spawn_delegate_stall_watch(
+        sender,
+        "slow-fixer".into(),
+        session.into(),
+        Some("fixer".into()),
+        handle.downgrade(),
+        background.clone(),
+        finished,
+        DELEGATE_STALL,
+    );
+    // The wrapper never gets to disarm: only the runner's own exit may
+    // suppress the already-collected candidate.
+    let _disarm = disarm;
+    let (reached, release) = arm_stall_decision_gate(session);
+    let _reset = StallDecisionGateReset;
+    // Let the real runner task actually start, then reach the watcher gate.
+    tokio::task::yield_now().await;
+    tokio::time::advance(DELEGATE_STALL.task_run + DELEGATE_STALL.recheck).await;
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("the watcher must park between candidate collection and the decision");
+
+    // Real abort: join resolves only after the runner task (and its Drop) is
+    // gone. The handle keeps Shared alive, the disarm sender stays alive, and
+    // the child's bash task remains registered and eligible.
+    let abort = runner_task.abort_handle();
+    abort.abort();
+    let joined = runner_task.join().await;
+    assert!(joined.is_err(), "the runner task was aborted");
+    assert!(
+        handle.downgrade().status().is_some(),
+        "the kept SessionHandle must keep Shared alive"
+    );
+    assert!(
+        background.running().iter().any(|info| info.id == task),
+        "the child's task must still be registered and eligible"
+    );
+    release.notify_one();
+
+    assert!(
+        notices_after(&mut notices, Duration::from_secs(60 * 60))
+            .await
+            .is_empty(),
+        "a runner that exited must not publish the candidate collected before its Drop"
+    );
+}
+
+/// Parent delegate cancellation accepted after the disarm bit was sampled but
+/// before the final registry read. Cancellation uses the registry lock (not
+/// SessionRunner::drop), so a live child runner and an undisarmed wrapper can
+/// still be between cancellation and abort. The final registry check must
+/// order the accepted cancellation BEFORE the Notice.
+#[tokio::test(start_paused = true)]
+async fn stall_notice_drops_when_the_parent_wrapper_is_cancelled_after_the_candidate_snapshot() {
+    let _serial = STALL_GATE_TEST_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let workspace = Workspace::new(&root).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let session = "sub-stall-gate-parent-cancel";
+    let model = ConfiguredModel::chat(
+        crate::model::OpenAiModel::new(
+            "http://localhost".into(),
+            "test-key".into(),
+            "test-model".into(),
+            None,
+        )
+        .unwrap(),
+    );
+    let (runner, handle) = SessionRunner::new(
+        Agent::new(Box::new(model), vec![]),
+        SessionStore::Jsonl,
+        root,
+        session.into(),
+        IdlePolicy::WaitForInput,
+    );
+    let _runner_task = runner.start(None);
+    let (sink, _alive) = tokio::sync::mpsc::unbounded_channel();
+    let task = quiet_task(
+        &background,
+        &workspace,
+        Some(session),
+        "sleep 600",
+        "parent-cancel",
+        sink,
+    );
+    // A delegate-shaped parent wrapper: the registry entry the task panel
+    // cancels (display metadata names this child, cancel_target makes
+    // cancellation keep the row and record its source under the registry
+    // lock). The target is a dummy so the real child runner stays alive: this
+    // freezes the exact "cancellation accepted, abort not observed yet" window
+    // deterministically.
+    let dummy = tokio::spawn(std::future::pending::<()>());
+    let wrapper_slot = Arc::new(Mutex::new(None::<u64>));
+    let wrapper_hook = wrapper_slot.clone();
+    let (wrapper_sink, _wrapper_alive) = tokio::sync::mpsc::unbounded_channel();
+    background
+        .spawn_with_id_target(
+            Some(wrapper_sink),
+            "parent-wrapper".into(),
+            None,
+            None,
+            Some(crate::tools::TaskDisplayMeta {
+                background: true,
+                workspace: None,
+                subagent_session_id: Some(session.into()),
+                resume: None,
+            }),
+            new_exit_slot(),
+            Some(dummy.abort_handle()),
+            move |id| *wrapper_hook.lock().unwrap() = Some(id),
+            || async move { std::future::pending::<String>().await },
+        )
+        .expect("the delegate-shaped wrapper starts");
+    let wrapper_id = wrapper_slot
+        .lock()
+        .unwrap()
+        .expect("the wrapper's task id was allocated");
+
+    let (sender, mut notices) = tokio::sync::mpsc::unbounded_channel();
+    let (disarm, finished) = tokio::sync::oneshot::channel::<()>();
+    spawn_delegate_stall_watch(
+        sender,
+        "slow-fixer".into(),
+        session.into(),
+        Some("fixer".into()),
+        handle.downgrade(),
+        background.clone(),
+        finished,
+        DELEGATE_STALL,
+    );
+    let _disarm = disarm;
+    let (reached, release) = arm_stall_decision_gate(session);
+    let _reset = StallDecisionGateReset;
+    tokio::task::yield_now().await;
+    tokio::time::advance(DELEGATE_STALL.task_run + DELEGATE_STALL.recheck).await;
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("the watcher must park between candidate collection and the decision");
+
+    assert!(
+        background
+            .cancel_with_source(wrapper_id, crate::agent::CancellationSource::System)
+            .is_some(),
+        "the parent wrapper accepts the cancellation"
+    );
+    assert!(
+        background
+            .running()
+            .iter()
+            .any(|info| info.id == wrapper_id),
+        "the cancelled wrapper is still the registry row cancellation recorded on"
+    );
+    assert!(
+        background.running().iter().any(|info| info.id == task),
+        "the child's task is still registered and eligible"
+    );
+    release.notify_one();
+
+    assert!(
+        notices_after(&mut notices, Duration::from_secs(60 * 60))
+            .await
+            .is_empty(),
+        "a parent cancellation accepted before the final registry read must suppress the Notice"
+    );
+}
+
+/// Disarming the watcher between collection and the decision must suppress
+/// the collected candidate even when the session status did not publish
+/// Finished (the task-panel cancellation path).
+#[tokio::test(start_paused = true)]
+async fn stall_notice_drops_when_disarmed_after_the_candidate_snapshot() {
+    let _serial = STALL_GATE_TEST_LOCK.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let (child, emitter, _commands) = crate::runner::session_test_channel();
+    let session = "sub-stall-gate-disarm";
+    let (mut notices, disarm) = watch_child_as(session, &background, &child, DELEGATE_STALL);
+    let (sink, _alive) = tokio::sync::mpsc::unbounded_channel();
+    quiet_task(
+        &background,
+        &workspace,
+        Some(session),
+        "sleep 600",
+        "custom-title",
+        sink,
+    );
+    let (reached, release) = arm_stall_decision_gate(session);
+    let _reset = StallDecisionGateReset;
+    emitter.set_status(crate::runner::SessionStatus::Idle);
+    settle().await;
+    tokio::time::advance(DELEGATE_STALL.task_run + DELEGATE_STALL.recheck).await;
+    tokio::time::timeout(Duration::from_secs(5), reached.notified())
+        .await
+        .expect("the watcher must park between candidate collection and the decision");
+    drop(disarm);
+    release.notify_one();
+
+    assert!(
+        notices_after(&mut notices, Duration::from_secs(60 * 60))
+            .await
+            .is_empty(),
+        "a disarmed watcher must never publish its collected candidate"
+    );
+}
+
+/// The diagnostic quotes the COMMAND, bounded, never the caller's custom
+/// title: a title is not a command.
+#[tokio::test(start_paused = true)]
+async fn delegate_stall_alarm_previews_the_command_not_the_custom_title() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let (child, emitter, _commands) = crate::runner::session_test_channel();
+    let (mut notices, _disarm) = watch_child(&background, &child, DELEGATE_STALL);
+    let (sink, _sink_alive) = tokio::sync::mpsc::unbounded_channel();
+    let command = format!("sleep 600 # {}", "y".repeat(400));
+    let task = quiet_task(
+        &background,
+        &workspace,
+        Some(WATCHED_CHILD),
+        &command,
+        "custom-build-title",
+        sink,
+    );
+    emitter.set_status(crate::runner::SessionStatus::Idle);
+    settle().await;
+
+    let texts = notices_after(
+        &mut notices,
+        DELEGATE_STALL.task_run + Duration::from_secs(65),
+    )
+    .await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    let text = &texts[0];
+    assert!(
+        text.contains(&format!("its task {task} (`sleep 600 #")),
+        "{text}"
+    );
+    assert!(
+        text.contains('\u{2026}'),
+        "a long command is bounds-previewed: {text}"
+    );
+    assert!(
+        !text.contains("custom-build-title"),
+        "the custom title is not substituted for the command: {text}"
+    );
+    assert!(
+        !text.contains(&"y".repeat(401)),
+        "the full unbounded command is not quoted: {text}"
+    );
+}
+
+/// Two long quiet tasks are two findings, in task-id order, and one task's new
+/// output is credited to that task only: the other one's silent stretch has
+/// already been reported and does not fire again.
+#[tokio::test(start_paused = true)]
+async fn delegate_stall_alarm_reports_each_quiet_task_separately() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let (child, emitter, _commands) = crate::runner::session_test_channel();
+    let (mut notices, _disarm) = watch_child(&background, &child, DELEGATE_STALL);
+    let (build_sink, _build_alive) = tokio::sync::mpsc::unbounded_channel();
+    let build = quiet_task(
+        &background,
+        &workspace,
+        Some(WATCHED_CHILD),
+        "sleep 600",
+        "quiet-build",
+        build_sink,
+    );
+    let (test_sink, _test_alive) = tokio::sync::mpsc::unbounded_channel();
+    let test = quiet_task(
+        &background,
+        &workspace,
+        Some(WATCHED_CHILD),
+        "sleep 601",
+        "quiet-test",
+        test_sink,
+    );
+    emitter.set_status(crate::runner::SessionStatus::Idle);
+    settle().await;
+
+    let texts = notices_after(
+        &mut notices,
+        DELEGATE_STALL.task_run + Duration::from_secs(65),
+    )
+    .await;
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(
+        texts[0].contains(&format!("its task {build} (`sleep 600`)"))
+            && texts[1].contains(&format!("its task {test} (`sleep 601`)")),
+        "one Notice per task, in task-id order, each quoting its command: {texts:?}"
+    );
+
+    // New output on the SECOND task only.
+    background.push_output_for_test(test, b"test progress\n");
+    let texts = notices_after(
+        &mut notices,
+        DELEGATE_STALL.task_silence + Duration::from_secs(65),
+    )
+    .await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(
+        texts[0].contains(&format!("its task {test}")),
+        "only the task that printed again is re-reported: {texts:?}"
+    );
+}
+
+/// A child that stops running is not waiting any more: a finished/cancelled
+/// child, the wrapper dropping its disarm channel, and a lost runner state all
+/// end the watch without a Notice, however long the clock then runs.
+#[tokio::test(start_paused = true)]
+async fn delegate_stall_alarm_disarms_when_the_child_stops() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let (child, emitter, _commands) = crate::runner::session_test_channel();
+    let (mut notices, disarm) = watch_child(&background, &child, DELEGATE_STALL);
+    let (sink, _sink_alive) = tokio::sync::mpsc::unbounded_channel();
+    quiet_task(
+        &background,
+        &workspace,
+        Some(WATCHED_CHILD),
+        "sleep 600",
+        "quiet-build",
+        sink,
+    );
+    emitter.set_status(crate::runner::SessionStatus::Idle);
+    settle().await;
+
+    // The child finished (or was cancelled) before the alarm was due.
+    emitter.set_status(crate::runner::SessionStatus::Finished(
+        crate::runner::SessionResult::Cancelled,
+    ));
+    settle().await;
+    assert!(
+        notices_after(&mut notices, Duration::from_secs(60 * 60))
+            .await
+            .is_empty(),
+        "a child that already stopped is never reported as waiting"
+    );
+    // The wrapper's own disarm (dropped at the runner's exit, before cleanup).
+    drop(disarm);
+    settle().await;
+    assert!(
+        notices_after(&mut notices, Duration::from_secs(60 * 60))
+            .await
+            .is_empty(),
+        "a disarmed watcher stays silent"
+    );
+}
+
+/// Losing the runner state (the session went away) ends the watch instead of
+/// keeping anything alive or reporting a child that no longer exists.
+#[tokio::test(start_paused = true)]
+async fn delegate_stall_alarm_stops_when_the_child_state_is_gone() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let (_, background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let (child, emitter, _commands) = crate::runner::session_test_channel();
+    let (mut notices, _disarm) = watch_child(&background, &child, DELEGATE_STALL);
+    let (sink, _sink_alive) = tokio::sync::mpsc::unbounded_channel();
+    quiet_task(
+        &background,
+        &workspace,
+        Some(WATCHED_CHILD),
+        "sleep 600",
+        "quiet-build",
+        sink,
+    );
+    // Nothing holds the session state any more: `status()` and `changed()` both
+    // fail, which is the watcher's exit condition.
+    drop(child);
+    drop(emitter);
+    settle().await;
+    assert!(
+        notices_after(&mut notices, Duration::from_secs(60 * 60))
+            .await
+            .is_empty(),
+        "a watcher whose child state is gone reports nothing"
+    );
+}
+
+/// End to end: a plain delegate that parks itself on its own silent background
+/// command puts ONE Notice on the parent's channel, naming the child, the task
+/// id and the command — and it stays quiet for that same silence. Cancelling
+/// the command releases the child, which then finishes normally.
+#[tokio::test]
+async fn parked_subagent_with_a_silent_task_notifies_the_parent_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let base_url = scripted_chat(vec![
+        (
+            bash_tool_call_delta(
+                r#"{"command": "sleep 60", "background": true, "title": "gated-build"}"#,
+            ),
+            "tool_calls",
+        ),
+        (json!({"content": "build started, waiting"}), "stop"),
+        (json!({"content": "build cancelled, done"}), "stop"),
+    ])
+    .await;
+    let mut tool = delegate_with_url(temp.path(), base_url).with_stall_thresholds(short_stall());
+    let background = tool.background.clone();
+    let (sender, mut completions) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
     tool.set_event_sender(sender);
     let started = tool
         .execute(json!({
-            "task": "run the full build",
+            "task": "run the build and report",
             "label": "slow-fixer",
-            "role": "fixer",
             "workspace": temp.path().to_str().unwrap()
         }))
         .await
@@ -6689,45 +7716,196 @@ async fn subagent_running_past_the_threshold_notifies_the_parent_once() {
         .and_then(|line| line.strip_prefix("subagent session: "))
         .expect("the delegate result names its subagent session")
         .to_owned();
+    let task_id = await_own_bash_task(&background, &session_id).await;
+    // A real launch whose custom title differs from the command: the Notice
+    // must quote the command, not the title.
+    let listed = background
+        .running()
+        .into_iter()
+        .find(|info| info.id == task_id)
+        .expect("the child's bash task is still live");
+    assert_eq!(listed.label, "gated-build", "the launch title is kept");
+    assert_eq!(listed.full_command.as_deref(), Some("sleep 60"));
+    assert_ne!(
+        listed.label,
+        listed.full_command.clone().unwrap(),
+        "the launched title differs from the command"
+    );
 
-    assert!(
-        notices_after(
-            &mut receiver,
-            DELEGATE_STALL_THRESHOLD - Duration::from_secs(1)
-        )
+    let notice = next_stall_notice(&mut completions, Duration::from_secs(15))
         .await
-        .is_empty(),
-        "a child that is still inside the threshold is not reported"
-    );
-    let notices = notices_after(&mut receiver, Duration::from_secs(2)).await;
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    assert_eq!(
-        notices[0],
-        format!(
-            "subagent slow-fixer (session {session_id}, role fixer) has been running for 30 \
-             minutes without finishing; it may be stuck on a background task of its own. Check \
-             its transcript or cancel it from the task panel."
-        )
-    );
-    // The child is still stuck: the reminder must not repeat.
+        .expect("a child parked on its own silent command must tell the parent");
     assert!(
-        notices_after(&mut receiver, DELEGATE_STALL_THRESHOLD)
+        notice.starts_with(&format!(
+            "subagent slow-fixer (session {session_id}, role none)"
+        )),
+        "{notice}"
+    );
+    assert!(
+        notice.contains(&format!("its task {task_id} (`sleep 60`)")),
+        "the Notice quotes the command, not the title: {notice}"
+    );
+    assert!(
+        !notice.contains("gated-build"),
+        "the custom title never stands in for the command: {notice}"
+    );
+    assert!(notice.contains("with no output for "), "{notice}");
+    assert!(notice.contains("not proof that it is stuck"), "{notice}");
+    assert!(
+        !notice.contains("may be stuck") && !notice.contains("unless"),
+        "the Notice never states a verdict: {notice}"
+    );
+    assert!(
+        next_stall_notice(&mut completions, Duration::from_secs(2))
             .await
-            .is_empty(),
-        "one reminder, never a cadence"
+            .is_none(),
+        "one Notice per silent stretch"
+    );
+
+    // Cancelling the silent command releases the parked child.
+    background.cancel_with_source(task_id, crate::agent::CancellationSource::System);
+    let answer = await_completion(&mut completions).await;
+    assert!(answer.contains("build cancelled, done"), "{answer}");
+    assert!(
+        next_stall_notice(&mut completions, Duration::from_secs(1))
+            .await
+            .is_none(),
+        "nothing is reported after the child finished"
+    );
+}
+
+/// End to end: `fork: true` is a one-shot delegated task too. A fork parked on
+/// its own silent background command tells its parent once — `role none` — and
+/// then finishes when the command is cancelled.
+#[tokio::test]
+async fn parked_fork_with_a_silent_task_notifies_the_parent_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    seed_fork_parent(&root, "parent");
+    let head = chat_model(
+        scripted_chat(vec![
+            (
+                bash_tool_call_delta(
+                    r#"{"command": "sleep 60", "background": true, "title": "forked-build"}"#,
+                ),
+                "tool_calls",
+            ),
+            (json!({"content": "waiting for the build"}), "stop"),
+            (json!({"content": "build cancelled, done"}), "stop"),
+        ])
+        .await,
+        "fork-model",
+    );
+    let mut delegate = forking_delegate(&root, &fork_record(&root, "parent"), head)
+        .with_stall_thresholds(short_stall());
+    let background = delegate.background.clone();
+    let (sender, mut completions) = tokio::sync::mpsc::unbounded_channel();
+    delegate.set_event_sender(sender);
+    let parent_handle = live_parent_endpoint();
+    delegate.set_session_handle("parent", parent_handle.clone());
+    let session_id = delegate
+        .execute(json!({
+            "task": "forked work",
+            "fork": true,
+            "label": "forked-slow",
+            "workspace": root.display().to_string()
+        }))
+        .await
+        .expect("the fork spawns")
+        .content;
+    assert!(
+        session_id.starts_with("sub-"),
+        "fork session id, got {session_id}"
+    );
+    let task_id = await_own_bash_task(&background, &session_id).await;
+    let listed = background
+        .running()
+        .into_iter()
+        .find(|info| info.id == task_id)
+        .expect("the fork's bash task is still live");
+    assert_eq!(listed.label, "forked-build");
+    assert_eq!(listed.full_command.as_deref(), Some("sleep 60"));
+    assert_ne!(listed.label, listed.full_command.clone().unwrap());
+
+    let notice = next_stall_notice(&mut completions, Duration::from_secs(15))
+        .await
+        .expect("a parked fork must tell its parent");
+    assert!(
+        notice.starts_with(&format!(
+            "subagent forked-slow (session {session_id}, role none)"
+        )),
+        "{notice}"
+    );
+    assert!(
+        notice.contains(&format!("its task {task_id} (`sleep 60`)")),
+        "the fork Notice also quotes the command: {notice}"
+    );
+    assert!(!notice.contains("forked-build"), "{notice}");
+    assert!(
+        next_stall_notice(&mut completions, Duration::from_secs(2))
+            .await
+            .is_none(),
+        "one Notice per silent stretch"
+    );
+
+    background.cancel_with_source(task_id, crate::agent::CancellationSource::System);
+    let answer = await_completion(&mut completions).await;
+    assert!(answer.contains("build cancelled, done"), "{answer}");
+}
+
+/// End to end: a child stuck in its first model call is WORKING, not waiting.
+/// The old "still running after 30 minutes" rule reported exactly this child;
+/// continuous work must no longer be mistaken for a stall.
+#[tokio::test]
+// Test-only env isolation: the std Mutex guard is held across .execute().
+#[allow(clippy::await_holding_lock)]
+async fn busy_subagent_never_notifies_the_parent() {
+    let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    // Isolate from the developer's real global agents directory.
+    let xdg = temp.path().join("xdg-empty");
+    std::fs::create_dir_all(&xdg).unwrap();
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
+    let roles = temp.path().join("agents");
+    std::fs::create_dir_all(&roles).unwrap();
+    std::fs::write(roles.join("fixer.md"), "You fix things.").unwrap();
+
+    // A provider that accepts the connection and never answers: the child is
+    // busy in its first model call for the whole test.
+    let base_url = hanging_model().await;
+    let mut tool = delegate_with_url(temp.path(), base_url)
+        .with_roles_root(temp.path().to_path_buf())
+        .with_stall_thresholds(short_stall());
+    let (sender, mut completions) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+    tool.set_event_sender(sender);
+    tool.execute(json!({
+        "task": "run the full build",
+        "label": "slow-fixer",
+        "role": "fixer",
+        "workspace": temp.path().to_str().unwrap()
+    }))
+    .await
+    .unwrap();
+    // Many thresholds' worth of real time: the child keeps making its (hung)
+    // model call and never waits.
+    assert!(
+        next_stall_notice(&mut completions, Duration::from_secs(3))
+            .await
+            .is_none(),
+        "a child that is calling the model is working, not stalled"
     );
     unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
 }
 
-/// End to end: cancelling a stuck delegate (the task-panel path the Notice
-/// tells the parent to use) drops its wrapper future and so disarms the
-/// reminder — no notice afterwards, however long the clock runs.
-#[tokio::test(start_paused = true)]
-async fn cancelled_subagent_never_reminds_the_parent() {
+/// End to end: cancelling the delegate (the task-panel path) drops its wrapper
+/// future, which disarms the watch — no Notice afterwards, however long the
+/// clock runs.
+#[tokio::test]
+async fn cancelled_subagent_never_notifies_the_parent() {
     let temp = tempfile::tempdir().unwrap();
     let base_url = hanging_model().await;
-    let mut tool = delegate_with_url(temp.path(), base_url);
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+    let mut tool = delegate_with_url(temp.path(), base_url).with_stall_thresholds(short_stall());
+    let (sender, mut completions) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
     tool.set_event_sender(sender);
     tool.execute(json!({
         "task": "stuck task",
@@ -6743,8 +7921,7 @@ async fn cancelled_subagent_never_reminds_the_parent() {
         "the spawned delegate is registered as background task 1"
     );
     // Dropping the wrapper future removes this session registration in the
-    // same step that disarms the reminder, so wait for it: the clock may only
-    // jump once the guard is gone.
+    // same step that disarms the watch, so wait for it before judging silence.
     for _ in 0..100 {
         if tool.sessions.list().is_empty() {
             break;
@@ -6756,18 +7933,17 @@ async fn cancelled_subagent_never_reminds_the_parent() {
         "the cancelled child's wrapper future must be dropped"
     );
     assert!(
-        notices_after(&mut receiver, DELEGATE_STALL_THRESHOLD * 2)
+        next_stall_notice(&mut completions, Duration::from_secs(2))
             .await
-            .is_empty(),
-        "a cancelled child must never remind its parent"
+            .is_none(),
+        "a cancelled child must never report a stall"
     );
 }
 
-/// End to end: a btw fork is an interactive conversation the user drives, not
-/// a one-shot delegated task, so it gets no stall reminder at all — however
-/// long it stays open.
+/// A btw fork is an interactive conversation the user drives, not a one-shot
+/// delegated task: it arms no stall watch at all, however long it stays open.
 #[tokio::test(start_paused = true)]
-async fn btw_fork_past_the_threshold_never_reminds_the_parent() {
+async fn btw_fork_never_notifies_the_parent() {
     use crate::agent::SessionEntry as AgentEntry;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().to_path_buf();
@@ -6845,77 +8021,26 @@ async fn btw_fork_past_the_threshold_never_reminds_the_parent() {
     assert!(id.starts_with("btw-"), "btw session id, got {id}");
 
     assert!(
-        notices_after(&mut completions, DELEGATE_STALL_THRESHOLD * 2)
+        notices_after(&mut completions, DELEGATE_STALL.task_run * 4)
             .await
             .is_empty(),
-        "a btw fork must never remind its parent"
+        "a btw fork must never report a stall"
     );
     assert_eq!(
         background.running().len(),
         1,
-        "the btw fork is still running after the threshold"
+        "the btw fork is still running after the thresholds"
     );
 }
 
-/// End to end: `delegate(fork: true)` is a one-shot delegated task too, so a
-/// fork still running past the threshold reminds its parent exactly once — with
-/// no role in the text, because a fork runs without one.
-#[tokio::test(start_paused = true)]
-async fn fork_running_past_the_threshold_notifies_the_parent_once() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().to_path_buf();
-    seed_fork_parent(&root, "parent");
-    // A provider that accepts the connection and never answers: the fork is
-    // stuck in its first model call.
-    let head = chat_model(hanging_model().await, "stuck-model");
-    let mut delegate = forking_delegate(&root, &fork_record(&root, "parent"), head);
-    let (sender, mut completions) = tokio::sync::mpsc::unbounded_channel();
-    delegate.set_event_sender(sender);
-    let parent_handle = live_parent_endpoint();
-    delegate.set_session_handle("parent", parent_handle.clone());
-    let session_id = delegate
-        .execute(json!({
-            "task": "forked work",
-            "fork": true,
-            "label": "forked-slow",
-            "workspace": root.display().to_string()
-        }))
-        .await
-        .expect("the fork spawns")
-        .content;
-    assert!(
-        session_id.starts_with("sub-"),
-        "fork session id, got {session_id}"
-    );
-
-    let notices = notices_after(&mut completions, DELEGATE_STALL_THRESHOLD).await;
-    assert_eq!(notices.len(), 1, "{notices:?}");
-    assert_eq!(
-        notices[0],
-        format!(
-            "subagent forked-slow (session {session_id}, role none) has been running for 30 \
-             minutes without finishing; it may be stuck on a background task of its own. Check \
-             its transcript or cancel it from the task panel."
-        )
-    );
-    assert!(
-        notices_after(&mut completions, DELEGATE_STALL_THRESHOLD)
-            .await
-            .is_empty(),
-        "one reminder, never a cadence"
-    );
-}
-
-/// The reminder tracks the CHILD RUNNER's life, not the wrapper's cleanup: a
-/// child that answers inside the threshold never reminds its parent even when
-/// its cleanup (background teardown + the terminal task projection) is still
-/// running past the deadline. The gate below holds exactly that cleanup, after
-/// the disarm, while the clock crosses the threshold.
+/// A finished child is not "running", so its slow cleanup must never report a
+/// stall. The gate below holds exactly that cleanup — after the disarm — while
+/// the clock crosses every threshold.
 #[tokio::test]
-async fn finished_child_with_slow_cleanup_never_reminds_the_parent() {
+async fn finished_child_with_slow_cleanup_never_notifies_the_parent() {
     let temp = tempfile::tempdir().unwrap();
     let base_url = successful_model("finished answer").await;
-    let mut tool = delegate_with_url(temp.path(), base_url);
+    let mut tool = delegate_with_url(temp.path(), base_url).with_stall_thresholds(short_stall());
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
     tool.set_event_sender(sender);
     let started = tool
@@ -6934,7 +8059,7 @@ async fn finished_child_with_slow_cleanup_never_reminds_the_parent() {
         .expect("the delegate result names its subagent session")
         .to_owned();
     // Gate THIS child's cleanup. The child answers in real time (well inside
-    // the threshold); only its cleanup stays behind.
+    // the thresholds); only its cleanup stays behind.
     let reached = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     *CLEANUP_GATE.lock().unwrap() = Some((
@@ -6947,13 +8072,12 @@ async fn finished_child_with_slow_cleanup_never_reminds_the_parent() {
     tokio::time::timeout(std::time::Duration::from_secs(10), reached.notified())
         .await
         .expect("the child's wrapper must reach its cleanup gate");
-    // The runner has exited and its reminder is disarmed; only cleanup runs.
     tokio::time::pause();
     assert!(
-        notices_after(&mut receiver, DELEGATE_STALL_THRESHOLD * 2)
+        notices_after(&mut receiver, DELEGATE_STALL.task_run * 4)
             .await
             .is_empty(),
-        "cleanup crossing the deadline must not report a finished child as running"
+        "cleanup crossing the thresholds must not report a finished child"
     );
     // Release the cleanup and let the completion through (real time again).
     release.notify_one();
