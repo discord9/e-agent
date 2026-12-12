@@ -840,6 +840,91 @@ async def run_stream_markdown(c):
             and "第一段文字" in (await live_text()), await live_text())
 
 
+
+async def run_resync_stream(c):
+    """resync 重放以 assistant_delta 结尾：重放尾巴要在挂载后立即排版，后续 live
+    delta 续写同一个气泡，回合结束时全文不丢不重且等于整段 Markdown。
+
+    离屏重放容器（cloneNode）里的节点 isConnected === false，正文排版一律被守护
+    条件挡下；因此 resync 必须把重放节点 **移动** 到真实容器并保留累积器引用，
+    挂载后再刷新——否则重放正文整段消失，下一条 delta 另起气泡。
+    """
+    c.sessions = [S("resync-main", "Busy", True, None, "resync 流式")]
+    c.history = {"entries": [
+        {"type": "message", "message": {"User": {"content": "历史用户", "images": []}}},
+        {"type": "message", "message": {"Assistant": {"content": "历史已完成。",
+            "tool_calls": [], "reasoning": None}}},
+    ], "next_before_seq": None}
+    c.sse_body = "event: status\ndata: {\"status\":\"Busy\"}\n\n"
+
+    await c.start()
+    await c.open_sidebar()
+    await c.page.locator("#sidebarTree .tree-row", has_text="resync-main").first.locator(".tree-id").click()
+    await c.page.wait_for_function("() => state.sessionId === 'resync-main'")
+    await c.page.wait_for_function("() => state.initSource === 'history'", timeout=10000)
+    await c.ev("stopSSE()")             # 断开 mock 流，用 handleSSEBlock 精确控制中间态
+
+    async def push(event, payload):
+        block = "event: %s\ndata: %s\n\n" % (event, json.dumps(payload, ensure_ascii=False))
+        await c.page.evaluate(
+            "b => handleSSEBlock(b, state.sessionId, state.workspace.id, sessionOpenEpoch)", block)
+
+    seg1, seg2, seg3 = "## 重放标题\n\n", "第一段正文\n", "第三段正文\n"
+    await push("resync", [
+        {"type": "user_prompt", "data": "重放用户"},
+        {"type": "assistant_delta", "data": seg1},
+        {"type": "assistant_delta", "data": seg2},
+    ])
+    # 同步断言：resync 处理完（还没有任何一节流帧、更没有 Idle）就必须已排版
+    after = await c.page.evaluate("""() => {
+        const b = [...document.querySelectorAll('#messages .msg-assistant .msg-body')].pop();
+        window.__resyncBody = b || null;
+        return { n: document.querySelectorAll('#messages .msg-assistant').length,
+                 h2: b && b.querySelector('h2') ? b.querySelector('h2').textContent : null,
+                 text: b ? b.textContent : '',
+                 streaming: b && b.getAttribute('data-streaming'),
+                 historyGone: !els.messages.textContent.includes('历史已完成。') };
+    }""")
+    c.check("resync（两段 assistant_delta 结尾）：Idle 前重放正文已排版",
+            after["n"] == 1 and after["h2"] == "重放标题"
+            and "第一段正文" in after["text"] and after["streaming"] == "1"
+            and after["historyGone"], json.dumps(after, ensure_ascii=False))
+
+    await push("AssistantDelta", {"type": "assistant_delta", "delta": seg3})
+    await c.page.wait_for_function(
+        "() => [...document.querySelectorAll('#messages .msg-assistant .msg-body')].pop()"
+        ".textContent.includes('第三段正文')", timeout=4000)
+    cont = await c.page.evaluate("""() => {
+        const b = [...document.querySelectorAll('#messages .msg-assistant .msg-body')].pop();
+        return { n: document.querySelectorAll('#messages .msg-assistant').length,
+                 same: b === window.__resyncBody, text: b.textContent };
+    }""")
+    c.check("resync 后第三段 delta 续写同一气泡（不另起）",
+            cont["n"] == 1 and cont["same"] is True
+            and "第一段正文" in cont["text"] and "第三段正文" in cont["text"],
+            json.dumps(cont, ensure_ascii=False))
+
+    raw = await c.ev("state.acc.assistantText")
+    await push("AssistantText", {"type": "assistant_text", "text": raw})
+    await push("status", {"status": "Idle"})
+    final = await c.page.evaluate("""(raw) => {
+        const norm = (html) => {
+            const d = document.createElement('div');
+            d.innerHTML = html;
+            return d.innerHTML.replace(/>\s+</g, '><').trim();
+        };
+        const bodies = [...document.querySelectorAll('#messages .msg-assistant .msg-body')];
+        const last = bodies[bodies.length - 1];
+        return { n: bodies.length, same: norm(last.innerHTML) === norm(renderMarkdown(raw)),
+                 streaming: last.getAttribute('data-streaming'),
+                 once1: last.textContent.split('第一段正文').length === 2,
+                 once3: last.textContent.split('第三段正文').length === 2 };
+    }""", raw)
+    c.check("resync 回合结束：单气泡、全文不丢不重且等于整段 Markdown",
+            final["n"] == 1 and final["same"] and final["streaming"] is None
+            and final["once1"] and final["once3"], json.dumps(final, ensure_ascii=False))
+
+
 CASES = [
     {"name": "markdown_cjk_diagram", "desc": "Markdown 中文框线图自托管 Sarasa 字体与响应式滚动",
      "run": run_markdown_cjk_diagram},
@@ -849,6 +934,8 @@ CASES = [
      "run": run_chat_open_sse},
     {"name": "chat_stream_markdown_live", "desc": "流式正文连续 Markdown（未 Idle 就排版、行内续写、选区/上滚/缓存恢复）",
      "run": run_stream_markdown},
+    {"name": "chat_resync_stream", "desc": "resync 重放尾巴：挂载后即排版、后续 delta 续写同一气泡",
+     "run": run_resync_stream},
     {"name": "chat_state_preserved", "desc": "切会话状态保留（草稿/滚动/缓存，不重拉历史）",
      "run": run_chat_state_preserved},
     {"name": "chat_error_render", "desc": "错误渲染（Failed->失败、错误行、Finished 禁输入）",

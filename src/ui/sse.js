@@ -616,16 +616,17 @@ function handleSSEBlock(block, id, wsId, epoch) {
         const payload = (ev && ev.data !== undefined) ? ev.data : (ev || {});
         applyLiveEvent(name, payload);
       }
-      // Replay ends mid-stream: the last deltas are still only in the
-      // accumulator (frames are throttled), and this accumulator is discarded
-      // right after the copy. Render the tail once so the replayed transcript
-      // is complete instead of frozen at its last throttled frame.
-      flushStreamRender(state.acc);
-      real.innerHTML = temp.innerHTML;
+      // Mount the SAME replayed nodes instead of copying temp.innerHTML. A
+      // replay that ends mid-stream keeps its last deltas only in the
+      // accumulator, and the throttled Markdown render refuses to write into
+      // the offscreen container (isConnected === false). Moving the nodes keeps
+      // them connected AND keeps every accumulator binding valid, so the flush
+      // below — and every later live delta — writes into this bubble instead of
+      // leaving an empty body behind and starting a second one.
       els.messages = real;
-      // innerHTML 会在 real 下创建全新的节点；重放时 acc 绑定的是离屏 temp
-      // 的旧节点，不能让后续 delta 继续写入孤儿 DOM。
-      state.acc = newAccumulator();
+      real.innerHTML = "";                            // backup 兜底失败回滚
+      while (temp.firstChild) real.appendChild(temp.firstChild);
+      flushStreamRender(state.acc);
       state.initSource = "snapshot";
     } catch (e) {
       els.messages = real;
