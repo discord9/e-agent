@@ -1600,6 +1600,48 @@ pub(super) fn plan_spawn(
     cmd.spawn()
 }
 
+/// What a `NotFound` from spawning the shell actually means.
+///
+/// The workspace root is the child's working directory: when it is gone,
+/// `spawn` answers ENOENT regardless of bubblewrap. Only after ruling that out
+/// does a missing `bwrap` become the diagnosis.
+pub(super) fn spawn_not_found_message(
+    root: &std::path::Path,
+    sandboxed: bool,
+    bwrap_found: bool,
+    error: &std::io::Error,
+) -> String {
+    if !root.is_dir() {
+        return format!(
+            "workspace directory {} does not exist (was it removed, e.g. `git worktree remove`?): {error}",
+            root.display()
+        );
+    }
+    if sandboxed && !bwrap_found {
+        return format!(
+            "bwrap not found: sandbox requires bubblewrap (bwrap) to be installed: {error}"
+        );
+    }
+    format!("failed to start shell: {error}")
+}
+
+/// Whether `bwrap` resolves through `PATH` — the same lookup `Command::new`
+/// performs.
+pub(super) fn bwrap_on_path() -> bool {
+    bwrap_on_path_in(std::env::var_os("PATH").as_deref())
+}
+
+/// The pure half: whether `bwrap` resolves through the given `PATH` value.
+pub(super) fn bwrap_on_path_in(path: Option<&std::ffi::OsStr>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    std::env::split_paths(path).any(|dir| {
+        let candidate = dir.join("bwrap");
+        std::fs::metadata(&candidate).is_ok_and(|meta| meta.is_file())
+    })
+}
+
 /// Wrap a shell invocation in bwrap per the resolved policy, returning the
 /// command and the descriptor-pinned plan. The caller must keep the plan
 /// alive until the spawn.
@@ -1769,11 +1811,17 @@ pub(super) async fn run_bash_with_stall_state(
     }
     let mut child = match process.spawn() {
         Ok(child) => child,
-        Err(error) if sandbox.is_some() && error.kind() == std::io::ErrorKind::NotFound => {
-            // Fail closed: if bwrap is configured but missing, return the
-            // error so the model (or startup check) sees it.
-            return Err(format!(
-                "bwrap not found: sandbox requires bubblewrap (bwrap) to be installed: {error}"
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // ENOENT here has THREE different causes and the message must name
+            // the right one: a missing workspace directory (removed worktree,
+            // deleted checkout) fails `spawn` before `bwrap` is ever looked
+            // up, so blaming bubblewrap sends the model chasing a package that
+            // is installed.
+            return Err(spawn_not_found_message(
+                workspace.root(),
+                sandbox.is_some(),
+                bwrap_on_path(),
+                &error,
             ));
         }
         Err(error) => return Err(format!("failed to start shell: {error}")),
