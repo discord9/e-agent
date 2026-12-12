@@ -978,6 +978,14 @@ pub struct WeakSessionHandle {
 }
 
 impl WeakSessionHandle {
+    /// A live subscription to this session's status watch, or `None` once the
+    /// runner state is gone. Unlike a [`SessionHandle`], the receiver holds no
+    /// strong reference: a watcher parked on `changed()` can never keep the
+    /// session alive, and the channel itself closes with the runner.
+    pub fn status(&self) -> Option<watch::Receiver<SessionStatus>> {
+        Some(self.shared.upgrade()?.lock().unwrap().status.subscribe())
+    }
+
     /// The process-local asynchronous questions this session still awaits
     /// (`call_id` order). Losing the runner state yields an empty list.
     pub fn pending_questions(&self) -> Vec<UserInputRequest> {

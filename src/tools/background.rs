@@ -455,6 +455,20 @@ fn truncated_tail_line(bytes: &[u8], start: usize, end: usize, budget: usize) ->
     text
 }
 
+/// Bytes of a task's output quoted in a parent-facing stall Notice. Smaller
+/// than the 16 KiB panel tail: a Notice is a nudge to go look, not a log.
+pub(super) const QUIET_TAIL_LIMIT: usize = 1024;
+
+/// The LAST [`QUIET_TAIL_LIMIT`] bytes of a task's output as lossy text,
+/// starting on a character boundary (an empty tail means "no output").
+fn limited_tail(bytes: &[u8]) -> String {
+    let mut start = bytes.len().saturating_sub(QUIET_TAIL_LIMIT);
+    while start < bytes.len() && (bytes[start] & 0xC0) == 0x80 {
+        start += 1;
+    }
+    String::from_utf8_lossy(&bytes[start..]).into_owned()
+}
+
 struct RunningTask {
     id: u64,
     label: String,
@@ -485,7 +499,14 @@ struct RunningTask {
     /// When the task was pushed to the registry (wall clock, epoch ms).
     started_at_ms: Option<u64>,
     /// Monotonic start instant; `elapsed()` at finish yields the duration.
-    started_at: std::time::Instant,
+    /// Tokio's clock, not `std`'s: a stall decision ("running for 15 minutes")
+    /// then follows the same clock as `MonitoredTaskState::last_output`, and a
+    /// paused test clock can advance both together.
+    started_at: tokio::time::Instant,
+    /// The command timeout this task was started with (`None` = unlimited),
+    /// carried for the parent-side stall diagnostic. It does not change
+    /// execution: the timeout was applied when the command was spawned.
+    timeout: Option<Duration>,
     /// Exit metadata out-slot written by the work closure (bash:
     /// `run_bash`'s out-slot; delegate: the subagent result success flag).
     exit: ExitSlot,
@@ -539,6 +560,26 @@ pub(crate) struct BackgroundTaskMetadata {
     pub label: String,
     pub full_command: Option<String>,
     pub subagent_session_id: Option<String>,
+}
+
+/// One of a session's own long-running, silent bash tasks, as the parent-side
+/// subagent stall watcher sees it (see [`BackgroundTasks::quiet_owned_bash`]).
+pub struct QuietBashTask {
+    pub id: u64,
+    /// Short single-line command preview (the registry label).
+    pub command: String,
+    /// How long the command has been running.
+    pub run: Duration,
+    /// How long since its last byte of output (from the start when it has
+    /// never printed anything).
+    pub silence: Duration,
+    /// Identity of THIS silent stretch: it changes exactly when new output
+    /// arrives, so a caller can report one stretch once and only once.
+    pub quiet_since: tokio::time::Instant,
+    /// Limited tail of the combined stdout+stderr (empty = no output yet).
+    pub tail: String,
+    /// The command timeout the task was started with, when it has one.
+    pub timeout: Option<Duration>,
 }
 
 impl BackgroundTasks {
@@ -681,6 +722,74 @@ impl BackgroundTasks {
             .iter()
             .find(|task| task.id == id)
             .and_then(|task| task.spool.as_ref().map(|spool| spool.bytes()))
+    }
+
+    /// The `owner_session`'s own live bash tasks that have been running for at
+    /// least `min_run` and have produced no output for at least `min_silence`
+    /// (silence is measured from the start, so a command that never printed
+    /// anything counts from its spawn).
+    ///
+    /// This is a second READER of the state `monitor_stalls` guards, never a
+    /// second monitor: a task only matches while its [`MonitoredTaskState`] is
+    /// still `eligible`, and eligibility is cleared under the same mutex that
+    /// finishes, times out, or cancels a task — so a task that just exited can
+    /// never be reported. Main-session tasks (`owner_session = None`) and
+    /// detached tasks (no completion channel, hence no monitored state) never
+    /// match, exactly like the five-minute bash warning.
+    pub fn quiet_owned_bash(
+        &self,
+        owner_session: &str,
+        min_run: Duration,
+        min_silence: Duration,
+    ) -> Vec<QuietBashTask> {
+        let now = tokio::time::Instant::now();
+        let running = self.registry.running.lock().unwrap();
+        let mut quiet: Vec<QuietBashTask> = running
+            .iter()
+            .filter(|task| task.owner_session.as_deref() == Some(owner_session))
+            .filter(|task| task.shell_name.is_some())
+            .filter_map(|task| {
+                let state = task.monitored.as_ref()?.lock().unwrap();
+                if !state.eligible {
+                    return None;
+                }
+                let silence = now.saturating_duration_since(state.last_output);
+                let run = now.saturating_duration_since(task.started_at);
+                if silence < min_silence || run < min_run {
+                    return None;
+                }
+                let tail = task
+                    .output
+                    .as_ref()
+                    .map(|slot| slot.lock().unwrap().clone())
+                    .unwrap_or_default();
+                Some(QuietBashTask {
+                    id: task.id,
+                    command: task.label.clone(),
+                    run,
+                    silence,
+                    quiet_since: state.last_output,
+                    tail: limited_tail(&tail),
+                    timeout: task.timeout,
+                })
+            })
+            .collect();
+        // Stable notice order, independent of registry insertion timing.
+        quiet.sort_by_key(|task| task.id);
+        quiet
+    }
+
+    /// Test hook: feed `chunk` to a running bash task exactly as the work
+    /// observer does (activity clock, 16 KiB panel tail, full spool), so a
+    /// test can end a silence period on demand instead of waiting for a real
+    /// command to print again.
+    #[cfg(test)]
+    pub(crate) fn push_output_for_test(&self, id: u64, chunk: &[u8]) {
+        let tasks = self.registry.running.lock().unwrap();
+        let Some(task) = tasks.iter().find(|task| task.id == id) else {
+            return;
+        };
+        TaskSpool::capture_append(task.output.as_ref(), task.spool.as_ref(), chunk);
     }
 
     /// Cancel a task with the source of the explicit cancellation request.
@@ -1082,6 +1191,8 @@ impl BackgroundTasks {
                     task.full_command = Some(command_for_detail);
                     task.shell_name = Some(shell_name.clone());
                     task.monitored = output_state_for_id.clone();
+                    // Diagnostic only: the timeout was applied at spawn.
+                    task.timeout = timeout;
                 }
             },
             move || async move {
@@ -1348,7 +1459,7 @@ impl BackgroundTasks {
     {
         let id = self.registry.next_id.fetch_add(1, Ordering::Relaxed);
         let started = format!("started background task {id}: {label}");
-        let started_at = std::time::Instant::now();
+        let started_at = tokio::time::Instant::now();
         let started_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
@@ -1412,6 +1523,7 @@ impl BackgroundTasks {
             monitored: None,
             started_at_ms,
             started_at,
+            timeout: None,
             exit: exit_slot,
             cancellation_source: None,
         });
