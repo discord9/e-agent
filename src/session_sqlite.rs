@@ -1033,41 +1033,64 @@ impl SqliteSession {
  WHEN 'background_completion' THEN concat(
   CASE WHEN json_type(wr.payload,'$.output')='text' THEN json_extract(wr.payload,'$.output') END,
   CASE WHEN json_type(wr.payload,'$.label')='text' THEN char(10)||json_extract(wr.payload,'$.label') END) END END"#;
-        let predicate = query
-            .query
-            .as_ref()
-            .map(|_| format!(" AND instr({text}, ?3) > 0"))
-            .unwrap_or_default();
-        let exact = " AND (?7 IS NULL OR seq = ?7)";
-        let cursor = " AND (?4 IS NULL OR workspace_id > ?4 OR (workspace_id = ?4 AND (session_id > ?5 OR (session_id = ?5 AND seq < ?6))))";
+        // One `instr` per literal term, joined by AND (`match_all`) or OR. The
+        // term placeholders start at `?3` (after workspace and session) and the
+        // cursor/page parameters are numbered after them; the main-session
+        // filter is a constant, so it binds no placeholder at all.
+        let count = query.terms.len();
+        let predicate = if count == 0 {
+            String::new()
+        } else {
+            let clauses = (0..count)
+                .map(|index| format!("instr({text}, ?{}) > 0", index + 3))
+                .collect::<Vec<_>>();
+            format!(
+                " AND ({})",
+                clauses.join(if query.match_all { " AND " } else { " OR " })
+            )
+        };
+        let after = query.terms.len() + 3;
+        let (after_workspace_at, after_session_at, after_seq_at) = (after, after + 1, after + 2);
+        let exact_at = after + 3;
+        let limit_at = after + 4;
+        let exact = format!(" AND (?{exact_at} IS NULL OR seq = ?{exact_at})");
+        let cursor = format!(
+            " AND (?{after_workspace_at} IS NULL OR workspace_id > ?{after_workspace_at} \
+             OR (workspace_id = ?{after_workspace_at} AND (session_id > ?{after_session_at} \
+             OR (session_id = ?{after_session_at} AND seq < ?{after_seq_at}))))"
+        );
+        // Main-session filtering happens BEFORE the winner grouping: winners
+        // are per `(workspace, session, seq)`, so dropping a whole session's
+        // rows cannot change any other session's winner. The fragment is
+        // constant (no bound value), so it never moves a `?k` placeholder.
+        let main_only =
+            crate::session_store::main_session_filter("session_id", query.main_sessions_only);
         let sql = format!(
             r#"WITH latest AS (
  SELECT workspace_id,session_id,seq,MAX(event_time_us) winner_time FROM session_entries
- WHERE (?1 IS NULL OR workspace_id=?1) AND (?2 IS NULL OR session_id=?2){exact}{cursor}
+ WHERE (?1 IS NULL OR workspace_id=?1) AND (?2 IS NULL OR session_id=?2){main_only}{exact}{cursor}
  GROUP BY workspace_id,session_id,seq
 ), winner_rows AS (
  SELECT e.workspace_id,e.session_id,e.seq,e.event_time_us,e.payload FROM session_entries e JOIN latest l
  ON e.workspace_id=l.workspace_id AND e.session_id=l.session_id AND e.seq=l.seq AND e.event_time_us=l.winner_time
 )
 SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHERE 1=1{predicate}
- ORDER BY workspace_id ASC, session_id ASC, seq DESC LIMIT ?8"#
+ ORDER BY workspace_id ASC, session_id ASC, seq DESC LIMIT ?{limit_at}"#
         );
+        let text_value = |value: &Option<String>| {
+            value
+                .clone()
+                .map(turso::Value::Text)
+                .unwrap_or(turso::Value::Null)
+        };
         let mut params = vec![
-            query
-                .workspace_id
-                .clone()
-                .map(turso::Value::Text)
-                .unwrap_or(turso::Value::Null),
-            query
-                .session_id
-                .clone()
-                .map(turso::Value::Text)
-                .unwrap_or(turso::Value::Null),
-            query
-                .query
-                .clone()
-                .map(turso::Value::Text)
-                .unwrap_or(turso::Value::Null),
+            text_value(&query.workspace_id),
+            text_value(&query.session_id),
+        ];
+        // `?3..` one parameter per literal term, in the order the predicate
+        // numbers them.
+        params.extend(query.terms.iter().cloned().map(turso::Value::Text));
+        params.extend([
             query
                 .after
                 .as_ref()
@@ -1088,7 +1111,7 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
                 .map(turso::Value::Integer)
                 .unwrap_or(turso::Value::Null),
             turso::Value::Integer(query.limit as i64),
-        ];
+        ]);
         let conn = self.conn.lock().await;
         let mut rows = conn
             .query(&sql, turso::params_from_iter(params.drain(..)))

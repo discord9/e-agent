@@ -52,13 +52,13 @@ impl Tool for History {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "history".into(),
-            description: "Read logical transcripts. An omitted `scope` means `session`; omitted `workspace_id`/`session_id` default to the current workspace/session (in session scope, a `workspace_id` other than the current workspace requires `session_id`). `list`/`search` return lightweight hits — `workspace_id`, `session_id`, `seq`, `kind` and a bounded `snippet` — plus `next_cursor`; the body is one `read` away, so pass the hit's `workspace_id`, `session_id` and `seq` to `read`, which reads exactly that entry and never substitutes another workspace's row. Only when `workspace_id` is omitted does `read` fall back: the current workspace first, then a store-wide lookup by session and that exact `seq`, which reports an ambiguity error instead of choosing one when several workspaces hold it. A page can carry fewer hits than `limit` and still have `next_cursor` (the page is byte-budgeted and snippets shrink first): keep paging until `next_cursor` is null. `read` returns the entry body (a background completion's `output`, a message's text). A body over 8 KiB that IS a single persisted field of the CURRENT session's entry is served head+tail with a `read_output ref=…` that pages the rest; any other long body — another session's, or a projection of several fields — is returned whole as `text` with a `note`, because `read_output` refs only resolve against this session. `global` searches this configured store only. `search` matches `query` literally and case-sensitively over User content, Assistant text and tool calls (tool name plus the unparsed argument JSON), Notice text, and background-completion output and label; it does not search tool results, reasoning, compaction summaries, or other fields. A search is bounded to 60 seconds and to a fixed scan window: a timeout or an exhausted window is an explicit error, never an empty or partial result.".into(),
+            description: "Read logical transcripts. An omitted `scope` means `session`; omitted `workspace_id`/`session_id` default to the current workspace/session (in session scope, a `workspace_id` other than the current workspace requires `session_id`). `list`/`search` return lightweight hits — `workspace_id`, `session_id`, `seq`, `kind` and a bounded `snippet` — plus `next_cursor`; the body is one `read` away, so pass the hit's `workspace_id`, `session_id` and `seq` to `read`, which reads exactly that entry and never substitutes another workspace's row. Only when `workspace_id` is omitted does `read` fall back: the current workspace first, then a store-wide lookup by session and that exact `seq`, which reports an ambiguity error instead of choosing one when several workspaces hold it. A page can carry fewer hits than `limit` and still have `next_cursor` (the page is byte-budgeted and snippets shrink first): keep paging until `next_cursor` is null. `read` returns the entry body (a background completion's `output`, a message's text). A body over 8 KiB that IS a single persisted field of the CURRENT session's entry is served head+tail with a `read_output ref=…` that pages the rest; any other long body — another session's, or a projection of several fields — is returned whole as `text` with a `note`, because `read_output` refs only resolve against this session. `global` searches this configured store only. `search` takes EXACTLY ONE of `query` (one literal), `all` (every literal must occur, AND) or `any` (at least one literal occurs, OR); every literal matches case-sensitively over User content, Assistant text and tool calls (tool name plus the unparsed argument JSON), Notice text, and background-completion output and label — it does not search tool results, reasoning, compaction summaries, or other fields. An empty string, an empty array, or more than one of `query`/`all`/`any` is an error. A `workspace` or `global` search covers MAIN sessions only by default — subagent transcripts (session ids starting `sub-`) are left out, because one delegate-heavy turn fills a page with child logs; pass `include_subagents: true` to search them too. `session` scope is unaffected: an explicit `session_id` (including a `sub-` one) is searched exactly as named. A search is bounded to 60 seconds and to a fixed scan window: a timeout or an exhausted window is an explicit error, never an empty or partial result.".into(),
             parameters: json!({
                 "type": "object",
                 "oneOf": [
                     {"type":"object","properties":{"action":{"const":"list"},"limit":{"type":"integer","minimum":1,"maximum":100},"scope":{"enum":["global","workspace","session"]},"workspace_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1},"cursor":{"type":"string","minLength":1}},"required":["action"],"additionalProperties":false},
                     {"type":"object","properties":{"action":{"const":"read"},"seq":{"type":"integer"},"scope":{"const":"session"},"workspace_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1}},"required":["action","seq"],"additionalProperties":false},
-                    {"type":"object","properties":{"action":{"const":"search"},"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":100},"scope":{"enum":["global","workspace","session"]},"workspace_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1},"cursor":{"type":"string","minLength":1}},"required":["action","query"],"additionalProperties":false}
+                    {"type":"object","properties":{"action":{"const":"search"},"query":{"type":"string","minLength":1},"all":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},"any":{"type":"array","items":{"type":"string","minLength":1},"minItems":1},"include_subagents":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":100},"scope":{"enum":["global","workspace","session"]},"workspace_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1},"cursor":{"type":"string","minLength":1}},"required":["action"],"oneOf":[{"required":["query"]},{"required":["all"]},{"required":["any"]}],"additionalProperties":false}
                 ]
             }),
         }
@@ -97,7 +97,13 @@ struct Args {
     action: String,
     limit: usize,
     seq: Option<i64>,
-    query: Option<String>,
+    /// Exact literal needles: the single `query`, or the `all`/`any` array.
+    /// Empty for `list`/`read`.
+    terms: Vec<String>,
+    /// `true` for one `query` and for `all`; `false` for `any`.
+    match_all: bool,
+    /// Search subagent transcripts too (workspace/global `search` only).
+    include_subagents: bool,
     scope: Option<Scope>,
     workspace_id: Option<String>,
     session_id: Option<String>,
@@ -217,12 +223,18 @@ async fn execute_scoped(
             serde_json::from_str::<Cursor>(raw).map_err(|_| "invalid history cursor".to_owned())
         })
         .transpose()?;
+    // ONE store-level condition, decided here and nowhere else: a workspace or
+    // global `search` hides subagent transcripts unless the caller asks for
+    // them. `session` scope names its session (a `sub-` id included), so it is
+    // never filtered, and `list` keeps browsing every session.
+    let main_sessions_only =
+        args.action == "search" && scope != Scope::Session && !args.include_subagents;
     if let Some(cursor) = &cursor {
         if cursor.action != args.action
             || cursor.scope != scope
             || cursor.workspace_id != workspace_id
             || cursor.session_id != session_id
-            || cursor.query_hash != query_digest(args.query.as_deref())
+            || cursor.query_hash != query_digest(&args.terms, args.match_all, main_sessions_only)
         {
             return Err("history cursor does not match this request".into());
         }
@@ -251,7 +263,9 @@ async fn execute_scoped(
             .query_history(&HistoryQuery {
                 workspace_id: workspace_id.clone(),
                 session_id: session_id.clone(),
-                query: args.query.clone(),
+                terms: args.terms.clone(),
+                match_all: args.match_all,
+                main_sessions_only,
                 after: cursor.as_ref().map(|c| {
                     (
                         c.after_workspace.clone(),
@@ -296,6 +310,14 @@ async fn execute_scoped(
                 break;
             }
             for (workspace, session) in keys {
+                // A subagent session is skipped WITHOUT counting or scanning
+                // its rows — the same condition the SQL backends apply — and
+                // the paging key still advances so the next key page starts
+                // after it.
+                if main_sessions_only && crate::session_store::is_subagent_session(&session) {
+                    after = Some((workspace, session));
+                    continue;
+                }
                 let loaded = store
                     .load_history_session(root, &workspace, &session)
                     .await
@@ -317,9 +339,8 @@ async fn execute_scoped(
                         return Err(window_exhausted(scanned));
                     }
                     if args.action == "search"
-                        && !searchable_content(entry).is_some_and(|text| {
-                            text.contains(args.query.as_deref().expect("search query"))
-                        })
+                        && !searchable_content(entry)
+                            .is_some_and(|text| terms_match(&text, &args.terms, args.match_all))
                     {
                         continue;
                     }
@@ -341,9 +362,16 @@ async fn execute_scoped(
     }
     page.truncate(args.limit);
     let cursor_for = |rendered: &[HistoryEntry]| {
-        next_cursor_for(&args, scope, &workspace_id, &session_id, rendered)
+        next_cursor_for(
+            &args,
+            scope,
+            &workspace_id,
+            &session_id,
+            main_sessions_only,
+            rendered,
+        )
     };
-    Ok(render_page(&page, args.query.as_deref(), more, &cursor_for))
+    Ok(render_page(&page, &args.terms, more, &cursor_for))
 }
 
 /// Read one hit's body. A hit carries its full provenance — `workspace_id`,
@@ -413,7 +441,9 @@ async fn load_exact(
             .query_history(&HistoryQuery {
                 workspace_id,
                 session_id,
-                query: None,
+                terms: Vec::new(),
+                match_all: true,
+                main_sessions_only: false,
                 after: None,
                 after_event_time: None,
                 exact_seq: Some(seq),
@@ -567,7 +597,7 @@ fn read_body(entry: &SessionEntry) -> (String, Option<FieldId>) {
 /// returned whole rather than mangled.
 fn render_page(
     page: &[HistoryEntry],
-    query: Option<&str>,
+    terms: &[String],
     more: bool,
     cursor_for: &dyn Fn(&[HistoryEntry]) -> Option<String>,
 ) -> String {
@@ -576,7 +606,7 @@ fn render_page(
     loop {
         let hits = page[..take]
             .iter()
-            .map(|entry| hit_value(entry, query, chars))
+            .map(|entry| hit_value(entry, terms, chars))
             .collect::<Vec<_>>();
         let cursor = (more || take < page.len())
             .then(|| cursor_for(&page[..take]))
@@ -594,18 +624,33 @@ fn render_page(
     }
 }
 
-fn hit_value(entry: &HistoryEntry, query: Option<&str>, snippet_chars: usize) -> Value {
-    let text = match query {
-        Some(_) => searchable_content(&entry.entry).unwrap_or_else(|| preview_text(&entry.entry)),
-        None => preview_text(&entry.entry),
+fn hit_value(entry: &HistoryEntry, terms: &[String], snippet_chars: usize) -> Value {
+    // A search hit is excerpted from the SAME projection it matched (a
+    // `list` hit keeps the readable preview).
+    let text = if terms.is_empty() {
+        preview_text(&entry.entry)
+    } else {
+        searchable_content(&entry.entry).unwrap_or_else(|| preview_text(&entry.entry))
     };
     json!({
         "workspace_id": entry.workspace_id,
         "session_id": entry.session_id,
         "seq": entry.seq,
         "kind": hit_kind(&entry.entry),
-        "snippet": snippet(&text, query, snippet_chars),
+        "snippet": snippet(&text, matched_needle(&text, terms), snippet_chars),
     })
+}
+
+/// The term a hit's snippet should be centred on: the one that occurs EARLIEST
+/// in `text`, so a multi-term match shows a window around real content. A term
+/// only present across a projected field join has no contiguous occurrence and
+/// is skipped here ([`match_offset`] falls back to its longest line).
+fn matched_needle<'a>(text: &str, terms: &'a [String]) -> Option<&'a str> {
+    terms
+        .iter()
+        .filter_map(|term| text.find(term.as_str()).map(|at| (at, term.as_str())))
+        .min_by_key(|(at, _)| *at)
+        .map(|(_, term)| term)
 }
 
 /// The `kind` a hit carries: the entry kind, refined to the message ROLE so a
@@ -672,10 +717,28 @@ fn match_offset(text: &str, needle: Option<&str>) -> usize {
         .map_or(0, |byte| text[..byte].chars().count())
 }
 
-/// The first 16 hex digits of the request's query: a cursor carries this instead
-/// of the query text, so paging never spends the response budget on the needle.
-fn query_digest(query: Option<&str>) -> Option<String> {
-    query.map(|query| crate::agent::image_sha256(query.as_bytes())[..16].to_owned())
+/// The first 16 hex digits of the request's search specification: a cursor
+/// carries this instead of the needles, so paging never spends the response
+/// budget on the query. It covers the join mode and the exclusion target too —
+/// a cursor must not be reusable under a different filter.
+///
+/// Each term is LENGTH-PREFIXED rather than delimiter-joined: a term is an
+/// arbitrary literal (it can contain any separator), and `["ab","c"]` must not
+/// hash like `["a","bc"]`.
+fn query_digest(terms: &[String], match_all: bool, main_sessions_only: bool) -> Option<String> {
+    if terms.is_empty() {
+        return None;
+    }
+    let mut material = format!(
+        "{}{}",
+        if match_all { "all" } else { "any" },
+        if main_sessions_only { "-main" } else { "-all" }
+    );
+    for term in terms {
+        material.push_str(&format!(":{}:", term.len()));
+        material.push_str(term);
+    }
+    Some(crate::agent::image_sha256(material.as_bytes())[..16].to_owned())
 }
 
 fn longest_line(needle: &str) -> Option<&str> {
@@ -709,6 +772,7 @@ fn next_cursor_for(
     scope: Scope,
     workspace_id: &Option<String>,
     session_id: &Option<String>,
+    main_sessions_only: bool,
     rendered: &[HistoryEntry],
 ) -> Option<String> {
     rendered.last().map(|entry| {
@@ -717,7 +781,7 @@ fn next_cursor_for(
             scope,
             workspace_id: workspace_id.clone(),
             session_id: session_id.clone(),
-            query_hash: query_digest(args.query.as_deref()),
+            query_hash: query_digest(&args.terms, args.match_all, main_sessions_only),
             after_workspace: entry.workspace_id.clone(),
             after_session: entry.session_id.clone(),
             after_seq: entry.seq,
@@ -749,6 +813,19 @@ fn ordered_entries(entries: &[(i64, SessionEntry)]) -> Vec<(i64, &SessionEntry)>
     out.sort_by_key(|a| std::cmp::Reverse(a.0));
     out
 }
+
+/// The ONE exact-match rule every backend shares: each term is a case-sensitive
+/// literal substring of the projection, and the terms are joined by AND
+/// (`match_all`) or OR. SQL backends run their own equivalent predicate for the
+/// same terms, so a candidate they accept is kept or dropped here identically.
+pub(crate) fn terms_match(text: &str, terms: &[String], match_all: bool) -> bool {
+    if match_all {
+        terms.iter().all(|term| text.contains(term.as_str()))
+    } else {
+        terms.iter().any(|term| text.contains(term.as_str()))
+    }
+}
+
 /// Searchable text projection: User content, Assistant content plus every
 /// tool call's name and raw argument string, Notice text, and a background
 /// completion's `output` plus its `label`.
@@ -825,6 +902,9 @@ fn parse_arguments(arguments: &Value) -> Result<Args, String> {
         _ => &[
             "action",
             "query",
+            "all",
+            "any",
+            "include_subagents",
             "limit",
             "scope",
             "workspace_id",
@@ -872,6 +952,29 @@ fn parse_arguments(arguments: &Value) -> Result<Args, String> {
                 .ok_or("history `seq` must be an integer")
         })
         .transpose()?;
+    // `query` / `all` / `any` are three spellings of the same thing and exactly
+    // one selects the search; `query` is the single-literal form kept for
+    // backward compatibility.
+    let terms_of = |key: &str| -> Result<Option<Vec<String>>, String> {
+        let Some(value) = object.get(key) else {
+            return Ok(None);
+        };
+        let list = value
+            .as_array()
+            .ok_or_else(|| format!("history `{key}` must be an array of non-empty strings"))?;
+        if list.is_empty() {
+            return Err(format!("history `{key}` must not be empty"));
+        }
+        list.iter()
+            .map(|item| {
+                item.as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("history `{key}` must contain only non-empty strings"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    };
     let query = object
         .get("query")
         .map(|v| {
@@ -881,11 +984,34 @@ fn parse_arguments(arguments: &Value) -> Result<Args, String> {
                 .ok_or("history `query` must be a non-empty string")
         })
         .transpose()?;
+    let any = terms_of("any")?;
+    let all = terms_of("all")?;
+    let (terms, match_all) = match (query, all, any) {
+        // A single literal (`query`) and `all` are AND; `any` is OR. For one
+        // term the join is irrelevant, so `query` keeps the previous behavior
+        // whatever the flag says.
+        (Some(query), None, None) => (vec![query], true),
+        (None, Some(all), None) => (all, true),
+        (None, None, Some(any)) => (any, false),
+        _ => {
+            if action == "search" {
+                return Err(
+                    "history search requires exactly one of `query` (a string), `all` (every \
+                     literal must match) or `any` (at least one literal must match)"
+                        .into(),
+                );
+            }
+            (Vec::new(), true)
+        }
+    };
+    let include_subagents = match object.get("include_subagents") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or("history `include_subagents` must be a boolean")?,
+    };
     if action == "read" && seq.is_none() {
         return Err("history read requires `seq` (an integer)".into());
-    }
-    if action == "search" && query.is_none() {
-        return Err("history search requires `query` (a non-empty string)".into());
     }
     let workspace_id = id("workspace_id")?;
     let session_id = id("session_id")?;
@@ -909,7 +1035,9 @@ fn parse_arguments(arguments: &Value) -> Result<Args, String> {
         action,
         limit,
         seq,
-        query,
+        terms,
+        match_all,
+        include_subagents,
         scope,
         workspace_id,
         session_id,
@@ -1000,12 +1128,20 @@ mod tests {
     fn description_states_the_search_matching_contract() {
         let description = History.spec().description;
         for phrase in [
-            "literally and case-sensitively",
+            "case-sensitively",
+            "EXACTLY ONE of `query`",
+            "`all` (every literal must occur, AND)",
+            "`any` (at least one literal occurs, OR)",
+            "MAIN sessions only by default",
+            "`include_subagents: true`",
+            "`session` scope is unaffected",
             "User content",
             "Assistant text and tool calls",
             "unparsed argument JSON",
             "Notice text",
             "does not search tool results, reasoning",
+            "60 seconds",
+            "scan window",
         ] {
             assert!(description.contains(phrase), "{description}");
         }
@@ -1611,6 +1747,430 @@ mod tests {
         assert_eq!(foreign["entries"][0]["snippet"], json!("9276 other"));
     }
 
+    /// `all` is AND over the literals and `any` is OR over the same literals;
+    /// both stay literal and case-sensitive, and a page cursor is bound to the
+    /// search specification that produced it.
+    #[tokio::test]
+    async fn all_and_any_join_the_literals_with_and_or() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        SessionStore::Jsonl
+            .append(
+                &root,
+                "current",
+                &[
+                    notice("tsid hash both"),
+                    notice("tsid only"),
+                    notice("hash only"),
+                    notice("neither"),
+                    notice("TSID HASH upper"),
+                ],
+            )
+            .await
+            .unwrap();
+        let hits = |args: Value| {
+            let root = root.clone();
+            async move {
+                let value: Value = serde_json::from_str(
+                    &execute(&SessionStore::Jsonl, &root, "current", &args)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                value["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|entry| entry["seq"].as_i64().unwrap())
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(
+            hits(json!({"action":"search","all":["tsid","hash"]})).await,
+            vec![0],
+            "AND keeps only the entry carrying every literal"
+        );
+        assert_eq!(
+            hits(json!({"action":"search","any":["tsid","hash"]})).await,
+            vec![2, 1, 0],
+            "OR keeps every entry carrying either literal"
+        );
+        assert_eq!(
+            hits(json!({"action":"search","query":"tsid"})).await,
+            vec![1, 0],
+            "the single-literal form is the old behavior verbatim"
+        );
+        assert_eq!(
+            hits(json!({"action":"search","all":["TSID","HASH"]})).await,
+            vec![4],
+            "terms stay case-sensitive"
+        );
+        // A page cut by the byte budget still ends on a cursor, and that cursor
+        // is not reusable under a DIFFERENT search specification.
+        let first = hits(json!({"action":"search","any":["tsid","hash"],"limit":1})).await;
+        assert_eq!(first, vec![2]);
+        let page: Value = serde_json::from_str(
+            &execute(
+                &SessionStore::Jsonl,
+                &root,
+                "current",
+                &json!({"action":"search","any":["tsid","hash"],"limit":1}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let cursor = page["next_cursor"].as_str().unwrap().to_owned();
+        let rest: Value = serde_json::from_str(
+            &execute(
+                &SessionStore::Jsonl,
+                &root,
+                "current",
+                &json!({"action":"search","any":["tsid","hash"],"limit":1,"cursor":cursor}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rest["entries"][0]["seq"], json!(1));
+        let mismatch = execute(
+            &SessionStore::Jsonl,
+            &root,
+            "current",
+            &json!({"action":"search","all":["tsid","hash"],"cursor":cursor}),
+        )
+        .await
+        .unwrap_err();
+        assert!(mismatch.contains("does not match"), "{mismatch}");
+    }
+
+    /// A workspace/global `search` covers MAIN sessions only unless
+    /// `include_subagents: true`: one delegate-heavy turn would otherwise fill a
+    /// page with child transcripts. Session scope names its session, so an
+    /// explicit `sub-` id stays readable.
+    #[tokio::test]
+    async fn search_hides_subagent_sessions_unless_requested() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::Jsonl;
+        // `sub-child` is a subagent transcript; `Sub-team` merely reads like one
+        // (the prefix is a naming convention, not an identity) and stays a main
+        // session, exactly as the SQL backends' case-sensitive predicate keeps it.
+        for session in ["current", "sub-child", "Sub-team"] {
+            store
+                .append(temp.path(), session, &[notice("9276 marker")])
+                .await
+                .unwrap();
+        }
+        let sessions = |args: Value| {
+            let root = temp.path().to_path_buf();
+            async move {
+                let value: Value = serde_json::from_str(
+                    &execute(&SessionStore::Jsonl, &root, "current", &args)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                value["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|entry| entry["session_id"].as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            }
+        };
+        for scope in ["workspace", "global"] {
+            assert_eq!(
+                sessions(json!({"action":"search","scope":scope,"query":"9276"})).await,
+                vec!["Sub-team".to_owned(), "current".to_owned()],
+                "a default page holds main sessions only, case-sensitively"
+            );
+            assert_eq!(
+                sessions(
+                    json!({"action":"search","scope":scope,"query":"9276","include_subagents":true})
+                )
+                .await,
+                vec![
+                    "Sub-team".to_owned(),
+                    "current".to_owned(),
+                    "sub-child".to_owned()
+                ],
+                "the flag brings the child transcripts back"
+            );
+        }
+        // Naming the session beats the default: a `sub-` id is searched as-is.
+        assert_eq!(
+            sessions(
+                json!({"action":"search","scope":"session","session_id":"sub-child","query":"9276"})
+            )
+            .await,
+            vec!["sub-child".to_owned()]
+        );
+        // …and so is `read` of one of its entries.
+        let read: Value = serde_json::from_str(
+            &execute(
+                &store,
+                temp.path(),
+                "current",
+                &json!({"action":"read","scope":"session","session_id":"sub-child","seq":0}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read["text"], json!("9276 marker"));
+    }
+
+    /// The emitted JSON schema has to say what the parser enforces: a search
+    /// states `oneOf` over the three selector spellings, so a provider-side
+    /// validator rejects "none" and "several" BEFORE the call is made instead of
+    /// leaving it to a tool error.
+    ///
+    /// The check below evaluates the schema's own JSON (`oneOf`, `required`,
+    /// `additionalProperties`, `minLength`, `minItems`) for the same inputs the
+    /// parser sees, so the two surfaces cannot drift apart silently.
+    #[test]
+    fn schema_and_parser_agree_on_the_three_way_selector() {
+        let parameters = History.spec().parameters;
+        let search = &parameters["oneOf"][2];
+        let branches = search["oneOf"]
+            .as_array()
+            .expect("the search variant declares its three-way choice");
+        assert_eq!(branches.len(), 3, "{search}");
+        for (branch, key) in branches.iter().zip(["query", "all", "any"]) {
+            assert_eq!(branch["required"], json!([key]), "{branch}");
+        }
+
+        for arguments in [
+            json!({"action":"search"}),
+            json!({"action":"search","query":"x"}),
+            json!({"action":"search","all":["x"]}),
+            json!({"action":"search","any":["x"]}),
+            json!({"action":"search","query":"x","all":["y"]}),
+            json!({"action":"search","all":["y"],"any":["z"]}),
+            json!({"action":"search","query":"x","all":["y"],"any":["z"]}),
+            json!({"action":"search","query":""}),
+            json!({"action":"search","all":[]}),
+            json!({"action":"search","any":[""]}),
+            json!({"action":"search","all":"x"}),
+            json!({"action":"search","query":"x","exclude_session":true}),
+            json!({"action":"search","any":["a","b"],"limit":3}),
+        ] {
+            let schema_ok = schema_allows_search(search, &arguments);
+            let parser_ok = parse_arguments(&arguments).is_ok();
+            assert_eq!(
+                schema_ok, parser_ok,
+                "schema and parser disagree on {arguments}: schema {schema_ok}, parser {parser_ok}"
+            );
+        }
+    }
+
+    /// Evaluate the schema keywords that decide a search's shape, straight from
+    /// the emitted JSON: `additionalProperties`, `required`, the selector
+    /// constraints (`minLength` / `minItems` / item `minLength`) and the
+    /// three-way `oneOf`. A full JSON-Schema implementation is not needed here —
+    /// only the part the parser also enforces.
+    fn schema_allows_search(search: &Value, arguments: &Value) -> bool {
+        let Some(object) = arguments.as_object() else {
+            return false;
+        };
+        let properties = search["properties"].as_object().expect("properties");
+        if object.keys().any(|key| !properties.contains_key(key)) {
+            return false;
+        }
+        for key in search["required"].as_array().expect("required") {
+            if !object.contains_key(key.as_str().expect("required key")) {
+                return false;
+            }
+        }
+        for key in ["query", "all", "any"] {
+            let Some(value) = object.get(key) else {
+                continue;
+            };
+            let property = &properties[key];
+            let min_length = |value: &Value, keyword: &str| {
+                value.as_str().is_some_and(|text| {
+                    text.chars().count() >= property[keyword].as_u64().unwrap_or(0) as usize
+                })
+            };
+            match key {
+                "query" => {
+                    if !min_length(value, "minLength") {
+                        return false;
+                    }
+                }
+                _ => {
+                    let Some(items) = value.as_array() else {
+                        return false;
+                    };
+                    if items.len() < property["minItems"].as_u64().unwrap_or(0) as usize {
+                        return false;
+                    }
+                    let item_min = property["items"]["minLength"].as_u64().unwrap_or(0) as usize;
+                    if items.iter().any(|item| {
+                        item.as_str()
+                            .is_none_or(|text| text.chars().count() < item_min)
+                    }) {
+                        return false;
+                    }
+                }
+            }
+        }
+        // `oneOf`: exactly one of the three `required` branches may hold.
+        let satisfied = search["oneOf"]
+            .as_array()
+            .expect("oneOf")
+            .iter()
+            .filter(|branch| {
+                branch["required"]
+                    .as_array()
+                    .expect("branch required")
+                    .iter()
+                    .all(|key| object.contains_key(key.as_str().expect("branch key")))
+            })
+            .count();
+        satisfied == 1
+    }
+
+    /// A workspace whose subagent transcripts spill past ONE key page (the JSONL
+    /// scan fetches 32 session keys at a time) must still reach the main sessions
+    /// behind them. Skipping a `sub-` session advances the paging key, so a
+    /// default search neither loses a page nor loops on the same key batch; with
+    /// `include_subagents` the same pages must reach every transcript.
+    #[tokio::test]
+    async fn default_search_pages_past_more_than_one_key_page() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::Jsonl;
+        // 40 subagent transcripts, all sorting BEFORE the one main session, so a
+        // scan that fails to advance past the skipped keys never reaches it.
+        for index in 0..40 {
+            store
+                .append(
+                    temp.path(),
+                    &format!("sub-{index:02}"),
+                    &[notice("9276 child")],
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .append(temp.path(), "z-main", &[notice("9276 main")])
+            .await
+            .unwrap();
+        let mut cursor: Option<String> = None;
+        let mut hits = Vec::new();
+        // Bounded: a scan that loops forever would also fail here instead of
+        // hanging the suite.
+        for _ in 0..10 {
+            let mut arguments =
+                json!({"action":"search","scope":"workspace","query":"9276","limit":5});
+            if let Some(cursor) = &cursor {
+                arguments["cursor"] = json!(cursor);
+            }
+            let value: Value = serde_json::from_str(
+                &execute(&SessionStore::Jsonl, temp.path(), "z-main", &arguments)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            hits.extend(
+                value["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|entry| entry["session_id"].as_str().unwrap().to_owned()),
+            );
+            match value["next_cursor"].as_str() {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => break,
+            }
+        }
+        assert_eq!(
+            hits,
+            vec!["z-main".to_owned()],
+            "one page past the subagent keys, no repeats, no lost page"
+        );
+
+        // The same workspace with subagents included pages through all 41.
+        let mut cursor: Option<String> = None;
+        let mut sessions = Vec::new();
+        for _ in 0..16 {
+            let mut arguments = json!({"action":"search","scope":"workspace","query":"9276","limit":10,"include_subagents":true});
+            if let Some(cursor) = &cursor {
+                arguments["cursor"] = json!(cursor);
+            }
+            let value: Value = serde_json::from_str(
+                &execute(&SessionStore::Jsonl, temp.path(), "z-main", &arguments)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            sessions.extend(
+                value["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|entry| entry["session_id"].as_str().unwrap().to_owned()),
+            );
+            match value["next_cursor"].as_str() {
+                Some(next) => cursor = Some(next.to_owned()),
+                None => break,
+            }
+        }
+        sessions.sort();
+        sessions.dedup();
+        assert_eq!(
+            sessions.len(),
+            41,
+            "every transcript is reachable once the subagents are in scope"
+        );
+        assert!(sessions.contains(&"z-main".to_owned()));
+    }
+
+    /// `query` / `all` / `any` are three spellings of one filter and exactly one
+    /// of them selects the search; empties are errors, never "match everything".
+    #[test]
+    fn search_requires_exactly_one_of_query_all_any() {
+        for arguments in [
+            json!({"action":"search"}),
+            json!({"action":"search","query":"x","all":["y"]}),
+            json!({"action":"search","query":"x","any":["y"]}),
+            json!({"action":"search","all":["y"],"any":["z"]}),
+            json!({"action":"search","query":"x","all":["y"],"any":["z"]}),
+            json!({"action":"search","query":""}),
+            json!({"action":"search","all":[]}),
+            json!({"action":"search","any":[]}),
+            json!({"action":"search","all":[""]}),
+            json!({"action":"search","any":["x",""]}),
+            json!({"action":"search","all":"x"}),
+            json!({"action":"search","query":"x","include_subagents":"yes"}),
+            // `exclude_session` is gone: an unknown field, never a silent no-op.
+            json!({"action":"search","query":"x","exclude_session":true}),
+            json!({"action":"list","all":["x"]}),
+            json!({"action":"list","include_subagents":true}),
+        ] {
+            assert!(
+                parse_arguments(&arguments).is_err(),
+                "must be rejected: {arguments}"
+            );
+        }
+        let args = parse_arguments(&json!({"action":"search","query":"x"})).unwrap();
+        assert_eq!(args.terms, vec!["x".to_owned()]);
+        assert!(args.match_all, "one literal is trivially AND");
+        assert!(!args.include_subagents, "main sessions are the default");
+        let args = parse_arguments(&json!({"action":"search","all":["a","b"]})).unwrap();
+        assert_eq!(args.terms, vec!["a".to_owned(), "b".to_owned()]);
+        assert!(args.match_all);
+        let args = parse_arguments(&json!({"action":"search","any":["a","b"]})).unwrap();
+        assert_eq!(args.terms, vec!["a".to_owned(), "b".to_owned()]);
+        assert!(!args.match_all);
+        assert!(!args.include_subagents);
+        assert!(
+            parse_arguments(&json!({"action":"search","any":["a"],"include_subagents":true}))
+                .unwrap()
+                .include_subagents
+        );
+    }
+
     #[tokio::test]
     async fn cursor_interops_between_omitted_and_explicit_selectors() {
         let temp = tempfile::tempdir().unwrap();
@@ -2021,7 +2581,7 @@ mod tests {
                 (ws_b.clone(), "z".into(), 0)
             ]
         );
-        let second_page: Value = serde_json::from_str(&execute(&current, &a, "same", &json!({"action":"search","scope":"global","query":"needle","limit":1,"cursor":serde_json::to_string(&Cursor { action: "search".into(), scope: Scope::Global, workspace_id: None, session_id: None, query_hash: query_digest(Some("needle")), after_workspace: ws_a.clone(), after_session: "same".into(), after_seq: 0, after_event_time: None }) .unwrap()})).await.unwrap()).unwrap();
+        let second_page: Value = serde_json::from_str(&execute(&current, &a, "same", &json!({"action":"search","scope":"global","query":"needle","limit":1,"cursor":serde_json::to_string(&Cursor { action: "search".into(), scope: Scope::Global, workspace_id: None, session_id: None, query_hash: query_digest(&["needle".to_owned()], true, true), after_workspace: ws_a.clone(), after_session: "same".into(), after_seq: 0, after_event_time: None }) .unwrap()})).await.unwrap()).unwrap();
         assert!(!second_page["entries"].as_array().unwrap().is_empty());
         let selected: Value = serde_json::from_str(&execute(&current,&a,"same",&json!({"action":"read","scope":"session","workspace_id":ws_b,"session_id":"same","seq":0})).await.unwrap()).unwrap();
         assert_eq!(selected["text"], "needle b0");
@@ -2796,7 +3356,7 @@ mod tests {
                     scope: Scope::Workspace,
                     workspace_id: Some(long_workspace.clone()),
                     session_id: None,
-                    query_hash: query_digest(Some("needle")),
+                    query_hash: query_digest(&["needle".to_owned()], true, true),
                     after_workspace: entry.workspace_id.clone(),
                     after_session: entry.session_id.clone(),
                     after_seq: entry.seq,
@@ -2805,7 +3365,7 @@ mod tests {
                 .expect("cursor serializes")
             })
         };
-        let body = render_page(&page, Some("needle"), true, &cursor_for);
+        let body = render_page(&page, &["needle".to_owned()], true, &cursor_for);
         assert!(
             body.len() <= HISTORY_RESPONSE_BYTES,
             "a long-but-real path still fits the budget: {} bytes",
@@ -2824,9 +3384,12 @@ mod tests {
             event_time: None,
             entry: notice("needle"),
         };
-        let body = render_page(std::slice::from_ref(&huge), Some("needle"), false, &|_| {
-            None
-        });
+        let body = render_page(
+            std::slice::from_ref(&huge),
+            &["needle".to_owned()],
+            false,
+            &|_| None,
+        );
         let value: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
             value["entries"].as_array().unwrap().len(),
