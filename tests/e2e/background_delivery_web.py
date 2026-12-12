@@ -33,6 +33,7 @@ Run (never builds Rust):
 import asyncio
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -55,10 +56,20 @@ DEFAULT_BROWSER = Path(
 PROMPT = "ARCHIVED-ONLY-ACCEPTANCE"
 KEEPER_TITLE = "arch-keeper-title"
 KEEPER_COMMAND = "sleep 300"
-QUICK_TITLES = ("arch-one-title", "arch-two-title")
-QUICK_COMMANDS = ("sleep 0.3; printf 'arch-%s-one' task",
-                  "sleep 0.6; printf 'arch-%s-two' task")
-QUICK_MARKS = ("arch-task-one", "arch-task-two")   # built by the command
+# The idle batch Notice shape is fixed by tests/e2e/background_delivery_acceptance.py.
+BATCH_HEADER = "[background completions delivered as a batch]"
+BACKGROUND_REMINDER_START = "Continue independent work if available; otherwise end your turn."
+LONG_HEAD = "REPORT-ONE-HEAD"
+LONG_MIDDLE = "REPORT-ONE-MIDDLE-MARKER"     # beyond the bounded preview
+SHORT_BODY = "REPORT-TWO-BODY"
+QUICK_TITLES = ("long-bg", "short-bg")
+# Marks are assembled at run time so the command text never contains them.
+QUICK_COMMANDS = (
+    "sleep 0.3; printf 'REPORT-ONE-%s\n' HEAD; head -c 2048 /dev/zero | tr '\\0' 'x';"
+    " printf '\nREPORT-ONE-%s\n' MIDDLE-MARKER",
+    "sleep 0.6; printf 'REPORT-TWO-%s' BODY",
+)
+QUICK_MARKS = (LONG_HEAD, LONG_MIDDLE, SHORT_BODY)
 FOREGROUND_COMMAND = "sleep 2"
 STREAM_BEFORE = "turn-before-"
 STREAM_AFTER = "turn-after"
@@ -315,12 +326,17 @@ async def install_event_recorder(page):
       const original = applyLiveEvent;
       applyLiveEvent = function (name, payload) {
         if (name === "BackgroundCompleted" || name === "BackgroundCompletionNotice") {
+          const before = document.querySelectorAll("#messages .notice").length;
+          const result = original(name, payload);
+          const after = document.querySelectorAll("#messages .notice").length;
           window.__bgEvents.push({
             name: name,
             payload: payload,
-            notices: document.querySelectorAll("#messages .notice").length,
+            notices_before: before,
+            notices_after: after,
             chat: document.getElementById("messages").innerText || "",
           });
+          return result;
         }
         return original(name, payload);
       };
@@ -381,6 +397,20 @@ async def wait_finished_row(page, title, timeout=40000):
         arg=title, timeout=timeout)
 
 
+def persisted_notice_texts(entries):
+    return [str(entry.get("text") or "") for entry in entries
+            if entry.get("type") == "notice"]
+
+
+async def completion_cards(page):
+    """Chat nodes that render a completion report (not the start reminder)."""
+    return await page.evaluate("""() => [...document.querySelectorAll("#messages .notice")]
+        .filter((node) => node.classList.contains("delegate-complete")
+                       || node.textContent.includes("后台任务")
+                       || node.querySelector(".notice-output"))
+        .map((node) => node.innerText)""")
+
+
 def no_completion_report(chat):
     return not any(mark in chat for mark in QUICK_MARKS) and "后台任务" not in chat
 
@@ -398,8 +428,9 @@ async def run_real_case(browser, base, token, html, session_id):
         await open_task_panel(page)
         await wait_chat_text(page, STREAM_BEFORE)
 
-        # 1. Tool-continuation safe point: the completions are already durable,
-        #    the panel already shows real finished rows, the chat stays clean.
+        # 1. Tool-continuation safe point: the completions are durable (and the
+        #    panel has real finished rows), while the chat shows only the start
+        #    reminder -- never a batch header, report body or completion card.
         await wait_for("tool-continuation safe point",
                        lambda: MockHandler.safe_point.is_set(), timeout=60)
         await wait_for("persisted completions at the safe point",
@@ -410,54 +441,99 @@ async def run_real_case(browser, base, token, html, session_id):
             entry = completions_with(entries, mark)[-1]
             if entry.get("archived_only") is not True:
                 fail(f"new Main completion lacks archived_only:true: {entry!r}")
+
+        # The start reminder (BACKGROUND_REMINDER) is the only notice that may
+        # exist here; wait for it so the baseline is deterministic.
+        await page.wait_for_function(
+            "t => [...document.querySelectorAll('#messages .notice')]"
+            ".some((node) => node.innerText.includes(t))",
+            arg=BACKGROUND_REMINDER_START, timeout=30000)
+        baseline_notices = await notice_texts(page)
+        baseline_persisted = persisted_notice_texts(entries)
+        dom_sample = (await page.evaluate(
+            "() => document.getElementById('messages').innerText || ''"))[:400]
+        print("SAFE-POINT chat notices:", json.dumps(baseline_notices, ensure_ascii=False)[:600])
+        print("SAFE-POINT persisted notices:",
+              json.dumps(baseline_persisted, ensure_ascii=False)[:600])
+        print("SAFE-POINT chat DOM sample:", json.dumps(dom_sample, ensure_ascii=False))
+
+        # The only safe-point notice is the start reminder: distinguish it from
+        # a premature batch delivery.
+        if not any(BACKGROUND_REMINDER_START in text for text in baseline_persisted):
+            fail(f"safe-point persisted notices are not the start reminder: "
+                 f"{baseline_persisted!r}")
+        for text in baseline_notices + baseline_persisted:
+            if text.startswith(BATCH_HEADER):
+                fail(f"batch delivery arrived during the active turn: {text!r}")
+            if any(mark in text for mark in QUICK_MARKS):
+                fail(f"completion report body leaked into a notice: {text!r}")
         chat = await chat_text(page)
+        if BATCH_HEADER in chat:
+            fail(f"batch header visible during the active turn: {chat!r}")
         if not no_completion_report(chat):
             fail(f"archived-only completion was inserted into the active chat: {chat!r}")
-        if await chat_notice_count(page) != 0:
-            fail("a completion notice was painted while Main was still active")
+        cards = await completion_cards(page)
+        if cards:
+            fail(f"a completion card was painted while Main was active: {cards!r}")
         bubbles = await assistant_bubbles(page)
         if not any(STREAM_BEFORE in text for text in bubbles):
             fail(f"streaming reply bubble missing: {bubbles!r}")
-        # Real finished rows (not merely the running count dropping).
+
+        # Real finished rows at the tool continuation (not just running rows).
         for title in QUICK_TITLES:
             await wait_finished_row(page, title, timeout=30000)
         rows = await visible_live_rows(page)
         if len(rows) != 1 or KEEPER_COMMAND not in (rows[0] or ""):
             fail(f"live panel should keep only the keeper task: {rows!r}")
+
+        # 2. The turn finishes as one unbroken bubble. Recorded archived events
+        #    must never have changed the chat notice count.
+        await wait_chat_text(page, STREAM_AFTER, timeout=60000)
+        bubbles = await assistant_bubbles(page)
+        if not any(STREAM_BEFORE in text and STREAM_AFTER in text for text in bubbles):
+            fail(f"completion events interrupted the streaming reply: {bubbles!r}")
         arrivals = [event for event in await recorded_events(page)
                     if event.get("name") in ("BackgroundCompleted", "BackgroundCompletionNotice")]
-        if not arrivals:
-            fail("no live completion event observed at the safe point")
         archived = [event for event in arrivals
                     if (event.get("payload") or {}).get("archived_only") is True]
         if not archived:
             fail(f"live completion events carried no archived_only:true: {arrivals!r}")
         for event in archived:
-            if not no_completion_report(event.get("chat") or "") or event.get("notices"):
+            if event.get("notices_before") != event.get("notices_after"):
+                fail(f"archived_only event changed the chat notice count: {event!r}")
+            if not no_completion_report(event.get("chat") or ""):
                 fail(f"archived_only live event painted a chat report: {event!r}")
 
-        # 2. The turn finishes as one unbroken bubble, then Main goes idle and
-        #    exactly one ordinary persisted Notice (the batch summary) arrives.
-        await wait_chat_text(page, STREAM_AFTER, timeout=60000)
-        bubbles = await assistant_bubbles(page)
-        if not any(STREAM_BEFORE in text and STREAM_AFTER in text for text in bubbles):
-            fail(f"completion events interrupted the streaming reply: {bubbles!r}")
-        await wait_for("idle batch summary notice",
-                       lambda: chat_notice_count(page) >= 1, timeout=60)
+        # 3. Idle: exactly ONE new persisted batch Notice relative to the
+        #    safe-point baseline, in the sibling test's BATCH_HEADER shape.
+        await page.wait_for_function(
+            "n => document.querySelectorAll('#messages .notice').length > n",
+            arg=len(baseline_notices), timeout=60000)
         notices = await notice_texts(page)
-        if len(notices) != 1:
-            fail(f"idle delivery should be one batch summary notice, got {notices!r}")
-        if not (notices[0] or "").strip():
-            fail("idle batch summary notice is empty")
-        await wait_for("persisted idle summary notice",
-                       lambda: notice_entry_count(history_entries(base, token, session_id)) == 1,
-                       timeout=40)
-        chat = await chat_text(page)
-        if await chat_notice_count(page) != 1:
-            fail(f"chat notice count does not match the one persisted notice: {chat!r}")
+        if len(notices) != len(baseline_notices) + 1:
+            fail(f"idle delivery added {len(notices) - len(baseline_notices)} notices, "
+                 f"expected exactly one: {notices!r}")
+        batch_notice = notices[-1]
+        if not batch_notice.startswith(BATCH_HEADER):
+            fail(f"idle notice is not the batch summary: {batch_notice!r}")
+        for title in QUICK_TITLES:
+            if title not in batch_notice:
+                fail(f"batch notice lacks task {title!r}: {batch_notice!r}")
+        if not re.search(r"read_output ref=\S+", batch_notice):
+            fail(f"batch notice carries no report pointer: {batch_notice!r}")
 
-        # 3. Reload: archived entries are not replayed; the summary Notice is,
-        #    and the original report output stays retrievable from history.
+        await wait_for("persisted idle summary notice",
+                       lambda: notice_entry_count(history_entries(base, token, session_id))
+                       == len(baseline_persisted) + 1, timeout=40)
+        entries = history_entries(base, token, session_id)
+        batch_entries = [text for text in persisted_notice_texts(entries)
+                         if text.startswith(BATCH_HEADER)]
+        if len(batch_entries) != 1:
+            fail(f"expected exactly one persisted batch Notice: {batch_entries!r}")
+
+        # 4. Reload: archived entries are not replayed (no duplicated original
+        #    text), the batch Notice persists, and the full report body stays
+        #    retrievable from history.
         def assistant_persisted():
             for item in history_entries(base, token, session_id):
                 assistant = (item.get("message") or {}).get("Assistant") or {}
@@ -477,6 +553,10 @@ async def run_real_case(browser, base, token, html, session_id):
         chat = await chat_text(page)
         if STREAM_BEFORE not in chat or STREAM_AFTER not in chat:
             fail(f"reload replay lost the assistant reply: {chat!r}")
+        if chat.count(BATCH_HEADER) != 1:
+            fail(f"reload replayed {chat.count(BATCH_HEADER)} batch headers: {chat!r}")
+        if LONG_MIDDLE in chat:
+            fail(f"reload replayed the archived original report text: {chat!r}")
         replay_notices = await chat_notice_count(page)
         if replay_notices != persisted_notices:
             fail(f"reload replayed {replay_notices} notices for "
@@ -487,6 +567,8 @@ async def run_real_case(browser, base, token, html, session_id):
                 fail(f"original report {mark!r} is not retrievable from history")
             if stored[-1].get("archived_only") is not True:
                 fail(f"stored completion {mark!r} lost archived_only:true")
+        if LONG_MIDDLE not in (completions_with(entries, LONG_MIDDLE)[-1].get("output") or ""):
+            fail("archived long report body is not retrievable from history")
         await open_task_panel(page)
         for title in QUICK_TITLES:
             await wait_finished_row(page, title)
