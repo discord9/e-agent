@@ -165,6 +165,12 @@ pub(crate) struct WatchBaseline {
     /// GitHub advertised another thread page, so `unresolved` is a FLOOR
     /// (`3+`) — the exact shape the watcher's own read has.
     pub unresolved_capped: bool,
+    /// The author login (`author.login`) this observation reported, for the
+    /// watcher's comment-class gate: only the author of a pull request can
+    /// resolve its review threads, so only their own links get a comment
+    /// reminder. `None` is "not read" and is answered conservatively (no
+    /// comment reminders), never as an empty login.
+    pub author: Option<String>,
 }
 
 /// One link's status: the state token the chip's dot paints, the single
@@ -204,6 +210,15 @@ pub(crate) struct LinkStatus {
     /// back apart. Internal: the wire carries [`Self::blocked`] plus the line.
     #[serde(skip)]
     pub(crate) blockers: Vec<&'static str>,
+    /// The pull request's author login (`author.login`), or `None` when the
+    /// document did not answer it.
+    ///
+    /// INTERNAL, like [`Self::blockers`]: the wire never carries it. The
+    /// watcher's comment-class gate compares it against the login this process
+    /// reads as (see [`viewer_login`]), and a frontend that received it would
+    /// only be tempted to paint a reminder nobody can act on.
+    #[serde(skip)]
+    pub(crate) author: Option<String>,
     /// The PR/issue title exactly as GitHub returned it (`None` when absent).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -321,6 +336,7 @@ impl LinkStatus {
             state_line,
             title,
             blockers: Vec::new(),
+            author: None,
             head: None,
             additions: None,
             deletions: None,
@@ -346,6 +362,7 @@ impl LinkStatus {
             state_line: word(UNKNOWN).to_owned(),
             title: None,
             blockers: Vec::new(),
+            author: None,
             head: None,
             additions: None,
             deletions: None,
@@ -376,6 +393,7 @@ impl LinkStatus {
             state_line: detail.to_owned(),
             title: None,
             blockers: Vec::new(),
+            author: None,
             head: None,
             additions: None,
             deletions: None,
@@ -527,6 +545,46 @@ pub(crate) async fn gh_status(target: &Target) -> LinkStatus {
     gh_status_with("gh", target).await
 }
 
+/// The login this process is authenticated as, for the watcher's comment-class
+/// gate (see [`WatchBaseline::author`]).
+///
+/// Read ONCE per process: it answers the same thing on every poll, and the
+/// watcher ticks every five minutes per watched link. A FAILED read is cached
+/// too — a broken `gh` or a missing session must not add one failing subprocess
+/// to every poll, and the conservative answer ("no login") is already the one
+/// the gate wants: a comment reminder about somebody else's pull request is
+/// noise, and a missed one costs nothing but a click.
+static VIEWER: OnceLock<Option<String>> = OnceLock::new();
+
+/// The login of the user this process is authenticated as, or `None` when it
+/// cannot be read.
+pub(crate) async fn viewer_login(program: &str) -> Option<String> {
+    if let Some(login) = VIEWER.get() {
+        return login.clone();
+    }
+    let login = read_viewer_login(program).await;
+    VIEWER.get_or_init(|| login).clone()
+}
+
+/// The read behind [`viewer_login`], uncached: `gh api user --jq .login`
+/// prints one bare login. Anything else — a non-zero exit, a timeout, an empty
+/// answer — is `None`, never a guessed login.
+async fn read_viewer_login(program: &str) -> Option<String> {
+    let mut command = tokio::process::Command::new(program);
+    command.kill_on_drop(true);
+    command.arg("api").arg("user").arg("--jq").arg(".login");
+    // The same budget as any other `gh` read: the watcher may not wait longer
+    // for its own identity than for a link.
+    let Ok(Ok(output)) = tokio::time::timeout(GH_TIMEOUT, command.output()).await else {
+        return None;
+    };
+    if !output.status.success() {
+        return None;
+    }
+    let login = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!login.is_empty()).then_some(login)
+}
+
 // Test-only tripwire: a cache-only path must never reach the command seam.
 // Thread-local so parallel tests that DO exercise `gh` are unaffected.
 #[cfg(test)]
@@ -581,12 +639,14 @@ async fn gh_status_with(program: &str, target: &Target) -> LinkStatus {
                 .arg(&target.url)
                 .arg("--json")
                 // `additions,deletions,changedFiles` are the popover's diff row.
-                // An issue has none of them, which is why the issue field list
-                // below stays `state,title` — `gh` rejects a field the object
-                // does not have.
+                // `author` is the watcher's comment-class gate (its login is
+                // never painted): one field on a read that already happens, so
+                // the gate costs no request. An issue has none of the diff
+                // fields, which is why the issue field list below stays
+                // `state,title` — `gh` rejects a field the object does not have.
                 .arg(
                     "state,isDraft,mergedAt,title,reviewDecision,statusCheckRollup,headRefOid,\
-             mergeStateStatus,additions,deletions,changedFiles",
+             mergeStateStatus,additions,deletions,changedFiles,author",
                 );
         }
         Kind::Issue => {
@@ -954,6 +1014,16 @@ fn pr_status(json: &Value) -> LinkStatus {
     // would not report.
     let names = failing_names(json.get("statusCheckRollup"));
     status.failing = names.clone();
+    // The author is the watcher's ONE gate for comment-class reminders, and it
+    // is read from THIS document (one field, no second request). `null`
+    // (a deleted account) and a missing field are both "not read": the gate
+    // then answers "no comment reminders", never "matches".
+    status.author = json
+        .pointer("/author/login")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|login| !login.is_empty())
+        .map(str::to_owned);
     status.watch = Some(WatchBaseline {
         terminal: if merged {
             Some("merged")
@@ -968,6 +1038,9 @@ fn pr_status(json: &Value) -> LinkStatus {
         // caller that makes it fills the baseline's half in with the count.
         unresolved: None,
         unresolved_capped: false,
+        // The same author this observation read, so a baseline seeded for the
+        // watcher is a WHOLE observation and not one missing its gate.
+        author: status.author.clone(),
     });
     status
 }
@@ -994,6 +1067,9 @@ fn issue_status(json: &Value) -> LinkStatus {
         // An issue has no review threads: nothing to read, nothing claimed.
         unresolved: None,
         unresolved_capped: false,
+        // The issue's own `state,title` field list carries no author either;
+        // the watcher reads it from the REST document it polls.
+        author: None,
     });
     status
 }
@@ -2135,6 +2211,7 @@ pub(crate) fn status_for_test(
         review: review.and_then(ReviewDecision::from_token),
         unresolved: None,
         unresolved_capped: false,
+        author: None,
     });
     status
 }
@@ -3717,11 +3794,96 @@ mod tests {
             asked_pr.contains("additions,deletions,changedFiles"),
             "{asked_pr}"
         );
+        // The author rides the SAME read: it is the watcher's comment-class
+        // gate, so it may not cost a second `gh` call.
+        assert!(asked_pr.contains(",author"), "{asked_pr}");
         let asked_issue = line("issue");
         assert!(asked_issue.contains("state,title"), "{asked_issue}");
         assert!(
             !asked_issue.contains("additions"),
             "an issue has no diff size to ask about: {asked_issue}"
+        );
+    }
+
+    /// The author a PR document reports: the watcher's ONE gate for
+    /// comment-class reminders. It is INTERNAL — the wire keeps its exact shape
+    /// — and a document that does not answer one is "not read", never a login
+    /// that might accidentally match.
+    #[test]
+    fn a_pr_reports_its_author_to_the_watcher_and_only_to_it() {
+        let mut doc = pr_fixture("OPEN", false, None, None, Some("CLEAN"), green_checks());
+        doc["author"] = json!({"login": "discord9"});
+        let status = pr_status(&doc);
+        assert_eq!(status.author.as_deref(), Some("discord9"));
+        // The baseline carries the same login, so a seeded observation is whole.
+        assert_eq!(
+            status
+                .watch
+                .as_ref()
+                .and_then(|watch| watch.author.as_deref()),
+            Some("discord9")
+        );
+        assert!(
+            serde_json::to_value(&status)
+                .unwrap()
+                .get("author")
+                .is_none(),
+            "internal only, never on the wire"
+        );
+        // A missing field and GitHub's own `null` (a deleted account) are both
+        // "not read".
+        let anonymous = pr_fixture("OPEN", false, None, None, Some("CLEAN"), green_checks());
+        assert_eq!(pr_status(&anonymous).author, None);
+        let mut erased = anonymous.clone();
+        erased["author"] = Value::Null;
+        assert_eq!(pr_status(&erased).author, None);
+    }
+
+    /// The login this process reads as, from the command path: `gh api user
+    /// --jq .login` prints one bare login, and every failure — a missing CLI, a
+    /// refused call, an empty answer — is `None` (no identity, therefore no
+    /// comment reminders), never a panic and never a guess.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_viewer_login_is_one_read_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("args.log");
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.display().to_string()
+        };
+        let ok = script(
+            "gh-user",
+            &format!("echo \"$@\" >> '{log}'\necho discord9", log = log.display()),
+        );
+        assert_eq!(read_viewer_login(&ok).await.as_deref(), Some("discord9"));
+        // The exact call: `gh api user --jq .login`, and nothing else.
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().trim(),
+            "api user --jq .login"
+        );
+        // An empty answer is not a login.
+        let blank = script("gh-blank", "echo ''");
+        assert_eq!(read_viewer_login(&blank).await, None);
+        let refused = script("gh-refused", "echo 'gh: Not Found (HTTP 404)' >&2; exit 1");
+        assert_eq!(read_viewer_login(&refused).await, None);
+        // The CACHED read the watcher makes: a missing CLI is `None` — and it
+        // stays `None` instead of adding a failing subprocess to every poll.
+        assert_eq!(
+            read_viewer_login("/nonexistent/gh-for-e-agent-tests").await,
+            None
+        );
+        assert_eq!(
+            viewer_login("/nonexistent/gh-for-e-agent-tests").await,
+            None
+        );
+        assert_eq!(
+            viewer_login("/nonexistent/gh-for-e-agent-tests").await,
+            None,
+            "the first answer is the process's answer"
         );
     }
 
@@ -4496,6 +4658,7 @@ mod tests {
                 review: Some(ReviewDecision::Approved),
                 unresolved: None,
                 unresolved_capped: false,
+                author: None,
             }
         );
         // Without `mergedAt` the state alone still says merged.

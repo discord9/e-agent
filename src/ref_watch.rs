@@ -38,6 +38,15 @@
 //!   review after the baseline. Nothing re-announces a state that was already
 //!   true when the baseline was taken. Comments are matched by ID against a
 //!   whole-second boundary (GitHub stamps seconds, the local clock does not).
+//! - COMMENT-CLASS reminders — the unresolved review-thread count, new issue
+//!   comments, review bodies — are only for a link authored by the login this
+//!   process reads as. Another author's threads cannot be resolved from here
+//!   and another author's comments cannot be answered here, so reporting them
+//!   is noise. Everything else (a state change, a failing check, a merge
+//!   conflict, a `changes requested` decision) stays on for EVERY linked ref:
+//!   those are facts about a link this session follows, whoever wrote it. An
+//!   unknown author or an unknown login is silence, never a shortcut: a missed
+//!   reminder costs a click, a wrong one is the noise this avoids.
 //! - The ONE exception is the unresolved review-thread count, because it is a
 //!   number that can sit still for days: it is announced when it changes (in
 //!   either direction, including to zero) and, while it stays above zero,
@@ -365,6 +374,11 @@ struct Observed {
     /// That page advertised another one, so `unresolved` is a FLOOR (the
     /// notice prints `N+`), not an exact count.
     capped: bool,
+    /// The link's author login (`user.login` of the SAME document this
+    /// observation came from), or `None` when that document did not answer it.
+    /// It is the gate for every comment-class reminder — see
+    /// [`comments_allowed`].
+    author: Option<String>,
 }
 
 /// One resource's last successful read: the validator to hand back on the
@@ -720,6 +734,11 @@ impl LinkWatch {
             // FIRST page plus its floor flag, never the chip's total.
             unresolved: baseline.unresolved,
             capped: baseline.unresolved_capped,
+            // The author the add-time observation read, so the seeded
+            // observation is whole. The gate itself always compares the
+            // CURRENT poll's author: authorship is a fact of the link, and a
+            // baseline is only what this watch compares against.
+            author: baseline.author.clone(),
         });
         // Everything before the add observation is history; only later
         // comments/reviews are news. Whole seconds, because that is the
@@ -758,7 +777,18 @@ impl LinkWatch {
     /// observation succeeded, so a `429` on the comments endpoint can never
     /// consume a review that same poll also failed to deliver: the next poll
     /// re-reads that review from the unchanged watermark and reports it.
-    async fn poll(&mut self, fetch: &Fetch, tick: Tick, wall: DateTime<Utc>) -> Step {
+    ///
+    /// `viewer` is the login this process reads as; it and the link's author
+    /// decide whether COMMENT-class reminders may be emitted (see
+    /// [`comments_allowed`]). Reads, cursors and dedupe are untouched by that
+    /// answer: the gate filters what is SAID, never what was seen.
+    async fn poll(
+        &mut self,
+        fetch: &Fetch,
+        tick: Tick,
+        wall: DateTime<Utc>,
+        viewer: Option<&str>,
+    ) -> Step {
         let mut reads = Reads::new(fetch, &self.resources);
         let main = match reads.read(self.main_path()).await {
             Ok(page) => page,
@@ -929,6 +959,23 @@ impl LinkWatch {
         // Only mention a comment burst when no transition already names the
         // link; the sample shape stays one transition line + one comment.
         comments.extend(reviewed);
+        // Comment-class reminders are for the reader's OWN pull request only
+        // (see `comments_allowed`): another person's unresolved threads, issue
+        // comments and review bodies cannot be resolved from here, so they are
+        // noise. Everything non-comment — state, checks, merge conflict, a
+        // "changes requested" decision — stays on for every linked ref.
+        //
+        // The reads above still happened, and `staged` still commits: the gate
+        // filters what is SAID, so no cursor is rewound and nothing suppressed
+        // today can surface tomorrow as if it were new. The unresolved count is
+        // dropped HERE, before anything compares it, so it is neither announced
+        // nor remembered — `None`, never `0`, because a suppressed number is
+        // not a clean pull request.
+        if !comments_allowed(observed.author.as_deref(), viewer) {
+            comments.clear();
+            observed.unresolved = None;
+            observed.capped = false;
+        }
         // The transitions are computed HERE, after the last read that can
         // still fail: a poll that returns early above emits nothing, so it must
         // also consume nothing — a reminder whose clock was spent by a read the
@@ -1113,6 +1160,11 @@ pub(crate) struct Watcher {
     /// not report the past). Links that appear LATER are adds, and seed from
     /// THAT session's pending add-time observation instead.
     started: bool,
+    /// The login this process reads as — the other half of
+    /// [`comments_allowed`]. Read once from `gh` when the watcher starts (see
+    /// `link_status::viewer_login`), never per poll. `None` is "unknown", which
+    /// silences comment-class reminders instead of guessing.
+    viewer: Option<String>,
 }
 
 impl Watcher {
@@ -1186,6 +1238,9 @@ impl Watcher {
         let mut lines = Vec::new();
         let mut stopped = Vec::new();
         let mut rate_limited = None;
+        // The login this process reads as, borrowed once for the whole tick:
+        // every link compares against the same identity.
+        let viewer = self.viewer.as_deref();
         // The links whose baseline is settled are polled FIRST: waiting for a
         // fresh add's observation must never delay a link that is already
         // being watched.
@@ -1194,7 +1249,7 @@ impl Watcher {
             .iter_mut()
             .filter(|watch| watch.pending.is_none() && !watch.stopped)
         {
-            let step = watch.poll(fetch, tick, wall).await;
+            let step = watch.poll(fetch, tick, wall, viewer).await;
             if let Some(reset_at) = record(step, watch, &mut lines, &mut stopped) {
                 rate_limited = Some(reset_at);
                 break;
@@ -1220,7 +1275,7 @@ impl Watcher {
                         continue;
                     }
                 }
-                let step = watch.poll(fetch, tick, wall).await;
+                let step = watch.poll(fetch, tick, wall, viewer).await;
                 if let Some(reset_at) = record(step, watch, &mut lines, &mut stopped) {
                     rate_limited = Some(reset_at);
                     break;
@@ -1401,8 +1456,15 @@ pub(crate) async fn watch<S>(
 where
     S: FnMut(String) -> bool,
 {
+    // Who this process reads as, resolved ONCE before the loop: the
+    // comment-class gate needs it, `gh api user` answers the same thing on
+    // every tick, and a watcher must not pay for a login on each poll (see
+    // `link_status::viewer_login`). `None` — an unknown identity — only ever
+    // REMOVES comment-class reminders, never adds one.
+    let viewer = link_status::viewer_login(&program).await;
     let fetch: Box<Fetch> = Box::new(gh_fetch(program));
     let mut watcher = Watcher::for_session(&session);
+    watcher.viewer = viewer;
     // `Some` while one explicit wake is being served. It is answered before
     // this tick's poll, so a caller learns whether the watcher may poll at all
     // — never how long `gh` takes.
@@ -1511,7 +1573,20 @@ fn observe_pr(doc: &Value) -> Option<Observed> {
         // Both live in the GraphQL document, which this mapping never reads.
         unresolved: None,
         capped: false,
+        author: login(doc),
     })
+}
+
+/// The author login a REST PR/issue document reports (`user.login`), or `None`
+/// when it does not answer one — a deleted account, a missing field. "Not
+/// read" is never an empty login: the comment-class gate treats both as
+/// "unknown" and stays silent.
+fn login(doc: &Value) -> Option<String> {
+    doc.pointer("/user/login")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|login| !login.is_empty())
+        .map(str::to_owned)
 }
 
 /// The one GraphQL read the watcher makes: GitHub's aggregate review
@@ -1581,6 +1656,27 @@ fn unresolved_value(observed: &Observed) -> Option<(u32, bool)> {
     Some((count, observed.capped))
 }
 
+/// Whether a COMMENT-CLASS reminder may be emitted for a link: the unresolved
+/// review-thread count, a new issue comment, a review body.
+///
+/// Only the author of the pull request can resolve its threads and answer its
+/// comments, so a comment reminder about somebody else's pull request is
+/// information the reader cannot act on — noise, and the owner asked for it to
+/// stop. Everything else the watcher reports stays on for EVERY linked ref:
+/// a state change, a failing check, a merge conflict and a "changes requested"
+/// decision are facts about a link this session follows, whether it authored
+/// the pull request or not.
+///
+/// Either side unknown — a document with no `user.login`, or a `gh api user`
+/// that failed — is `false`. A login that cannot be compared is not a match,
+/// and a missed reminder costs nothing while a wrong one is noise.
+fn comments_allowed(author: Option<&str>, viewer: Option<&str>) -> bool {
+    match (author, viewer) {
+        (Some(author), Some(viewer)) => author == viewer,
+        _ => false,
+    }
+}
+
 /// A wall-clock instant cut back to a WHOLE SECOND — the resolution GitHub
 /// stamps `created_at` with, and the reason membership is decided by ID.
 fn floor_second(at: DateTime<Utc>) -> DateTime<Utc> {
@@ -1588,10 +1684,17 @@ fn floor_second(at: DateTime<Utc>) -> DateTime<Utc> {
 }
 
 fn observe_issue(doc: &Value) -> Option<Observed> {
+    // The author rides the same document as the state: an issue's new comments
+    // are a comment-class reminder too, and the same "only my own" gate applies.
+    let author = login(doc);
     match doc.get("state")?.as_str()?.to_ascii_uppercase().as_str() {
-        "OPEN" => Some(Observed::default()),
+        "OPEN" => Some(Observed {
+            author,
+            ..Observed::default()
+        }),
         "CLOSED" => Some(Observed {
             terminal: Some(Terminal::Closed),
+            author,
             ..Observed::default()
         }),
         _ => None,
@@ -1962,6 +2065,26 @@ mod tests {
     use serde_json::json;
     use std::sync::{Arc, Mutex as StdMutex};
 
+    /// The login every fixture pull request is authored by — and the login the
+    /// ordinary test watcher reads as. Comment-class reminders only fire for a
+    /// link the reader authored, so a test that is not ABOUT authorship must be
+    /// the author.
+    const LOGIN: &str = "discord9";
+
+    /// A watcher logged in as [`LOGIN`] (the session-less one older tests use).
+    fn logged_in() -> Watcher {
+        logged_in_as("")
+    }
+
+    /// The same for one named session. `Watcher::for_session` alone has NO
+    /// identity — the production loop fills it in from `gh api user` — and an
+    /// unknown identity silences every comment-class reminder.
+    fn logged_in_as(session: &str) -> Watcher {
+        let mut watcher = Watcher::for_session(session);
+        watcher.viewer = Some(LOGIN.to_owned());
+        watcher
+    }
+
     fn link(pr: bool, number: u64) -> Target {
         link_in("acme/widget", pr, number)
     }
@@ -1994,16 +2117,25 @@ mod tests {
     }
 
     /// A REST `repos/{repo}/pulls/{n}` document, shaped like the real one:
-    /// state, `merged`, `draft`, `head.sha` — and NO `reviewDecision`, which
-    /// GitHub publishes only through GraphQL. A fixture that invented that
-    /// field would let the watcher pass a test by reading something GitHub
-    /// never sends.
+    /// state, `merged`, `draft`, `head.sha`, `user.login` — and NO
+    /// `reviewDecision`, which GitHub publishes only through GraphQL. A fixture
+    /// that invented that field would let the watcher pass a test by reading
+    /// something GitHub never sends. The author is [`LOGIN`] because GitHub
+    /// always reports one and the comment-class gate reads it (see
+    /// `pr_body_by` for somebody else's pull request).
     fn pr_body(state: &str, merged: bool, sha: &str) -> Value {
+        pr_body_by(LOGIN, state, merged, sha)
+    }
+
+    /// The same document authored by somebody else: the one dimension a test
+    /// about authorship has to change.
+    fn pr_body_by(author: &str, state: &str, merged: bool, sha: &str) -> Value {
         json!({
             "state": state,
             "merged": merged,
             "draft": false,
             "head": {"sha": sha},
+            "user": {"login": author},
         })
     }
 
@@ -2263,7 +2395,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         // Baseline: no turn, but the state was observed.
         assert_eq!(
@@ -2334,7 +2466,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -2382,6 +2514,191 @@ mod tests {
         );
     }
 
+    /// The gate itself, in isolation: comment-class reminders need a KNOWN
+    /// author who IS the reader. An unknown author or an unknown login is
+    /// silence — a missed reminder costs a click, a wrong one is noise.
+    #[test]
+    fn comment_class_reminders_need_a_known_author_who_is_the_reader() {
+        assert!(comments_allowed(Some("discord9"), Some("discord9")));
+        assert!(!comments_allowed(Some("bob"), Some("discord9")));
+        assert!(!comments_allowed(Some("discord9"), Some("bob")));
+        // Either side unknown, or both: never a match.
+        assert!(!comments_allowed(None, Some("discord9")));
+        assert!(!comments_allowed(Some("discord9"), None));
+        assert!(!comments_allowed(None, None));
+    }
+
+    /// Comment-class reminders follow AUTHORSHIP; the rest of the watcher does
+    /// not. Two repositories see the same activity — a new comment, a review
+    /// body, three unresolved review threads — and then a check that starts
+    /// failing. Only the pull request the reader authored says anything about
+    /// the comments: another author's threads cannot be resolved from here, so
+    /// a reminder is noise. The failing check is news for BOTH — a check this
+    /// session follows is reported whatever the authorship.
+    #[tokio::test]
+    async fn comment_reminders_follow_authorship_and_checks_do_not() {
+        let mine = FakeGh::default();
+        seed_pr(&mine, "acme/mine", 41, "mine123");
+        let mine_fetch = mine.fetch();
+        let mut mine_watcher = logged_in_as("authorship-mine");
+        let mine_link = link_in("acme/mine", true, 41);
+
+        let theirs = FakeGh::default();
+        seed_pr(&theirs, "acme/theirs", 42, "theirs123");
+        // The same pull request, authored by somebody else.
+        theirs.set(
+            "repos/acme/theirs/pulls/42",
+            "pr-v1",
+            pr_body_by("bob", "OPEN", false, "theirs123"),
+        );
+        let theirs_fetch = theirs.fetch();
+        let mut theirs_watcher = logged_in_as("authorship-theirs");
+        let theirs_link = link_in("acme/theirs", true, 42);
+
+        // Both baselines are silent.
+        for (watcher, fetch, link) in [
+            (&mut mine_watcher, &mine_fetch, &mine_link),
+            (&mut theirs_watcher, &theirs_fetch, &theirs_link),
+        ] {
+            assert_eq!(
+                watcher
+                    .poll(std::slice::from_ref(link), fetch, Instant::now(), at(0))
+                    .await,
+                None
+            );
+        }
+
+        // The same activity on BOTH: a comment, three open review threads, and
+        // a review body — read, staged, and (for one of them) said.
+        mine.set(
+            "repos/acme/mine/pulls/41",
+            "pr-v2",
+            pr_body("OPEN", false, "mine123"),
+        );
+        mine.set(
+            "repos/acme/mine/issues/41/comments",
+            "comments-v2",
+            comments(&[(1, "carol", "2023-11-14T22:13:21Z", "这里为什么这样改")]),
+        );
+        mine.threads(None, 3, false);
+        mine.set(
+            "repos/acme/mine/pulls/41/reviews",
+            "reviews-v2",
+            reviews(&[(
+                2,
+                "bob",
+                "COMMENTED",
+                "2023-11-14T22:13:21Z",
+                "看了下，还没有结论",
+            )]),
+        );
+        theirs.set(
+            "repos/acme/theirs/pulls/42",
+            "pr-v2",
+            pr_body_by("bob", "OPEN", false, "theirs123"),
+        );
+        theirs.set(
+            "repos/acme/theirs/issues/42/comments",
+            "comments-v2",
+            comments(&[(1, "carol", "2023-11-14T22:13:21Z", "这里为什么这样改")]),
+        );
+        theirs.threads(None, 3, false);
+        theirs.set(
+            "repos/acme/theirs/pulls/42/reviews",
+            "reviews-v2",
+            reviews(&[(
+                2,
+                "carol",
+                "COMMENTED",
+                "2023-11-14T22:13:21Z",
+                "看了下，还没有结论",
+            )]),
+        );
+
+        let own = mine_watcher
+            .poll(
+                std::slice::from_ref(&mine_link),
+                &*mine_fetch,
+                Instant::now(),
+                at(1),
+            )
+            .await
+            .expect("my own pull request still reports its comments");
+        assert!(own.contains("PR acme/mine#41 有 3 条未解决评论"), "{own}");
+        assert!(own.contains("carol · \"这里为什么这样改\""), "{own}");
+        assert!(own.contains("bob · \"看了下，还没有结论\""), "{own}");
+
+        assert_eq!(
+            theirs_watcher
+                .poll(
+                    std::slice::from_ref(&theirs_link),
+                    &*theirs_fetch,
+                    Instant::now(),
+                    at(1)
+                )
+                .await,
+            None,
+            "somebody else's comments are not a turn at all"
+        );
+
+        // A check that starts failing is NON-comment: both report it.
+        mine.set(
+            "repos/acme/mine/commits/mine123/check-runs",
+            "checks-v2",
+            checks(&[("build", "SUCCESS"), ("test", "FAILURE")]),
+        );
+        theirs.set(
+            "repos/acme/theirs/commits/theirs123/check-runs",
+            "checks-v2",
+            checks(&[("build", "SUCCESS"), ("test", "FAILURE")]),
+        );
+        let own = mine_watcher
+            .poll(
+                std::slice::from_ref(&mine_link),
+                &*mine_fetch,
+                Instant::now(),
+                at(2),
+            )
+            .await
+            .expect("a failing check is news on my own PR");
+        assert!(
+            own.contains("PR acme/mine#41 检查失败：test（1 项）"),
+            "{own}"
+        );
+        let other = theirs_watcher
+            .poll(
+                std::slice::from_ref(&theirs_link),
+                &*theirs_fetch,
+                Instant::now(),
+                at(2),
+            )
+            .await
+            .expect("a failing check is news on somebody else's PR too");
+        assert!(
+            other.contains("PR acme/theirs#42 检查失败：test（1 项）"),
+            "{other}"
+        );
+        // The suppressed count is not re-announced later, and no comment line
+        // ever rides along with a check: the gate filters what is SAID without
+        // rewinding a cursor.
+        for line in ["未解决评论", "收到新评论", "这里为什么这样改", "看了下"]
+        {
+            assert!(!other.contains(line), "{line} in: {other}");
+        }
+        assert_eq!(
+            theirs_watcher
+                .poll(
+                    std::slice::from_ref(&theirs_link),
+                    &*theirs_fetch,
+                    Instant::now(),
+                    at(3)
+                )
+                .await,
+            None,
+            "the suppressed comments are consumed, never replayed"
+        );
+    }
+
     #[tokio::test]
     async fn changes_in_one_poll_coalesce_into_one_message() {
         let fake = FakeGh::default();
@@ -2392,7 +2709,7 @@ mod tests {
             json!({"state": "OPEN"}),
         );
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let pr = link(true, 27);
         let issue = link(false, 9);
         assert_eq!(
@@ -2437,7 +2754,7 @@ mod tests {
             json!({"state": "OPEN"}),
         );
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let pr = link(true, 27);
         let issue = link(false, 9);
         assert_eq!(
@@ -2489,7 +2806,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::for_session("add-77");
+        let mut watcher = logged_in_as("add-77");
         assert_eq!(
             watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
             None
@@ -2606,7 +2923,7 @@ mod tests {
             status_for_test(OPEN, None, vec!["build".into()], None).with_unresolved_page(0, false),
         );
         let fetch2 = fake2.fetch();
-        let mut watcher2 = Watcher::for_session("add-78");
+        let mut watcher2 = logged_in_as("add-78");
         assert_eq!(
             watcher2.poll(&[], &*fetch2, Instant::now(), at(0)).await,
             None
@@ -2649,7 +2966,7 @@ mod tests {
         seed_green(&fake, "abc123");
         *fake.forced.lock().unwrap() = Some((429, Some(1_700_000_061)));
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         let started = Instant::now();
         assert_eq!(
@@ -2711,7 +3028,7 @@ mod tests {
             reviews(&[(1, "alice", "APPROVED", "2023-11-14T22:13:19Z", "")]),
         );
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -2793,7 +3110,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         let start = Instant::now();
         // Baseline: no threads, nothing to say about them.
@@ -2879,7 +3196,7 @@ mod tests {
         seed_green(&fake, "abc123");
         fake.threads(None, 3, false);
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         let start = Instant::now();
         // The count was already there at the baseline: not news.
@@ -2917,7 +3234,7 @@ mod tests {
         seed_green(&fake, "abc123");
         fake.threads(None, 3, false);
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         let start = Instant::now();
         assert_eq!(
@@ -2954,7 +3271,7 @@ mod tests {
         seed_pr(&fake, "acme/widget", 79, "abc123");
         fake.threads(None, 3, false);
         let fetch = fake.fetch();
-        let mut watcher = Watcher::for_session("unresolved-79");
+        let mut watcher = logged_in_as("unresolved-79");
         assert_eq!(
             watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
             None
@@ -2998,7 +3315,7 @@ mod tests {
         seed_green(&fake, "abc123");
         fake.threads(None, 3, false);
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         let start = Instant::now();
         // The baseline saw three open threads and said nothing.
@@ -3091,7 +3408,7 @@ mod tests {
             }}}}),
         );
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         let start = Instant::now();
         assert_eq!(
@@ -3166,7 +3483,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         let start = Instant::now();
         assert_eq!(
@@ -3209,7 +3526,7 @@ mod tests {
         seed_green(&fake, "abc123");
         fake.threads(None, 3, false);
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         let start = Instant::now();
         // The baseline saw three open threads and said nothing.
@@ -3288,7 +3605,7 @@ mod tests {
         // makes the badge `3` while this page is `1+`.
         fake.threads(None, 1, true);
         let fetch = fake.fetch();
-        let mut watcher = Watcher::for_session("unresolved-81");
+        let mut watcher = logged_in_as("unresolved-81");
         assert_eq!(
             watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
             None
@@ -3331,7 +3648,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         let start = Instant::now();
         assert_eq!(
@@ -3398,7 +3715,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         let start = Instant::now();
         // Baseline zero, then a change to three that IS announced.
@@ -3472,7 +3789,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         let start = Instant::now();
         // The baseline read zero and said nothing: a silent baseline is not an
@@ -3529,7 +3846,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_pr(&fake, "acme/widget", 83, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::for_session("unresolved-83");
+        let mut watcher = logged_in_as("unresolved-83");
         assert_eq!(
             watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
             None
@@ -3559,7 +3876,7 @@ mod tests {
 
     #[test]
     fn a_rate_limit_window_outliving_the_cadence_extends_the_sleep() {
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let now = Instant::now();
         watcher.paused_until = Some(now + Duration::from_secs(900));
         assert_eq!(
@@ -3612,7 +3929,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -3651,7 +3968,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -3697,7 +4014,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -3768,7 +4085,7 @@ mod tests {
             )]),
         );
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -3824,7 +4141,7 @@ mod tests {
             reviews(&[(1, "alice", "APPROVED", "2023-11-14T22:13:19Z", "")]),
         );
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -3882,7 +4199,7 @@ mod tests {
         let fetch = fake.fetch();
         // A session of its own: the pending baseline slot is per session, and
         // the tests run in parallel.
-        let mut watcher = Watcher::for_session("manual-refresh");
+        let mut watcher = logged_in_as("manual-refresh");
         assert_eq!(
             watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
             None
@@ -3935,7 +4252,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::for_session("merge-before-poll");
+        let mut watcher = logged_in_as("merge-before-poll");
         assert_eq!(
             watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
             None
@@ -3996,7 +4313,7 @@ mod tests {
             json!({"state": "CLOSED"}),
         );
         let fetch = fake.fetch();
-        let mut watcher = Watcher::for_session("restart");
+        let mut watcher = logged_in_as("restart");
         let pr = link(true, 27);
         let issue = link(false, 9);
         // What the previous process knew: #27 was green. After a restart that
@@ -4048,7 +4365,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         let started = Instant::now();
         assert_eq!(
@@ -4129,7 +4446,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -4228,7 +4545,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -4291,7 +4608,7 @@ mod tests {
         paginate_reviews(&fake, base, "v1", &old);
 
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -4361,7 +4678,7 @@ mod tests {
         );
 
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -4405,7 +4722,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -4485,7 +4802,7 @@ mod tests {
         seed_pr(&fake, "add-probe/widget", 11, "abc123");
         let fetch = fake.fetch();
         // A session of its own: the pending baseline slot is per session.
-        let mut watcher = Watcher::for_session("in-flight-add");
+        let mut watcher = logged_in_as("in-flight-add");
         let link = link_in("add-probe/widget", true, 11);
         // The watcher is already running: this is not a restart.
         assert_eq!(
@@ -4525,7 +4842,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_pr(&fake, "add-fail-probe/widget", 12, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::for_session("failed-add");
+        let mut watcher = logged_in_as("failed-add");
         let link = link_in("add-fail-probe/widget", true, 12);
         assert_eq!(
             watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
@@ -4574,7 +4891,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_pr(&fake, "unlink-probe/widget", 7, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::for_session("unlink-close-readd");
+        let mut watcher = logged_in_as("unlink-close-readd");
         let link = link_in("unlink-probe/widget", true, 7);
         assert_eq!(
             watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
@@ -4626,7 +4943,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_pr(&fake, "readd-probe/widget", 9, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::for_session("terminal-readd");
+        let mut watcher = logged_in_as("terminal-readd");
         let link = link_in("readd-probe/widget", true, 9);
         assert_eq!(
             watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
@@ -4702,8 +5019,8 @@ mod tests {
         seed_pr(&fake, "scope-probe/widget", 11, "abc123");
         let fetch = fake.fetch();
         let link = link_in("scope-probe/widget", true, 11);
-        let mut unlinked = Watcher::for_session("scope-a");
-        let mut kept = Watcher::for_session("scope-b");
+        let mut unlinked = logged_in_as("scope-a");
+        let mut kept = logged_in_as("scope-b");
         for watcher in [&mut unlinked, &mut kept] {
             assert_eq!(
                 watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
@@ -4764,7 +5081,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -4815,7 +5132,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -4844,7 +5161,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -4901,7 +5218,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -4950,7 +5267,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -5016,7 +5333,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_pr(&fake, "same-second/widget", 3, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::for_session("same-second");
+        let mut watcher = logged_in_as("same-second");
         let link = link_in("same-second/widget", true, 3);
         assert_eq!(
             watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
@@ -5089,7 +5406,7 @@ mod tests {
         seed_pr(&fake, "close-probe/widget", 41, "abc123");
         let fetch = fake.fetch();
         // A session of its own: the pending baseline slot is per session.
-        let mut watcher = Watcher::for_session("close-probe");
+        let mut watcher = logged_in_as("close-probe");
         let link = link_in("close-probe/widget", true, 41);
         assert_eq!(
             watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
@@ -5140,7 +5457,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         let started = Instant::now();
         assert_eq!(
@@ -5199,7 +5516,7 @@ mod tests {
         // A token GitHub does not publish in that enum.
         fake.decision(Some("BOGUS"));
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -5256,7 +5573,7 @@ mod tests {
         seed_pr(&fake, "poll-first-fresh/widget", 52, "abc123");
         let watched = link_in("poll-first/widget", true, 51);
         let fresh = link_in("poll-first-fresh/widget", true, 52);
-        let mut watcher = Watcher::for_session("poll-first");
+        let mut watcher = logged_in_as("poll-first");
         assert_eq!(
             watcher
                 .poll(
@@ -5340,7 +5657,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_pr(&fake, "cycle-probe/widget", 61, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::for_session("cycle-probe");
+        let mut watcher = logged_in_as("cycle-probe");
         let link = link_in("cycle-probe/widget", true, 61);
         assert_eq!(
             watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
@@ -5399,7 +5716,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -5480,7 +5797,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_pr(&fake, "acme/capped", 7, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::for_session("capped");
+        let mut watcher = logged_in_as("capped");
         let link = link_in("acme/capped", true, 7);
         assert_eq!(
             watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
@@ -5584,7 +5901,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_pr(&fake, "acme/reset", 5, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::for_session("reset");
+        let mut watcher = logged_in_as("reset");
         let link = link_in("acme/reset", true, 5);
         assert_eq!(
             watcher
@@ -5653,7 +5970,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_pr(&fake, "acme/flaky", 9, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::for_session("flaky");
+        let mut watcher = logged_in_as("flaky");
         let link = link_in("acme/flaky", true, 9);
         assert_eq!(
             watcher
@@ -5714,7 +6031,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::default();
+        let mut watcher = logged_in();
         let link = link(true, 27);
         assert_eq!(
             watcher
@@ -5758,7 +6075,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_pr(&fake, "acme/malformed", 3, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::for_session("malformed");
+        let mut watcher = logged_in_as("malformed");
         let link = link_in("acme/malformed", true, 3);
         assert_eq!(
             watcher
@@ -5824,7 +6141,7 @@ mod tests {
         let fake = FakeGh::default();
         seed_pr(&fake, "acme/retry", 11, "abc123");
         let fetch = fake.fetch();
-        let mut watcher = Watcher::for_session("retry");
+        let mut watcher = logged_in_as("retry");
         let link = link_in("acme/retry", true, 11);
         assert_eq!(
             watcher
