@@ -92,10 +92,40 @@ pub(crate) fn is_stream_decode_error(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Which Responses dialect a [`CodexModel`] speaks. Exactly two concrete
+/// wires, no adapter layer: the ChatGPT subscription backend (Codex headers,
+/// account id, OAuth token refresh) and a plain API-key Responses endpoint
+/// reached through a provider `base_url`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponsesWire {
+    ChatGpt,
+    ApiKey,
+}
+
+impl ResponsesWire {
+    /// Diagnostics label. The API-key wire never says "ChatGPT": a 401 or a
+    /// broken stream there is a provider/key problem, not a subscription one.
+    fn label(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "ChatGPT Responses",
+            Self::ApiKey => "Responses API",
+        }
+    }
+}
+
+/// How a [`CodexModel`] authenticates. The subscription variant keeps the
+/// existing OAuth/account-id/refresh behavior; the API-key variant sends a
+/// plain Bearer header when the key is non-empty and never refreshes.
+#[derive(Clone)]
+enum ResponsesAuth {
+    ChatGpt(CodexAuth),
+    ApiKey { api_key: String },
+}
+
 #[derive(Clone)]
 pub struct CodexModel {
     client: reqwest::Client,
-    auth: CodexAuth,
+    auth: ResponsesAuth,
     model: String,
     pub(crate) reasoning_effort: Option<String>,
     endpoint: String,
@@ -116,13 +146,44 @@ impl CodexModel {
             client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(600))
                 .build()?,
-            auth,
+            auth: ResponsesAuth::ChatGpt(auth),
             model,
             reasoning_effort,
             endpoint: RESPONSES_URL.into(),
             vision: false,
             image_store: crate::agent::image_store_dir(),
         })
+    }
+
+    /// A public Responses endpoint behind a provider `base_url`: requests go
+    /// to `{base_url}/responses` (trailing slashes trimmed) with
+    /// `Authorization: Bearer <key>` only when the key is non-empty. No
+    /// Codex-specific headers, no OAuth load and no 401 refresh — the
+    /// ChatGPT subscription wire above is unchanged.
+    pub fn api_key(
+        base_url: &str,
+        api_key: String,
+        model: String,
+        reasoning_effort: Option<String>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(600))
+                .build()?,
+            auth: ResponsesAuth::ApiKey { api_key },
+            model,
+            reasoning_effort,
+            endpoint: format!("{}/responses", base_url.trim_end_matches('/')),
+            vision: false,
+            image_store: crate::agent::image_store_dir(),
+        })
+    }
+
+    fn wire(&self) -> ResponsesWire {
+        match self.auth {
+            ResponsesAuth::ChatGpt(_) => ResponsesWire::ChatGpt,
+            ResponsesAuth::ApiKey { .. } => ResponsesWire::ApiKey,
+        }
     }
 
     /// Mark the model as vision-capable so user messages with attached
@@ -139,7 +200,7 @@ impl CodexModel {
                 .timeout(std::time::Duration::from_secs(2))
                 .build()
                 .unwrap(),
-            auth,
+            auth: ResponsesAuth::ChatGpt(auth),
             model: "codex".into(),
             reasoning_effort: Some("high".into()),
             endpoint,
@@ -148,16 +209,46 @@ impl CodexModel {
         }
     }
 
+    /// Test constructor for the API-key wire: the production
+    /// [`CodexModel::api_key`] with a short client timeout.
+    #[cfg(test)]
+    fn with_api_key_endpoint(base_url: &str, api_key: &str) -> Self {
+        let mut model = Self::api_key(
+            base_url,
+            api_key.to_owned(),
+            "codex".into(),
+            Some("high".into()),
+        )
+        .unwrap();
+        model.client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        model
+    }
+
     async fn send(
         &self,
         request: &ResponsesRequest<'_>,
         refresh: bool,
-    ) -> anyhow::Result<(reqwest::Response, String)> {
-        let (access_token, account_id) = if refresh {
-            self.auth.access_token_and_account().await?
-        } else {
-            self.auth.current_access_token_and_account().await?
+    ) -> anyhow::Result<(reqwest::Response, Option<String>)> {
+        let (bearer, account_id) = match &self.auth {
+            ResponsesAuth::ChatGpt(auth) => {
+                let (access_token, account_id) = if refresh {
+                    auth.access_token_and_account().await?
+                } else {
+                    auth.current_access_token_and_account().await?
+                };
+                (Some(access_token), Some(account_id))
+            }
+            // Bearer only for a non-empty key: an unauthenticated local
+            // Responses shim (vLLM/Ollama) gets the same treatment as the
+            // chat wire, and no Codex-specific header is ever sent.
+            ResponsesAuth::ApiKey { api_key } => {
+                ((!api_key.is_empty()).then(|| api_key.clone()), None)
+            }
         };
+        let label = self.wire().label();
         // Transient connectivity hiccups (e.g. "tls handshake eof") recover on
         // retry; only connection/timeout errors qualify, HTTP status errors are
         // handled by the caller (401 refresh, then the HTTP 403/5xx retry loop
@@ -166,19 +257,22 @@ impl CodexModel {
         // seconds self-heals; shared with src/model.rs's chat wire.
         let mut last_error = None;
         for attempt in 1..=CONNECT_RETRY_ATTEMPTS {
-            match self
+            let mut builder = self
                 .client
                 .post(&self.endpoint)
-                .bearer_auth(&access_token)
-                .header("ChatGPT-Account-ID", account_id.as_str())
-                .header("originator", "codex_cli_rs")
                 .header(reqwest::header::ACCEPT, "text/event-stream")
-                .header(reqwest::header::USER_AGENT, "codex_cli_rs/0.0.0 (e-agent)")
-                .json(request)
-                .send()
-                .await
-            {
-                Ok(response) => return Ok((response, access_token)),
+                .json(request);
+            if let Some(bearer) = bearer.as_deref() {
+                builder = builder.bearer_auth(bearer);
+            }
+            if let Some(account_id) = account_id.as_deref() {
+                builder = builder
+                    .header("ChatGPT-Account-ID", account_id)
+                    .header("originator", "codex_cli_rs")
+                    .header(reqwest::header::USER_AGENT, "codex_cli_rs/0.0.0 (e-agent)");
+            }
+            match builder.send().await {
+                Ok(response) => return Ok((response, bearer)),
                 Err(error)
                     if attempt < CONNECT_RETRY_ATTEMPTS
                         && (error.is_timeout() || error.is_connect() || error.is_request()) =>
@@ -190,13 +284,11 @@ impl CodexModel {
                     )))
                     .await;
                 }
-                Err(error) => return Err(error).context("ChatGPT Responses request failed"),
+                Err(error) => return Err(error).context(format!("{label} request failed")),
             }
         }
         // Unreachable in practice (every arm above returns); defensive.
-        Err(anyhow::anyhow!(
-            "ChatGPT Responses request failed: {last_error:?}"
-        ))
+        Err(anyhow::anyhow!("{label} request failed: {last_error:?}"))
     }
 }
 
@@ -217,9 +309,11 @@ impl Model for CodexModel {
         mut on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
     ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
         crate::agent::ensure_vision_supported(&self.model, self.vision, messages)?;
+        let wire = self.wire();
         let request = ResponsesRequest::from_internal(
             &self.model,
             self.reasoning_effort.as_deref(),
+            wire,
             messages,
             tools,
             self.image_store.as_deref(),
@@ -237,10 +331,25 @@ impl Model for CodexModel {
             attempt += 1;
             let (mut response, rejected_access_token) = self.send(&request, true).await?;
             if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-                self.auth
-                    .refresh_after_unauthorized(&rejected_access_token)
-                    .await?;
-                response = self.send(&request, false).await?.0;
+                match &self.auth {
+                    // The subscription path keeps its established refresh.
+                    ResponsesAuth::ChatGpt(auth) => {
+                        auth.refresh_after_unauthorized(
+                            rejected_access_token.as_deref().unwrap_or_default(),
+                        )
+                        .await?;
+                        response = self.send(&request, false).await?.0;
+                    }
+                    // An API-key endpoint has no refresh: report the rejected
+                    // key, never a login/subscription problem.
+                    ResponsesAuth::ApiKey { .. } => {
+                        let body = response.text().await.unwrap_or_default();
+                        bail!(
+                            "Responses API rejected the API key (HTTP 401); check the provider's `api_key_file` / `api_key_env`: {}",
+                            preview(&body, 500)
+                        );
+                    }
+                }
             }
             let status = response.status();
             // Only a 4xx can be an image rejection: read its body here so a
@@ -262,7 +371,8 @@ impl Model for CodexModel {
                     continue;
                 }
                 bail!(
-                    "ChatGPT Responses returned HTTP {status}: {}",
+                    "{} returned HTTP {status}: {}",
+                    wire.label(),
                     preview(&body, 500)
                 );
             }
@@ -277,11 +387,12 @@ impl Model for CodexModel {
             if !status.is_success() {
                 let body = response.text().await.unwrap_or_default();
                 bail!(
-                    "ChatGPT Responses returned HTTP {status}: {}",
+                    "{} returned HTTP {status}: {}",
+                    wire.label(),
                     preview(&body, 500)
                 );
             }
-            match consume_stream(response, &mut on_delta).await {
+            match consume_stream(response, &mut on_delta, wire).await {
                 Ok(result) => return Ok(result),
                 Err(error) if attempt < HTTP_RETRY_ATTEMPTS && is_stream_decode_error(&error) => {
                     tokio::time::sleep(Duration::from_millis(retry_backoff_ms(
@@ -303,6 +414,7 @@ impl Model for CodexModel {
 async fn consume_stream(
     response: reqwest::Response,
     on_delta: &mut DeltaSink<'_>,
+    wire: ResponsesWire,
 ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
     let mut content = String::new();
     let mut reasoning = String::new();
@@ -311,12 +423,12 @@ async fn consume_stream(
     let mut completed = false;
     let mut events = response.bytes_stream().eventsource();
     while let Some(event) = events.next().await {
-        let event = event.context("cannot parse ChatGPT Responses event")?;
+        let event = event.with_context(|| format!("cannot parse {} event", wire.label()))?;
         if event.data == "[DONE]" {
             break;
         }
-        let value: Value =
-            serde_json::from_str(&event.data).context("cannot decode ChatGPT Responses event")?;
+        let value: Value = serde_json::from_str(&event.data)
+            .with_context(|| format!("cannot decode {} event", wire.label()))?;
         let kind = value
             .get("type")
             .and_then(Value::as_str)
@@ -351,7 +463,7 @@ async fn consume_stream(
                     let name = item.get("name").and_then(Value::as_str).unwrap_or("");
                     let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or("");
                     if id.is_empty() || name.is_empty() {
-                        bail!("ChatGPT Responses returned an incomplete function call");
+                        bail!("{} returned an incomplete function call", wire.label());
                     }
                     calls.push(ToolCall {
                         id: id.into(),
@@ -362,17 +474,17 @@ async fn consume_stream(
             }
             "response.completed" => {
                 let response = value.get("response").unwrap_or(&value);
-                usage = response_usage(response)?;
+                usage = response_usage(response, wire)?;
                 completed = true;
             }
             "response.failed" | "response.incomplete" | "error" | "response.error" => {
-                bail!("ChatGPT Responses {kind}: {}", provider_error(&value))
+                bail!("{} {kind}: {}", wire.label(), provider_error(&value))
             }
             _ => {}
         }
     }
     if !completed {
-        bail!("ChatGPT Responses stream ended before response.completed");
+        bail!("{} stream ended before response.completed", wire.label());
     }
     Ok((
         AssistantMessage {
@@ -390,18 +502,18 @@ async fn consume_stream(
 /// `output_tokens_details.reasoning_tokens` (reasoning COUNT only — never
 /// reasoning text) and the response-level `finish_reason`, if present;
 /// absent fields stay `None`.
-fn response_usage(response: &Value) -> anyhow::Result<Option<Usage>> {
+fn response_usage(response: &Value, wire: ResponsesWire) -> anyhow::Result<Option<Usage>> {
     let Some(value) = response.get("usage") else {
         return Ok(None);
     };
     let input_tokens = value
         .get("input_tokens")
         .and_then(Value::as_u64)
-        .ok_or_else(|| anyhow!("ChatGPT Responses completed without input token usage"))?;
+        .ok_or_else(|| anyhow!("{} completed without input token usage", wire.label()))?;
     let output_tokens = value
         .get("output_tokens")
         .and_then(Value::as_u64)
-        .ok_or_else(|| anyhow!("ChatGPT Responses completed without output token usage"))?;
+        .ok_or_else(|| anyhow!("{} completed without output token usage", wire.label()))?;
     let cached = value
         .get("input_tokens_details")
         .and_then(|details| details.get("cached_tokens"))
@@ -453,6 +565,7 @@ impl<'a> ResponsesRequest<'a> {
     fn from_internal(
         model: &'a str,
         reasoning_effort: Option<&str>,
+        wire: ResponsesWire,
         messages: &[Message],
         tools: &[ToolSpec],
         image_store: Option<&Path>,
@@ -480,9 +593,18 @@ impl<'a> ResponsesRequest<'a> {
                 }
                 Some(json!({"type":"message","role":"user","content":parts}))
             }
+            // Replayed assistant text: the subscription backend keeps the
+            // output_text array form, while a public Responses endpoint gets
+            // the legal "easy input message" form (a plain string), which
+            // does not demand output-item id/status fields on replay.
             Message::Assistant(message) => {
                 let mut items = Vec::new();
-                if let Some(content) = &message.content { items.push(json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":content}]})); }
+                if let Some(content) = &message.content {
+                    items.push(match wire {
+                        ResponsesWire::ChatGpt => json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":content}]}),
+                        ResponsesWire::ApiKey => json!({"type":"message","role":"assistant","content":content}),
+                    });
+                }
                 items.extend(message.tool_calls.iter().map(|call| json!({"type":"function_call","name":call.name,"arguments":call.arguments,"call_id":call.id})));
                 Some(Value::Array(items))
             }
@@ -528,7 +650,13 @@ impl<'a> ResponsesRequest<'a> {
             store: false,
             stream: true,
             include: Vec::new(),
-            reasoning: reasoning_effort.map(|effort| json!({"effort": effort, "summary": "auto"})),
+            // Only `reasoning.effort` is required: the public Responses API
+            // does not need a summary for effort to take effect, while the
+            // subscription backend keeps its existing `summary: "auto"`.
+            reasoning: reasoning_effort.map(|effort| match wire {
+                ResponsesWire::ChatGpt => json!({"effort": effort, "summary": "auto"}),
+                ResponsesWire::ApiKey => json!({"effort": effort}),
+            }),
         }
     }
 }

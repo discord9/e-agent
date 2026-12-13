@@ -526,6 +526,9 @@ struct Provider {
     base_url: Option<String>,
     api_key_file: Option<PathBuf>,
     api_key_env: Option<String>,
+    /// Wire protocol: `chat_completions` (default when absent) or
+    /// `responses`. Any other value is rejected; nothing is sniffed.
+    api_format: Option<String>,
 }
 
 /// One configured provider with its resolved credential, as returned by
@@ -592,6 +595,9 @@ pub struct ResolvedModel {
     /// other provider.
     pub deepseek_compat: bool,
     pub auth: AuthMode,
+    /// Wire protocol selected by the provider's `api_format`. `ChatGpt` auth
+    /// always resolves to [`ApiFormat::Responses`].
+    pub api_format: ApiFormat,
     pub display: String,
     pub context_window: Option<u64>,
     pub vision: bool,
@@ -601,6 +607,32 @@ pub struct ResolvedModel {
 pub enum AuthMode {
     ApiKey,
     ChatGpt,
+}
+
+/// The wire protocol `[providers.<name>] api_format` selects. Two concrete
+/// values and one adapter each — not a generic provider/protocol framework:
+/// the default OpenAI-compatible chat wire, or the Responses wire
+/// (`{base_url}/responses`, SSE + function-call replay) that an API-key
+/// provider speaks exactly like the ChatGPT Codex backend minus its
+/// subscription auth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApiFormat {
+    ChatCompletions,
+    Responses,
+}
+
+impl ApiFormat {
+    /// Parse the provider field: absent means `chat_completions`, and every
+    /// other value (including an empty string) is rejected explicitly.
+    fn parse(provider_name: &str, value: Option<&str>) -> anyhow::Result<Self> {
+        match value.map(str::trim) {
+            None | Some("chat_completions") => Ok(Self::ChatCompletions),
+            Some("responses") => Ok(Self::Responses),
+            Some(other) => bail!(
+                "provider `{provider_name}` has unsupported api_format `{other}` (expected `chat_completions` or `responses`)"
+            ),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1172,6 +1204,7 @@ impl Config {
         let provider = self.providers.get(provider_name).ok_or_else(|| {
             anyhow!("provider `{provider_name}` for profile `{profile}` is not defined")
         })?;
+        let api_format = ApiFormat::parse(provider_name, provider.api_format.as_deref())?;
         if let Some(auth) = provider.auth.as_deref() {
             if auth != "chatgpt" {
                 bail!("provider `{provider_name}` has unsupported auth `{auth}`");
@@ -1184,6 +1217,14 @@ impl Config {
                     "provider `{provider_name}` with auth = `chatgpt` cannot set `base_url`, `api_key_file`, or `api_key_env`"
                 );
             }
+            // The subscription backend speaks Responses only; an explicit
+            // conflicting `api_format` is a config error, never silently
+            // overridden.
+            if provider.api_format.is_some() && api_format != ApiFormat::Responses {
+                bail!(
+                    "provider `{provider_name}` with auth = `chatgpt` always uses api_format = `responses`; `chat_completions` conflicts with the subscription backend"
+                );
+            }
             return Ok(ResolvedModel {
                 base_url: String::new(),
                 api_key: String::new(),
@@ -1192,6 +1233,7 @@ impl Config {
                 thinking,
                 deepseek_compat: model_profile.deepseek_compat.unwrap_or(false),
                 auth: AuthMode::ChatGpt,
+                api_format: ApiFormat::Responses,
                 display: profile.to_owned(),
                 context_window: model_profile.context_window,
                 vision: model_profile.vision.unwrap_or(true),
@@ -1232,6 +1274,7 @@ impl Config {
             thinking,
             deepseek_compat: model_profile.deepseek_compat.unwrap_or(false),
             auth: AuthMode::ApiKey,
+            api_format,
             display: profile.to_owned(),
             context_window: model_profile.context_window,
             vision: model_profile.vision.unwrap_or(true),
@@ -2182,7 +2225,7 @@ fn classify_source_edit_with_snapshots(
     if section == "providers"
         && matches!(
             path.get(2).map(String::as_str),
-            Some("auth" | "base_url" | "api_key_env" | "api_key_file")
+            Some("auth" | "base_url" | "api_key_env" | "api_key_file" | "api_format")
         )
     {
         return ("effective", None);
