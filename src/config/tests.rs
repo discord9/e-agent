@@ -3999,3 +3999,166 @@ fn ref_abbr_section_is_known_at_both_layers() {
         "{error:#}"
     );
 }
+
+#[test]
+fn api_format_defaults_to_chat_completions() {
+    let temp = tempfile::tempdir().unwrap();
+    // Absent api_format keeps the pre-existing chat wire exactly as before.
+    let default = write_config(
+        temp.path(),
+        r#"
+[providers.local]
+base_url = "http://127.0.0.1:8000/v1"
+[models."local/qwen"]
+model = "qwen3-local"
+"#,
+    );
+    let resolved = Config::from_path(&default)
+        .unwrap()
+        .resolve(Some("local/qwen"))
+        .unwrap();
+    assert_eq!(resolved.api_format, ApiFormat::ChatCompletions);
+    assert_eq!(resolved.auth, AuthMode::ApiKey);
+
+    // An explicit `chat_completions` is the same value.
+    let explicit = write_config(
+        temp.path(),
+        r#"
+[providers.local]
+base_url = "http://127.0.0.1:8000/v1"
+api_format = "chat_completions"
+[models."local/qwen"]
+model = "qwen3-local"
+"#,
+    );
+    assert_eq!(
+        Config::from_path(&explicit)
+            .unwrap()
+            .resolve(Some("local/qwen"))
+            .unwrap()
+            .api_format,
+        ApiFormat::ChatCompletions
+    );
+}
+
+#[test]
+fn api_format_responses_keeps_the_api_key_auth_and_base_url() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("key"), " sk-responses \n").unwrap();
+    let path = write_config(
+        temp.path(),
+        r#"
+[providers.openai]
+base_url = "https://api.openai.com/v1"
+api_key_file = "key"
+api_format = "responses"
+[models."openai/gpt-5"]
+model = "gpt-5"
+reasoning_effort = "high"
+"#,
+    );
+    let resolved = Config::from_path(&path)
+        .unwrap()
+        .resolve(Some("openai/gpt-5"))
+        .unwrap();
+    assert_eq!(resolved.api_format, ApiFormat::Responses);
+    // api_format changes the wire only: auth and quota semantics are the
+    // same ApiKey ones as the chat wire, never the subscription mode.
+    assert_eq!(resolved.auth, AuthMode::ApiKey);
+    assert_eq!(resolved.base_url, "https://api.openai.com/v1");
+    assert_eq!(resolved.api_key, "sk-responses");
+    assert_eq!(resolved.model, "gpt-5");
+    assert_eq!(resolved.reasoning_effort.as_deref(), Some("high"));
+}
+
+#[test]
+fn rejects_an_unsupported_api_format() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = write_config(
+        temp.path(),
+        r#"
+[providers.local]
+base_url = "http://127.0.0.1:8000/v1"
+api_format = "responses-v2"
+[models."local/qwen"]
+model = "qwen3-local"
+"#,
+    );
+    let error = Config::from_path(&path)
+        .unwrap()
+        .resolve(Some("local/qwen"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("unsupported api_format `responses-v2`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn chatgpt_auth_always_uses_responses_and_rejects_a_conflict() {
+    let temp = tempfile::tempdir().unwrap();
+    for explicit in ["", "api_format = \"responses\"\n"] {
+        let path = write_config(
+            temp.path(),
+            &format!(
+                r#"
+[providers.chatgpt]
+auth = "chatgpt"
+{explicit}
+[models."chatgpt/codex"]
+model = "gpt-5.6-sol"
+"#
+            ),
+        );
+        let resolved = Config::from_path(&path)
+            .unwrap()
+            .resolve(Some("chatgpt/codex"))
+            .unwrap();
+        assert_eq!(resolved.auth, AuthMode::ChatGpt);
+        assert_eq!(resolved.api_format, ApiFormat::Responses);
+    }
+    // The subscription backend speaks Responses only: an explicit
+    // `chat_completions` is rejected instead of being silently overridden.
+    let conflict = write_config(
+        temp.path(),
+        r#"
+[providers.chatgpt]
+auth = "chatgpt"
+api_format = "chat_completions"
+[models."chatgpt/codex"]
+model = "codex"
+"#,
+    );
+    let error = Config::from_path(&conflict)
+        .unwrap()
+        .resolve(Some("chatgpt/codex"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("always uses api_format = `responses`"),
+        "{error}"
+    );
+    assert!(!error.contains("cannot set"), "{error}");
+}
+
+#[test]
+fn chatgpt_auth_rejects_an_unknown_api_format() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = write_config(
+        temp.path(),
+        r#"
+[providers.chatgpt]
+auth = "chatgpt"
+api_format = "chat_completion"
+[models."chatgpt/codex"]
+model = "codex"
+"#,
+    );
+    let error = Config::from_path(&path)
+        .unwrap()
+        .resolve(Some("chatgpt/codex"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("unsupported api_format"), "{error}");
+}

@@ -21,7 +21,7 @@ use crate::agent::{Agent, GoalSnapshot, SessionEntry};
 use crate::codex::CodexModel;
 use crate::codex_auth::CodexAuth;
 use crate::config::{
-    AuthMode, Config, ProjectSourceObservation, ResolvedModel, Sandbox, SandboxPolicy,
+    ApiFormat, AuthMode, Config, ProjectSourceObservation, ResolvedModel, Sandbox, SandboxPolicy,
     WebFetchProvider, WebSearchProvider,
 };
 use crate::delegate::{Delegate, Sessions};
@@ -1882,17 +1882,32 @@ fn configured_model(
     let display = Some(resolved.display);
     match resolved.auth {
         AuthMode::ApiKey => {
-            let mut cm = ConfiguredModel::chat(
-                OpenAiModel::new(
-                    base_url.unwrap_or(resolved.base_url),
-                    resolved.api_key,
-                    model.unwrap_or(resolved.model),
-                    resolved.reasoning_effort,
-                )?
-                .with_vision(resolved.vision)
-                .with_thinking(resolved.thinking)
-                .with_deepseek_compat(resolved.deepseek_compat),
-            );
+            // `--base-url` replaces the provider root for either wire; the
+            // Responses wire appends `/responses` itself.
+            let base_url = base_url.unwrap_or(resolved.base_url);
+            let wire_model = model.unwrap_or(resolved.model);
+            let mut cm = match resolved.api_format {
+                ApiFormat::ChatCompletions => ConfiguredModel::chat(
+                    OpenAiModel::new(
+                        base_url,
+                        resolved.api_key,
+                        wire_model,
+                        resolved.reasoning_effort,
+                    )?
+                    .with_vision(resolved.vision)
+                    .with_thinking(resolved.thinking)
+                    .with_deepseek_compat(resolved.deepseek_compat),
+                ),
+                ApiFormat::Responses => ConfiguredModel::codex(
+                    CodexModel::api_key(
+                        &base_url,
+                        resolved.api_key,
+                        wire_model,
+                        resolved.reasoning_effort,
+                    )?
+                    .with_vision(resolved.vision),
+                ),
+            };
             cm.display = display;
             Ok(cm)
         }

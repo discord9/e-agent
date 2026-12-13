@@ -6,6 +6,7 @@ fn responses_wire_flattens_system_tools_and_tool_results() {
     let request = ResponsesRequest::from_internal(
         "codex",
         Some("high"),
+        ResponsesWire::ChatGpt,
         &[
             Message::System {
                 content: "first".into(),
@@ -53,6 +54,11 @@ fn responses_wire_flattens_system_tools_and_tool_results() {
     assert_eq!(value["input"][0]["content"][0]["type"], "input_text");
     assert_eq!(value["input"][2]["type"], "function_call");
     assert_eq!(value["input"][3]["output"], "ERROR: failed");
+    // Default (subscription) compatibility: replayed assistant text keeps
+    // the output_text array form. Only the API-key wire uses the plain-string
+    // easy input message (see api_key_responses_replays_assistant_text_...).
+    assert_eq!(value["input"][1]["content"][0]["type"], "output_text");
+    assert_eq!(value["input"][1]["content"][0]["text"], "working");
     assert_eq!(value["tools"][0]["name"], "bash");
     assert!(value["tools"][0].get("function").is_none());
     // parameters.properties must keep input key order (workspace first) on the wire.
@@ -76,6 +82,7 @@ fn responses_wire_emits_input_image_parts_for_attached_images() {
     let request = ResponsesRequest::from_internal(
         "codex",
         None,
+        ResponsesWire::ChatGpt,
         &[Message::User {
             content: "what is this?".into(),
             images: vec![crate::agent::ImagePart {
@@ -107,6 +114,7 @@ fn responses_wire_degrades_missing_image_to_text_placeholder() {
     let request = ResponsesRequest::from_internal(
         "codex",
         None,
+        ResponsesWire::ChatGpt,
         &[Message::User {
             content: "hi".into(),
             images: vec![crate::agent::ImagePart {
@@ -135,6 +143,7 @@ fn responses_wire_encodes_image_bearing_tool_output_as_output_array() {
     let request = ResponsesRequest::from_internal(
         "codex",
         None,
+        ResponsesWire::ChatGpt,
         &[
             Message::Assistant(AssistantMessage {
                 content: None,
@@ -188,6 +197,7 @@ fn responses_wire_degrades_missing_tool_image_to_text_part() {
     let request = ResponsesRequest::from_internal(
         "codex",
         None,
+        ResponsesWire::ChatGpt,
         &[
             Message::Assistant(AssistantMessage {
                 content: None,
@@ -226,9 +236,12 @@ fn usage_requires_completed_usage_fields() {
     // The response payload carries the nested `usage` object; optional
     // enrichment fields are parsed when present.
     assert_eq!(
-        response_usage(&json!({"usage": {"input_tokens": 3, "output_tokens": 4}}))
-            .unwrap()
-            .unwrap(),
+        response_usage(
+            &json!({"usage": {"input_tokens": 3, "output_tokens": 4}}),
+            ResponsesWire::ChatGpt,
+        )
+        .unwrap()
+        .unwrap(),
         Usage {
             input_tokens: 3,
             output_tokens: 4,
@@ -236,17 +249,29 @@ fn usage_requires_completed_usage_fields() {
         }
     );
     // Incomplete usage (missing output_tokens) is an error…
-    assert!(response_usage(&json!({"usage": {"input_tokens": 3}})).is_err());
+    assert!(
+        response_usage(
+            &json!({"usage": {"input_tokens": 3}}),
+            ResponsesWire::ChatGpt,
+        )
+        .is_err()
+    );
     // …and a response with NO usage object yields Ok(None) (not an error).
-    assert_eq!(response_usage(&json!({"input_tokens": 3})).unwrap(), None);
+    assert_eq!(
+        response_usage(&json!({"input_tokens": 3}), ResponsesWire::ChatGpt,).unwrap(),
+        None
+    );
     // Enrichment fields are threaded through when present.
     assert_eq!(
-        response_usage(&json!({"finish_reason": "stop", "usage": {
-            "input_tokens": 100,
-            "output_tokens": 50,
-            "input_tokens_details": {"cached_tokens": 30},
-            "output_tokens_details": {"reasoning_tokens": 20}
-        }}))
+        response_usage(
+            &json!({"finish_reason": "stop", "usage": {
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "input_tokens_details": {"cached_tokens": 30},
+                "output_tokens_details": {"reasoning_tokens": 20}
+            }}),
+            ResponsesWire::ChatGpt,
+        )
         .unwrap()
         .unwrap(),
         Usage {
@@ -853,4 +878,234 @@ async fn responses_request_hot_reloads_disk_login_headers() {
     .unwrap();
     model.complete(&messages, &[], None).await.unwrap();
     server.await.unwrap();
+}
+
+/// Read a mock server's request head (through the blank line) and return it
+/// lowercased, so header tests do not depend on body framing.
+async fn read_request_head(stream: &mut tokio::net::TcpStream) -> String {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let count = stream.read(&mut chunk).await.unwrap();
+        assert!(count > 0, "client closed before sending request headers");
+        buffer.extend_from_slice(&chunk[..count]);
+        if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+            return String::from_utf8_lossy(&buffer).to_ascii_lowercase();
+        }
+    }
+}
+
+const SSE_COMPLETED: &str = "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n";
+
+#[test]
+fn api_key_responses_replays_assistant_text_as_a_plain_string() {
+    // The public Responses API accepts an "easy" input message with a plain
+    // string content, so replay must not depend on output-item id/status
+    // fields; only `reasoning.effort` is sent, and persisted reasoning stays
+    // display-only with store=false.
+    let request = ResponsesRequest::from_internal(
+        "gpt-5",
+        Some("high"),
+        ResponsesWire::ApiKey,
+        &[Message::Assistant(AssistantMessage {
+            content: Some("done".into()),
+            tool_calls: vec![ToolCall {
+                id: "call-1".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            }],
+            reasoning: Some("never replayed".into()),
+        })],
+        &[],
+        None,
+    );
+    let value = serde_json::to_value(request).unwrap();
+    assert_eq!(value["input"][0]["type"], "message");
+    assert_eq!(value["input"][0]["role"], "assistant");
+    assert_eq!(value["input"][0]["content"], "done");
+    assert_eq!(value["input"][1]["type"], "function_call");
+    assert_eq!(value["input"][1]["call_id"], "call-1");
+    assert_eq!(value["reasoning"], json!({"effort": "high"}));
+    assert_eq!(value["store"], false);
+    assert!(!value.to_string().contains("never replayed"));
+}
+
+#[tokio::test]
+async fn api_key_responses_posts_to_base_url_responses_with_plain_bearer() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // A trailing slash on the provider root must not produce `//responses`.
+    let base_url = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let head = read_request_head(&mut stream).await;
+        assert!(head.starts_with("post /v1/responses http/1.1"), "{head}");
+        assert!(head.contains("authorization: bearer sk-test"), "{head}");
+        assert!(head.contains("accept: text/event-stream"), "{head}");
+        // No Codex-subscription header may leak onto an API-key request.
+        assert!(!head.contains("chatgpt-account-id"), "{head}");
+        assert!(!head.contains("originator"), "{head}");
+        assert!(!head.contains("user-agent: codex_cli_rs"), "{head}");
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    SSE_COMPLETED.len(),
+                    SSE_COMPLETED
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    let mut model = CodexModel::with_api_key_endpoint(&base_url, "sk-test");
+    let (message, usage) = model
+        .complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+            }],
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert_eq!(message.content, None);
+    assert_eq!(
+        usage,
+        Some(Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+            ..Default::default()
+        })
+    );
+}
+
+#[tokio::test]
+async fn api_key_responses_omits_authorization_for_an_empty_key() {
+    // A keyless local Responses endpoint (vLLM/Ollama shim) behaves like the
+    // chat wire: no Authorization header at all.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let head = read_request_head(&mut stream).await;
+        assert!(head.starts_with("post /responses http/1.1"), "{head}");
+        assert!(!head.contains("authorization:"), "{head}");
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    SSE_COMPLETED.len(),
+                    SSE_COMPLETED
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    let mut model = CodexModel::with_api_key_endpoint(&base_url, "");
+    model
+        .complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+            }],
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn api_key_responses_401_names_the_key_without_refresh_or_subscription() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let body = r#"{"error":{"message":"Incorrect API key provided"}}"#;
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_request_head(&mut stream).await;
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        // No OAuth refresh and no retry: the rejected request is the only one.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), listener.accept())
+                .await
+                .is_err(),
+            "an API-key 401 must not trigger a second request"
+        );
+    });
+    let mut model = CodexModel::with_api_key_endpoint(&base_url, "bad-key");
+    let error = model
+        .complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+            }],
+            &[],
+            None,
+        )
+        .await
+        .unwrap_err();
+    server.await.unwrap();
+    let text = format!("{error:#}");
+    assert!(text.contains("API key"), "{text}");
+    assert!(text.contains("HTTP 401"), "{text}");
+    assert!(text.contains("Incorrect API key provided"), "{text}");
+    assert!(!text.contains("ChatGPT"), "{text}");
+    assert!(
+        !text.to_ascii_lowercase().contains("subscription"),
+        "{text}"
+    );
+    assert!(!text.contains("login"), "{text}");
+}
+
+#[tokio::test]
+async fn api_key_responses_stream_errors_do_not_blame_the_subscription() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_request_head(&mut stream).await;
+        let body = "data: {\"type\":\"error\",\"message\":\"model not found\"}\n\n";
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    let mut model = CodexModel::with_api_key_endpoint(&base_url, "sk-test");
+    let error = model
+        .complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+            }],
+            &[],
+            None,
+        )
+        .await
+        .unwrap_err();
+    server.await.unwrap();
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("Responses API error: model not found"),
+        "{text}"
+    );
+    assert!(!text.contains("ChatGPT"), "{text}");
 }

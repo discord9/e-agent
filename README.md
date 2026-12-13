@@ -66,6 +66,32 @@ before `/`. `deepseek_compat = true` opts a profile into the DeepSeek Chat
 thinking-mode wire (persisted reasoning is replayed on tool-call turns);
 everything else keeps the standard wire where reasoning is display-only.
 
+`api_format` selects the provider's wire: `chat_completions` (the default when
+absent) or `responses`. A `responses` provider POSTs to `{base_url}/responses`
+(trailing slashes trimmed) with the provider's plain `Authorization: Bearer`
+credential — omitted entirely when the provider has no key — and uses the same
+SSE stream and function-call replay as the ChatGPT Codex backend. It sends no
+Codex-specific header, never loads or refreshes a ChatGPT login, and a 401 is
+reported as a rejected API key, not as a subscription problem. `--base-url`
+replaces the provider root for that run, exactly as on the chat wire. `auth =
+"chatgpt"` always speaks `responses`: that profile keeps its established
+subscription auth and quota behavior, and an explicit `api_format =
+"chat_completions"` alongside it is a config error. Any other `api_format`
+value is rejected. The field changes the wire only: `api_key_file` /
+`api_key_env` keep their usual meaning, and `model`, `reasoning_effort`,
+`vision`, and `context_window` work as before.
+
+```toml
+[providers.openai]
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+api_format = "responses"          # POST https://api.openai.com/v1/responses
+
+[models."openai/gpt-5"]
+model = "gpt-5"
+reasoning_effort = "high"
+```
+
 The keys most configurations touch:
 
 | Key | Meaning |
@@ -73,6 +99,7 @@ The keys most configurations touch:
 | `default` | profile used when none is given |
 | `[providers.<name>].base_url` | API root, e.g. `https://api.openai.com/v1` |
 | `...api_key_file` / `api_key_env` | credential source, exactly one |
+| `...api_format` | `chat_completions` (default) or `responses` |
 | `[models."<p>/<n>"].model` | wire model name |
 | `reasoning_effort` | optional pass-through (`low`/`high`/`max` are common) |
 | `thinking` | enable provider thinking mode where supported |
@@ -1121,6 +1148,11 @@ starts.
   scheduler, priority system, or concurrency pool.
 - No provider/model catalog fetching, config generation, metadata caching, or
   context-window inference; TOML profiles are static local settings.
+- `api_format` is one two-value enum with one adapter each, not a
+  protocol-adapter framework: no auto-detection or response sniffing, no
+  per-provider protocol catalog, no third wire, no per-format auth scheme, and
+  no OAuth login or token refresh for an API-key `responses` provider (a 401
+  there is reported, never retried with a subscription credential).
 - `AGENTS.md` loading is workspace-root only: no parent or nested discovery.
 - Subagents are runtime tasks, not processes: no agent-to-agent messaging
   beyond live parent/child `send_message`, no delegation past one level.
