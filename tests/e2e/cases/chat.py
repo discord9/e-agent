@@ -627,6 +627,384 @@ async def run_waiting_input(c):
     await textarea.fill("")
 
 
+# ---------------------------------------------------------------------------
+# 流式正文的连续 Markdown 渲染（中间态）
+# ---------------------------------------------------------------------------
+# 回合未结束（status 一直是 Busy，用例里绝不发 Idle）时正文就要排版：首块 delta
+# 立即排版，其后按节流帧整段重算（帧内多个 delta 合并），帧与帧之间不往 DOM 插
+# 原文（否则同一段落会掉到块外、每帧闪跳）。边界（AssistantText / Idle）收尾后
+# 与 history 同一套 renderMarkdown 渲染一致。
+STREAM_HEAD = ("## 结论\n\n**粗体**、`code` 与列表：\n\n"
+               "- 项一\n- 项二\n\n"
+               "| 列A | 列B |\n| --- | --- |\n| 1 | 2 |\n\n"
+               "```rust\nfn main() {}\n```\n\n")
+
+
+async def run_stream_markdown(c):
+    c.sessions = [S("stream-main", "Busy", True, None, "流式排版"),
+                  S("stream-other", "Idle", False, None, "另一个会话")]
+    c.history = {"entries": [
+        {"type": "message", "message": {"User": {"content": "开始", "images": []}}},
+        {"type": "message", "message": {"Assistant": {"content": "上一轮已完成。",
+            "tool_calls": [], "reasoning": None}}},
+    ], "next_before_seq": None}
+    # 只有 Busy：本用例全程没有 Idle，中间态断言才有意义
+    c.sse_body = "event: status\ndata: {\"status\":\"Busy\"}\n\n"
+
+    await c.start()
+    await c.open_sidebar()
+    await c.page.locator("#sidebarTree .tree-row", has_text="stream-main").first.locator(".tree-id").click()
+    await c.page.wait_for_function("() => state.sessionId === 'stream-main'")
+    await c.page.wait_for_function("() => state.initSource === 'history'", timeout=10000)
+    # mock 流是整段 fulfill、随即结束：断掉重连定时器，本用例用 handleSSEBlock 精确
+    # 控制「中间态」（事件路径与真实 SSE 完全同一条：applyLiveEvent）。
+    await c.ev("stopSSE()")
+
+    async def push(event, payload):
+        block = "event: %s\ndata: %s\n\n" % (event, json.dumps(payload, ensure_ascii=False))
+        await c.page.evaluate(
+            "b => handleSSEBlock(b, state.sessionId, state.workspace.id, sessionOpenEpoch)", block)
+
+    def live_js(expr):
+        """对最后一个（在途）助手正文 body 求值；b 为 null 时返回 null。"""
+        return ("() => { const b = [...document.querySelectorAll('#messages .msg-assistant .msg-body')].pop();"
+                " return b ? (%s) : null; }" % expr)
+
+    def live_text():
+        return c.page.evaluate(live_js("b.textContent"))
+
+    async def wait_live(expr, timeout=4000):
+        await c.page.wait_for_function(live_js(expr), timeout=timeout)
+
+    # ---- 1. 未 Idle 前就排版（标题 / 粗体 / 列表 / 表格 / 围栏） ----
+    # 真实回合总以 UserPrompt 开始（它结束上一条历史气泡的累积）
+    await push("UserPrompt", {"type": "user_prompt", "text": "开始流式"})
+    await push("AssistantDelta", {"type": "assistant_delta", "delta": STREAM_HEAD})
+    await wait_live("!!b.querySelector('h2') && !!b.querySelector('strong')"
+                    " && !!b.querySelector('ul li') && !!b.querySelector('table td')"
+                    " && !!b.querySelector('pre code')")
+    live_body = c.page.locator("#messages .msg-assistant .msg-body").last
+    c.check("中间态（Busy，无 Idle）：标题/粗体/列表/表格/围栏已排版",
+            await c.ev("state.status") == "Busy"
+            and await c.page.evaluate(live_js("b.getAttribute('data-streaming')")) == "1"
+            and await live_body.locator("h2").count() == 1
+            and await live_body.locator("strong").first.text_content() == "粗体"
+            and await live_body.locator("table td").first.text_content() == "1"
+            and "fn main()" in await live_body.locator("pre code").first.text_content(),
+            await live_body.inner_html())
+    text_now = await live_text()
+    c.check("中间态：markdown 标记不残留为原文",
+            "**粗体**" not in text_now and "| 列A | 列B |" not in text_now and "```" not in text_now,
+            text_now[:160])
+
+    # ---- 2. 真实 DOM 的行内续写：同一段落内联排版，不换行闪跳 ----
+    # 未闭合的 **粗 先按字面显示；补齐后同一段 <p> 变成 <strong>粗体</strong>续写。
+    await push("AssistantDelta", {"type": "assistant_delta", "delta": "\n\n行内**粗"})
+    await wait_live("(() => { const p = [...b.querySelectorAll('p')].pop();"
+                    " return !!p && p.textContent === '行内**粗' && !p.querySelector('strong'); })()")
+    await push("AssistantDelta", {"type": "assistant_delta", "delta": "体**续写结束"})
+    await wait_live("(() => { const p = [...b.querySelectorAll('p')].pop();"
+                    " const s = p && p.querySelector('strong');"
+                    " return !!p && p.textContent === '行内粗体续写结束'"
+                    " && !!s && s.textContent === '粗体'; })()")
+    inline = await c.page.evaluate(live_js(
+        "(() => { const p = [...b.querySelectorAll('p')].pop();"
+        " const stray = [...b.childNodes].some(n => n.nodeType === 3 && n.textContent.trim());"
+        " return { ptext: p && p.textContent, strong: p && p.querySelector('strong') && p.querySelector('strong').textContent,"
+        "   strayTextNodes: stray, pcount: b.querySelectorAll('p').length }; })()"))
+    c.check("中间态行内续写：同一段落内 <strong> 内联，帧间没有块外散落文本",
+            inline["ptext"] == "行内粗体续写结束" and inline["strong"] == "粗体"
+            and inline["strayTextNodes"] is False,
+            json.dumps(inline, ensure_ascii=False))
+    # 原文没有被复制（纯文本投影里这段只出现一次）
+    text_now = await live_text()
+    c.check("中间态：正文内容不重复",
+            text_now.count("行内粗体续写结束") == 1 and text_now.count("列A") == 1,
+            text_now[-160:])
+
+    # ---- 3. 未闭合围栏可读 + 原始 HTML 不执行 ----
+    await push("AssistantDelta", {"type": "assistant_delta", "delta": "\n\n```python\nprint('未闭合围栏')\n"})
+    await wait_live("(() => [...b.querySelectorAll('pre code')]"
+                    ".some(x => x.textContent.includes('未闭合围栏')))()")
+    c.check("中间态：未闭合围栏渲染成代码块（内容可读）",
+            await c.page.evaluate(live_js(
+                "(() => { const c2 = [...b.querySelectorAll('pre code')].pop();"
+                " return !!c2 && c2.textContent.includes(\"print('未闭合围栏')\"); })()")), "")
+    await push("AssistantDelta", {"type": "assistant_delta", "delta": "```\n"})
+    evil = '<img src=x onerror="window.__pwned=(window.__pwned||0)+1"><script>window.__pwned=99</script>'
+    await push("AssistantDelta", {"type": "assistant_delta", "delta": "\n\n" + evil})
+    await wait_live("b.textContent.includes('<img src=x onerror=')")
+    await c.page.wait_for_timeout(600)          # 让一帧排版跑完
+    c.check("中间态：原始 HTML 不执行、不生成元素（只作为文本）",
+            await c.ev("window.__pwned === undefined")
+            and await c.ev("els.messages.querySelectorAll('img').length === 0")
+            and await c.ev("els.messages.querySelectorAll('.msg-body script').length === 0")
+            and evil in (await live_text()), await c.ev("String(window.__pwned)"))
+
+    # ---- 4. 选中正文不被排版打断；放手后自动追上 ----
+    await c.page.evaluate("""() => {
+        const b = [...document.querySelectorAll('#messages .msg-assistant .msg-body')].pop();
+        const p = b.querySelector('h2');
+        const r = document.createRange(); r.selectNodeContents(p);
+        const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+        window.__selText = s.toString();
+        window.__htmlAtSelect = b.innerHTML;
+    }""")
+    await push("AssistantDelta", {"type": "assistant_delta", "delta": "\n\n选中期间的增量"})
+    await c.page.wait_for_timeout(800)          # 至少跨过一次节流帧
+    sel_state = await c.page.evaluate(live_js(
+        "({ sel: window.getSelection().toString(), same: b.innerHTML === window.__htmlAtSelect,"
+        "   has: b.textContent.includes('选中期间的增量') })"))
+    raw_state = await c.ev("state.acc.assistantText.includes('选中期间的增量')")
+    c.check("中间态：选中正文时 DOM 不被重排（选区保留）",
+            sel_state["sel"] == "结论" and sel_state["same"] is True
+            and sel_state["has"] is False and raw_state is True,
+            json.dumps(sel_state, ensure_ascii=False) + " raw=" + str(raw_state))
+    await c.ev("window.getSelection().removeAllRanges()")   # 放手：selectionchange 追上
+    await wait_live("b.textContent.includes('选中期间的增量')")
+    c.check("中间态：选区结束后自动补排（无需新 delta）",
+            await c.page.evaluate(live_js("b.textContent.includes('选中期间的增量')")), "")
+
+    # ---- 5. 用户上滚看历史时排版不抢滚动 ----
+    await push("AssistantDelta", {"type": "assistant_delta",
+                                  "delta": "\n\n" + "\n".join("滚动测试行 %02d" % i for i in range(60))})
+    await wait_live("b.textContent.includes('滚动测试行 59')")
+    scrollable = await c.ev("els.messages.scrollHeight > els.messages.clientHeight")
+    await c.ev("els.messages.scrollTop = 120")
+    await c.page.wait_for_timeout(120)          # 真浏览器里 scroll 事件是异步派发的
+    await push("AssistantDelta", {"type": "assistant_delta", "delta": "\n\n上滚时继续流式"})
+    await wait_live("b.textContent.includes('上滚时继续流式')")
+    await c.page.wait_for_timeout(400)
+    top_after = await c.ev("els.messages.scrollTop")
+    c.check("中间态：用户上滚时排版不把视图拽回底部",
+            scrollable and abs(top_after - 120) <= 4, "top=%s scrollable=%s" % (top_after, scrollable))
+
+    # ---- 6. 回合结束：最终 DOM 与 history 同源渲染一致、无重复气泡 ----
+    raw_final = await c.ev("state.acc.assistantText")
+    await push("AssistantText", {"type": "assistant_text", "text": raw_final})
+    await push("status", {"status": "Idle"})
+    final_state = await c.page.evaluate("""(raw) => {
+        // 同一份 HTML 走一遍解析再序列化：把转义/属性引号规范化（浏览器 innerHTML
+        // 会把正文里的 " 序列化成 &quot;），比的是 DOM 结构而不是字节。
+        const norm = (html) => {
+            const d = document.createElement('div');
+            d.innerHTML = html;
+            return d.innerHTML.replace(/>\\s+</g, '><').trim();
+        };
+        const bodies = [...document.querySelectorAll('#messages .msg-assistant .msg-body')];
+        const last = bodies[bodies.length - 1];
+        return { same: norm(last.innerHTML) === norm(renderMarkdown(raw)),
+                 streaming: last.getAttribute('data-streaming'),
+                 bodies: bodies.length, textOk: last.textContent.includes('滚动测试行 59') };
+    }""", raw_final)
+    c.check("回合结束：最终渲染与 renderMarkdown(原文) 一致、标记清除、无重复气泡",
+            final_state["same"] and final_state["streaming"] is None
+            and final_state["bodies"] == 2 and final_state["textOk"],
+            json.dumps(final_state, ensure_ascii=False))
+
+    # ---- 7. 切走再切回：snapshot 续写同一气泡，不丢不重 ----
+    await push("UserPrompt", {"type": "user_prompt", "text": "第二轮"})
+    await push("AssistantDelta", {"type": "assistant_delta", "delta": "## 第二轮\n\n"})
+    await push("AssistantDelta", {"type": "assistant_delta", "delta": "第一段文字\n"})
+    await wait_live("!!b.querySelector('h2')")
+    cached_raw = await c.ev("state.acc.assistantText")
+    await c.ev("openSession('stream-other')")
+    await c.page.wait_for_function("() => state.sessionId === 'stream-other'")
+    await c.ev("openSession('stream-main')")
+    await c.page.wait_for_function(
+        "() => state.sessionId === 'stream-main' && state.initSource === 'history'", timeout=10000)
+    await c.page.wait_for_timeout(600)          # 等 bootstrap 落定（同为 history 渲染）
+    await c.ev("stopSSE()")
+    await push("snapshot", [{"type": "assistant_delta", "data": "## 第二轮\n\n"},
+                            {"type": "assistant_delta", "data": "第一段文字\n"},
+                            {"type": "assistant_delta", "data": "第二段文字\n"}])
+    await c.page.wait_for_function(
+        "() => document.querySelectorAll('#messages .msg-body[data-streaming=\"1\"]').length === 1",
+        timeout=5000)
+    resumed = await c.page.evaluate("""() => {
+        const bodies = [...document.querySelectorAll('#messages .msg-assistant .msg-body')];
+        const streaming = bodies.filter(b => b.getAttribute('data-streaming') === '1');
+        return { n: bodies.length, streaming: streaming.length,
+                 text: streaming.length ? streaming[0].textContent : '',
+                 history: els.messages.textContent.includes('上一轮已完成。') };
+    }""")
+    c.check("切回 + snapshot：续写同一气泡（不丢不重），历史仍在",
+            resumed["streaming"] == 1 and resumed["n"] == 2
+            and "第一段文字" in resumed["text"] and "第二段文字" in resumed["text"]
+            and resumed["history"], json.dumps(resumed, ensure_ascii=False))
+    await push("AssistantDelta", {"type": "assistant_delta", "delta": "第三段文字\n"})
+    await wait_live("b.textContent.includes('第三段文字')")
+    c.check("切回后 live delta 继续写进同一气泡",
+            await c.page.evaluate(
+                "() => document.querySelectorAll('#messages .msg-body[data-streaming=\"1\"]').length === 1")
+            and "第一段文字" in (await live_text()), await live_text())
+
+
+
+async def run_resync_stream(c):
+    """resync 重放以 assistant_delta 结尾：重放尾巴要在挂载后立即排版，后续 live
+    delta 续写同一个气泡，回合结束时全文不丢不重且等于整段 Markdown。
+
+    离屏重放容器（cloneNode）里的节点 isConnected === false，正文排版一律被守护
+    条件挡下；因此 resync 必须把重放节点 **移动** 到真实容器并保留累积器引用，
+    挂载后再刷新——否则重放正文整段消失，下一条 delta 另起气泡。
+    """
+    c.sessions = [S("resync-main", "Busy", True, None, "resync 流式")]
+    c.history = {"entries": [
+        {"type": "message", "message": {"User": {"content": "历史用户", "images": []}}},
+        {"type": "message", "message": {"Assistant": {"content": "历史已完成。",
+            "tool_calls": [], "reasoning": None}}},
+    ], "next_before_seq": None}
+    c.sse_body = "event: status\ndata: {\"status\":\"Busy\"}\n\n"
+
+    await c.start()
+    await c.open_sidebar()
+    await c.page.locator("#sidebarTree .tree-row", has_text="resync-main").first.locator(".tree-id").click()
+    await c.page.wait_for_function("() => state.sessionId === 'resync-main'")
+    await c.page.wait_for_function("() => state.initSource === 'history'", timeout=10000)
+    await c.ev("stopSSE()")             # 断开 mock 流，用 handleSSEBlock 精确控制中间态
+
+    async def push(event, payload):
+        block = "event: %s\ndata: %s\n\n" % (event, json.dumps(payload, ensure_ascii=False))
+        await c.page.evaluate(
+            "b => handleSSEBlock(b, state.sessionId, state.workspace.id, sessionOpenEpoch)", block)
+
+    seg1, seg2, seg3 = "## 重放标题\n\n", "第一段正文\n", "第三段正文\n"
+    await push("resync", [
+        {"type": "user_prompt", "data": "重放用户"},
+        {"type": "assistant_delta", "data": seg1},
+        {"type": "assistant_delta", "data": seg2},
+    ])
+    # 同步断言：resync 处理完（还没有任何一节流帧、更没有 Idle）就必须已排版
+    after = await c.page.evaluate("""() => {
+        const b = [...document.querySelectorAll('#messages .msg-assistant .msg-body')].pop();
+        window.__resyncBody = b || null;
+        return { n: document.querySelectorAll('#messages .msg-assistant').length,
+                 h2: b && b.querySelector('h2') ? b.querySelector('h2').textContent : null,
+                 text: b ? b.textContent : '',
+                 streaming: b && b.getAttribute('data-streaming'),
+                 historyGone: !els.messages.textContent.includes('历史已完成。') };
+    }""")
+    c.check("resync（两段 assistant_delta 结尾）：Idle 前重放正文已排版",
+            after["n"] == 1 and after["h2"] == "重放标题"
+            and "第一段正文" in after["text"] and after["streaming"] == "1"
+            and after["historyGone"], json.dumps(after, ensure_ascii=False))
+
+    await push("AssistantDelta", {"type": "assistant_delta", "delta": seg3})
+    await c.page.wait_for_function(
+        "() => [...document.querySelectorAll('#messages .msg-assistant .msg-body')].pop()"
+        ".textContent.includes('第三段正文')", timeout=4000)
+    cont = await c.page.evaluate("""() => {
+        const b = [...document.querySelectorAll('#messages .msg-assistant .msg-body')].pop();
+        return { n: document.querySelectorAll('#messages .msg-assistant').length,
+                 same: b === window.__resyncBody, text: b.textContent };
+    }""")
+    c.check("resync 后第三段 delta 续写同一气泡（不另起）",
+            cont["n"] == 1 and cont["same"] is True
+            and "第一段正文" in cont["text"] and "第三段正文" in cont["text"],
+            json.dumps(cont, ensure_ascii=False))
+
+    raw = await c.ev("state.acc.assistantText")
+    await push("AssistantText", {"type": "assistant_text", "text": raw})
+    await push("status", {"status": "Idle"})
+    final = await c.page.evaluate("""(raw) => {
+        const norm = (html) => {
+            const d = document.createElement('div');
+            d.innerHTML = html;
+            return d.innerHTML.replace(/>\s+</g, '><').trim();
+        };
+        const bodies = [...document.querySelectorAll('#messages .msg-assistant .msg-body')];
+        const last = bodies[bodies.length - 1];
+        return { n: bodies.length, same: norm(last.innerHTML) === norm(renderMarkdown(raw)),
+                 streaming: last.getAttribute('data-streaming'),
+                 once1: last.textContent.split('第一段正文').length === 2,
+                 once3: last.textContent.split('第三段正文').length === 2 };
+    }""", raw)
+    c.check("resync 回合结束：单气泡、全文不丢不重且等于整段 Markdown",
+            final["n"] == 1 and final["same"] and final["streaming"] is None
+            and final["once1"] and final["once3"], json.dumps(final, ensure_ascii=False))
+
+
+
+async def run_compaction_resync(c):
+    """Compacting → resync（已完成 AssistantText）→ 仍是 Compacting → 压缩摘要
+    delta → Display(compacted: …)。
+
+    resync 会重建累积器；若它把「正在压缩」这个流式状态丢了，压缩摘要的
+    AssistantDelta（压缩期间服务端只广播、不带 tag）就会续写进压缩前的已完成
+    正文，等 durable 投影再画一次摘要——旧正文被污染，摘要出现两次。
+    """
+    c.sessions = [S("cmp-main", "Busy", True, None, "压缩流")]
+    c.history = {"entries": [
+        {"type": "message", "message": {"User": {"content": "历史用户", "images": []}}},
+        {"type": "message", "message": {"Assistant": {"content": "压缩前的正文。",
+            "tool_calls": [], "reasoning": None}}},
+    ], "next_before_seq": None}
+    c.sse_body = "event: status\ndata: {\"status\":\"Busy\"}\n\n"
+
+    await c.start()
+    await c.open_sidebar()
+    await c.page.locator("#sidebarTree .tree-row", has_text="cmp-main").first.locator(".tree-id").click()
+    await c.page.wait_for_function("() => state.sessionId === 'cmp-main'")
+    await c.page.wait_for_function("() => state.initSource === 'history'", timeout=10000)
+    await c.ev("stopSSE()")
+
+    async def push(event, payload):
+        block = "event: %s\ndata: %s\n\n" % (event, json.dumps(payload, ensure_ascii=False))
+        await c.page.evaluate(
+            "b => handleSSEBlock(b, state.sessionId, state.workspace.id, sessionOpenEpoch)", block)
+
+    await push("status", {"status": "Compacting"})
+    seen = await c.page.evaluate(
+        "() => ({ status: state.status, streaming: !!(state.acc && state.acc.compactionStreaming) })")
+    c.check("Compacting：进入压缩流状态（脚手架待命）",
+            seen["status"] == "Compacting" and seen["streaming"] is True,
+            json.dumps(seen, ensure_ascii=False))
+
+    # resync 追平：重放里只有「已完成的压缩前正文」，没有任何 delta
+    await push("resync", [{"type": "assistant_text", "data": "压缩前的正文。"}])
+    after_resync = await c.page.evaluate("""() => ({
+        status: state.status,
+        streaming: !!(state.acc && state.acc.compactionStreaming),
+        body: (document.querySelector('#messages .msg-assistant .msg-body') || {}).textContent || '',
+    })""")
+    # 压缩摘要 delta（压缩期间不带 tag，只能靠累积器的压缩流状态分流）
+    await push("AssistantDelta", {"type": "assistant_delta", "delta": "压缩摘要增量"})
+    await c.page.wait_for_timeout(120)          # 允许一次节流帧
+    during = await c.page.evaluate("""() => {
+        const old = document.querySelector('#messages .msg-assistant:not(.compaction-stream) .msg-body');
+        const scaf = document.querySelector('#messages .compaction-stream .msg-body');
+        return { old: old ? old.textContent : null,
+                 scaffold: scaf ? scaf.textContent : null,
+                 streaming: !!(state.acc && state.acc.compactionStreaming) };
+    }""")
+    c.check("resync 后压缩流状态仍生效：摘要 delta 不写进压缩前的旧正文",
+            (during["old"] or "").strip() == "压缩前的正文。"
+            and during["scaffold"] is not None
+            and "压缩摘要增量" in during["scaffold"],
+            json.dumps({"after_resync": after_resync, "during": during}, ensure_ascii=False))
+
+    # durable 投影：脚手架原地换成「分界线 + 摘要」，摘要只保留一份
+    await push("Display", {"type": "display", "text": "compacted: 压缩摘要"})
+    await c.page.wait_for_timeout(120)
+    final = await c.page.evaluate("""() => {
+        const t = els.messages.textContent;
+        return { old: (document.querySelector('#messages .msg-assistant:not(.compaction-stream) .msg-body') || {}).textContent || '',
+                 scaffolds: document.querySelectorAll('#messages .compaction-stream').length,
+                 boundaries: document.querySelectorAll('#messages .compaction').length,
+                 summary: t.split('摘要: 压缩摘要').length - 1,
+                 leaked: t.split('压缩摘要增量').length - 1,
+                 before: t.split('压缩前的正文。').length - 1,
+                 streaming: !!(state.acc && state.acc.compactionStreaming) };
+    }""")
+    c.check("compacted 投影：旧正文干净、摘要仅一次、脚手架已收",
+            (final["old"] or "").strip() == "压缩前的正文。" and final["scaffolds"] == 0
+            and final["boundaries"] == 1 and final["summary"] == 1
+            and final["leaked"] == 0 and final["before"] == 1
+            and final["streaming"] is False,
+            json.dumps(final, ensure_ascii=False))
+
+
 CASES = [
     {"name": "markdown_cjk_diagram", "desc": "Markdown 中文框线图自托管 Sarasa 字体与响应式滚动",
      "run": run_markdown_cjk_diagram},
@@ -634,6 +1012,12 @@ CASES = [
      "run": run_waiting_input},
     {"name": "chat_open_sse", "desc": "openSession + SSE 基本流（mock 事件渲染）+ Busy 状态",
      "run": run_chat_open_sse},
+    {"name": "chat_stream_markdown_live", "desc": "流式正文连续 Markdown（未 Idle 就排版、行内续写、选区/上滚/缓存恢复）",
+     "run": run_stream_markdown},
+    {"name": "chat_compaction_resync", "desc": "resync 后的压缩流：摘要 delta 不污染旧正文、摘要仅一次",
+     "run": run_compaction_resync},
+    {"name": "chat_resync_stream", "desc": "resync 重放尾巴：挂载后即排版、后续 delta 续写同一气泡",
+     "run": run_resync_stream},
     {"name": "chat_state_preserved", "desc": "切会话状态保留（草稿/滚动/缓存，不重拉历史）",
      "run": run_chat_state_preserved},
     {"name": "chat_error_render", "desc": "错误渲染（Failed->失败、错误行、Finished 禁输入）",

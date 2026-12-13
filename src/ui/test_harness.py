@@ -227,6 +227,9 @@ class El {
   removeAttribute(k){ delete this._attrs[k]; }
   cloneNode(deep){ const c = new El(this.tag); c._className=this._className;
     c._classes=new Set(this._classes); c._attrs=Object.assign({}, this._attrs);
+    /* 真实 DOM：cloneNode 得到的副本不在文档里（isConnected === false），除非之后
+       被插回。resync 的离屏重放容器就是这样来的，正文排版必须等挂载后再做。 */
+    c._detached = true;
     if (deep) {   /* 真实 DOM：深拷贝子节点（含文本）；浅拷贝只复制属性/class */
       c._children = this._children.map((x) => x instanceof El ? x.cloneNode(true)
         : Object.assign({}, x));
@@ -251,7 +254,9 @@ class El {
       if(p){ const j=p._children.indexOf(c); if(j>=0) p._children.splice(j,1); }
       this._materializeText();
       this._children.splice(i++,0,c); c._parent=this; } }
-  get isConnected(){ return this._parent != null; }
+  /* 真实 DOM 语义：连在「文档」上才算 connected。桩里各 elsById 元素就是根
+     （相当于已挂载），而 cloneNode 出来的离屏容器（resync 的 temp）不是。 */
+  get isConnected(){ let n=this; while(n._parent) n=n._parent; return !n._detached; }
   insertBefore(n, ref){ const p=n._parent; if(p){ const j=p._children.indexOf(n); if(j>=0) p._children.splice(j,1); }
     const i=this._children.indexOf(ref);
     if(i<0) this._children.push(n); else this._children.splice(i,0,n);
@@ -317,6 +322,7 @@ const _docEl = new El("html");
 const _docListeners={};
 globalThis.document={ createElement:t=>new El(t), createComment:t=>new El("#comment"), createTextNode:t=>({text:String(t), _parent:null}),
   getElementById:id=>elsById[id], addEventListener(type,fn){ _docListeners[type]=fn; },
+  removeEventListener(type){ delete _docListeners[type]; },
   dispatchEvent(e){ if(_docListeners[e.type]) _docListeners[e.type](e); }, documentElement:_docEl,
   /* 焦点：真实浏览器里移除/重建含焦点的子树会把 activeElement 打回 body
      （这里的 body 就是 null）。「心跳重建浮层会不会把键盘用户踢出去」只能
@@ -5103,16 +5109,27 @@ async function main(){
     chk("resync replayed deltas", t3.includes("重放-") && t3.includes("增量"));
     chk("resync rerenders", elsById["messages"]._children.length >= 2,
         "n=" + elsById["messages"]._children.length);
-    // resync 用离屏 temp 重放再以 innerHTML 提交；提交后 accumulator 不得
-    // 继续引用 temp 的旧节点。紧随其后的 delta 必须落入真实 messages。
+    // resync 在离屏 temp 上重放，再把重放节点搬到真实 messages（不是拷
+    // innerHTML）：累积器必须仍绑在**已挂载**的同一气泡上（既不是 temp 里的
+    // 孤儿节点，也不另起第二个气泡）。紧随其后的 delta 续写进这一块。
+    const resyncBodyEl = elsById["messages"].querySelector(".msg-assistant .msg-body");
+    chk("resync accumulator binds the mounted bubble",
+        !!state.acc.assistantBody && state.acc.assistantBody === resyncBodyEl
+        && state.acc.assistantBody.isConnected
+        && elsById["messages"].contains(state.acc.assistantBody)
+        && elsById["messages"].querySelectorAll(".msg-assistant").length === 1,
+        "same=" + (!!state.acc.assistantBody && state.acc.assistantBody === resyncBodyEl)
+        + " connected=" + !!(state.acc.assistantBody && state.acc.assistantBody.isConnected));
     handleSSEBlock("event: AssistantDelta\ndata: {\"delta\":\"-同步后续写\"}\n\n",
       state.sessionId, state.workspace.id, sessionOpenEpoch);
-    const postResyncEl = elsById["messages"].querySelectorAll(".msg-assistant")
-      .find((m) => (m.textContent || "").includes("同步后续写"));
-    chk("resync following delta renders in real messages",
-        !!postResyncEl
-        && elsById["messages"].textContent.includes("同步后续写")
-        && state.acc.assistantEl === postResyncEl
+    const postTimer = state.acc && state.acc.mdTimer;   // 节流帧：手动放行
+    if (postTimer && scheduledTimeouts[postTimer - 1]) {
+      state.acc.mdTimer = null; scheduledTimeouts[postTimer - 1]();
+    }
+    chk("resync following delta continues the same mounted bubble",
+        elsById["messages"].querySelectorAll(".msg-assistant").length === 1
+        && elsById["messages"].textContent.includes("重放-增量-同步后续写")
+        && state.acc.assistantEl === elsById["messages"].querySelector(".msg-assistant")
         && state.acc.assistantEl.isConnected,
         "text=" + JSON.stringify(elsById["messages"].textContent)
         + " connected=" + !!(state.acc.assistantEl && state.acc.assistantEl.isConnected));
@@ -5398,9 +5415,17 @@ async function main(){
         && tbAfter._children.some((c) => c.text === "续写思考"));
     // assistant delta 续写旧块；ToolResult 填回旧卡片（都不新建）
     handleSSEBlock("event: AssistantDelta\ndata: {\"type\":\"assistant_delta\",\"session_id\":\"s1\",\"seq\":100,\"delta\":\"续写回复\"}\n\n", "s1", state.workspace.id, sessionOpenEpoch);
+    // 旧断言要求「续写回复」是 body 的裸文本子节点——那只成立于流式期间永不
+    // 排版。现在的契约是：仍绑在同一个 body 上（不新建气泡），且正文连续。
     const abAfter = elsById["messages"].querySelector(".msg-assistant").querySelector(".msg-body");
     chk("restored assistant continues", state.acc.assistantBody === abAfter
-        && abAfter._children.some((c) => c.text === "续写回复"));
+        && abAfter.textContent.includes("缓存的助手回复")
+        && abAfter.textContent.includes("续写回复"),
+        "text=" + JSON.stringify(abAfter.textContent));
+    // 恢复后的第一段 delta 立即排版（原文首块），不再等 Idle
+    chk("restored assistant delta renders markdown at once",
+        !!abAfter.querySelector("p") && abAfter.getAttribute("data-streaming") === "1",
+        "html=" + abAfter.innerHTML.slice(0, 120));
     handleSSEBlock("event: ToolResult\ndata: {\"type\":\"tool_result\",\"session_id\":\"s1\",\"seq\":101,\"is_error\":false,\"content\":\"结果内容\"}\n\n", "s1", state.workspace.id, sessionOpenEpoch);
     chk("restored tool result fills old card", state.acc.toolStack.length === 1
         && state.acc.toolStack[0].filled === true
@@ -5932,6 +5957,11 @@ async function main(){
         "text=" + JSON.stringify(elsById["messages"].textContent));
     handleSSEBlock('event: AssistantDelta\ndata: {"delta":"GHI"}\n\n',
       "stream-switch-a", state.workspace.id, sessionOpenEpoch);
+    // 正文排版是节流帧（最多 ~250ms）：gjs 里定时器不自动到点，手动放行一帧
+    const ghiTimer = state.acc && state.acc.mdTimer;
+    if (ghiTimer && scheduledTimeouts[ghiTimer - 1]) {
+      state.acc.mdTimer = null; scheduledTimeouts[ghiTimer - 1]();
+    }
     chk("restored snapshot tail continues with live GHI",
         elsById["messages"].querySelectorAll(".msg-assistant").length === 1
         && elsById["messages"].textContent.includes("ABCDEFGHI"),
@@ -5961,6 +5991,250 @@ async function main(){
         + " body=" + JSON.stringify(elsById["messages"].querySelector(".msg-assistant")
           .querySelector(".msg-body").textContent));
     state.sessionId = null;
+
+    // ---- 流式正文的连续 Markdown 渲染 ----
+    // 回合还没结束（没有 Idle / AssistantText）时正文就该按 markdown 排版：
+    // 首块立即排版，其后按节流帧整段重算（帧内 delta 合并），帧与帧之间不往
+    // DOM 插原文；边界（Idle / 工具 / 切会话）收尾后与 history 渲染一致。原文
+    // （assistantText）是唯一真源，DOM 只是它的投影。
+    testSelection = { isCollapsed: true, anchorNode: null, focusNode: null };
+    state.sessionId = "stream-md";
+    state.initSource = "history";
+    state.acc = newAccumulator();
+    elsById["messages"].innerHTML = "";
+    const mdAcc = state.acc;
+    const mdBody = () => elsById["messages"].querySelector(".msg-assistant .msg-body");
+    // 触发页面挂起的节流帧（gjs 里定时器不自动到点）：跑真实回调，一次性。
+    const runMdTimer = () => {
+      const t = mdAcc.mdTimer;
+      if (!t || !scheduledTimeouts[t - 1]) return false;
+      const fn = scheduledTimeouts[t - 1];
+      scheduledTimeouts[t - 1] = null;
+      fn();
+      return true;
+    };
+    appendAssistantDelta("## 标题\n\n**粗体**\n", mdAcc);
+    chk("stream 首块未 Idle 就排版（标题 + 粗体）",
+        !!(mdBody().querySelector("h2") && mdBody().querySelector("strong"))
+        && mdBody().getAttribute("data-streaming") === "1",
+        "html=" + mdBody().innerHTML.slice(0, 140));
+    appendAssistantDelta("- 项一\n- 项二\n", mdAcc);
+    appendAssistantDelta("| 列A | 列B |\n| --- | --- |\n| 1 | 2 |\n", mdAcc);
+    chk("stream 帧间 delta 合并成一个节流帧（不逐 delta 重算、不插原文到 DOM）",
+        mdAcc.mdTimer !== null && !mdBody().querySelector("ul")
+        && !mdBody().querySelector("table")
+        && mdBody().textContent.indexOf("项一") < 0        // 帧未到：DOM 仍是上一帧的投影
+        && mdAcc.assistantText.includes("项一")
+        && mdAcc.assistantText.includes("| 列A | 列B |"),
+        "timer=" + String(mdAcc.mdTimer) + " html=" + mdBody().innerHTML.slice(0, 140));
+    const tickedOnce = runMdTimer();
+    chk("stream 节流帧一次性排出列表 + 表格",
+        tickedOnce && !!mdBody().querySelector("ul") && !!mdBody().querySelector("table")
+        && mdBody().getAttribute("data-streaming") === "1",
+        "html=" + mdBody().innerHTML.slice(0, 200));
+    // 用户上滚看历史时排版绝不抢滚动（只排 DOM，不动 scrollTop）
+    userScrolled = true;
+    elsById["messages"].scrollTop = 42;
+    appendAssistantDelta("\n\n第四段", mdAcc);
+    runMdTimer();
+    chk("stream 用户上滚时排版不抢滚动",
+        userScrolled === true && elsById["messages"].scrollTop === 42,
+        "scrolled=" + userScrolled + " top=" + elsById["messages"].scrollTop);
+    userScrolled = false;
+    elsById["messages"].scrollTop = 0;
+    // 未闭合围栏：内容可读（渲染成代码块）
+    appendAssistantDelta("\n```rust\nfn main() {\n    let x = 1;\n```\n", mdAcc);
+    runMdTimer();
+    const mdCodeEl = mdBody().querySelector("pre code");
+    chk("stream 围栏代码块排版（内容可读）",
+        !!mdCodeEl && mdCodeEl.textContent.includes("fn main() {")
+        && mdCodeEl.textContent.includes("let x = 1;"),
+        "code=" + JSON.stringify(mdCodeEl && mdCodeEl.textContent));
+    // 未闭合的粗体/内联语法：按字面可读，不吞掉后面的文本
+    appendAssistantDelta("\n未闭合 **粗体与\n- 未闭合列表项", mdAcc);
+    runMdTimer();
+    chk("stream 未闭合内联语法仍然可读",
+        mdBody().textContent.includes("未闭合 **粗体与")
+        && mdBody().textContent.includes("未闭合列表项")
+        && !!mdBody().querySelector("li"),
+        "text=" + JSON.stringify(mdBody().textContent.slice(-90)));
+    // 原始 HTML 只当文本（renderMarkdown 的 html() 转义路径），不生成元素
+    appendAssistantDelta("\n<img src=x onerror=alert(1)>", mdAcc);
+    runMdTimer();
+    chk("stream 原始 HTML 不生成元素（只作为文本）",
+        !mdBody().querySelector("img")
+        && mdBody().textContent.includes("<img src=x onerror=alert(1)>"),
+        "html=" + mdBody().innerHTML.slice(-160));
+    // 用户选中正文时不重写 innerHTML（替换会立刻销毁选区）：DOM 一个字都不动，
+    // 原文继续在 acc 里累积；选区结束时（selectionchange）补排一次，不轮询。
+    const htmlBeforeSel = mdBody().innerHTML;
+    testSelection = { isCollapsed: false, anchorNode: mdBody(), focusNode: mdBody() };
+    appendAssistantDelta("\n\n选中时先不重排", mdAcc);
+    const ranWhileSelected = runMdTimer();
+    chk("stream 选中正文时 DOM 原样不动（选区不被销毁）",
+        ranWhileSelected && mdBody().innerHTML === htmlBeforeSel
+        && mdBody().textContent.indexOf("选中时先不重排") < 0
+        && mdAcc.assistantText.includes("选中时先不重排")
+        && !!mdAcc.selWaiter,
+        "sameHtml=" + (mdBody().innerHTML === htmlBeforeSel)
+        + " waiter=" + !!mdAcc.selWaiter);
+    appendAssistantDelta("（续）", mdAcc);           // 选区期间继续累积
+    runMdTimer();
+    chk("stream 选区期间的 delta 不打断选择、只累积原文",
+        mdBody().innerHTML === htmlBeforeSel && mdAcc.assistantText.includes("选中时先不重排（续）"),
+        "text=" + JSON.stringify(mdAcc.assistantText.slice(-16)));
+    testSelection = { isCollapsed: true, anchorNode: null, focusNode: null };
+    document.dispatchEvent({ type: "selectionchange" });   // 用户放手
+    chk("stream 选区取消后立刻追上排版",
+        mdBody().textContent.includes("选中时先不重排（续）")
+        && mdBody().innerHTML.indexOf("<p>选中时先不重排（续）</p>") >= 0
+        && mdAcc.selWaiter === null && mdAcc.mdTimer === null,
+        "html=" + mdBody().innerHTML.slice(-160));
+    // 回合结束（Idle）：撤挂起帧、清在途标记、最终排版与 history 同源同结果
+    const rawFinal = mdAcc.assistantText;
+    applyStatus("Idle");
+    const normHtml = (s) => String(s).replace(/>\s+</g, "><").trim();
+    chk("stream 回合结束收尾成与历史一致的 markdown",
+        normHtml(mdBody().innerHTML) === normHtml(renderMarkdown(rawFinal))
+        && mdBody().getAttribute("data-streaming") === null
+        && mdAcc.mdTimer === null,
+        "html=" + mdBody().innerHTML.slice(-160));
+
+    // 切走再切回：缓存保存的是原文（streamText），DOM 里的 markdown 投影不参与
+    // 还原；续写仍落在同一个气泡里，不丢不重。
+    state.acc = newAccumulator();
+    elsById["messages"].innerHTML = "";
+    appendAssistantDelta("## 甲", state.acc);
+    const rawBeforeSave = state.acc.assistantText;
+    saveSessionState();
+    const mdCache = state.sessionStates[state.workspace.id + ":stream-md"];
+    chk("stream 缓存记下在途原文 + 在途标记",
+        !!mdCache && mdCache.streamText === rawBeforeSave && rawBeforeSave === "## 甲"
+        && mdCache.html.indexOf('data-streaming="1"') >= 0,
+        "streamText=" + JSON.stringify(mdCache && mdCache.streamText)
+        + " marked=" + (!!mdCache && mdCache.html.indexOf('data-streaming="1"') >= 0));
+    state.acc = newAccumulator();
+    elsById["messages"].innerHTML = mdCache.html;
+    reattachInFlight(state.acc, mdCache.streamText);
+    chk("stream reattach 用 streamText 还原原文（不是 markdown 投影）",
+        state.acc.assistantText === "## 甲"
+        && !!state.acc.assistantBody
+        && state.acc.assistantBody.getAttribute("data-streaming") === "1",
+        "text=" + JSON.stringify(state.acc.assistantText));
+    const mdAcc2 = state.acc;
+    appendAssistantDelta("\n\n- 乙", mdAcc2);
+    chk("stream 切回续写同一气泡并继续排版",
+        elsById["messages"].querySelectorAll(".msg-assistant").length === 1
+        && mdAcc2.assistantText === "## 甲\n\n- 乙"
+        && !!elsById["messages"].querySelector("h2")
+        && !!elsById["messages"].querySelector("ul li"),
+        "text=" + JSON.stringify(mdAcc2.assistantText));
+    // 防过期回调串会话：切到别的会话后，旧累积器的挂起帧不得写进当前 DOM
+    appendAssistantDelta("\n\n丙", mdAcc2);
+    const staleTimer = mdAcc2.mdTimer;
+    const domBeforeStale = elsById["messages"].innerHTML;
+    state.acc = newAccumulator();
+    if (staleTimer && scheduledTimeouts[staleTimer - 1]) scheduledTimeouts[staleTimer - 1]();
+    chk("stream 切会话后过期节流帧不写 DOM",
+        elsById["messages"].innerHTML === domBeforeStale
+        && elsById["messages"].querySelectorAll(".msg-assistant").length === 1,
+        "html=" + elsById["messages"].innerHTML.slice(0, 120));
+    state.sessionId = null;
+    elsById["messages"].innerHTML = "";
+    state.acc = newAccumulator();
+
+    // ---- resync 重放尾巴：离屏重放容器上的排版必须等挂载后再做 ----
+    // resync 把事件日志重放到 cloneNode 出来的离屏容器（isConnected === false），
+    // 那里的正文排版一律被守护条件挡下。若照旧「拷 innerHTML 再丢掉累积器」，
+    // 重放的正文整段消失、下一条 live delta 还得另起一个气泡。正确做法是保留
+    // 重放节点与累积器引用，挂载后再刷新。
+    state.sessionId = "resync-md";
+    state.initSource = "history";
+    state.acc = newAccumulator();
+    elsById["messages"].innerHTML = "<div class='notice'>resync 前的旧内容</div>";
+    const resyncEvents = [
+      { type: "user_prompt", data: "重放用户" },
+      { type: "assistant_delta", data: "## 重放标题\n\n" },
+      { type: "assistant_delta", data: "第一段正文\n" },
+    ];
+    handleSSEBlock("event: resync\ndata: " + JSON.stringify(resyncEvents) + "\n\n",
+      "resync-md", state.workspace.id, sessionOpenEpoch);
+    const rMsg = () => elsById["messages"];
+    const rBody = () => rMsg().querySelector(".msg-assistant .msg-body");
+    chk("resync 重放尾巴挂载后立即排版（离屏帧不丢）",
+        rMsg().querySelectorAll(".msg-assistant").length === 1
+        && !!rMsg().querySelector("h2")
+        && rMsg().textContent.includes("第一段正文")
+        && !rMsg().textContent.includes("resync 前的旧内容"),
+        "html=" + rMsg().innerHTML.slice(0, 200));
+    chk("resync 后累积器仍绑在同一气泡（节点没被重建）",
+        !!state.acc && state.acc.assistantBody === rBody()
+        && state.acc.assistantText.indexOf("第一段正文") >= 0
+        && rBody().getAttribute("data-streaming") === "1",
+        "same=" + (!!state.acc && state.acc.assistantBody === rBody()));
+    // 同一份 HTML 走一遍解析再序列化：把转义/属性引号等序列化差异规范化，
+    // 比的是 DOM 结构而不是字节（实测 Chrome 的 innerHTML 会把正文里的 "
+    // 序列化成 &quot;，renderMarkdown 的字符串则保留原字符）。
+    const normH = (html) => { const d = new El("div"); d.innerHTML = html;
+      return d.innerHTML.replace(/>\s+</g, "><").trim(); };
+    // 第三段：live delta 必须续写进同一个气泡
+    handleSSEBlock("event: AssistantDelta\ndata: " + JSON.stringify({ delta: "第三段正文\n" }) + "\n\n",
+      "resync-md", state.workspace.id, sessionOpenEpoch);
+    const rTimer = state.acc && state.acc.mdTimer;
+    if (rTimer && scheduledTimeouts[rTimer - 1]) {
+      state.acc.mdTimer = null; scheduledTimeouts[rTimer - 1]();
+    }
+    chk("resync 后 live delta 续写同一气泡",
+        rMsg().querySelectorAll(".msg-assistant").length === 1
+        && rMsg().textContent.includes("第一段正文")
+        && rMsg().textContent.includes("第三段正文"),
+        "text=" + JSON.stringify(rMsg().textContent));
+    const resyncRaw = state.acc.assistantText;
+    applyStatus("Idle");
+    chk("resync 回合结束：单气泡、全文不丢不重且等于整段 markdown",
+        rMsg().querySelectorAll(".msg-assistant").length === 1
+        && rMsg().textContent.split("第一段正文").length === 2
+        && rMsg().textContent.split("第三段正文").length === 2
+        && normH(rBody().innerHTML) === normH(renderMarkdown(resyncRaw))
+        && rBody().getAttribute("data-streaming") === null,
+        "raw=" + JSON.stringify(resyncRaw) + " html=" + rBody().innerHTML.slice(0, 200));
+    // 重放失败（坏 JSON）仍走原有回滚语义：旧内容 + 失败提示 + 干净累积器
+    elsById["messages"].innerHTML = "<div class='notice'>回滚前的内容</div>";
+    const rollbackAcc = newAccumulator();
+    state.acc = rollbackAcc;
+    handleSSEBlock("event: resync\ndata: not-json\n\n",
+      "resync-md", state.workspace.id, sessionOpenEpoch);
+    chk("resync 失败回滚：旧内容保留 + 失败提示 + 不残留半成品",
+        elsById["messages"].textContent.includes("回滚前的内容")
+        && elsById["messages"].textContent.includes("会话同步失败")
+        && state.acc !== rollbackAcc && !(state.acc && state.acc.assistantBody)
+        && elsById["messages"].querySelectorAll(".msg-assistant").length === 0,
+        "text=" + JSON.stringify(elsById["messages"].textContent)
+        + " accFresh=" + (state.acc !== rollbackAcc));
+
+    // 重放里的工具卡片在挂载后仍与累积器同一份：随后的 live ToolResult 填回
+    // 那张卡（不新建重复卡片），这是「保留累积器引用」的直接后果。
+    state.acc = newAccumulator();
+    elsById["messages"].innerHTML = "";
+    const toolEvents = [
+      { type: "user_prompt", data: "工具回合" },
+      { type: "assistant_delta", data: "先跑个命令。\n" },
+      { type: "tool_call", data: { name: "bash", arguments: "{\"command\":\"ls\"}", call_id: "call-r" } },
+    ];
+    handleSSEBlock("event: resync\ndata: " + JSON.stringify(toolEvents) + "\n\n",
+      "resync-md", state.workspace.id, sessionOpenEpoch);
+    handleSSEBlock("event: ToolResult\ndata: "
+      + JSON.stringify({ type: "tool_result", is_error: false, call_id: "call-r", content: "file1" }) + "\n\n",
+      "resync-md", state.workspace.id, sessionOpenEpoch);
+    chk("resync 重放的工具卡片被后续 ToolResult 填回（不新建重复卡片）",
+        elsById["messages"].querySelectorAll("details.tool-card").length === 1
+        && elsById["messages"].querySelector(".tool-state").textContent === "完成"
+        && elsById["messages"].querySelector(".tool-result").textContent.includes("file1"),
+        "cards=" + elsById["messages"].querySelectorAll("details.tool-card").length
+        + " state=" + (elsById["messages"].querySelector(".tool-state") || {}).textContent);
+    state.sessionId = null;
+    elsById["messages"].innerHTML = "";
+    state.acc = newAccumulator();
 
     // ---- A: 长内容「预览 + 展开全文」（maybeTruncateEl） ----
     // 用 MCP/未知工具名走 pretty JSON 回退路径（bash 等已改紧凑渲染）
