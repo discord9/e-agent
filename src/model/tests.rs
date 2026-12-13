@@ -1835,6 +1835,50 @@ async fn real_http_agent_loop_returns_tool_error_to_provider() {
     );
 }
 
+/// Every Chat Completions tool declaration must be a flat object schema:
+/// OpenAI rejects a top-level `oneOf`/`anyOf`/`allOf` (and friends) with a 400.
+/// Nested enums such as `history.action` stay valid, so only top-level keys are
+/// checked here.
+fn assert_flat_tool_schemas(tools: &serde_json::Value) {
+    let tools = tools.as_array().expect("tools must be an array");
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == json!("history")),
+        "real builtin tools must include history: {tools:?}"
+    );
+    for tool in tools {
+        let name = tool["function"]["name"].as_str().unwrap_or("<unnamed>");
+        let parameters = &tool["function"]["parameters"];
+        assert_eq!(
+            parameters["type"], "object",
+            "tool `{name}` must declare an object schema: {parameters}"
+        );
+        for keyword in ["oneOf", "anyOf", "allOf", "enum", "const", "not"] {
+            assert!(
+                parameters.get(keyword).is_none(),
+                "tool `{name}` must not use top-level `{keyword}`: {parameters}"
+            );
+        }
+    }
+}
+
+#[test]
+fn chat_wire_builtin_tool_schemas_are_flat_objects() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = crate::workspace::Workspace::new(temp.path()).unwrap();
+    let (tools, _background) = crate::tools::builtins(
+        workspace,
+        crate::config::SandboxPolicy::fixed(None),
+        false,
+        None,
+    );
+    let specs = tools.iter().map(|tool| tool.spec()).collect::<Vec<_>>();
+    let request = ChatRequest::from_internal("test", None, false, false, &[], &specs, None);
+    let body = serde_json::to_value(request).unwrap();
+    assert_flat_tool_schemas(&body["tools"]);
+}
+
 #[test]
 fn chat_wire_emits_image_url_object_parts_for_attached_images() {
     let temp = tempfile::tempdir().unwrap();
