@@ -627,6 +627,12 @@ function handleSSEBlock(block, id, wsId, epoch) {
       real.innerHTML = "";                            // backup 兜底失败回滚
       while (temp.firstChild) real.appendChild(temp.firstChild);
       flushStreamRender(state.acc);
+      // The replay built a fresh accumulator, but the turn may still be
+      // Compacting: re-arm the SAME initializer the status transition uses.
+      // Without it the untagged compaction deltas (the summary stream) append to
+      // the completed pre-compaction bubble, and the durable "compacted:"
+      // projection prints the summary a second time.
+      if (state.status === "Compacting") beginCompactionStream(state.acc);
       state.initSource = "snapshot";
     } catch (e) {
       els.messages = real;

@@ -925,6 +925,86 @@ async def run_resync_stream(c):
             and final["once1"] and final["once3"], json.dumps(final, ensure_ascii=False))
 
 
+
+async def run_compaction_resync(c):
+    """Compacting → resync（已完成 AssistantText）→ 仍是 Compacting → 压缩摘要
+    delta → Display(compacted: …)。
+
+    resync 会重建累积器；若它把「正在压缩」这个流式状态丢了，压缩摘要的
+    AssistantDelta（压缩期间服务端只广播、不带 tag）就会续写进压缩前的已完成
+    正文，等 durable 投影再画一次摘要——旧正文被污染，摘要出现两次。
+    """
+    c.sessions = [S("cmp-main", "Busy", True, None, "压缩流")]
+    c.history = {"entries": [
+        {"type": "message", "message": {"User": {"content": "历史用户", "images": []}}},
+        {"type": "message", "message": {"Assistant": {"content": "压缩前的正文。",
+            "tool_calls": [], "reasoning": None}}},
+    ], "next_before_seq": None}
+    c.sse_body = "event: status\ndata: {\"status\":\"Busy\"}\n\n"
+
+    await c.start()
+    await c.open_sidebar()
+    await c.page.locator("#sidebarTree .tree-row", has_text="cmp-main").first.locator(".tree-id").click()
+    await c.page.wait_for_function("() => state.sessionId === 'cmp-main'")
+    await c.page.wait_for_function("() => state.initSource === 'history'", timeout=10000)
+    await c.ev("stopSSE()")
+
+    async def push(event, payload):
+        block = "event: %s\ndata: %s\n\n" % (event, json.dumps(payload, ensure_ascii=False))
+        await c.page.evaluate(
+            "b => handleSSEBlock(b, state.sessionId, state.workspace.id, sessionOpenEpoch)", block)
+
+    await push("status", {"status": "Compacting"})
+    seen = await c.page.evaluate(
+        "() => ({ status: state.status, streaming: !!(state.acc && state.acc.compactionStreaming) })")
+    c.check("Compacting：进入压缩流状态（脚手架待命）",
+            seen["status"] == "Compacting" and seen["streaming"] is True,
+            json.dumps(seen, ensure_ascii=False))
+
+    # resync 追平：重放里只有「已完成的压缩前正文」，没有任何 delta
+    await push("resync", [{"type": "assistant_text", "data": "压缩前的正文。"}])
+    after_resync = await c.page.evaluate("""() => ({
+        status: state.status,
+        streaming: !!(state.acc && state.acc.compactionStreaming),
+        body: (document.querySelector('#messages .msg-assistant .msg-body') || {}).textContent || '',
+    })""")
+    # 压缩摘要 delta（压缩期间不带 tag，只能靠累积器的压缩流状态分流）
+    await push("AssistantDelta", {"type": "assistant_delta", "delta": "压缩摘要增量"})
+    await c.page.wait_for_timeout(120)          # 允许一次节流帧
+    during = await c.page.evaluate("""() => {
+        const old = document.querySelector('#messages .msg-assistant:not(.compaction-stream) .msg-body');
+        const scaf = document.querySelector('#messages .compaction-stream .msg-body');
+        return { old: old ? old.textContent : null,
+                 scaffold: scaf ? scaf.textContent : null,
+                 streaming: !!(state.acc && state.acc.compactionStreaming) };
+    }""")
+    c.check("resync 后压缩流状态仍生效：摘要 delta 不写进压缩前的旧正文",
+            (during["old"] or "").strip() == "压缩前的正文。"
+            and during["scaffold"] is not None
+            and "压缩摘要增量" in during["scaffold"],
+            json.dumps({"after_resync": after_resync, "during": during}, ensure_ascii=False))
+
+    # durable 投影：脚手架原地换成「分界线 + 摘要」，摘要只保留一份
+    await push("Display", {"type": "display", "text": "compacted: 压缩摘要"})
+    await c.page.wait_for_timeout(120)
+    final = await c.page.evaluate("""() => {
+        const t = els.messages.textContent;
+        return { old: (document.querySelector('#messages .msg-assistant:not(.compaction-stream) .msg-body') || {}).textContent || '',
+                 scaffolds: document.querySelectorAll('#messages .compaction-stream').length,
+                 boundaries: document.querySelectorAll('#messages .compaction').length,
+                 summary: t.split('摘要: 压缩摘要').length - 1,
+                 leaked: t.split('压缩摘要增量').length - 1,
+                 before: t.split('压缩前的正文。').length - 1,
+                 streaming: !!(state.acc && state.acc.compactionStreaming) };
+    }""")
+    c.check("compacted 投影：旧正文干净、摘要仅一次、脚手架已收",
+            (final["old"] or "").strip() == "压缩前的正文。" and final["scaffolds"] == 0
+            and final["boundaries"] == 1 and final["summary"] == 1
+            and final["leaked"] == 0 and final["before"] == 1
+            and final["streaming"] is False,
+            json.dumps(final, ensure_ascii=False))
+
+
 CASES = [
     {"name": "markdown_cjk_diagram", "desc": "Markdown 中文框线图自托管 Sarasa 字体与响应式滚动",
      "run": run_markdown_cjk_diagram},
@@ -934,6 +1014,8 @@ CASES = [
      "run": run_chat_open_sse},
     {"name": "chat_stream_markdown_live", "desc": "流式正文连续 Markdown（未 Idle 就排版、行内续写、选区/上滚/缓存恢复）",
      "run": run_stream_markdown},
+    {"name": "chat_compaction_resync", "desc": "resync 后的压缩流：摘要 delta 不污染旧正文、摘要仅一次",
+     "run": run_compaction_resync},
     {"name": "chat_resync_stream", "desc": "resync 重放尾巴：挂载后即排版、后续 delta 续写同一气泡",
      "run": run_resync_stream},
     {"name": "chat_state_preserved", "desc": "切会话状态保留（草稿/滚动/缓存，不重拉历史）",
