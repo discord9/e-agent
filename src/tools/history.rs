@@ -52,14 +52,45 @@ impl Tool for History {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "history".into(),
-            description: "Read logical transcripts. An omitted `scope` means `session`; omitted `workspace_id`/`session_id` default to the current workspace/session (in session scope, a `workspace_id` other than the current workspace requires `session_id`). `list`/`search` return lightweight hits — `workspace_id`, `session_id`, `seq`, `kind` and a bounded `snippet` — plus `next_cursor`; the body is one `read` away, so pass the hit's `workspace_id`, `session_id` and `seq` to `read`, which reads exactly that entry and never substitutes another workspace's row. Only when `workspace_id` is omitted does `read` fall back: the current workspace first, then a store-wide lookup by session and that exact `seq`, which reports an ambiguity error instead of choosing one when several workspaces hold it. A page can carry fewer hits than `limit` and still have `next_cursor` (the page is byte-budgeted and snippets shrink first): keep paging until `next_cursor` is null. `read` returns the entry body (a background completion's `output`, a message's text). A body over 8 KiB that IS a single persisted field of the CURRENT session's entry is served head+tail with a `read_output ref=…` that pages the rest; any other long body — another session's, or a projection of several fields — is returned whole as `text` with a `note`, because `read_output` refs only resolve against this session. `global` searches this configured store only. `search` matches `query` literally and case-sensitively over User content, Assistant text and tool calls (tool name plus the unparsed argument JSON), Notice text, and background-completion output and label; it does not search tool results, reasoning, compaction summaries, or other fields. A search is bounded to 60 seconds and to a fixed scan window: a timeout or an exhausted window is an explicit error, never an empty or partial result.".into(),
+            description: "Read logical transcripts. Per action: `read` requires `seq` and only `session` scope; `search` requires `query`; `limit` and `cursor` apply only to `list`/`search`. An omitted `scope` means `session`; omitted `workspace_id`/`session_id` default to the current workspace/session (in session scope, a `workspace_id` other than the current workspace requires `session_id`). `list`/`search` return lightweight hits — `workspace_id`, `session_id`, `seq`, `kind` and a bounded `snippet` — plus `next_cursor`; the body is one `read` away, so pass the hit's `workspace_id`, `session_id` and `seq` to `read`, which reads exactly that entry and never substitutes another workspace's row. Only when `workspace_id` is omitted does `read` fall back: the current workspace first, then a store-wide lookup by session and that exact `seq`, which reports an ambiguity error instead of choosing one when several workspaces hold it. A page can carry fewer hits than `limit` and still have `next_cursor` (the page is byte-budgeted and snippets shrink first): keep paging until `next_cursor` is null. `read` returns the entry body (a background completion's `output`, a message's text). A body over 8 KiB that IS a single persisted field of the CURRENT session's entry is served head+tail with a `read_output ref=…` that pages the rest; any other long body — another session's, or a projection of several fields — is returned whole as `text` with a `note`, because `read_output` refs only resolve against this session. `global` searches this configured store only. `search` matches `query` literally and case-sensitively over User content, Assistant text and tool calls (tool name plus the unparsed argument JSON), Notice text, and background-completion output and label; it does not search tool results, reasoning, compaction summaries, or other fields. A search is bounded to 60 seconds and to a fixed scan window: a timeout or an exhausted window is an explicit error, never an empty or partial result.".into(),
             parameters: json!({
                 "type": "object",
-                "oneOf": [
-                    {"type":"object","properties":{"action":{"const":"list"},"limit":{"type":"integer","minimum":1,"maximum":100},"scope":{"enum":["global","workspace","session"]},"workspace_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1},"cursor":{"type":"string","minLength":1}},"required":["action"],"additionalProperties":false},
-                    {"type":"object","properties":{"action":{"const":"read"},"seq":{"type":"integer"},"scope":{"const":"session"},"workspace_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1}},"required":["action","seq"],"additionalProperties":false},
-                    {"type":"object","properties":{"action":{"const":"search"},"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":100},"scope":{"enum":["global","workspace","session"]},"workspace_id":{"type":"string","minLength":1},"session_id":{"type":"string","minLength":1},"cursor":{"type":"string","minLength":1}},"required":["action","query"],"additionalProperties":false}
-                ]
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "read", "search"],
+                        "description": "`list` returns lightweight hits; `read` returns one entry body; `search` finds entries matching `query`."
+                    },
+                    "seq": {
+                        "type": "integer",
+                        "description": "`read` only, and required there: exact sequence id of the entry to read."
+                    },
+                    "query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "`search` only, and required there: literal, case-sensitive query."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "`list`/`search` only: maximum hits per page (default 20)."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["global", "workspace", "session"],
+                        "description": "Defaults to `session`. `read` supports only `session`; `list`/`search` support all three."
+                    },
+                    "workspace_id": {"type": "string", "minLength": 1},
+                    "session_id": {"type": "string", "minLength": 1},
+                    "cursor": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "`list`/`search` only: opaque `next_cursor` from the previous page."
+                    }
+                },
+                "required": ["action"],
+                "additionalProperties": false
             }),
         }
     }
@@ -967,33 +998,44 @@ mod tests {
     fn schema_preserves_actions_and_adds_explicit_selectors() {
         let parameters = History.spec().parameters;
         assert_eq!(parameters["type"], json!("object"));
-        assert_eq!(parameters["oneOf"].as_array().unwrap().len(), 3);
-        assert_eq!(
-            parameters["oneOf"][0]["properties"]["action"]["const"],
-            json!("list")
-        );
-        assert_eq!(
-            parameters["oneOf"][1]["properties"]["action"]["const"],
-            json!("read")
-        );
-        assert_eq!(
-            parameters["oneOf"][2]["properties"]["action"]["const"],
-            json!("search")
-        );
-        for variant in parameters["oneOf"].as_array().unwrap() {
-            assert_eq!(variant["additionalProperties"], json!(false));
-            assert!(variant["properties"].get("workspace").is_none());
-            assert!(variant["properties"].get("session_id").is_some());
-            assert!(variant["properties"].get("scope").is_some());
+        assert_eq!(parameters["additionalProperties"], json!(false));
+        assert_eq!(parameters["required"], json!(["action"]));
+        for keyword in ["oneOf", "anyOf", "allOf", "enum", "const", "not"] {
+            assert!(
+                parameters.get(keyword).is_none(),
+                "history top-level schema must not use `{keyword}`"
+            );
         }
+        let properties = parameters["properties"].as_object().unwrap();
+        assert_eq!(properties["action"]["type"], json!("string"));
         assert_eq!(
-            parameters["oneOf"][0]["properties"]["limit"]["maximum"],
-            json!(100)
+            properties["action"]["enum"],
+            json!(["list", "read", "search"])
         );
+        assert!(properties.get("workspace").is_none());
+        assert!(properties.get("session_id").is_some());
+        assert!(properties.get("scope").is_some());
         assert_eq!(
-            parameters["oneOf"][2]["properties"]["limit"]["maximum"],
-            json!(100)
+            properties["scope"]["enum"],
+            json!(["global", "workspace", "session"])
         );
+        assert_eq!(properties["seq"]["type"], json!("integer"));
+        assert_eq!(properties["query"]["minLength"], json!(1));
+        assert_eq!(properties["limit"]["minimum"], json!(1));
+        assert_eq!(properties["limit"]["maximum"], json!(100));
+        assert_eq!(properties["cursor"]["minLength"], json!(1));
+    }
+
+    #[test]
+    fn description_states_the_action_contract() {
+        let description = History.spec().description;
+        for phrase in [
+            "`read` requires `seq` and only `session` scope",
+            "`search` requires `query`",
+            "`limit` and `cursor` apply only to `list`/`search`",
+        ] {
+            assert!(description.contains(phrase), "{description}");
+        }
     }
 
     #[test]
