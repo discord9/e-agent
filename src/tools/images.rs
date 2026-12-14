@@ -15,6 +15,10 @@
 //! - Only the session's global, content-addressed image cache is written
 //!   (`crate::agent::store_image_bytes`): the workspace and every input file
 //!   stay untouched, and no temporary workspace file is created.
+//! - An `image` source reads ONE [`crate::agent::ImagePart`] out of the fixed
+//!   slice of the request that produced the call (1 = the last one). The
+//!   cache path is built from that already-validated 64-char lowercase hex
+//!   hash and never from a model-supplied name or hash.
 
 use super::*;
 
@@ -184,6 +188,190 @@ pub(super) fn parse_max_width(arguments: &Value) -> Result<Option<u32>, String> 
     u32::try_from(value)
         .map(Some)
         .map_err(|_| format!("`max_width` must be <= {}", u32::MAX))
+}
+
+/// One side of an image tool's input: a workspace path, or a 1-based
+/// reference into the image slice of the request that produced this call
+/// (1 = the LAST image of that request).
+pub(super) enum Source {
+    Path(String),
+    Reference { key: &'static str, index: usize },
+}
+
+/// The verified input of one image tool call.
+pub(super) struct Loaded {
+    /// What the result text calls this side: the path, or `image #N`.
+    pub(super) label: String,
+    /// The referenced attachment for an `image` source: the pass-through case
+    /// re-attaches exactly this part without writing the cache.
+    pub(super) part: Option<crate::agent::ImagePart>,
+    pub(super) mime: String,
+    pub(super) bytes: Vec<u8>,
+}
+
+impl Source {
+    /// Parse `path` XOR `image` (or `before`/`before_image`, …): exactly one
+    /// source must be given.
+    pub(super) fn parse(
+        arguments: &Value,
+        path_key: &'static str,
+        image_key: &'static str,
+    ) -> Result<Self, String> {
+        let path = optional_str(arguments, path_key)?;
+        let index = parse_image_index(arguments, image_key)?;
+        match (path, index) {
+            (Some(path), None) => Ok(Self::Path(path.to_owned())),
+            (None, Some(index)) => Ok(Self::Reference {
+                key: image_key,
+                index,
+            }),
+            (Some(_), Some(_)) => Err(format!(
+                "pass exactly one of `{path_key}` or `{image_key}`, not both"
+            )),
+            (None, None) => Err(format!(
+                "pass one of `{path_key}` (a file path) or `{image_key}` (a 1-based reference to an image of this request); neither was given"
+            )),
+        }
+    }
+
+    /// Resolve to the exact bytes to process plus the label for the result.
+    /// A path keeps the workspace capability checks; a reference is validated
+    /// (hash shape) and verified (cache presence, size cap, hash/content
+    /// match) before any decode.
+    pub(super) fn load(
+        &self,
+        workspace: &Workspace,
+        store: Option<&Path>,
+        images: &[crate::agent::ImagePart],
+    ) -> Result<Loaded, String> {
+        match self {
+            Self::Path(path) => {
+                let (mime, bytes) = read_image_file(workspace, path)?;
+                Ok(Loaded {
+                    label: path.clone(),
+                    part: None,
+                    mime: mime.to_owned(),
+                    bytes,
+                })
+            }
+            Self::Reference { key, index } => {
+                let part = select_image(images, *index, key)?;
+                let bytes = read_reference(store, part)?;
+                Ok(Loaded {
+                    label: format!("image #{index}"),
+                    mime: part.mime.clone(),
+                    part: Some(part.clone()),
+                    bytes,
+                })
+            }
+        }
+    }
+}
+
+/// The `index`-th most recent image of the request (1 = the last one).
+fn select_image<'a>(
+    images: &'a [crate::agent::ImagePart],
+    index: usize,
+    key: &str,
+) -> Result<&'a crate::agent::ImagePart, String> {
+    if images.is_empty() {
+        return Err(
+            "this request carries no image references: add one in THIS turn (`read_image` or a user attachment) first; numbering covers only the current request"
+                .into(),
+        );
+    }
+    if index > images.len() {
+        return Err(format!(
+            "`{key}` {index} is out of range: this request carries {} image reference(s) and 1 is the last one",
+            images.len()
+        ));
+    }
+    Ok(&images[images.len() - index])
+}
+
+/// Read a referenced attachment from the global image store. The hash must be
+/// a 64-char lowercase hex digest (the store's only legal file name), so no
+/// model-supplied name or hash can address anything else; the cached bytes
+/// must still hash to it.
+fn read_reference(store: Option<&Path>, part: &crate::agent::ImagePart) -> Result<Vec<u8>, String> {
+    let hash = part.hash.as_str();
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err(format!(
+            "image reference hash `{hash}` is not a 64-character lowercase hex digest"
+        ));
+    }
+    let store = store.ok_or("no image store: XDG_STATE_HOME or HOME is not set")?;
+    let bytes = std::fs::read(store.join(hash))
+        .map_err(|error| format!("image {hash} is missing from the image cache: {error}"))?;
+    if bytes.len() > crate::agent::IMAGE_MAX_BYTES {
+        return Err(format!(
+            "image {hash} is {} bytes, exceeding the {} MiB limit",
+            bytes.len(),
+            crate::agent::IMAGE_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    if crate::agent::image_sha256(&bytes) != hash {
+        return Err(format!(
+            "image {hash} is corrupt: the cached bytes do not hash to it"
+        ));
+    }
+    Ok(bytes)
+}
+
+/// The optional string argument `name`, `None` when absent.
+fn optional_str<'a>(arguments: &'a Value, name: &str) -> Result<Option<&'a str>, String> {
+    match arguments
+        .as_object()
+        .ok_or("tool arguments must be a JSON object")?
+        .get(name)
+    {
+        Some(value) => value
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("`{name}` must be a string")),
+        None => Ok(None),
+    }
+}
+
+/// Parse an `image` reference: a positive integer where 1 is the LAST image
+/// of this request and 2 the one before it.
+fn parse_image_index(arguments: &Value, name: &str) -> Result<Option<usize>, String> {
+    let Some(value) = arguments
+        .as_object()
+        .ok_or("tool arguments must be a JSON object")?
+        .get(name)
+    else {
+        return Ok(None);
+    };
+    let value = value.as_u64().ok_or_else(|| {
+        format!("`{name}` must be a positive integer (1 = the last image in this request)")
+    })?;
+    if value == 0 {
+        return Err(format!(
+            "`{name}` must be >= 1 (1 = the last image in this request)"
+        ));
+    }
+    usize::try_from(value)
+        .map(Some)
+        .map_err(|_| format!("`{name}` is too large"))
+}
+
+/// Reject any argument the tool does not declare: in particular an arbitrary
+/// `hash` cannot be smuggled in as an image source.
+pub(super) fn reject_unknown(arguments: &Value, allowed: &[&str]) -> Result<(), String> {
+    let object = arguments
+        .as_object()
+        .ok_or("tool arguments must be a JSON object")?;
+    match object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        Some(unknown) => Err(format!(
+            "unknown argument `{unknown}`; expected one of {allowed:?}"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// A processed `read_image` result: the PNG to store plus the sizes to
@@ -379,7 +567,9 @@ impl CompareImages {
 }
 
 /// What one comparison produced: either a size mismatch (reported, never
-/// rescaled) or a same-size pixel diff.
+/// rescaled) or a same-size pixel diff, with the diff PNG already encoded
+/// inside the caller's blocking task (`None` when nothing changed, so an
+/// all-black image is never attached).
 enum Comparison {
     SizeMismatch {
         before: (u32, u32),
@@ -387,7 +577,10 @@ enum Comparison {
     },
     Compared {
         size: (u32, u32),
-        diff: Diff,
+        changed: u64,
+        total: u64,
+        bbox: Option<(u32, u32, u32, u32)>,
+        png: Option<Vec<u8>>,
     },
 }
 
@@ -396,27 +589,54 @@ impl Tool for CompareImages {
     fn spec(&self) -> ToolSpec {
         spec(
             "compare_images",
-            "Compare two image files pixel by pixel (decoded RGBA8, alpha included) and report the changed pixel count, its percentage of all pixels, and the minimum bounding box of the changes (x, y, width, height), plus a PNG diff image: unchanged pixels opaque black #000000, changed pixels opaque red #ff0000. Both images must have the same size; different sizes are reported with both dimensions and are NEVER rescaled. Accepts png, jpeg/jpg, webp and gif (first frame) up to 10 MiB each and 16000000 decoded pixels (12000 per side). EXIF orientation is not applied and color profiles are not converted: both sides are compared exactly as decoded.",
+            "Compare two images pixel by pixel (decoded RGBA8, alpha included) and report the changed pixel count, its percentage of all pixels, and the minimum bounding box of the changes (x, y, width, height), plus a PNG diff image: unchanged pixels opaque black #000000, changed pixels opaque red #ff0000. Each side is EITHER a file path (`before`/`after`) OR an `image` reference (`before_image`/`after_image`, a 1-based index where 1 is the LAST image of THIS request — user attachments and image-bearing tool results both count; 2 is the one before it). The two sides may mix a path with a reference. Numbering is fixed only within the current tool batch and request: it can change on the next turn or after a compaction, so never reuse an index across turns. Both images must have the same size; different sizes are reported with both dimensions and are NEVER rescaled. Accepts png, jpeg/jpg, webp and gif (first frame) up to 10 MiB each and 16000000 decoded pixels (12000 per side). EXIF orientation is not applied and color profiles are not converted: both sides are compared exactly as decoded.",
             json!({
-                "before": {"type": "string", "description": "workspace-relative or authorized external absolute path to the reference (before) image"},
-                "after": {"type": "string", "description": "workspace-relative or authorized external absolute path to the comparison (after) image"}
+                "before": {"type": "string", "description": "workspace-relative or authorized external absolute path to the reference (before) image; XOR with `before_image`"},
+                "before_image": {"type": "integer", "description": "1-based reference to the before image within THIS request: 1 is the last image, 2 the one before it; XOR with `before`; not stable across turns"},
+                "after": {"type": "string", "description": "workspace-relative or authorized external absolute path to the comparison (after) image; XOR with `after_image`"},
+                "after_image": {"type": "integer", "description": "1-based reference to the after image within THIS request: 1 is the last image, 2 the one before it; XOR with `after`; not stable across turns"}
             }),
-            &["before", "after"],
+            &[],
         )
     }
 
     async fn execute(&self, arguments: Value) -> Result<ToolOutput, String> {
-        let before = required_string(&arguments, "before")?;
-        let after = required_string(&arguments, "after")?;
-        let (_, before_bytes) = read_image_file(&self.workspace, before)?;
-        let (_, after_bytes) = read_image_file(&self.workspace, after)?;
-        // Decoding two images plus a full-resolution scan is CPU-bound.
-        let (before_owned, after_owned) = (before.to_owned(), after.to_owned());
+        self.execute_with_images(arguments, &[]).await
+    }
+
+    async fn execute_with_images(
+        &self,
+        arguments: Value,
+        request_images: &[crate::agent::ImagePart],
+    ) -> Result<ToolOutput, String> {
+        reject_unknown(
+            &arguments,
+            &["before", "before_image", "after", "after_image"],
+        )?;
+        let before = Source::parse(&arguments, "before", "before_image")?;
+        let after = Source::parse(&arguments, "after", "after_image")?;
+        let before = before.load(&self.workspace, self.store.as_deref(), request_images)?;
+        let after = after.load(&self.workspace, self.store.as_deref(), request_images)?;
+        let Loaded {
+            label: before_label,
+            bytes: before_bytes,
+            ..
+        } = before;
+        let Loaded {
+            label: after_label,
+            bytes: after_bytes,
+            ..
+        } = after;
+        // Decoding both sides, the full-resolution scan AND the diff PNG
+        // encode are CPU-bound: all of them stay inside this one blocking
+        // task.
+        let (before_topic, after_topic) = (before_label.clone(), after_label.clone());
         let comparison = tokio::task::spawn_blocking(move || {
-            compare_files(&before_owned, &before_bytes, &after_owned, &after_bytes)
+            compare_files(&before_topic, &before_bytes, &after_topic, &after_bytes)
         })
         .await
         .map_err(|error| format!("image comparison task failed: {error}"))??;
+        let topic = format!("[compare_images: {before_label} vs {after_label}]");
         match comparison {
             Comparison::SizeMismatch {
                 before: before_size,
@@ -425,32 +645,30 @@ impl Tool for CompareImages {
                 let (before_width, before_height) = before_size;
                 let (after_width, after_height) = after_size;
                 Ok(ToolOutput::text(format!(
-                    "[compare_images: {before} vs {after}] sizes differ: {before_width}x{before_height} ({} pixels) vs {after_width}x{after_height} ({} pixels); not compared and not rescaled — crop or downscale one image first (`read_image` can crop)",
+                    "{topic} sizes differ: {before_width}x{before_height} ({} pixels) vs {after_width}x{after_height} ({} pixels); not compared and not rescaled — crop or downscale one image first (`read_image` can crop)",
                     u64::from(before_width) * u64::from(before_height),
                     u64::from(after_width) * u64::from(after_height),
                 )))
             }
-            Comparison::Compared { size, diff } => {
+            Comparison::Compared {
+                size,
+                changed,
+                total,
+                bbox,
+                png,
+            } => {
                 let (width, height) = size;
-                let percent = if diff.total == 0 {
-                    0.0
-                } else {
-                    diff.changed as f64 * 100.0 / diff.total as f64
-                };
-                if diff.changed == 0 {
+                let Some(png) = png else {
                     return Ok(ToolOutput::text(format!(
-                        "[compare_images: {before} vs {after}] size {width}x{height}, changed 0 of {} pixels (0.00%), bbox: none (pixel-identical including alpha); no diff image attached",
-                        diff.total,
+                        "{topic} size {width}x{height}, changed 0 of {total} pixels (0.00%), bbox: none (pixel-identical including alpha); no diff image attached"
                     )));
-                }
-                let png = encode_png(&diff.diff, "diff")?;
+                };
+                let percent = changed as f64 * 100.0 / total.max(1) as f64;
                 let image = store_png(self.store.as_deref(), &png)?;
-                let (x, y, box_width, box_height) = diff.bbox.unwrap_or((0, 0, 0, 0));
+                let (x, y, box_width, box_height) = bbox.unwrap_or((0, 0, 0, 0));
                 Ok(ToolOutput {
                     content: format!(
-                        "[compare_images: {before} vs {after}] size {width}x{height}, changed {} of {} pixels ({percent:.2}%), bbox x={x} y={y} width={box_width} height={box_height}; diff image {width}x{height}, hash {}, image/png, {} bytes (unchanged pixels opaque black #000000, changed pixels opaque red #ff0000)",
-                        diff.changed,
-                        diff.total,
+                        "{topic} size {width}x{height}, changed {changed} of {total} pixels ({percent:.2}%), bbox x={x} y={y} width={box_width} height={box_height}; diff image {width}x{height}, hash {}, image/png, {} bytes (unchanged pixels opaque black #000000, changed pixels opaque red #ff0000)",
                         image.hash,
                         png.len(),
                     ),
@@ -462,15 +680,17 @@ impl Tool for CompareImages {
     }
 }
 
-/// Decode both sides (first frame) and compare them when the sizes match.
+/// Decode both sides (first frame), compare and encode the diff when the
+/// sizes match. Runs inside the caller's blocking task, never on an async
+/// worker: decoding two images, the scan and the PNG encode are all CPU-bound.
 fn compare_files(
-    before_path: &str,
+    before_topic: &str,
     before_bytes: &[u8],
-    after_path: &str,
+    after_topic: &str,
     after_bytes: &[u8],
 ) -> Result<Comparison, String> {
-    let before = decode_rgba8(before_bytes, before_path)?;
-    let after = decode_rgba8(after_bytes, after_path)?;
+    let before = decode_rgba8(before_bytes, before_topic)?;
+    let after = decode_rgba8(after_bytes, after_topic)?;
     let (before_size, after_size) = (before.dimensions(), after.dimensions());
     if before_size != after_size {
         return Ok(Comparison::SizeMismatch {
@@ -478,8 +698,17 @@ fn compare_files(
             after: after_size,
         });
     }
+    let diff = compare(&before, &after);
+    let png = if diff.changed == 0 {
+        None
+    } else {
+        Some(encode_png(&diff.diff, "diff")?)
+    };
     Ok(Comparison::Compared {
         size: before_size,
-        diff: compare(&before, &after),
+        changed: diff.changed,
+        total: diff.total,
+        bbox: diff.bbox,
+        png,
     })
 }

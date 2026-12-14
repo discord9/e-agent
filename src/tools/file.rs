@@ -139,9 +139,10 @@ impl Tool for ReadImage {
     fn spec(&self) -> ToolSpec {
         spec(
             "read_image",
-            "Read an image file (png, jpeg/jpg, webp, gif; up to 10 MiB) and attach it to the conversation so the model can see it. Relative paths use the workspace; authorized external absolute paths are accepted. With neither `crop` nor `max_width` the ORIGINAL bytes are attached unchanged (no decode, original encoding and metadata preserved). With `crop` and/or `max_width` the image is decoded (gif/webp: first frame only), cropped, downscaled, re-encoded as PNG, and the original and resulting sizes are reported; decoding is capped at 12000 pixels per side and 16000000 pixels total, and the processed PNG must stay under 10 MiB. `crop` is an ORIGINAL-pixel rectangle {x,y,width,height} with a zero origin: x/y are non-negative, width/height are >= 1, and a rectangle that leaves the image (or overflows) is rejected. `max_width` only ever shrinks, preserving the aspect ratio. EXIF orientation is not applied and color profiles are not converted. Bytes are stored once in a global content-addressed cache and sent to the provider on the next model call; the source file is never modified and no temporary workspace file is written.",
+            "Read an image (png, jpeg/jpg, webp, gif; up to 10 MiB) and attach it to the conversation so the model can see it. The image is EITHER a file `path` (relative paths use the workspace; authorized external absolute paths are accepted) OR an `image` reference: 1-based, 1 = the LAST image of THIS request, 2 = the one before it (user attachments and image-bearing tool results both count). The numbering is fixed only within the current tool batch and request — it can change on the next turn or after a compaction, so never reuse an index across turns. With neither `crop` nor `max_width` the ORIGINAL bytes are attached unchanged (no decode, original encoding and metadata preserved; a reference is re-attached as-is). With `crop` and/or `max_width` the image is decoded (gif/webp: first frame only), cropped, downscaled, re-encoded as PNG, and the original and resulting sizes are reported; decoding is capped at 12000 pixels per side and 16000000 pixels total, and the processed PNG must stay under 10 MiB. `crop` is an ORIGINAL-pixel rectangle {x,y,width,height} with a zero origin: x/y are non-negative, width/height are >= 1, and a rectangle that leaves the image (or overflows) is rejected. `max_width` only ever shrinks, preserving the aspect ratio. EXIF orientation is not applied and color profiles are not converted. Bytes are stored once in a global content-addressed cache and sent to the provider on the next model call; the source file is never modified and no temporary workspace file is written.",
             json!({
-                "path": {"type": "string", "description": "workspace-relative or authorized external absolute path to an image file; absolute paths inside the workspace are also accepted (treated as workspace-relative)"},
+                "path": {"type": "string", "description": "workspace-relative or authorized external absolute path to an image file; absolute paths inside the workspace are also accepted (treated as workspace-relative); XOR with `image`"},
+                "image": {"type": "integer", "description": "1-based reference to an image of THIS request: 1 is the last image, 2 the one before it; XOR with `path`; not stable across turns"},
                 "crop": {
                     "type": "object",
                     "description": "optional crop rectangle in ORIGINAL image pixels, zero origin; applied before max_width",
@@ -155,21 +156,40 @@ impl Tool for ReadImage {
                 },
                 "max_width": {"type": "integer", "description": "optional target width in pixels (>= 1); downscales only, never enlarges, aspect ratio preserved"}
             }),
-            &["path"],
+            &[],
         )
     }
 
     async fn execute(&self, arguments: Value) -> Result<ToolOutput, String> {
-        let path = required_string(&arguments, "path")?;
+        self.execute_with_images(arguments, &[]).await
+    }
+
+    async fn execute_with_images(
+        &self,
+        arguments: Value,
+        request_images: &[crate::agent::ImagePart],
+    ) -> Result<ToolOutput, String> {
+        images::reject_unknown(&arguments, &["path", "image", "crop", "max_width"])?;
+        let source = images::Source::parse(&arguments, "path", "image")?;
         let crop = images::parse_crop(&arguments)?;
         let max_width = images::parse_max_width(&arguments)?;
-        let (mime, bytes) = images::read_image_file(&self.workspace, path)?;
-        // Path-only: the legacy contract — the file's own bytes, hash and
-        // MIME, with no decode and no re-encode.
+        let loaded = source.load(&self.workspace, self.store.as_deref(), request_images)?;
+        let images::Loaded {
+            label,
+            part,
+            mime,
+            bytes,
+        } = loaded;
+        // Unprocessed (path or reference): the original bytes, hash and MIME,
+        // with no decode and no re-encode. A reference is already stored, so
+        // it is attached as-is without touching the cache.
         if crop.is_none() && max_width.is_none() {
-            let image = images::store_bytes(self.store.as_deref(), &bytes, mime)?;
+            let image = match part {
+                Some(part) => part,
+                None => images::store_bytes(self.store.as_deref(), &bytes, &mime)?,
+            };
             let content = format!(
-                "[image read: {path}] (hash {}, {mime}, {} bytes)",
+                "[image read: {label}] (hash {}, {mime}, {} bytes)",
                 image.hash,
                 bytes.len()
             );
@@ -181,9 +201,9 @@ impl Tool for ReadImage {
         }
         // Decoding, cropping, resampling and PNG encoding are CPU-bound:
         // keep them off the async workers.
-        let source = path.to_owned();
+        let subject = label.clone();
         let processed =
-            tokio::task::spawn_blocking(move || images::process(&bytes, &source, crop, max_width))
+            tokio::task::spawn_blocking(move || images::process(&bytes, &subject, crop, max_width))
                 .await
                 .map_err(|error| format!("image processing task failed: {error}"))??;
         let image = images::store_png(self.store.as_deref(), &processed.png)?;
@@ -196,7 +216,7 @@ impl Tool for ReadImage {
             sizes.push_str(&format!(", result {width}x{height}"));
         }
         let content = format!(
-            "[image read: {path}] (hash {}, image/png, {} bytes, processed: {sizes})",
+            "[image read: {label}] (hash {}, image/png, {} bytes, processed: {sizes})",
             image.hash,
             processed.png.len()
         );

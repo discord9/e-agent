@@ -10326,6 +10326,308 @@ async fn compare_images_rejects_bad_inputs_and_respects_capability_paths() {
     assert!(!std::fs::exists(&store).unwrap());
 }
 
+/// Store `bytes` under its hash and wrap it as the reference the runner hands
+/// to `execute_with_images`.
+fn stored_part(store: &std::path::Path, bytes: &[u8], mime: &str) -> crate::agent::ImagePart {
+    crate::agent::ImagePart {
+        hash: crate::agent::store_image_bytes(store, bytes).unwrap(),
+        mime: mime.into(),
+    }
+}
+
+#[tokio::test]
+async fn read_image_reference_selects_in_reverse_order_and_crops() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    // Two attachments in request (message) order: the older grid first, the
+    // newer flat blue second.
+    let older = rgba_png(4, 3, &grid_pixels());
+    let newer = rgba_png(2, 2, &[[0, 0, 255, 255]; 4]);
+    let older_part = stored_part(&store, &older, "image/png");
+    let newer_part = stored_part(&store, &newer, "image/png");
+    let request = vec![older_part.clone(), newer_part.clone()];
+    let tool = read_image_tool(&temp, &store);
+
+    // 1 = the LAST image of the request: the newer one, re-attached as-is.
+    let output = tool
+        .execute_with_images(json!({"image": 1}), &request)
+        .await
+        .unwrap();
+    assert_eq!(output.images, vec![newer_part.clone()]);
+    assert_eq!(
+        output.content,
+        format!(
+            "[image read: image #1] (hash {}, image/png, {} bytes)",
+            newer_part.hash,
+            newer.len()
+        ),
+        "a reference pass-through must not re-encode or re-store"
+    );
+    assert_eq!(
+        std::fs::read_dir(&store).unwrap().count(),
+        2,
+        "no cache write for a pass-through"
+    );
+
+    // 2 = the one before it: the older grid.
+    let output = tool
+        .execute_with_images(json!({"image": 2}), &request)
+        .await
+        .unwrap();
+    assert_eq!(output.images[0].hash, older_part.hash);
+    assert!(output.content.starts_with("[image read: image #2]"));
+    assert!(output.content.contains("image/png, "), "{}", output.content);
+
+    // Crop applies to the SELECTED reference, in its original pixels.
+    let output = tool
+        .execute_with_images(
+            json!({"image": 2, "crop": {"x": 1, "y": 1, "width": 2, "height": 2}}),
+            &request,
+        )
+        .await
+        .unwrap();
+    assert!(
+        output.content.contains("original 4x3, cropped 2x2"),
+        "{}",
+        output.content
+    );
+    let stored = std::fs::read(store.join(&output.images[0].hash)).unwrap();
+    assert_eq!(
+        decoded_pixels(&stored),
+        (
+            2,
+            2,
+            vec![
+                [10, 10, 0, 255],
+                [20, 10, 0, 255],
+                [10, 20, 0, 255],
+                [20, 20, 0, 255],
+            ]
+        )
+    );
+}
+
+#[tokio::test]
+async fn compare_images_mixes_paths_and_request_images() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let before_pixels = vec![[0, 0, 0, 255]; 12];
+    let mut after_pixels = before_pixels.clone();
+    after_pixels[5] = [255, 255, 255, 255];
+    after_pixels[10] = [0, 255, 0, 255];
+    // The request image is the NEWER attachment: the "after" screenshot.
+    let reference = stored_part(&store, &rgba_png(4, 3, &after_pixels), "image/png");
+    std::fs::write(
+        temp.path().join("before.png"),
+        rgba_png(4, 3, &before_pixels),
+    )
+    .unwrap();
+    let request = vec![reference];
+    let tool = compare_images_tool(&temp, &store);
+
+    // Path (before) vs request image 1 (after).
+    let output = tool
+        .execute_with_images(json!({"before": "before.png", "after_image": 1}), &request)
+        .await
+        .unwrap();
+    assert!(
+        output
+            .content
+            .starts_with("[compare_images: before.png vs image #1]"),
+        "{}",
+        output.content
+    );
+    assert!(
+        output.content.contains("changed 2 of 12 pixels (16.67%)"),
+        "{}",
+        output.content
+    );
+    assert!(
+        output.content.contains("bbox x=1 y=1 width=2 height=2"),
+        "{}",
+        output.content
+    );
+    assert_eq!(output.images.len(), 1);
+
+    // The reverse mix: request image 1 (before) vs path (after).
+    let output = tool
+        .execute_with_images(json!({"before_image": 1, "after": "before.png"}), &request)
+        .await
+        .unwrap();
+    assert!(
+        output
+            .content
+            .starts_with("[compare_images: image #1 vs before.png]"),
+        "{}",
+        output.content
+    );
+    assert!(
+        output.content.contains("changed 2 of 12 pixels"),
+        "{}",
+        output.content
+    );
+}
+
+#[tokio::test]
+async fn compare_images_compares_two_request_images() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let base = vec![[0, 0, 0, 255]; 4];
+    let mut tweaked = base.clone();
+    // Alpha-only change at (1, 1).
+    tweaked[3] = [0, 0, 0, 0];
+    let older = stored_part(&store, &rgba_png(2, 2, &base), "image/png");
+    let newer = stored_part(&store, &rgba_png(2, 2, &tweaked), "image/png");
+    let request = vec![older, newer];
+    let tool = compare_images_tool(&temp, &store);
+
+    let output = tool
+        .execute_with_images(json!({"before_image": 2, "after_image": 1}), &request)
+        .await
+        .unwrap();
+    assert!(
+        output
+            .content
+            .starts_with("[compare_images: image #2 vs image #1]"),
+        "{}",
+        output.content
+    );
+    assert!(
+        output.content.contains("changed 1 of 4 pixels (25.00%)"),
+        "{}",
+        output.content
+    );
+    assert!(
+        output.content.contains("bbox x=1 y=1 width=1 height=1"),
+        "{}",
+        output.content
+    );
+
+    // The same reference on both sides is identical: 0, no bbox, no image.
+    let output = tool
+        .execute_with_images(json!({"before_image": 1, "after_image": 1}), &request)
+        .await
+        .unwrap();
+    assert!(
+        output.content.contains("changed 0 of 4 pixels (0.00%)"),
+        "{}",
+        output.content
+    );
+    assert!(output.content.contains("bbox: none"), "{}", output.content);
+    assert!(output.images.is_empty());
+}
+
+#[tokio::test]
+async fn image_reference_errors_are_explicit() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let part = stored_part(&store, &rgba_png(2, 2, &[[1, 2, 3, 255]; 4]), "image/png");
+    let request = vec![part.clone(), part.clone()];
+    let read = read_image_tool(&temp, &store);
+
+    // No image in the request at all.
+    let error = read
+        .execute_with_images(json!({"image": 1}), &[])
+        .await
+        .unwrap_err();
+    assert!(error.contains("carries no image references"), "{error}");
+    // Out of range (3 > 2).
+    let error = read
+        .execute_with_images(json!({"image": 3}), &request)
+        .await
+        .unwrap_err();
+    assert!(error.contains("`image` 3 is out of range"), "{error}");
+    assert!(error.contains("carries 2 image reference(s)"), "{error}");
+    // Zero / non-integer indices are rejected before the slice is consulted.
+    let error = read
+        .execute_with_images(json!({"image": 0}), &request)
+        .await
+        .unwrap_err();
+    assert!(error.contains("must be >= 1"), "{error}");
+    let error = read
+        .execute_with_images(json!({"image": "1"}), &request)
+        .await
+        .unwrap_err();
+    assert!(error.contains("must be a positive integer"), "{error}");
+    // Exactly one source: both, then neither.
+    let error = read
+        .execute_with_images(json!({"path": "a.png", "image": 1}), &request)
+        .await
+        .unwrap_err();
+    assert!(error.contains("not both"), "{error}");
+    let error = read
+        .execute_with_images(json!({}), &request)
+        .await
+        .unwrap_err();
+    assert!(error.contains("neither was given"), "{error}");
+    // An arbitrary hash is not a legal argument at all.
+    let error = read
+        .execute_with_images(json!({"hash": part.hash}), &request)
+        .await
+        .unwrap_err();
+    assert!(error.contains("unknown argument `hash`"), "{error}");
+    // A slice entry whose hash is not the store's 64-lowercase-hex name is
+    // refused before any filesystem access (no traversal, no guessing).
+    // (`"A" * 64` is hex-shaped but uppercase, so it can never be a store
+    // name; deriving it from the fixture hash would be a flaky fixture.)
+    for bad_hash in ["../../etc/passwd".to_string(), "A".repeat(64)] {
+        let bad = vec![crate::agent::ImagePart {
+            hash: bad_hash.clone(),
+            mime: "image/png".into(),
+        }];
+        let error = read
+            .execute_with_images(json!({"image": 1}), &bad)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("not a 64-character lowercase hex digest"),
+            "{bad_hash} -> {error}"
+        );
+    }
+    // Missing from the cache.
+    let missing = vec![crate::agent::ImagePart {
+        hash: "0".repeat(64),
+        mime: "image/png".into(),
+    }];
+    let error = read
+        .execute_with_images(json!({"image": 1}), &missing)
+        .await
+        .unwrap_err();
+    assert!(error.contains("missing from the image cache"), "{error}");
+    // Corrupt: the cached bytes do not hash to the file name.
+    std::fs::write(store.join(&part.hash), b"not the original bytes").unwrap();
+    let error = read
+        .execute_with_images(json!({"image": 1}), &request)
+        .await
+        .unwrap_err();
+    assert!(error.contains("is corrupt"), "{error}");
+
+    // compare_images: the per-side XOR and the empty slice are explicit too.
+    let compare = compare_images_tool(&temp, &store);
+    let error = compare
+        .execute_with_images(json!({"before": "a.png"}), &[])
+        .await
+        .unwrap_err();
+    assert!(error.contains("neither was given"), "{error}");
+    let error = compare
+        .execute_with_images(
+            json!({"before": "a.png", "before_image": 1, "after": "a.png"}),
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("pass exactly one of `before` or `before_image`, not both"),
+        "{error}"
+    );
+    std::fs::write(temp.path().join("a.png"), rgba_png(2, 2, &[[0; 4]; 4])).unwrap();
+    let error = compare
+        .execute_with_images(json!({"before_image": 1, "after": "a.png"}), &[])
+        .await
+        .unwrap_err();
+    assert!(error.contains("carries no image references"), "{error}");
+}
+
 #[test]
 fn image_tools_declare_flat_object_schemas() {
     let temp = tempfile::tempdir().unwrap();
@@ -10344,12 +10646,17 @@ fn image_tools_declare_flat_object_schemas() {
         .unwrap()
         .spec();
     assert_eq!(read_image.parameters["type"], "object");
-    assert_eq!(read_image.parameters["required"], json!(["path"]));
-    assert!(read_image.parameters.get("oneOf").is_none());
+    // Neither source is required on its own: exactly one of path/image must
+    // be supplied, which the ROOT schema states in prose — a root `oneOf`
+    // would be rejected by OpenAI, so the flat object keeps both optional.
+    assert_eq!(read_image.parameters["required"], json!([]));
+    for keyword in ["oneOf", "anyOf", "allOf"] {
+        assert!(read_image.parameters.get(keyword).is_none());
+    }
     let properties = read_image.parameters["properties"].as_object().unwrap();
     let mut keys: Vec<&String> = properties.keys().collect();
     keys.sort();
-    assert_eq!(keys, vec!["crop", "max_width", "path"]);
+    assert_eq!(keys, vec!["crop", "image", "max_width", "path"]);
     // `crop` is a nested object (a root `oneOf` would be invalid for the
     // OpenAI tools schema) whose four fields are all required.
     assert_eq!(properties["crop"]["type"], "object");
@@ -10370,15 +10677,17 @@ fn image_tools_declare_flat_object_schemas() {
         .unwrap()
         .spec();
     assert_eq!(compare.parameters["type"], "object");
-    assert_eq!(compare.parameters["required"], json!(["before", "after"]));
-    assert!(compare.parameters.get("oneOf").is_none());
+    assert_eq!(compare.parameters["required"], json!([]));
+    for keyword in ["oneOf", "anyOf", "allOf"] {
+        assert!(compare.parameters.get(keyword).is_none());
+    }
     let mut keys: Vec<&String> = compare.parameters["properties"]
         .as_object()
         .unwrap()
         .keys()
         .collect();
     keys.sort();
-    assert_eq!(keys, vec!["after", "before"]);
+    assert_eq!(keys, vec!["after", "after_image", "before", "before_image"]);
 }
 
 #[tokio::test]
