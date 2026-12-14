@@ -38,6 +38,10 @@ unicode-width = "0.2.2"
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"], optional = true }
 turso = { version = "=0.7.2", optional = true }
 url = "2"
+# One percent-decode of a chip's URL tail (`%20x%20y` → ` x y`): `url` parses
+# and re-encodes paths but does not expose a decoder, and this crate is
+# already in `url`'s own dependency tree.
+percent-encoding = "2"
 webbrowser = "1"
 
 [dev-dependencies]

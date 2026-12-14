@@ -1011,6 +1011,7 @@ dependencies = [
  "encoding_rs",
  "eventsource-stream",
  "futures-util",
+ "percent-encoding",
  "rand 0.9.5",
  "ratatui",
  "reqwest",

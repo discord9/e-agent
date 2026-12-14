@@ -22,7 +22,9 @@
       5. 滚轮：胶囊条溢出时在条上 `mouse.wheel(0, 240)` 横向滚动 `scrollLeft` 增大；
          在 `.chat-ref-actions`（按钮行）上滚轮不动条带。
       6. 只有普通链接（无 PR/issue）的会话：一拍 `cache_only` 状态请求都不发
-         （对照：同一窗口里 `/api/sessions` 确实轮询了 ≥2 次，心跳真的在跑）。
+         （对照：同一窗口里 `/api/sessions` 确实轮询了 ≥2 次，心跳真的在跑）；
+         普通链接的 chip 只印 URL 路径的最后一段（`web-ui` / `refs`），完整的
+         `host/path` 留在浮层身份行、`aria-label` 和 `×` 的 tooltip 里。
       7. stack：一组**各自独立**的 chip —— `(⧉ 10811): (● 10803) -> (● 10804)`
          `-> (● 10691) -> (● 10810)`。stack 自己一颗（`.chat-ref-chip.stack`、
          自己的点），紧跟一个纯文本 `:`，之后每层一颗**真正的 PR chip**
@@ -112,8 +114,11 @@ MAIN_REFS = [
     {"url": URL_S, "kind": "stack", "label": "acme/widget\u29c910811", "short": "\u29c910811"},
     {"url": URL_T, "kind": "stack", "label": "acme/widget\u29c910802", "short": "\u29c910802"},
 ] + [
+    # 普通链接（kind=link）：chip 上印的是 URL 路径的最后一段，`label` 仍是完整的
+    # `host/path`（tooltip / 浮层用）。服务端就是这么算的
+    # （`session_store::link_chip_short`），mock 照抄，别让夹具说一套、真后端说另一套。
     {"url": "https://docs.acme.dev/rfc/%02d-refs-chips" % n, "kind": "link",
-     "label": "docs.acme.dev/rfc/%02d" % n, "short": "docs/rfc-%02d-chips" % n}
+     "label": "docs.acme.dev/rfc/%02d-refs-chips" % n, "short": "%02d-refs-chips" % n}
     for n in range(1, 7)
 ] + [
     {"url": URL_EE, "kind": "pr",
@@ -162,10 +167,12 @@ LINKED_MAIN_REFS = MAIN_REFS + ALL_LAYER_REFS
 MAIN_CHIPS = len(LINKED_MAIN_REFS)
 
 PLAIN_REFS = [
+    # chip 印路径的最后一段（`web-ui` / `refs`），完整 `host/path` 只在 `label` 里
+    # ——tooltip / 浮层的身份行读的就是它。
     {"url": "https://docs.acme.dev/guide/web-ui", "kind": "link",
-     "label": "docs.acme.dev/guide/web-ui", "short": "guide/web-ui"},
+     "label": "docs.acme.dev/guide/web-ui", "short": "web-ui"},
     {"url": "https://docs.acme.dev/guide/refs", "kind": "link",
-     "label": "docs.acme.dev/guide/refs", "short": "guide/refs"},
+     "label": "docs.acme.dev/guide/refs", "short": "refs"},
 ]
 
 SESSIONS = [
@@ -896,10 +903,45 @@ async def run_refs_chips(c):
             plain_dots2 == 0 and await c.page.locator(".chat-ref-chip").count() == len(PLAIN_REFS),
             "dots=%d chips=%d" % (plain_dots2, await c.page.locator(".chat-ref-chip").count()))
 
+    # 普通链接的 chip 印**URL 路径的最后一段**：`docs.acme.dev/guide/web-ui` 这串
+    # 会把 chip 撑成一条横幅，而读者要的是「这是哪一页」。完整 `host/path` 一个字
+    # 都不丢：它是 `label`，浮层的身份行（hover 出来的 tooltip）和 `aria-label`、
+    # `×` 的 tooltip 都是整串，且浮层那一行本身就是链接。
+    plain_links = await c.page.eval_on_selector_all(
+        ".chat-ref-chip.link",
+        """els => els.map((chip) => {
+          const a = chip.querySelector('.chat-ref-link');
+          const label = chip.querySelector('.chat-ref-popover .chat-ref-popover-label');
+          const remove = chip.querySelector('.chat-ref-remove');
+          return {
+            url: chip.getAttribute('data-ref-url'),
+            text: a ? a.textContent : null,
+            aria: a ? a.getAttribute('aria-label') : null,
+            popover: label ? label.textContent : null,
+            popoverHref: label ? label.getAttribute('href') : null,
+            removeTip: remove ? remove.getAttribute('title') : null,
+          };
+        })""")
+    by_url = {row["url"]: row for row in plain_links}
+    ui_link = by_url.get("https://docs.acme.dev/guide/web-ui")
+    c.check("普通链接的 chip 印路径最后一段（`web-ui`，不是 `docs.acme.dev/guide/web-ui`）",
+            ui_link is not None and ui_link["text"] == "web-ui", str(ui_link))
+    c.check("…完整 `host/path` 留在 tooltip：浮层身份行（就是那条链接）/ aria-label / `×` 的"
+            " title 都是整串",
+            ui_link is not None
+            and ui_link["popover"] == "docs.acme.dev/guide/web-ui"
+            and ui_link["popoverHref"] == "https://docs.acme.dev/guide/web-ui"
+            and ui_link["aria"] == "打开 docs.acme.dev/guide/web-ui"
+            and ui_link["removeTip"] == "移除链接 docs.acme.dev/guide/web-ui", str(ui_link))
+    c.check("…每一条普通链接都只印尾段（`web-ui` / `refs`），整条 `host/path` 一颗都不出现",
+            [row["text"] for row in plain_links] == ["web-ui", "refs"],
+            str([row["text"] for row in plain_links]))
+
 
 CASES = [
     {"name": "refs_chips",
      "desc": "标题栏胶囊：/refs/status 状态点计算样式（blocked 右半橙块/终态无橙块）+ 2 秒 cache_only 心跳就地更新"
-             "（点/tooltip/浮层状态行同一节点）+ 停止监视 + 浮层焦点 + 滚轮 + 无 PR 不发请求",
+             "（点/tooltip/浮层状态行同一节点）+ 停止监视 + 浮层焦点 + 滚轮 + 无 PR 不发请求"
+             "+ 普通链接只印 URL 尾段（完整 host/path 在 tooltip）",
      "run": run_refs_chips},
 ]
