@@ -1214,4 +1214,10 @@ starts.
   same-path `writable_paths`/`readable_paths` form is restored
   (descriptor-pinned), never an alias, never a pathname `--bind-try` the child
   could re-point, and never a silent drop or mode downgrade.
+- Project memory is a proposal, not an implemented feature: see
+  [docs/rfcs/project-memory.md](docs/rfcs/project-memory.md). If built, v1 will
+  be an opt-in, workspace-scoped background learner plus explicit
+  remember/list/forget over one small Markdown file — no memory database, graph,
+  queue, or scheduler, no global or personal scope, and no per-turn memory
+  request.
 - Windows support is narrower than Linux (see the sandbox notes above).
