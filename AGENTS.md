@@ -89,7 +89,9 @@ result or user correction challenges an assumption.
   transcript replay; persisted reasoning is display/audit only and is never
   replayed to either provider wire — the sole exception is an explicit
   DeepSeek Chat compatibility profile (`deepseek_compat = true`), which
-  replays `reasoning_content` on thinking-mode tool-call assistant turns.
+  replays `reasoning_content` on every historical assistant turn when the
+  Chat request carries tools (and, without tools, on thinking-mode tool-call
+  assistant turns). The `responses` wire is unchanged.
 - Tool errors return to the model as `role:"tool"` messages; they never
   crash the agent loop.
 - File tools stay cap-std capability-relative; `bash` is not sandboxed by
@@ -103,11 +105,16 @@ result or user correction challenges an assumption.
   (OpenAI/Kimi/Codex convention; Anthropic thinking blocks would be a
   wire-level change, not an agent-level one). The ONLY exception is an
   explicit DeepSeek Chat compatibility profile: when `deepseek_compat =
-  true`, `thinking = true` and the assistant message carries `tool_calls`,
-  the original `reasoning_content` (including an empty string) is echoed
-  back on the next request — DeepSeek's thinking-mode contract requires it.
-  This is per-profile explicit opt-in, never inferred from provider/model
-  strings.
+  true`, the Chat request carries non-empty `tools`, EVERY historical
+  assistant message echoes its original `reasoning_content` (a missing or
+  `None` value is wired as `""`, and a content-less turn keeps
+  `content: ""`), independent of the `thinking` flag or whether that turn
+  carries `tool_calls`; without tools, only `thinking = true` tool-call
+  assistant turns echo it. DeepSeek Chat now thinks by default, so
+  `thinking = true` only forces the explicit switch on while
+  `reasoning_effort = "none"` is what turns thinking off. This is
+  per-profile explicit opt-in, never inferred from provider/model strings,
+  and the `responses` wire keeps reasoning display-only.
 - In Main, archive full background reports and update the task panel at the
   next runner safe point. Do not inject reports during an active turn, between
   tool calls, or while waiting for a blocking answer. Queued user prompts go
