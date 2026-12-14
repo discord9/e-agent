@@ -1108,6 +1108,42 @@ images up to 10 MiB; bytes are stored once in a content-addressed cache under
 `$XDG_STATE_HOME/e-agent/images/`. Sessions persist only the reference, never
 base64, and the wire re-reads the file when sending.
 
+### Working on images by path
+
+`read_image` also processes a workspace image before attaching it:
+
+```json
+{"path": "shot.png", "crop": {"x": 0, "y": 0, "width": 800, "height": 600}, "max_width": 1024}
+```
+
+`crop` is an ORIGINAL-pixel rectangle with a zero origin: `x`/`y` are
+non-negative, `width`/`height` must be positive, and a rectangle that leaves the
+image (or overflows) is rejected instead of clamped. The crop runs first, then
+`max_width` shrinks the cropped image with the aspect ratio preserved; it never
+enlarges. With `crop` and/or `max_width` the image is decoded, processed and
+re-encoded as PNG, and the reply reports the original, cropped and resulting
+sizes. With neither, the file's own bytes are attached unchanged — no decode, so
+the original encoding, hash and metadata survive. Decoding is bounded from the
+header before any allocation (12000 pixels per side, 16000000 pixels total) and
+the processed PNG must also fit the 10 MiB cap; the WHOLE image is decoded
+before `crop` runs, so a crop never rescues an image past that cap. GIF and WebP
+are first-frame only; EXIF orientation is not applied and color profiles are not
+converted. The source file is never modified and no temporary workspace file is
+written: the only write is the existing global content-addressed cache.
+
+`compare_images` compares two image PATHS pixel by pixel (decoded RGBA8, alpha
+included) and reports the changed pixel count, its percentage of all pixels, and
+the minimum bounding box of the changes (`x`, `y`, `width`, `height`), plus a
+PNG diff image: unchanged pixels opaque black `#000000`, changed pixels opaque
+red `#ff0000`. It never rescales — images of different sizes are reported with
+both dimensions and nothing is compared. Pixel-identical images report
+`changed 0` and no bounding box, and attach no diff image (an all-black image
+carries no information). Both tools are registered in the ordinary and the
+read-only tool sets; neither grants any write capability.
+
+The `image` crate is a dependency with its default features off and only `png`,
+`jpeg`, `gif` and `webp` enabled, so no other decoder enters the build.
+
 Profiles are vision-capable by default, so image parts in a request — including
 references already stored in the session history — go to the provider. Set
 `vision = false` for a text-only model: image parts are then stripped from every
@@ -1214,4 +1250,12 @@ starts.
   same-path `writable_paths`/`readable_paths` form is restored
   (descriptor-pinned), never an alias, never a pathname `--bind-try` the child
   could re-point, and never a silent drop or mode downgrade.
+- Image processing is path-only and single-image: no session image-reference
+  input (`crop`/`compare_images` take file paths, never a stored hash), no
+  perceptual or structural diff, no per-channel tolerance/threshold knob, no
+  per-region change list beyond one bounding box, no animated-frame or
+  multi-frame comparison, no EXIF orientation or color-profile normalization,
+  no alpha compositing, no automatic attachment of a diff to a user message,
+  and no new per-workspace storage — only the existing global
+  content-addressed image cache is written.
 - Windows support is narrower than Linux (see the sandbox notes above).

@@ -1,5 +1,7 @@
 use super::*;
 
+use super::images::{self, CompareImages};
+
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,17 +12,28 @@ use async_trait::async_trait;
 /// bound to shared [`BackgroundTasks`] (subagents share task visibility and
 /// cancellation, while their completions remain origin-session-local).
 pub fn file_tools(workspace: &Workspace) -> Vec<Box<dyn Tool>> {
+    let mut tools = read_only_file_tools(workspace);
+    tools.push(Box::new(WriteFile {
+        workspace: workspace.clone(),
+    }));
+    tools.push(Box::new(EditFile {
+        workspace: workspace.clone(),
+    }));
+    tools
+}
+
+/// The READ side of the file tools: `read_file` plus the two image
+/// readers. Read-only roles get exactly these — `read_image` and
+/// `compare_images` only ever write the global content-addressed image
+/// cache (never the workspace), so they stay available without granting any
+/// write capability.
+pub fn read_only_file_tools(workspace: &Workspace) -> Vec<Box<dyn Tool>> {
     vec![
         Box::new(ReadFile {
             workspace: workspace.clone(),
         }),
         Box::new(ReadImage::new(workspace.clone())),
-        Box::new(WriteFile {
-            workspace: workspace.clone(),
-        }),
-        Box::new(EditFile {
-            workspace: workspace.clone(),
-        }),
+        Box::new(CompareImages::new(workspace.clone())),
     ]
 }
 
@@ -126,9 +139,21 @@ impl Tool for ReadImage {
     fn spec(&self) -> ToolSpec {
         spec(
             "read_image",
-            "Read an image file (png, jpeg/jpg, webp, gif; up to 10 MiB) and attach it to the conversation so the model can see it. Relative paths use the workspace; authorized external absolute paths are accepted. The image bytes are stored once in a global content-addressed cache and sent to the provider on the next model call.",
+            "Read an image file (png, jpeg/jpg, webp, gif; up to 10 MiB) and attach it to the conversation so the model can see it. Relative paths use the workspace; authorized external absolute paths are accepted. With neither `crop` nor `max_width` the ORIGINAL bytes are attached unchanged (no decode, original encoding and metadata preserved). With `crop` and/or `max_width` the image is decoded (gif/webp: first frame only), cropped, downscaled, re-encoded as PNG, and the original and resulting sizes are reported; decoding is capped at 12000 pixels per side and 16000000 pixels total, and the processed PNG must stay under 10 MiB. `crop` is an ORIGINAL-pixel rectangle {x,y,width,height} with a zero origin: x/y are non-negative, width/height are >= 1, and a rectangle that leaves the image (or overflows) is rejected. `max_width` only ever shrinks, preserving the aspect ratio. EXIF orientation is not applied and color profiles are not converted. Bytes are stored once in a global content-addressed cache and sent to the provider on the next model call; the source file is never modified and no temporary workspace file is written.",
             json!({
-                "path": {"type": "string", "description": "workspace-relative or authorized external absolute path to an image file; absolute paths inside the workspace are also accepted (treated as workspace-relative)"}
+                "path": {"type": "string", "description": "workspace-relative or authorized external absolute path to an image file; absolute paths inside the workspace are also accepted (treated as workspace-relative)"},
+                "crop": {
+                    "type": "object",
+                    "description": "optional crop rectangle in ORIGINAL image pixels, zero origin; applied before max_width",
+                    "properties": {
+                        "x": {"type": "integer", "description": "left edge, >= 0"},
+                        "y": {"type": "integer", "description": "top edge, >= 0"},
+                        "width": {"type": "integer", "description": "crop width, >= 1"},
+                        "height": {"type": "integer", "description": "crop height, >= 1"}
+                    },
+                    "required": ["x", "y", "width", "height"]
+                },
+                "max_width": {"type": "integer", "description": "optional target width in pixels (>= 1); downscales only, never enlarges, aspect ratio preserved"}
             }),
             &["path"],
         )
@@ -136,31 +161,48 @@ impl Tool for ReadImage {
 
     async fn execute(&self, arguments: Value) -> Result<ToolOutput, String> {
         let path = required_string(&arguments, "path")?;
-        let mime = crate::agent::image_mime_from_extension(path).ok_or_else(|| {
-            format!("unsupported image type for {path}: expected .png, .jpeg/.jpg, .webp, or .gif")
-        })?;
-        let bytes = self.workspace.read(path)?;
-        if bytes.len() > crate::agent::IMAGE_MAX_BYTES {
-            return Err(format!(
-                "image {path} is {} bytes, exceeding the {} MiB limit",
-                bytes.len(),
-                crate::agent::IMAGE_MAX_BYTES / (1024 * 1024)
-            ));
-        }
-        let store = self
-            .store
-            .as_deref()
-            .ok_or("no image store: XDG_STATE_HOME or HOME is not set")?;
-        let hash = crate::agent::store_image_bytes(store, &bytes)?;
-        Ok(ToolOutput {
-            content: format!(
-                "[image read: {path}] (hash {hash}, {mime}, {} bytes)",
+        let crop = images::parse_crop(&arguments)?;
+        let max_width = images::parse_max_width(&arguments)?;
+        let (mime, bytes) = images::read_image_file(&self.workspace, path)?;
+        // Path-only: the legacy contract — the file's own bytes, hash and
+        // MIME, with no decode and no re-encode.
+        if crop.is_none() && max_width.is_none() {
+            let image = images::store_bytes(self.store.as_deref(), &bytes, mime)?;
+            let content = format!(
+                "[image read: {path}] (hash {}, {mime}, {} bytes)",
+                image.hash,
                 bytes.len()
-            ),
-            images: vec![crate::agent::ImagePart {
-                hash,
-                mime: mime.into(),
-            }],
+            );
+            return Ok(ToolOutput {
+                content,
+                images: vec![image],
+                background_started: false,
+            });
+        }
+        // Decoding, cropping, resampling and PNG encoding are CPU-bound:
+        // keep them off the async workers.
+        let source = path.to_owned();
+        let processed =
+            tokio::task::spawn_blocking(move || images::process(&bytes, &source, crop, max_width))
+                .await
+                .map_err(|error| format!("image processing task failed: {error}"))??;
+        let image = images::store_png(self.store.as_deref(), &processed.png)?;
+        let (original_width, original_height) = processed.original;
+        let mut sizes = format!("original {original_width}x{original_height}");
+        if let Some((width, height)) = processed.cropped {
+            sizes.push_str(&format!(", cropped {width}x{height}"));
+        }
+        if let Some((width, height)) = processed.resized {
+            sizes.push_str(&format!(", result {width}x{height}"));
+        }
+        let content = format!(
+            "[image read: {path}] (hash {}, image/png, {} bytes, processed: {sizes})",
+            image.hash,
+            processed.png.len()
+        );
+        Ok(ToolOutput {
+            content,
+            images: vec![image],
             background_started: false,
         })
     }

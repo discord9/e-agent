@@ -1,0 +1,485 @@
+//! Image decoding/processing shared by `read_image` (crop + downscale) and
+//! `compare_images` (pixel diff).
+//!
+//! Boundaries this module keeps on purpose:
+//! - Decoding is bounded twice: a 10 MiB *input* file is not a promise about
+//!   the decoded size (a PNG/WebP/GIF decompression bomb is a few KiB), so
+//!   every decode is checked against [`MAX_DECODE_SIDE`] /
+//!   [`MAX_DECODE_PIXELS`] from the header and given a hard
+//!   `image::Limits` allocation budget as well.
+//! - GIF and WebP are FIRST-FRAME only: later frames are never composited,
+//!   and nothing here animates.
+//! - EXIF orientation is NOT applied and no color profile is converted:
+//!   pixels are processed exactly as the decoder yields them (PNG/JPEG only
+//!   carry such metadata; the crate does not auto-rotate).
+//! - Only the session's global, content-addressed image cache is written
+//!   (`crate::agent::store_image_bytes`): the workspace and every input file
+//!   stay untouched, and no temporary workspace file is created.
+
+use super::*;
+
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use image::{ExtendedColorType, ImageEncoder, ImageFormat, Rgba, RgbaImage};
+
+/// Largest accepted side length, in pixels.
+const MAX_DECODE_SIDE: u32 = 12_000;
+/// Largest accepted decoded pixel count (RGBA8: 64 MiB of pixels).
+const MAX_DECODE_PIXELS: u64 = 16_000_000;
+/// Decoder allocation budget (`image::Limits::max_alloc`): the pixel buffer
+/// above plus decoder working memory. Decoders that support the limit fail
+/// instead of allocating; the header dimension check above is the
+/// format-independent gate.
+const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+
+/// Opaque pure black: "unchanged" in a diff image.
+const DIFF_UNCHANGED: Rgba<u8> = Rgba([0, 0, 0, 255]);
+/// Opaque bright red: "changed" in a diff image.
+const DIFF_CHANGED: Rgba<u8> = Rgba([255, 0, 0, 255]);
+
+/// Read one image through the workspace capability with the same extension
+/// whitelist and 10 MiB input cap as `read_image`. Returns the MIME type
+/// implied by the extension plus the original bytes (never decoded here).
+pub(super) fn read_image_file(
+    workspace: &Workspace,
+    path: &str,
+) -> Result<(&'static str, Vec<u8>), String> {
+    let mime = crate::agent::image_mime_from_extension(path).ok_or_else(|| {
+        format!("unsupported image type for {path}: expected .png, .jpeg/.jpg, .webp, or .gif")
+    })?;
+    let bytes = workspace.read(path)?;
+    if bytes.len() > crate::agent::IMAGE_MAX_BYTES {
+        return Err(format!(
+            "image {path} is {} bytes, exceeding the {} MiB limit",
+            bytes.len(),
+            crate::agent::IMAGE_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok((mime, bytes))
+}
+
+/// Store original image bytes unchanged and return the attachment. Used by
+/// the path-only `read_image` call: no decode, no re-encode, so the hash is
+/// the file's own hash.
+pub(super) fn store_bytes(
+    store: Option<&Path>,
+    bytes: &[u8],
+    mime: &str,
+) -> Result<crate::agent::ImagePart, String> {
+    let store = store.ok_or("no image store: XDG_STATE_HOME or HOME is not set")?;
+    let hash = crate::agent::store_image_bytes(store, bytes)?;
+    Ok(crate::agent::ImagePart {
+        hash,
+        mime: mime.into(),
+    })
+}
+
+/// Store a processed PNG (always `image/png`) and return the attachment.
+pub(super) fn store_png(
+    store: Option<&Path>,
+    png: &[u8],
+) -> Result<crate::agent::ImagePart, String> {
+    store_bytes(store, png, "image/png")
+}
+
+/// An original-pixel crop rectangle with a zero origin. Parsed from the raw
+/// JSON as `u64`, so "strictly non-negative" is a real check instead of a
+/// silent cast, and bounds-checked against the decoded size before any pixel
+/// is touched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Crop {
+    pub(super) x: u64,
+    pub(super) y: u64,
+    pub(super) width: u64,
+    pub(super) height: u64,
+}
+
+impl Crop {
+    /// Convert to decoder coordinates, rejecting anything that is not fully
+    /// inside the image (including an overflowing `x + width`).
+    fn fit(self, (image_width, image_height): (u32, u32)) -> Result<(u32, u32, u32, u32), String> {
+        let inside = self
+            .x
+            .checked_add(self.width)
+            .zip(self.y.checked_add(self.height))
+            .is_some_and(|(right, bottom)| {
+                right <= u64::from(image_width) && bottom <= u64::from(image_height)
+            });
+        if !inside {
+            return Err(format!(
+                "`crop` {{x: {}, y: {}, width: {}, height: {}}} is out of bounds for a {image_width}x{image_height} image (zero-origin original pixels; x + width and y + height must stay inside, with width and height >= 1)",
+                self.x, self.y, self.width, self.height
+            ));
+        }
+        // Every field is <= its image dimension, so the casts cannot truncate.
+        Ok((
+            self.x as u32,
+            self.y as u32,
+            self.width as u32,
+            self.height as u32,
+        ))
+    }
+}
+
+/// Parse the optional `crop` argument. Absent means "no crop"; present must
+/// be an object with exactly `x`, `y`, `width`, `height` as non-negative
+/// integers and a positive size (unknown fields are rejected so a typo is
+/// visible instead of silently ignored).
+pub(super) fn parse_crop(arguments: &Value) -> Result<Option<Crop>, String> {
+    let Some(value) = arguments
+        .as_object()
+        .ok_or("tool arguments must be a JSON object")?
+        .get("crop")
+    else {
+        return Ok(None);
+    };
+    let object = value
+        .as_object()
+        .ok_or("`crop` must be an object with x, y, width, height")?;
+    if let Some(unknown) = object
+        .keys()
+        .find(|key| !matches!(key.as_str(), "x" | "y" | "width" | "height"))
+    {
+        return Err(format!(
+            "`crop` has unknown field `{unknown}`; expected exactly x, y, width, height"
+        ));
+    }
+    let field = |name: &str| -> Result<u64, String> {
+        match object.get(name) {
+            Some(value) => value
+                .as_u64()
+                .ok_or_else(|| format!("`crop.{name}` must be a non-negative integer")),
+            None => Err(format!("`crop` is missing `{name}`")),
+        }
+    };
+    let crop = Crop {
+        x: field("x")?,
+        y: field("y")?,
+        width: field("width")?,
+        height: field("height")?,
+    };
+    if crop.width == 0 || crop.height == 0 {
+        return Err("`crop.width` and `crop.height` must be >= 1".into());
+    }
+    Ok(Some(crop))
+}
+
+/// Parse the optional `max_width` argument: a positive integer, never zero.
+pub(super) fn parse_max_width(arguments: &Value) -> Result<Option<u32>, String> {
+    let Some(value) = arguments
+        .as_object()
+        .ok_or("tool arguments must be a JSON object")?
+        .get("max_width")
+    else {
+        return Ok(None);
+    };
+    let value = value
+        .as_u64()
+        .ok_or("`max_width` must be a positive integer")?;
+    if value == 0 {
+        return Err("`max_width` must be >= 1".into());
+    }
+    u32::try_from(value)
+        .map(Some)
+        .map_err(|_| format!("`max_width` must be <= {}", u32::MAX))
+}
+
+/// A processed `read_image` result: the PNG to store plus the sizes to
+/// report. `cropped` / `resized` are `Some` only for a requested step.
+pub(super) struct Processed {
+    pub(super) png: Vec<u8>,
+    pub(super) original: (u32, u32),
+    pub(super) cropped: Option<(u32, u32)>,
+    pub(super) resized: Option<(u32, u32)>,
+}
+
+/// Decode, crop, then downscale. The crop rectangle is in ORIGINAL pixels
+/// and is applied FIRST; `max_width` then applies to the cropped image and
+/// only shrinks it (aspect ratio preserved). The output is always PNG.
+pub(super) fn process(
+    bytes: &[u8],
+    path: &str,
+    crop: Option<Crop>,
+    max_width: Option<u32>,
+) -> Result<Processed, String> {
+    let mut image = decode_rgba8(bytes, path)?;
+    let original = image.dimensions();
+    let mut cropped = None;
+    if let Some(crop) = crop {
+        let (x, y, width, height) = crop.fit(original)?;
+        image = image::imageops::crop_imm(&image, x, y, width, height).to_image();
+        cropped = Some(image.dimensions());
+    }
+    let mut resized = None;
+    if let Some(max_width) = max_width {
+        let (width, height) = image.dimensions();
+        let (target_width, target_height) = fit_width(width, height, max_width);
+        if target_width != width {
+            image = image::imageops::resize(
+                &image,
+                target_width,
+                target_height,
+                image::imageops::FilterType::Triangle,
+            );
+        }
+        resized = Some((target_width, target_height));
+    }
+    let png = encode_png(&image, path)?;
+    Ok(Processed {
+        png,
+        original,
+        cropped,
+        resized,
+    })
+}
+
+/// Aspect-preserving target for `max_width`: never enlarges, never drops
+/// below one pixel of height.
+fn fit_width(width: u32, height: u32, max_width: u32) -> (u32, u32) {
+    if width <= max_width {
+        return (width, height);
+    }
+    // Rounded half-up in u64 so a tall narrow image cannot overflow.
+    let scaled =
+        (u64::from(height) * u64::from(max_width) + u64::from(width) / 2) / u64::from(width);
+    let scaled = scaled.max(1);
+    (max_width, u32::try_from(scaled).unwrap_or(u32::MAX))
+}
+
+/// Decode the first frame of a supported image to RGBA8, bounded by the
+/// header dimension cap and the decoder allocation limit.
+fn decode_rgba8(bytes: &[u8], path: &str) -> Result<RgbaImage, String> {
+    let (width, height) = reader(bytes, path)?
+        .into_dimensions()
+        .map_err(|error| format!("cannot read the image header of {path}: {error}"))?;
+    let pixels = u64::from(width) * u64::from(height);
+    if width > MAX_DECODE_SIDE || height > MAX_DECODE_SIDE || pixels > MAX_DECODE_PIXELS {
+        return Err(format!(
+            "image {path} is {width}x{height} ({pixels} pixels), exceeding the decode limit of {MAX_DECODE_SIDE} pixels per side and {MAX_DECODE_PIXELS} pixels total (the whole image is decoded before `crop` runs, so a crop cannot make it fit); downscale it outside the agent and read the smaller copy"
+        ));
+    }
+    let mut reader = reader(bytes, path)?;
+    reader.limits(decode_limits());
+    let image = reader
+        .decode()
+        .map_err(|error| format!("cannot decode {path}: {error}"))?;
+    Ok(image.to_rgba8())
+}
+
+/// A reader over the already-read bytes with its format sniffed from the
+/// content (the extension was only a whitelist check) and restricted to the
+/// four enabled formats.
+fn reader<'a>(bytes: &'a [u8], path: &str) -> Result<image::ImageReader<Cursor<&'a [u8]>>, String> {
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| format!("cannot read the image header of {path}: {error}"))?;
+    match reader.format() {
+        Some(ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP) => {
+            Ok(reader)
+        }
+        Some(format) => Err(format!(
+            "unsupported image format {format:?} in {path}: expected png, jpeg, gif, or webp"
+        )),
+        None => Err(format!(
+            "cannot determine the image format of {path}: expected png, jpeg, gif, or webp"
+        )),
+    }
+}
+
+fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    limits
+}
+
+/// Encode RGBA8 pixels as PNG and enforce the 10 MiB attachment cap on the
+/// RESULT too (a large downscale can still encode big).
+fn encode_png(image: &RgbaImage, path: &str) -> Result<Vec<u8>, String> {
+    let (width, height) = image.dimensions();
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(image.as_raw(), width, height, ExtendedColorType::Rgba8)
+        .map_err(|error| format!("cannot encode the processed {path} as PNG: {error}"))?;
+    if png.len() > crate::agent::IMAGE_MAX_BYTES {
+        return Err(format!(
+            "the processed {path} is {} bytes as PNG, exceeding the {} MiB limit; crop it or lower `max_width`",
+            png.len(),
+            crate::agent::IMAGE_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(png)
+}
+
+/// Result of a same-size pixel comparison.
+pub(super) struct Diff {
+    pub(super) changed: u64,
+    pub(super) total: u64,
+    /// Pixel bounds of every changed pixel: x, y, width, height. `None` when
+    /// nothing changed.
+    pub(super) bbox: Option<(u32, u32, u32, u32)>,
+    /// Visualisation: unchanged pixels opaque black, changed pixels opaque
+    /// red (alpha is compared but the diff itself is always opaque).
+    pub(super) diff: RgbaImage,
+}
+
+/// Compare two same-size RGBA8 images, alpha included.
+pub(super) fn compare(before: &RgbaImage, after: &RgbaImage) -> Diff {
+    let (width, height) = before.dimensions();
+    let mut diff = RgbaImage::from_pixel(width, height, DIFF_UNCHANGED);
+    let mut changed = 0u64;
+    // Inclusive bounds while scanning; converted to width/height at the end.
+    let mut bounds: Option<(u32, u32, u32, u32)> = None;
+    for y in 0..height {
+        for x in 0..width {
+            if before.get_pixel(x, y) == after.get_pixel(x, y) {
+                continue;
+            }
+            changed += 1;
+            diff.put_pixel(x, y, DIFF_CHANGED);
+            bounds = Some(match bounds {
+                None => (x, y, x, y),
+                Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+            });
+        }
+    }
+    Diff {
+        changed,
+        total: u64::from(width) * u64::from(height),
+        bbox: bounds.map(|(x0, y0, x1, y1)| (x0, y0, x1 - x0 + 1, y1 - y0 + 1)),
+        diff,
+    }
+}
+
+/// `compare_images`: decode two images, compare them pixel by pixel, and
+/// return counts plus a PNG diff of the changed region.
+pub(super) struct CompareImages {
+    pub(super) workspace: Workspace,
+    pub(super) store: Option<PathBuf>,
+}
+
+impl CompareImages {
+    pub(super) fn new(workspace: Workspace) -> Self {
+        Self {
+            workspace,
+            store: crate::agent::image_store_dir(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_store(workspace: Workspace, store: PathBuf) -> Self {
+        Self {
+            workspace,
+            store: Some(store),
+        }
+    }
+}
+
+/// What one comparison produced: either a size mismatch (reported, never
+/// rescaled) or a same-size pixel diff.
+enum Comparison {
+    SizeMismatch {
+        before: (u32, u32),
+        after: (u32, u32),
+    },
+    Compared {
+        size: (u32, u32),
+        diff: Diff,
+    },
+}
+
+#[async_trait]
+impl Tool for CompareImages {
+    fn spec(&self) -> ToolSpec {
+        spec(
+            "compare_images",
+            "Compare two image files pixel by pixel (decoded RGBA8, alpha included) and report the changed pixel count, its percentage of all pixels, and the minimum bounding box of the changes (x, y, width, height), plus a PNG diff image: unchanged pixels opaque black #000000, changed pixels opaque red #ff0000. Both images must have the same size; different sizes are reported with both dimensions and are NEVER rescaled. Accepts png, jpeg/jpg, webp and gif (first frame) up to 10 MiB each and 16000000 decoded pixels (12000 per side). EXIF orientation is not applied and color profiles are not converted: both sides are compared exactly as decoded.",
+            json!({
+                "before": {"type": "string", "description": "workspace-relative or authorized external absolute path to the reference (before) image"},
+                "after": {"type": "string", "description": "workspace-relative or authorized external absolute path to the comparison (after) image"}
+            }),
+            &["before", "after"],
+        )
+    }
+
+    async fn execute(&self, arguments: Value) -> Result<ToolOutput, String> {
+        let before = required_string(&arguments, "before")?;
+        let after = required_string(&arguments, "after")?;
+        let (_, before_bytes) = read_image_file(&self.workspace, before)?;
+        let (_, after_bytes) = read_image_file(&self.workspace, after)?;
+        // Decoding two images plus a full-resolution scan is CPU-bound.
+        let (before_owned, after_owned) = (before.to_owned(), after.to_owned());
+        let comparison = tokio::task::spawn_blocking(move || {
+            compare_files(&before_owned, &before_bytes, &after_owned, &after_bytes)
+        })
+        .await
+        .map_err(|error| format!("image comparison task failed: {error}"))??;
+        match comparison {
+            Comparison::SizeMismatch {
+                before: before_size,
+                after: after_size,
+            } => {
+                let (before_width, before_height) = before_size;
+                let (after_width, after_height) = after_size;
+                Ok(ToolOutput::text(format!(
+                    "[compare_images: {before} vs {after}] sizes differ: {before_width}x{before_height} ({} pixels) vs {after_width}x{after_height} ({} pixels); not compared and not rescaled — crop or downscale one image first (`read_image` can crop)",
+                    u64::from(before_width) * u64::from(before_height),
+                    u64::from(after_width) * u64::from(after_height),
+                )))
+            }
+            Comparison::Compared { size, diff } => {
+                let (width, height) = size;
+                let percent = if diff.total == 0 {
+                    0.0
+                } else {
+                    diff.changed as f64 * 100.0 / diff.total as f64
+                };
+                if diff.changed == 0 {
+                    return Ok(ToolOutput::text(format!(
+                        "[compare_images: {before} vs {after}] size {width}x{height}, changed 0 of {} pixels (0.00%), bbox: none (pixel-identical including alpha); no diff image attached",
+                        diff.total,
+                    )));
+                }
+                let png = encode_png(&diff.diff, "diff")?;
+                let image = store_png(self.store.as_deref(), &png)?;
+                let (x, y, box_width, box_height) = diff.bbox.unwrap_or((0, 0, 0, 0));
+                Ok(ToolOutput {
+                    content: format!(
+                        "[compare_images: {before} vs {after}] size {width}x{height}, changed {} of {} pixels ({percent:.2}%), bbox x={x} y={y} width={box_width} height={box_height}; diff image {width}x{height}, hash {}, image/png, {} bytes (unchanged pixels opaque black #000000, changed pixels opaque red #ff0000)",
+                        diff.changed,
+                        diff.total,
+                        image.hash,
+                        png.len(),
+                    ),
+                    images: vec![image],
+                    background_started: false,
+                })
+            }
+        }
+    }
+}
+
+/// Decode both sides (first frame) and compare them when the sizes match.
+fn compare_files(
+    before_path: &str,
+    before_bytes: &[u8],
+    after_path: &str,
+    after_bytes: &[u8],
+) -> Result<Comparison, String> {
+    let before = decode_rgba8(before_bytes, before_path)?;
+    let after = decode_rgba8(after_bytes, after_path)?;
+    let (before_size, after_size) = (before.dimensions(), after.dimensions());
+    if before_size != after_size {
+        return Ok(Comparison::SizeMismatch {
+            before: before_size,
+            after: after_size,
+        });
+    }
+    Ok(Comparison::Compared {
+        size: before_size,
+        diff: compare(&before, &after),
+    })
+}

@@ -11,6 +11,7 @@ mod bash;
 mod file;
 pub(crate) mod history;
 mod image_generation;
+mod images;
 pub(crate) mod link_ref;
 mod notes;
 pub mod output;
@@ -22,6 +23,9 @@ mod web;
 #[cfg(windows)]
 mod windows_sandbox;
 
+// Only the test module builds file tools straight from this module's
+// children; production paths use the explicit re-exports below.
+#[cfg(test)]
 use file::*;
 use history::History;
 use output::*;
@@ -36,7 +40,7 @@ pub use background::{
     TaskExit, TaskSpool, new_exit_slot,
 };
 pub use bash::bash_tool;
-pub use file::{file_tools, undo_file_op};
+pub use file::{file_tools, read_only_file_tools, undo_file_op};
 pub(crate) use image_generation::{AuthResolver, generate_image_tool};
 #[cfg(target_os = "linux")]
 pub(crate) use rust::resolve_rustc;
@@ -440,10 +444,9 @@ fn tools_with_background_and_web_search(
     poll_guard: Option<u8>,
 ) -> Vec<Box<dyn Tool>> {
     let mut tools = if read_only {
-        // Read-only roles get no write/edit tools at all.
-        vec![Box::new(ReadFile {
-            workspace: workspace.clone(),
-        }) as Box<dyn Tool>]
+        // Read-only roles get no write/edit tools at all; the two image
+        // readers stay (they only write the global image cache).
+        read_only_file_tools(&workspace)
     } else {
         file_tools(&workspace)
     };
