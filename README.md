@@ -328,10 +328,13 @@ Main-session completions (a `background: true` bash command, an adopted
 foreground command, or a `delegate` child) are **persisted and displayed
 immediately**: the full report lands in the session store, the task panel row
 and the transcript replay update at once, and the live completion notice is
-fanned out to every observer. The model does not see that report while the turn
-is active — not at the next tool-batch safe point, not while a blocking question
-is open, and not by riding a queued user turn. When the turn ends naturally and
-nothing else is queued, one automatic turn commits a single batched `Notice` —
+fanned out to every observer. In the web chat such an archived report renders as
+one collapsed report card per completion — task id, status, label and length in
+the summary, the complete output one click away — live and on replay alike. The
+model does not see that report while the turn is active — not at the next
+tool-batch safe point, not while a blocking question is open, and not by riding
+a queued user turn. When the turn ends naturally and nothing else is queued,
+one automatic turn commits a single batched `Notice` —
 one line per completion with its task id, label, delegate child session id, a
 bounded preview and a `read_output` ref to the full persisted report — and the
 model reacts to that batch once. A queued user prompt keeps its priority: its

@@ -10,20 +10,27 @@ behavior only:
   1. A background task completes BEFORE the tool-continuation safe point (a
      foreground ``sleep`` holds the tool batch). At that safe point the
      ``background_completion`` entry is already persisted (``archived_only:
-     true``) and the task panel shows real finished rows, while the chat gets
-     NO report and the streaming reply stays one unbroken bubble.
+     true``) and the task panel shows real finished rows. The chat gains one
+     CLOSED report card per completion (``details.bg-report``) whose summary
+     carries only already-safe metadata while the report body stays unreadable
+     in the page text, and the streaming reply stays one unbroken bubble.
   2. When Main goes idle, one ordinary persisted ``Notice`` (the batch
      summary) appears in the chat automatically; the test detects it by notice
      COUNT and by the persisted ``notice`` entry — it never parses Notice or
-     assistant text to decide delivery.
-  3. Reload: history replay skips the archived ``background_completion``
-     entries (no duplicate reports) while the summary ``Notice`` renders and
-     the original report output stays retrievable through the history API.
+     assistant text to decide delivery. No provider request ever carries the
+     report body (the only model-facing form is the bounded summary).
+  3. Reload: history replay renders the SAME card (key, summary, full body) for
+     every archived ``background_completion`` entry, still closed; expanding it
+     once shows the complete report — a unique mark beyond the 512-byte Notice
+     preview and the 512-char tool preview appears exactly once — and makes no
+     request. The summary ``Notice`` renders once and the original report stays
+     retrievable through the history API.
 
 Phase 2 (frontend contract, mocked same-origin API, still a real browser):
 missing / false ``archived_only`` keeps the OLD rendering — old
 ``background_completion`` records and live completion events without the flag
-are still shown, so old reports and subagent reports stay retrievable.
+are still shown as notices, so old reports and subagent reports stay
+retrievable, while archived ones render as closed report cards there too.
 
 Run (never builds Rust):
   cd tests/e2e
@@ -122,6 +129,9 @@ class MockHandler(BaseHTTPRequestHandler):
     lock = threading.Lock()
     streamed = False
     safe_point = threading.Event()
+    # Every provider request's message array, in arrival order: the model-facing
+    # view must never carry a report body (only the bounded summary Notice).
+    requests = []
 
     def log_message(self, _fmt, *_args):
         return
@@ -138,6 +148,8 @@ class MockHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         request = json.loads(raw)
         messages = request.get("messages", [])
+        with MockHandler.lock:
+            MockHandler.requests.append(messages)
         tool_rounds = sum(1 for m in messages if m.get("role") == "tool")
         plan = self.plan(tool_rounds)
         if plan and isinstance(plan[0], tuple):
@@ -327,13 +339,17 @@ async def install_event_recorder(page):
       applyLiveEvent = function (name, payload) {
         if (name === "BackgroundCompleted" || name === "BackgroundCompletionNotice") {
           const before = document.querySelectorAll("#messages .notice").length;
+          const cardsBefore = document.querySelectorAll("#messages details.bg-report").length;
           const result = original(name, payload);
           const after = document.querySelectorAll("#messages .notice").length;
+          const cardsAfter = document.querySelectorAll("#messages details.bg-report").length;
           window.__bgEvents.push({
             name: name,
             payload: payload,
             notices_before: before,
             notices_after: after,
+            cards_before: cardsBefore,
+            cards_after: cardsAfter,
             chat: document.getElementById("messages").innerText || "",
           });
           return result;
@@ -347,11 +363,41 @@ async def recorded_events(page):
     return await page.evaluate("() => window.__bgEvents || []")
 
 
+async def report_cards(page):
+    """Collapsed archived-report cards: key, open state, summary, full body."""
+    return await page.evaluate("""() => [...document.querySelectorAll(
+        '#messages details.bg-report')].map((card) => {
+          const body = card.querySelector('.tool-result');
+          const summary = card.querySelector('summary');
+          return {
+            key: card.getAttribute('data-bg-report-key'),
+            open: card.hasAttribute('open'),
+            summary: summary ? summary.innerText : '',
+            body: body ? body.textContent : '',
+            body_visible: body ? body.innerText : '',
+          };
+        })""")
+
+
+async def wait_report_cards(page, expected, timeout=40000):
+    """Wait until at least ``expected`` report cards exist; return them."""
+    end = time.monotonic() + timeout
+    last = []
+    while time.monotonic() < end:
+        last = await report_cards(page)
+        if len(last) >= expected:
+            return last
+        await asyncio.sleep(0.2)
+    fail(f"timed out waiting for {expected} report cards, saw {len(last)}: {last!r}")
+
+
 async def open_session_page(browser, base, token, html, session_id):
     context = await browser.new_context(viewport={"width": 1280, "height": 900})
     page = await context.new_page()
     page.set_default_timeout(20000)
     errors = []
+    requests = []
+    page.on("request", lambda r: requests.append(r.url))
     page.on("pageerror", lambda e: errors.append("pageerror: " + str(e)))
     page.on("console", lambda m: errors.append("console.error: " + m.text)
             if m.type == "error" and "Failed to load resource" not in m.text else None)
@@ -370,7 +416,7 @@ async def open_session_page(browser, base, token, html, session_id):
     await page.wait_for_function(
         "id => state.sessionId === id && state.initSource === 'history'",
         arg=session_id, timeout=30000)
-    return context, page, errors
+    return context, page, errors, requests
 
 
 async def visible_live_rows(page):
@@ -402,17 +448,26 @@ def persisted_notice_texts(entries):
             if entry.get("type") == "notice"]
 
 
-async def completion_cards(page):
-    """Chat nodes that render a completion report (not the start reminder)."""
+async def legacy_completion_cards(page):
+    """Chat nodes that render a completion report the OLD notice way.
+
+    Archived completions must never appear here: they use the report card.
+    """
     return await page.evaluate("""() => [...document.querySelectorAll("#messages .notice")]
         .filter((node) => node.classList.contains("delegate-complete")
-                       || node.textContent.includes("后台任务")
                        || node.querySelector(".notice-output"))
         .map((node) => node.innerText)""")
 
 
-def no_completion_report(chat):
-    return not any(mark in chat for mark in QUICK_MARKS) and "后台任务" not in chat
+def no_report_body(chat):
+    """No report BODY text is readable in the chat (cards stay closed)."""
+    return not any(mark in chat for mark in QUICK_MARKS)
+
+
+def request_carries_report_body(messages, marks):
+    """True when a provider request's messages contain any report body mark."""
+    joined = json.dumps(messages, ensure_ascii=False)
+    return any(mark in joined for mark in marks)
 
 
 def assert_no_js_errors(errors):
@@ -421,7 +476,8 @@ def assert_no_js_errors(errors):
 
 
 async def run_real_case(browser, base, token, html, session_id):
-    context, page, errors = await open_session_page(browser, base, token, html, session_id)
+    context, page, errors, requests = await open_session_page(
+        browser, base, token, html, session_id)
     try:
         await install_event_recorder(page)
         start_prompt(base, token, session_id)
@@ -429,8 +485,9 @@ async def run_real_case(browser, base, token, html, session_id):
         await wait_chat_text(page, STREAM_BEFORE)
 
         # 1. Tool-continuation safe point: the completions are durable (and the
-        #    panel has real finished rows), while the chat shows only the start
-        #    reminder -- never a batch header, report body or completion card.
+        #    panel has real finished rows). The chat gains one CLOSED report
+        #    card per archived completion -- never a batch header, never the
+        #    report body in readable page text.
         await wait_for("tool-continuation safe point",
                        lambda: MockHandler.safe_point.is_set(), timeout=60)
         await wait_for("persisted completions at the safe point",
@@ -467,17 +524,42 @@ async def run_real_case(browser, base, token, html, session_id):
                 fail(f"batch delivery arrived during the active turn: {text!r}")
             if any(mark in text for mark in QUICK_MARKS):
                 fail(f"completion report body leaked into a notice: {text!r}")
+        # Every archived completion becomes ONE report card, closed by default,
+        # with its full body already in the DOM but not in the page text.
+        cards = await wait_report_cards(page, len(QUICK_TITLES), timeout=30000)
+        if len(cards) != len(QUICK_TITLES):
+            fail(f"expected one report card per archived completion: {cards!r}")
+        for card in cards:
+            if card["open"]:
+                fail(f"report card must start collapsed: {card!r}")
+            if not card["body"]:
+                fail(f"report card body is empty: {card!r}")
+            if LONG_MIDDLE in (card["body_visible"] or ""):
+                fail(f"collapsed report card exposed its body text: {card!r}")
+            if any(mark in card["summary"] for mark in QUICK_MARKS):
+                fail(f"report card summary leaked report text: {card!r}")
+            if "后台任务" not in card["summary"]:
+                fail(f"report card summary lacks the task identity: {card!r}")
+        if not any(LONG_MIDDLE in card["body"] for card in cards):
+            fail(f"no report card carries the full long report: {cards!r}")
         chat = await chat_text(page)
         if BATCH_HEADER in chat:
             fail(f"batch header visible during the active turn: {chat!r}")
-        if not no_completion_report(chat):
-            fail(f"archived-only completion was inserted into the active chat: {chat!r}")
-        cards = await completion_cards(page)
-        if cards:
-            fail(f"a completion card was painted while Main was active: {cards!r}")
+        if not no_report_body(chat):
+            fail(f"report body text became readable while Main was active: {chat!r}")
+        legacy = await legacy_completion_cards(page)
+        if legacy:
+            fail(f"archived-only completion used the old notice path: {legacy!r}")
         bubbles = await assistant_bubbles(page)
         if not any(STREAM_BEFORE in text for text in bubbles):
             fail(f"streaming reply bubble missing: {bubbles!r}")
+        # The model never sees the report: no provider request carries it.
+        with MockHandler.lock:
+            seen_requests = list(MockHandler.requests)
+        for index, messages in enumerate(seen_requests):
+            if request_carries_report_body(messages, (LONG_MIDDLE,)):
+                fail(f"provider request #{index} carried the report body: "
+                     f"{json.dumps(messages, ensure_ascii=False)[:400]!r}")
 
         # Real finished rows at the tool continuation (not just running rows).
         for title in QUICK_TITLES:
@@ -501,8 +583,15 @@ async def run_real_case(browser, base, token, html, session_id):
         for event in archived:
             if event.get("notices_before") != event.get("notices_after"):
                 fail(f"archived_only event changed the chat notice count: {event!r}")
-            if not no_completion_report(event.get("chat") or ""):
-                fail(f"archived_only live event painted a chat report: {event!r}")
+            if not no_report_body(event.get("chat") or ""):
+                fail(f"archived_only live event exposed a report body: {event!r}")
+            if (event.get("cards_after") or 0) - (event.get("cards_before") or 0) > 1:
+                fail(f"archived_only event added more than one card: {event!r}")
+        # Duplicate arrival paths (transient BackgroundCompleted + durable
+        # BackgroundCompletionNotice) must not duplicate a card.
+        if len(await report_cards(page)) != len(QUICK_TITLES):
+            fail(f"completion events duplicated a report card: "
+                 f"{(await report_cards(page))!r}")
 
         # 3. Idle: exactly ONE new persisted batch Notice relative to the
         #    safe-point baseline, in the sibling test's BATCH_HEADER shape.
@@ -530,9 +619,22 @@ async def run_real_case(browser, base, token, html, session_id):
                          if text.startswith(BATCH_HEADER)]
         if len(batch_entries) != 1:
             fail(f"expected exactly one persisted batch Notice: {batch_entries!r}")
+        # The idle Notice is a plain notice: it adds no report card, and the
+        # model-facing request of that delivery turn carries the bounded summary
+        # only (never the report body).
+        live_cards = await report_cards(page)
+        if len(live_cards) != len(QUICK_TITLES):
+            fail(f"idle delivery changed the report cards: {live_cards!r}")
+        with MockHandler.lock:
+            delivery_request = MockHandler.requests[-1] if MockHandler.requests else []
+        delivery_text = json.dumps(delivery_request, ensure_ascii=False)
+        if BATCH_HEADER not in delivery_text:
+            fail(f"idle delivery request carried no batch summary: {delivery_text[:400]!r}")
+        if LONG_MIDDLE in delivery_text:
+            fail(f"idle delivery request carried the report body: {delivery_text[:400]!r}")
 
-        # 4. Reload: archived entries are not replayed (no duplicated original
-        #    text), the batch Notice persists, and the full report body stays
+        # 4. Reload: the SAME card comes back for each archived completion (still
+        #    closed), the batch Notice persists, and the full report body stays
         #    retrievable from history.
         def assistant_persisted():
             for item in history_entries(base, token, session_id):
@@ -561,6 +663,45 @@ async def run_real_case(browser, base, token, html, session_id):
         if replay_notices != persisted_notices:
             fail(f"reload replayed {replay_notices} notices for "
                  f"{persisted_notices} persisted notices (archived entries leaked?): {chat!r}")
+        # Live and reload render the SAME card: identical key, summary and full
+        # body, still closed.
+        reload_cards = await wait_report_cards(page, len(live_cards), timeout=30000)
+        live_by_key = {card["key"]: card for card in live_cards}
+        for card in reload_cards:
+            if card["open"]:
+                fail(f"reload rendered an open report card: {card!r}")
+            live = live_by_key.get(card["key"])
+            if live is None:
+                fail(f"reload card has no live counterpart: {card!r} / {live_cards!r}")
+            if live["summary"] != card["summary"]:
+                fail(f"reload card summary differs from live: {card!r} vs {live!r}")
+            if live["body"] != card["body"]:
+                fail(f"reload card body differs from live ({len(card['body'])} vs "
+                     f"{len(live['body'])} chars): {card['summary']!r}")
+        # Expand once: the whole report, including the unique mark far beyond the
+        # 512-byte Notice preview and the 512-char tool preview, appears once.
+        long_card = next((card for card in reload_cards if LONG_MIDDLE in card["body"]), None)
+        if long_card is None:
+            fail(f"no reloaded card carries the long report body: {reload_cards!r}")
+        requests_before_expand = len(requests)
+        await page.click("#messages details.bg-report[data-bg-report-key=%s] > summary"
+                         % json.dumps(long_card["key"]))
+        await page.wait_for_function(
+            "m => document.getElementById('messages').innerText.includes(m)",
+            arg=LONG_MIDDLE, timeout=20000)
+        expanded = next((card for card in await report_cards(page)
+                         if card["key"] == long_card["key"]), None)
+        if expanded is None or not expanded["open"]:
+            fail(f"clicking the summary did not expand the card: {expanded!r}")
+        if len(expanded["body"]) <= 2000:
+            fail(f"expanded card body is not the full report: {len(expanded['body'])} chars")
+        chat = await chat_text(page)
+        if chat.count(LONG_MIDDLE) != 1:
+            fail(f"expanded report showed its middle mark {chat.count(LONG_MIDDLE)} times: "
+                 f"{chat[-600:]!r}")
+        for url in requests[requests_before_expand:]:
+            if "/output" in url:
+                fail(f"expanding a report card fetched the report: {url!r}")
         for mark in QUICK_MARKS:
             stored = completions_with(entries, mark)
             if not stored:
@@ -602,12 +743,16 @@ COMPAT_LIVE = [
 
 class CompatHandler(BaseHTTPRequestHandler):
     html = ""
+    # Every path this mocked origin is asked for, so the test can prove that
+    # rendering report cards adds no request of its own.
+    paths = []
 
     def log_message(self, _fmt, *_args):
         return
 
     def do_GET(self):
         path = self.path.split("?")[0]
+        CompatHandler.paths.append(path)
         if path == "/":
             return self.reply(200, self.html, "text/html; charset=utf-8")
         if path == "/api/sessions":
@@ -623,6 +768,7 @@ class CompatHandler(BaseHTTPRequestHandler):
         return self.reply(200, "{}")
 
     def do_POST(self):
+        CompatHandler.paths.append(self.path.split("?")[0])
         return self.reply(200, "{}")
 
     def reply(self, code, body, ctype="application/json"):
@@ -672,13 +818,28 @@ async def run_compat_case(browser, base):
     if "compat-old-report" not in chat:
         fail(f"old record without archived_only must still render: {chat!r}")
     if "compat-archived-report" in chat:
-        fail(f"archived_only history entry must not render: {chat!r}")
+        fail(f"archived report body must stay collapsed in the chat: {chat!r}")
+    cards = await wait_report_cards(page, 1, timeout=20000)
+    history_card = next((card for card in cards
+                         if "compat-archived-report" in card["body"]), None)
+    if history_card is None or history_card["open"]:
+        fail(f"archived_only history entry must render one closed report card: {cards!r}")
     await page.wait_for_function(
         "() => document.getElementById('messages').innerText.includes('compat-live-legacy')",
         timeout=30000)
     chat = await chat_text(page)
     if "compat-live-archived" in chat:
-        fail(f"archived_only live notice must not render: {chat!r}")
+        fail(f"archived live report body must stay collapsed in the chat: {chat!r}")
+    cards = await wait_report_cards(page, 2, timeout=20000)
+    live_card = next((card for card in cards if "compat-live-archived" in card["body"]), None)
+    if live_card is None or live_card["open"]:
+        fail(f"archived_only live notice must render one closed report card: {cards!r}")
+    # Rendering the cards must not fetch any report/task-detail endpoint: the
+    # body comes from the event/history entry that was already in hand.
+    unexpected = [path for path in CompatHandler.paths
+                  if "/output" in path or re.search(r"/tasks/\d+", path)]
+    if unexpected:
+        fail(f"report cards requested report endpoints: {unexpected!r}")
     if errors:
         fail("browser JS errors in the compat phase: " + "; ".join(errors[:5]))
     await context.close()
@@ -764,12 +925,14 @@ def main():
         wait_until("server readiness", ready)
         session_id = create_session(base, token)
         asyncio.run(run_acceptance(browser_path, base, token, html, session_id, compat_base))
-        print("PASS: task durable at the tool-continuation safe point; chat stayed clean")
+        print("PASS: task durable at the tool-continuation safe point; chat gained only "
+              "closed report cards")
         print("PASS: task panel showed real finished rows while Main was active")
         print("PASS: streamed reply stayed one unbroken bubble across the completions")
         print("PASS: idle delivery arrived as exactly one ordinary persisted Notice")
-        print("PASS: reload skipped archived entries, kept the summary, reports retrievable")
-        print("PASS: archived_only missing/false still renders (old records, live legacy)")
+        print("PASS: model requests carried the bounded summary only, never the report body")
+        print("PASS: reload rendered the same closed cards; one click shows the whole report")
+        print("PASS: archived_only missing/false still renders the old notice path")
         ok = True
         return 0
     finally:
