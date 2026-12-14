@@ -1165,11 +1165,18 @@ must be re-derived from the current request, not reused across turns. Each
 A reference is resolved only from that request's own slice: the tool reads the
 already-validated 64-character lowercase hex hash from the global image cache
 and refuses anything else — an arbitrary hash, a bare file name, a path
-traversal, a hash that is not in the cache, or an index from another request is
-an error, never a fallback. The cached bytes must still hash to that name and
-fit the 10 MiB cap, so a truncated or tampered cache entry fails the call.
-Without `crop`/`max_width` a reference is re-attached as-is (same hash, no
-decode, no cache write); with them it is decoded and re-encoded like a path.
+traversal, or a hash that is not in the cache is an error, never a fallback.
+Index numbering is not durable: the next request is numbered afresh, so the
+same N can point at a different image (or be out of range), and only an index
+outside THIS request's slice is rejected. Only images actually sent with the
+request are counted; an image whose cached bytes are missing is replaced by a
+text placeholder on the wire and that placeholder does not occupy an index. The
+cached bytes must still hash to that name and fit the 10 MiB cap, so a
+truncated or tampered cache entry fails the call. `read_image` with a path
+stores the file's bytes in this same content-addressed cache (the only write;
+the source file is untouched), also without `crop`/`max_width`. Without
+`crop`/`max_width` a reference is re-attached as-is (same hash, no decode, no
+cache write); with them it is decoded and re-encoded like a path.
 The images are only the ones ALREADY in this turn's request copy: they are not
 forwarded to an independent subagent automatically — a child session sees only
 the images of its own request, so the parent's attachments must be re-attached

@@ -389,8 +389,8 @@ pub fn strip_images(messages: &mut [Message]) {
 /// Ordered image references of one provider REQUEST copy, in message order:
 /// user attachments and image-bearing tool results only. `ImagePart` carries
 /// just a hash + MIME, so the snapshot never copies image bytes, message
-/// content, or history. Used by [`Agent`] to hand tools the fixed image set
-/// of the request that produced their call (see `complete_round_omitting`).
+/// content, or history. This is the DEFAULT for [`Model::wire_request_images`]
+/// (scripted/test models); real wires record what they actually encoded.
 fn ordered_request_images(messages: &[Message]) -> Vec<ImagePart> {
     let mut images = Vec::new();
     for message in messages {
@@ -1303,6 +1303,18 @@ pub trait Model: Send {
     fn supports_vision(&self) -> bool {
         false
     }
+
+    /// Ordered image references the provider wire ACTUALLY carried for the
+    /// last successful [`Self::complete`] made with `messages`: only images
+    /// whose store file loaded and were encoded as image parts, in wire
+    /// order. A missing file degrades to a text placeholder on the wire and
+    /// is not listed. The agent hands this list to tools as the request's
+    /// fixed image numbering. Default: the ordered request copy, correct for
+    /// scripted/test models that do not assemble a wire; real wires override
+    /// it with the list recorded during assembly.
+    fn wire_request_images(&self, messages: &[Message]) -> Vec<ImagePart> {
+        ordered_request_images(messages)
+    }
 }
 
 #[async_trait]
@@ -1495,11 +1507,12 @@ pub struct Agent {
     /// ([`Self::set_model`]).
     omitted_images: HashSet<String>,
     /// Ordered image references of the request that produced the current
-    /// tool-call batch (see [`ordered_request_images`]). A fixed snapshot for
-    /// the whole sibling batch: refreshed only after a successful model
-    /// response carrying tool calls, from the already-stripped/omitted
-    /// request copy — never from history and never grown by this batch's own
-    /// tool results. Transient request-layer state, never persisted.
+    /// tool-call batch: the images [`Model::wire_request_images`] reports the
+    /// provider wire actually carried, or the ordered request copy for
+    /// scripted/test models. A fixed snapshot for the whole sibling batch:
+    /// refreshed only after a successful model response carrying tool calls —
+    /// never from history and never grown by this batch's own tool results.
+    /// Transient request-layer state, never persisted.
     request_images: Vec<ImagePart>,
     /// Main-session deferred background delivery: an ordinary completion is
     /// persisted and shown immediately (task panel / transcript / archive)
@@ -2923,13 +2936,15 @@ impl Agent {
             model.complete(&context, specs, Some(&mut on_delta)).await?
         };
         // Tools called by this round see the images of the request that
-        // produced their calls: refresh the snapshot only now, from the
-        // already-stripped/omitted request copy, and only when this
-        // successful response actually starts a tool batch. The slice stays
-        // fixed for the whole sibling batch — images produced by those tool
-        // results are in the NEXT request, never added to this one.
+        // produced their calls: refresh the snapshot only now, and only when
+        // this successful response actually starts a tool batch. Real wires
+        // report the images they actually encoded (missing store files are
+        // text placeholders and were never sent); scripted/test models fall
+        // back to the ordered request copy. The slice stays fixed for the
+        // whole sibling batch — images produced by those tool results are in
+        // the NEXT request, never added to this one.
         if !assistant.tool_calls.is_empty() {
-            self.request_images = ordered_request_images(&context);
+            self.request_images = self.model.wire_request_images(&context);
         }
         Ok(RoundOutput {
             assistant,

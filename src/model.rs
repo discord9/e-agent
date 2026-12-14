@@ -91,6 +91,14 @@ impl Model for ConfiguredModel {
             ConfiguredModelKind::Codex(model) => model.supports_vision(),
         }
     }
+
+    fn wire_request_images(&self, messages: &[Message]) -> Vec<ImagePart> {
+        match &self.kind {
+            ConfiguredModelKind::Chat(model) => model.wire_request_images(messages),
+            ConfiguredModelKind::Codex(model) => model.wire_request_images(messages),
+        }
+    }
+
     async fn complete(
         &mut self,
         messages: &[Message],
@@ -231,6 +239,11 @@ pub struct OpenAiModel {
     /// placeholders on the wire.
     image_store: Option<PathBuf>,
     request_session_id: String,
+    /// Images actually encoded as `image_url` parts on the last successful
+    /// request (wire order, missing store files excluded). Recorded during
+    /// request assembly and exposed to the agent through
+    /// [`Model::wire_request_images`]; never reconstructed from the store.
+    last_request_images: Vec<ImagePart>,
 }
 
 impl OpenAiModel {
@@ -323,6 +336,7 @@ impl OpenAiModel {
             vision,
             image_store: crate::agent::image_store_dir(),
             request_session_id: crate::session::new_id_prefixed("e-agent-"),
+            last_request_images: Vec::new(),
         })
     }
 
@@ -344,6 +358,10 @@ impl Model for OpenAiModel {
 
     fn supports_vision(&self) -> bool {
         self.vision
+    }
+
+    fn wire_request_images(&self, _messages: &[Message]) -> Vec<ImagePart> {
+        self.last_request_images.clone()
     }
 
     async fn complete(
@@ -420,7 +438,10 @@ impl Model for OpenAiModel {
                 );
             }
             match consume_stream(response, &mut on_delta).await {
-                Ok(result) => return Ok(result),
+                Ok(result) => {
+                    self.last_request_images = request.encoded_images.clone();
+                    return Ok(result);
+                }
                 Err(error) if attempt < HTTP_RETRY_ATTEMPTS && is_stream_decode_error(&error) => {
                     tokio::time::sleep(Duration::from_millis(retry_backoff_ms(
                         HTTP_RETRY_BASE_BACKOFF_MS,
@@ -628,6 +649,12 @@ struct ChatRequest<'a> {
     messages: Vec<WireMessage>,
     tools: Vec<WireTool<'a>>,
     stream: bool,
+    /// Images actually encoded as `image_url` parts while building
+    /// `messages`, in wire order. A missing store file becomes a text
+    /// placeholder and is not listed. `#[serde(skip)]`: internal bookkeeping
+    /// for [`Model::wire_request_images`], never wire data.
+    #[serde(skip)]
+    encoded_images: Vec<ImagePart>,
 }
 
 /// The OpenAI-compatible thinking switch payload.
@@ -662,13 +689,15 @@ impl<'a> ChatRequest<'a> {
         tools: &'a [ToolSpec],
         image_store: Option<&Path>,
     ) -> Self {
+        let (messages, encoded_images) =
+            Self::wire_messages(messages, image_store, deepseek_compat, thinking);
         Self {
             model: model.into(),
             reasoning_effort: reasoning_effort.map(str::to_owned),
             // The profile flag controls thinking independently of whether
             // an effort value is present (e.g. an explicit effort omission).
             thinking: thinking.then_some(Thinking { r#type: "enabled" }),
-            messages: Self::wire_messages(messages, image_store, deepseek_compat, thinking),
+            messages,
             tools: tools
                 .iter()
                 .map(|tool| WireTool {
@@ -681,6 +710,7 @@ impl<'a> ChatRequest<'a> {
                 })
                 .collect(),
             stream: true,
+            encoded_images,
         }
     }
 }
@@ -699,8 +729,9 @@ impl<'a> ChatRequest<'a> {
         image_store: Option<&Path>,
         deepseek_compat: bool,
         thinking: bool,
-    ) -> Vec<WireMessage> {
+    ) -> (Vec<WireMessage>, Vec<ImagePart>) {
         let mut wire = Vec::new();
+        let mut encoded_images = Vec::new();
         let mut index = 0;
         while index < messages.len() {
             if matches!(&messages[index], Message::Tool { .. }) {
@@ -710,9 +741,12 @@ impl<'a> ChatRequest<'a> {
                 }
                 let run = &messages[run_start..index];
                 // All valid role:tool text messages first.
-                wire.extend(run.iter().map(|message| {
-                    WireMessage::from_internal(message, image_store, deepseek_compat, thinking)
-                }));
+                for message in run {
+                    let (wire_message, images) =
+                        WireMessage::from_internal(message, image_store, deepseek_compat, thinking);
+                    wire.push(wire_message);
+                    encoded_images.extend(images);
+                }
                 // At most one aggregated temporary user image wire message
                 // per batch.
                 let images: Vec<ImagePart> = run
@@ -724,13 +758,15 @@ impl<'a> ChatRequest<'a> {
                     .flatten()
                     .collect();
                 if !images.is_empty() {
+                    let (content, images) = WireContent::from_user(
+                        &format!("[image attached: {} image(s)]", images.len()),
+                        &images,
+                        image_store,
+                    );
+                    encoded_images.extend(images);
                     wire.push(WireMessage {
                         role: "user",
-                        content: Some(WireContent::from_user(
-                            &format!("[image attached: {} image(s)]", images.len()),
-                            &images,
-                            image_store,
-                        )),
+                        content: Some(content),
                         tool_calls: None,
                         tool_call_id: None,
                         reasoning_content: None,
@@ -740,16 +776,14 @@ impl<'a> ChatRequest<'a> {
                 let message = &messages[index];
                 index += 1;
                 if !is_poisoned_assistant(message) {
-                    wire.push(WireMessage::from_internal(
-                        message,
-                        image_store,
-                        deepseek_compat,
-                        thinking,
-                    ));
+                    let (wire_message, images) =
+                        WireMessage::from_internal(message, image_store, deepseek_compat, thinking);
+                    wire.push(wire_message);
+                    encoded_images.extend(images);
                 }
             }
         }
-        wire
+        (wire, encoded_images)
     }
 }
 
@@ -789,22 +823,31 @@ impl WireMessage {
         image_store: Option<&Path>,
         deepseek_compat: bool,
         thinking: bool,
-    ) -> Self {
+    ) -> (Self, Vec<ImagePart>) {
         match message {
-            Message::System { content } => Self {
-                role: "system",
-                content: Some(WireContent::Text(content.clone())),
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-            },
-            Message::User { content, images } => Self {
-                role: "user",
-                content: Some(WireContent::from_user(content, images, image_store)),
-                tool_calls: None,
-                tool_call_id: None,
-                reasoning_content: None,
-            },
+            Message::System { content } => (
+                Self {
+                    role: "system",
+                    content: Some(WireContent::Text(content.clone())),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                },
+                Vec::new(),
+            ),
+            Message::User { content, images } => {
+                let (content, images) = WireContent::from_user(content, images, image_store);
+                (
+                    Self {
+                        role: "user",
+                        content: Some(content),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        reasoning_content: None,
+                    },
+                    images,
+                )
+            }
             Message::Assistant(message) => {
                 let mut content = message.content.clone().map(WireContent::Text);
                 let mut reasoning_content = None;
@@ -832,36 +875,42 @@ impl WireMessage {
                         reasoning_content = Some(message.reasoning.clone().unwrap_or_default());
                     }
                 }
-                Self {
-                    role: "assistant",
-                    content,
-                    tool_calls: (!message.tool_calls.is_empty()).then(|| {
-                        message
-                            .tool_calls
-                            .iter()
-                            .map(WireToolCall::from_internal)
-                            .collect()
-                    }),
-                    tool_call_id: None,
-                    reasoning_content,
-                }
+                (
+                    Self {
+                        role: "assistant",
+                        content,
+                        tool_calls: (!message.tool_calls.is_empty()).then(|| {
+                            message
+                                .tool_calls
+                                .iter()
+                                .map(WireToolCall::from_internal)
+                                .collect()
+                        }),
+                        tool_call_id: None,
+                        reasoning_content,
+                    },
+                    Vec::new(),
+                )
             }
             Message::Tool {
                 call_id,
                 content,
                 is_error,
                 ..
-            } => Self {
-                role: "tool",
-                content: Some(WireContent::Text(if *is_error {
-                    format!("ERROR: {content}")
-                } else {
-                    content.clone()
-                })),
-                tool_calls: None,
-                tool_call_id: Some(call_id.clone()),
-                reasoning_content: None,
-            },
+            } => (
+                Self {
+                    role: "tool",
+                    content: Some(WireContent::Text(if *is_error {
+                        format!("ERROR: {content}")
+                    } else {
+                        content.clone()
+                    })),
+                    tool_calls: None,
+                    tool_call_id: Some(call_id.clone()),
+                    reasoning_content: None,
+                },
+                Vec::new(),
+            ),
         }
     }
 }
@@ -870,31 +919,40 @@ impl WireContent {
     /// User content: plain text when no images are attached; otherwise an
     /// array of `text` + `image_url` parts. Image files are re-read from the
     /// global store and base64-encoded at send time; a missing file degrades
-    /// to a `[image missing: <hash>]` text part instead of failing.
-    fn from_user(content: &str, images: &[ImagePart], image_store: Option<&Path>) -> Self {
+    /// to a `[image missing: <hash>]` text part instead of failing. Returns
+    /// the images actually encoded as parts, in order.
+    fn from_user(
+        content: &str,
+        images: &[ImagePart],
+        image_store: Option<&Path>,
+    ) -> (Self, Vec<ImagePart>) {
         if images.is_empty() {
-            return Self::Text(content.to_owned());
+            return (Self::Text(content.to_owned()), Vec::new());
         }
         let mut parts = vec![json!({"type": "text", "text": content})];
+        let mut encoded = Vec::new();
         for image in images {
             match crate::agent::load_image_bytes(image_store, &image.hash) {
-                Some(bytes) => parts.push(json!({
-                    "type": "image_url",
-                    "image_url": {
-                        "url": format!(
-                            "data:{};base64,{}",
-                            image.mime,
-                            base64::engine::general_purpose::STANDARD.encode(bytes)
-                        )
-                    }
-                })),
+                Some(bytes) => {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": {
+                            "url": format!(
+                                "data:{};base64,{}",
+                                image.mime,
+                                base64::engine::general_purpose::STANDARD.encode(bytes)
+                            )
+                        }
+                    }));
+                    encoded.push(image.clone());
+                }
                 None => parts.push(json!({
                     "type": "text",
                     "text": format!("[image missing: {}]", image.hash)
                 })),
             }
         }
-        Self::Parts(parts)
+        (Self::Parts(parts), encoded)
     }
 }
 

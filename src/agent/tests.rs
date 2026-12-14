@@ -4621,6 +4621,34 @@ impl Model for VisionScriptedModel {
     }
 }
 
+/// Vision-capable scripted model that reports the ordered images the wire
+/// actually encoded (as the real Chat/Responses adapters record them). Tests
+/// use it to prove the Agent ignores request-copy images the wire skipped.
+struct WireImageScriptedModel {
+    inner: ScriptedModel,
+    wire_images: Vec<ImagePart>,
+}
+
+#[async_trait]
+impl Model for WireImageScriptedModel {
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        self.inner.complete(messages, tools, on_delta).await
+    }
+
+    fn supports_vision(&self) -> bool {
+        true
+    }
+
+    fn wire_request_images(&self, _: &[Message]) -> Vec<ImagePart> {
+        self.wire_images.clone()
+    }
+}
+
 /// Records the ordered image slice of every invocation and returns one image
 /// on the FIRST invocation (like `read_image`), so tests can prove the slice
 /// is fixed for a whole sibling batch and refreshes only on the next round.
@@ -4849,6 +4877,79 @@ async fn image_snapshot_excludes_rejected_images() {
     // The snapshot is taken after `omit_rejected_images`: the live-rejected
     // hash never reaches a tool, while the other attachment stays.
     assert_eq!(seen.lock().unwrap().as_slice(), [vec![keep]]);
+}
+
+#[tokio::test]
+async fn image_snapshot_uses_wire_encoded_images_not_request_copy() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let a = ImagePart {
+        hash: "aaaa".into(),
+        mime: "image/png".into(),
+    };
+    let b = ImagePart {
+        hash: "bbbb".into(),
+        mime: "image/png".into(),
+    };
+    let c = ImagePart {
+        hash: "cccc".into(),
+        mime: "image/png".into(),
+    };
+    let mut agent = Agent::new(
+        Box::new(WireImageScriptedModel {
+            inner: ScriptedModel {
+                replies: vec![
+                    AssistantMessage {
+                        content: None,
+                        tool_calls: vec![call("c1", "snap", "{}"), call("c2", "snap", "{}")],
+                        reasoning: None,
+                    },
+                    AssistantMessage {
+                        content: Some("done".into()),
+                        tool_calls: vec![],
+                        reasoning: None,
+                    },
+                ],
+                requests: Arc::new(Mutex::new(Vec::new())),
+                delays: Default::default(),
+            },
+            // The request copy still holds A B C; the real wire skipped B
+            // (missing store file) and encoded only A C.
+            wire_images: vec![a.clone(), c.clone()],
+        }),
+        vec![Box::new(ImageSliceTool {
+            seen: seen.clone(),
+            produced: ImagePart {
+                hash: "dddd".into(),
+                mime: "image/png".into(),
+            },
+        })],
+    );
+    agent.restore_history(vec![
+        Message::User {
+            content: "look".into(),
+            images: vec![a.clone(), b.clone(), c.clone()],
+        }
+        .into(),
+    ]);
+    let answer = agent.run("go".into()).await.unwrap();
+    assert_eq!(answer, "done");
+    let seen = seen.lock().unwrap();
+    // Both siblings of the batch see exactly the wire-encoded list; the
+    // image produced by the first call is not added mid-batch.
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], vec![a.clone(), c.clone()]);
+    assert_eq!(seen[1], vec![a.clone(), c.clone()]);
+    // 1 is the LAST wire image, so 2 is A — never the skipped middle B.
+    assert_eq!(seen[0][seen[0].len() - 2], a);
+    drop(seen);
+    // The canonical history is untouched: B is still there for a later
+    // request (where a restored store file may legitimately encode it).
+    assert!(agent.history().iter().any(|entry| matches!(
+        entry,
+        SessionEntry::Message {
+            message: Message::User { images, .. }
+        } if images.as_slice() == [a.clone(), b.clone(), c.clone()]
+    )));
 }
 
 /// Scripted model that simulates the wire vision gate: when `vision` is
