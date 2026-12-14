@@ -925,17 +925,17 @@ watcher until `X-RateLimit-Reset`.
 Five minutes is the default cadence, not a rule: a frontend "check now" (`👁`)
 waking the session — one `POST /api/sessions/{id}/refs/watch` — makes the SAME
 loop run its ordinary tick immediately (same staging, baselines, notice rules
-and cursors; only the unresolved-comment reminder's own thirty-minute period is
-skipped, because the human asked), through the session's existing command
-channel. It is never a way around a rate limit: while a `403`/`429` window is in
+and cursors; only the unresolved count's own wait for a value no notice has
+stated yet is skipped, because the human asked), through the session's existing
+command channel. It is never a way around a rate limit: while a `403`/`429` window is in
 force the wake issues no request and reports the reset instead.
 
 Only transitions become a turn: checks going from all-passing (or pending) to
 failing, a review decision becoming changes-requested or approved, a merge, a
-close, and new comments/reviews. An unchanged state produces nothing — the
-unresolved-count reminder below is the one deliberate exception, and even that
-never states the same display value twice in a row: it repeats on its period,
-not on every read. Several changes found in one poll coalesce into one message. Merged and closed links are dropped and never polled again.
+close, and new comments/reviews. An unchanged state produces nothing, the
+unresolved-count value below included: it is stated once per display value this
+link has not announced, and never repeated. Several changes found in one poll
+coalesce into one message. Merged and closed links are dropped and never polled again.
 The first observation of a link (including every restart) is a silent
 baseline: the watcher records current state and the comment watermark, so it
 never reports the past. Adding a link while the session is live uses the same
@@ -943,11 +943,13 @@ add-time status observation as that baseline: the immediate add fetch is
 silent, the add itself never produces a turn, and the first transition after
 the add does.
 
-The unresolved review-thread count is the ONE thing that is also repeated,
-because it is a number that can sit still for days: a change — `0 → N`, `N → M`,
-`N → 0` — is one notice, and while the count stays above zero the link states it
-again every thirty minutes, each link on its own clock, so the human is not
-their own reminder. Three shapes say it:
+The unresolved review-thread count is the one notice that states a VALUE rather
+than an event, because it is a number that can sit still for days. It is
+announced when it changes — `0 → N`, `N → M`, `N → 0`, and `3` → `3+` → `3` — and
+a value this link has already announced is never restated, neither by the timer
+nor by a `👁` press: there is no periodic re-announcement, so a count that does
+not move is quiet for as long as it holds, and an unreadable read in between
+cannot make an already stated value look new. Three shapes say it:
 
 ```text
 PR owner/repo#27 有 3 条未解决评论
@@ -960,15 +962,17 @@ positive number before; an unknown count that reads zero is the neutral first
 count instead. A count that ran past the first page of `reviewThreads` is a
 floor and prints `3+` (the threads are read once per poll, never paged: the
 notice does not cost a second request), and `3+` and `3` are two different
-display values, so each is stated once. A count that could not be read is never
-stated at all — "not read" is not `0`, so a failing read cannot report a pull
-request as clean. The add-time baseline of a link is that same FIRST page, never
-the chip's total across pages: the two answer different questions and comparing
-them would invent a change. `👁` answers with a value that differs from the last
-value this link announced — `当前无未解决评论` included — instead of waiting
-out that half hour, and never restates that last announced value, not even
-after the period has run out: a press answers, it does not repeat, so an
-unreadable read in between cannot make an already stated count look new.
+display values, so each is stated once. A value no notice has stated yet is not
+lost: a link whose baseline already had open threads states them ONCE, one
+thirty-minute period after that baseline — the threads were there before the
+link, so they are not a change, but they are not dropped either — and then stays
+quiet. A count that could not be read is never stated at all — "not read" is not
+`0`, so a failing read cannot report a pull request as clean. The add-time
+baseline of a link is that same FIRST page, never the chip's total across pages:
+the two answer different questions and comparing them would invent a change.
+`👁` answers a value that differs from the last one this link announced —
+`当前无未解决评论` included — without waiting out that period, and never
+restates that last announced value: a press answers, it does not repeat.
 
 The message is delivered through the existing durable `Notice` projection, so
 the transcript renders a dim notice rather than a user bubble, while the model
@@ -1180,7 +1184,11 @@ starts.
   background registry, polls only open PR/issue links every five minutes with
   ETag/rate-limit handling, and drops merged/closed links. A chip's state stays
   a 60-second in-memory `gh` read (`unknown` whenever that read fails), with no
-  status for plain links.
+  status for plain links. An unresolved count has no reminder loop either: no
+  periodic re-announcement of an unchanged value, no snooze/mute/repeat knob, no
+  per-link reminder schedule and no persisted count history — a value is stated
+  once per distinct displayed `(count, floor)` this link has not announced, and
+  that is the whole rule.
 - No stack watcher, no GraphQL `stack`/`stackEntry`, no per-layer read to
   DESCRIBE a stack, no sidebar expansion of layers: a stack's one observation
   is one REST read taken on demand by the chip. `refs[]` (the sidebar's list)

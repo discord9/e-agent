@@ -38,14 +38,17 @@
 //!   review after the baseline. Nothing re-announces a state that was already
 //!   true when the baseline was taken. Comments are matched by ID against a
 //!   whole-second boundary (GitHub stamps seconds, the local clock does not).
-//! - The ONE exception is the unresolved review-thread count, because it is a
-//!   number that can sit still for days: it is announced when it changes (in
-//!   either direction, including to zero) and, while it stays above zero,
-//!   repeated once every thirty minutes so the human is not their own
-//!   reminder. Each link keeps its own clock, and a wake (`👁`) answers with
-//!   the current count instead of waiting for it — but the same count is never
-//!   stated twice in a row, so pressing the button cannot repeat itself.
-//!   A count that cannot be read is `None`, never zero.
+//! - The unresolved review-thread count is the one notice that states a VALUE,
+//!   because it is a number that can sit still for days: it is announced when
+//!   the value read differs from the one this link last announced (either
+//!   direction, including to zero, and `3+` and `3` counting as two values).
+//!   A value already announced is never repeated — not on the poll cadence, not
+//!   on a period, not by a press — so a count that does not move is quiet for
+//!   as long as it holds. What a period can delay is a value nobody has been
+//!   told about and that never moves (a link added with threads already open):
+//!   it is stated once, one delay after the baseline, and then it is on the
+//!   record. A wake (`👁`) states an unannounced value immediately instead of
+//!   waiting. A count that cannot be read is `None`, never zero.
 //! - One stored URL is one watch. The store keeps a GitHub link as the OBJECT
 //!   it denotes, so one pull request is one row, one watch, one line.
 //! - A link is dropped as soon as it is MERGED or CLOSED, and a terminal link
@@ -108,12 +111,15 @@ const DEFAULT_BACKOFF: Duration = Duration::from_secs(60);
 const MAX_PAGES: usize = 50;
 const MAX_ITEMS: usize = 5000;
 
-/// How long an UNCHANGED unresolved-comment count stays quiet before the link
-/// says it again. The number is the point: a change is news once, but three
-/// open comments that nobody resolves are still three open comments half an
-/// hour later, and the human should not have to press "check now" to be told.
-/// Each link keeps its own clock, so two pull requests never share a period.
-const UNRESOLVED_REMINDER: Duration = Duration::from_secs(30 * 60);
+/// How long a count this link has never STATED waits before the timer says it.
+///
+/// This is not a repeat period: a value already announced is never said again.
+/// It exists for the one count that can be true, and unstated, for a whole
+/// watch — the threads that were already open when the link's baseline was
+/// taken. After one period that number is stated once (so it is not silently
+/// dropped), and it is not news the moment the add happens either. Each link
+/// keeps its own clock, so two pull requests never share a delay.
+const UNRESOLVED_BASELINE_DELAY: Duration = Duration::from_secs(30 * 60);
 
 /// How many CONSECUTIVE reads that can never be whole a watch tolerates before
 /// it stops polling the link.
@@ -668,15 +674,15 @@ struct LinkWatch {
     /// answer that is still incomplete re-stops the watch without a second
     /// notice and with the count back at one.
     resumed: bool,
-    /// When this link last said something about unresolved review comments —
-    /// or, if it never has, when it first read the count. The 30-minute
-    /// reminder runs from here, so a link added with threads already open
-    /// waits one whole period before mentioning them.
+    /// When this link last stated a count — or, if it never has, when it first
+    /// read one. The `UNRESOLVED_BASELINE_DELAY` before an unstated value may be
+    /// told runs from here, so a link added with threads already open waits one
+    /// whole delay before mentioning them, and mentions them once.
     last_unresolved_notice_at: Option<Instant>,
-    /// The count the last notice NAMED. A "check now" answers a count this
-    /// link has not stated yet (an add whose threads were already open) even
-    /// inside the reminder period, and never states one it has stated: two
-    /// presses on one count cannot repeat themselves.
+    /// The value the last line NAMED, as the displayed pair `(count, floor)`.
+    /// This is what both paths compare against: a value equal to it is never
+    /// stated again — not by a "check now", which answers a value no notice has
+    /// stated yet and never one it has — and not by the timer either.
     announced_unresolved: Option<(u32, bool)>,
 }
 
@@ -931,15 +937,15 @@ impl LinkWatch {
         comments.extend(reviewed);
         // The transitions are computed HERE, after the last read that can
         // still fail: a poll that returns early above emits nothing, so it must
-        // also consume nothing — a reminder whose clock was spent by a read the
-        // human never saw would be silently lost.
+        // also consume nothing — a count line whose value was spent by a read
+        // the human never saw would be silently lost.
         let previous = self.prev.clone().unwrap_or_default();
-        let mut reminder = Reminder {
+        let mut notice = CountNotice {
             tick,
             last: &mut self.last_unresolved_notice_at,
             announced: &mut self.announced_unresolved,
         };
-        let mut lines = transitions(&self.link, &previous, &observed, &mut reminder);
+        let mut lines = transitions(&self.link, &previous, &observed, &mut notice);
         if lines.is_empty() && !comments.is_empty() {
             lines.push(format!("{} 收到新评论", label(&self.link)));
         }
@@ -965,11 +971,11 @@ impl LinkWatch {
         at: Instant,
     ) {
         self.resources = fresh;
-        // The unresolved count's clock starts when the count was ESTABLISHED,
-        // so a number this link has never announced still comes back after one
-        // whole period. A notice this poll already emitted stamped itself with
-        // its own instant, and keeps it. An unreadable count (`None`, or a
-        // floor of zero) establishes nothing.
+        // The unstated count's clock starts when the count was ESTABLISHED, so a
+        // value this link has never announced is stated once a whole delay
+        // later instead of vanishing. A line this poll already emitted stamped
+        // itself with its own instant, and keeps it. An unreadable count
+        // (`None`, or a floor of zero) establishes nothing.
         if unresolved_value(&observed).is_some() {
             self.last_unresolved_notice_at.get_or_insert(at);
         }
@@ -1138,10 +1144,10 @@ impl Watcher {
     }
 
     /// The same tick, run because a human pressed `👁`. Identical in every
-    /// respect except the unresolved-comment reminder, whose own 30-minute
-    /// period it skips: an explicit ask must answer with the current count
-    /// instead of being told to wait — though only for a count this link has
-    /// not stated yet, so pressing it twice cannot repeat itself.
+    /// respect except the unresolved count, whose `UNRESOLVED_BASELINE_DELAY`
+    /// it skips: an explicit ask must answer with the value this link has not
+    /// stated instead of being told to wait — and only with that value, so
+    /// pressing it twice cannot repeat itself.
     pub(crate) async fn poll_woken(
         &mut self,
         links: &[Target],
@@ -1431,8 +1437,8 @@ where
             }
         };
         // A wake runs the same tick, with the one exception the human asked
-        // for: the unresolved-comment reminder answers NOW instead of waiting
-        // out its own period.
+        // for: an unresolved value no notice has stated yet is answered NOW
+        // instead of waiting out its own delay.
         let woken = manual.is_some();
         if let Some(reply) = manual.take() {
             let _ = reply.send(Some(match blocked {
@@ -1606,10 +1612,10 @@ struct Tick {
     woken: bool,
 }
 
-/// The unresolved-comment reminder's own memory, handed to [`transitions`] so
-/// the two facts it needs stay one thing: when this link last said something
-/// (or first knew the count) and which count it named.
-struct Reminder<'a> {
+/// The unresolved count's own memory, handed to [`transitions`] so the three
+/// facts it needs stay one thing: this tick's clock and who asked, when this
+/// link last stated a count (or first knew one), and which value it named.
+struct CountNotice<'a> {
     tick: Tick,
     last: &'a mut Option<Instant>,
     announced: &'a mut Option<(u32, bool)>,
@@ -1621,7 +1627,7 @@ fn transitions(
     link: &Target,
     previous: &Observed,
     now: &Observed,
-    reminder: &mut Reminder<'_>,
+    notice: &mut CountNotice<'_>,
 ) -> Vec<String> {
     let mut lines = Vec::new();
     if now.review == Some(ReviewDecision::Changes)
@@ -1654,39 +1660,45 @@ fn transitions(
         ));
     }
     // The unresolved review-thread count is the one number that can sit still
-    // for days, so it is the one notice that REPEATS. It fires when the count
-    // CHANGES — up, down, or to zero, an unknown count becoming a known one
-    // included — and, while it stays above zero, once every
-    // `UNRESOLVED_REMINDER`. A count that could not be read is `None` and says
-    // nothing at all: never a count, never a clearing.
+    // for days, so it is stated as a VALUE and not as an event: it fires when
+    // the value read differs from the one this link last ANNOUNCED — up, down,
+    // to zero, or an unknown count becoming a known one — and never a second
+    // time for a value that is already on the record. There is no periodic
+    // repeat: an unchanged count re-stated every half hour was this watcher's
+    // one way of turning a still number into a stream of turns. A count that
+    // could not be read is `None` and says nothing at all: never a count,
+    // never a clearing.
     //
     // The value is the DISPLAYED pair `(count, floor)`, so `100+` and `100` are
     // two different values: establishing a floor and lifting one are each said
-    // once. The same value is never said twice in a row by a `👁` press, even
-    // when the period has run out — a press answers, it does not repeat.
+    // once, and `3 → 4 → 3` states three twice, because the second three is a
+    // change nobody has been told about.
     let before = unresolved_value(previous);
     let after = unresolved_value(now);
     if let Some(count) = after {
         let changed = before != after;
-        // Whether this poll says anything, which depends on WHO asked:
+        // Both paths — the timer and a `👁` press — require the same thing, and
+        // it is the whole rule: the displayed value must differ from the one
+        // this link last announced. What differs between them is only WHEN an
+        // unannounced value may be stated:
         //
-        // - A timer tick reports a change, or a value that has now been true for
-        //   a whole reminder period.
-        // - A `👁` press reports a value this link has never ANNOUNCED — not one
-        //   it merely has not just seen. An unreadable page in between sets the
-        //   last observation to `unknown` without stating anything, so the press
-        //   must not treat the count it already stated as news again; and a
-        //   value never stated is answered even though the period has not run
-        //   out. Zero is a value like any other: `当前无未解决评论` is an answer.
-        let send = if reminder.tick.woken {
-            *reminder.announced != Some(count)
-        } else {
-            changed
+        // - A timer tick states a change at once. A value that has not moved
+        //   since it was observed — a baseline whose threads were already open
+        //   when the link was added — waits one whole `UNRESOLVED_BASELINE_DELAY`
+        //   so that count is neither news at the add nor lost: it is stated
+        //   once, and that is all. Zero never gets that delay, because "no open
+        //   threads" is not worth a notice of its own.
+        // - A `👁` press states any unannounced value immediately, inside the
+        //   delay and after it alike. Zero is a value like any other here:
+        //   `当前无未解决评论` is an answer.
+        let unannounced = *notice.announced != Some(count);
+        let send = unannounced
+            && (notice.tick.woken
+                || changed
                 || (count.0 > 0
-                    && reminder.last.is_some_and(|at| {
-                        reminder.tick.now.saturating_duration_since(at) >= UNRESOLVED_REMINDER
-                    }))
-        };
+                    && notice.last.is_some_and(|at| {
+                        notice.tick.now.saturating_duration_since(at) >= UNRESOLVED_BASELINE_DELAY
+                    })));
         // The WORDING is about what was measured, never about which tick asked:
         // "已清零" needs a count that was read as a positive number before, so
         // an unknown count that reads zero is simply the first count — stated
@@ -1703,8 +1715,8 @@ fn transitions(
         });
         if let Some(line) = said {
             lines.push(line);
-            *reminder.last = Some(reminder.tick.now);
-            *reminder.announced = Some(count);
+            *notice.last = Some(notice.tick.now);
+            *notice.announced = Some(count);
         }
     }
     lines
@@ -2754,8 +2766,8 @@ mod tests {
         assert!(message.ends_with(DISCLAIMER), "{message}");
     }
 
-    /// The instant `minutes` after `start`: the reminder's clock is the
-    /// monotonic one, so the tests move it instead of sleeping.
+    /// The instant `minutes` after `start`: the count's clock is the monotonic
+    /// one, so the tests move it instead of sleeping.
     fn later(start: Instant, minutes: u64) -> Instant {
         start + Duration::from_secs(minutes * 60)
     }
@@ -2784,12 +2796,13 @@ mod tests {
     }
 
     /// Unresolved review comments are the one number that can sit still for
-    /// days, so they are the one notice that REPEATS: a change is news once,
-    /// and while the count stays above zero the link says it again every
-    /// thirty minutes. The human asked for that, because being their own
-    /// reminder is exactly what they did not want to do.
+    /// days, so they are the one notice that states a VALUE rather than an
+    /// event — and a value is stated once. Eight hours of ordinary polls on
+    /// three open threads say `有 3 条未解决评论` exactly one time: a count
+    /// that never moves is not a reminder, and the timer is not a reminder
+    /// loop.
     #[tokio::test]
-    async fn unresolved_comments_are_announced_and_then_reminded_every_half_hour() {
+    async fn unresolved_comments_are_announced_once_and_never_repeated() {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         let fetch = fake.fetch();
@@ -2839,36 +2852,23 @@ mod tests {
         assert!(message.starts_with(HEADER), "{message}");
         assert!(message.ends_with(DISCLAIMER), "{message}");
 
-        // The same count inside the reminder period is not repeated: a poll
-        // runs every five minutes, the reminder every thirty.
-        assert_eq!(
-            watcher
-                .poll(
-                    std::slice::from_ref(&link),
-                    &*fetch,
-                    later(start, 10),
-                    at(600)
-                )
-                .await,
-            None,
-            "an unchanged count inside the reminder period is silent"
-        );
-
-        // Still three, a whole reminder period after the notice: the reminder.
-        let message = watcher
-            .poll(
-                std::slice::from_ref(&link),
-                &*fetch,
-                later(start, 40),
-                at(2400),
-            )
-            .await
-            .expect("a count that never settles is reminded, not dropped");
-        assert_eq!(
-            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
-            1,
-            "{message}"
-        );
+        // The same count, polled every five minutes for eight hours, is never
+        // stated again: the value did not change, and a value on the record is
+        // not news however long ago it was stated.
+        for minute in (10..=480u64).step_by(5) {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        later(start, minute),
+                        at(minute as i64 * 60),
+                    )
+                    .await,
+                None,
+                "the same count at minute {minute} is not a second notice"
+            );
+        }
     }
 
     /// N → 0 is a change too, and it says what happened instead of going
@@ -2908,11 +2908,12 @@ mod tests {
     }
 
     /// The first observation of a link is a SILENT baseline — including the
-    /// count it already has. Three open threads that were there when the
-    /// watch started are not news, and the reminder's clock starts from this
-    /// observation instead of firing immediately.
+    /// count it already has. Three open threads that were there when the watch
+    /// started are not news, and the count nobody has been told about waits one
+    /// whole delay: it is stated ONCE, one delay after the baseline, and then
+    /// never again while it stays three.
     #[tokio::test]
-    async fn a_baseline_that_already_has_unresolved_comments_is_silent() {
+    async fn a_baseline_that_already_has_unresolved_comments_says_so_at_most_once() {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         fake.threads(None, 3, false);
@@ -2926,19 +2927,56 @@ mod tests {
                 .await,
             None
         );
-        // Even a poll inside the reminder period stays silent: the count never
-        // changed, and the period starts at the observation that saw it.
+        // Inside the delay nothing is said: the count never changed, and the
+        // delay starts at the observation that saw it.
+        for minute in [5u64, 25] {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        later(start, minute),
+                        at(minute as i64 * 60),
+                    )
+                    .await,
+                None,
+                "an unstated baseline count waits its whole delay (minute {minute})"
+            );
+        }
+
+        // One whole delay after the baseline the count is stated — once, so a
+        // number that was already open when the link was added is not lost.
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 30),
+                at(1800),
+            )
+            .await
+            .expect("the baseline count is stated one delay later");
         assert_eq!(
-            watcher
-                .poll(
-                    std::slice::from_ref(&link),
-                    &*fetch,
-                    later(start, 5),
-                    at(300)
-                )
-                .await,
-            None
+            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
+            1,
+            "{message}"
         );
+
+        // ...and at most once: the same value is on the record now, so neither
+        // the next tick nor the rest of the day repeats it.
+        for minute in (35..=480u64).step_by(5) {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        later(start, minute),
+                        at(minute as i64 * 60),
+                    )
+                    .await,
+                None,
+                "a stated value is never repeated (minute {minute})"
+            );
+        }
     }
 
     /// An add whose own status read already saw the open threads baselines
@@ -2988,12 +3026,12 @@ mod tests {
         );
     }
 
-    /// `👁` answers with the count the thirty-minute cooldown would otherwise
-    /// hold back — the human asked, so it must not be told to wait — and never
-    /// twice for the same count, so pressing it twice cannot repeat itself.
+    /// `👁` answers with a count no notice has stated yet — the human asked, so
+    /// it must not be told to wait — and never twice for the same value, so
+    /// pressing it cannot repeat itself.
     #[tokio::test]
 
-    async fn a_check_now_answers_a_count_the_cooldown_would_hold_back() {
+    async fn a_check_now_answers_a_value_no_notice_has_stated() {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         fake.threads(None, 3, false);
@@ -3009,7 +3047,7 @@ mod tests {
             None
         );
 
-        // Inside the reminder period an ordinary poll is silent; a check-now
+        // An unstated count is not repeated by an ordinary poll; a check-now
         // answers with the current count.
         let woken = watcher
             .poll_woken(
@@ -3041,7 +3079,7 @@ mod tests {
         );
 
         // The wake's "never the same display value twice" rule outranks the
-        // period: a value already stated is not stated again by a press,
+        // delay: a value already stated is not stated again by a press,
         // however long ago it was stated.
         assert_eq!(
             watcher
@@ -3053,23 +3091,23 @@ mod tests {
                 )
                 .await,
             None,
-            "a press repeats nothing, not even after the reminder period"
+            "a press repeats nothing, not even after a whole delay"
         );
 
-        // The ordinary tick at that same point in time is what repeats it.
-        let message = watcher
-            .poll(
-                std::slice::from_ref(&link),
-                &*fetch,
-                later(start, 45),
-                at(2700),
-            )
-            .await
-            .expect("an unchanged count still comes back on its own period");
+        // ...and the ordinary tick at that same point in time is not a second
+        // answer either: the count is on the record, and a delay running out is
+        // not a change of value.
         assert_eq!(
-            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
-            1,
-            "{message}"
+            watcher
+                .poll(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 45),
+                    at(2700),
+                )
+                .await,
+            None,
+            "a stated count is not repeated by the timer's delay"
         );
     }
 
@@ -3200,11 +3238,11 @@ mod tests {
         );
     }
 
-    /// A poll whose LATER read fails must not spend a reminder it never sent:
+    /// A poll whose LATER read fails must not spend a value it never stated:
     /// the count was still unannounced, so the retry has to state it exactly
-    /// once — the failed tick leaves no trace in the reminder's own memory.
+    /// once — the failed tick leaves no trace in the count's own memory.
     #[tokio::test]
-    async fn a_failed_comment_read_does_not_consume_the_reminder() {
+    async fn a_failed_comment_read_does_not_consume_the_count() {
         let fake = FakeGh::default();
         seed_green(&fake, "abc123");
         fake.threads(None, 3, false);
@@ -3376,7 +3414,7 @@ mod tests {
             "{message}"
         );
 
-        // The same value again is silent (inside the reminder period).
+        // The same value again is silent: it is the value now on the record.
         assert_eq!(
             watcher
                 .poll(
@@ -3462,6 +3500,240 @@ mod tests {
             press, None,
             "3 was already announced; an unreadable read in between does not \
              make it news again"
+        );
+    }
+
+    /// The same rule on the TIMER: a count that an unreadable page hid for one
+    /// poll and that then reads the value already on the record did not change
+    /// — nothing was measured to change — so the ordinary tick stays silent
+    /// too, and stays silent for the rest of the day. A real change after that
+    /// is still news.
+    #[tokio::test]
+    async fn an_unknown_read_does_not_make_a_stated_count_news_again() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let start = Instant::now();
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, start, at(0))
+                .await,
+            None
+        );
+        // 0 → 3, stated once.
+        fake.threads(None, 3, false);
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 5),
+                at(300),
+            )
+            .await
+            .expect("0 → 3 is one turn");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
+            1,
+            "{message}"
+        );
+
+        // An unreadable thread page says nothing at all — not a count, not a
+        // clearing — and commits "unknown".
+        fake.set(
+            "graphql",
+            "graphql-v1",
+            json!({"data": {"repository": {"pullRequest": {
+                "reviewDecision": null,
+                "reviewThreads": null,
+            }}}}),
+        );
+        assert_eq!(
+            watcher
+                .poll(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 10),
+                    at(600)
+                )
+                .await,
+            None,
+            "an unknown count is never stated"
+        );
+
+        // The three that come back are the three already on the record: an
+        // unread page made the OBSERVATION jump, not the value.
+        fake.threads(None, 3, false);
+        for minute in [15u64, 45, 480] {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        later(start, minute),
+                        at(minute as i64 * 60),
+                    )
+                    .await,
+                None,
+                "an unread page does not make a stated count news again (minute {minute})"
+            );
+        }
+        // ...and the press agrees with the timer.
+        assert_eq!(
+            watcher
+                .poll_woken(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, 485),
+                    at(485 * 60),
+                )
+                .await,
+            None,
+            "the press has nothing new to add either"
+        );
+
+        // A genuine change is still a change, unknown history or not.
+        fake.threads(None, 4, false);
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 490),
+                at(490 * 60),
+            )
+            .await
+            .expect("3 → 4 is a change after an unread page too");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 4 条未解决评论"),
+            1,
+            "{message}"
+        );
+    }
+
+    /// The rule is "not the same DISPLAYED value twice in a row", not "once per
+    /// link's life": 3 → 4 → 3 states three again, because the second three is
+    /// a change the human has not been told about. What is suppressed is a
+    /// value that never moved.
+    #[tokio::test]
+    async fn a_count_that_returns_to_a_value_it_stated_is_news_again() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let start = Instant::now();
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, start, at(0))
+                .await,
+            None
+        );
+
+        for (minute, count) in [(5u64, 3usize), (10, 4), (15, 3)] {
+            fake.threads(None, count, false);
+            let message = watcher
+                .poll(
+                    std::slice::from_ref(&link),
+                    &*fetch,
+                    later(start, minute),
+                    at(minute as i64 * 60),
+                )
+                .await
+                .unwrap_or_else(|| panic!("{count} threads at minute {minute} is a change"));
+            assert_eq!(
+                lines_equal(
+                    &message,
+                    &format!("PR acme/widget#27 有 {count} 条未解决评论")
+                ),
+                1,
+                "{message}"
+            );
+        }
+
+        // The same three right after is silent, and stays silent for the rest
+        // of the day: the value on the record is the value being read.
+        for minute in [20u64, 55, 480] {
+            assert_eq!(
+                watcher
+                    .poll(
+                        std::slice::from_ref(&link),
+                        &*fetch,
+                        later(start, minute),
+                        at(minute as i64 * 60),
+                    )
+                    .await,
+                None,
+                "a stated three is not restated (minute {minute})"
+            );
+        }
+    }
+
+    /// The count's quiet rule is the count's own. A new comment is new activity
+    /// in its own right: it is reported while the unresolved count sits on the
+    /// value it already stated, and it drags no repeated count line with it.
+    #[tokio::test]
+    async fn a_new_comment_is_reported_while_the_count_is_unchanged() {
+        let fake = FakeGh::default();
+        seed_green(&fake, "abc123");
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::default();
+        let link = link(true, 27);
+        let start = Instant::now();
+        assert_eq!(
+            watcher
+                .poll(std::slice::from_ref(&link), &*fetch, start, at(0))
+                .await,
+            None
+        );
+        fake.threads(None, 3, false);
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 5),
+                at(300),
+            )
+            .await
+            .expect("0 → 3 is one turn");
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
+            1,
+            "{message}"
+        );
+
+        // A comment arrives; the thread count does not move.
+        fake.set(
+            "repos/acme/widget/issues/27/comments",
+            "comments-v2",
+            comments(&[(
+                1,
+                "alice",
+                "2023-11-14T22:23:21Z",
+                "计数没变，但这里有一条新评论",
+            )]),
+        );
+        let message = watcher
+            .poll(
+                std::slice::from_ref(&link),
+                &*fetch,
+                later(start, 10),
+                at(600),
+            )
+            .await
+            .expect("a comment is news even when the count sits still");
+        assert!(
+            message.contains("PR acme/widget#27 收到新评论"),
+            "{message}"
+        );
+        assert!(
+            message.contains("alice · \"计数没变，但这里有一条新评论\""),
+            "{message}"
+        );
+        assert_eq!(
+            lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
+            0,
+            "the count was not restated: {message}"
         );
     }
 
