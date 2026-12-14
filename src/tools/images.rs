@@ -22,7 +22,7 @@
 
 use super::*;
 
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -305,12 +305,20 @@ fn read_reference(store: Option<&Path>, part: &crate::agent::ImagePart) -> Resul
         ));
     }
     let store = store.ok_or("no image store: XDG_STATE_HOME or HOME is not set")?;
-    let bytes = std::fs::read(store.join(hash))
+    let path = store.join(hash);
+    let file = std::fs::File::open(&path)
         .map_err(|error| format!("image {hash} is missing from the image cache: {error}"))?;
+    // Read at most one byte past the cap: enough to reject an oversized entry
+    // without loading it whole, and the truncated count is never reported as
+    // the file's size. A regular file at or below the cap is read completely,
+    // so the hash below still covers every cached byte.
+    let mut bytes = Vec::new();
+    file.take(crate::agent::IMAGE_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read image {hash} from the image cache: {error}"))?;
     if bytes.len() > crate::agent::IMAGE_MAX_BYTES {
         return Err(format!(
-            "image {hash} is {} bytes, exceeding the {} MiB limit",
-            bytes.len(),
+            "image {hash} exceeds the {} MiB limit",
             crate::agent::IMAGE_MAX_BYTES / (1024 * 1024)
         ));
     }

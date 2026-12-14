@@ -10628,6 +10628,38 @@ async fn image_reference_errors_are_explicit() {
     assert!(error.contains("carries no image references"), "{error}");
 }
 
+#[tokio::test]
+async fn image_reference_rejects_an_oversize_cache_entry_before_hashing() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    std::fs::create_dir_all(&store).unwrap();
+    // A sparse file one byte past the cap: storing the fixture costs no
+    // 10 MiB allocation, and its zero bytes cannot hash to `hash`, so any
+    // "corrupt" error here would prove the size check ran too late.
+    let hash = "b".repeat(64);
+    let file = std::fs::File::create(store.join(&hash)).unwrap();
+    file.set_len(crate::agent::IMAGE_MAX_BYTES as u64 + 1)
+        .unwrap();
+    drop(file);
+    let request = vec![crate::agent::ImagePart {
+        hash: hash.clone(),
+        mime: "image/png".into(),
+    }];
+    let read = read_image_tool(&temp, &store);
+    let error = read
+        .execute_with_images(json!({"image": 1}), &request)
+        .await
+        .unwrap_err();
+    assert!(error.contains("exceeds the 10 MiB limit"), "{error}");
+    assert!(!error.contains("is corrupt"), "{error}");
+    // The limited read must not present its truncated byte count as the
+    // file's actual size.
+    assert!(
+        !error.contains(&(crate::agent::IMAGE_MAX_BYTES + 1).to_string()),
+        "{error}"
+    );
+}
+
 #[test]
 fn image_tools_declare_flat_object_schemas() {
     let temp = tempfile::tempdir().unwrap();
