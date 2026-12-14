@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::agent::{
-    AssistantMessage, Message, Model, ModelDeltaKind, ToolCall, ToolSpec, Usage, preview,
+    AssistantMessage, ImagePart, Message, Model, ModelDeltaKind, ToolCall, ToolSpec, Usage, preview,
 };
 use crate::codex_auth::CodexAuth;
 use crate::model::ImageRejection;
@@ -134,6 +134,11 @@ pub struct CodexModel {
     vision: bool,
     /// Global content-addressed image store (see `agent::image_store_dir`).
     image_store: Option<PathBuf>,
+    /// Images actually encoded as `input_image` parts on the last successful
+    /// request (wire order, missing store files excluded). Recorded during
+    /// request assembly and exposed to the agent through
+    /// [`Model::wire_request_images`]; never reconstructed from the store.
+    last_request_images: Vec<ImagePart>,
 }
 
 impl CodexModel {
@@ -152,6 +157,7 @@ impl CodexModel {
             endpoint: RESPONSES_URL.into(),
             vision: false,
             image_store: crate::agent::image_store_dir(),
+            last_request_images: Vec::new(),
         })
     }
 
@@ -176,6 +182,7 @@ impl CodexModel {
             endpoint: format!("{}/responses", base_url.trim_end_matches('/')),
             vision: false,
             image_store: crate::agent::image_store_dir(),
+            last_request_images: Vec::new(),
         })
     }
 
@@ -194,6 +201,12 @@ impl CodexModel {
     }
 
     #[cfg(test)]
+    fn with_image_store(mut self, store: PathBuf) -> Self {
+        self.image_store = Some(store);
+        self
+    }
+
+    #[cfg(test)]
     fn with_endpoint(auth: CodexAuth, endpoint: String) -> Self {
         Self {
             client: reqwest::Client::builder()
@@ -206,6 +219,7 @@ impl CodexModel {
             endpoint,
             vision: false,
             image_store: crate::agent::image_store_dir(),
+            last_request_images: Vec::new(),
         }
     }
 
@@ -302,6 +316,10 @@ impl Model for CodexModel {
         self.vision
     }
 
+    fn wire_request_images(&self, _messages: &[Message]) -> Vec<ImagePart> {
+        self.last_request_images.clone()
+    }
+
     async fn complete(
         &mut self,
         messages: &[Message],
@@ -393,7 +411,10 @@ impl Model for CodexModel {
                 );
             }
             match consume_stream(response, &mut on_delta, wire).await {
-                Ok(result) => return Ok(result),
+                Ok(result) => {
+                    self.last_request_images = request.encoded_images.clone();
+                    return Ok(result);
+                }
                 Err(error) if attempt < HTTP_RETRY_ATTEMPTS && is_stream_decode_error(&error) => {
                     tokio::time::sleep(Duration::from_millis(retry_backoff_ms(
                         HTTP_RETRY_BASE_BACKOFF_MS,
@@ -559,6 +580,12 @@ struct ResponsesRequest<'a> {
     include: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<Value>,
+    /// Images actually encoded as `input_image` parts while building
+    /// `input`, in wire order. A missing store file becomes an input_text
+    /// placeholder and is not listed. `#[serde(skip)]`: internal bookkeeping
+    /// for [`Model::wire_request_images`], never wire data.
+    #[serde(skip)]
+    encoded_images: Vec<ImagePart>,
 }
 
 impl<'a> ResponsesRequest<'a> {
@@ -578,16 +605,21 @@ impl<'a> ResponsesRequest<'a> {
             })
             .collect::<Vec<_>>()
             .join("\n\n");
+        let mut encoded_images = Vec::new();
         let input = messages.iter().filter_map(|message| match message {
             Message::System { .. } => None,
             // A user message with attached images appends `input_image` parts
             // (image_url is a BARE STRING here, unlike the chat wire's object
-            // form). A missing store file degrades to a text placeholder part.
+            // form). A missing store file degrades to a text placeholder part
+            // and is not recorded as an encoded image.
             Message::User { content, images } => {
                 let mut parts = vec![json!({"type":"input_text","text":content})];
                 for image in images {
                     match crate::agent::load_image_bytes(image_store, &image.hash) {
-                        Some(bytes) => parts.push(json!({"type":"input_image","image_url":format!("data:{};base64,{}", image.mime, base64::engine::general_purpose::STANDARD.encode(bytes))})),
+                        Some(bytes) => {
+                            parts.push(json!({"type":"input_image","image_url":format!("data:{};base64,{}", image.mime, base64::engine::general_purpose::STANDARD.encode(bytes))}));
+                            encoded_images.push(image.clone());
+                        }
                         None => parts.push(json!({"type":"input_text","text":format!("[image missing: {}]", image.hash)})),
                     }
                 }
@@ -631,7 +663,10 @@ impl<'a> ResponsesRequest<'a> {
                     let mut parts = vec![json!({"type":"input_text","text":text})];
                     for image in images {
                         match crate::agent::load_image_bytes(image_store, &image.hash) {
-                            Some(bytes) => parts.push(json!({"type":"input_image","image_url":format!("data:{};base64,{}", image.mime, base64::engine::general_purpose::STANDARD.encode(bytes))})),
+                            Some(bytes) => {
+                                parts.push(json!({"type":"input_image","image_url":format!("data:{};base64,{}", image.mime, base64::engine::general_purpose::STANDARD.encode(bytes))}));
+                                encoded_images.push(image.clone());
+                            }
                             None => parts.push(json!({"type":"input_text","text":format!("[image missing: {}]", image.hash)})),
                         }
                     }
@@ -657,6 +692,7 @@ impl<'a> ResponsesRequest<'a> {
                 ResponsesWire::ChatGpt => json!({"effort": effort, "summary": "auto"}),
                 ResponsesWire::ApiKey => json!({"effort": effort}),
             }),
+            encoded_images,
         }
     }
 }

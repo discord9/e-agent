@@ -25,6 +25,10 @@ encoding_rs = "0.8"
 dom_smoothie = "0.20"
 eventsource-stream = "0.2.3"
 futures-util = "0.3.33"
+# Decoding/encoding for `read_image` (crop/resize) and `compare_images`.
+# Only the four formats `read_image` accepts, and NO default features (the
+# default set is rayon + every format), so this stays a small dependency.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 ratatui = "0.30.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rand = "0.9"

@@ -4621,6 +4621,337 @@ impl Model for VisionScriptedModel {
     }
 }
 
+/// Vision-capable scripted model that reports the ordered images the wire
+/// actually encoded (as the real Chat/Responses adapters record them). Tests
+/// use it to prove the Agent ignores request-copy images the wire skipped.
+struct WireImageScriptedModel {
+    inner: ScriptedModel,
+    wire_images: Vec<ImagePart>,
+}
+
+#[async_trait]
+impl Model for WireImageScriptedModel {
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        self.inner.complete(messages, tools, on_delta).await
+    }
+
+    fn supports_vision(&self) -> bool {
+        true
+    }
+
+    fn wire_request_images(&self, _: &[Message]) -> Vec<ImagePart> {
+        self.wire_images.clone()
+    }
+}
+
+/// Records the ordered image slice of every invocation and returns one image
+/// on the FIRST invocation (like `read_image`), so tests can prove the slice
+/// is fixed for a whole sibling batch and refreshes only on the next round.
+struct ImageSliceTool {
+    seen: Arc<Mutex<Vec<Vec<ImagePart>>>>,
+    produced: ImagePart,
+}
+
+#[async_trait]
+impl Tool for ImageSliceTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "snap".into(),
+            description: "records the request image slice".into(),
+            parameters: json!({"type": "object"}),
+        }
+    }
+
+    async fn execute(&self, _: Value) -> Result<ToolOutput, String> {
+        Err("snap must be executed with the request image slice".into())
+    }
+
+    async fn execute_with_images(
+        &self,
+        _: Value,
+        images: &[ImagePart],
+    ) -> Result<ToolOutput, String> {
+        let mut seen = self.seen.lock().unwrap();
+        let first = seen.is_empty();
+        seen.push(images.to_vec());
+        drop(seen);
+        Ok(ToolOutput {
+            content: "snapshot".into(),
+            images: if first {
+                vec![self.produced.clone()]
+            } else {
+                vec![]
+            },
+            background_started: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn image_snapshot_is_fixed_for_siblings_then_refreshes_next_round() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let current = ImagePart {
+        hash: "aaaa".into(),
+        mime: "image/png".into(),
+    };
+    let produced = ImagePart {
+        hash: "bbbb".into(),
+        mime: "image/png".into(),
+    };
+    let mut agent = Agent::new(
+        Box::new(VisionScriptedModel(ScriptedModel {
+            replies: vec![
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![call("c1", "snap", "{}"), call("c2", "snap", "{}")],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![call("c3", "snap", "{}")],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("done".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+            ],
+            requests: Arc::new(Mutex::new(Vec::new())),
+            delays: Default::default(),
+        })),
+        vec![Box::new(ImageSliceTool {
+            seen: seen.clone(),
+            produced: produced.clone(),
+        })],
+    );
+    agent.restore_history(vec![
+        Message::User {
+            content: "look".into(),
+            images: vec![current.clone()],
+        }
+        .into(),
+    ]);
+    let answer = agent.run("go".into()).await.unwrap();
+    assert_eq!(answer, "done");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0], vec![current.clone()]);
+    // Sibling 2 runs after sibling 1 already produced an image: the fixed
+    // request slice must not grow mid-batch.
+    assert_eq!(seen[1], vec![current.clone()]);
+    // The next round's request carries the committed Tool image, in message
+    // order (user attachment first).
+    assert_eq!(seen[2], vec![current, produced]);
+}
+
+#[tokio::test]
+async fn image_snapshot_is_empty_for_non_vision_requests() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let current = ImagePart {
+        hash: "aaaa".into(),
+        mime: "image/png".into(),
+    };
+    let produced = ImagePart {
+        hash: "bbbb".into(),
+        mime: "image/png".into(),
+    };
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::new(
+        Box::new(ScriptedModel {
+            replies: vec![
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![call("c1", "snap", "{}"), call("c2", "snap", "{}")],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![call("c3", "snap", "{}")],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("done".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+            ],
+            requests: requests.clone(),
+            delays: Default::default(),
+        }),
+        vec![Box::new(ImageSliceTool {
+            seen: seen.clone(),
+            produced: produced.clone(),
+        })],
+    );
+    agent.restore_history(vec![
+        Message::User {
+            content: "look".into(),
+            images: vec![current.clone()],
+        }
+        .into(),
+    ]);
+    let answer = agent.run("go".into()).await.unwrap();
+    assert_eq!(answer, "done");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        // Every request copy was stripped, so no tool ever receives an image
+        // reference — including the next round's already-committed Tool image.
+        assert!(seen.iter().all(Vec::is_empty), "{seen:?}");
+    }
+    let calls = requests.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls.iter().flatten().all(|message| match message {
+        Message::User { images, .. } | Message::Tool { images, .. } => images.is_empty(),
+        _ => true,
+    }));
+    // History keeps the image references: stripping is request-only.
+    assert!(agent.history().iter().any(|entry| matches!(
+        entry,
+        SessionEntry::Message {
+            message: Message::Tool { images, .. }
+        } if images.len() == 1 && images[0] == produced
+    )));
+    assert!(agent.history().iter().any(|entry| matches!(
+        entry,
+        SessionEntry::Message {
+            message: Message::User { images, .. }
+        } if images.len() == 1 && images[0] == current
+    )));
+}
+
+#[tokio::test]
+async fn image_snapshot_excludes_rejected_images() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let keep = ImagePart {
+        hash: "beef".into(),
+        mime: "image/png".into(),
+    };
+    let rejected = ImagePart {
+        hash: "cafe".into(),
+        mime: "image/webp".into(),
+    };
+    let mut agent = Agent::new(
+        Box::new(VisionScriptedModel(ScriptedModel {
+            replies: vec![AssistantMessage {
+                content: None,
+                tool_calls: vec![call("c1", "snap", "{}")],
+                reasoning: None,
+            }],
+            requests: Arc::new(Mutex::new(Vec::new())),
+            delays: Default::default(),
+        })),
+        vec![Box::new(ImageSliceTool {
+            seen: seen.clone(),
+            produced: ImagePart {
+                hash: "bbbb".into(),
+                mime: "image/png".into(),
+            },
+        })],
+    );
+    agent.restore_history(vec![
+        Message::User {
+            content: "keep this".into(),
+            images: vec![keep.clone()],
+        }
+        .into(),
+        Message::User {
+            content: "drop this".into(),
+            images: vec![rejected.clone()],
+        }
+        .into(),
+    ]);
+    let rejection = image_rejection_for("invalid image payload");
+    agent.omit_images(rejection.hashes.iter().cloned());
+    agent
+        .complete_round_omitting(&[], Some(&rejection))
+        .await
+        .unwrap();
+    agent.execute_tool(&call("c1", "snap", "{}")).await.unwrap();
+    // The snapshot is taken after `omit_rejected_images`: the live-rejected
+    // hash never reaches a tool, while the other attachment stays.
+    assert_eq!(seen.lock().unwrap().as_slice(), [vec![keep]]);
+}
+
+#[tokio::test]
+async fn image_snapshot_uses_wire_encoded_images_not_request_copy() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let a = ImagePart {
+        hash: "aaaa".into(),
+        mime: "image/png".into(),
+    };
+    let b = ImagePart {
+        hash: "bbbb".into(),
+        mime: "image/png".into(),
+    };
+    let c = ImagePart {
+        hash: "cccc".into(),
+        mime: "image/png".into(),
+    };
+    let mut agent = Agent::new(
+        Box::new(WireImageScriptedModel {
+            inner: ScriptedModel {
+                replies: vec![
+                    AssistantMessage {
+                        content: None,
+                        tool_calls: vec![call("c1", "snap", "{}"), call("c2", "snap", "{}")],
+                        reasoning: None,
+                    },
+                    AssistantMessage {
+                        content: Some("done".into()),
+                        tool_calls: vec![],
+                        reasoning: None,
+                    },
+                ],
+                requests: Arc::new(Mutex::new(Vec::new())),
+                delays: Default::default(),
+            },
+            // The request copy still holds A B C; the real wire skipped B
+            // (missing store file) and encoded only A C.
+            wire_images: vec![a.clone(), c.clone()],
+        }),
+        vec![Box::new(ImageSliceTool {
+            seen: seen.clone(),
+            produced: ImagePart {
+                hash: "dddd".into(),
+                mime: "image/png".into(),
+            },
+        })],
+    );
+    agent.restore_history(vec![
+        Message::User {
+            content: "look".into(),
+            images: vec![a.clone(), b.clone(), c.clone()],
+        }
+        .into(),
+    ]);
+    let answer = agent.run("go".into()).await.unwrap();
+    assert_eq!(answer, "done");
+    let seen = seen.lock().unwrap();
+    // Both siblings of the batch see exactly the wire-encoded list; the
+    // image produced by the first call is not added mid-batch.
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], vec![a.clone(), c.clone()]);
+    assert_eq!(seen[1], vec![a.clone(), c.clone()]);
+    // 1 is the LAST wire image, so 2 is A — never the skipped middle B.
+    assert_eq!(seen[0][seen[0].len() - 2], a);
+    drop(seen);
+    // The canonical history is untouched: B is still there for a later
+    // request (where a restored store file may legitimately encode it).
+    assert!(agent.history().iter().any(|entry| matches!(
+        entry,
+        SessionEntry::Message {
+            message: Message::User { images, .. }
+        } if images.as_slice() == [a.clone(), b.clone(), c.clone()]
+    )));
+}
+
 /// Scripted model that simulates the wire vision gate: when `vision` is
 /// false, any request carrying a `Message::User` image fails — exactly like
 /// `ensure_vision_supported`. Proves a poisoned history would surface as a

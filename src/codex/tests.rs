@@ -231,6 +231,123 @@ fn responses_wire_degrades_missing_tool_image_to_text_part() {
     assert_eq!(output[1]["text"], "[image missing: gone-hash]");
 }
 
+fn stored_test_image(store: &Path, bytes: &[u8]) -> crate::agent::ImagePart {
+    crate::agent::ImagePart {
+        hash: crate::agent::store_image_bytes(store, bytes).unwrap(),
+        mime: "image/png".into(),
+    }
+}
+
+#[test]
+fn responses_wire_image_snapshot_skips_missing_store_files_in_wire_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = stored_test_image(temp.path(), b"\x89PNG\r\n\x1a\nA");
+    let b = stored_test_image(temp.path(), b"\x89PNG\r\n\x1a\nB");
+    let c = stored_test_image(temp.path(), b"\x89PNG\r\n\x1a\nC");
+    // B is missing from the image store: its wire part is text, not an image.
+    std::fs::remove_file(temp.path().join(&b.hash)).unwrap();
+
+    let request = ResponsesRequest::from_internal(
+        "codex",
+        None,
+        ResponsesWire::ChatGpt,
+        &[Message::User {
+            content: "look".into(),
+            images: vec![a.clone(), b.clone(), c.clone()],
+        }],
+        &[],
+        Some(temp.path()),
+    );
+    assert_eq!(request.encoded_images, vec![a.clone(), c.clone()]);
+    // 1 is the LAST image actually sent, so 2 is A.
+    assert_eq!(request.encoded_images[request.encoded_images.len() - 2], a);
+    // The payload itself is unchanged: bookkeeping is never serialized.
+    assert!(
+        serde_json::to_value(&request)
+            .unwrap()
+            .get("encoded_images")
+            .is_none()
+    );
+    // B recovering later cannot retroactively join this request's snapshot.
+    std::fs::write(temp.path().join(&b.hash), b"\x89PNG\r\n\x1a\nB").unwrap();
+    assert_eq!(request.encoded_images, vec![a.clone(), c.clone()]);
+
+    // Tool images are encoded natively inside function_call_output; only the
+    // images actually encoded are recorded, in tool-batch order.
+    std::fs::remove_file(temp.path().join(&b.hash)).unwrap();
+    let tool = |call_id: &str, images: Vec<crate::agent::ImagePart>| Message::Tool {
+        call_id: call_id.into(),
+        name: "read_image".into(),
+        content: format!("[image read: {call_id}.png]"),
+        images,
+        is_error: false,
+        synthetic: false,
+    };
+    let request = ResponsesRequest::from_internal(
+        "codex",
+        None,
+        ResponsesWire::ChatGpt,
+        &[
+            tool("c1", vec![a.clone()]),
+            tool("c2", vec![b.clone()]),
+            tool("c3", vec![c.clone()]),
+        ],
+        &[],
+        Some(temp.path()),
+    );
+    assert_eq!(request.encoded_images, vec![a.clone(), c.clone()]);
+    let value = serde_json::to_value(&request).unwrap();
+    // Each tool result is its own function_call_output; B's output degrades
+    // to a text placeholder while A and C encode images.
+    let input = value["input"].as_array().unwrap();
+    assert_eq!(input[0]["output"][1]["type"], "input_image");
+    assert_eq!(input[1]["output"][1]["type"], "input_text");
+    assert_eq!(
+        input[1]["output"][1]["text"],
+        format!("[image missing: {}]", b.hash)
+    );
+    assert_eq!(input[2]["output"][1]["type"], "input_image");
+}
+
+#[tokio::test]
+async fn responses_complete_image_snapshot_records_wire_images_and_configured_model_forwards() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/responses", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_request_head(&mut stream).await;
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    SSE_COMPLETED.len(),
+                    SSE_COMPLETED
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let a = stored_test_image(temp.path(), b"\x89PNG\r\n\x1a\nA");
+    let b = stored_test_image(temp.path(), b"\x89PNG\r\n\x1a\nB");
+    let c = stored_test_image(temp.path(), b"\x89PNG\r\n\x1a\nC");
+    std::fs::remove_file(temp.path().join(&b.hash)).unwrap();
+    let messages = [Message::User {
+        content: "look".into(),
+        images: vec![a.clone(), b, c.clone()],
+    }];
+    let model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+        endpoint,
+    )
+    .with_vision(true)
+    .with_image_store(temp.path().to_path_buf());
+    let mut configured = crate::model::ConfiguredModel::codex(model);
+    configured.complete(&messages, &[], None).await.unwrap();
+    assert_eq!(configured.wire_request_images(&messages), vec![a, c]);
+}
+
 #[test]
 fn usage_requires_completed_usage_fields() {
     // The response payload carries the nested `usage` object; optional

@@ -1108,6 +1108,83 @@ images up to 10 MiB; bytes are stored once in a content-addressed cache under
 `$XDG_STATE_HOME/e-agent/images/`. Sessions persist only the reference, never
 base64, and the wire re-reads the file when sending.
 
+### Working on images (crop and downscale)
+
+`read_image` also processes an image before attaching it — a workspace path or
+an image this request already carries (see the next section):
+
+```json
+{"path": "shot.png", "crop": {"x": 0, "y": 0, "width": 800, "height": 600}, "max_width": 1024}
+```
+
+`crop` is an ORIGINAL-pixel rectangle with a zero origin: `x`/`y` are
+non-negative, `width`/`height` must be positive, and a rectangle that leaves the
+image (or overflows) is rejected instead of clamped. The crop runs first, then
+`max_width` shrinks the cropped image with the aspect ratio preserved; it never
+enlarges. With `crop` and/or `max_width` the image is decoded, processed and
+re-encoded as PNG, and the reply reports the original, cropped and resulting
+sizes. With neither, the file's own bytes are attached unchanged — no decode, so
+the original encoding, hash and metadata survive. Decoding is bounded from the
+header before any allocation (12000 pixels per side, 16000000 pixels total) and
+the processed PNG must also fit the 10 MiB cap; the WHOLE image is decoded
+before `crop` runs, so a crop never rescues an image past that cap. GIF and WebP
+are first-frame only; EXIF orientation is not applied and color profiles are not
+converted. The source file is never modified and no temporary workspace file is
+written: the only write is the existing global content-addressed cache.
+
+`compare_images` compares two images pixel by pixel (decoded RGBA8, alpha
+included) and reports the changed pixel count, its percentage of all pixels, and
+the minimum bounding box of the changes (`x`, `y`, `width`, `height`), plus a
+PNG diff image: unchanged pixels opaque black `#000000`, changed pixels opaque
+red `#ff0000`. It never rescales — images of different sizes are reported with
+both dimensions and nothing is compared. Pixel-identical images report
+`changed 0` and no bounding box, and attach no diff image (an all-black image
+carries no information). Both tools are registered in the ordinary and the
+read-only tool sets; neither grants any write capability.
+
+### Images already in the request
+
+Both tools also accept a 1-based reference into the images the CURRENT request
+already carries, instead of a path:
+
+```json
+{"image": 1, "crop": {"x": 0, "y": 0, "width": 320, "height": 200}}
+{"before_image": 2, "after": "shot.png"}
+```
+
+`image` / `before_image` / `after_image` select the N-th most recent image of
+the request that produced the call: 1 is the LAST image, 2 the one before it,
+and user attachments and image-bearing tool results both count. The numbering
+is a snapshot of one request (one tool batch): it is stable for that whole
+batch and may change on the next turn — a new attachment shifts every index and
+a compaction can drop images — so an index is never a durable reference and
+must be re-derived from the current request, not reused across turns. Each
+`compare_images` side takes EITHER a path OR an index (`before` XOR
+`before_image`, `after` XOR `after_image`); the two sides may mix them.
+
+A reference is resolved only from that request's own slice: the tool reads the
+already-validated 64-character lowercase hex hash from the global image cache
+and refuses anything else — an arbitrary hash, a bare file name, a path
+traversal, or a hash that is not in the cache is an error, never a fallback.
+Index numbering is not durable: the next request is numbered afresh, so the
+same N can point at a different image (or be out of range), and only an index
+outside THIS request's slice is rejected. Only images actually sent with the
+request are counted; an image whose cached bytes are missing is replaced by a
+text placeholder on the wire and that placeholder does not occupy an index. The
+cached bytes must still hash to that name and fit the 10 MiB cap, so a
+truncated or tampered cache entry fails the call. `read_image` with a path
+stores the file's bytes in this same content-addressed cache (the only write;
+the source file is untouched), also without `crop`/`max_width`. Without
+`crop`/`max_width` a reference is re-attached as-is (same hash, no decode, no
+cache write); with them it is decoded and re-encoded like a path.
+The images are only the ones ALREADY in this turn's request copy: they are not
+forwarded to an independent subagent automatically — a child session sees only
+the images of its own request, so the parent's attachments must be re-attached
+or referenced by path there.
+
+The `image` crate is a dependency with its default features off and only `png`,
+`jpeg`, `gif` and `webp` enabled, so no other decoder enters the build.
+
 Profiles are vision-capable by default, so image parts in a request — including
 references already stored in the session history — go to the provider. Set
 `vision = false` for a text-only model: image parts are then stripped from every
@@ -1214,4 +1291,15 @@ starts.
   same-path `writable_paths`/`readable_paths` form is restored
   (descriptor-pinned), never an alias, never a pathname `--bind-try` the child
   could re-point, and never a silent drop or mode downgrade.
+- Image references are request-local, not a registry: an `image` /
+  `before_image` / `after_image` index addresses only the images already in the
+  current request copy (1 = the last) — never a session-history image, a hash
+  the model supplies, another session's attachment, a durable cross-turn index,
+  or an automatic forward into a subagent's request. Beyond that, no perceptual
+  or structural diff, no per-channel tolerance/threshold knob, no per-region
+  change list beyond one bounding box, no animated-frame or multi-frame
+  comparison, no EXIF orientation or color-profile normalization, no alpha
+  compositing, no automatic attachment of a diff to a user message, and no new
+  per-workspace storage — the existing global content-addressed image cache is
+  only read, and written solely for a processed result.
 - Windows support is narrower than Linux (see the sandbox notes above).

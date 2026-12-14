@@ -386,6 +386,27 @@ pub fn strip_images(messages: &mut [Message]) {
     }
 }
 
+/// Ordered image references of one provider REQUEST copy, in message order:
+/// user attachments and image-bearing tool results only. `ImagePart` carries
+/// just a hash + MIME, so the snapshot never copies image bytes, message
+/// content, or history. This is the DEFAULT for [`Model::wire_request_images`]
+/// (scripted/test models); real wires record what they actually encoded.
+fn ordered_request_images(messages: &[Message]) -> Vec<ImagePart> {
+    let mut images = Vec::new();
+    for message in messages {
+        if let Message::User {
+            images: attached, ..
+        }
+        | Message::Tool {
+            images: attached, ..
+        } = message
+        {
+            images.extend(attached.iter().cloned());
+        }
+    }
+    images
+}
+
 /// Global content-addressed image store: `$XDG_STATE_HOME/e-agent/images`,
 /// falling back to `~/.config/e-agent/images` — the same base the crash
 /// directory uses in main.rs. None when neither variable is set.
@@ -1282,6 +1303,18 @@ pub trait Model: Send {
     fn supports_vision(&self) -> bool {
         false
     }
+
+    /// Ordered image references the provider wire ACTUALLY carried for the
+    /// last successful [`Self::complete`] made with `messages`: only images
+    /// whose store file loaded and were encoded as image parts, in wire
+    /// order. A missing file degrades to a text placeholder on the wire and
+    /// is not listed. The agent hands this list to tools as the request's
+    /// fixed image numbering. Default: the ordered request copy, correct for
+    /// scripted/test models that do not assemble a wire; real wires override
+    /// it with the list recorded during assembly.
+    fn wire_request_images(&self, messages: &[Message]) -> Vec<ImagePart> {
+        ordered_request_images(messages)
+    }
 }
 
 #[async_trait]
@@ -1289,6 +1322,20 @@ pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
     #[must_use = "tool execution results must be handled"]
     async fn execute(&self, arguments: Value) -> Result<ToolOutput, String>;
+    /// [`Self::execute`] plus the ordered image references ([`ImagePart`]:
+    /// hash + MIME only, no bytes or message content) of the provider request
+    /// that produced this call, in message order. The slice is fixed for the
+    /// whole sibling batch: it never grows with images produced by sibling
+    /// tool results in the current round. Default: ignore the images and call
+    /// [`Self::execute`], so tools that do not consume images need no change.
+    #[must_use = "tool execution results must be handled"]
+    async fn execute_with_images(
+        &self,
+        arguments: Value,
+        _images: &[ImagePart],
+    ) -> Result<ToolOutput, String> {
+        self.execute(arguments).await
+    }
     fn set_event_sender(&mut self, _sender: mpsc::UnboundedSender<AgentEvent>) {}
     /// Bind this tool to the live session that owns the agent. Tools that
     /// route live work may retain this endpoint; normal tools ignore it.
@@ -1459,6 +1506,14 @@ pub struct Agent {
     /// from history, and cleared only when the model is replaced
     /// ([`Self::set_model`]).
     omitted_images: HashSet<String>,
+    /// Ordered image references of the request that produced the current
+    /// tool-call batch: the images [`Model::wire_request_images`] reports the
+    /// provider wire actually carried, or the ordered request copy for
+    /// scripted/test models. A fixed snapshot for the whole sibling batch:
+    /// refreshed only after a successful model response carrying tool calls —
+    /// never from history and never grown by this batch's own tool results.
+    /// Transient request-layer state, never persisted.
+    request_images: Vec<ImagePart>,
     /// Main-session deferred background delivery: an ordinary completion is
     /// persisted and shown immediately (task panel / transcript / archive)
     /// but NEVER enters the provider context — the model reads it through
@@ -1508,6 +1563,7 @@ impl Agent {
             older_route: None,
             compaction_mode: CompactionMode::Main,
             omitted_images: HashSet::new(),
+            request_images: Vec::new(),
             deferred_background_delivery: false,
             background_reported_upto: 0,
         }
@@ -2761,7 +2817,7 @@ impl Agent {
     }
 
     pub(crate) async fn execute_tool(&mut self, call: &ToolCall) -> Result<ToolOutput, String> {
-        Self::execute_on(&self.tools, call).await
+        Self::execute_on(&self.tools, call, &self.request_images).await
     }
 
     pub(crate) fn apply_entry(&mut self, entry: SessionEntry) {
@@ -2862,21 +2918,34 @@ impl Agent {
             strip_images(&mut context);
         }
         self.omit_rejected_images(&mut context, rejection);
-        let model = &mut self.model;
-        let event_handler = &mut self.event_handler;
-        let mut on_delta = |kind: ModelDeltaKind, delta: &str| {
-            if kind == ModelDeltaKind::Content {
-                produced_content_delta = true;
-            }
-            let event = match kind {
-                ModelDeltaKind::Content => AgentEvent::AssistantDelta(delta.into()),
-                ModelDeltaKind::Reasoning => AgentEvent::ReasoningDelta(delta.into()),
+        let (assistant, usage) = {
+            let model = &mut self.model;
+            let event_handler = &mut self.event_handler;
+            let mut on_delta = |kind: ModelDeltaKind, delta: &str| {
+                if kind == ModelDeltaKind::Content {
+                    produced_content_delta = true;
+                }
+                let event = match kind {
+                    ModelDeltaKind::Content => AgentEvent::AssistantDelta(delta.into()),
+                    ModelDeltaKind::Reasoning => AgentEvent::ReasoningDelta(delta.into()),
+                };
+                if let Some(handler) = event_handler {
+                    handler(event.clone());
+                }
             };
-            if let Some(handler) = event_handler {
-                handler(event.clone());
-            }
+            model.complete(&context, specs, Some(&mut on_delta)).await?
         };
-        let (assistant, usage) = model.complete(&context, specs, Some(&mut on_delta)).await?;
+        // Tools called by this round see the images of the request that
+        // produced their calls: refresh the snapshot only now, and only when
+        // this successful response actually starts a tool batch. Real wires
+        // report the images they actually encoded (missing store files are
+        // text placeholders and were never sent); scripted/test models fall
+        // back to the ordered request copy. The slice stays fixed for the
+        // whole sibling batch — images produced by those tool results are in
+        // the NEXT request, never added to this one.
+        if !assistant.tool_calls.is_empty() {
+            self.request_images = self.model.wire_request_images(&context);
+        }
         Ok(RoundOutput {
             assistant,
             usage,
@@ -2954,7 +3023,7 @@ impl Agent {
                     arguments: call.arguments.clone(),
                     call_id: Some(call.id.clone()),
                 });
-                let result = Self::execute_on(&self.tools, call).await;
+                let result = Self::execute_on(&self.tools, call, &self.request_images).await;
                 if call.name == "get_background_tasks" && is_poll_guard_terminate(&result) {
                     poll_terminate = true;
                 }
@@ -3010,16 +3079,21 @@ impl Agent {
         }
     }
 
-    /// Execute a tool call against a tool list. Associated function (not a
+    /// Execute a tool call against a tool list and the fixed image slice of
+    /// the request that produced the batch. Associated function (not a
     /// method) so the returned future does not borrow `&self`, keeping
     /// `Agent::run` futures `Send` for use in `tokio::spawn`.
-    async fn execute_on(tools: &[Box<dyn Tool>], call: &ToolCall) -> Result<ToolOutput, String> {
+    async fn execute_on(
+        tools: &[Box<dyn Tool>],
+        call: &ToolCall,
+        images: &[ImagePart],
+    ) -> Result<ToolOutput, String> {
         let arguments = serde_json::from_str(&call.arguments)
             .map_err(|error| format!("invalid JSON arguments: {error}"))?;
         let Some(tool) = tools.iter().find(|tool| tool.spec().name == call.name) else {
             return Err(format!("unknown tool: {}", call.name));
         };
-        tool.execute(arguments).await
+        tool.execute_with_images(arguments, images).await
     }
 
     fn emit(&mut self, event: AgentEvent) {

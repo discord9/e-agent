@@ -2126,6 +2126,128 @@ fn chat_wire_tool_batch_with_single_image_aggregates_one_user_message() {
     assert_eq!(parts[1]["text"], "[image missing: missing-hash]");
 }
 
+fn stored_test_image(store: &Path, bytes: &[u8]) -> ImagePart {
+    ImagePart {
+        hash: crate::agent::store_image_bytes(store, bytes).unwrap(),
+        mime: "image/png".into(),
+    }
+}
+
+#[test]
+fn chat_wire_image_snapshot_skips_missing_store_files_in_wire_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let a = stored_test_image(temp.path(), b"\x89PNG\r\n\x1a\nA");
+    let b = stored_test_image(temp.path(), b"\x89PNG\r\n\x1a\nB");
+    let c = stored_test_image(temp.path(), b"\x89PNG\r\n\x1a\nC");
+    // B is missing from the image store: its wire part is text, not an image.
+    std::fs::remove_file(temp.path().join(&b.hash)).unwrap();
+
+    let request = ChatRequest::from_internal(
+        "vision-model",
+        None,
+        false,
+        false,
+        &[Message::User {
+            content: "look".into(),
+            images: vec![a.clone(), b.clone(), c.clone()],
+        }],
+        &[],
+        Some(temp.path()),
+    );
+    assert_eq!(request.encoded_images, vec![a.clone(), c.clone()]);
+    // 1 is the LAST image actually sent, so 2 is A.
+    assert_eq!(request.encoded_images[request.encoded_images.len() - 2], a);
+    // The payload itself is unchanged: bookkeeping is never serialized.
+    assert!(
+        serde_json::to_value(&request)
+            .unwrap()
+            .get("encoded_images")
+            .is_none()
+    );
+    // B recovering later cannot retroactively join this request's snapshot.
+    std::fs::write(temp.path().join(&b.hash), b"\x89PNG\r\n\x1a\nB").unwrap();
+    assert_eq!(request.encoded_images, vec![a.clone(), c.clone()]);
+
+    // Image-bearing tool results are aggregated into one temporary user
+    // message; the recorded snapshot follows that wire order and still skips
+    // the missing B.
+    std::fs::remove_file(temp.path().join(&b.hash)).unwrap();
+    let tool = |call_id: &str, images: Vec<ImagePart>| Message::Tool {
+        call_id: call_id.into(),
+        name: "read_image".into(),
+        content: format!("[image read: {call_id}.png]"),
+        images,
+        is_error: false,
+        synthetic: false,
+    };
+    let request = ChatRequest::from_internal(
+        "vision-model",
+        None,
+        false,
+        false,
+        &[
+            tool("c1", vec![a.clone()]),
+            tool("c2", vec![b.clone()]),
+            tool("c3", vec![c.clone()]),
+        ],
+        &[],
+        Some(temp.path()),
+    );
+    assert_eq!(request.encoded_images, vec![a.clone(), c.clone()]);
+    let value = serde_json::to_value(&request).unwrap();
+    // Three role:tool text messages, then ONE aggregated temporary user.
+    let parts = value["messages"][3]["content"].as_array().unwrap();
+    assert_eq!(parts[1]["type"], "image_url");
+    assert_eq!(parts[2]["type"], "text");
+    assert_eq!(parts[2]["text"], format!("[image missing: {}]", b.hash));
+    assert_eq!(parts[3]["type"], "image_url");
+}
+
+#[tokio::test]
+async fn chat_complete_image_snapshot_records_wire_images_and_configured_model_forwards() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut stream).await;
+        let parts = request["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[2]["type"], "text");
+        assert_eq!(parts[3]["type"], "image_url");
+        reply_sse(
+            &mut stream,
+            &[
+                json!({"choices":[{"delta":{"content":"ok"},"finish_reason":null}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            ],
+        )
+        .await;
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let a = stored_test_image(temp.path(), b"\x89PNG\r\n\x1a\nA");
+    let b = stored_test_image(temp.path(), b"\x89PNG\r\n\x1a\nB");
+    let c = stored_test_image(temp.path(), b"\x89PNG\r\n\x1a\nC");
+    std::fs::remove_file(temp.path().join(&b.hash)).unwrap();
+    let messages = [Message::User {
+        content: "look".into(),
+        images: vec![a.clone(), b, c.clone()],
+    }];
+    let model = OpenAiModel::with_timeout(
+        format!("http://{address}/v1"),
+        "test-key".into(),
+        "vision-model".into(),
+        None,
+        true,
+        Duration::from_secs(1),
+    )
+    .unwrap()
+    .with_image_store(temp.path().to_path_buf());
+    let mut configured = ConfiguredModel::chat(model);
+    let (message, _) = configured.complete(&messages, &[], None).await.unwrap();
+    assert_eq!(message.content.as_deref(), Some("ok"));
+    assert_eq!(configured.wire_request_images(&messages), vec![a, c]);
+}
+
 #[test]
 fn vision_gate_rejects_images_on_non_vision_models() {
     let error = crate::agent::ensure_vision_supported(
