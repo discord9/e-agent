@@ -1575,7 +1575,7 @@ async fn codex_search_same_id_snapshots_keep_longer_results_and_never_drop_diffe
         indices
             .iter()
             .copied()
-            .map(|index| result(index))
+            .map(&result)
             .collect::<Vec<_>>()
             .into()
     };
