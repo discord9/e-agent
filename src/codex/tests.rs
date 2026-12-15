@@ -1562,6 +1562,218 @@ async fn codex_search_accepts_terminal_only_completed_output_and_url_only_source
 }
 
 #[tokio::test]
+async fn codex_search_same_id_snapshots_keep_longer_results_and_never_drop_different_ones() {
+    let result = |index: usize| {
+        json!({
+            "type": "text_result",
+            "title": format!("Hit {index}"),
+            "url": format!("https://hit{index}.example/"),
+            "snippet": format!("snippet {index}"),
+        })
+    };
+    let results = |indices: &[usize]| -> serde_json::Value {
+        indices
+            .iter()
+            .copied()
+            .map(|index| result(index))
+            .collect::<Vec<_>>()
+            .into()
+    };
+    let item = |id: &str, results: serde_json::Value| {
+        json!({
+            "type": "web_search_call",
+            "id": id,
+            "status": "completed",
+            "action": {"type": "search", "query": "q", "queries": ["q"], "sources": []},
+            "results": results
+        })
+    };
+    let done = |item: &serde_json::Value| {
+        codex_search_sse(json!({"type": "response.output_item.done", "item": item}))
+    };
+    let completed = |item: &serde_json::Value| {
+        codex_search_sse(json!({
+            "type": "response.completed",
+            "response": {"output": [item]}
+        }))
+    };
+    let expected = |indices: &[usize]| {
+        let mut text = String::from("query: q");
+        for index in indices {
+            text.push_str(&format!(
+                "\n\nHit {index}\nhttps://hit{index}.example/\nsnippet {index}"
+            ));
+        }
+        text
+    };
+    let all: Vec<usize> = (1..=12).collect();
+
+    // 12 results from output_item.done, then the same id in
+    // response.completed carrying only the first result: all 12 stay.
+    let output = codex_search_run(
+        [
+            done(&item("long-1", results(&all))),
+            completed(&item("long-1", results(&[1]))),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output, expected(&all));
+    assert_eq!(output.matches("Hit 12\n").count(), 1, "{output}");
+    assert_eq!(output.matches("Hit 1\n").count(), 1, "{output}");
+
+    // The shorter prefix first and the 12 later: the 12 still win.
+    let output = codex_search_run(
+        [
+            done(&item("long-2", results(&[1]))),
+            completed(&item("long-2", results(&all))),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output, expected(&all));
+
+    // Identical snapshots add no copies, while repeated hits inside one
+    // search survive exactly as returned.
+    let repeated = [1, 1, 2];
+    let output = codex_search_run(
+        [
+            done(&item("same-1", results(&repeated))),
+            done(&item("same-1", results(&repeated))),
+            completed(&item("same-1", results(&repeated))),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output, expected(&repeated));
+    assert_eq!(output.matches("Hit 1\n").count(), 2, "{output}");
+    assert_eq!(output.matches("Hit 2\n").count(), 1, "{output}");
+
+    // Different content: neither snapshot replaces the other, both stay in
+    // first-seen order and no URL is deduplicated away.
+    let output = codex_search_run(
+        [
+            done(&item("diff-1", results(&[1]))),
+            completed(&item("diff-1", results(&[2]))),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output, expected(&[1, 2]));
+
+    // Overlapping but not prefix-related lists keep both copies of the shared
+    // hit rather than dropping either snapshot's data.
+    let output = codex_search_run(
+        [
+            done(&item("overlap-1", results(&[1, 2]))),
+            completed(&item("overlap-1", results(&[2, 3]))),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output, expected(&[1, 2, 2, 3]));
+}
+
+#[tokio::test]
+async fn codex_search_same_id_snapshots_merge_source_urls_without_deduping_or_reordering() {
+    let item = |id: &str, sources: serde_json::Value| {
+        json!({
+            "type": "web_search_call",
+            "id": id,
+            "status": "completed",
+            "action": {"type": "search", "query": "q", "queries": ["q"], "sources": sources},
+            "results": []
+        })
+    };
+    let done = |item: &serde_json::Value| {
+        codex_search_sse(json!({"type": "response.output_item.done", "item": item}))
+    };
+    let completed = |item: &serde_json::Value| {
+        codex_search_sse(json!({
+            "type": "response.completed",
+            "response": {"output": [item]}
+        }))
+    };
+
+    // Full source URLs from output_item.done stay when the terminal copy for
+    // the same id carries only a shorter non-empty prefix.
+    let all = json!([
+        "https://s1.example/a",
+        "https://s2.example/b",
+        "https://s3.example/c"
+    ]);
+    let output = codex_search_run(
+        [
+            done(&item("sources-long", all.clone())),
+            completed(&item("sources-long", json!(["https://s1.example/a"]))),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        output,
+        "query: q\n\nsource: https://s1.example/a\n\nsource: https://s2.example/b\n\nsource: https://s3.example/c"
+    );
+
+    // Identical source snapshots keep each URL once, in order.
+    let output = codex_search_run(
+        [
+            done(&item("sources-same", all.clone())),
+            completed(&item("sources-same", all.clone())),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        output,
+        "query: q\n\nsource: https://s1.example/a\n\nsource: https://s2.example/b\n\nsource: https://s3.example/c"
+    );
+
+    // Different source URLs are both kept in first-seen order.
+    let output = codex_search_run(
+        [
+            done(&item("sources-diff", json!(["https://a.example/"]))),
+            completed(&item("sources-diff", json!(["https://b.example/"]))),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        output,
+        "query: q\n\nsource: https://a.example/\n\nsource: https://b.example/"
+    );
+
+    // Repeated identical URLs returned by one search survive every snapshot.
+    let repeated = json!([
+        "https://dup.example/",
+        "https://dup.example/",
+        "https://other.example/"
+    ]);
+    let output = codex_search_run(
+        [
+            done(&item("sources-dup", repeated.clone())),
+            done(&item("sources-dup", repeated.clone())),
+            completed(&item("sources-dup", repeated.clone())),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        output,
+        "query: q\n\nsource: https://dup.example/\n\nsource: https://dup.example/\n\nsource: https://other.example/"
+    );
+}
+
+#[tokio::test]
 async fn codex_search_errors_are_explicit_for_missing_incomplete_failed_and_sourceless_results() {
     let valid_item = |extra: serde_json::Value, results: serde_json::Value| {
         let mut item = json!({

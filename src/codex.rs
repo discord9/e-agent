@@ -612,7 +612,7 @@ impl<'a> CodexWebSearchRequest<'a> {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct CodexSearchResult {
     title: Option<String>,
     url: Option<String>,
@@ -850,12 +850,35 @@ fn parse_codex_search_item(value: &Value) -> Option<CodexSearchItem> {
     })
 }
 
+/// Merge one repeated snapshot's result list or source URLs into what is
+/// already kept for the item. An identical list, or one that is a prefix of
+/// the other, keeps the more complete list (a short terminal snapshot can
+/// never shrink an earlier longer `output_item.done` snapshot). Lists that
+/// differ are appended instead of replacing each other, so no snapshot's
+/// data is lost, order is never rewritten, nothing is deduplicated by URL,
+/// and repeated hits survive exactly as returned.
+fn merge_codex_search_snapshot<T: PartialEq>(existing: &mut Vec<T>, incoming: Vec<T>) {
+    if incoming.is_empty() {
+        return;
+    }
+    let existing_longer = existing.len() >= incoming.len();
+    if existing_longer && existing.starts_with(&incoming) {
+        return;
+    }
+    if !existing_longer && incoming.starts_with(existing.as_slice()) {
+        *existing = incoming;
+        return;
+    }
+    existing.extend(incoming);
+}
+
 /// Keep one item per id: repeated snapshots of the same `web_search_call`
 /// (e.g. `output_item.done` followed by the copy inside
 /// `response.completed`) update the existing item in place instead of
 /// duplicating it, while distinct ids keep their first-seen order. Results
-/// are replaced as a whole and never deduplicated, so repeated hits inside a
-/// search survive exactly as returned.
+/// and source URLs are merged per snapshot (see
+/// [`merge_codex_search_snapshot`]) and never deduplicated by URL, so
+/// repeated hits inside a search survive exactly as returned.
 fn collect_codex_search_item(item: CodexSearchItem, items: &mut Vec<CodexSearchItem>) {
     if !item.id.is_empty()
         && let Some(existing) = items.iter_mut().find(|existing| existing.id == item.id)
@@ -872,12 +895,8 @@ fn collect_codex_search_item(item: CodexSearchItem, items: &mut Vec<CodexSearchI
         if !item.queries.is_empty() {
             existing.queries = item.queries;
         }
-        if !item.sources.is_empty() {
-            existing.sources = item.sources;
-        }
-        if !item.results.is_empty() {
-            existing.results = item.results;
-        }
+        merge_codex_search_snapshot(&mut existing.sources, item.sources);
+        merge_codex_search_snapshot(&mut existing.results, item.results);
         return;
     }
     items.push(item);
