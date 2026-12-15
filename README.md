@@ -46,7 +46,7 @@ vision = true                      # default; a text-only model sets false
 
 `vision` defaults on: a text-only profile must set `vision = false` or requests carry images — see the [upgrade note](#image-input-multimodal).
 
-A provider needs exactly one of `api_key_file` / `api_key_env`; with neither it is an unauthenticated local endpoint
+A provider sets at most one of `api_key_file` / `api_key_env`; with neither it is an unauthenticated endpoint
 (vLLM, Ollama, llama.cpp) omitting `Authorization`. Provider names come from the prefix before `/`. `deepseek_compat = true` opts
 into the DeepSeek Chat thinking-mode wire: persisted reasoning is replayed on tool-call turns;
 otherwise reasoning is display-only.
@@ -73,7 +73,7 @@ reasoning_effort = "high"
 |---|---|
 | `default` | profile used when none is given |
 | `[providers.<name>].base_url` | API root, e.g. `https://api.openai.com/v1` |
-| `...api_key_file` / `api_key_env` | credential source, exactly one |
+| `...api_key_file` / `api_key_env` | credential source, at most one; omit both when unauthenticated |
 | `...api_format` | `chat_completions` (default) or `responses` |
 | `[models."<p>/<n>"].model` | wire model name |
 | `reasoning_effort` | optional pass-through (`low`/`high`/`max` are common) |
@@ -274,8 +274,11 @@ profile's context window, the agent also compacts automatically at 80% usage.
 
 ## Session goals
 
-`/goal set <text>` records an objective; `/goal continue [N]` explicitly arms N follow-up turns, and `/goal pause` / `/goal clear` stop it. Active goals
-never arm continuation by themselves. In the web UI the goal bar stays one compact line; click it
+`/goal set <text>` records an objective. `/goal continue [N]` arms continuation for an active goal only:
+N is an optional positive integer cumulative budget of input + output tokens, omitted means unlimited;
+arming again replaces the budget (never adds to it), and `/goal pause` / `/goal clear` stop it. Active
+goals and `/goal resume` never arm continuation, and neither the arming nor the remaining budget
+survives a restart. In the web UI the goal bar stays one compact line; click it
 (or focus it and press Enter / Space) to expand the whole goal — objective, the latest progress, the
 blocked reason, every success criterion, and the evidence collected so far — and click it again to
 collapse.
