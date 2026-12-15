@@ -1193,11 +1193,16 @@ function buildToolCard(name, args, stateText, stateCls, resultText, structuredRe
   const head = el("summary", "tool-head");
   const nm = el("span", "tool-name", name || "tool");
   const st = el("span", "tool-state", stateText);
-  head.append(nm, st);
-
   const argsText = args != null ? String(args) : "";
   let parsed = null;
   try { parsed = JSON.parse(argsText); } catch (e) { /* 原文回退 */ }
+  head.appendChild(nm);
+  // delegate 的 fork:true 标题标签：放在 summary（.tool-head）里，折叠与
+  // 展开共用同一标题行，始终可见；普通 delegate 与其他工具不加。
+  if (name === "delegate" && parsed && parsed.fork === true) {
+    head.appendChild(el("span", "delegate-chip", "fork"));
+  }
+  head.appendChild(st);
   // 结构化结果（diff 行 / markdown / 任务列表）及 read_image receipt+图片容器用 div。
   const structuredResult = structuredResultOverride || name === "read_image" || name === "edit_file" || name === "read_file"
     || name === "write_file" || name === "web_search" || name === "delegate"

@@ -1005,9 +1005,135 @@ async def run_compaction_resync(c):
             json.dumps(final, ensure_ascii=False))
 
 
+async def run_delegate_fork_chip(c):
+    """delegate fork:true 标题标签：历史与实时 SSE 的 fork delegate 在折叠/展开
+    的标题行都显示 delegate-chip「fork」；普通 delegate 与其他工具不误标。"""
+    c.sessions = [S("fork-main", "Idle", False, None, "fork 标题")]
+    hist_fork = json.dumps({"task": "历史 fork 任务", "fork": True}, ensure_ascii=False)
+    hist_plain = json.dumps({"task": "历史普通任务"}, ensure_ascii=False)
+    hist_bash = json.dumps({"command": "echo ok", "fork": True}, ensure_ascii=False)
+    c.history = {
+        "entries": [
+            {"type": "message", "message": {"User": {"content": "看标题", "images": []}}},
+            {"type": "message", "message": {"Assistant": {"content": "", "reasoning": None, "tool_calls": [
+                {"id": "hist-fork", "name": "delegate", "arguments": hist_fork},
+                {"id": "hist-plain", "name": "delegate", "arguments": hist_plain},
+                {"id": "hist-bash", "name": "bash", "arguments": hist_bash},
+            ]}}},
+            {"type": "message", "message": {"Tool": {"call_id": "hist-fork", "name": "delegate",
+                "content": "历史 fork 结果", "is_error": False, "synthetic": False}}},
+            {"type": "message", "message": {"Tool": {"call_id": "hist-plain", "name": "delegate",
+                "content": "历史普通结果", "is_error": False, "synthetic": False}}},
+            {"type": "message", "message": {"Tool": {"call_id": "hist-bash", "name": "bash",
+                "content": "ok", "is_error": False, "synthetic": False}}},
+        ],
+        "next_before_seq": None,
+    }
+    live_fork = json.dumps({"task": "实时 fork 任务", "fork": True}, ensure_ascii=False)
+    live_plain = json.dumps({"task": "实时普通任务", "fork": False}, ensure_ascii=False)
+
+    def ev(event, payload):
+        return "event: %s\ndata: %s" % (event, json.dumps(payload, ensure_ascii=False))
+
+    c.sse_body = "\n\n".join([
+        ev("status", {"status": "Busy"}),
+        ev("ToolCall", {"type": "tool_call", "session_id": "fork-main", "seq": 1,
+                        "call_id": "live-fork", "name": "delegate", "arguments": live_fork}),
+        ev("ToolResult", {"type": "tool_result", "session_id": "fork-main", "seq": 2,
+                          "call_id": "live-fork", "content": "实时 fork 结果", "is_error": False}),
+        ev("ToolCall", {"type": "tool_call", "session_id": "fork-main", "seq": 3,
+                        "call_id": "live-plain", "name": "delegate", "arguments": live_plain}),
+        ev("ToolResult", {"type": "tool_result", "session_id": "fork-main", "seq": 4,
+                          "call_id": "live-plain", "content": "实时普通结果", "is_error": False}),
+    ]) + "\n\n"
+
+    await c.start()
+    await c.open_sidebar()
+    await c.page.locator("#sidebarTree .tree-row", has_text="fork-main").first.locator(".tree-id").click()
+    await c.page.wait_for_function("() => state.sessionId === 'fork-main'")
+    await c.page.wait_for_function("""() => {
+        const cards = [...document.querySelectorAll('#messages details.tool-card')];
+        return cards.length >= 5 && cards.every((k) => {
+            const st = k.querySelector('.tool-state');
+            return st && st.textContent === '完成';
+        });
+    }""", timeout=10000)
+
+    info = await c.page.evaluate("""() => {
+        const cards = [...document.querySelectorAll('#messages details.tool-card')];
+        const meta = (k) => {
+            const head = k.querySelector('.tool-head');
+            const chips = [...head.querySelectorAll('.delegate-chip')];
+            const chip = chips[0] || null;
+            const rect = chip ? chip.getBoundingClientRect() : null;
+            return {
+                name: head.querySelector('.tool-name').textContent,
+                state: head.querySelector('.tool-state').textContent,
+                open: k.hasAttribute('open'),
+                headChildren: [...head.children].map((x) => x.className),
+                headChips: chips.map((x) => x.textContent),
+                chipVisible: !!rect && rect.width > 0 && rect.height > 0
+                    && getComputedStyle(chip).display !== 'none',
+                chipFontSize: chip ? getComputedStyle(chip).fontSize : null,
+            };
+        };
+        const find = (needle) => {
+            const k = cards.find((card) => (card.getAttribute('data-tool-args') || '').includes(needle));
+            return k ? meta(k) : null;
+        };
+        return {
+            total: cards.length,
+            hist_fork: find('历史 fork 任务'),
+            hist_plain: find('历史普通任务'),
+            hist_bash: find('echo ok'),
+            live_fork: find('实时 fork 任务'),
+            live_plain: find('实时普通任务'),
+        };
+    }""")
+
+    for key, label in [("hist_fork", "历史"), ("live_fork", "实时")]:
+        card = info.get(key) or {}
+        c.check(label + " fork delegate 折叠标题行显示 fork 标签",
+                info.get("total") == 5 and card.get("name") == "delegate"
+                and card.get("state") == "完成" and card.get("open") is False
+                and card.get("headChildren") == ["tool-name", "delegate-chip", "tool-state"]
+                and card.get("headChips") == ["fork"]
+                and card.get("chipVisible") is True and card.get("chipFontSize") == "11px",
+                json.dumps(card, ensure_ascii=False))
+    for key, label in [("hist_plain", "历史普通 delegate"), ("live_plain", "实时普通 delegate"),
+                       ("hist_bash", "fork:true 的 bash")]:
+        card = info.get(key) or {}
+        c.check(label + " 不误标 fork",
+                card.get("name") in ("delegate", "bash") and card.get("open") is False
+                and card.get("headChips") == []
+                and "delegate-chip" not in card.get("headChildren", []),
+                json.dumps(card, ensure_ascii=False))
+
+    for needle, label in [("历史 fork 任务", "历史"), ("实时 fork 任务", "实时")]:
+        card = c.page.locator("#messages details.tool-card", has_text=needle).first
+        chip = card.locator(".tool-head .delegate-chip")
+        collapsed_visible = await chip.is_visible()
+        was_open = await card.evaluate("el => el.open")
+        await card.locator(".tool-head").click()
+        expanded = await card.evaluate("el => el.open")
+        expanded_visible = await chip.is_visible()
+        await card.locator(".tool-head").click()
+        recollapsed = await card.evaluate("el => el.open")
+        recollapsed_visible = await chip.is_visible()
+        c.check(label + " fork 标签折叠/展开/再折叠均可见",
+                was_open is False and collapsed_visible is True
+                and expanded is True and expanded_visible is True
+                and recollapsed is False and recollapsed_visible is True,
+                "open=%s/%s/%s visible=%s/%s/%s" % (
+                    was_open, expanded, recollapsed,
+                    collapsed_visible, expanded_visible, recollapsed_visible))
+
+
 CASES = [
     {"name": "markdown_cjk_diagram", "desc": "Markdown 中文框线图自托管 Sarasa 字体与响应式滚动",
      "run": run_markdown_cjk_diagram},
+    {"name": "delegate_fork_chip", "desc": "delegate fork:true 标题 fork 标签（历史/实时 SSE、折叠/展开可见、普通 delegate 不误标）",
+     "run": run_delegate_fork_chip},
     {"name": "waiting_input", "desc": "WaitingInput 回答面板、call_id 安全、错误保稿与移动端",
      "run": run_waiting_input},
     {"name": "chat_open_sse", "desc": "openSession + SSE 基本流（mock 事件渲染）+ Busy 状态",
