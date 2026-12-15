@@ -1226,3 +1226,879 @@ async fn api_key_responses_stream_errors_do_not_blame_the_subscription() {
     );
     assert!(!text.contains("ChatGPT"), "{text}");
 }
+
+/// Read one full JSON POST request (headers through the body's Content-Length)
+/// from a mock server socket.
+async fn read_codex_search_request(
+    stream: &mut tokio::net::TcpStream,
+) -> (String, serde_json::Value) {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 2048];
+    let header_end = loop {
+        let count = stream.read(&mut buffer).await.unwrap();
+        assert!(
+            count > 0,
+            "client closed before completing its request head"
+        );
+        request.extend_from_slice(&buffer[..count]);
+        if let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+            break index + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&request[..header_end]).into_owned();
+    let content_length = head
+        .lines()
+        .find_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower
+                .strip_prefix("content-length:")
+                .map(|value| value.trim().parse::<usize>().unwrap())
+        })
+        .unwrap_or(0);
+    while request.len() < header_end + content_length {
+        let count = stream.read(&mut buffer).await.unwrap();
+        assert!(count > 0, "client closed before sending its request body");
+        request.extend_from_slice(&buffer[..count]);
+    }
+    let body = serde_json::from_slice(&request[header_end..header_end + content_length])
+        .expect("request body must be JSON");
+    (head, body)
+}
+
+fn codex_search_test_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .unwrap()
+}
+
+fn codex_search_sse(value: serde_json::Value) -> String {
+    format!("data: {value}\n\n")
+}
+
+async fn codex_search_run(body: String) -> anyhow::Result<String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/responses", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_codex_search_request(&mut stream).await;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let auth = crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json"));
+    let result = codex_web_search_with_endpoint(
+        &codex_search_test_client(),
+        Duration::from_secs(2),
+        &endpoint,
+        &auth,
+        "gpt-6-luna",
+        "exact query",
+    )
+    .await;
+    server.await.unwrap();
+    result
+}
+
+#[tokio::test]
+async fn codex_search_request_is_standalone_with_fixed_headers_and_exact_payload() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/responses", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (head, body) = read_codex_search_request(&mut stream).await;
+        let item = json!({
+            "type": "web_search_call",
+            "id": "search-1",
+            "status": "completed",
+            "action": {
+                "type": "search",
+                "query": "rust \"ownership\" <exact>&?",
+                "queries": ["rust \"ownership\" <exact>&?"],
+                "sources": []
+            },
+            "results": [{"type": "text_result", "title": "Rust", "url": "https://doc.rust-lang.org/", "snippet": "Ownership rules."}]
+        });
+        let sse = codex_search_sse(json!({"type": "response.output_item.done", "item": item}))
+            + &codex_search_sse(json!({"type": "response.completed", "response": {}}));
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse.len(),
+            sse
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        (head, body)
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let auth = crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json"));
+    let query = "rust \"ownership\" <exact>&?";
+    let output = codex_web_search_with_endpoint(
+        &codex_search_test_client(),
+        Duration::from_secs(2),
+        &endpoint,
+        &auth,
+        "gpt-6-luna",
+        query,
+    )
+    .await
+    .unwrap();
+    assert!(output.contains(&format!("query: {query}")), "{output}");
+    let (head, body) = server.await.unwrap();
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.starts_with("post /responses http/1.1"), "{head}");
+    assert!(lower.contains("authorization: bearer access"), "{head}");
+    assert!(lower.contains("chatgpt-account-id: account"), "{head}");
+    assert!(lower.contains("originator: codex_cli_rs"), "{head}");
+    assert!(
+        lower.contains("user-agent: codex_cli_rs/0.0.0 (e-agent)"),
+        "{head}"
+    );
+    assert!(lower.contains("accept: text/event-stream"), "{head}");
+    assert_eq!(body["model"], "gpt-6-luna");
+    assert_eq!(
+        body["instructions"],
+        "Use web_search with the user's exact query verbatim. Do not summarize or answer."
+    );
+    assert_eq!(
+        body["input"],
+        json!([{
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": query}]
+        }])
+    );
+    assert_eq!(
+        body["tools"],
+        json!([{"type": "web_search", "external_web_access": true}])
+    );
+    assert_eq!(body["store"], false);
+    assert_eq!(body["stream"], true);
+    assert_eq!(
+        body["include"],
+        json!(["web_search_call.results", "web_search_call.action.sources"])
+    );
+    assert_eq!(body["tool_choice"], "auto");
+    assert_eq!(body["parallel_tool_calls"], false);
+    // The request is isolated: no history, project context or system message.
+    let serialized = body.to_string();
+    for forbidden in [
+        "\"messages\"",
+        "\"history\"",
+        "\"project\"",
+        "\"metadata\"",
+        "\"conversation\"",
+        "\"system\"",
+        "\"developer\"",
+        "\"reasoning\"",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "standalone request leaked {forbidden}: {serialized}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn codex_search_projects_multiple_searches_raw_fields_order_and_dedupes_same_id_snapshots() {
+    let search_one = json!({
+        "type": "web_search_call",
+        "id": "search-1",
+        "status": "completed",
+        "action": {
+            "type": "search",
+            "query": "rust",
+            "queries": ["rust", "rust borrow checker"],
+            "sources": [{"type": "url", "url": "https://sources.example/ignored"}]
+        },
+        "results": [
+            {"type": "text_result", "title": "<b>Rust</b> & ownership", "url": "https://doc.rust-lang.org/?a=1&b=2", "snippet": "**bold** <em>markup</em> ..."},
+            {"type": "text_result", "title": "<b>Rust</b> & ownership", "url": "https://doc.rust-lang.org/?a=1&b=2", "snippet": "**bold** <em>markup</em> ..."},
+            {"type": "text_result", "title": "Second hit", "url": "https://second.example/", "snippet": "snippet two"}
+        ]
+    });
+    let search_two = json!({
+        "type": "web_search_call",
+        "id": "search-2",
+        "status": "completed",
+        "action": {"type": "search", "query": "borrow checker", "queries": ["borrow checker"], "sources": []},
+        "results": [{"type": "text_result", "title": "Borrow", "url": "https://borrow.example/", "snippet": "References."}]
+    });
+    let body = [
+        codex_search_sse(json!({"type": "response.reasoning_summary_text.delta", "delta": "hidden reasoning"})),
+        codex_search_sse(json!({"type": "response.output_text.delta", "delta": "SECRET ANSWER"})),
+        codex_search_sse(json!({"type": "response.output_item.done", "item": search_one})),
+        // Same-id snapshot repeated verbatim: must update, not duplicate.
+        codex_search_sse(json!({"type": "response.output_item.done", "item": search_one})),
+        codex_search_sse(json!({"type": "response.output_item.done", "item": search_two})),
+        // Terminal-only copy of the same item inside response.completed.
+        codex_search_sse(json!({"type": "response.completed", "response": {"output": [
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "SECRET ANSWER"}]},
+            search_one
+        ]}})),
+    ]
+    .concat();
+    let output = codex_search_run(body).await.unwrap();
+    // Actual queries: query appears once with its queries, and s2 follows s1.
+    assert_eq!(
+        output.lines().filter(|line| *line == "query: rust").count(),
+        1,
+        "{output}"
+    );
+    assert_eq!(
+        output
+            .lines()
+            .filter(|line| *line == "query: rust borrow checker")
+            .count(),
+        1,
+        "{output}"
+    );
+    assert_eq!(
+        output
+            .lines()
+            .filter(|line| *line == "query: borrow checker")
+            .count(),
+        1,
+        "{output}"
+    );
+    let first_block_end = output.rfind("<em>markup</em>").unwrap();
+    let second_search = output.find("query: borrow checker").unwrap();
+    assert!(second_search > first_block_end, "{output}");
+    // Duplicate results inside one search are preserved, but the repeated
+    // same-id snapshots add no copies; field text keeps its markup verbatim.
+    assert_eq!(
+        output.matches("<b>Rust</b> & ownership").count(),
+        2,
+        "{output}"
+    );
+    assert_eq!(
+        output.matches("**bold** <em>markup</em> ...").count(),
+        2,
+        "{output}"
+    );
+    assert!(
+        output.contains("https://doc.rust-lang.org/?a=1&b=2"),
+        "{output}"
+    );
+    assert!(output.contains("snippet two"), "{output}");
+    assert!(
+        output.find("<b>Rust</b> & ownership").unwrap() < output.find("Second hit").unwrap(),
+        "{output}"
+    );
+    assert!(!output.contains("SECRET ANSWER"), "{output}");
+    assert!(!output.contains("hidden reasoning"), "{output}");
+    assert!(
+        !output.contains("https://sources.example/ignored"),
+        "{output}"
+    );
+    assert_eq!(output.matches("query: rust\n").count(), 1, "{output}");
+}
+
+#[tokio::test]
+async fn codex_search_accepts_terminal_only_completed_output_and_url_only_sources() {
+    // Terminal-only: no output_item.done event, only response.completed with
+    // the output array.
+    let terminal = codex_search_sse(json!({
+        "type": "response.completed",
+        "response": {
+            "output": [{
+                "type": "web_search_call",
+                "id": "terminal-1",
+                "status": "completed",
+                "action": {
+                    "type": "search",
+                    "query": "terminal query",
+                    "queries": ["terminal query"],
+                    "sources": []
+                },
+                "results": [{
+                    "type": "text_result",
+                    "title": "Title",
+                    "url": "https://terminal.example/",
+                    "snippet": "snippet"
+                }]
+            }]
+        }
+    }));
+    let output = codex_search_run(terminal).await.unwrap();
+    assert_eq!(
+        output,
+        "query: terminal query\n\nTitle\nhttps://terminal.example/\nsnippet"
+    );
+
+    // Sources-only item: URLs are the only annotation kept from `sources`.
+    let sources = [
+        codex_search_sse(json!({
+            "type": "response.output_item.done",
+            "item": {
+                "type": "web_search_call",
+                "id": "sources-1",
+                "status": "completed",
+                "action": {
+                    "type": "search",
+                    "query": "",
+                    "queries": ["sources query"],
+                    "sources": [
+                        {"type": "url", "url": "https://s1.example/a", "title": "SHOULD NOT SHOW"},
+                        "https://s2.example/b"
+                    ]
+                },
+                "results": []
+            }
+        })),
+        codex_search_sse(json!({"type": "response.completed", "response": {"output": []}})),
+    ]
+    .concat();
+    let output = codex_search_run(sources).await.unwrap();
+    assert_eq!(
+        output,
+        "query: sources query\n\nsource: https://s1.example/a\n\nsource: https://s2.example/b"
+    );
+    assert!(!output.contains("SHOULD NOT SHOW"), "{output}");
+}
+
+#[tokio::test]
+async fn codex_search_same_id_snapshots_keep_longer_results_and_never_drop_different_ones() {
+    let result = |index: usize| {
+        json!({
+            "type": "text_result",
+            "title": format!("Hit {index}"),
+            "url": format!("https://hit{index}.example/"),
+            "snippet": format!("snippet {index}"),
+        })
+    };
+    let results = |indices: &[usize]| -> serde_json::Value {
+        indices
+            .iter()
+            .copied()
+            .map(&result)
+            .collect::<Vec<_>>()
+            .into()
+    };
+    let item = |id: &str, results: serde_json::Value| {
+        json!({
+            "type": "web_search_call",
+            "id": id,
+            "status": "completed",
+            "action": {"type": "search", "query": "q", "queries": ["q"], "sources": []},
+            "results": results
+        })
+    };
+    let done = |item: &serde_json::Value| {
+        codex_search_sse(json!({"type": "response.output_item.done", "item": item}))
+    };
+    let completed = |item: &serde_json::Value| {
+        codex_search_sse(json!({
+            "type": "response.completed",
+            "response": {"output": [item]}
+        }))
+    };
+    let expected = |indices: &[usize]| {
+        let mut text = String::from("query: q");
+        for index in indices {
+            text.push_str(&format!(
+                "\n\nHit {index}\nhttps://hit{index}.example/\nsnippet {index}"
+            ));
+        }
+        text
+    };
+    let all: Vec<usize> = (1..=12).collect();
+
+    // 12 results from output_item.done, then the same id in
+    // response.completed carrying only the first result: all 12 stay.
+    let output = codex_search_run(
+        [
+            done(&item("long-1", results(&all))),
+            completed(&item("long-1", results(&[1]))),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output, expected(&all));
+    assert_eq!(output.matches("Hit 12\n").count(), 1, "{output}");
+    assert_eq!(output.matches("Hit 1\n").count(), 1, "{output}");
+
+    // The shorter prefix first and the 12 later: the 12 still win.
+    let output = codex_search_run(
+        [
+            done(&item("long-2", results(&[1]))),
+            completed(&item("long-2", results(&all))),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output, expected(&all));
+
+    // Identical snapshots add no copies, while repeated hits inside one
+    // search survive exactly as returned.
+    let repeated = [1, 1, 2];
+    let output = codex_search_run(
+        [
+            done(&item("same-1", results(&repeated))),
+            done(&item("same-1", results(&repeated))),
+            completed(&item("same-1", results(&repeated))),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output, expected(&repeated));
+    assert_eq!(output.matches("Hit 1\n").count(), 2, "{output}");
+    assert_eq!(output.matches("Hit 2\n").count(), 1, "{output}");
+
+    // Different content: neither snapshot replaces the other, both stay in
+    // first-seen order and no URL is deduplicated away.
+    let output = codex_search_run(
+        [
+            done(&item("diff-1", results(&[1]))),
+            completed(&item("diff-1", results(&[2]))),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output, expected(&[1, 2]));
+
+    // Overlapping but not prefix-related lists keep both copies of the shared
+    // hit rather than dropping either snapshot's data.
+    let output = codex_search_run(
+        [
+            done(&item("overlap-1", results(&[1, 2]))),
+            completed(&item("overlap-1", results(&[2, 3]))),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output, expected(&[1, 2, 2, 3]));
+}
+
+#[tokio::test]
+async fn codex_search_same_id_snapshots_merge_source_urls_without_deduping_or_reordering() {
+    let item = |id: &str, sources: serde_json::Value| {
+        json!({
+            "type": "web_search_call",
+            "id": id,
+            "status": "completed",
+            "action": {"type": "search", "query": "q", "queries": ["q"], "sources": sources},
+            "results": []
+        })
+    };
+    let done = |item: &serde_json::Value| {
+        codex_search_sse(json!({"type": "response.output_item.done", "item": item}))
+    };
+    let completed = |item: &serde_json::Value| {
+        codex_search_sse(json!({
+            "type": "response.completed",
+            "response": {"output": [item]}
+        }))
+    };
+
+    // Full source URLs from output_item.done stay when the terminal copy for
+    // the same id carries only a shorter non-empty prefix.
+    let all = json!([
+        "https://s1.example/a",
+        "https://s2.example/b",
+        "https://s3.example/c"
+    ]);
+    let output = codex_search_run(
+        [
+            done(&item("sources-long", all.clone())),
+            completed(&item("sources-long", json!(["https://s1.example/a"]))),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        output,
+        "query: q\n\nsource: https://s1.example/a\n\nsource: https://s2.example/b\n\nsource: https://s3.example/c"
+    );
+
+    // Identical source snapshots keep each URL once, in order.
+    let output = codex_search_run(
+        [
+            done(&item("sources-same", all.clone())),
+            completed(&item("sources-same", all.clone())),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        output,
+        "query: q\n\nsource: https://s1.example/a\n\nsource: https://s2.example/b\n\nsource: https://s3.example/c"
+    );
+
+    // Different source URLs are both kept in first-seen order.
+    let output = codex_search_run(
+        [
+            done(&item("sources-diff", json!(["https://a.example/"]))),
+            completed(&item("sources-diff", json!(["https://b.example/"]))),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        output,
+        "query: q\n\nsource: https://a.example/\n\nsource: https://b.example/"
+    );
+
+    // Repeated identical URLs returned by one search survive every snapshot.
+    let repeated = json!([
+        "https://dup.example/",
+        "https://dup.example/",
+        "https://other.example/"
+    ]);
+    let output = codex_search_run(
+        [
+            done(&item("sources-dup", repeated.clone())),
+            done(&item("sources-dup", repeated.clone())),
+            completed(&item("sources-dup", repeated.clone())),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        output,
+        "query: q\n\nsource: https://dup.example/\n\nsource: https://dup.example/\n\nsource: https://other.example/"
+    );
+}
+
+#[tokio::test]
+async fn codex_search_errors_are_explicit_for_missing_incomplete_failed_and_sourceless_results() {
+    let valid_item = |extra: serde_json::Value, results: serde_json::Value| {
+        let mut item = json!({
+            "type": "web_search_call",
+            "id": "s-1",
+            "status": "completed",
+            "action": {
+                "type": "search",
+                "query": "q",
+                "queries": ["q"],
+                "sources": []
+            },
+            "results": results
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            item[key.as_str()] = value.clone();
+        }
+        item
+    };
+    let one_result = json!([{"type": "text_result", "title": "T", "url": "https://ok.example/", "snippet": "S"}]);
+    let cases: Vec<(String, &str)> = vec![
+        (
+            [
+                codex_search_sse(json!({"type": "response.output_text.delta", "delta": "SECRET ANSWER"})),
+                codex_search_sse(json!({"type": "response.output_item.done", "item": {
+                    "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "SECRET ANSWER"}]
+                }})),
+                codex_search_sse(json!({"type": "response.completed", "response": {"output": []}})),
+            ]
+            .concat(),
+            "no search call",
+        ),
+        (
+            [
+                codex_search_sse(json!({"type": "response.output_item.done", "item": valid_item(json!({"status": "in_progress"}), one_result.clone())})),
+                codex_search_sse(json!({"type": "response.completed", "response": {}})),
+            ]
+            .concat(),
+            "not completed",
+        ),
+        (
+            [
+                codex_search_sse(json!({"type": "response.output_item.done", "item": valid_item(json!({"status": "incomplete"}), one_result.clone())})),
+                codex_search_sse(json!({"type": "response.completed", "response": {}})),
+            ]
+            .concat(),
+            "not completed",
+        ),
+        (
+            [
+                codex_search_sse(json!({"type": "response.output_item.done", "item": valid_item(json!({"action": {"type": "open_page", "query": "q", "queries": ["q"], "sources": []}}), one_result.clone())})),
+                codex_search_sse(json!({"type": "response.completed", "response": {}})),
+            ]
+            .concat(),
+            "did not perform a search",
+        ),
+        (
+            [
+                codex_search_sse(json!({"type": "response.output_item.done", "item": valid_item(json!({"action": {"type": "search", "query": "", "queries": [], "sources": []}}), one_result.clone())})),
+                codex_search_sse(json!({"type": "response.completed", "response": {}})),
+            ]
+            .concat(),
+            "no search query",
+        ),
+        (
+            [
+                codex_search_sse(json!({"type": "response.output_item.done", "item": valid_item(json!({}), json!([]))})),
+                codex_search_sse(json!({"type": "response.completed", "response": {}})),
+            ]
+            .concat(),
+            "no sources",
+        ),
+        // Failure events carry a forged model body and sensitive placeholders
+        // (message text, response body, provider status values): the error
+        // may name only the known event type, never any of that raw content.
+        (
+            codex_search_sse(json!({
+                "type": "response.failed",
+                "error": {"message": "failed reason SENSITIVE-EVENT-PLACEHOLDER"},
+                "response": {
+                    "status": "failed",
+                    "error": {"message": "failed reason SENSITIVE-EVENT-PLACEHOLDER"},
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "FORGED MODEL BODY"}]
+                    }]
+                }
+            })),
+            "Codex web search failed (response.failed)",
+        ),
+        (
+            codex_search_sse(json!({
+                "type": "response.incomplete",
+                "error": {"message": "failed reason SENSITIVE-EVENT-PLACEHOLDER"},
+                "response": {
+                    "status": "incomplete SENSITIVE-EVENT-PLACEHOLDER",
+                    "incomplete_details": {"reason": "max_output_tokens SENSITIVE-EVENT-PLACEHOLDER"},
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "FORGED MODEL BODY"}]
+                    }]
+                }
+            })),
+            "Codex web search failed (response.incomplete)",
+        ),
+        (
+            codex_search_sse(json!({
+                "type": "response.error",
+                "error": {"message": "response reason SENSITIVE-EVENT-PLACEHOLDER"},
+                "message": "response reason SENSITIVE-EVENT-PLACEHOLDER",
+                "response": {"output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "FORGED MODEL BODY"}]
+                }]}
+            })),
+            "Codex web search failed (response.error)",
+        ),
+        (
+            codex_search_sse(json!({
+                "type": "error",
+                "message": "explicit reason SENSITIVE-EVENT-PLACEHOLDER",
+                "error": {"message": "explicit reason SENSITIVE-EVENT-PLACEHOLDER"},
+                "response": {"output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "FORGED MODEL BODY"}]
+                }]}
+            })),
+            "Codex web search failed (error)",
+        ),
+        (
+            codex_search_sse(json!({"type": "response.output_item.done", "item": valid_item(json!({}), one_result.clone())})),
+            "before response.completed",
+        ),
+        (
+            "data: {not-json}\n\n".into(),
+            "cannot decode Codex web search event",
+        ),
+    ];
+    // Raw content that must never reach the error: generated text, provider
+    // message/reason values, raw status values and sensitive placeholders.
+    let forbidden = [
+        "SECRET ANSWER",
+        "FORGED MODEL BODY",
+        "failed reason",
+        "response reason",
+        "explicit reason",
+        "max_output_tokens",
+        "SENSITIVE-EVENT-PLACEHOLDER",
+        "in_progress",
+    ];
+    for (body, expected) in cases {
+        let error = codex_search_run(body).await.unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains(expected), "expected {expected:?} in {text:?}");
+        for raw in forbidden {
+            assert!(!text.contains(raw), "error must not leak {raw:?}: {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn codex_search_http_failure_and_redirect_are_safe_and_isolated() {
+    // HTTP 500: clear status, no response body echoed.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/responses", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_codex_search_request(&mut stream).await;
+        let body = "secret-provider-body-token SENSITIVE-HTTP-PLACEHOLDER";
+        let response = format!(
+            "HTTP/1.1 500 Forged Reason SENSITIVE-STATUS-PLACEHOLDER\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let auth = crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json"));
+    let error = codex_web_search_with_endpoint(
+        &codex_search_test_client(),
+        Duration::from_secs(2),
+        &endpoint,
+        &auth,
+        "gpt-6-luna",
+        "exact query",
+    )
+    .await
+    .unwrap_err();
+    server.await.unwrap();
+    let text = format!("{error:#}");
+    assert!(text.contains("HTTP 500"), "{text}");
+    // Only the HTTP number is reported: no reason phrase, body or placeholders.
+    for raw in [
+        "secret-provider-body-token",
+        "SENSITIVE-HTTP-PLACEHOLDER",
+        "SENSITIVE-STATUS-PLACEHOLDER",
+        "Forged Reason",
+    ] {
+        assert!(!text.contains(raw), "error must not leak {raw:?}: {text}");
+    }
+
+    // Redirect: the OAuth-bearing request is never forwarded.
+    let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    target.set_nonblocking(true).unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/responses", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_codex_search_request(&mut stream).await;
+        let response = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/responses\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+    let error = codex_web_search_with_endpoint(
+        &codex_search_test_client(),
+        Duration::from_secs(2),
+        &endpoint,
+        &auth,
+        "gpt-6-luna",
+        "exact query",
+    )
+    .await
+    .unwrap_err();
+    server.await.unwrap();
+    let text = format!("{error:#}");
+    assert!(text.contains("HTTP 302"), "{text}");
+    assert!(
+        target.accept().is_err(),
+        "redirect target must never receive the OAuth request"
+    );
+}
+
+#[tokio::test]
+async fn codex_search_reuses_chatgpt_login_and_refreshes_once_on_401() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let endpoint = format!("{base}/responses");
+    let token_endpoint = format!("{base}/token");
+    let sse = [
+        codex_search_sse(json!({"type": "response.output_item.done", "item": {
+            "type": "web_search_call",
+            "id": "s-1",
+            "status": "completed",
+            "action": {"type": "search", "query": "exact query", "queries": ["exact query"], "sources": []},
+            "results": [{"type": "text_result", "title": "T", "url": "https://ok.example/", "snippet": "S"}]
+        }})),
+        codex_search_sse(json!({"type": "response.completed", "response": {}})),
+    ]
+    .concat();
+    let server = tokio::spawn(async move {
+        let (mut first, _) = listener.accept().await.unwrap();
+        let (head, _) = read_codex_search_request(&mut first).await;
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("authorization: bearer access"),
+            "{head}"
+        );
+        first
+            .write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let (mut token, _) = listener.accept().await.unwrap();
+        let (token_head, token_body) = read_codex_search_request(&mut token).await;
+        assert!(
+            token_head.starts_with("POST /token HTTP/1.1"),
+            "{token_head}"
+        );
+        assert_eq!(token_body["refresh_token"], "refresh");
+        let refresh = r#"{"access_token":"rotated-access","refresh_token":"rotated-refresh"}"#;
+        token
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    refresh.len(),
+                    refresh
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let (mut second, _) = listener.accept().await.unwrap();
+        let (second_head, _) = read_codex_search_request(&mut second).await;
+        assert!(
+            second_head
+                .to_ascii_lowercase()
+                .contains("authorization: bearer rotated-access"),
+            "{second_head}"
+        );
+        second
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let auth = crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json"))
+        .with_token_endpoint(token_endpoint);
+    let output = codex_web_search_with_endpoint(
+        &codex_search_test_client(),
+        Duration::from_secs(2),
+        &endpoint,
+        &auth,
+        "gpt-6-luna",
+        "exact query",
+    )
+    .await
+    .unwrap();
+    server.await.unwrap();
+    assert!(output.contains("query: exact query"), "{output}");
+    assert_eq!(
+        auth.current_access_token_and_account().await.unwrap().0,
+        "rotated-access"
+    );
+}

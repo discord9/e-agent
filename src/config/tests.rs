@@ -4162,3 +4162,129 @@ model = "codex"
         .to_string();
     assert!(error.contains("unsupported api_format"), "{error}");
 }
+
+/// `[web_search] provider = "codex"`: fixed endpoint (no base_url), existing
+/// ChatGPT login (no search key), optional model defaulting to gpt-6-luna.
+/// A DeepSeek fetch may still pair with it, and only then may a key appear.
+#[test]
+fn web_search_codex_search_provider_defaults_model_and_validates() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("ds-key"), "  deepseek-secret\n").unwrap();
+    let config_for = |section: &str| {
+        let path = write_config(
+            temp.path(),
+            &format!(
+                r#"
+default = "kimi/k3"
+[providers.kimi]
+base_url = "https://x"
+api_key_file = "ds-key"
+[models."kimi/k3"]
+model = "k3"
+[web_search]
+provider = "codex"
+{section}"#
+            ),
+        );
+        Config::from_path(&path).unwrap()
+    };
+
+    // Default model, no credential required for the search itself.
+    let config = config_for("");
+    assert_eq!(
+        config.web_search_provider().unwrap(),
+        Some(WebSearchProvider::Codex {
+            model: "gpt-6-luna".into()
+        })
+    );
+    assert_eq!(config.web_search_key().unwrap(), None);
+    assert_eq!(
+        config.web_fetch_provider().unwrap(),
+        Some(WebFetchProvider::Local)
+    );
+
+    // Explicit model is trimmed; a blank model falls back to the default.
+    for (section, expected) in [
+        ("model = \"  custom-codex-model  \"\n", "custom-codex-model"),
+        ("model = \"   \"\n", "gpt-6-luna"),
+    ] {
+        let config = config_for(section);
+        assert_eq!(
+            config.web_search_provider().unwrap(),
+            Some(WebSearchProvider::Codex {
+                model: expected.into()
+            }),
+            "{section}"
+        );
+    }
+
+    // `base_url` is rejected: the Codex endpoint is fixed.
+    for base_url in [
+        "base_url = \"https://proxy.example\"\n",
+        "base_url = \"https://chatgpt.com/backend-api/codex/responses\"\n",
+    ] {
+        let error = config_for(base_url)
+            .web_search_provider()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("must not set `base_url`"), "{error}");
+    }
+
+    // A search key is rejected unless the independent DeepSeek fetch needs it.
+    for key_field in [
+        "api_key_file = \"ds-key\"\n",
+        "api_key_env = \"E_AGENT_TEST_CODEX_SEARCH_KEY\"\n",
+        "fetch_provider = \"local\"\napi_key_file = \"ds-key\"\n",
+    ] {
+        let error = config_for(key_field)
+            .web_search_provider()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("must not set"), "{key_field}: {error}");
+    }
+
+    // `fetch_provider = "deepseek"` may pair with a Codex search and then
+    // resolves the DeepSeek key from the same section.
+    let config = config_for("fetch_provider = \"deepseek\"\napi_key_file = \"ds-key\"\n");
+    assert_eq!(
+        config.web_search_provider().unwrap(),
+        Some(WebSearchProvider::Codex {
+            model: "gpt-6-luna".into()
+        })
+    );
+    assert_eq!(
+        config.web_fetch_provider().unwrap(),
+        Some(WebFetchProvider::Deepseek)
+    );
+    assert_eq!(
+        config.web_search_key().unwrap(),
+        Some("deepseek-secret".into())
+    );
+    // A DeepSeek fetch without a key remains a config error.
+    let error = config_for("fetch_provider = \"deepseek\"\n")
+        .web_search_key()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("exactly one"), "{error}");
+
+    // An unknown provider error names codex as an accepted value.
+    let config = write_config(
+        temp.path(),
+        r#"
+default = "kimi/k3"
+[providers.kimi]
+base_url = "https://x"
+api_key_file = "ds-key"
+[models."kimi/k3"]
+model = "k3"
+[web_search]
+provider = "google"
+"#,
+    );
+    let error = Config::from_path(&config)
+        .unwrap()
+        .web_search_provider()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("`codex`"), "{error}");
+}

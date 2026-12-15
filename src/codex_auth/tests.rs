@@ -939,3 +939,54 @@ async fn final_failed_exchange_adopts_fresh_login_without_a_third_exchange() {
         ("c-access".into(), "c-account".into())
     );
 }
+
+#[tokio::test]
+async fn refresh_rejects_redirects_without_forwarding_refresh_token() {
+    for status in [307, 308] {
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_endpoint = format!("http://{}/token", target.local_addr().unwrap());
+        let target_server = tokio::spawn(async move {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), target.accept())
+                    .await
+                    .is_err(),
+                "a redirect target must never receive the refresh request"
+            );
+        });
+        let redirect_response = format!(
+            "HTTP/1.1 {status} Redirect\r\nLocation: {target_endpoint}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut stream).await;
+            stream
+                .write_all(redirect_response.as_bytes())
+                .await
+                .unwrap();
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("auth.json");
+        let data = AuthFile {
+            tokens: Tokens {
+                id_token: "old-id".into(),
+                access_token: "old-access".into(),
+                refresh_token: "old-refresh".into(),
+                account_id: Some("account".into()),
+            },
+            last_refresh: Utc::now() - ChronoDuration::days(9),
+        };
+        save_file(&path, &data).unwrap();
+        let auth = CodexAuth::from_file(path, data)
+            .unwrap()
+            .with_token_endpoint(endpoint);
+        let error = auth.refresh_if_needed(false, None).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains(&status.to_string()),
+            "status {status}: {error}"
+        );
+        target_server.await.unwrap();
+    }
+}
