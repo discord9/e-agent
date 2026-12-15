@@ -649,9 +649,10 @@ impl CodexSearchItem {
 }
 
 /// One standalone Codex `web_search` on the existing ChatGPT login. Errors are
-/// safe to show to the model: they name the failure (login, HTTP status,
-/// stream failure, no completed search, no sources) without echoing response
-/// bodies, request headers or credentials.
+/// safe to show to the model: they name only a fixed category, an HTTP number
+/// or a known failure event type (login, HTTP status, stream failure, no
+/// completed search, no sources) without echoing response bodies, provider
+/// status values, underlying error chains, request headers or credentials.
 pub(crate) async fn codex_web_search(
     client: &reqwest::Client,
     timeout: Duration,
@@ -684,14 +685,17 @@ async fn codex_web_search_with_endpoint(
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
         auth.refresh_after_unauthorized(&rejected_token)
             .await
-            .context("Codex web search ChatGPT login refresh failed")?;
+            .map_err(|_| {
+                anyhow!("Codex web search ChatGPT login refresh failed; run `e-agent login`")
+            })?;
         response = send_codex_web_search(client, timeout, endpoint, auth, &request, false)
             .await?
             .0;
     }
     let status = response.status();
     if !status.is_success() {
-        bail!("Codex web search failed with HTTP {status}");
+        // Numeric status only: no reason phrase, body or provider value.
+        bail!("Codex web search failed with HTTP {}", status.as_u16());
     }
     consume_codex_web_search(response).await
 }
@@ -709,7 +713,7 @@ async fn send_codex_web_search(
     } else {
         auth.current_access_token_and_account().await
     }
-    .context("Codex web search ChatGPT login failed")?;
+    .map_err(|_| anyhow!("Codex web search ChatGPT login failed; run `e-agent login`"))?;
     let response = client
         .post(endpoint)
         .timeout(timeout)
@@ -730,12 +734,12 @@ async fn consume_codex_web_search(response: reqwest::Response) -> anyhow::Result
     let mut completed = false;
     let mut events = response.bytes_stream().eventsource();
     while let Some(event) = events.next().await {
-        let event = event.context("cannot parse Codex web search event")?;
+        let event = event.map_err(|_| anyhow!("cannot parse Codex web search event"))?;
         if event.data == "[DONE]" {
             break;
         }
-        let value: Value =
-            serde_json::from_str(&event.data).context("cannot decode Codex web search event")?;
+        let value: Value = serde_json::from_str(&event.data)
+            .map_err(|_| anyhow!("cannot decode Codex web search event"))?;
         let kind = value
             .get("type")
             .and_then(Value::as_str)
@@ -762,11 +766,11 @@ async fn consume_codex_web_search(response: reqwest::Response) -> anyhow::Result
                 }
                 completed = true;
             }
+            // Only the known event type is reported: `error.message`, the
+            // `response` payload and any provider status/reason values stay
+            // out of the error, so generated model text never reaches it.
             "response.failed" | "response.incomplete" | "error" | "response.error" => {
-                bail!(
-                    "Codex web search failed ({kind}): {}",
-                    provider_error(&value)
-                )
+                bail!("Codex web search failed ({kind})")
             }
             // Generated answer text, citations and reasoning are deliberately
             // ignored: this tool returns search hits only.
@@ -891,10 +895,9 @@ fn project_codex_search_items(items: &[CodexSearchItem]) -> anyhow::Result<Strin
     let mut blocks = Vec::new();
     let mut any_source = false;
     for item in items {
-        let status = item.status.as_deref().unwrap_or("");
-        if status != "completed" {
-            let status = if status.is_empty() { "missing" } else { status };
-            bail!("Codex web search call was not completed (status: {status})");
+        // The provider-supplied status value is never echoed.
+        if item.status.as_deref() != Some("completed") {
+            bail!("Codex web search call was not completed");
         }
         if item.action_type.as_deref() != Some("search") {
             bail!("Codex web search call did not perform a search");

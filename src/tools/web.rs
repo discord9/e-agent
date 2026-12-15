@@ -638,13 +638,15 @@ impl WebSearch {
     /// loaded per call, so it is independent of the main model profile and
     /// picks up a login created or refreshed after startup.
     async fn execute_codex(&self, model: &str, query: &str) -> Result<ToolOutput, String> {
-        let auth = crate::codex_auth::CodexAuth::load().map_err(|error| {
-            format!("web search requires a ChatGPT login (run `e-agent login`): {error:#}")
-        })?;
+        // Errors stay model-facing: only fixed categories/hints, the HTTP
+        // number and known failure event types — never the auth file path,
+        // parse errors, response bodies or any underlying error chain.
+        let auth = crate::codex_auth::CodexAuth::load()
+            .map_err(|_| "web search requires a ChatGPT login (run `e-agent login`)".to_string())?;
         let output =
             crate::codex::codex_web_search(&self.client, self.timeout, &auth, model, query)
                 .await
-                .map_err(|error| format!("{error:#}"))?;
+                .map_err(|error| error.to_string())?;
         // Deliberately not truncated: oversized tool text is bounded by the
         // existing recoverable `read_output` projection in the agent request
         // path, never dropped silently here.

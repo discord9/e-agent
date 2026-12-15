@@ -1634,21 +1634,66 @@ async fn codex_search_errors_are_explicit_for_missing_incomplete_failed_and_sour
             .concat(),
             "no sources",
         ),
+        // Failure events carry a forged model body and sensitive placeholders
+        // (message text, response body, provider status values): the error
+        // may name only the known event type, never any of that raw content.
         (
-            codex_search_sse(json!({"type": "response.failed", "error": {"message": "failed reason"}})),
-            "failed reason",
+            codex_search_sse(json!({
+                "type": "response.failed",
+                "error": {"message": "failed reason SENSITIVE-EVENT-PLACEHOLDER"},
+                "response": {
+                    "status": "failed",
+                    "error": {"message": "failed reason SENSITIVE-EVENT-PLACEHOLDER"},
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "FORGED MODEL BODY"}]
+                    }]
+                }
+            })),
+            "Codex web search failed (response.failed)",
         ),
         (
-            codex_search_sse(json!({"type": "response.incomplete", "response": {"incomplete_details": {"reason": "max_output_tokens"}}})),
-            "max_output_tokens",
+            codex_search_sse(json!({
+                "type": "response.incomplete",
+                "error": {"message": "failed reason SENSITIVE-EVENT-PLACEHOLDER"},
+                "response": {
+                    "status": "incomplete SENSITIVE-EVENT-PLACEHOLDER",
+                    "incomplete_details": {"reason": "max_output_tokens SENSITIVE-EVENT-PLACEHOLDER"},
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "FORGED MODEL BODY"}]
+                    }]
+                }
+            })),
+            "Codex web search failed (response.incomplete)",
         ),
         (
-            codex_search_sse(json!({"type": "response.error", "error": {"message": "response reason"}})),
-            "response reason",
+            codex_search_sse(json!({
+                "type": "response.error",
+                "error": {"message": "response reason SENSITIVE-EVENT-PLACEHOLDER"},
+                "message": "response reason SENSITIVE-EVENT-PLACEHOLDER",
+                "response": {"output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "FORGED MODEL BODY"}]
+                }]}
+            })),
+            "Codex web search failed (response.error)",
         ),
         (
-            codex_search_sse(json!({"type": "error", "message": "explicit reason"})),
-            "explicit reason",
+            codex_search_sse(json!({
+                "type": "error",
+                "message": "explicit reason SENSITIVE-EVENT-PLACEHOLDER",
+                "error": {"message": "explicit reason SENSITIVE-EVENT-PLACEHOLDER"},
+                "response": {"output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "FORGED MODEL BODY"}]
+                }]}
+            })),
+            "Codex web search failed (error)",
         ),
         (
             codex_search_sse(json!({"type": "response.output_item.done", "item": valid_item(json!({}), one_result.clone())})),
@@ -1659,14 +1704,25 @@ async fn codex_search_errors_are_explicit_for_missing_incomplete_failed_and_sour
             "cannot decode Codex web search event",
         ),
     ];
+    // Raw content that must never reach the error: generated text, provider
+    // message/reason values, raw status values and sensitive placeholders.
+    let forbidden = [
+        "SECRET ANSWER",
+        "FORGED MODEL BODY",
+        "failed reason",
+        "response reason",
+        "explicit reason",
+        "max_output_tokens",
+        "SENSITIVE-EVENT-PLACEHOLDER",
+        "in_progress",
+    ];
     for (body, expected) in cases {
         let error = codex_search_run(body).await.unwrap_err();
         let text = format!("{error:#}");
         assert!(text.contains(expected), "expected {expected:?} in {text:?}");
-        assert!(
-            !text.contains("SECRET ANSWER"),
-            "error must not leak generated body: {text}"
-        );
+        for raw in forbidden {
+            assert!(!text.contains(raw), "error must not leak {raw:?}: {text}");
+        }
     }
 }
 
@@ -1678,9 +1734,9 @@ async fn codex_search_http_failure_and_redirect_are_safe_and_isolated() {
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let _ = read_codex_search_request(&mut stream).await;
-        let body = "secret-provider-body-token";
+        let body = "secret-provider-body-token SENSITIVE-HTTP-PLACEHOLDER";
         let response = format!(
-            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 500 Forged Reason SENSITIVE-STATUS-PLACEHOLDER\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );
@@ -1701,7 +1757,15 @@ async fn codex_search_http_failure_and_redirect_are_safe_and_isolated() {
     server.await.unwrap();
     let text = format!("{error:#}");
     assert!(text.contains("HTTP 500"), "{text}");
-    assert!(!text.contains("secret-provider-body-token"), "{text}");
+    // Only the HTTP number is reported: no reason phrase, body or placeholders.
+    for raw in [
+        "secret-provider-body-token",
+        "SENSITIVE-HTTP-PLACEHOLDER",
+        "SENSITIVE-STATUS-PLACEHOLDER",
+        "Forged Reason",
+    ] {
+        assert!(!text.contains(raw), "error must not leak {raw:?}: {text}");
+    }
 
     // Redirect: the OAuth-bearing request is never forwarded.
     let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
