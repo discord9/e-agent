@@ -46,7 +46,7 @@ pub(super) const WEB_FETCH_ACCEPT: &str =
 pub(super) const WEB_FETCH_ERROR_REASON_LIMIT: usize = 512;
 
 /// The resolved web backend: each variant owns the credential and URL(s) it
-/// needs. Exactly three concrete shapes, so this is an enum rather than a
+/// needs. Exactly four concrete shapes, so this is an enum rather than a
 /// trait.
 pub(super) enum WebBackend {
     /// Exa (the default provider): POST `{endpoint}` with the API key.
@@ -57,6 +57,9 @@ pub(super) enum WebBackend {
     /// both with the same API key; the fetch endpoint is only used by
     /// `WebFetch::Deepseek` (see `[web_search] fetch_provider`).
     Deepseek { api_key: String, base: String },
+    /// Codex: one standalone request on the existing ChatGPT login, at the
+    /// fixed Codex endpoint (see [`crate::codex::codex_web_search`]).
+    Codex { model: String },
 }
 
 pub(super) struct WebSearch {
@@ -159,6 +162,13 @@ impl WebSearch {
             api_key,
             base: DEEPSEEK_API_BASE.into(),
         })
+    }
+
+    /// Codex web search: the model is already resolved (default
+    /// `gpt-6-luna`), credentials come from the existing ChatGPT login, and
+    /// the endpoint is fixed.
+    pub(super) fn codex(model: String) -> Self {
+        Self::with_backend(WebBackend::Codex { model })
     }
 
     fn with_backend(backend: WebBackend) -> Self {
@@ -339,6 +349,7 @@ impl Tool for WebSearch {
             WebBackend::Deepseek { api_key, base } => {
                 self.execute_deepseek(api_key, base, query).await
             }
+            WebBackend::Codex { model } => self.execute_codex(model, query).await,
         }
     }
 }
@@ -620,6 +631,24 @@ impl WebSearch {
             entries.join("\n\n")
         };
         Ok(ToolOutput::text(truncate_utf8(output, OUTPUT_LIMIT)))
+    }
+
+    /// Codex: load the existing ChatGPT login and issue one standalone
+    /// `web_search` request through the fixed Codex endpoint. The login is
+    /// loaded per call, so it is independent of the main model profile and
+    /// picks up a login created or refreshed after startup.
+    async fn execute_codex(&self, model: &str, query: &str) -> Result<ToolOutput, String> {
+        let auth = crate::codex_auth::CodexAuth::load().map_err(|error| {
+            format!("web search requires a ChatGPT login (run `e-agent login`): {error:#}")
+        })?;
+        let output =
+            crate::codex::codex_web_search(&self.client, self.timeout, &auth, model, query)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
+        // Deliberately not truncated: oversized tool text is bounded by the
+        // existing recoverable `read_output` projection in the agent request
+        // path, never dropped silently here.
+        Ok(ToolOutput::text(output))
     }
 
     /// DeepSeek: POST the query to `{base}/v1/tools/search` with

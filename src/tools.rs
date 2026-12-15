@@ -3,6 +3,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::agent::{Tool, ToolOutput, ToolSpec};
+use crate::config::DEFAULT_CODEX_WEB_SEARCH_MODEL;
 use crate::workspace::Workspace;
 
 mod acp;
@@ -77,13 +78,14 @@ const READ_LIMIT: usize = 64 * 1024;
 const DEFAULT_READ_LINES: usize = 2000;
 const OUTPUT_LIMIT: usize = 64 * 1024;
 
-/// Resolved web-search backend: the Exa API key, a SearXNG base URL, or a
-/// DeepSeek API key (which serves `web_search`).
+/// Resolved web-search backend: the Exa API key, a SearXNG base URL, a
+/// DeepSeek API key, or the Codex standalone backend (ChatGPT login, fixed
+/// endpoint, configured model).
 /// The session factory resolves `[web_search]` once at startup and hands
 /// the setting over via the process environment (see
-/// [`SEARXNG_BASE_URL_ENV`] and [`DEEPSEEK_API_KEY_ENV`]); the registration
-/// helpers below take it explicitly, so every backend stays testable without
-/// touching the env.
+/// [`SEARXNG_BASE_URL_ENV`], [`DEEPSEEK_API_KEY_ENV`] and
+/// [`CODEX_SEARCH_MODEL_ENV`]); the registration helpers below take it
+/// explicitly, so every backend stays testable without touching the env.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WebSearchSource {
     /// Exa (the default provider): the API key.
@@ -93,6 +95,9 @@ pub(super) enum WebSearchSource {
     Searxng(String),
     /// DeepSeek: the API key used by `tools/search`.
     Deepseek(String),
+    /// Codex: one standalone `web_search` request on the existing ChatGPT
+    /// login; `model` is already resolved (default `gpt-6-luna`).
+    Codex { model: String },
 }
 
 impl WebSearchSource {
@@ -112,6 +117,15 @@ impl WebSearchSource {
             Self::Deepseek(key) => {
                 let key = key.trim().to_owned();
                 (!key.is_empty()).then(|| Box::new(WebSearch::deepseek(key)) as Box<dyn Tool>)
+            }
+            Self::Codex { model } => {
+                let model = model.trim();
+                let model = if model.is_empty() {
+                    DEFAULT_CODEX_WEB_SEARCH_MODEL
+                } else {
+                    model
+                };
+                Some(Box::new(WebSearch::codex(model.to_owned())) as Box<dyn Tool>)
             }
         }
     }
@@ -188,13 +202,20 @@ pub(crate) const SANDBOX_SECRET_ENV: &[&str] = &[
 ];
 
 /// Internal transport for the config-selected `web_search` provider: the
-/// session factory sets it to `exa`, `searxng` or `deepseek` so the backend
-/// is explicit instead of inferred from whichever credential happens to be
-/// present (`provider = "searxng"` with a DeepSeek credential for the fetch
-/// would otherwise capture the search backend too). Internal plumbing, never
-/// a user-facing knob; the value is a selector, not a credential, so it is
-/// not in [`SANDBOX_SECRET_ENV`].
+/// session factory sets it to `exa`, `searxng`, `deepseek` or `codex` so the
+/// backend is explicit instead of inferred from whichever credential happens
+/// to be present (`provider = "searxng"` with a DeepSeek credential for the
+/// fetch would otherwise capture the search backend too). Internal plumbing,
+/// never a user-facing knob; the value is a selector, not a credential, so it
+/// is not in [`SANDBOX_SECRET_ENV`].
 pub(crate) const WEB_SEARCH_PROVIDER_ENV: &str = "E_AGENT_WEB_SEARCH";
+
+/// Internal transport for the config-selected Codex web-search model:
+/// `[web_search] provider = "codex"` resolves its model at startup and passes
+/// it here so subagent sessions, which load no global config, use the same
+/// backend. Internal plumbing, never a user-facing knob and never a
+/// credential.
+pub(crate) const CODEX_SEARCH_MODEL_ENV: &str = "E_AGENT_CODEX_SEARCH_MODEL";
 
 /// Internal transport for the config-selected `web_fetch` backend: `deepseek`
 /// when `[web_search] fetch_provider = "deepseek"`, absent otherwise (the
@@ -208,6 +229,7 @@ pub(crate) const WEB_FETCH_PROVIDER_ENV: &str = "E_AGENT_WEB_FETCH";
 fn web_search_source_from_env() -> Option<WebSearchSource> {
     web_search_source_from(
         std::env::var(WEB_SEARCH_PROVIDER_ENV).ok(),
+        std::env::var(CODEX_SEARCH_MODEL_ENV).ok(),
         std::env::var(DEEPSEEK_API_KEY_ENV).ok(),
         std::env::var(SEARXNG_BASE_URL_ENV).ok(),
         std::env::var("EXA_API_KEY").ok(),
@@ -221,6 +243,7 @@ fn web_search_source_from_env() -> Option<WebSearchSource> {
 /// different provider: the choice was explicit.
 fn web_search_source_from(
     provider: Option<String>,
+    codex_model: Option<String>,
     deepseek_key: Option<String>,
     searxng_base_url: Option<String>,
     exa_key: Option<String>,
@@ -234,6 +257,12 @@ fn web_search_source_from(
         Some("exa") => return usable(exa_key).map(WebSearchSource::Exa),
         Some("searxng") => return usable(searxng_base_url).map(WebSearchSource::Searxng),
         Some("deepseek") => return usable(deepseek_key).map(WebSearchSource::Deepseek),
+        Some("codex") => {
+            return Some(WebSearchSource::Codex {
+                model: usable(codex_model)
+                    .unwrap_or_else(|| DEFAULT_CODEX_WEB_SEARCH_MODEL.to_owned()),
+            });
+        }
         // Absent, blank or unknown (config validation owns the values).
         _ => {}
     }

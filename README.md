@@ -1067,8 +1067,30 @@ credential and profile values instead of `OPENAI_*`; see [Run](#run).
 
 `web_search` and `web_fetch` are registered together as soon as one web-search
 source is usable: `EXA_API_KEY`, `[web_search] provider = "searxng"` plus a
-`base_url`, or `provider = "deepseek"` plus a credential. With no usable source
+`base_url`, `provider = "deepseek"` plus a credential, or `provider = "codex"`
+(the existing ChatGPT login is used at call time). With no usable source
 neither tool exists, and a blank credential registers nothing.
+
+`[web_search] provider = "codex"` uses the existing ChatGPT login (`e-agent
+login`) for a single standalone Codex `web_search` request. It works with any
+main model profile and accepts no `base_url` or `api_key_file` / `api_key_env`
+for the search. The optional `model` defaults to `gpt-6-luna`:
+
+```toml
+[web_search]
+provider = "codex"
+model = "gpt-6-luna"   # optional; this is the default
+```
+
+The request is isolated from the main conversation: fixed Codex endpoint and
+headers, no conversation history or project context, no redirects, and
+`web_search` is the only tool offered. Only completed search calls are
+returned: the actual query/queries plus each hit's title, URL and snippet
+verbatim (or URL-only `sources` when a call has no `results`). Generated
+answer text, citations and reasoning are discarded. A missing ChatGPT login,
+HTTP/stream failure, incomplete or non-search call, or a response with no
+search/sources returns an explicit error; oversized output is left for the
+normal recoverable `read_output` path rather than truncated by the tool.
 
 `web_fetch` is a single-URL fetch performed by this process: it GETs the URL
 over the network this process already has, follows at most 5 redirects, and

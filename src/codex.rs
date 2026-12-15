@@ -567,6 +567,380 @@ fn provider_error(value: &Value) -> String {
         .unwrap_or_else(|| preview(&value.to_string(), 500))
 }
 
+/// Fixed ChatGPT Codex endpoint for the standalone `web_search` backend. The
+/// OAuth bearer is sent only here: the address is not configurable, it is
+/// never derived from a provider `base_url`, and the request client never
+/// follows redirects.
+pub(crate) const CODEX_WEB_SEARCH_ENDPOINT: &str = RESPONSES_URL;
+/// The standalone search instruction: the backend must search the exact
+/// query verbatim and must not answer or summarize it.
+pub(crate) const CODEX_WEB_SEARCH_INSTRUCTIONS: &str =
+    "Use web_search with the user's exact query verbatim. Do not summarize or answer.";
+
+/// One standalone Codex `web_search` request body: no conversation history,
+/// no project/system context, and no tool other than `web_search`.
+#[derive(Serialize)]
+struct CodexWebSearchRequest<'a> {
+    model: &'a str,
+    instructions: &'static str,
+    input: Vec<Value>,
+    tools: Vec<Value>,
+    tool_choice: &'static str,
+    parallel_tool_calls: bool,
+    store: bool,
+    stream: bool,
+    include: [&'static str; 2],
+}
+
+impl<'a> CodexWebSearchRequest<'a> {
+    fn new(model: &'a str, query: &str) -> Self {
+        Self {
+            model,
+            instructions: CODEX_WEB_SEARCH_INSTRUCTIONS,
+            input: vec![json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": query}],
+            })],
+            tools: vec![json!({"type": "web_search", "external_web_access": true})],
+            tool_choice: "auto",
+            parallel_tool_calls: false,
+            store: false,
+            stream: true,
+            include: ["web_search_call.results", "web_search_call.action.sources"],
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct CodexSearchResult {
+    title: Option<String>,
+    url: Option<String>,
+    snippet: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct CodexSearchItem {
+    id: String,
+    status: Option<String>,
+    action_type: Option<String>,
+    query: Option<String>,
+    queries: Vec<String>,
+    sources: Vec<String>,
+    results: Vec<CodexSearchResult>,
+}
+
+impl CodexSearchItem {
+    /// The actual searches this item reports: `action.query` followed by
+    /// `action.queries`, preserving order and never repeating an identical
+    /// value (when `query` also appears in `queries`, it is shown once).
+    fn display_queries(&self) -> Vec<&str> {
+        let mut displayed = Vec::new();
+        if let Some(query) = self.query.as_deref().filter(|query| !query.is_empty()) {
+            displayed.push(query);
+        }
+        for query in &self.queries {
+            if !query.is_empty() && !displayed.iter().any(|seen| *seen == query) {
+                displayed.push(query);
+            }
+        }
+        displayed
+    }
+}
+
+/// One standalone Codex `web_search` on the existing ChatGPT login. Errors are
+/// safe to show to the model: they name the failure (login, HTTP status,
+/// stream failure, no completed search, no sources) without echoing response
+/// bodies, request headers or credentials.
+pub(crate) async fn codex_web_search(
+    client: &reqwest::Client,
+    timeout: Duration,
+    auth: &CodexAuth,
+    model: &str,
+    query: &str,
+) -> anyhow::Result<String> {
+    codex_web_search_with_endpoint(
+        client,
+        timeout,
+        CODEX_WEB_SEARCH_ENDPOINT,
+        auth,
+        model,
+        query,
+    )
+    .await
+}
+
+async fn codex_web_search_with_endpoint(
+    client: &reqwest::Client,
+    timeout: Duration,
+    endpoint: &str,
+    auth: &CodexAuth,
+    model: &str,
+    query: &str,
+) -> anyhow::Result<String> {
+    let request = CodexWebSearchRequest::new(model, query);
+    let (mut response, rejected_token) =
+        send_codex_web_search(client, timeout, endpoint, auth, &request, true).await?;
+    if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+        auth.refresh_after_unauthorized(&rejected_token)
+            .await
+            .context("Codex web search ChatGPT login refresh failed")?;
+        response = send_codex_web_search(client, timeout, endpoint, auth, &request, false)
+            .await?
+            .0;
+    }
+    let status = response.status();
+    if !status.is_success() {
+        bail!("Codex web search failed with HTTP {status}");
+    }
+    consume_codex_web_search(response).await
+}
+
+async fn send_codex_web_search(
+    client: &reqwest::Client,
+    timeout: Duration,
+    endpoint: &str,
+    auth: &CodexAuth,
+    request: &CodexWebSearchRequest<'_>,
+    refresh: bool,
+) -> anyhow::Result<(reqwest::Response, String)> {
+    let (token, account_id) = if refresh {
+        auth.access_token_and_account().await
+    } else {
+        auth.current_access_token_and_account().await
+    }
+    .context("Codex web search ChatGPT login failed")?;
+    let response = client
+        .post(endpoint)
+        .timeout(timeout)
+        .header(reqwest::header::ACCEPT, "text/event-stream")
+        .bearer_auth(&token)
+        .header("ChatGPT-Account-ID", account_id)
+        .header("originator", "codex_cli_rs")
+        .header(reqwest::header::USER_AGENT, "codex_cli_rs/0.0.0 (e-agent)")
+        .json(request)
+        .send()
+        .await
+        .map_err(|_| anyhow!("Codex web search request failed"))?;
+    Ok((response, token))
+}
+
+async fn consume_codex_web_search(response: reqwest::Response) -> anyhow::Result<String> {
+    let mut items = Vec::new();
+    let mut completed = false;
+    let mut events = response.bytes_stream().eventsource();
+    while let Some(event) = events.next().await {
+        let event = event.context("cannot parse Codex web search event")?;
+        if event.data == "[DONE]" {
+            break;
+        }
+        let value: Value =
+            serde_json::from_str(&event.data).context("cannot decode Codex web search event")?;
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or(event.event.as_str());
+        match kind {
+            "response.output_item.done" => {
+                let item = value.get("item").unwrap_or(&value);
+                if let Some(item) = parse_codex_search_item(item) {
+                    collect_codex_search_item(item, &mut items);
+                }
+            }
+            // Terminal-only responses carry the completed output items inside
+            // `response.completed.response.output` instead of (or in addition
+            // to) `response.output_item.done`; the same-id merge keeps both
+            // forms from duplicating one search.
+            "response.completed" => {
+                let response = value.get("response").unwrap_or(&value);
+                if let Some(output) = response.get("output").and_then(Value::as_array) {
+                    for item in output {
+                        if let Some(item) = parse_codex_search_item(item) {
+                            collect_codex_search_item(item, &mut items);
+                        }
+                    }
+                }
+                completed = true;
+            }
+            "response.failed" | "response.incomplete" | "error" | "response.error" => {
+                bail!(
+                    "Codex web search failed ({kind}): {}",
+                    provider_error(&value)
+                )
+            }
+            // Generated answer text, citations and reasoning are deliberately
+            // ignored: this tool returns search hits only.
+            _ => {}
+        }
+    }
+    if !completed {
+        bail!("Codex web search stream ended before response.completed");
+    }
+    project_codex_search_items(&items)
+}
+
+/// Parse one `web_search_call` item. Non-search items (generated messages,
+/// reasoning, etc.) return None and are discarded.
+fn parse_codex_search_item(value: &Value) -> Option<CodexSearchItem> {
+    if value.get("type").and_then(Value::as_str) != Some("web_search_call") {
+        return None;
+    }
+    let action = value.get("action");
+    let string =
+        |value: &Value, key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+    let queries = action
+        .and_then(|action| action.get("queries"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|query| !query.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let sources = action
+        .and_then(|action| action.get("sources"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|source| match source {
+            Value::String(url) => Some(url.as_str()),
+            _ => source.get("url").and_then(Value::as_str),
+        })
+        .filter(|url| !url.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let results = value
+        .get("results")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|result| {
+            let kind = result.get("type").and_then(Value::as_str);
+            if kind.is_some_and(|kind| kind != "text_result") {
+                return None;
+            }
+            let parsed = CodexSearchResult {
+                title: string(result, "title"),
+                url: string(result, "url"),
+                snippet: string(result, "snippet"),
+            };
+            (parsed.title.is_some() || parsed.url.is_some() || parsed.snippet.is_some())
+                .then_some(parsed)
+        })
+        .collect();
+    Some(CodexSearchItem {
+        id: string(value, "id").unwrap_or_default(),
+        status: string(value, "status"),
+        action_type: action
+            .and_then(|action| action.get("type"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        query: action
+            .and_then(|action| action.get("query"))
+            .and_then(Value::as_str)
+            .filter(|query| !query.is_empty())
+            .map(str::to_owned),
+        queries,
+        sources,
+        results,
+    })
+}
+
+/// Keep one item per id: repeated snapshots of the same `web_search_call`
+/// (e.g. `output_item.done` followed by the copy inside
+/// `response.completed`) update the existing item in place instead of
+/// duplicating it, while distinct ids keep their first-seen order. Results
+/// are replaced as a whole and never deduplicated, so repeated hits inside a
+/// search survive exactly as returned.
+fn collect_codex_search_item(item: CodexSearchItem, items: &mut Vec<CodexSearchItem>) {
+    if !item.id.is_empty()
+        && let Some(existing) = items.iter_mut().find(|existing| existing.id == item.id)
+    {
+        if item.status.is_some() {
+            existing.status = item.status;
+        }
+        if item.action_type.is_some() {
+            existing.action_type = item.action_type;
+        }
+        if item.query.is_some() {
+            existing.query = item.query;
+        }
+        if !item.queries.is_empty() {
+            existing.queries = item.queries;
+        }
+        if !item.sources.is_empty() {
+            existing.sources = item.sources;
+        }
+        if !item.results.is_empty() {
+            existing.results = item.results;
+        }
+        return;
+    }
+    items.push(item);
+}
+
+/// Project the completed searches to plain text: each search's actual query
+/// (ies), then its hits as exact title/URL/snippet lines in order, or — when
+/// an item carries only `action.sources` — those URLs and nothing else from
+/// them. Any incomplete call, non-search call, missing query, or response
+/// without a single source is an explicit error.
+fn project_codex_search_items(items: &[CodexSearchItem]) -> anyhow::Result<String> {
+    if items.is_empty() {
+        bail!("Codex web search returned no search call");
+    }
+    let mut blocks = Vec::new();
+    let mut any_source = false;
+    for item in items {
+        let status = item.status.as_deref().unwrap_or("");
+        if status != "completed" {
+            let status = if status.is_empty() { "missing" } else { status };
+            bail!("Codex web search call was not completed (status: {status})");
+        }
+        if item.action_type.as_deref() != Some("search") {
+            bail!("Codex web search call did not perform a search");
+        }
+        let queries = item.display_queries();
+        if queries.is_empty() {
+            bail!("Codex web search call returned no search query");
+        }
+        let mut parts = vec![
+            queries
+                .into_iter()
+                .map(|query| format!("query: {query}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ];
+        let mut rendered_results = Vec::new();
+        for result in &item.results {
+            let fields: Vec<&str> = [&result.title, &result.url, &result.snippet]
+                .into_iter()
+                .flatten()
+                .map(String::as_str)
+                .filter(|field| !field.is_empty())
+                .collect();
+            if !fields.is_empty() {
+                any_source = true;
+                rendered_results.push(fields.join("\n"));
+            }
+        }
+        if !rendered_results.is_empty() {
+            parts.extend(rendered_results);
+        } else {
+            // Sources are annotated as bare URLs only: no titles, types or
+            // snippets from the `sources` entries are projected.
+            for url in &item.sources {
+                any_source = true;
+                parts.push(format!("source: {url}"));
+            }
+        }
+        blocks.push(parts.join("\n\n"));
+    }
+    if !any_source {
+        bail!("Codex web search returned no sources");
+    }
+    Ok(blocks.join("\n\n"))
+}
+
 #[derive(Serialize)]
 struct ResponsesRequest<'a> {
     model: &'a str,

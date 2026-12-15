@@ -30,9 +30,9 @@ use crate::model::{ConfiguredModel, OpenAiModel};
 use crate::runner::{IdlePolicy, SessionBootstrap, SessionHandle, SessionRunner};
 use crate::session_store::SessionStore;
 use crate::tools::{
-    AuthResolver, BackgroundTasks, DEEPSEEK_API_KEY_ENV, SEARXNG_BASE_URL_ENV,
-    WEB_FETCH_PROVIDER_ENV, WEB_SEARCH_PROVIDER_ENV, add_root_ref_tools, add_root_user_input_tool,
-    builtins_with_bash_timeout, generate_image_tool,
+    AuthResolver, BackgroundTasks, CODEX_SEARCH_MODEL_ENV, DEEPSEEK_API_KEY_ENV,
+    SEARXNG_BASE_URL_ENV, WEB_FETCH_PROVIDER_ENV, WEB_SEARCH_PROVIDER_ENV, add_root_ref_tools,
+    add_root_user_input_tool, builtins_with_bash_timeout, generate_image_tool,
 };
 use crate::workspace::Workspace;
 
@@ -412,6 +412,7 @@ impl SessionFactory {
                     WebSearchProvider::Exa => "exa",
                     WebSearchProvider::Searxng { .. } => "searxng",
                     WebSearchProvider::Deepseek => "deepseek",
+                    WebSearchProvider::Codex { .. } => "codex",
                 };
                 if std::env::var_os(WEB_SEARCH_PROVIDER_ENV).is_none() {
                     unsafe { std::env::set_var(WEB_SEARCH_PROVIDER_ENV, selector) };
@@ -441,6 +442,11 @@ impl SessionFactory {
                         && let Some(key) = config.web_search_key()?
                     {
                         unsafe { std::env::set_var(DEEPSEEK_API_KEY_ENV, key) };
+                    }
+                }
+                Some(WebSearchProvider::Codex { model }) => {
+                    if std::env::var_os(CODEX_SEARCH_MODEL_ENV).is_none() {
+                        unsafe { std::env::set_var(CODEX_SEARCH_MODEL_ENV, model) };
                     }
                 }
             }
@@ -2034,12 +2040,16 @@ fn apply_reloaded_config(
     };
     let deepseek_fetch = web_fetch_provider == Some(WebFetchProvider::Deepseek);
     let key_env = match &web_search_provider {
-        // A SearXNG search carries no credential unless the fetch is
-        // DeepSeek's, which then needs one.
-        Some(WebSearchProvider::Searxng { .. }) if !deepseek_fetch => None,
-        Some(WebSearchProvider::Searxng { .. }) | Some(WebSearchProvider::Deepseek) => {
-            Some(DEEPSEEK_API_KEY_ENV)
+        // A SearXNG or Codex search carries no credential unless the fetch
+        // is DeepSeek's, which then needs one.
+        Some(WebSearchProvider::Searxng { .. }) | Some(WebSearchProvider::Codex { .. })
+            if !deepseek_fetch =>
+        {
+            None
         }
+        Some(WebSearchProvider::Searxng { .. })
+        | Some(WebSearchProvider::Deepseek)
+        | Some(WebSearchProvider::Codex { .. }) => Some(DEEPSEEK_API_KEY_ENV),
         Some(WebSearchProvider::Exa) | None => Some("EXA_API_KEY"),
     };
     if let Some(variable) = key_env

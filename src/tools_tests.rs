@@ -770,11 +770,14 @@ fn every_usable_source_registers_web_fetch_next_to_web_search() {
             tools.iter().map(|tool| tool.spec().name).collect()
         };
 
-    // All three search sources pair with the local fetch, in that order.
+    // All four search sources pair with the local fetch, in that order.
     for source in [
         WebSearchSource::Exa("key".into()),
         WebSearchSource::Searxng("http://127.0.0.1:8088".into()),
         WebSearchSource::Deepseek(" key ".into()),
+        WebSearchSource::Codex {
+            model: "gpt-6-luna".into(),
+        },
     ] {
         let names = tool_names(Some(source), Some(WebFetchSource::Local));
         let search_at = names
@@ -827,6 +830,7 @@ fn web_search_selector_beats_credential_precedence() {
                    exa: Option<&str>| {
         web_search_source_from(
             selector.map(str::to_owned),
+            None,
             deepseek.map(str::to_owned),
             searxng.map(str::to_owned),
             exa.map(str::to_owned),
@@ -888,6 +892,64 @@ fn web_search_selector_beats_credential_precedence() {
         Some(WebSearchSource::Exa("exa-key".into()))
     );
     assert_eq!(resolve(None, None, None, None), None);
+}
+
+#[test]
+fn codex_search_source_registers_without_a_key_and_defaults_the_model() {
+    // An explicit `codex` selector registers with no `[web_search]` key and
+    // does not fall back to any other credential; the model defaults to
+    // gpt-6-luna and an explicit model is trimmed.
+    let resolve = |model: Option<&str>, deepseek: Option<&str>, exa: Option<&str>| {
+        web_search_source_from(
+            Some("codex".into()),
+            model.map(str::to_owned),
+            deepseek.map(str::to_owned),
+            None,
+            exa.map(str::to_owned),
+        )
+    };
+    assert_eq!(
+        resolve(None, Some("ds-key"), Some("exa-key")),
+        Some(WebSearchSource::Codex {
+            model: "gpt-6-luna".into()
+        })
+    );
+    assert_eq!(
+        resolve(Some("  custom-codex  "), None, None),
+        Some(WebSearchSource::Codex {
+            model: "custom-codex".into()
+        })
+    );
+    assert_eq!(
+        resolve(Some("   "), None, None),
+        Some(WebSearchSource::Codex {
+            model: "gpt-6-luna".into()
+        })
+    );
+    // A Codex model without the explicit selector enables nothing.
+    assert_eq!(
+        web_search_source_from(None, Some("custom-codex".into()), None, None, None,),
+        None
+    );
+    // A blank model inside the source still registers the tool with the
+    // default model.
+    let temp = tempfile::tempdir().unwrap();
+    let (tools, _) = builtins_with_web_search(
+        Workspace::new(temp.path()).unwrap(),
+        Some(WebSearchSource::Codex { model: "  ".into() }),
+        Some(WebFetchSource::Local),
+        SandboxPolicy::fixed(None),
+        false,
+        None,
+        None,
+    );
+    let names: Vec<String> = tools.iter().map(|tool| tool.spec().name).collect();
+    assert!(names.iter().any(|name| name == "web_search"), "{names:?}");
+    assert!(names.iter().any(|name| name == "web_fetch"), "{names:?}");
+    assert_eq!(
+        WebSearch::codex("gpt-6-luna".into()).spec(),
+        WebSearch::new("key".into()).spec()
+    );
 }
 
 #[test]

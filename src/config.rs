@@ -24,8 +24,9 @@ pub struct Config {
     #[serde(default)]
     roles: HashMap<String, String>,
     /// Optional `[web_search]` section: the `web_search` backend (Exa
-    /// credentials, a SearXNG base URL or DeepSeek) plus the independent
-    /// `web_fetch` backend (`fetch_provider`, local by default).
+    /// credentials, a SearXNG base URL, DeepSeek, or the Codex standalone
+    /// search on the existing ChatGPT login) plus the independent `web_fetch`
+    /// backend (`fetch_provider`, local by default).
     #[serde(default)]
     web_search: Option<WebSearch>,
     /// Optional `[sandbox]` policy shared by bash mounts and file tools.
@@ -477,10 +478,20 @@ pub struct AcpConfig {
     pub danger: bool,
 }
 
+/// Default model for the Codex `web_search` backend: the backend runs one
+/// standalone Responses request with the Codex `web_search` tool, independent
+/// of the main chat model.
+pub const DEFAULT_CODEX_WEB_SEARCH_MODEL: &str = "gpt-6-luna";
+
 #[derive(Clone, Debug, Deserialize)]
 struct WebSearch {
-    /// Backend: `"exa"` (default when absent), `"searxng"` or `"deepseek"`.
+    /// Backend: `"exa"` (default when absent), `"searxng"`, `"deepseek"` or
+    /// `"codex"`.
     provider: Option<String>,
+    /// Codex only: the model for the standalone `web_search` request.
+    /// Absent/blank defaults to [`DEFAULT_CODEX_WEB_SEARCH_MODEL`]; ignored by
+    /// the other providers.
+    model: Option<String>,
     /// `web_fetch` backend, independent of `provider`: `"local"` (default
     /// when absent; this process fetches the page) or `"deepseek"` (the
     /// remote `tools/fetch`, which needs the credential below).
@@ -505,6 +516,9 @@ pub enum WebSearchProvider {
     /// DeepSeek: `tools/search` at the fixed `https://api.deepseek.com`
     /// endpoint; the credential comes from `web_search_key`.
     Deepseek,
+    /// Codex: one standalone `web_search` request on the existing ChatGPT
+    /// login, at the fixed Codex endpoint; no `[web_search]` key is used.
+    Codex { model: String },
 }
 
 /// The `web_fetch` backend selected by `[web_search] fetch_provider`, which
@@ -963,9 +977,12 @@ impl Config {
     /// without resolving credentials: `provider = "searxng"` requires
     /// `base_url` and forbids `api_key_file` / `api_key_env` unless
     /// `fetch_provider = "deepseek"` needs the credential, `provider =
-    /// "deepseek"` forbids `base_url` (its endpoints are fixed), and any
-    /// other provider value (for either field) is a config error.
-    /// Credentials come from [`Self::web_search_key`].
+    /// "deepseek"` forbids `base_url` (its endpoints are fixed), `provider =
+    /// "codex"` forbids `base_url` and forbids a search key unless the
+    /// DeepSeek fetch needs it (its model defaults to
+    /// [`DEFAULT_CODEX_WEB_SEARCH_MODEL`]), and any other provider value (for
+    /// either field) is a config error. Credentials come from
+    /// [`Self::web_search_key`].
     pub fn web_search_provider(&self) -> anyhow::Result<Option<WebSearchProvider>> {
         let Some(web_search) = &self.web_search else {
             return Ok(None);
@@ -1010,8 +1027,40 @@ impl Config {
                 }
                 Ok(Some(WebSearchProvider::Deepseek))
             }
+            Some("codex") => {
+                // The Codex backend authenticates with the existing ChatGPT
+                // login and its endpoint is fixed; a key or base URL here
+                // would only be a misleading, ignored knob (a key is allowed
+                // only when the independent `fetch_provider = "deepseek"`
+                // needs it).
+                if fetch != Some(WebFetchProvider::Deepseek)
+                    && (web_search.api_key_file.is_some() || web_search.api_key_env.is_some())
+                {
+                    bail!(
+                        "[web_search] provider `codex` must not set `api_key_file` or `api_key_env`"
+                    );
+                }
+                if web_search
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|base_url| !base_url.is_empty())
+                {
+                    bail!(
+                        "[web_search] provider `codex` must not set `base_url` (the Codex web_search endpoint is fixed at https://chatgpt.com/backend-api/codex/responses)"
+                    );
+                }
+                let model = web_search
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                    .unwrap_or(DEFAULT_CODEX_WEB_SEARCH_MODEL)
+                    .to_owned();
+                Ok(Some(WebSearchProvider::Codex { model }))
+            }
             Some(provider) => bail!(
-                "[web_search] provider `{provider}` is not supported (expected `exa`, `searxng` or `deepseek`)"
+                "[web_search] provider `{provider}` is not supported (expected `exa`, `searxng`, `deepseek` or `codex`)"
             ),
         }
     }
@@ -1037,16 +1086,16 @@ impl Config {
 
     /// The credential from `[web_search]`: the search key for the Exa and
     /// DeepSeek providers, and the fetch key when `fetch_provider =
-    /// "deepseek"` (the only case where `provider = "searxng"` may carry
-    /// one). None when the section is absent or needs no credential, i.e. a
-    /// SearXNG search with a local fetch. Process env `EXA_API_KEY` always
+    /// "deepseek"` (the only case where `provider = "searxng"` or `"codex"`
+    /// may carry one). None when the section is absent or needs no
+    /// credential, i.e. a SearXNG or Codex search with a local fetch. Process env `EXA_API_KEY` always
     /// wins over this for Exa (callers check it first). Exactly one of
     /// `api_key_file` / `api_key_env` must be set whenever it is needed.
     pub fn web_search_key(&self) -> anyhow::Result<Option<String>> {
         match self.web_search_provider()? {
-            // SearXNG carries no credential for the search itself; the
-            // fields are resolved only when a DeepSeek fetch needs them.
-            Some(WebSearchProvider::Searxng { .. }) => {
+            // SearXNG and Codex carry no credential for the search itself;
+            // the fields are resolved only when a DeepSeek fetch needs them.
+            Some(WebSearchProvider::Searxng { .. }) | Some(WebSearchProvider::Codex { .. }) => {
                 if self.web_fetch_provider()? != Some(WebFetchProvider::Deepseek) {
                     return Ok(None);
                 }
