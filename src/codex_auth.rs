@@ -75,6 +75,9 @@ impl CodexAuth {
             path: Arc::new(path),
             client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(600))
+                // A redirect must never forward the submitted refresh token
+                // to another location: surface the 3xx as a refresh failure.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .context("cannot create HTTP client")?,
             token_endpoint: Arc::new(format!("{ISSUER}/oauth/token")),
