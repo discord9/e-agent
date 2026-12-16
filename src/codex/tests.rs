@@ -1226,3 +1226,150 @@ async fn api_key_responses_stream_errors_do_not_blame_the_subscription() {
     );
     assert!(!text.contains("ChatGPT"), "{text}");
 }
+
+/// Build a ChatGPT-wire request through the production model path
+/// (`ConfiguredModel::codex` forwards the session identity, the model builds
+/// the same `ResponsesRequest` its `complete` would serialize) and return
+/// the serialized JSON body. No network is touched.
+fn chatgpt_request_body(
+    auth_path: PathBuf,
+    session_id: &str,
+    messages: &[Message],
+    tools: &[ToolSpec],
+) -> serde_json::Value {
+    let model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(auth_path),
+        "http://127.0.0.1:1/responses".into(),
+    );
+    let mut configured = crate::model::ConfiguredModel::codex(model);
+    Model::set_request_session_id(&mut configured, session_id);
+    let crate::model::ConfiguredModelKind::Codex(inner) = &configured.kind else {
+        panic!("expected codex model");
+    };
+    serde_json::to_value(inner.responses_request(messages, tools)).unwrap()
+}
+
+#[test]
+fn chatgpt_responses_prompt_cache_key_is_stable_across_tool_result_turns() {
+    let temp = tempfile::tempdir().unwrap();
+    let auth_path = temp.path().join("auth.json");
+    let tools = vec![ToolSpec {
+        name: "bash".into(),
+        description: "run".into(),
+        parameters: json!({"type": "object", "properties": {"workspace": {"type": "string"}}}),
+    }];
+    let system = Message::System {
+        content: "system instructions".into(),
+    };
+    let user = Message::User {
+        content: "hello".into(),
+        images: vec![],
+    };
+    let session = "/home/secret-workspace/my-session";
+    let first = chatgpt_request_body(
+        auth_path.clone(),
+        session,
+        &[system.clone(), user.clone()],
+        &tools,
+    );
+    let key = first["prompt_cache_key"]
+        .as_str()
+        .expect("ChatGPT Codex body carries prompt_cache_key")
+        .to_owned();
+    assert_eq!(key.len(), 32, "{key}");
+    assert!(key.bytes().all(|byte| byte.is_ascii_hexdigit()), "{key}");
+    assert!(!key.contains("secret"), "{key}");
+    assert!(!key.contains("my-session"), "{key}");
+
+    // Append a tool-call turn and its tool result: the key, instructions,
+    // tools and the whole previous input prefix stay byte-identical.
+    let messages = vec![
+        system,
+        user,
+        Message::Assistant(AssistantMessage {
+            content: None,
+            tool_calls: vec![ToolCall {
+                id: "call-1".into(),
+                name: "bash".into(),
+                arguments: "{}".into(),
+            }],
+            reasoning: None,
+        }),
+        Message::Tool {
+            call_id: "call-1".into(),
+            name: "bash".into(),
+            content: "ok".into(),
+            images: vec![],
+            is_error: false,
+            synthetic: false,
+        },
+    ];
+    let second = chatgpt_request_body(auth_path.clone(), session, &messages, &tools);
+    assert_eq!(second["prompt_cache_key"], key);
+    assert_eq!(second["instructions"], first["instructions"]);
+    assert_eq!(second["tools"], first["tools"]);
+    let first_input = first["input"].as_array().unwrap();
+    let second_input = second["input"].as_array().unwrap();
+    assert!(second_input.len() > first_input.len());
+    assert_eq!(
+        serde_json::to_string(&second_input[..first_input.len()]).unwrap(),
+        serde_json::to_string(first_input).unwrap()
+    );
+
+    // A rebuilt model for the same session re-derives the same key; an
+    // independent session gets a distinct key.
+    let rebuilt = chatgpt_request_body(auth_path.clone(), session, &messages, &tools);
+    assert_eq!(rebuilt["prompt_cache_key"], key);
+    let other = chatgpt_request_body(
+        auth_path,
+        "/home/secret-workspace/other-session",
+        &messages,
+        &tools,
+    );
+    assert_ne!(other["prompt_cache_key"], key);
+}
+
+#[test]
+fn configured_model_clone_rebinding_isolates_codex_prompt_cache_key() {
+    let temp = tempfile::tempdir().unwrap();
+    let model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+        "http://127.0.0.1:1/responses".into(),
+    );
+    let shared = crate::model::ConfiguredModel::codex(model);
+    let mut first = shared.clone();
+    Model::set_request_session_id(&mut first, "session-a");
+    let mut second = shared.clone();
+    Model::set_request_session_id(&mut second, "session-b");
+    let key = |configured: &crate::model::ConfiguredModel| {
+        let crate::model::ConfiguredModelKind::Codex(inner) = &configured.kind else {
+            panic!("expected codex model");
+        };
+        inner.prompt_cache_key.clone()
+    };
+    assert!(key(&shared).is_none(), "shared model was polluted");
+    assert!(key(&first).is_some());
+    assert!(key(&second).is_some());
+    assert_ne!(key(&first), key(&second));
+}
+
+#[test]
+fn api_key_responses_body_has_no_prompt_cache_key() {
+    let mut model = CodexModel::with_api_key_endpoint("http://127.0.0.1:1/v1", "sk-test");
+    Model::set_request_session_id(&mut model, "session-identity");
+    let request = model.responses_request(
+        &[Message::User {
+            content: "hello".into(),
+            images: vec![],
+        }],
+        &[],
+    );
+    let body = serde_json::to_string(&request).unwrap();
+    assert!(!body.contains("prompt_cache_key"), "{body}");
+    assert!(
+        serde_json::to_value(&request)
+            .unwrap()
+            .get("prompt_cache_key")
+            .is_none()
+    );
+}

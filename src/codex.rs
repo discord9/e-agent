@@ -134,6 +134,11 @@ pub struct CodexModel {
     vision: bool,
     /// Global content-addressed image store (see `agent::image_store_dir`).
     image_store: Option<PathBuf>,
+    /// Session-scoped prompt cache key for the ChatGPT Responses wire only:
+    /// a short opaque hash of the bound session request identity (never the
+    /// raw path or session name). `None` until an identity is bound and
+    /// always `None` on the public API-key Responses wire.
+    prompt_cache_key: Option<String>,
     /// Images actually encoded as `input_image` parts on the last successful
     /// request (wire order, missing store files excluded). Recorded during
     /// request assembly and exposed to the agent through
@@ -157,6 +162,7 @@ impl CodexModel {
             endpoint: RESPONSES_URL.into(),
             vision: false,
             image_store: crate::agent::image_store_dir(),
+            prompt_cache_key: None,
             last_request_images: Vec::new(),
         })
     }
@@ -182,6 +188,7 @@ impl CodexModel {
             endpoint: format!("{}/responses", base_url.trim_end_matches('/')),
             vision: false,
             image_store: crate::agent::image_store_dir(),
+            prompt_cache_key: None,
             last_request_images: Vec::new(),
         })
     }
@@ -191,6 +198,28 @@ impl CodexModel {
             ResponsesAuth::ChatGpt(_) => ResponsesWire::ChatGpt,
             ResponsesAuth::ApiKey { .. } => ResponsesWire::ApiKey,
         }
+    }
+
+    /// Build the wire body for one model call. Only the ChatGPT Responses
+    /// wire carries the session-scoped `prompt_cache_key`; the public
+    /// API-key Responses body is unchanged.
+    fn responses_request<'a>(
+        &'a self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+    ) -> ResponsesRequest<'a> {
+        let mut request = ResponsesRequest::from_internal(
+            &self.model,
+            self.reasoning_effort.as_deref(),
+            self.wire(),
+            messages,
+            tools,
+            self.image_store.as_deref(),
+        );
+        if self.wire() == ResponsesWire::ChatGpt {
+            request.prompt_cache_key = self.prompt_cache_key.clone();
+        }
+        request
     }
 
     /// Mark the model as vision-capable so user messages with attached
@@ -219,6 +248,7 @@ impl CodexModel {
             endpoint,
             vision: false,
             image_store: crate::agent::image_store_dir(),
+            prompt_cache_key: None,
             last_request_images: Vec::new(),
         }
     }
@@ -306,8 +336,32 @@ impl CodexModel {
     }
 }
 
+/// Short opaque cache key for a session's request identity: a domain-
+/// separated SHA-256 digest truncated to 32 hex chars. The raw identity is
+/// never sent, so no local path or user-given session name can leak.
+fn prompt_cache_key(session_id: &str) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"e-agent:codex-prompt-cache-key\0");
+    hasher.update(session_id.as_bytes());
+    let digest = hasher.finalize();
+    digest
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 #[async_trait::async_trait]
 impl Model for CodexModel {
+    /// Bind the session-scoped prompt cache key derived from the stable
+    /// request identity. Only the ChatGPT Responses wire uses it.
+    fn set_request_session_id(&mut self, id: &str) {
+        if self.wire() == ResponsesWire::ChatGpt {
+            self.prompt_cache_key = Some(prompt_cache_key(id));
+        }
+    }
+
     fn name(&self) -> &str {
         &self.model
     }
@@ -328,14 +382,7 @@ impl Model for CodexModel {
     ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
         crate::agent::ensure_vision_supported(&self.model, self.vision, messages)?;
         let wire = self.wire();
-        let request = ResponsesRequest::from_internal(
-            &self.model,
-            self.reasoning_effort.as_deref(),
-            wire,
-            messages,
-            tools,
-            self.image_store.as_deref(),
-        );
+        let request = self.responses_request(messages, tools);
         // Whole-request retry loop: HTTP 403/5xx responses and SSE streams cut
         // short mid-flight both restart the idempotent request (see
         // is_retryable_http_status / is_stream_decode_error). Connect/timeout
@@ -570,6 +617,10 @@ fn provider_error(value: &Value) -> String {
 #[derive(Serialize)]
 struct ResponsesRequest<'a> {
     model: &'a str,
+    /// Session-scoped cache key: ChatGPT Responses only (`None` on the
+    /// public API-key Responses wire and when no session identity is bound).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<String>,
     instructions: String,
     input: Vec<Value>,
     tools: Vec<Value>,
@@ -677,6 +728,7 @@ impl<'a> ResponsesRequest<'a> {
         let tools = tools.iter().map(|tool| json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters,"strict":false})).collect();
         Self {
             model,
+            prompt_cache_key: None,
             instructions,
             input,
             tools,
