@@ -121,6 +121,21 @@ fn opencode_session_id_is_not_part_of_chat_json() {
     assert!(body.get("x-opencode-session").is_none());
 }
 
+#[test]
+fn chat_request_body_has_no_prompt_cache_key_field() {
+    let mut model = OpenAiModel::new(
+        "https://example.invalid/v1".into(),
+        "".into(),
+        "test".into(),
+        None,
+    )
+    .unwrap();
+    model.set_request_session_id("session-identity");
+    let request = ChatRequest::from_internal("test", None, false, false, &[], &[], None);
+    let body = serde_json::to_string(&request).unwrap();
+    assert!(!body.contains("prompt_cache_key"), "{body}");
+}
+
 #[tokio::test]
 async fn opencode_redirect_to_other_host_does_not_forward_session_header() {
     let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
