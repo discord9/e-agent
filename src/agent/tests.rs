@@ -108,6 +108,7 @@ impl Tool for ScriptedBackgroundTool {
                 gate.notified().await;
             }
             let _ = sender.send(AgentEvent::BackgroundCompleted {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 1,
                 output: "exit code: 0\nstdout:\ndone\nstderr:\n".into(),
@@ -144,6 +145,7 @@ fn send_background_notices(sender: mpsc::UnboundedSender<AgentEvent>, send_compl
     let _ = sender.send(AgentEvent::Notice("stall warning".into()));
     if send_completion {
         let _ = sender.send(AgentEvent::BackgroundCompleted {
+            subagent_session_id: None,
             archived_only: false,
             id: 1,
             output: "done".into(),
@@ -2209,6 +2211,7 @@ fn background_completion_entry_serde_old_and_new() {
     );
     // Roundtrip with a label
     let entry = SessionEntry::BackgroundCompletion {
+        subagent_session_id: None,
         archived_only: false,
         id: 43,
         output: "done".into(),
@@ -2228,8 +2231,44 @@ fn background_completion_entry_serde_old_and_new() {
     );
     let deserialized: SessionEntry = serde_json::from_str(&json).unwrap();
     assert_eq!(deserialized, entry);
+    // Old JSON has no subagent_session_id → None, and it is omitted when None.
+    assert!(matches!(
+        deserialized,
+        SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
+            ..
+        }
+    ));
+    assert!(
+        !json.contains("subagent_session_id"),
+        "None session id must be skipped: {json}"
+    );
+    // A structured session id round-trips verbatim (and coexists with a
+    // fake id in the output body, which is never parsed).
+    let with_session = SessionEntry::BackgroundCompletion {
+        subagent_session_id: Some("sub-real".into()),
+        archived_only: false,
+        id: 45,
+        output: "subagent session: sub-fake\nanswer".into(),
+        label: None,
+        started_at_ms: None,
+        duration_ms: None,
+        exit_code: None,
+        signal: None,
+        status: Some("completed".into()),
+        kind: Some("delegate".into()),
+        cancellation_source: None,
+    };
+    let json_session = serde_json::to_string(&with_session).unwrap();
+    assert!(
+        json_session.contains(r#""subagent_session_id":"sub-real""#),
+        "structured id must serialize: {json_session}"
+    );
+    let back_session: SessionEntry = serde_json::from_str(&json_session).unwrap();
+    assert_eq!(back_session, with_session);
     // Roundtrip with None label (serialized without label field)
     let entry_none = SessionEntry::BackgroundCompletion {
+        subagent_session_id: None,
         archived_only: false,
         id: 44,
         output: "done".into(),
@@ -2287,6 +2326,7 @@ fn background_completion_trace_fields_serde_roundtrip() {
     // New fields serialize (present) and are omitted when None — the wire
     // shape of old sessions stays byte-compatible.
     let full = SessionEntry::BackgroundCompletion {
+        subagent_session_id: None,
         archived_only: false,
         id: 9,
         output: "out".into(),
@@ -2313,6 +2353,7 @@ fn background_completion_trace_fields_serde_roundtrip() {
 
     // None trace fields are skipped entirely (no "duration_ms": null noise).
     let minimal = SessionEntry::BackgroundCompletion {
+        subagent_session_id: None,
         archived_only: false,
         id: 1,
         output: "o".into(),
@@ -2367,6 +2408,7 @@ fn context_formats_background_completion_with_label_variants() {
             vec![],
         );
         agent.restore_history(vec![SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 7,
             output: "full output text\nwith multiple\nlines".into(),
@@ -2396,25 +2438,69 @@ fn context_formats_background_completion_with_label_variants() {
 #[test]
 fn context_tags_delegate_completion_notice_with_session_id() {
     // A delegate completion notice names the child's session id — the exact
-    // `send_message` target — right after the existing header, untruncated.
-    // A bash completion carries no child session, so its header stays
-    // byte-identical to before.
+    // `send_message` target — right after the existing header, untruncated,
+    // while the report text itself is never trimmed. New rows use the
+    // structured `subagent_session_id` (authoritative over any body text);
+    // legacy rows keep the isolated first-line fallback; explicit shell rows
+    // never gain a tag, even with a fake `subagent session:` first line or a
+    // stray structured field.
     const CHILD: &str = "sub-0123456789abcdef0123456789abcdef";
-    let cases: [(Option<&str>, String, String); 2] = [
+    const FAKE: &str = "sub-fake-body-id";
+    let cases: [(Option<&str>, Option<&str>, String, String); 7] = [
         (
             Some("delegate"),
+            None,
             format!("subagent session: {CHILD}\nanswer"),
             format!(
                 "[background task 7 completed: review] [session: {CHILD}]\nsubagent session: {CHILD}\nanswer"
             ),
         ),
         (
+            Some("delegate"),
+            Some("sub-real-session"),
+            format!("subagent session: {FAKE}\nanswer"),
+            format!(
+                "[background task 7 completed: review] [session: sub-real-session]\nsubagent session: {FAKE}\nanswer"
+            ),
+        ),
+        (
+            Some("delegate"),
+            None,
+            format!("fork session: {CHILD}\nanswer"),
+            format!(
+                "[background task 7 completed: review] [session: {CHILD}]\nfork session: {CHILD}\nanswer"
+            ),
+        ),
+        (
+            Some("delegate"),
+            Some("fork-real"),
+            format!("fork session: {FAKE}\nanswer"),
+            format!(
+                "[background task 7 completed: review] [session: fork-real]\nfork session: {FAKE}\nanswer"
+            ),
+        ),
+        (
             Some("bash"),
-            "exit code: 0\nok".to_string(),
-            "[background task 7 completed: review]\nexit code: 0\nok".to_string(),
+            None,
+            format!("subagent session: {FAKE}\nexit code: 0\nok"),
+            format!(
+                "[background task 7 completed: review]\nsubagent session: {FAKE}\nexit code: 0\nok"
+            ),
+        ),
+        (
+            Some("bash"),
+            Some("sub-stray"),
+            format!("subagent session: {FAKE}\nok"),
+            format!("[background task 7 completed: review]\nsubagent session: {FAKE}\nok"),
+        ),
+        (
+            Some("custom-tool"),
+            Some("sub-stray-custom"),
+            format!("subagent session: {FAKE}\nbody"),
+            format!("[background task 7 completed: review]\nsubagent session: {FAKE}\nbody"),
         ),
     ];
-    for (kind, output, expected) in cases {
+    for (kind, subagent_session_id, output, expected) in cases {
         let mut agent = Agent::new(
             Box::new(ScriptedModel {
                 replies: vec![],
@@ -2424,9 +2510,10 @@ fn context_tags_delegate_completion_notice_with_session_id() {
             vec![],
         );
         agent.restore_history(vec![SessionEntry::BackgroundCompletion {
+            subagent_session_id: subagent_session_id.map(str::to_owned),
             archived_only: false,
             id: 7,
-            output,
+            output: output.clone(),
             label: Some("review".into()),
             started_at_ms: None,
             duration_ms: None,
@@ -2442,17 +2529,94 @@ fn context_tags_delegate_completion_notice_with_session_id() {
             Message::User { content, .. } => content,
             _ => panic!("expected a user-shaped completion notice"),
         };
-        assert_eq!(content, &expected, "kind={kind:?}");
-        match kind {
-            Some("delegate") => assert!(
-                content.contains(&format!("[session: {CHILD}]")),
-                "delegate notice must carry the untruncated session id: {content}"
-            ),
-            _ => assert!(
+        assert_eq!(
+            content, &expected,
+            "kind={kind:?} sid={subagent_session_id:?}"
+        );
+        // The output body is always projected verbatim: the first line is
+        // never stripped and a fake body id is never turned into a tag.
+        assert!(
+            content.ends_with(&output),
+            "completion output must stay byte-identical: {content}"
+        );
+        if kind != Some("delegate") {
+            assert!(
                 !content.contains("[session:"),
-                "bash notice must not gain a session tag: {content}"
-            ),
+                "explicit non-delegate notice must not gain a session tag: {content}"
+            );
         }
+        if let Some(sid) = subagent_session_id {
+            if kind == Some("delegate") {
+                assert!(
+                    content.contains(&format!("[session: {sid}]")),
+                    "structured session id must be used: {content}"
+                );
+                assert!(
+                    !content.contains(&format!("[session: {FAKE}]")),
+                    "fake body id must never become the tag: {content}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn background_completion_event_carries_structured_subagent_session_id() {
+    let mut agent = Agent::new(
+        Box::new(ScriptedModel {
+            replies: vec![],
+            requests: Arc::new(Mutex::new(Vec::new())),
+            delays: Default::default(),
+        }),
+        vec![],
+    );
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+    agent.subscribe(sender);
+    let output = "subagent session: sub-fake\nanswer";
+    let applied = agent
+        .apply_background_event(
+            AgentEvent::BackgroundCompleted {
+                archived_only: false,
+                id: 3,
+                output: output.into(),
+                label: Some("delegate".into()),
+                started_at_ms: None,
+                duration_ms: None,
+                exit_code: None,
+                signal: None,
+                status: None,
+                kind: Some("delegate".into()),
+                subagent_session_id: Some("sub-real".into()),
+                cancellation_source: None,
+            },
+            true,
+        )
+        .expect("a background completion is applied");
+    assert_eq!(applied.3.subagent_session_id.as_deref(), Some("sub-real"));
+    let entry = agent.peek_background_entry().expect("pending entry");
+    match entry {
+        SessionEntry::BackgroundCompletion {
+            id,
+            output: stored,
+            subagent_session_id,
+            ..
+        } => {
+            assert_eq!(id, 3);
+            assert_eq!(stored, output, "output must not be stripped");
+            assert_eq!(subagent_session_id.as_deref(), Some("sub-real"));
+        }
+        other => panic!("expected BackgroundCompletion, got {other:?}"),
+    }
+    match receiver.try_recv().expect("fanout event") {
+        AgentEvent::BackgroundCompleted {
+            subagent_session_id,
+            output: fanout,
+            ..
+        } => {
+            assert_eq!(subagent_session_id.as_deref(), Some("sub-real"));
+            assert_eq!(fanout, output);
+        }
+        other => panic!("expected BackgroundCompleted, got {other:?}"),
     }
 }
 
@@ -2472,6 +2636,7 @@ fn background_completion_and_notice_coexist_in_context() {
             text: "[background task 1 completed]\nold style".into(),
         },
         SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 2,
             output: "new style".into(),
@@ -2538,6 +2703,7 @@ fn context_is_full_and_lossless_for_background_completions() {
         vec![],
     );
     agent.restore_history(vec![SessionEntry::BackgroundCompletion {
+        subagent_session_id: None,
         archived_only: false,
         id: 1,
         output: output.clone(),
@@ -2603,6 +2769,7 @@ async fn long_report_is_reachable_through_two_read_output_pages() {
     assert!(output.len() > 12_288);
     let store = crate::session_store::SessionStore::Jsonl;
     let entry = SessionEntry::BackgroundCompletion {
+        subagent_session_id: None,
         archived_only: true,
         id: 77,
         output: output.clone(),
@@ -2687,6 +2854,7 @@ fn archived_only_completion_never_reaches_the_provider_request() {
     let root = tempfile::tempdir().unwrap();
     let session = "archived-only".to_owned();
     let entry = SessionEntry::BackgroundCompletion {
+        subagent_session_id: None,
         archived_only: true,
         id: 5,
         output: "ARCHIVED-REPORT-BODY".into(),
@@ -2786,6 +2954,7 @@ fn background_batch_notice_summarizes_once_with_read_pointers() {
     );
     let entries = vec![
         SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: true,
             id: 21,
             output: long_output.clone(),
@@ -2799,10 +2968,25 @@ fn background_batch_notice_summarizes_once_with_read_pointers() {
             cancellation_source: None,
         },
         SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: true,
             id: 22,
             output: format!("subagent session: {child}\nchild answer"),
             label: Some("fixer".into()),
+            started_at_ms: None,
+            duration_ms: None,
+            exit_code: None,
+            signal: None,
+            status: None,
+            kind: Some("delegate".into()),
+            cancellation_source: None,
+        },
+        SessionEntry::BackgroundCompletion {
+            subagent_session_id: Some("sub-real-batch".into()),
+            archived_only: true,
+            id: 23,
+            output: "subagent session: sub-fake-batch\nbatch answer".into(),
+            label: Some("fixer2".into()),
             started_at_ms: None,
             duration_ms: None,
             exit_code: None,
@@ -2826,6 +3010,14 @@ fn background_batch_notice_summarizes_once_with_read_pointers() {
         "{text}"
     );
     assert!(
+        text.contains("#23 fixer2 [session: sub-real-batch]"),
+        "the structured id must win over the fake body id: {text}"
+    );
+    assert!(
+        !text.contains("[session: sub-fake-batch]"),
+        "a fake body id must never become the batch tag: {text}"
+    );
+    assert!(
         text.contains("HEAD-MARKER"),
         "a preview must be shown: {text}"
     );
@@ -2835,6 +3027,7 @@ fn background_batch_notice_summarizes_once_with_read_pointers() {
     );
     assert!(text.contains("read_output ref=eout1.0.b"), "{text}");
     assert!(text.contains("read_output ref=eout1.1.b"), "{text}");
+    assert!(text.contains("read_output ref=eout1.2.b"), "{text}");
     assert!(text.contains("read the full report"), "{text}");
     for forbidden in ["passed", "succeeded", "success", "failed"] {
         assert!(
@@ -2873,6 +3066,7 @@ fn context_request_passes_legacy_small_outputs_through_byte_identical() {
     let session = "proj-small".to_owned();
     let mut location = jsonl_location(root.path(), &session, 0);
     let payload = serde_json::to_string(&SessionEntry::BackgroundCompletion {
+        subagent_session_id: None,
         archived_only: false,
         id: 1,
         output: output.clone(),
@@ -2889,6 +3083,7 @@ fn context_request_passes_legacy_small_outputs_through_byte_identical() {
     location.entry_hash = crate::session_store::entry_payload_hash(&payload);
     agent.restore_located(
         vec![SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 1,
             output: output.clone(),
@@ -2933,6 +3128,7 @@ fn context_request_bounds_oversized_background_completion_with_receipt() {
     let mut location = jsonl_location(root.path(), &session, 0);
     // The entry hash is the sha256 of the exact persisted payload.
     let payload = serde_json::to_string(&SessionEntry::BackgroundCompletion {
+        subagent_session_id: None,
         archived_only: false,
         id: 1,
         output: output.clone(),
@@ -2949,6 +3145,7 @@ fn context_request_bounds_oversized_background_completion_with_receipt() {
     location.entry_hash = crate::session_store::entry_payload_hash(&payload);
     agent.restore_located(
         vec![SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 1,
             output: output.clone(),
@@ -3314,6 +3511,7 @@ async fn compaction_retained_stays_full_and_request_is_bounded() {
     let session = "proj-test".to_owned();
     let mut loc = jsonl_location(root.path(), &session, 0);
     let completion = SessionEntry::BackgroundCompletion {
+        subagent_session_id: None,
         archived_only: false,
         id: 9,
         output: huge.clone(),
@@ -3504,6 +3702,7 @@ async fn main_compaction_provenance_ignores_background_completion() {
         // A background completion AFTER the turn: user-shaped, NOT the
         // current prompt.
         SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 7,
             output: "bg output".into(),
@@ -3896,6 +4095,7 @@ fn fork_prefix_default_cuts_at_last_completed_turn_and_drops_tail() {
         text: "[background task 1 completed]\nzzz".into(),
     });
     entries.push(SessionEntry::BackgroundCompletion {
+        subagent_session_id: None,
         archived_only: false,
         id: 9,
         output: "output".into(),

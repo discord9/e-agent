@@ -714,9 +714,10 @@ impl TuiState {
         output: &str,
         label: Option<&str>,
         kind: Option<&str>,
+        subagent_session_id: Option<&str>,
     ) {
         self.push_line(
-            background_completion_header(id, label, kind, output),
+            background_completion_header(id, label, kind, subagent_session_id, output),
             LineKind::Dim,
         );
         let truncated = truncate_background_output(output);
@@ -2056,6 +2057,7 @@ impl TuiState {
                 signal,
                 status,
                 kind,
+                subagent_session_id,
                 cancellation_source,
                 archived_only,
                 ..
@@ -2071,7 +2073,13 @@ impl TuiState {
                 // Notice when the session is idle instead. Legacy and
                 // subagent events (`false`) render exactly as before.
                 if !archived_only {
-                    self.push_background_completion(id, &output, label.as_deref(), kind.as_deref());
+                    self.push_background_completion(
+                        id,
+                        &output,
+                        label.as_deref(),
+                        kind.as_deref(),
+                        subagent_session_id.as_deref(),
+                    );
                 }
                 // Finished section: newest first, capped. The notice fires
                 // only after the durable entry is committed, so this is a
@@ -2217,9 +2225,11 @@ fn background_completion_header(
     id: u64,
     label: Option<&str>,
     kind: Option<&str>,
+    subagent_session_id: Option<&str>,
     output: &str,
 ) -> String {
-    let tag = crate::agent::background_session_tag(kind, output).unwrap_or_default();
+    let tag = crate::agent::background_completion_tag(kind, subagent_session_id, output)
+        .unwrap_or_default();
     match label.filter(|l| !l.trim().is_empty()) {
         Some(l) => {
             let previewed = crate::agent::preview(l, 60);
@@ -2297,10 +2307,17 @@ pub(crate) fn session_entry_to_lines(entry: &SessionEntry) -> Vec<DisplayLine> {
             output,
             label,
             kind,
+            subagent_session_id,
             ..
         } => {
             let mut lines = vec![DisplayLine {
-                text: background_completion_header(*id, label.as_deref(), kind.as_deref(), output),
+                text: background_completion_header(
+                    *id,
+                    label.as_deref(),
+                    kind.as_deref(),
+                    subagent_session_id.as_deref(),
+                    output,
+                ),
                 kind: LineKind::Dim,
                 collapsed_summary: None,
             }];

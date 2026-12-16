@@ -498,6 +498,8 @@ async def run_real_case(browser, base, token, html, session_id):
             entry = completions_with(entries, mark)[-1]
             if entry.get("archived_only") is not True:
                 fail(f"new Main completion lacks archived_only:true: {entry!r}")
+            if entry.get("subagent_session_id") is not None:
+                fail(f"bash completion gained a structured subagent id: {entry!r}")
 
         # The start reminder (BACKGROUND_REMINDER) is the only notice that may
         # exist here; wait for it so the baseline is deterministic.
@@ -729,6 +731,20 @@ COMPAT_HISTORY = {"entries": [
      "label": "compat-old"},
     {"type": "background_completion", "id": 42, "output": "compat-archived-report",
      "label": "compat-archived", "archived_only": True},
+    # New structured delegate row: real id wins over the fake body first line,
+    # and the full output (including that first line) stays untrimmed.
+    {"type": "background_completion", "id": 45, "label": "compat-delegate-new",
+     "kind": "delegate", "subagent_session_id": "sub-real-45",
+     "output": "subagent session: sub-fake-45\ncompat-delegate-body"},
+    {"type": "background_completion", "id": 46, "label": "compat-fork-new",
+     "kind": "delegate", "subagent_session_id": "fork-real-46",
+     "output": "fork session: fork-fake-46\ncompat-fork-body"},
+    # Legacy delegate row (no structured field) keeps the old rendering.
+    {"type": "background_completion", "id": 47, "label": "compat-delegate-legacy",
+     "kind": "delegate", "output": "subagent session: sub-legacy-47\ncompat-legacy-body"},
+    # Explicit shell row whose body starts like a delegate: never misread.
+    {"type": "background_completion", "id": 48, "label": "compat-shell",
+     "kind": "bash", "output": "subagent session: sub-fake-48\ncompat-shell-body"},
     {"type": "message", "message": {"Assistant": {
         "content": "compat-answer", "tool_calls": [], "reasoning": None}}},
 ], "next_before_seq": None}
@@ -738,6 +754,13 @@ COMPAT_LIVE = [
     ("BackgroundCompletionNotice", {"id": 44, "output": "compat-live-archived",
                                     "label": "compat-live-archived",
                                     "archived_only": True}),
+    ("BackgroundCompletionNotice", {
+        "id": 49, "label": "compat-live-delegate", "kind": "delegate",
+        "subagent_session_id": "sub-live-49",
+        "output": "subagent session: sub-fake-49\ncompat-live-delegate-body"}),
+    ("BackgroundCompletionNotice", {
+        "id": 50, "label": "compat-live-shell", "kind": "bash",
+        "output": "subagent session: sub-fake-50\ncompat-live-shell-body"}),
 ]
 
 
@@ -834,6 +857,69 @@ async def run_compat_case(browser, base):
     live_card = next((card for card in cards if "compat-live-archived" in card["body"]), None)
     if live_card is None or live_card["open"]:
         fail(f"archived_only live notice must render one closed report card: {cards!r}")
+    # New structured completions (history + live) identify the delegate from
+    # the real field, never from the body, and keep the output's first line.
+    await page.wait_for_function(
+        "() => document.getElementById('messages').innerText.includes('compat-live-shell-body')"
+        " && document.getElementById('messages').innerText.includes('compat-live-delegate-body')",
+        timeout=30000)
+    notices = await page.evaluate("""() => [...document.querySelectorAll("#messages .notice.delegate-complete")]
+        .map((node) => ({
+          session: (node.querySelector('.delegate-session') || {}).textContent || '',
+          body: (node.querySelector('.tool-markdown') || {}).textContent || '',
+          text: node.innerText,
+        }))""")
+    by_body = {}
+    for notice in notices:
+        for mark in ("compat-delegate-body", "compat-fork-body", "compat-legacy-body",
+                     "compat-live-delegate-body"):
+            if mark in notice["body"]:
+                by_body[mark] = notice
+    expected_sessions = {
+        "compat-delegate-body": "子代理会话 sub-real-45",
+        "compat-fork-body": "子代理会话 fork-real-46",
+        "compat-legacy-body": "子代理会话 sub-legacy-47",
+        "compat-live-delegate-body": "子代理会话 sub-live-49",
+    }
+    for mark, session in expected_sessions.items():
+        notice = by_body.get(mark)
+        if notice is None:
+            fail(f"structured/legacy delegate completion {mark} rendered as notice: {notices!r}")
+        if notice["session"] != session:
+            fail(f"delegate identity for {mark} came from the wrong place: "
+                 f"{notice!r}, expected {session!r}")
+    # New records must not strip the first output line; legacy records keep
+    # the old first-line-stripped rendering.
+    new_del = by_body["compat-delegate-body"]["body"]
+    if "subagent session: sub-fake-45" not in new_del or "compat-delegate-body" not in new_del:
+        fail(f"new delegate completion stripped its output: {new_del!r}")
+    fork_body = by_body["compat-fork-body"]["body"]
+    if "fork session: fork-fake-46" not in fork_body or "compat-fork-body" not in fork_body:
+        fail(f"new fork completion stripped its output: {fork_body!r}")
+    live_body = by_body["compat-live-delegate-body"]["body"]
+    if "subagent session: sub-fake-49" not in live_body:
+        fail(f"live delegate completion stripped its output: {live_body!r}")
+    legacy_body = by_body["compat-legacy-body"]["body"]
+    if "subagent session: sub-legacy-47" in legacy_body:
+        fail(f"legacy delegate row lost its old first-line-stripped rendering: {legacy_body!r}")
+    # No fake body id may become an identity chip.
+    all_sessions = await page.evaluate(
+        "() => [...document.querySelectorAll('#messages .delegate-session')]"
+        ".map((node) => node.textContent)")
+    for fake in ("sub-fake-45", "fork-fake-46", "sub-fake-49", "sub-fake-48", "sub-fake-50"):
+        if any(fake in session for session in all_sessions):
+            fail(f"fake body id {fake!r} became a delegate identity: {all_sessions!r}")
+    # Explicit shell rows (history + live) with a fake delegate first line stay
+    # plain bash notices.
+    chat = await chat_text(page)
+    for expected in ("compat-shell-body", "compat-live-shell-body",
+                     "subagent session: sub-fake-48", "subagent session: sub-fake-50"):
+        if expected not in chat:
+            fail(f"explicit shell completion lost its report text {expected!r}: {chat!r}")
+    for mark in ("compat-shell-body", "compat-live-shell-body"):
+        for notice in notices:
+            if mark in notice["body"] or mark in notice["text"]:
+                fail(f"explicit shell completion {mark} was misread as a delegate: {notice!r}")
     # Rendering the cards must not fetch any report/task-detail endpoint: the
     # body comes from the event/history entry that was already in hand.
     unexpected = [path for path in CompatHandler.paths

@@ -4920,6 +4920,7 @@ fn event_payload(event: &AgentEvent) -> serde_json::Value {
             signal,
             status,
             kind,
+            subagent_session_id,
             cancellation_source,
             archived_only,
         }
@@ -4933,6 +4934,7 @@ fn event_payload(event: &AgentEvent) -> serde_json::Value {
             signal,
             status,
             kind,
+            subagent_session_id,
             cancellation_source,
             archived_only,
         } => {
@@ -4946,6 +4948,7 @@ fn event_payload(event: &AgentEvent) -> serde_json::Value {
                 "signal": signal,
                 "status": status,
                 "kind": kind,
+                "subagent_session_id": subagent_session_id,
                 // Main-session completions are archive/panel material: the
                 // chat must not insert the report before its batch Notice.
                 // Legacy/subagent events carry `false` and render as before.
@@ -6380,6 +6383,7 @@ mod tests {
         assert_eq!(name(&AgentEvent::Error("x".into())), "Error");
         assert_eq!(
             name(&AgentEvent::BackgroundCompleted {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 1,
                 output: "o".into(),
@@ -6396,6 +6400,7 @@ mod tests {
         );
         assert_eq!(
             name(&AgentEvent::BackgroundCompletionNotice {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 1,
                 output: "o".into(),
@@ -6490,6 +6495,7 @@ mod tests {
         );
         assert_eq!(
             event_payload(&AgentEvent::BackgroundCompleted {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 7,
                 output: "ok".into(),
@@ -6505,10 +6511,12 @@ mod tests {
             json!({"id": 7, "output": "ok", "label": "cargo",
                    "started_at_ms": null, "duration_ms": null, "exit_code": null,
                    "signal": null, "status": null, "kind": null,
+                   "subagent_session_id": null,
                    "cancellation_source": "user", "archived_only": false})
         );
         assert_eq!(
             event_payload(&AgentEvent::BackgroundCompletionNotice {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 7,
                 output: "ok".into(),
@@ -6524,6 +6532,31 @@ mod tests {
             json!({"id": 7, "output": "ok", "label": null,
                    "started_at_ms": 1_700_000_000_000u64, "duration_ms": 42, "exit_code": 0,
                    "signal": null, "status": "completed", "kind": "bash",
+                   "subagent_session_id": null,
+                   "archived_only": false})
+        );
+        // A structured delegate session id reaches the SSE payload verbatim,
+        // alongside the untouched output body (fake first line included).
+        assert_eq!(
+            event_payload(&AgentEvent::BackgroundCompletionNotice {
+                subagent_session_id: Some("sub-real".into()),
+                archived_only: false,
+                id: 8,
+                output: "subagent session: sub-fake\nanswer".into(),
+                label: Some("delegate".into()),
+                started_at_ms: None,
+                duration_ms: None,
+                exit_code: None,
+                signal: None,
+                status: Some("completed".into()),
+                kind: Some("delegate".into()),
+                cancellation_source: None,
+            }),
+            json!({"id": 8, "output": "subagent session: sub-fake\nanswer",
+                   "label": "delegate",
+                   "started_at_ms": null, "duration_ms": null, "exit_code": null,
+                   "signal": null, "status": "completed", "kind": "delegate",
+                   "subagent_session_id": "sub-real",
                    "archived_only": false})
         );
         assert_eq!(
@@ -6564,6 +6597,7 @@ mod tests {
             AgentEvent::ReasoningDelta("思考".into()),
             AgentEvent::Notice("后台任务完成".into()),
             AgentEvent::BackgroundCompletionNotice {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 1,
                 output: "done".into(),

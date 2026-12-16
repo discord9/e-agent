@@ -4438,6 +4438,7 @@ mod tests {
                 text: "[background task 1 completed]\nexit: 0".into(),
             },
             SessionEntry::BackgroundCompletion {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 2,
                 output: "exit code: 0\nstdout:\nbuilt successfully\nstderr:\n".into(),
@@ -4452,6 +4453,7 @@ mod tests {
             },
             // Entry with a label to verify serde roundtrip with label.
             SessionEntry::BackgroundCompletion {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 3,
                 output: "some output".into(),
@@ -4510,6 +4512,7 @@ mod tests {
 
         let entries = vec![
             SessionEntry::BackgroundCompletion {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 1,
                 output: "old".into(),
@@ -4523,6 +4526,7 @@ mod tests {
                 cancellation_source: None,
             },
             SessionEntry::BackgroundCompletion {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 2,
                 output: "exit code: 3\nstdout:\n\nstderr:\n".into(),
@@ -4568,6 +4572,7 @@ mod tests {
         // with a different payload (id=2). A second completion lands at
         // seq 1. Physical rows for seq 0: 2 (one superseded, one winning).
         let first = serde_json::to_string(&SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 1,
             output: "v1".into(),
@@ -4582,6 +4587,7 @@ mod tests {
         })
         .unwrap();
         let retried = serde_json::to_string(&SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 2,
             output: "v2".into(),
@@ -4596,6 +4602,7 @@ mod tests {
         })
         .unwrap();
         let second = serde_json::to_string(&SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 3,
             output: "latest".into(),
@@ -6983,6 +6990,7 @@ mod tests {
                 no_current_prompt: false,
             },
             SessionEntry::BackgroundCompletion {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 7,
                 output: format!("{marker} {name_marker}"),
