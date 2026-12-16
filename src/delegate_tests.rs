@@ -5000,28 +5000,25 @@ async fn fork_runs_on_the_parents_live_model_after_a_switch() {
     let root = temp.path().to_path_buf();
     seed_fork_parent(&root, "parent");
     // The head keeps the model captured at build time; the parent switches to
-    // a different profile afterwards, exactly like `/model` does.
+    // a different profile afterwards, exactly like `/model` does. The fork
+    // inherits the runner's installed snapshot — no config resolver exists.
     let head = chat_model("http://127.0.0.1:1".into(), "stale-model");
     let (live_url, captured) = capturing_model().await;
     let live_model = chat_model(live_url, "test-model-2");
-    let resolved = live_model.clone();
-    let mut delegate = forking_delegate(&root, &fork_record(&root, "parent"), head)
-        .with_fork_model_source(Arc::new(move |profile: &str| {
-            (profile == "live-profile").then(|| (resolved.clone(), Some(64_000)))
-        }));
+    let mut delegate = forking_delegate(&root, &fork_record(&root, "parent"), head);
     let (sender, mut completions) = tokio::sync::mpsc::unbounded_channel();
     delegate.set_event_sender(sender);
     let (handle, parent_task) = parent_endpoint(&root, "parent");
     delegate.set_session_handle("parent", handle.clone());
     handle.switch_model("live-profile", Box::new(live_model), Some(64_000));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while handle.downgrade().live_model().is_none() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the parent runner never installed the live model"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    wait_for_installed_model(&handle, |model| {
+        matches!(
+            model,
+            crate::runner::InstalledModel { model: Some(model), .. }
+                if model.name() == "test-model-2"
+        )
+    })
+    .await;
 
     delegate
         .execute(json!({
@@ -5065,19 +5062,13 @@ async fn fork_fails_closed_when_the_live_model_cannot_be_represented() {
     delegate.set_event_sender(sender);
     let (handle, parent_task) = parent_endpoint(&root, "parent");
     delegate.set_session_handle("parent", handle.clone());
-    handle.switch_model(
-        "unresolvable-profile",
-        Box::new(chat_model("http://127.0.0.1:1".into(), "other-model")),
-        None,
-    );
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while handle.downgrade().live_model().is_none() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the parent runner never installed the live model"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    // A runtime switch can install a `dyn Model` that has no configured
+    // snapshot at all; the fork must fail closed, never fall back to the head.
+    handle.switch_model("opaque-profile", Box::new(OpaqueModel), None);
+    wait_for_installed_model(&handle, |model| {
+        matches!(model, crate::runner::InstalledModel { model: None, .. })
+    })
+    .await;
 
     let error = delegate
         .execute(json!({
@@ -5090,6 +5081,455 @@ async fn fork_fails_closed_when_the_live_model_cannot_be_represented() {
     assert_eq!(error, "fork requires the parent's current model");
     assert!(delegate.sessions().list().is_empty());
     assert!(delegate.background.running().is_empty());
+    drop(parent_task);
+}
+
+/// A `dyn Model` with no configured snapshot (no profile key, wire model,
+/// effort or window identity): a runtime switch installing it makes `fork`
+/// fail closed instead of guessing from a profile name.
+struct OpaqueModel;
+
+#[async_trait]
+impl Model for OpaqueModel {
+    async fn complete(
+        &mut self,
+        _: &[Message],
+        _: &[ToolSpec],
+        _: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        anyhow::bail!("an opaque model is never called by these tests")
+    }
+}
+
+/// A configured model snapshot with explicit wire model, reasoning effort,
+/// profile display name and vision gate.
+fn configured_model(
+    base_url: String,
+    wire: &str,
+    effort: Option<&str>,
+    profile: Option<&str>,
+    vision: bool,
+) -> ConfiguredModel {
+    let mut model = ConfiguredModel::chat(
+        crate::model::OpenAiModel::new(
+            base_url,
+            "test-key".into(),
+            wire.to_string(),
+            effort.map(str::to_owned),
+        )
+        .unwrap()
+        .with_vision(vision),
+    );
+    model.display = profile.map(str::to_owned);
+    model
+}
+
+/// Wait until the parent runner's fork state reports an installed model that
+/// `pred` accepts (a `SwitchModel` applies inside the runner task).
+async fn wait_for_installed_model(
+    handle: &SessionHandle,
+    pred: impl Fn(&crate::runner::InstalledModel) -> bool,
+) -> crate::runner::ForkState {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Some(state) = handle.downgrade().fork_state()
+            && state.live_model.as_ref().is_some_and(&pred)
+        {
+            return state;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the parent runner never installed the switched model"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Whether a provider request body carries the rejected image reference
+/// (encoded as `image_url` when the store file exists, otherwise the
+/// `[image missing: cafe]` wire placeholder).
+fn body_carries_image_reference(body: &serde_json::Value) -> bool {
+    let text = body.to_string();
+    text.contains("[image missing: cafe]") || text.contains("\"image_url\"")
+}
+
+/// Read the JSON body of the `index`-th captured raw HTTP request.
+fn request_body_at(requests: &Arc<Mutex<Vec<Vec<u8>>>>, index: usize) -> serde_json::Value {
+    let raw = requests.lock().unwrap()[index].clone();
+    let split = raw
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("captured request has a header terminator")
+        + 4;
+    serde_json::from_slice(&raw[split..]).expect("captured request body is JSON")
+}
+
+/// Read one full raw HTTP request (headers + Content-Length body).
+async fn read_raw_request(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+    let mut request = Vec::new();
+    let header_end = loop {
+        let mut chunk = [0; 1024];
+        let count = stream.read(&mut chunk).await.unwrap();
+        request.extend_from_slice(&chunk[..count]);
+        if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+            break end + 4;
+        }
+    };
+    let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().unwrap())
+        })
+        .unwrap();
+    let received_body = request.len() - header_end;
+    let mut rest = vec![0; content_length - received_body];
+    stream.read_exact(&mut rest).await.unwrap();
+    request.extend_from_slice(&rest);
+    request
+}
+
+/// A provider that captures every raw request and answers each with `answer`
+/// over SSE. The FIRST response is held until `release` (after notifying
+/// `entered`) so a test can inspect the live child while its first request is
+/// in flight.
+async fn gated_provider(
+    answer: &str,
+) -> (String, Arc<Mutex<Vec<Vec<u8>>>>, Arc<Notify>, Arc<Notify>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let requests_clone = requests.clone();
+    let entered_clone = entered.clone();
+    let release_clone = release.clone();
+    let answer = serde_json::to_string(answer).unwrap();
+    tokio::spawn(async move {
+        let mut first = true;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let request = read_raw_request(&mut stream).await;
+            requests_clone.lock().unwrap().push(request);
+            if first {
+                first = false;
+                entered_clone.notify_one();
+                release_clone.notified().await;
+            }
+            let body = format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":{answer}}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    (format!("http://{address}"), requests, entered, release)
+}
+
+/// A provider that answers the first `rejections` requests with an
+/// image-related HTTP 400 and every later request with `answer`, capturing
+/// each raw request.
+async fn image_rejecting_provider(
+    answer: &str,
+    rejections: usize,
+) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let requests_clone = requests.clone();
+    let answer = serde_json::to_string(answer).unwrap();
+    tokio::spawn(async move {
+        let mut remaining = rejections;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let request = read_raw_request(&mut stream).await;
+            requests_clone.lock().unwrap().push(request);
+            let response = if remaining > 0 {
+                remaining -= 1;
+                let body =
+                    r#"{"error":{"message":"invalid image input: unsupported image format"}}"#;
+                format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                let body = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":{answer}}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    (format!("http://{address}"), requests)
+}
+
+#[tokio::test]
+async fn fork_inherits_the_parents_installed_model_snapshot_effort_and_window() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    seed_fork_parent(&root, "parent");
+    let (url, requests, entered, release) = gated_provider("child answer").await;
+    let installed = configured_model(
+        url,
+        "installed-model",
+        Some("max"),
+        Some("p/installed"),
+        false,
+    );
+    // The head was built for the SAME profile name before a config change
+    // repointed it: stale wire model, unreachable provider, no effort. A
+    // "same-name switch-back" must use the installed snapshot, not this head.
+    let head = configured_model(
+        "http://127.0.0.1:1".into(),
+        "stale-model",
+        None,
+        Some("p/installed"),
+        false,
+    );
+    let mut delegate = forking_delegate(&root, &fork_record(&root, "parent"), head);
+    let (sender, mut completions) = tokio::sync::mpsc::unbounded_channel();
+    delegate.set_event_sender(sender);
+    let (handle, parent_task) = parent_endpoint(&root, "parent");
+    delegate.set_session_handle("parent", handle.clone());
+    handle.switch_model("p/installed", Box::new(installed), Some(64_000));
+    wait_for_installed_model(&handle, |model| {
+        matches!(
+            model,
+            crate::runner::InstalledModel { model: Some(model), .. }
+                if model.name() == "installed-model"
+        )
+    })
+    .await;
+
+    delegate
+        .execute(json!({
+            "task": "installed snapshot work",
+            "fork": true,
+            "workspace": root.display().to_string()
+        }))
+        .await
+        .expect("the fork spawns");
+    entered.notified().await;
+    // While the child's first request is in flight, the live registry entry
+    // reports the window and display name installed with the snapshot.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let (entry_model, entry_window) = loop {
+        if let Some((_, entry)) = delegate.sessions().list().into_iter().next() {
+            break (entry.model.clone(), entry.context_window);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the fork child never registered a live session entry"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    };
+    assert_eq!(
+        entry_window,
+        Some(64_000),
+        "the child inherits the window installed with the model"
+    );
+    assert_eq!(entry_model, "installed");
+    release.notify_one();
+    let (status, output) = await_background_status(&mut completions).await;
+    assert_eq!(status.as_deref(), Some("completed"), "{output}");
+    let body = request_body_at(&requests, 0);
+    assert_eq!(
+        body["model"], "installed-model",
+        "the fork must run on the installed snapshot, not the stale head: {body}"
+    );
+    assert_eq!(
+        body["reasoning_effort"], "max",
+        "the installed effort is part of the inherited snapshot: {body}"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let row = loop {
+        let metas = SessionStore::Jsonl.list_meta(&root).await.unwrap();
+        if let Some(row) = metas
+            .iter()
+            .find(|meta| meta.parent_session_id.as_deref() == Some("parent"))
+            .cloned()
+        {
+            break row;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the fork never wrote a sessions metadata row: {metas:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        row.model.as_deref(),
+        Some("p/installed"),
+        "metadata names the installed profile key"
+    );
+    drop(parent_task);
+}
+
+#[tokio::test]
+async fn fork_inherits_and_a_model_switch_clears_the_parents_rejected_image_omissions() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let image_part = crate::agent::ImagePart {
+        hash: "cafe".into(),
+        mime: "image/png".into(),
+    };
+    // The parent's completed turn carries an image, so the fork's cut includes
+    // it and the child would resend it without inheriting the omission set.
+    let parent_entries = vec![
+        crate::agent::SessionEntry::Message {
+            message: Message::User {
+                content: "parent image question".into(),
+                images: vec![image_part.clone()],
+            },
+        },
+        parent_answer(),
+    ];
+    seed_parent_entries(&root, "parent", &parent_entries);
+
+    let (url, requests) = image_rejecting_provider("provider answer", 1).await;
+    let image_model = configured_model(url.clone(), "image-model", None, Some("p/image"), true);
+    // The live parent runner actually runs on the model the fork inherits and
+    // gets its image-bearing request rejected once (the wire classifier only
+    // qualifies a 4xx that names images).
+    let mut parent_agent = Agent::new(Box::new(image_model.clone()), vec![]);
+    parent_agent.restore_history(parent_entries);
+    let (parent_runner, handle) = SessionRunner::new(
+        parent_agent,
+        SessionStore::Jsonl,
+        root.clone(),
+        "parent".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let parent_task = parent_runner.start(None);
+    let mut delegate = forking_delegate(&root, &fork_record(&root, "parent"), image_model);
+    let (sender, mut completions) = tokio::sync::mpsc::unbounded_channel();
+    delegate.set_event_sender(sender);
+    delegate.set_session_handle("parent", handle.clone());
+
+    let (_, mut live, mut status) = handle.attach();
+    handle.prompt("trigger the rejection");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match live.recv().await {
+                Ok(AgentEvent::AssistantDelta(text) | AgentEvent::AssistantText(text))
+                    if text.contains("provider answer") =>
+                {
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => panic!("parent event stream closed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the parent turn never answered");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !matches!(*status.borrow(), crate::runner::SessionStatus::Idle) {
+            status.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the parent turn never returned to Idle");
+    assert_eq!(
+        handle.downgrade().fork_state().unwrap().omitted_images,
+        vec!["cafe".to_string()],
+        "the parent's live rejection is part of the fork state"
+    );
+    let parent_first = request_body_at(&requests, 0);
+    assert!(
+        body_carries_image_reference(&parent_first),
+        "the rejected request carried the image reference: {parent_first}"
+    );
+    let parent_retry = request_body_at(&requests, 1);
+    assert!(
+        !body_carries_image_reference(&parent_retry),
+        "the parent's own retry omitted the image reference: {parent_retry}"
+    );
+    assert!(
+        parent_retry.to_string().contains(
+            "All image attachments in that failed request have been omitted from this retry"
+        ),
+        "the parent's own retry carries the recovery notice: {parent_retry}"
+    );
+
+    // First fork: same installed model, so the child inherits the omission
+    // set and never resends the image reference.
+    delegate
+        .execute(json!({
+            "task": "image omission work",
+            "fork": true,
+            "workspace": root.display().to_string()
+        }))
+        .await
+        .expect("the fork spawns");
+    let (status, output) = await_background_status(&mut completions).await;
+    assert_eq!(status.as_deref(), Some("completed"), "{output}");
+    let child = request_body_at(&requests, 2);
+    let child_text = child.to_string();
+    assert_eq!(child["model"], "image-model", "{child_text}");
+    assert!(
+        child_text.contains("Image attachments were omitted from this request"),
+        "the child inherited the live omitted-image set: {child_text}"
+    );
+    assert!(
+        !body_carries_image_reference(&child),
+        "the child must not resend the rejected image reference: {child_text}"
+    );
+
+    // A model switch on the parent clears the omission set (Agent and the
+    // shared mirror); a fork on the replacement model sends the image again.
+    let (replacement_url, replacement_requests) = capturing_model_requests(1).await;
+    let replacement = configured_model(
+        replacement_url,
+        "replacement-model",
+        None,
+        Some("p/replacement"),
+        true,
+    );
+    handle.switch_model("p/replacement", Box::new(replacement), Some(32_000));
+    let state = wait_for_installed_model(&handle, |model| {
+        matches!(
+            model,
+            crate::runner::InstalledModel { model: Some(model), .. }
+                if model.name() == "replacement-model"
+        )
+    })
+    .await;
+    assert!(
+        state.omitted_images.is_empty(),
+        "a model switch clears the inherited image omissions"
+    );
+    delegate
+        .execute(json!({
+            "task": "replacement model work",
+            "fork": true,
+            "workspace": root.display().to_string()
+        }))
+        .await
+        .expect("the second fork spawns");
+    let (status, output) = await_background_status(&mut completions).await;
+    assert_eq!(status.as_deref(), Some("completed"), "{output}");
+    let second = request_body_at(&replacement_requests, 0);
+    let second_text = second.to_string();
+    assert_eq!(
+        second["model"], "replacement-model",
+        "the replacement snapshot is used: {second_text}"
+    );
+    assert!(
+        body_carries_image_reference(&second),
+        "the replacement model gets the image reference back: {second_text}"
+    );
+    assert!(
+        !second_text.contains("Image attachments were omitted from this request"),
+        "no omission notice survives a model switch: {second_text}"
+    );
     drop(parent_task);
 }
 
