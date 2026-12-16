@@ -62,9 +62,23 @@ vision = true                      # default; a text-only model sets false
 A provider needs exactly one of `api_key_file` or `api_key_env`; with neither it
 is treated as an unauthenticated local endpoint (vLLM, Ollama, llama.cpp) and
 requests omit `Authorization`. Provider names are inferred from the prefix
-before `/`. `deepseek_compat = true` opts a profile into the DeepSeek Chat
-thinking-mode wire (persisted reasoning is replayed on tool-call turns);
-everything else keeps the standard wire where reasoning is display-only.
+before `/`. `deepseek_compat = true` opts a Chat profile into the DeepSeek
+Chat wire: a request carrying tools replays every historical assistant turn's
+persisted `reasoning_content` (a missing/`None` value is sent as `""`, and a
+content-less assistant turn as `content: ""`), independent of the `thinking`
+flag or whether that turn carries `tool_calls`. Without tools the replay
+stays limited to thinking-mode tool-call turns. DeepSeek now thinks by
+default, so omitting `thinking` no longer turns it off — set
+`reasoning_effort = "none"` to disable thinking (`thinking = true` only adds
+the explicit switch that forces it on). Everything else keeps the standard
+wire where reasoning is display-only, and the `responses` wire is unchanged:
+
+```toml
+[models."deepseek/deepseek-flash"]
+model = "deepseek-flash"
+deepseek_compat = true
+reasoning_effort = "none"          # disable DeepSeek's default thinking
+```
 
 `api_format` selects the provider's wire: `chat_completions` (the default when
 absent) or `responses`. A `responses` provider POSTs to `{base_url}/responses`
@@ -101,11 +115,11 @@ The keys most configurations touch:
 | `...api_key_file` / `api_key_env` | credential source, exactly one |
 | `...api_format` | `chat_completions` (default) or `responses` |
 | `[models."<p>/<n>"].model` | wire model name |
-| `reasoning_effort` | optional pass-through (`low`/`high`/`max` are common) |
-| `thinking` | enable provider thinking mode where supported |
+| `reasoning_effort` | optional pass-through (`low`/`high`/`max` are common; `none` disables thinking on DeepSeek Chat) |
+| `thinking` | force provider thinking mode on where supported (DeepSeek thinks by default) |
 | `context_window` | token budget used for compaction |
 | `vision` | allow image input (default true; a text-only model sets false) |
-| `deepseek_compat` | DeepSeek Chat reasoning-replay contract |
+| `deepseek_compat` | DeepSeek Chat reasoning-replay and `content: ""` wire contract |
 | `[sandbox].enabled` | run bash inside bubblewrap |
 | `[sandbox].network` / `workspace_writable` | defaults for that sandbox |
 | `[sandbox].writable_paths` / `readable_paths` | extra mounts |
