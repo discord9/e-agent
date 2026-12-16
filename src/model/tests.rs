@@ -2744,20 +2744,6 @@ async fn chat_complete_with_prefix_keeps_original_system_message_stream() {
     let mut configured = ConfiguredModel::chat(model);
     let messages = [
         Message::System {
-            content: "[session goal]\ngoal text".into(),
-        },
-        Message::User {
-            content: "hello".into(),
-            images: vec![],
-        },
-    ];
-    let (message, _) =
-        Model::complete_with_prefix(&mut configured, &messages, &[], Some("STATIC PREFIX"), None)
-            .await
-            .unwrap();
-    let body = server.await.unwrap();
-    let expected_messages = [
-        Message::System {
             content: "STATIC PREFIX".into(),
         },
         Message::System {
@@ -2768,12 +2754,16 @@ async fn chat_complete_with_prefix_keeps_original_system_message_stream() {
             images: vec![],
         },
     ];
+    let (message, _) = Model::complete_with_prefix(&mut configured, &messages, &[], true, None)
+        .await
+        .unwrap();
+    let body = server.await.unwrap();
     let expected = serde_json::to_value(ChatRequest::from_internal(
         "test",
         None,
         false,
         false,
-        &expected_messages,
+        &messages,
         &[],
         None,
     ))

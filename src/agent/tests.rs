@@ -8453,12 +8453,17 @@ fn runtime_model_switch_replaces_window_and_invalidates_context_baseline() {
     assert!(!agent.take_auto_compact_request());
 }
 
-/// Records the explicit per-request static prefix alongside the messages the
-/// Model boundary receives, so tests can prove `Agent::context_prefix` is
-/// passed structurally (never inferred from a System message in the list).
+/// Records the explicit `has_static_prefix` marker alongside the full message
+/// list the Model boundary receives, so tests can prove the marker comes
+/// structurally from `Agent::context_prefix` and never changes the list.
+struct RecordedModelRequest {
+    has_static_prefix: bool,
+    messages: Vec<Message>,
+}
+
 struct PrefixRecordingModel {
     replies: Vec<AssistantMessage>,
-    calls: Arc<Mutex<Vec<(Option<String>, Vec<Message>)>>>,
+    calls: Arc<Mutex<Vec<RecordedModelRequest>>>,
 }
 
 #[async_trait]
@@ -8476,14 +8481,18 @@ impl Model for PrefixRecordingModel {
         &mut self,
         messages: &[Message],
         _: &[ToolSpec],
-        prefix: Option<&str>,
+        has_static_prefix: bool,
         _: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
     ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((prefix.map(str::to_owned), messages.to_vec()));
+        self.calls.lock().unwrap().push(RecordedModelRequest {
+            has_static_prefix,
+            messages: messages.to_vec(),
+        });
         Ok((self.replies.remove(0), None))
+    }
+
+    fn supports_vision(&self) -> bool {
+        true
     }
 }
 
@@ -8525,24 +8534,26 @@ async fn regular_requests_carry_static_prefix_structurally_across_goal_changes()
 
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
-    for (prefix, messages) in calls.iter() {
-        assert_eq!(prefix.as_deref(), Some("STATIC-PREFIX"));
+    for call in calls.iter() {
+        assert!(call.has_static_prefix);
+        assert_eq!(call.messages.len(), 2);
+        assert!(matches!(
+            &call.messages[0],
+            Message::System { content } if content == "STATIC-PREFIX"
+        ));
         assert!(
-            messages
-                .iter()
-                .all(|message| !matches!(message, Message::System { content } if content == "STATIC-PREFIX")),
-            "the synthetic prefix System must not remain in the Model message list"
+            matches!(&call.messages[1], Message::System { content } if content.starts_with("[session goal]")),
+            "the synthetic prefix stays first and the dynamic Goal follows as an ordinary System"
         );
     }
-    // Dynamic Goal changes are ordinary System messages, not the static
-    // prefix; the prefix stays the same structured value across turns.
+    // Dynamic Goal changes do not affect the first synthetic prefix item.
     assert!(matches!(
-        &calls[0].1.as_slice(),
-        [Message::System { content }] if content.starts_with("[session goal]") && content.contains("ship the goal system")
+        &calls[0].messages[1],
+        Message::System { content } if content.contains("ship the goal system")
     ));
     assert!(matches!(
-        &calls[1].1.as_slice(),
-        [Message::System { content }] if content.contains("halfway")
+        &calls[1].messages[1],
+        Message::System { content } if content.contains("halfway")
     ));
     // The public canonical request still exposes the prefix in place.
     assert!(matches!(
@@ -8552,7 +8563,7 @@ async fn regular_requests_carry_static_prefix_structurally_across_goal_changes()
 }
 
 #[tokio::test]
-async fn compaction_request_passes_static_prefix_separately_without_goal() {
+async fn compaction_request_keeps_full_prefix_list_and_marker_without_goal() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let mut agent = Agent::new(
         Box::new(PrefixRecordingModel {
@@ -8583,16 +8594,22 @@ async fn compaction_request_passes_static_prefix_separately_without_goal() {
     assert_eq!(output.summary, "summary text");
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].0.as_deref(), Some("STATIC PREFIX"));
-    assert!(
+    assert!(calls[0].has_static_prefix);
+    assert!(matches!(
+        calls[0].messages.first(),
+        Some(Message::System { content }) if content == "STATIC PREFIX"
+    ));
+    assert_eq!(
         calls[0]
-            .1
+            .messages
             .iter()
-            .all(|message| !matches!(message, Message::System { .. })),
-        "no Goal was set, so the prefix is the only System item and must be passed separately"
+            .filter(|message| matches!(message, Message::System { .. }))
+            .count(),
+        1,
+        "no Goal was set, so the synthetic prefix is the only System item"
     );
     assert!(matches!(
-        calls[0].1.last(),
+        calls[0].messages.last(),
         Some(Message::User { content, .. }) if content == COMPACTION_SUMMARY_PROMPT
     ));
 }
@@ -8635,28 +8652,81 @@ async fn forged_or_historical_system_messages_are_not_promoted_to_context_prefix
     {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, None, "no Agent::context_prefix was set");
         assert!(
-            calls[0]
-                .1
-                .iter()
-                .any(|message| matches!(message, Message::System { content } if content == "STATIC PREFIX")),
-            "the historical System must remain an ordinary message"
+            !calls[0].has_static_prefix,
+            "no Agent::context_prefix was set"
         );
+        assert!(matches!(
+            &calls[0].messages[0],
+            Message::System { content } if content == "STATIC PREFIX"
+        ));
     }
 
     agent.set_context_prefix("STATIC PREFIX".into());
     agent.complete_round(&[]).await.unwrap();
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[1].0.as_deref(), Some("STATIC PREFIX"));
+    assert!(calls[1].has_static_prefix);
     assert_eq!(
-        calls[1]
-            .1
+        calls[1].messages.len(),
+        3,
+        "synthetic prefix, historical System, and user all stay in the full list"
+    );
+    assert!(matches!(
+        &calls[1].messages[0],
+        Message::System { content } if content == "STATIC PREFIX"
+    ));
+    assert!(matches!(
+        &calls[1].messages[1],
+        Message::System { content } if content == "STATIC PREFIX"
+    ));
+    assert!(matches!( &calls[1].messages[2], Message::User { content, .. } if content == "hello"));
+}
+
+#[tokio::test]
+async fn image_rejection_notice_keeps_static_prefix_first_and_marked() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::new(
+        Box::new(PrefixRecordingModel {
+            replies: vec![AssistantMessage {
+                content: Some("ok".into()),
+                tool_calls: vec![],
+                reasoning: None,
+            }],
+            calls: calls.clone(),
+        }),
+        vec![],
+    );
+    agent.set_context_prefix("STATIC PREFIX".into());
+    agent.restore_history(vec![
+        Message::User {
+            content: "look".into(),
+            images: vec![ImagePart {
+                hash: "rejected".into(),
+                mime: "image/png".into(),
+            }],
+        }
+        .into(),
+    ]);
+    agent.omit_images(["rejected".to_string()]);
+    agent.complete_round(&[]).await.unwrap();
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].has_static_prefix);
+    assert!(matches!(
+        calls[0].messages.first(),
+        Some(Message::System { content }) if content == "STATIC PREFIX"
+    ));
+    assert!(matches!(
+        calls[0].messages.last(),
+        Some(Message::User { content, .. }) if content.starts_with("[image request recovery]")
+    ));
+    assert_eq!(
+        calls[0]
+            .messages
             .iter()
             .filter(|message| matches!(message, Message::System { content } if content == "STATIC PREFIX"))
             .count(),
-        1,
-        "the historical System stays, and the explicit prefix is not duplicated into messages"
+        1
     );
 }

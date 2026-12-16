@@ -116,18 +116,18 @@ impl Model for ConfiguredModel {
         &mut self,
         messages: &[Message],
         tools: &[ToolSpec],
-        prefix: Option<&str>,
+        has_static_prefix: bool,
         on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
     ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
         match &mut self.kind {
             ConfiguredModelKind::Chat(model) => {
                 model
-                    .complete_with_prefix(messages, tools, prefix, on_delta)
+                    .complete_with_prefix(messages, tools, has_static_prefix, on_delta)
                     .await
             }
             ConfiguredModelKind::Codex(model) => {
                 model
-                    .complete_with_prefix(messages, tools, prefix, on_delta)
+                    .complete_with_prefix(messages, tools, has_static_prefix, on_delta)
                     .await
             }
         }

@@ -48,6 +48,7 @@ fn responses_wire_flattens_system_tools_and_tool_results() {
             }),
         }],
         None,
+        false,
     );
     let value = serde_json::to_value(request).unwrap();
     assert_eq!(value["instructions"], "first\n\nsecond");
@@ -92,6 +93,7 @@ fn responses_wire_emits_input_image_parts_for_attached_images() {
         }],
         &[],
         Some(temp.path()),
+        false,
     );
     let value = serde_json::to_value(request).unwrap();
     let parts = value["input"][0]["content"].as_array().unwrap();
@@ -124,6 +126,7 @@ fn responses_wire_degrades_missing_image_to_text_placeholder() {
         }],
         &[],
         None,
+        false,
     );
     let value = serde_json::to_value(request).unwrap();
     let parts = value["input"][0]["content"].as_array().unwrap();
@@ -168,6 +171,7 @@ fn responses_wire_encodes_image_bearing_tool_output_as_output_array() {
         ],
         &[],
         Some(temp.path()),
+        false,
     );
     let value = serde_json::to_value(request).unwrap();
     // content: None => the assistant contributes only the function_call
@@ -222,6 +226,7 @@ fn responses_wire_degrades_missing_tool_image_to_text_part() {
         ],
         &[],
         None,
+        false,
     );
     let value = serde_json::to_value(request).unwrap();
     let output = &value["input"][1]["output"];
@@ -257,6 +262,7 @@ fn responses_wire_image_snapshot_skips_missing_store_files_in_wire_order() {
         }],
         &[],
         Some(temp.path()),
+        false,
     );
     assert_eq!(request.encoded_images, vec![a.clone(), c.clone()]);
     // 1 is the LAST image actually sent, so 2 is A.
@@ -294,6 +300,7 @@ fn responses_wire_image_snapshot_skips_missing_store_files_in_wire_order() {
         ],
         &[],
         Some(temp.path()),
+        false,
     );
     assert_eq!(request.encoded_images, vec![a.clone(), c.clone()]);
     let value = serde_json::to_value(&request).unwrap();
@@ -1073,6 +1080,7 @@ fn api_key_responses_replays_assistant_text_as_a_plain_string() {
         })],
         &[],
         None,
+        false,
     );
     let value = serde_json::to_value(request).unwrap();
     assert_eq!(value["input"][0]["type"], "message");
@@ -1289,7 +1297,7 @@ fn chatgpt_request_body(
     let crate::model::ConfiguredModelKind::Codex(inner) = &configured.kind else {
         panic!("expected codex model");
     };
-    serde_json::to_value(inner.responses_request(messages, tools)).unwrap()
+    serde_json::to_value(inner.responses_request(messages, tools, false)).unwrap()
 }
 
 #[test]
@@ -1467,6 +1475,7 @@ fn api_key_responses_body_has_no_prompt_cache_key() {
             images: vec![],
         }],
         &[],
+        false,
     );
     let body = serde_json::to_string(&request).unwrap();
     assert!(!body.contains("prompt_cache_key"), "{body}");
@@ -1479,13 +1488,16 @@ fn api_key_responses_body_has_no_prompt_cache_key() {
 }
 
 #[test]
-fn chatgpt_static_prefix_is_first_developer_input_and_goal_stays_instructions() {
+fn chatgpt_marked_static_prefix_is_first_developer_and_goal_stays_instructions() {
     let prefix = "static workspace prefix\nwith a second line";
-    let request = ResponsesRequest::from_internal_with_prefix(
+    let request = ResponsesRequest::from_internal(
         "codex",
         Some("high"),
         ResponsesWire::ChatGpt,
         &[
+            Message::System {
+                content: prefix.into(),
+            },
             Message::System {
                 content: "[session goal]\ngoal text".into(),
             },
@@ -1500,7 +1512,7 @@ fn chatgpt_static_prefix_is_first_developer_input_and_goal_stays_instructions() 
             parameters: json!({"type": "object"}),
         }],
         None,
-        Some(prefix),
+        true,
     );
     let value = serde_json::to_value(request).unwrap();
     assert_eq!(value["instructions"], "[session goal]\ngoal text");
@@ -1516,11 +1528,14 @@ fn chatgpt_static_prefix_is_first_developer_input_and_goal_stays_instructions() 
 #[test]
 fn chatgpt_dynamic_goal_and_cleared_change_instructions_but_prefix_stays_identical() {
     let build = |goal: &str| {
-        serde_json::to_value(ResponsesRequest::from_internal_with_prefix(
+        serde_json::to_value(ResponsesRequest::from_internal(
             "codex",
             None,
             ResponsesWire::ChatGpt,
             &[
+                Message::System {
+                    content: "STATIC PREFIX".into(),
+                },
                 Message::System {
                     content: goal.into(),
                 },
@@ -1531,7 +1546,7 @@ fn chatgpt_dynamic_goal_and_cleared_change_instructions_but_prefix_stays_identic
             ],
             &[],
             None,
-            Some("STATIC PREFIX"),
+            true,
         ))
         .unwrap()
     };
@@ -1552,17 +1567,22 @@ fn chatgpt_dynamic_goal_and_cleared_change_instructions_but_prefix_stays_identic
 
 #[test]
 fn chatgpt_omits_instructions_when_no_remaining_system_messages_exist() {
-    let prefixed = serde_json::to_value(ResponsesRequest::from_internal_with_prefix(
+    let prefixed = serde_json::to_value(ResponsesRequest::from_internal(
         "codex",
         None,
         ResponsesWire::ChatGpt,
-        &[Message::User {
-            content: "hello".into(),
-            images: vec![],
-        }],
+        &[
+            Message::System {
+                content: "STATIC PREFIX".into(),
+            },
+            Message::User {
+                content: "hello".into(),
+                images: vec![],
+            },
+        ],
         &[],
         None,
-        Some("STATIC PREFIX"),
+        true,
     ))
     .unwrap();
     assert!(prefixed.get("instructions").is_none());
@@ -1583,6 +1603,7 @@ fn chatgpt_omits_instructions_when_no_remaining_system_messages_exist() {
         }],
         &[],
         None,
+        false,
     ))
     .unwrap();
     assert!(plain.get("instructions").is_none());
@@ -1600,8 +1621,8 @@ fn chatgpt_omits_instructions_when_no_remaining_system_messages_exist() {
 #[test]
 fn chatgpt_forged_or_historical_system_is_not_promoted_to_developer() {
     // A System message that merely looks like a prefix is never promoted
-    // when no explicit structured prefix is supplied.
-    let forged = serde_json::to_value(ResponsesRequest::from_internal_with_prefix(
+    // when no explicit structured marker is supplied.
+    let forged = serde_json::to_value(ResponsesRequest::from_internal(
         "codex",
         None,
         ResponsesWire::ChatGpt,
@@ -1616,20 +1637,23 @@ fn chatgpt_forged_or_historical_system_is_not_promoted_to_developer() {
         ],
         &[],
         None,
-        None,
+        false,
     ))
     .unwrap();
     assert_eq!(forged["instructions"], "STATIC PREFIX");
     assert_eq!(forged["input"].as_array().unwrap().len(), 1);
     assert_eq!(forged["input"][0]["role"], "user");
 
-    // Even with an explicit prefix, a history System with the same text
-    // stays in instructions; only the explicit value becomes developer.
-    let both = serde_json::to_value(ResponsesRequest::from_internal_with_prefix(
+    // With the explicit marker, only the marked first synthetic System is
+    // separated; an identical historical System stays in instructions.
+    let both = serde_json::to_value(ResponsesRequest::from_internal(
         "codex",
         None,
         ResponsesWire::ChatGpt,
         &[
+            Message::System {
+                content: "STATIC PREFIX".into(),
+            },
             Message::System {
                 content: "STATIC PREFIX".into(),
             },
@@ -1640,7 +1664,7 @@ fn chatgpt_forged_or_historical_system_is_not_promoted_to_developer() {
         ],
         &[],
         None,
-        Some("STATIC PREFIX"),
+        true,
     ))
     .unwrap();
     assert_eq!(both["instructions"], "STATIC PREFIX");
@@ -1650,7 +1674,34 @@ fn chatgpt_forged_or_historical_system_is_not_promoted_to_developer() {
     assert_eq!(both["input"][1]["role"], "user");
 
     // A non-leading historical System likewise remains in instructions.
-    let trailing = serde_json::to_value(ResponsesRequest::from_internal_with_prefix(
+    let trailing = serde_json::to_value(ResponsesRequest::from_internal(
+        "codex",
+        None,
+        ResponsesWire::ChatGpt,
+        &[
+            Message::System {
+                content: "REAL PREFIX".into(),
+            },
+            Message::User {
+                content: "hello".into(),
+                images: vec![],
+            },
+            Message::System {
+                content: "HISTORICAL SYSTEM".into(),
+            },
+        ],
+        &[],
+        None,
+        true,
+    ))
+    .unwrap();
+    assert_eq!(trailing["instructions"], "HISTORICAL SYSTEM");
+    assert_eq!(trailing["input"][0]["role"], "developer");
+    assert_eq!(trailing["input"][0]["content"][0]["text"], "REAL PREFIX");
+    assert_eq!(trailing["input"][1]["role"], "user");
+
+    // Even a marked request never promotes a non-System first item.
+    let malformed = serde_json::to_value(ResponsesRequest::from_internal(
         "codex",
         None,
         ResponsesWire::ChatGpt,
@@ -1665,36 +1716,17 @@ fn chatgpt_forged_or_historical_system_is_not_promoted_to_developer() {
         ],
         &[],
         None,
-        Some("REAL PREFIX"),
+        true,
     ))
     .unwrap();
-    assert_eq!(trailing["instructions"], "HISTORICAL SYSTEM");
-    assert_eq!(trailing["input"][0]["role"], "developer");
-    assert_eq!(trailing["input"][0]["content"][0]["text"], "REAL PREFIX");
-    assert_eq!(trailing["input"][1]["role"], "user");
+    assert_eq!(malformed["instructions"], "HISTORICAL SYSTEM");
+    assert_eq!(malformed["input"].as_array().unwrap().len(), 1);
+    assert_eq!(malformed["input"][0]["role"], "user");
 }
 
 #[test]
 fn api_key_responses_serialization_keeps_static_prefix_in_instructions_unchanged() {
     let messages = [
-        Message::System {
-            content: "[session goal]\ngoal text".into(),
-        },
-        Message::User {
-            content: "hello".into(),
-            images: vec![],
-        },
-    ];
-    let with_prefix = ResponsesRequest::from_internal_with_prefix(
-        "codex",
-        Some("high"),
-        ResponsesWire::ApiKey,
-        &messages,
-        &[],
-        None,
-        Some("STATIC PREFIX"),
-    );
-    let old_messages = [
         Message::System {
             content: "STATIC PREFIX".into(),
         },
@@ -1706,19 +1738,29 @@ fn api_key_responses_serialization_keeps_static_prefix_in_instructions_unchanged
             images: vec![],
         },
     ];
-    let old = ResponsesRequest::from_internal(
+    let marked = ResponsesRequest::from_internal(
         "codex",
         Some("high"),
         ResponsesWire::ApiKey,
-        &old_messages,
+        &messages,
         &[],
         None,
+        true,
+    );
+    let unmarked = ResponsesRequest::from_internal(
+        "codex",
+        Some("high"),
+        ResponsesWire::ApiKey,
+        &messages,
+        &[],
+        None,
+        false,
     );
     assert_eq!(
-        serde_json::to_value(&with_prefix).unwrap(),
-        serde_json::to_value(&old).unwrap()
+        serde_json::to_value(&marked).unwrap(),
+        serde_json::to_value(&unmarked).unwrap()
     );
-    let value = serde_json::to_value(&with_prefix).unwrap();
+    let value = serde_json::to_value(&marked).unwrap();
     assert_eq!(
         value["instructions"],
         "STATIC PREFIX\n\n[session goal]\ngoal text"
@@ -1744,6 +1786,7 @@ fn api_key_responses_serialization_keeps_static_prefix_in_instructions_unchanged
         }],
         &[],
         None,
+        false,
     ))
     .unwrap();
     assert_eq!(empty["instructions"], "");
@@ -1792,6 +1835,9 @@ async fn configured_codex_forwards_static_prefix_on_chatgpt_wire_and_retry() {
     Model::set_request_session_id(&mut configured, "session-identity");
     let messages = [
         Message::System {
+            content: "STATIC PREFIX".into(),
+        },
+        Message::System {
             content: "[session goal]\ngoal text".into(),
         },
         Message::User {
@@ -1799,7 +1845,7 @@ async fn configured_codex_forwards_static_prefix_on_chatgpt_wire_and_retry() {
             images: vec![],
         },
     ];
-    Model::complete_with_prefix(&mut configured, &messages, &[], Some("STATIC PREFIX"), None)
+    Model::complete_with_prefix(&mut configured, &messages, &[], true, None)
         .await
         .unwrap();
     server.await.unwrap();

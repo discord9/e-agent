@@ -201,35 +201,24 @@ impl CodexModel {
     }
 
     /// Build the wire body for one model call. Only the ChatGPT Responses
-    /// wire carries the session-scoped `prompt_cache_key`; the public
-    /// API-key Responses body is unchanged.
+    /// wire carries the session-scoped `prompt_cache_key` and, when the
+    /// Agent's structured marker says so, moves the first System message to
+    /// the static `developer` input item; the public API-key Responses body
+    /// is unchanged.
     fn responses_request<'a>(
         &'a self,
         messages: &[Message],
         tools: &[ToolSpec],
+        has_static_prefix: bool,
     ) -> ResponsesRequest<'a> {
-        self.responses_request_with_prefix(messages, tools, None)
-    }
-
-    /// [`Self::responses_request`] with the explicit per-request static
-    /// session prefix (from `Agent::context_prefix`). Only the ChatGPT wire
-    /// moves it into the first `developer` input item and omits top-level
-    /// `instructions` when no other System message remains; the API-key wire
-    /// keeps the previous instructions-only serialization.
-    fn responses_request_with_prefix<'a>(
-        &'a self,
-        messages: &[Message],
-        tools: &[ToolSpec],
-        static_prefix: Option<&str>,
-    ) -> ResponsesRequest<'a> {
-        let mut request = ResponsesRequest::from_internal_with_prefix(
+        let mut request = ResponsesRequest::from_internal(
             &self.model,
             self.reasoning_effort.as_deref(),
             self.wire(),
             messages,
             tools,
             self.image_store.as_deref(),
-            static_prefix,
+            has_static_prefix,
         );
         if self.wire() == ResponsesWire::ChatGpt {
             request.prompt_cache_key = self.prompt_cache_key.clone();
@@ -403,17 +392,18 @@ impl Model for CodexModel {
         tools: &[ToolSpec],
         on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
     ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
-        self.complete_request(messages, tools, None, on_delta).await
+        self.complete_request(messages, tools, false, on_delta)
+            .await
     }
 
     async fn complete_with_prefix(
         &mut self,
         messages: &[Message],
         tools: &[ToolSpec],
-        prefix: Option<&str>,
+        has_static_prefix: bool,
         on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
     ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
-        self.complete_request(messages, tools, prefix, on_delta)
+        self.complete_request(messages, tools, has_static_prefix, on_delta)
             .await
     }
 }
@@ -423,12 +413,12 @@ impl CodexModel {
         &mut self,
         messages: &[Message],
         tools: &[ToolSpec],
-        static_prefix: Option<&str>,
-        mut on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+        has_static_prefix: bool,
+        mut on_delta: DeltaSink<'_>,
     ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
         crate::agent::ensure_vision_supported(&self.model, self.vision, messages)?;
         let wire = self.wire();
-        let request = self.responses_request_with_prefix(messages, tools, static_prefix);
+        let request = self.responses_request(messages, tools, has_static_prefix);
         // Whole-request retry loop: HTTP 403/5xx responses and SSE streams cut
         // short mid-flight both restart the idempotent request (see
         // is_retryable_http_status / is_stream_decode_error). Connect/timeout
@@ -694,57 +684,39 @@ impl<'a> ResponsesRequest<'a> {
         messages: &[Message],
         tools: &[ToolSpec],
         image_store: Option<&Path>,
+        has_static_prefix: bool,
     ) -> Self {
-        Self::from_internal_with_prefix(
-            model,
-            reasoning_effort,
-            wire,
-            messages,
-            tools,
-            image_store,
-            None,
-        )
-    }
-
-    /// [`Self::from_internal`] with the explicit per-request static session
-    /// prefix from `Agent::context_prefix`. The ChatGPT wire puts it once at
-    /// the head of `input` as a `developer` message and omits `instructions`
-    /// when no other System message remains; the API-key wire keeps its
-    /// original instructions-only serialization (prefix included there).
-    fn from_internal_with_prefix(
-        model: &'a str,
-        reasoning_effort: Option<&str>,
-        wire: ResponsesWire,
-        messages: &[Message],
-        tools: &[ToolSpec],
-        image_store: Option<&Path>,
-        static_prefix: Option<&str>,
-    ) -> Self {
-        let systems = messages
+        // `has_static_prefix` is the Agent's structured marker
+        // (`Agent::context_prefix.is_some()`); the full message list always
+        // begins with that synthetic System item when the marker is set.
+        // Only the ChatGPT wire separates it, and only from the marked
+        // first item — never by content or from an unmarked first System.
+        let (static_prefix, body_messages) = if wire == ResponsesWire::ChatGpt && has_static_prefix
+        {
+            match messages.split_first() {
+                Some((Message::System { content }, rest)) => (Some(content.as_str()), rest),
+                _ => (None, messages),
+            }
+        } else {
+            (None, messages)
+        };
+        let systems = body_messages
             .iter()
             .filter_map(|message| match message {
                 Message::System { content } => Some(content.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let instructions = match wire {
-            ResponsesWire::ChatGpt => (!systems.is_empty()).then(|| systems.join("\n\n")),
-            ResponsesWire::ApiKey => Some(
-                static_prefix
-                    .into_iter()
-                    .chain(systems.iter().copied())
-                    .collect::<Vec<_>>()
-                    .join("\n\n"),
-            ),
+        let instructions = match (wire, systems.is_empty()) {
+            (ResponsesWire::ChatGpt, true) => None,
+            _ => Some(systems.join("\n\n")),
         };
         let mut encoded_images = Vec::new();
         let mut input = Vec::new();
-        if wire == ResponsesWire::ChatGpt
-            && let Some(prefix) = static_prefix
-        {
+        if let Some(prefix) = static_prefix {
             input.push(json!({"type":"message","role":"developer","content":[{"type":"input_text","text":prefix}]}));
         }
-        input.extend(messages.iter().filter_map(|message| match message {
+        input.extend(body_messages.iter().filter_map(|message| match message {
             Message::System { .. } => None,
             // A user message with attached images appends `input_image` parts
             // (image_url is a BARE STRING here, unlike the chat wire's object
