@@ -14,6 +14,13 @@ has a text REPL, a ratatui TUI, a headless HTTP server (`--serve` / `web`) with
 a token-authenticated `/api` and a browser web UI, and session persistence over
 three backends (SQLite default, JSONL, GreptimeDB). Keep it that way.
 
+## Docs map
+
+`README.md` is the user-facing manual (commands, config keys, API/protocol
+paths, defaults, compatibility, limits). This file holds engineering rules,
+invariants, and required commands. Do not put internal symbols, source
+modules, CSS/DOM, or test names in README; do not copy whole sections here.
+
 ## Prime directive: do not over-design
 
 "Over-design" is a matter of taste, so apply these objective rules instead:
@@ -153,6 +160,19 @@ cargo build
 ```
 
 All four must pass before a change is considered done.
+
+Some tests run real sandboxed `bash` under `bwrap`: Linux acceptance needs a
+working `bwrap` (other platforms skip visibly by name); CI probes `bwrap --unshare-all --ro-bind / / true` first.
+
+## Doc invariants moved out of README
+
+- Sandbox same-path grants: `openat2(RESOLVE_NO_SYMLINKS)` + descriptor bind (`--ro-bind-fd`/`--bind-fd`), one bind per destination; aliases fail closed; pinned/alias mounts share one target-depth order.
+- Fork `.git` guard lasts the whole session life (resume/own compaction too) for zero-copy and copy-based layouts, from stored session rows, not the compaction-bounded head.
+- Zero-copy fork compaction clamps the retained tail to the inherited boundary.
+- Streaming Markdown: raw accumulation (`acc.assistantText`) is the source of truth; whole-bubble `renderMarkdown` on a bounded throttle, one DOM rewrite per frame, no incremental parser.
+- Session links/watcher hold no persisted state (60-second in-memory `gh` cache; watcher = one disposable session background task).
+- History keyset cursor `(event_time, workspace_id, session_id, seq)` + query digest; byte-budgeted pages can carry `next_cursor` with fewer than `limit`.
+- Image indices are per-request (1 = last) over the current slice via validated cache hashes; never durable or reusable across turns, no subagent forwarding, only processed results write cache, decode bounded from header (12000 px/side, 16000000 total).
 
 ## Session event semantics (main agent == subagent)
 
