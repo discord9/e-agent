@@ -967,9 +967,7 @@ async fn responses_request_hot_reloads_disk_login_headers() {
     let server = tokio::spawn(async move {
         for (access, account) in [("access", "account"), ("new-access", "new-account")] {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = [0; 4096];
-            let count = stream.read(&mut request).await.unwrap();
-            let request = String::from_utf8_lossy(&request[..count]).to_ascii_lowercase();
+            let request = read_request_head(&mut stream).await;
             assert!(request.contains(&format!("authorization: bearer {access}")));
             assert!(request.contains(&format!("chatgpt-account-id: {account}")));
             // No session identity is bound on this model: the cache-key
@@ -1017,6 +1015,8 @@ async fn read_request_head(stream: &mut tokio::net::TcpStream) -> String {
 }
 
 /// Like [`read_request_head`], but also returns the request body as text.
+/// The head keeps its original values; callers match field names through
+/// [`header_value`] and compare values verbatim.
 async fn read_request_head_and_body(stream: &mut tokio::net::TcpStream) -> (String, String) {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -1027,11 +1027,9 @@ async fn read_request_head_and_body(stream: &mut tokio::net::TcpStream) -> (Stri
         let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") else {
             continue;
         };
-        let head = String::from_utf8_lossy(&buffer[..end]).to_ascii_lowercase();
-        let length = head
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length: "))
-            .and_then(|value| value.trim().parse::<usize>().ok())
+        let head = String::from_utf8_lossy(&buffer[..end]).to_string();
+        let length = header_value(&head, "Content-Length")
+            .and_then(|value| value.parse::<usize>().ok())
             .expect("request carries Content-Length");
         if buffer.len() >= end + 4 + length {
             let body = String::from_utf8_lossy(&buffer[end + 4..end + 4 + length]).to_string();
@@ -1040,12 +1038,16 @@ async fn read_request_head_and_body(stream: &mut tokio::net::TcpStream) -> (Stri
     }
 }
 
-/// Lowercased header value from a [`read_request_head_and_body`] head.
+/// Header value from a head returned by [`read_request_head_and_body`]: the
+/// field name is compared ASCII-case-insensitively, the value stays verbatim.
 fn header_value(head: &str, name: &str) -> Option<String> {
-    let prefix = format!("{name}: ");
-    head.lines()
-        .find_map(|line| line.strip_prefix(&prefix))
-        .map(|value| value.trim().to_owned())
+    head.lines().find_map(|line| {
+        let (field, value) = line.split_once(':')?;
+        field
+            .trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_owned())
+    })
 }
 
 const SSE_COMPLETED: &str = "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n";
