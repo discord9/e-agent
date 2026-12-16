@@ -1917,8 +1917,24 @@ fn background_completion_notice_renders_as_dim_line() {
     );
     assert_eq!(state.lines.last().unwrap().kind, LineKind::Dim);
     // A regular user prompt still renders as user input.
-    state.push_agent_event(AgentEvent::UserPrompt("hello".into()));
+    state.push_agent_event(AgentEvent::UserPrompt {
+        text: "hello".into(),
+        images: vec![],
+    });
     assert_eq!(state.lines.last().unwrap().text, "you> hello");
+}
+
+#[test]
+fn image_only_user_prompt_renders_a_nonblank_line() {
+    let mut state = TuiState::default();
+    state.push_agent_event(AgentEvent::UserPrompt {
+        text: String::new(),
+        images: vec![crate::agent::ImagePart {
+            hash: "img".into(),
+            mime: "image/png".into(),
+        }],
+    });
+    assert_eq!(state.lines.last().unwrap().text, "you> [1 image]");
 }
 
 #[test]
@@ -3054,7 +3070,10 @@ fn attached_title_shows_idle_status_before_subagent_label() {
     // with the status receiver the title reflects the runner's real
     // state, and an idle (waiting-for-input) subagent shows "idle" —
     // the old synthetic "running" state is gone.
-    sink.emit(AgentEvent::UserPrompt("do work".into()));
+    sink.emit(AgentEvent::UserPrompt {
+        text: "do work".into(),
+        images: vec![],
+    });
     sink.emit(AgentEvent::AssistantText("working...".into()));
     let (handle2, _sink2, _source2) = crate::runner::session_test_channel();
     let mut state = TuiState::default();
@@ -3688,7 +3707,10 @@ fn prompt_consumption_drains_duplicate_prompts_fifo() {
         state.queued.iter().cloned().collect::<Vec<_>>(),
         ["same", "last"]
     );
-    state.push_agent_event(AgentEvent::UserPrompt("same".into()));
+    state.push_agent_event(AgentEvent::UserPrompt {
+        text: "same".into(),
+        images: vec![],
+    });
     assert_eq!(state.lines.last().unwrap().text, "you> same");
 }
 
@@ -3696,7 +3718,10 @@ fn prompt_consumption_drains_duplicate_prompts_fifo() {
 fn user_prompt_resets_active_stream_lane() {
     let mut state = TuiState::default();
     state.push_agent_event(AgentEvent::AssistantDelta("answer".into()));
-    state.push_agent_event(AgentEvent::UserPrompt("next".into()));
+    state.push_agent_event(AgentEvent::UserPrompt {
+        text: "next".into(),
+        images: vec![],
+    });
     state.push_agent_event(AgentEvent::AssistantDelta("new answer".into()));
 
     assert_eq!(state.lines.len(), 3);

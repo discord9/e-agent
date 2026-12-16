@@ -3008,7 +3008,7 @@ async fn resume_replays_scrollback_into_session_sink() {
     let user_texts: Vec<&str> = snapshot
         .iter()
         .filter_map(|e| match e {
-            AgentEvent::UserPrompt(text) => Some(text.as_str()),
+            AgentEvent::UserPrompt { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();

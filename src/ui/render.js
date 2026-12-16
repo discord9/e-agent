@@ -2476,6 +2476,7 @@ function applyStatus(statusPayload) {
   } else if (state.status !== "WaitingInput") {
     els.promptInput.placeholder = PROMPT_PLACEHOLDER;  // 恢复默认（openSession 每次 applyStatus("Idle") 已重置）
   }
+  syncComposerDraftLock();
   // 回合结束（回到 Idle）：撤销挂起的节流帧、清在途标记，并用完整原文重算
   // 一次 markdown，让表格/代码块/公式与 history 渲染完全一致；同时停思考动画。
   if (!busy && state.acc) {

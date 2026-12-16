@@ -835,7 +835,14 @@ pub enum AgentEvent {
     PromptQueued(String),
     /// The runner consumed the oldest queued prompt. Transient UI projection.
     PromptConsumed,
-    UserPrompt(String),
+    /// A committed user prompt. `images` carries only content-hash references
+    /// (`ImagePart`), never bytes; it is omitted when empty so text-only
+    /// payloads stay byte-identical to the historical shape.
+    UserPrompt {
+        text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImagePart>,
+    },
     AssistantText(String),
     AssistantDelta(String),
     ReasoningDelta(String),

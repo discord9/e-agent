@@ -156,11 +156,15 @@
       <div id="waitingInputStatus" class="waiting-input-status">代理已暂停，正在等待你的回答。</div>
       <div id="waitingInputError" class="waiting-input-error" role="alert" hidden></div>
     </section>
+    <!-- 待发送图片预览：本地内存中的 object URL，最多 4 张（不落 localStorage） -->
+    <div id="composerAttachments" class="composer-attachments" aria-label="待发送图片" hidden></div>
     <label id="promptLabel" class="sr-only" for="promptInput">消息</label>
     <textarea id="promptInput" rows="1" aria-labelledby="promptLabel" placeholder="输入消息：Enter 发送，Shift+Enter 换行…" title="支持斜杠命令：/compact 压缩上下文；/rename &lt;标题&gt; 重命名（留空可清除）；/btw &lt;问题&gt; 旁路子代理；/goal set &lt;目标&gt; 设置 goal"></textarea>
+    <input id="imageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
     <div class="composer-foot">
       <div id="composerMeta" class="composer-meta" hidden></div>
       <div class="composer-actions">
+        <button id="imageBtn" type="button" title="添加图片（支持多选和粘贴截图）" aria-label="添加图片">＋图片</button>
         <button id="cancelBtn" disabled title="取消当前回合">取消</button>
         <button id="sendBtn" class="primary">发送</button>
       </div>

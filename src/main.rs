@@ -511,7 +511,7 @@ async fn consume_stderr_events(mut events: tokio::sync::broadcast::Receiver<Agen
     while let Ok(event) = events.recv().await {
         match event {
             AgentEvent::PromptQueued(_) | AgentEvent::PromptConsumed => {}
-            AgentEvent::UserPrompt(_) => {}
+            AgentEvent::UserPrompt { .. } => {}
             AgentEvent::Notice(text) | AgentEvent::Display(text) => {
                 eprintln!("{}", text);
             }

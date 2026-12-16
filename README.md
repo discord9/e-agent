@@ -342,7 +342,7 @@ The `/api` surface (JSON except SSE):
 | GET | `/api/sessions/{id}/events` | SSE: snapshot, then live events |
 | GET | `/api/sessions/{id}/history` | segmented history (head or older) |
 | GET | `/api/sessions/{id}/summary` | per-turn summary cache (desktop pet) |
-| POST | `/api/sessions/{id}/prompt` | queue a prompt; with `call_id`, answer the waiting question |
+| POST | `/api/sessions/{id}/prompt` | queue a prompt (`{"text","images"?}`; `images` = up to 4 `{mime,data}` pure base64 png/jpeg/webp/gif, ≤10 MiB each and total, validated and stored as content-hash references — empty `text` allowed with images); with `call_id`/`answers`, answer the waiting question (images refused) |
 | POST | `/api/sessions/{id}/btw` | fork into a persistent subagent |
 | GET | `/api/sessions/{id}/fork-candidates` | turn boundaries to fork at |
 | POST | `/api/sessions/{id}/fork` | fork at a turn boundary into a `fork-…` session |
@@ -552,6 +552,13 @@ rejects `base_url` for `"deepseek"`; `api_key_file`/`api_key_env` are rejected f
 
 `read_image` and REPL `/image <path>` attach png/jpeg/webp/gif up to 10 MiB; bytes live once in a content-addressed cache
 at `$XDG_STATE_HOME/e-agent/images/`. Sessions persist only the reference (never base64); the wire re-reads the file.
+The web composer uses the same store through `POST /api/sessions/{id}/prompt`:
+`{"text", "images": [{"mime", "data"}]}` with pure base64 `data` (transport only; at most 4 images, ≤10 MiB per image
+and in total). The server sniffs the real format/dimensions (12000 px/side, 16,000,000 px), checks that the declared
+MIME matches, rejects invalid/oversized/malformed data, ignores any client-supplied hash, and queues only `{hash, mime}`
+references; live `UserPrompt` events and history carry the same reference list. Non-empty `images` allow empty `text`;
+`call_id`/`answers` submissions never accept images; a non-vision model refuses them explicitly instead of dropping
+them. The prompt route's larger body limit is local: text-only prompt bodies keep the original 2 MiB cap.
 
 ### Working on images (crop and downscale)
 
@@ -661,4 +668,6 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
   per-channel tolerance/threshold knob, change list beyond one bounding box, animated/multi-frame
   comparison, EXIF/color-profile normalization, alpha compositing, automatic diff attachment, or new
   per-workspace storage — the global image cache is only read and written for a processed result.
+- Web image input has no separate upload endpoint, no base64/bytes in session persistence, no
+  client-supplied hash trust, and no image-bearing answers (`call_id`/`answers`).
 - Windows support is narrower than Linux (see [Safety boundaries](#safety-boundaries)).

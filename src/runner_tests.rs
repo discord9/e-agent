@@ -13,6 +13,31 @@ use std::sync::{
 use tokio::sync::Notify;
 
 #[test]
+fn entry_event_projects_user_images_for_durable_replay() {
+    let images = vec![
+        crate::agent::ImagePart {
+            hash: "user-first".into(),
+            mime: "image/png".into(),
+        },
+        crate::agent::ImagePart {
+            hash: "user-second".into(),
+            mime: "image/webp".into(),
+        },
+    ];
+    let entry = SessionEntry::Message {
+        message: Message::User {
+            content: "look at these".into(),
+            images: images.clone(),
+        },
+    };
+    assert!(matches!(
+        entry_event(&entry),
+        Some(AgentEvent::UserPrompt { text, images: projected })
+            if text == "look at these" && projected == images
+    ));
+}
+
+#[test]
 fn entry_event_projects_tool_images_for_durable_replay() {
     let images = vec![
         crate::agent::ImagePart {
@@ -3312,6 +3337,38 @@ fn image_part(hash: &str) -> ImagePart {
     }
 }
 
+fn persisted_user_prompts(entries: &[SessionEntry]) -> Vec<(String, Vec<ImagePart>)> {
+    entries
+        .iter()
+        .filter_map(|entry| match entry {
+            SessionEntry::Message {
+                message: Message::User { content, images },
+            } => Some((content.clone(), images.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn live_user_prompts(events: &[AgentEvent]) -> Vec<(String, Vec<ImagePart>)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::UserPrompt { text, images } => Some((text.clone(), images.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn model_user_prompts(messages: &[Message]) -> Vec<(String, Vec<ImagePart>)> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, images } => Some((content.clone(), images.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The immediate-retry request-copy notice, pinned verbatim to the approved
 /// text (not shared with the production constant on purpose).
 fn immediate_recovery_notice() -> String {
@@ -3797,12 +3854,9 @@ async fn empty_manual_compaction_returns_idle_and_accepts_a_prompt() {
         }
     }
     wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)).await;
-    assert!(
-        handle
-            .snapshot()
-            .iter()
-            .any(|event| matches!(event, AgentEvent::UserPrompt(text) if text == "still alive"))
-    );
+    assert!(handle.snapshot().iter().any(
+        |event| matches!(event, AgentEvent::UserPrompt { text, .. } if text == "still alive")
+    ));
     drop(handle);
     drop(task);
 }
@@ -3897,11 +3951,9 @@ async fn finish_when_idle_drains_prompt_and_compact_queued_at_completion() {
         SessionStatus::Finished(SessionResult::Completed(Some("second".into())))
     );
     let snapshot = handle.snapshot();
-    assert!(
-        snapshot
-            .iter()
-            .any(|event| matches!(event, AgentEvent::UserPrompt(text) if text == "queued prompt"))
-    );
+    assert!(snapshot.iter().any(
+        |event| matches!(event, AgentEvent::UserPrompt { text, .. } if text == "queued prompt")
+    ));
     assert_eq!(
         snapshot
             .iter()
@@ -3936,7 +3988,7 @@ async fn prompt_racing_finalization_is_consumed_and_persisted() {
             .snapshot()
             .iter()
             .filter(
-                |event| matches!(event, AgentEvent::UserPrompt(text) if text == "at finalization")
+                |event| matches!(event, AgentEvent::UserPrompt { text, .. } if text == "at finalization")
             )
             .count(),
         1
@@ -4167,7 +4219,7 @@ async fn model_call_failure_returns_to_idle_and_recovers() {
     wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)).await;
     assert!(handle.snapshot().iter().any(|event| matches!(
         event,
-        AgentEvent::UserPrompt(text) if text == "retry prompt"
+        AgentEvent::UserPrompt { text, .. } if text == "retry prompt"
     )));
     let loaded = SessionStore::Jsonl
         .load(temp.path(), "recoverable-failure")
@@ -5096,7 +5148,7 @@ async fn cancel_during_the_image_free_retry_preserves_queued_work() {
     }
     assert!(handle.snapshot().iter().any(|event| matches!(
         event,
-        AgentEvent::UserPrompt(text) if text == "queued after cancel"
+        AgentEvent::UserPrompt { text, .. } if text == "queued after cancel"
     )));
     drop(handle);
     drop(task);
@@ -5774,7 +5826,7 @@ async fn prompt_queued_during_failed_model_call_runs_next_turn() {
     }
     loop {
         match live.recv().await.unwrap() {
-            AgentEvent::UserPrompt(text) if text == "queued during failure" => break,
+            AgentEvent::UserPrompt { text, .. } if text == "queued during failure" => break,
             AgentEvent::Error(_) => panic!("second turn failed"),
             _ => {}
         }
@@ -5870,11 +5922,9 @@ async fn queued_handle_prompt_is_transient_until_consumed() {
             break;
         }
     }
-    assert!(
-        !handle.snapshot().iter().any(
-            |event| matches!(event, AgentEvent::UserPrompt(text) if text == "queued while busy")
-        )
-    );
+    assert!(!handle.snapshot().iter().any(
+        |event| matches!(event, AgentEvent::UserPrompt { text, .. } if text == "queued while busy")
+    ));
 
     release.notify_one();
     let mut status = handle.status();
@@ -5884,7 +5934,7 @@ async fn queued_handle_prompt_is_transient_until_consumed() {
             .snapshot()
             .iter()
             .filter(
-                |event| matches!(event, AgentEvent::UserPrompt(text) if text == "queued while busy")
+                |event| matches!(event, AgentEvent::UserPrompt { text, .. } if text == "queued while busy")
             )
             .count(),
         1
@@ -7491,7 +7541,7 @@ async fn cancel_with_queued_message_keeps_processing_it() {
     // The queued prompt survives the cancel and opens a fresh turn.
     loop {
         match live.recv().await.unwrap() {
-            AgentEvent::UserPrompt(text) if text == "queued before cancel" => break,
+            AgentEvent::UserPrompt { text, .. } if text == "queued before cancel" => break,
             AgentEvent::Error(_) => panic!("queued turn failed"),
             _ => {}
         }
@@ -7645,7 +7695,7 @@ async fn runner_commits_image_bearing_tool_and_strips_requests_without_vision() 
     // And no UserPrompt event projected a synthetic image user.
     assert!(!handle.snapshot().iter().any(|event| matches!(
         event,
-        AgentEvent::UserPrompt(prompt) if prompt.starts_with("[image attached:")
+        AgentEvent::UserPrompt { text: prompt, .. } if prompt.starts_with("[image attached:")
     )));
     // The second model call saw no images (request copy stripped), with the
     // tool content text-degraded by the skip note.
@@ -8324,6 +8374,706 @@ async fn prompt_with_image_rejected_then_plain_prompt_succeeds() {
             } if !images.is_empty()
         )),
         "rejected image must never be persisted"
+    );
+}
+
+#[tokio::test]
+async fn web_image_prompt_reaches_model_live_and_replayed_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(VisionScriptedContextCaptureModel(
+            ScriptedContextCaptureModel {
+                replies: vec![(assistant_reply("saw it"), None)].into(),
+                calls: calls.clone(),
+            },
+        )),
+        vec![],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "web-image-prompt".into(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    let (_, mut live, mut status) = handle.attach();
+    let task = runner.start(None);
+    let images = vec![
+        image_part("web-hash-1"),
+        ImagePart {
+            hash: "web-hash-2".into(),
+            mime: "image/jpeg".into(),
+        },
+    ];
+    assert_eq!(
+        handle.submit_prompt_with_images("look".into(), images.clone()),
+        PromptSubmission::Queued
+    );
+    let mut live_prompt = None;
+    loop {
+        match live.recv().await.unwrap() {
+            AgentEvent::UserPrompt { text, images } => live_prompt = Some((text, images)),
+            AgentEvent::AssistantText(text) if text == "saw it" => break,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        live_prompt,
+        Some(("look".to_owned(), images.clone())),
+        "live UserPrompt must carry the persisted image references"
+    );
+    let result = wait_for_status(&mut status, |s| matches!(s, SessionStatus::Finished(_))).await;
+    assert_eq!(
+        result,
+        SessionStatus::Finished(SessionResult::Completed(Some("saw it".into())))
+    );
+    task.join().await.unwrap();
+
+    {
+        let calls = calls.lock().unwrap();
+        let user = calls[0]
+            .iter()
+            .find_map(|message| match message {
+                Message::User { content, images } if content == "look" => Some(images.clone()),
+                _ => None,
+            })
+            .expect("model request should carry the user message");
+        assert_eq!(user, images, "the model receives the image references");
+    }
+
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "web-image-prompt")
+        .await
+        .unwrap();
+    let persisted = loaded
+        .entries
+        .iter()
+        .find_map(|entry| match entry {
+            SessionEntry::Message {
+                message: Message::User { content, images },
+            } if content == "look" => Some(images.clone()),
+            _ => None,
+        })
+        .expect("user message persisted with image references");
+    assert_eq!(persisted, images);
+
+    let mut replay_agent = Agent::new(
+        Box::new(VisionScriptedContextCaptureModel(
+            ScriptedContextCaptureModel {
+                replies: VecDeque::new(),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            },
+        )),
+        vec![],
+    );
+    replay_agent.restore_history(loaded.entries);
+    let (_replay_runner, replay_handle) = SessionRunner::new(
+        replay_agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "web-image-prompt".into(),
+        IdlePolicy::WaitForInput,
+    );
+    assert!(
+        replay_handle.snapshot().iter().any(
+            |event| matches!(event, AgentEvent::UserPrompt { text, images: projected }
+                if text == "look" && *projected == images)
+        ),
+        "history replay must project the same UserPrompt image references"
+    );
+}
+
+#[tokio::test]
+async fn queued_image_prompt_commits_only_when_consumed_and_labels_the_queue() {
+    let temp = tempfile::tempdir().unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(VisionScriptedContextCaptureModel(
+            ScriptedContextCaptureModel {
+                replies: vec![
+                    (
+                        AssistantMessage {
+                            content: None,
+                            tool_calls: vec![ToolCall {
+                                id: "call-block".into(),
+                                name: "blocker".into(),
+                                arguments: "{}".into(),
+                            }],
+                            reasoning: None,
+                        },
+                        None,
+                    ),
+                    // Queued human work supersedes the tool turn's next
+                    // round, so this reply answers the queued image prompt.
+                    (assistant_reply("image answer"), None),
+                ]
+                .into(),
+                calls: calls.clone(),
+            },
+        )),
+        vec![Box::new(BlockingNoopTool {
+            entered: entered.clone(),
+            release: release.clone(),
+        })],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "web-image-queue".into(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    let (_, _live, mut status) = handle.attach();
+    let task = runner.start(Some("start".into()));
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the blocking tool must run");
+
+    let image = image_part("queued-image");
+    assert_eq!(
+        handle.submit_prompt_with_images(String::new(), vec![image.clone()]),
+        PromptSubmission::Queued
+    );
+    let snapshot = handle.snapshot();
+    assert!(
+        snapshot.iter().any(
+            |event| matches!(event, AgentEvent::PromptQueued(label) if label.contains("image"))
+        ),
+        "image-only queue row must not be blank: {snapshot:?}"
+    );
+    assert!(
+        snapshot.iter().all(|event| !matches!(
+            event,
+            AgentEvent::UserPrompt { images, .. } if !images.is_empty()
+        )),
+        "a queued image prompt must not be projected before consumption"
+    );
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "web-image-queue")
+        .await
+        .unwrap();
+    assert!(
+        loaded.entries.iter().all(|entry| !matches!(
+            entry,
+            SessionEntry::Message {
+                message: Message::User { images, .. }
+            } if !images.is_empty()
+        )),
+        "a queued image prompt must not be persisted before consumption"
+    );
+
+    release.notify_one();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_status(&mut status, |s| matches!(s, SessionStatus::Finished(_))),
+    )
+    .await
+    .expect("the queued image prompt turn must finish");
+    assert_eq!(
+        result,
+        SessionStatus::Finished(SessionResult::Completed(Some("image answer".into())))
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), task.join())
+        .await
+        .expect("runner task should finish")
+        .unwrap();
+
+    let snapshot = handle.snapshot();
+    let consumed_at = snapshot
+        .iter()
+        .position(|event| matches!(event, AgentEvent::PromptConsumed))
+        .expect("queued prompt consumed");
+    let prompt_at = snapshot
+        .iter()
+        .position(|event| {
+            matches!(event, AgentEvent::UserPrompt { text, images }
+                if text.is_empty() && *images == vec![image.clone()])
+        })
+        .expect("consumed image UserPrompt");
+    assert!(
+        consumed_at < prompt_at,
+        "PromptConsumed must precede the prompt"
+    );
+    assert!(
+        snapshot.iter().any(
+            |event| matches!(event, AgentEvent::AssistantText(text) if text == "image answer")
+        )
+    );
+
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "web-image-queue")
+        .await
+        .unwrap();
+    let persisted: Vec<_> = loaded
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            SessionEntry::Message {
+                message: Message::User { content, images },
+            } if !images.is_empty() => Some((content.clone(), images.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(persisted, vec![(String::new(), vec![image.clone()])]);
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "tool turn + queued image turn");
+    assert!(calls[1].iter().any(|message| matches!(
+        message,
+        Message::User { content, images }
+            if content.is_empty() && *images == vec![image.clone()]
+    )));
+}
+
+#[tokio::test]
+async fn queued_adjacent_image_and_text_prompts_keep_boundaries_delivery_and_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(VisionScriptedContextCaptureModel(
+            ScriptedContextCaptureModel {
+                replies: vec![
+                    (blocking_tool_call("call-block", "blocker"), None),
+                    // Queued human work supersedes the tool turn's next round,
+                    // so this single reply answers the whole queued batch.
+                    (assistant_reply("batch answer"), None),
+                ]
+                .into(),
+                calls: calls.clone(),
+            },
+        )),
+        vec![
+            Box::new(BlockingNoopTool {
+                entered: entered.clone(),
+                release: release.clone(),
+            }),
+            Box::new(KeepAliveTool { sender: None }),
+        ],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "web-image-adjacent".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let (_, _live, mut status) = handle.attach();
+    let task = runner.start(Some("start".into()));
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the blocking tool must run");
+
+    let img_a = image_part("adj-a");
+    let img_b = image_part("adj-b");
+    let img_c = ImagePart {
+        hash: "adj-c".into(),
+        mime: "image/webp".into(),
+    };
+    handle.prompt("before");
+    handle.prompt_with_image("with image", img_a.clone());
+    assert_eq!(
+        handle.submit_prompt_with_images(String::new(), vec![img_b.clone(), img_c.clone()]),
+        PromptSubmission::Queued
+    );
+    handle.prompt("after");
+
+    let snapshot = handle.snapshot();
+    assert_eq!(
+        snapshot
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::PromptQueued(_)))
+            .count(),
+        4,
+        "all four queued prompts announce their queue rows"
+    );
+    assert!(
+        snapshot.iter().all(|event| !matches!(
+            event,
+            AgentEvent::UserPrompt { images, .. } if !images.is_empty()
+        )),
+        "queued batch must not be projected before consumption"
+    );
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "web-image-adjacent")
+        .await
+        .unwrap();
+    assert!(
+        loaded.entries.iter().all(|entry| !matches!(
+            entry,
+            SessionEntry::Message {
+                message: Message::User { images, .. }
+            } if !images.is_empty()
+        )),
+        "queued batch must not be persisted before consumption"
+    );
+
+    release.notify_one();
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::AssistantText(text) if text == "batch answer"),
+    )
+    .await;
+    wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)).await;
+
+    let expected = vec![
+        ("start".to_owned(), Vec::new()),
+        ("before".to_owned(), Vec::new()),
+        ("with image".to_owned(), vec![img_a.clone()]),
+        (String::new(), vec![img_b.clone(), img_c.clone()]),
+        ("after".to_owned(), Vec::new()),
+    ];
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "tool turn + ONE batched model request");
+        assert_eq!(
+            model_user_prompts(&calls[1]),
+            expected,
+            "the model receives each queued prompt as its own Message::User in order"
+        );
+    }
+
+    let snapshot = handle.snapshot();
+    assert_eq!(
+        live_user_prompts(&snapshot),
+        expected,
+        "live UserPrompt events keep the same per-item text/image boundaries"
+    );
+    assert_eq!(
+        snapshot
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::PromptConsumed))
+            .count(),
+        4,
+        "every queued prompt consumes exactly one queue placeholder"
+    );
+
+    // The single append_located batch must leave locations aligned with the
+    // appended entries (walk them through the idle Web attach).
+    let attach = handle.web_attach().await.expect("idle web attach");
+    assert_eq!(attach.entries.len(), attach.locations.len());
+    assert!(
+        attach.locations.iter().all(Option::is_some),
+        "every JSONL entry carries a located key"
+    );
+    let mut previous_ordinal = None;
+    for location in attach.locations.iter().flatten() {
+        match &location.key {
+            crate::session_store::LocatedKey::Jsonl { ordinal } => {
+                if let Some(previous) = previous_ordinal {
+                    assert!(*ordinal > previous, "locations must stay in append order");
+                }
+                previous_ordinal = Some(*ordinal);
+            }
+            other => panic!("expected a JSONL location, got {other:?}"),
+        }
+    }
+
+    let loaded = SessionStore::Jsonl
+        .load_located(temp.path(), "web-image-adjacent")
+        .await
+        .unwrap();
+    assert_eq!(loaded.entries.len(), loaded.locations.len());
+    assert_eq!(persisted_user_prompts(&loaded.entries), expected);
+
+    let mut replay_agent = Agent::new(
+        Box::new(VisionScriptedContextCaptureModel(
+            ScriptedContextCaptureModel {
+                replies: VecDeque::new(),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            },
+        )),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    replay_agent.restore_located(loaded.entries, loaded.locations);
+    let (_replay_runner, replay_handle) = SessionRunner::new(
+        replay_agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "web-image-adjacent".into(),
+        IdlePolicy::WaitForInput,
+    );
+    assert_eq!(
+        live_user_prompts(&replay_handle.snapshot()),
+        expected,
+        "history replay projects the same per-item text/image boundaries"
+    );
+
+    drop(handle);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn non_vision_batch_rejects_only_image_items_and_keeps_adjacent_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: vec![
+                (blocking_tool_call("call-block", "blocker"), None),
+                (assistant_reply("text answer"), None),
+            ]
+            .into(),
+            calls: calls.clone(),
+        }),
+        vec![Box::new(BlockingNoopTool {
+            entered: entered.clone(),
+            release: release.clone(),
+        })],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "web-image-nonvision-queue".into(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    let (_, _live, mut status) = handle.attach();
+    let task = runner.start(Some("start".into()));
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the blocking tool must run");
+
+    handle.prompt("before");
+    handle.prompt_with_image("with image", image_part("rejected-a"));
+    handle.prompt("after");
+    handle.prompt_with_image("", image_part("rejected-b"));
+
+    let snapshot = handle.snapshot();
+    let queued: Vec<String> = snapshot
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::PromptQueued(label) => Some(label.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(queued.len(), 4);
+    assert!(
+        queued.iter().any(|label| label.contains("image")),
+        "image-only queue row must not be blank: {queued:?}"
+    );
+
+    release.notify_one();
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::AssistantText(text) if text == "text answer"),
+    )
+    .await;
+    let result = wait_for_status(&mut status, |s| matches!(s, SessionStatus::Finished(_))).await;
+    assert_eq!(
+        result,
+        SessionStatus::Finished(SessionResult::Completed(Some("text answer".into())))
+    );
+    task.join().await.unwrap();
+
+    let expected = vec![
+        ("start".to_owned(), Vec::new()),
+        ("before".to_owned(), Vec::new()),
+        ("after".to_owned(), Vec::new()),
+    ];
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "tool turn + one accepted-text turn");
+        assert!(
+            !has_any_image(&calls[1]),
+            "no image may reach a non-vision model"
+        );
+        assert_eq!(
+            model_user_prompts(&calls[1]),
+            expected,
+            "adjacent text prompts survive the rejected image items"
+        );
+    }
+
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "web-image-nonvision-queue")
+        .await
+        .unwrap();
+    assert_eq!(persisted_user_prompts(&loaded.entries), expected);
+    let errors: Vec<&str> = loaded
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            SessionEntry::Error { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), 2, "each rejected image item is audited");
+    assert!(errors.iter().all(|text| text.contains("不支持图片")));
+
+    let snapshot = handle.snapshot();
+    assert_eq!(
+        snapshot
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::PromptConsumed))
+            .count(),
+        4,
+        "rejected image items still consume their queue placeholders"
+    );
+    assert_eq!(
+        snapshot
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::Error(text) if text.contains("不支持图片")))
+            .count(),
+        2
+    );
+    assert!(
+        snapshot.iter().all(|event| !matches!(
+            event,
+            AgentEvent::UserPrompt { images, .. } if !images.is_empty()
+        )),
+        "a rejected image never becomes a live UserPrompt"
+    );
+    assert_eq!(live_user_prompts(&snapshot), expected);
+
+    let mut replay_agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: VecDeque::new(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    replay_agent.restore_history(loaded.entries);
+    let (_replay_runner, replay_handle) = SessionRunner::new(
+        replay_agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "web-image-nonvision-queue".into(),
+        IdlePolicy::WaitForInput,
+    );
+    assert_eq!(
+        live_user_prompts(&replay_handle.snapshot()),
+        expected,
+        "resume replays only the accepted text prompts"
+    );
+    assert_eq!(
+        replay_handle
+            .snapshot()
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::Error(text) if text.contains("不支持图片")))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn non_vision_all_rejected_queued_batch_consumes_placeholders_without_a_model_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: vec![(blocking_tool_call("call-block", "blocker"), None)].into(),
+            calls: calls.clone(),
+        }),
+        vec![Box::new(BlockingNoopTool {
+            entered: entered.clone(),
+            release: release.clone(),
+        })],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "web-image-nonvision-all-rejected".into(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    let (_, _live, mut status) = handle.attach();
+    let task = runner.start(Some("start".into()));
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the blocking tool must run");
+
+    handle.prompt_with_image("", image_part("reject-one"));
+    handle.prompt_with_image("also rejected", image_part("reject-two"));
+    release.notify_one();
+    let result = wait_for_status(&mut status, |s| matches!(s, SessionStatus::Finished(_))).await;
+    assert_eq!(
+        result,
+        SessionStatus::Finished(SessionResult::Completed(None)),
+        "an all-rejected batch must not trigger an empty model turn"
+    );
+    task.join().await.unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 1, "only the initial tool call");
+
+    let snapshot = handle.snapshot();
+    assert_eq!(
+        snapshot
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::PromptConsumed))
+            .count(),
+        2,
+        "both rejected queued items clear their placeholders"
+    );
+    assert_eq!(
+        snapshot
+            .iter()
+            .filter(|event| matches!(event, AgentEvent::Error(text) if text.contains("不支持图片")))
+            .count(),
+        2
+    );
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "web-image-nonvision-all-rejected")
+        .await
+        .unwrap();
+    assert!(
+        persisted_user_prompts(&loaded.entries)
+            .iter()
+            .all(|(_, images)| images.is_empty())
+    );
+    assert_eq!(
+        loaded
+            .entries
+            .iter()
+            .filter(
+                |entry| matches!(entry, SessionEntry::Error { text } if text.contains("不支持图片"))
+            )
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn web_image_prompt_rejected_explicitly_on_non_vision_model() {
+    let temp = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: VecDeque::from([(assistant_reply("unused"), None)]),
+            calls: calls.clone(),
+        }),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "web-image-non-vision".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let task = runner.start(None);
+    match handle.submit_prompt_with_images("look".into(), vec![image_part("nope")]) {
+        PromptSubmission::Invalid(message) => {
+            assert!(message.contains("不支持图片"), "{message}");
+        }
+        other => panic!("non-vision image prompt must be rejected, got {other:?}"),
+    }
+    drop(handle);
+    task.join().await.unwrap();
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "web-image-non-vision")
+        .await
+        .unwrap();
+    assert!(loaded.entries.is_empty(), "nothing may be persisted");
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "the model must not be called"
     );
 }
 
@@ -10040,7 +10790,7 @@ async fn background_reminder_reaches_the_next_request_once_without_waking_the_tu
     let log = handle.snapshot();
     assert!(
         !log.iter()
-            .any(|event| matches!(event, AgentEvent::UserPrompt(text)
+            .any(|event| matches!(event, AgentEvent::UserPrompt { text, .. }
             if text.contains(crate::agent::BACKGROUND_REMINDER))),
         "the reminder must never be a UserPrompt event"
     );
@@ -10833,8 +11583,8 @@ async fn steer_release_preempts_in_flight_round_and_runs_queued_prompt_to_natura
     loop {
         match live.recv().await.unwrap() {
             AgentEvent::PromptConsumed => saw_consumed = true,
-            AgentEvent::UserPrompt(text) if text == "queued prompt" && saw_consumed => break,
-            AgentEvent::UserPrompt(_) => panic!("UserPrompt arrived before PromptConsumed"),
+            AgentEvent::UserPrompt { text, .. } if text == "queued prompt" && saw_consumed => break,
+            AgentEvent::UserPrompt { .. } => panic!("UserPrompt arrived before PromptConsumed"),
             _ => {}
         }
     }
@@ -11189,7 +11939,7 @@ async fn steer_release_during_compaction_leaves_no_projection_and_runs_queued_pr
     }
     loop {
         match live.recv().await.unwrap() {
-            AgentEvent::UserPrompt(text) if text == "queued during compaction" => break,
+            AgentEvent::UserPrompt { text, .. } if text == "queued during compaction" => break,
             _ => {}
         }
     }
@@ -11736,7 +12486,7 @@ async fn steer_cancel_then_prompt_at_idle_with_blocking_background_runs_queued_t
     handle.prompt("follow up");
     loop {
         match live.recv().await.unwrap() {
-            AgentEvent::UserPrompt(text) if text == "follow up" => break,
+            AgentEvent::UserPrompt { text, .. } if text == "follow up" => break,
             AgentEvent::Error(text) => panic!("turn failed: {text}"),
             _ => {}
         }
@@ -11917,7 +12667,7 @@ async fn steer_fifo_queued_compact_prompt_cancel_runs_compact_before_prompt() {
             {
                 order.push(text);
             }
-            AgentEvent::UserPrompt(text) if text == "queued prompt" => {
+            AgentEvent::UserPrompt { text, .. } if text == "queued prompt" => {
                 order.push("user:queued prompt".into());
                 break;
             }
@@ -12485,7 +13235,9 @@ async fn assert_read_only_runner_cancel_while_sqlite_read_pending(read_output: b
             .expect("runner emitted no event after the queued prompt")
             .unwrap()
         {
-            AgentEvent::UserPrompt(text) if text == "resume after cancel" => saw_prompt = true,
+            AgentEvent::UserPrompt { text, .. } if text == "resume after cancel" => {
+                saw_prompt = true
+            }
             AgentEvent::AssistantText(text) if text == "resumed" => saw_answer = true,
             AgentEvent::Error(error) => panic!("runner failed after cancel: {error}"),
             _ => {}
@@ -14178,6 +14930,93 @@ fn switch_model_command_carries_context_window() {
     ));
 }
 
+#[test]
+fn switch_model_enqueue_tracks_latest_vision_and_stale_apply_never_overwrites_it() {
+    let vision_model = || GateScriptedModel {
+        replies: VecDeque::new(),
+        calls: Arc::new(Mutex::new(Vec::new())),
+        vision: true,
+        error_on_images: false,
+    };
+    let non_vision_model = || GateScriptedModel {
+        replies: VecDeque::new(),
+        calls: Arc::new(Mutex::new(Vec::new())),
+        vision: false,
+        error_on_images: false,
+    };
+
+    // Admission follows the newest successfully enqueued switch immediately,
+    // before the runner consumes the command.
+    let (handle, _emitter, mut commands) = session_test_channel();
+    assert_eq!(
+        handle.submit_prompt_with_images("look".into(), vec![image_part("a")]),
+        PromptSubmission::Queued
+    );
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(SessionCommand::PromptWithImages { .. })
+    ));
+    handle.switch_model("non-vision", Box::new(non_vision_model()), None);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(SessionCommand::SwitchModel { .. })
+    ));
+    match handle.submit_prompt_with_images("look".into(), vec![image_part("a")]) {
+        PromptSubmission::Invalid(message) => assert!(message.contains("不支持图片"), "{message}"),
+        other => panic!("non-vision enqueue must reject images, got {other:?}"),
+    }
+    handle.switch_model("vision", Box::new(vision_model()), None);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(SessionCommand::SwitchModel { .. })
+    ));
+    assert_eq!(
+        handle.submit_prompt_with_images("look".into(), vec![image_part("a")]),
+        PromptSubmission::Queued
+    );
+
+    // Applying an OLDER buffered switch must never write its capability back
+    // over a NEWER switch that was already successfully enqueued.
+    let temp = tempfile::tempdir().unwrap();
+    let agent = Agent::new(Box::new(non_vision_model()), vec![]);
+    let (mut runner, _runner_handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "stale-switch".into(),
+        IdlePolicy::WaitForInput,
+    );
+    runner.shared.lock().unwrap().supports_vision = true; // newer enqueued vision
+    let deferred = runner.apply_pending_model_switches(vec![SessionCommand::SwitchModel {
+        profile: "older-non-vision".into(),
+        model: Box::new(non_vision_model()),
+        context_window: None,
+    }]);
+    assert!(deferred.is_empty());
+    assert!(
+        !runner.agent.supports_vision(),
+        "the older command still installs its own model"
+    );
+    assert!(
+        runner.shared.lock().unwrap().supports_vision,
+        "stale apply must not overwrite the newer enqueued vision capability"
+    );
+
+    // Same invariant for the normal intake path (`queue`).
+    runner.shared.lock().unwrap().supports_vision = true;
+    let steering = runner.queue(SessionCommand::SwitchModel {
+        profile: "older-non-vision-2".into(),
+        model: Box::new(non_vision_model()),
+        context_window: None,
+    });
+    assert!(matches!(steering, Steering::None));
+    assert!(!runner.agent.supports_vision());
+    assert!(
+        runner.shared.lock().unwrap().supports_vision,
+        "stale intake must not overwrite the newer enqueued vision capability"
+    );
+}
+
 // Focused `/goal continue` contract tests. Continuation state is deliberately
 // runner-local: these tests assert provider-call behavior and durable history,
 // not an invented persisted driver record.
@@ -15805,7 +16644,7 @@ async fn oracle393_goal_manual_compact_resumes_turn_and_charges_budget() {
     let initial_user_prompt_count = handle
         .snapshot()
         .iter()
-        .filter(|event| matches!(event, AgentEvent::UserPrompt(_)))
+        .filter(|event| matches!(event, AgentEvent::UserPrompt { .. }))
         .count();
     let task = runner.start(None);
     handle.continue_goal(Some(10));
@@ -15835,7 +16674,7 @@ async fn oracle393_goal_manual_compact_resumes_turn_and_charges_budget() {
     assert_eq!(
         snapshot
             .iter()
-            .filter(|event| matches!(event, AgentEvent::UserPrompt(_)))
+            .filter(|event| matches!(event, AgentEvent::UserPrompt { .. }))
             .count(),
         initial_user_prompt_count,
         "no human prompt may account for the resumed turn"
@@ -18733,7 +19572,7 @@ async fn agent_message_is_a_durable_notice_not_a_human_prompt() {
     let events = handle.snapshot();
     assert!(!events.iter().any(|event| matches!(
         event,
-        AgentEvent::UserPrompt(_) | AgentEvent::PromptQueued(_) | AgentEvent::PromptConsumed
+        AgentEvent::UserPrompt { .. } | AgentEvent::PromptQueued(_) | AgentEvent::PromptConsumed
     )));
     assert!(calls.lock().unwrap()[0].iter().any(|message| matches!(message, Message::User { content, .. } if content == "[agent message from sub-child]\nprogress")));
     let entries = SessionStore::Jsonl
@@ -18994,7 +19833,7 @@ async fn agent_message_racing_finalization_is_committed_once() {
     assert_eq!(entries.iter().filter(|entry| matches!(entry, SessionEntry::Notice { text } if text == "[agent message from child]\nlast")).count(), 1);
     assert!(!handle.snapshot().iter().any(|event| matches!(
         event,
-        AgentEvent::UserPrompt(text) if text == "last"
+        AgentEvent::UserPrompt { text, .. } if text == "last"
     )));
     task.join().await.unwrap();
 }
@@ -21117,7 +21956,7 @@ async fn an_automatic_notice_is_one_notice_entry_and_one_projected_user_message(
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             match events.recv().await.unwrap() {
-                AgentEvent::UserPrompt(prompt) => user_prompts.push(prompt),
+                AgentEvent::UserPrompt { text: prompt, .. } => user_prompts.push(prompt),
                 AgentEvent::AssistantText(answer) if answer == "reacted" => break,
                 _ => {}
             }
