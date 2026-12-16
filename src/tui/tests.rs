@@ -2098,10 +2098,152 @@ fn finished_task_row_format_renders_metadata() {
         cancellation_source: None,
     };
     let text = format_finished_task(&delegate, 60);
+    // The child session tag and the status are identity: they lead the row
+    // right after the task number, ahead of the redundant delegate kind.
     assert_eq!(
-        text, "#9 delegate completed 900ms [session: sub-real-9] review",
+        text, "#9 [session: sub-real-9] completed delegate 900ms review",
         "{text}"
     );
+}
+
+#[test]
+fn finished_task_row_keeps_child_session_id_and_status_at_sixty_chars() {
+    use crate::tui::render::format_finished_task;
+    // The real delegate id shape: `sub-` plus 32 hex characters (36 chars), so
+    // `#12 [session: <36>] completed` already fills the 60-column row.
+    const LONG_ID: &str = "sub-0123456789abcdef0123456789abcdef";
+    let task = FinishedTask {
+        id: 12,
+        label: Some("audit the finished-task panel layout at eighty columns".into()),
+        kind: Some("delegate".into()),
+        status: Some("completed".into()),
+        exit_code: None,
+        signal: None,
+        duration_ms: Some(1234),
+        subagent_session_id: Some(LONG_ID.into()),
+        cancellation_source: None,
+    };
+    let text = format_finished_task(&task, 60);
+    // Identity and status are never truncated: the redundant kind, duration and
+    // title are what gets dropped once the columns run out.
+    assert_eq!(
+        text,
+        format!("#12 [session: {LONG_ID}] completed"),
+        "{text}"
+    );
+    assert_eq!(text.matches(LONG_ID).count(), 1, "{text}");
+    assert!(!text.contains("delegate"), "{text}");
+    assert!(!text.contains('\u{2026}'), "{text}");
+    assert!(!text.contains("audit"), "{text}");
+}
+
+#[test]
+fn finished_task_row_previews_the_title_after_the_whole_child_id_and_status() {
+    use crate::tui::render::format_finished_task;
+    let task = FinishedTask {
+        id: 3,
+        label: Some("review every hunk of the finished-task panel diff".into()),
+        kind: Some("delegate".into()),
+        status: Some("completed".into()),
+        exit_code: None,
+        signal: None,
+        duration_ms: Some(900),
+        subagent_session_id: Some("sub-real-3".into()),
+        cancellation_source: None,
+    };
+    let text = format_finished_task(&task, 60);
+    // A short id leaves room for the kind, the duration and head/tail of the
+    // title — appended after the whole id and status, never before them.
+    assert!(
+        text.starts_with("#3 [session: sub-real-3] completed delegate 900ms "),
+        "{text}"
+    );
+    assert!(text.chars().count() <= 60, "{text}");
+    assert!(text.contains('\u{2026}'), "{text}");
+    assert!(!text.contains("panel diff"), "{text}");
+}
+
+#[test]
+fn finished_task_row_keeps_identity_and_status_under_a_tiny_budget() {
+    use crate::tui::render::format_finished_task;
+    const LONG_ID: &str = "sub-0123456789abcdef0123456789abcdef";
+    let task = FinishedTask {
+        id: 12,
+        label: Some("audit the finished-task panel layout".into()),
+        kind: Some("delegate".into()),
+        status: Some("completed".into()),
+        exit_code: None,
+        signal: None,
+        duration_ms: Some(1234),
+        subagent_session_id: Some(LONG_ID.into()),
+        cancellation_source: None,
+    };
+    // Narrow screen: `#id [session: …] <status>` outranks the width budget, so
+    // the row is the bare identity rather than an elided one.
+    let text = format_finished_task(&task, 20);
+    assert_eq!(
+        text,
+        format!("#12 [session: {LONG_ID}] completed"),
+        "{text}"
+    );
+}
+
+#[test]
+fn finished_task_panel_shows_full_child_session_id_and_status_at_eighty_columns() {
+    const COMPLETED_ID: &str = "sub-0123456789abcdef0123456789abcdef";
+    const FAILED_ID: &str = "sub-11111111111111111111111111111111";
+    const KILLED_ID: &str = "sub-22222222222222222222222222222222";
+    let mut state = TuiState {
+        show_tasks: true,
+        ..Default::default()
+    };
+    let notices = [
+        (12, COMPLETED_ID, "completed", Some(1234), None, None),
+        (13, FAILED_ID, "failed", Some(2500), Some(1), None),
+        (14, KILLED_ID, "killed", None, None, Some("SIGTERM")),
+    ];
+    for (id, subagent, status, duration_ms, exit_code, signal) in notices {
+        state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+            subagent_session_id: Some(subagent.into()),
+            archived_only: false,
+            id,
+            output: "report body".into(),
+            label: Some("audit the finished-task panel layout at eighty columns".into()),
+            started_at_ms: None,
+            duration_ms,
+            exit_code,
+            signal: signal.map(String::from),
+            status: Some(status.into()),
+            kind: Some("delegate".into()),
+            cancellation_source: None,
+        });
+    }
+    let backend = ratatui::backend::TestBackend::new(80, 12);
+    let mut terminal = Terminal::new(backend).unwrap();
+    draw(&mut terminal, &mut state).unwrap();
+    let buffer = terminal.backend().buffer();
+    // The F2 panel is a full-width bordered block: its interior is 78 columns,
+    // and every finished row must be painted there without right-edge clipping.
+    let interior: Vec<String> = (0..12)
+        .map(|y| {
+            (1..79)
+                .map(|x| buffer[(x, y)].symbol().chars().next().unwrap_or(' '))
+                .collect::<String>()
+        })
+        .collect();
+    for (id, subagent, status, ..) in notices {
+        let row = interior
+            .iter()
+            .find(|line| line.contains(&format!("#{id} [")))
+            .unwrap_or_else(|| panic!("no #{id} row on screen:\n{}", interior.join("\n")))
+            .trim_end();
+        assert!(
+            row.contains(&format!("[session: {subagent}]")),
+            "the F2 panel must paint the whole child session id: {row:?}"
+        );
+        assert!(row.contains(status), "the status stays whole: {row:?}");
+        assert!(row.chars().count() <= 78, "clipped at 78 columns: {row:?}");
+    }
 }
 
 #[test]
