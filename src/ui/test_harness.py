@@ -7357,6 +7357,178 @@ async function main(){
         && lastNoticeBg.querySelector("details.delegate-collapse") === null,
         "text=" + JSON.stringify(lastNoticeBg.textContent));
 
+    // ---- 归档后台完成报告卡（archived_only === true）----
+    // 新 Main 的完成报告在聊天里是默认折叠的 details.tool-card：summary 只带
+    // 已有安全字段（#id / 状态 / 标签 / 退出码 / 耗时 / 字符数），正文用
+    // textContent 直出完整 output（不再经 maybeTruncateEl 截断）。live 与
+    // history 是同一张卡，按 id + 内容幂等，不发请求也不触发模型 turn。
+    elsById["messages"].innerHTML = "";
+    state.acc = newAccumulator();
+    const archMid = "ARCH-REPORT-MIDDLE-UNIQUE-MARK";
+    const archHead = "arch-head-line";
+    const archTail = "arch-tail-line";
+    // 远超 LONG_TEXT_THRESHOLD(300) 与 512 字符预览窗口：任何截断都会丢掉中间 mark
+    const archOutput = [archHead, "x".repeat(1024), archMid, "y".repeat(1024), archTail].join("\n");
+    const archId = 77;
+    const archErrors = [];
+    const archGuard = (what, fn) => { try { return fn(); }
+      catch (e) { archErrors.push(what + ": " + String(e)); return null; } };
+    const archCards = () => elsById["messages"].querySelectorAll("details.bg-report");
+    const archNoticeBlock = (name, payload) =>
+      "event: " + name + "\ndata: " + JSON.stringify(payload) + "\n\n";
+    const archPayload = (id, label, output, opts) => Object.assign({
+      type: "background_completion_notice", session_id: state.sessionId, seq: 210,
+      id, label, output, archived_only: true }, opts || {});
+    const archFetchesBefore = FETCHES.length;
+    archGuard("live archived notice", () => handleSSEBlock(
+      archNoticeBlock("BackgroundCompletionNotice",
+        archPayload(archId, "arch-long", archOutput,
+          {status: "", exit_code: 0, duration_ms: 1234})),
+      state.sessionId, state.workspace.id, sessionOpenEpoch));
+    await flush();
+    const archCard = archCards()[0] || null;
+    chk("archived live notice renders one report card", archCards().length === 1 && archCard !== null,
+        "n=" + archCards().length + " errs=" + archErrors.join(" | ").slice(0, 300));
+    chk("archived report card is a tool-card folded by default",
+        !!archCard && archCard.classList.contains("tool-card")
+        && archCard.hasAttribute("open") === false,
+        "cls=" + (archCard && archCard.className)
+        + " open=" + (archCard && archCard.hasAttribute("open")));
+    const archSum = archCard && archCard.querySelector("summary");
+    const archStateText = archSum ? archSum.querySelector(".tool-state").textContent : "";
+    chk("archived card summary carries safe metadata only",
+        !!archSum && archSum.classList.contains("tool-head")
+        && archSum.querySelector(".tool-name").textContent === "⌛ 后台任务 #" + archId
+        && archStateText.includes("完成") && archStateText.includes("arch-long")
+        && archStateText.includes("exit 0") && archStateText.includes("1.2s")
+        && archStateText.includes(archOutput.length + " 字符")
+        && !archSum.textContent.includes(archMid)
+        && !archSum.textContent.includes(archHead),
+        "sum=" + JSON.stringify(archSum && archSum.textContent));
+    const archBody = archCard && archCard.querySelector(".tool-result");
+    chk("archived card body is the full untruncated output",
+        !!archBody && String(archBody.tag || archBody.tagName) === "pre"
+        && archBody.textContent === archOutput
+        && archBody.textContent.length > 2000
+        && archBody.textContent.includes(archMid)
+        && archBody.querySelector(".expand-preview") === null
+        && archBody.querySelector(".expand-full") === null
+        && archBody.querySelector(".expand-toggle") === null,
+        "len=" + (archBody && archBody.textContent.length));
+    // 展开一次即全文：真实浏览器点击 summary 只切 open；这里直接置 open，
+    // 并验证 innerHTML 快照往返回来的卡仍然 open、正文仍是完整全文。
+    archCard.setAttribute("open", "");
+    const archSnap = elsById["messages"].innerHTML;
+    elsById["messages"].innerHTML = archSnap;
+    const archSnapCard = archCards()[0] || null;
+    chk("archived card expanded state + full output survive snapshot round-trip",
+        !!archSnapCard && archSnapCard.hasAttribute("open")
+        && archSnapCard.querySelector(".tool-result").textContent === archOutput
+        && archSnapCard.getAttribute("data-bg-report-key")
+          === archCard.getAttribute("data-bg-report-key"),
+        "len=" + (archSnapCard && archSnapCard.querySelector(".tool-result").textContent.length));
+    // 幂等：落库后的 durable Notice 与 transient BackgroundCompleted 可能各发
+    // 一次同一 id+内容 → 仍只有一张卡。
+    archGuard("duplicate notice", () => handleSSEBlock(
+      archNoticeBlock("BackgroundCompletionNotice",
+        archPayload(archId, "arch-long", archOutput,
+          {status: "", exit_code: 0, duration_ms: 1234})),
+      state.sessionId, state.workspace.id, sessionOpenEpoch));
+    archGuard("duplicate completed", () => handleSSEBlock(
+      archNoticeBlock("BackgroundCompleted", {
+        type: "background_completed", session_id: state.sessionId, seq: 211,
+        id: archId, label: "arch-long", output: archOutput, archived_only: true }),
+      state.sessionId, state.workspace.id, sessionOpenEpoch));
+    await flush();
+    chk("archived report card is idempotent per id + content", archCards().length === 1,
+        "n=" + archCards().length);
+    // 不同 id（不同内容）才另起一张卡
+    archGuard("second archived notice", () => handleSSEBlock(
+      archNoticeBlock("BackgroundCompletionNotice",
+        archPayload(78, "arch-short", "arch-short-report")),
+      state.sessionId, state.workspace.id, sessionOpenEpoch));
+    await flush();
+    chk("a different archived report adds its own card", archCards().length === 2,
+        "n=" + archCards().length);
+    chk("cards render in arrival order and stay folded",
+        archCards()[0].querySelector(".tool-result").textContent === archOutput
+        && archCards()[1].querySelector(".tool-result").textContent === "arch-short-report"
+        && archCards()[1].hasAttribute("open") === false,
+        "n=" + archCards().length);
+    // history 回放：background_completion + archived_only:true 与 live 同一张卡
+    elsById["messages"].innerHTML = "";
+    state.acc = newAccumulator();
+    const archHist = renderEntry({type:"background_completion", id: archId, label:"arch-long",
+      status:"", exit_code: 0, duration_ms: 1234, output: archOutput, archived_only: true},
+      state.acc, new Map());
+    chk("history archived completion renders the same card as live",
+        !!archHist && archHist.classList.contains("bg-report")
+        && archHist.classList.contains("tool-card")
+        && archHist.hasAttribute("open") === false
+        && archHist.querySelector(".tool-name").textContent === "⌛ 后台任务 #" + archId
+        && archHist.querySelector(".tool-state").textContent === archStateText
+        && archHist.querySelector(".tool-result").textContent === archOutput
+        && archCards().length === 1,
+        "sum=" + JSON.stringify(archHist && archHist.querySelector(".tool-state").textContent));
+    // legacy 非 archived（字段缺失/false）保持旧渲染：notice，不是报告卡
+    elsById["messages"].innerHTML = "";
+    state.acc = newAccumulator();
+    const archLegacy = renderEntry({type:"background_completion", id: 79, label:"legacy",
+      output:"legacy-report"}, state.acc, new Map());
+    chk("legacy completion without archived_only keeps the old notice rendering",
+        !!archLegacy && archLegacy.classList.contains("notice")
+        && !archLegacy.classList.contains("bg-report")
+        && archLegacy.textContent.includes("后台任务 #79 完成（legacy）")
+        && archLegacy.textContent.includes("legacy-report")
+        && archCards().length === 0,
+        "cls=" + (archLegacy && archLegacy.className));
+    // 流式中收到 archived_only 完成：先 freezeAssistant → 卡片插在旧气泡之后 →
+    // 下一条 delta 从卡片后的新气泡开始（旧气泡一律不被续写）。
+    elsById["messages"].innerHTML = "";
+    state.acc = newAccumulator();
+    appendAssistantDelta("流式前正文", state.acc);
+    const archBubbleA = state.acc.assistantEl;
+    const archBodyA = state.acc.assistantBody;
+    archGuard("archived notice mid-stream", () => handleSSEBlock(
+      archNoticeBlock("BackgroundCompletionNotice",
+        archPayload(91, "arch-stream", archOutput)),
+      state.sessionId, state.workspace.id, sessionOpenEpoch));
+    await flush();
+    chk("archived card freezes the streaming reply boundary",
+        state.acc.assistantEl === null && state.acc.assistantBody === null
+        && state.acc.assistantText === "",
+        "el=" + String(state.acc.assistantEl));
+    const archStreamCards = archCards();
+    const archStreamCard = archStreamCards[archStreamCards.length - 1];
+    archGuard("delta after archived card", () => handleSSEBlock(
+      archNoticeBlock("AssistantDelta", {type: "assistant_delta",
+        session_id: state.sessionId, seq: 212, delta: "流式后正文"}),
+      state.sessionId, state.workspace.id, sessionOpenEpoch));
+    const archAs = elsById["messages"].querySelectorAll(".msg-assistant");
+    const archKids = elsById["messages"].children;
+    chk("archived card's next delta starts a new bubble after the card",
+        archAs.length === 2 && archAs[1] !== archBubbleA
+        && state.acc.assistantEl === archAs[1]
+        && archKids.indexOf(archBubbleA) < archKids.indexOf(archStreamCard)
+        && archKids.indexOf(archStreamCard) < archKids.indexOf(archAs[1]),
+        "n=" + archAs.length + " idx=" + archKids.indexOf(archBubbleA) + ","
+        + archKids.indexOf(archStreamCard) + "," + archKids.indexOf(archAs[1]));
+    chk("archived card leaves the old bubble intact",
+        archBodyA.textContent.includes("流式前正文")
+        && !archBodyA.textContent.includes("流式后正文"),
+        "=" + JSON.stringify(archBodyA.textContent));
+    // 不产生任何后端请求 / 模型 turn：卡片路径只做本地 DOM 插入。唯一允许
+    // 新增的请求是既有的 /api/tasks 面板刷新（applyLiveEvent 之前就有）。
+    const archNewFetches = FETCHES.slice(archFetchesBefore);
+    const archUnexpected = archNewFetches.filter((u) => typeof u !== "string"
+      || !(u.endsWith("/api/tasks") || u.endsWith("/api/tasks/finished")));
+    chk("archived report card adds no new API call",
+        archUnexpected.length === 0
+        && FETCH_BODIES.filter((b) => typeof b === "string" && b.includes(archMid)).length === 0,
+        "new=" + JSON.stringify(archNewFetches).slice(0, 200));
+    chk("archived report card path raises no JS error",
+        archErrors.length === 0, "errs=" + archErrors.join("; ").slice(0, 200));
+
     // ---- B: 消息上限 pruneMessages ----
     const pm = elsById["messages"];
     pm.innerHTML = "";

@@ -1359,6 +1359,68 @@ function appendBackgroundCompletion(id, label, output) {
   pruneMessages();
   return n;
 }
+
+/* =====================================================================
+ * 归档后台完成报告卡（archived_only === true）：默认折叠的 details.tool-card
+ * 复用普通工具卡片的折叠样式与普通命令输出的可读性（pre-wrap 正文）：
+ *   - summary.tool-head 只放「已有安全字段」：任务标识（#id）、状态、标签、
+ *     退出码、耗时、字符数——绝不放报告正文。
+ *   - 正文 pre.tool-result 用 textContent 直出**完整** output，不走
+ *     maybeTruncateEl 二次截断：点开一次就是全文，可直接选中复制；折叠态
+ *     正文不参与 innerText，聊天文本里不会冒出报告内容。
+ * 这里只做一次本地 DOM 插入：不发请求、不触发模型 turn。模型上下文、
+ * archived_only 语义、批量 Notice 与持久化都不在这里改变。
+ * 幂等：data-bg-report-key = id + 内容长度 + 内容哈希（只看当前 DOM），
+ * 所以 BackgroundCompleted 与落库后的 BackgroundCompletionNotice 各发一次
+ * 也只出一张卡；resync / history 重建后 DOM 已清空，卡片自然会重新渲染
+ * 一次，不会被跨会话的陈旧键挡住。
+ * ===================================================================*/
+function bgReportKey(id, output) {
+  const s = String(output == null ? "" : output);
+  let hash = 5381;
+  for (let i = 0; i < s.length; i++) hash = ((hash * 33) ^ s.charCodeAt(i)) >>> 0;
+  return String(id == null ? "?" : id) + ":" + s.length + ":" + hash.toString(36);
+}
+
+/* summary 右上的状态串：状态（无显式 status 时为「完成」）· 标签 · exit ·
+   耗时 · 字符数。全部是事件/条目本来就带的元数据，不含报告正文。 */
+function bgReportSummaryState(p, length) {
+  const parts = [];
+  parts.push(typeof p.status === "string" && p.status ? p.status : "完成");
+  const label = typeof p.label === "string" ? p.label.trim() : "";
+  if (label) parts.push(label);
+  if (p.exit_code != null) parts.push("exit " + p.exit_code);
+  if (p.duration_ms != null) parts.push(Math.round(Number(p.duration_ms) / 100) / 10 + "s");
+  parts.push(length + " 字符");
+  return parts.join(" · ");
+}
+
+/* live（archived_only 的 BackgroundCompleted / BackgroundCompletionNotice）与
+   history（background_completion 条目）共用：两者同形，同一张卡。 */
+function appendArchivedBackgroundReport(entry) {
+  const p = (entry && typeof entry === "object") ? entry : {};
+  const id = p.id == null ? "?" : p.id;
+  const output = String(p.output == null ? "" : p.output);
+  const key = bgReportKey(id, output);
+  for (const node of els.messages.querySelectorAll("details.bg-report")) {
+    if (node.getAttribute("data-bg-report-key") === key) return node;   // 同一张卡
+  }
+  // 先封口回复边界：卡片长在消息流里，正在流式/已完成的助手气泡到此为止，
+  // 下一条 delta 从卡片之后的新气泡开始（与 notice 同一语义）。
+  freezeAssistant(state.acc);
+  const card = el("details", "tool-card bg-report");
+  card.setAttribute("data-bg-report-key", key);
+  const head = el("summary", "tool-head");
+  head.append(el("span", "tool-name", "⌛ 后台任务 #" + id),
+    el("span", "tool-state", bgReportSummaryState(p, output.length)));
+  const body = el("pre", "tool-result");
+  body.textContent = output;      // 全文直出，不再截断
+  card.append(head, body);
+  els.messages.appendChild(card);
+  scrollBottom(false);
+  pruneMessages();
+  return card;
+}
 /* =====================================================================
  * 排队提示条（queueBar）：固定在输入区上方，不随消息滚动。
  * PromptQueued 入队、PromptConsumed 出队（FIFO）；最多显示 3 条 + "+N"。
@@ -1522,10 +1584,10 @@ function renderEntry(entry, acc, pendingCards) {
     case "display": return appendNotice(entry.text);
     case "error": return appendError(entry.text);
     case "background_completion":
-      // archived_only === true：新 Main 的原始完成报告不回放进聊天（送达摘要
-      // 是普通 Notice 条目，另行渲染）；字段缺失/false（旧记录、子代理）照旧
-      // 从历史渲染，旧报告内容始终可取。
-      if (entry.archived_only === true) return;
+      // archived_only === true：新 Main 的归档完成报告在聊天里渲染成默认折叠
+      // 的报告卡（与 live 同一张卡；送达摘要仍是普通 Notice 条目，另行渲染）；
+      // 字段缺失/false（旧记录、子代理）照旧走 appendBackgroundCompletion。
+      if (entry.archived_only === true) return appendArchivedBackgroundReport(entry);
       return appendBackgroundCompletion(entry.id ?? "?", entry.label, entry.output || "");
     case "forked_from":
       // 新标记按「物理行」pin 切点（没有位置 at），旧标记才有 1-based at。
