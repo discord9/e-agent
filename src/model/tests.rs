@@ -928,8 +928,9 @@ fn deepseek_compat_emits_empty_reasoning_for_foreign_tool_turn() {
 
 #[test]
 fn deepseek_compat_foreign_tool_turn_without_thinking_omits_reasoning_content() {
-    // Thinking mode off: the 400 does not exist, so no synthesized field
-    // even for a reasoning-less tool-call turn.
+    // Without tools, thinking mode off: the 400 does not exist, so no
+    // synthesized field even for a reasoning-less tool-call turn. (With
+    // non-empty tools the field is required regardless of the flag.)
     let request = ChatRequest::from_internal(
         "deepseek-chat",
         Some("high"),
@@ -968,9 +969,10 @@ fn non_compat_foreign_tool_turn_omits_reasoning_content() {
 
 #[test]
 fn deepseek_compat_plain_assistant_reasoning_is_not_replayed() {
-    // A plain assistant turn (no tool_calls) keeps its reasoning out of the
-    // wire: DeepSeek ignores it across user-turn boundaries and only
-    // requires it inside tool-call loops.
+    // WITHOUT tools, a plain assistant turn (no tool_calls) keeps its
+    // reasoning out of the wire: DeepSeek ignores it across user-turn
+    // boundaries and only requires it inside tool-call loops. With
+    // non-empty tools the replay covers every assistant turn.
     let request = ChatRequest::from_internal(
         "deepseek-chat",
         Some("high"),
@@ -992,9 +994,10 @@ fn deepseek_compat_plain_assistant_reasoning_is_not_replayed() {
 
 #[test]
 fn deepseek_compat_without_thinking_does_not_replay() {
-    // The replay only fires when thinking mode is on (the 400 only exists
-    // with thinking enabled). The content:"" rule is unconditional for the
-    // compat profile.
+    // WITHOUT tools, the replay only fires when thinking mode is on (the
+    // 400 only exists with thinking enabled). The content:"" rule is
+    // unconditional for the compat profile. With non-empty tools the thinking
+    // flag no longer gates the replay (see the with-tools tests below).
     let request = ChatRequest::from_internal(
         "deepseek-chat",
         None,
@@ -1009,6 +1012,272 @@ fn deepseek_compat_without_thinking_does_not_replay() {
     assert_eq!(message["content"], "");
     assert!(message.get("reasoning_content").is_none());
     assert_eq!(message["tool_calls"][0]["id"], "call-1");
+}
+
+fn tool_spec(name: &str) -> ToolSpec {
+    ToolSpec {
+        name: name.into(),
+        description: "run a command".into(),
+        parameters: json!({"type": "object"}),
+    }
+}
+
+#[test]
+fn deepseek_compat_with_tools_replays_reasoning_on_completed_plain_assistant() {
+    // DeepSeek now defaults to thinking on: with tools on the request, a
+    // completed assistant turn (no tool_calls) must replay its stored
+    // reasoning_content too, not just tool-call turns.
+    let tools = [tool_spec("bash")];
+    let request = ChatRequest::from_internal(
+        "deepseek-chat",
+        None,
+        true,
+        true,
+        &[
+            Message::User {
+                content: "hello".into(),
+                images: vec![],
+            },
+            Message::Assistant(AssistantMessage {
+                content: Some("done".into()),
+                tool_calls: vec![],
+                reasoning: Some("plain thinking".into()),
+            }),
+        ],
+        &tools,
+        None,
+    );
+    let value = serde_json::to_value(request).unwrap();
+    assert_eq!(value["tools"][0]["function"]["name"], "bash");
+    assert_eq!(value["messages"][1]["role"], "assistant");
+    assert_eq!(value["messages"][1]["content"], "done");
+    assert_eq!(value["messages"][1]["reasoning_content"], "plain thinking");
+}
+
+#[test]
+fn deepseek_compat_with_tools_wires_empty_reasoning_when_missing() {
+    // Field presence is mandatory for every assistant turn when tools are
+    // on the request: a missing/None reasoning still wires as "".
+    let tools = [tool_spec("bash")];
+    let request = ChatRequest::from_internal(
+        "deepseek-chat",
+        None,
+        true,
+        true,
+        &[
+            tool_call_assistant(None, None),
+            Message::Assistant(AssistantMessage {
+                content: Some("done".into()),
+                tool_calls: vec![],
+                reasoning: None,
+            }),
+        ],
+        &tools,
+        None,
+    );
+    let value = serde_json::to_value(request).unwrap();
+    for index in 0..2 {
+        let message = &value["messages"][index];
+        assert_eq!(message["role"], "assistant");
+        assert_eq!(
+            message
+                .get("reasoning_content")
+                .and_then(|value| value.as_str()),
+            Some(""),
+            "assistant turn {index} must carry reasoning_content: {message}"
+        );
+    }
+    assert_eq!(value["messages"][0]["content"], "");
+    assert_eq!(value["messages"][0]["tool_calls"][0]["id"], "call-1");
+    assert_eq!(value["messages"][1]["content"], "done");
+}
+
+#[test]
+fn deepseek_compat_with_tools_replays_even_without_thinking_flag() {
+    // With tools present the replay no longer depends on the `thinking`
+    // flag (or on the explicit `thinking` switch in the payload).
+    let tools = [tool_spec("bash")];
+    let request = ChatRequest::from_internal(
+        "deepseek-chat",
+        None,
+        false,
+        true,
+        &[
+            tool_call_assistant(None, Some("need pwd")),
+            Message::Assistant(AssistantMessage {
+                content: Some("done".into()),
+                tool_calls: vec![],
+                reasoning: Some("plain thinking".into()),
+            }),
+        ],
+        &tools,
+        None,
+    );
+    let value = serde_json::to_value(request).unwrap();
+    assert!(value.get("thinking").is_none());
+    assert_eq!(value["messages"][0]["content"], "");
+    assert_eq!(value["messages"][0]["reasoning_content"], "need pwd");
+    assert_eq!(value["messages"][1]["content"], "done");
+    assert_eq!(value["messages"][1]["reasoning_content"], "plain thinking");
+}
+
+#[test]
+fn deepseek_compat_with_tools_replays_parallel_tool_calls_and_final_reply() {
+    // Two parallel calls stay in ONE assistant message, followed by a
+    // completed assistant reply; both assistant turns replay their reasoning.
+    let tools = [tool_spec("read_file"), tool_spec("bash")];
+    let parallel = Message::Assistant(AssistantMessage {
+        content: None,
+        tool_calls: vec![
+            ToolCall {
+                id: "call-1".into(),
+                name: "read_file".into(),
+                arguments: r#"{"path":"a.txt"}"#.into(),
+            },
+            ToolCall {
+                id: "call-2".into(),
+                name: "bash".into(),
+                arguments: r#"{"command":"pwd"}"#.into(),
+            },
+        ],
+        reasoning: Some("run both".into()),
+    });
+    let request = ChatRequest::from_internal(
+        "deepseek-chat",
+        None,
+        true,
+        true,
+        &[
+            Message::User {
+                content: "look".into(),
+                images: vec![],
+            },
+            parallel,
+            Message::Tool {
+                call_id: "call-1".into(),
+                name: "read_file".into(),
+                content: "contents".into(),
+                images: vec![],
+                is_error: false,
+                synthetic: false,
+            },
+            Message::Tool {
+                call_id: "call-2".into(),
+                name: "bash".into(),
+                content: "/work".into(),
+                images: vec![],
+                is_error: false,
+                synthetic: false,
+            },
+            Message::Assistant(AssistantMessage {
+                content: Some("done".into()),
+                tool_calls: vec![],
+                reasoning: Some("final thinking".into()),
+            }),
+        ],
+        &tools,
+        None,
+    );
+    let value = serde_json::to_value(request).unwrap();
+    let messages = value["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 5);
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["content"], "");
+    assert_eq!(messages[1]["reasoning_content"], "run both");
+    let tool_calls = messages[1]["tool_calls"].as_array().unwrap();
+    assert_eq!(tool_calls.len(), 2);
+    assert_eq!(tool_calls[0]["id"], "call-1");
+    assert_eq!(tool_calls[0]["function"]["name"], "read_file");
+    assert_eq!(tool_calls[1]["id"], "call-2");
+    assert_eq!(tool_calls[1]["function"]["name"], "bash");
+    assert_eq!(messages[2]["role"], "tool");
+    assert_eq!(messages[2]["tool_call_id"], "call-1");
+    assert_eq!(messages[3]["role"], "tool");
+    assert_eq!(messages[3]["tool_call_id"], "call-2");
+    assert_eq!(messages[4]["role"], "assistant");
+    assert_eq!(messages[4]["content"], "done");
+    assert_eq!(messages[4]["reasoning_content"], "final thinking");
+}
+
+#[test]
+fn deepseek_compat_without_tools_keeps_old_replay_behavior() {
+    // No tools on the request: nothing changed — thinking-mode tool-call
+    // turns replay reasoning_content, plain assistant turns and
+    // thinking-off tool-call turns still omit it.
+    let messages = [
+        tool_call_assistant(None, Some("need pwd")),
+        Message::Assistant(AssistantMessage {
+            content: Some("done".into()),
+            tool_calls: vec![],
+            reasoning: Some("plain thinking".into()),
+        }),
+    ];
+    let on = serde_json::to_value(ChatRequest::from_internal(
+        "deepseek-chat",
+        None,
+        true,
+        true,
+        &messages,
+        &[],
+        None,
+    ))
+    .unwrap();
+    assert!(
+        on.get("tools")
+            .is_none_or(|tools| tools.as_array().unwrap().is_empty())
+    );
+    assert_eq!(on["messages"][0]["content"], "");
+    assert_eq!(on["messages"][0]["reasoning_content"], "need pwd");
+    assert_eq!(on["messages"][1]["content"], "done");
+    assert!(on["messages"][1].get("reasoning_content").is_none());
+
+    let off = serde_json::to_value(ChatRequest::from_internal(
+        "deepseek-chat",
+        None,
+        false,
+        true,
+        &messages,
+        &[],
+        None,
+    ))
+    .unwrap();
+    assert_eq!(off["messages"][0]["content"], "");
+    assert!(off["messages"][0].get("reasoning_content").is_none());
+    assert_eq!(off["messages"][1]["content"], "done");
+    assert!(off["messages"][1].get("reasoning_content").is_none());
+}
+
+#[test]
+fn non_compat_with_tools_adds_no_reasoning_content() {
+    // `deepseek_compat = false` keeps the standard wire even when tools are
+    // present and thinking is on: no reasoning_content on any assistant
+    // turn, and content-less tool-call turns keep `content` omitted.
+    let tools = [tool_spec("bash")];
+    let request = ChatRequest::from_internal(
+        "kimi-k3",
+        Some("high"),
+        true,
+        false,
+        &[
+            tool_call_assistant(None, Some("internal reasoning")),
+            Message::Assistant(AssistantMessage {
+                content: Some("done".into()),
+                tool_calls: vec![],
+                reasoning: Some("more reasoning".into()),
+            }),
+        ],
+        &tools,
+        None,
+    );
+    let value = serde_json::to_value(request).unwrap();
+    for index in 0..2 {
+        let message = &value["messages"][index];
+        assert!(message.get("reasoning_content").is_none(), "{message}");
+    }
+    assert!(value["messages"][0].get("content").is_none());
+    assert_eq!(value["messages"][0]["tool_calls"][0]["id"], "call-1");
+    assert_eq!(value["messages"][1]["content"], "done");
 }
 
 #[test]

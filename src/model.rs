@@ -221,15 +221,22 @@ pub struct OpenAiModel {
     /// {"type": "enabled"}`) on chat requests. DeepSeek V4's `max`
     /// reasoning effort needs the explicit switch; `high` enables thinking
     /// by default. Other OpenAI-compatible providers ignore the field.
+    /// DeepSeek now thinks by default, so this flag only ADDS the explicit
+    /// switch; `reasoning_effort = "none"` is what turns thinking off.
     thinking: bool,
     /// DeepSeek Chat wire compatibility (profile field `deepseek_compat =
-    /// true`). Gates the two DeepSeek thinking-mode contract fixes, both
-    /// verified against the official DeepSeek thinking-mode docs (and the
-    /// DSH spec): (1) an assistant turn that carries `tool_calls` must echo
-    /// its original `reasoning_content` back to the API on the next request
-    /// or DeepSeek 400s; (2) such a content-less assistant turn must carry
-    /// `content: ""` instead of an absent/null `content`. Defaults to false;
-    /// other providers are byte-identical to the non-compat wire.
+    /// true`). Gates the DeepSeek thinking-mode contract fixes, verified
+    /// against the official DeepSeek thinking-mode docs (and the DSH spec):
+    /// (1) an assistant turn that carries `tool_calls` must echo its
+    /// original `reasoning_content` back to the API on the next request or
+    /// DeepSeek 400s. With DeepSeek's default thinking on, a compat request
+    /// carrying non-empty `tools` echoes `reasoning_content` on EVERY
+    /// historical assistant turn (missing/None as `""`), independent of the
+    /// `thinking` flag or whether that turn has `tool_calls`; without tools
+    /// the replay stays limited to thinking-mode tool-call turns. (2) a
+    /// content-less assistant turn must carry `content: ""` instead of an
+    /// absent/null `content`. Defaults to false; other providers are
+    /// byte-identical to the non-compat wire.
     pub(crate) deepseek_compat: bool,
     /// Whether the model accepts image input (chat wire builds image_url
     /// parts only for vision-capable models; see `ensure_vision_supported`).
@@ -290,17 +297,22 @@ impl OpenAiModel {
 
     /// Force the OpenAI-compatible `thinking` switch on chat requests
     /// (`thinking: {"type": "enabled"}`), for providers whose reasoning
-    /// mode is off by default (DeepSeek V4 `max`).
+    /// mode is off by default (DeepSeek V4 `max`). On a provider that
+    /// thinks by default (current DeepSeek Chat), turning thinking off is
+    /// `reasoning_effort = "none"`, not merely omitting this switch.
     pub fn with_thinking(mut self, thinking: bool) -> Self {
         self.thinking = thinking;
         self
     }
 
     /// Enable DeepSeek Chat wire compatibility (profile field
-    /// `deepseek_compat = true`): replay `reasoning_content` on tool-call
-    /// assistant turns when thinking is on, and wire content-less assistant
-    /// turns as `content: ""` instead of absent/null. Solely for DeepSeek
-    /// Chat thinking-mode; other providers must keep this false.
+    /// `deepseek_compat = true`): on requests carrying non-empty `tools`,
+    /// replay `reasoning_content` on every historical assistant turn
+    /// (missing as `""`) regardless of the `thinking` flag; without tools,
+    /// replay it on thinking-mode tool-call assistant turns only. Also wire
+    /// content-less assistant turns as `content: ""` instead of
+    /// absent/null. Solely for DeepSeek Chat; other providers must keep
+    /// this false.
     pub fn with_deepseek_compat(mut self, deepseek_compat: bool) -> Self {
         self.deepseek_compat = deepseek_compat;
         self
@@ -644,6 +656,8 @@ struct ChatRequest<'a> {
     /// DeepSeek V4 thinking switch (`thinking: {"type": "enabled"}`), sent
     /// as a top-level field when the profile sets `thinking = true`.
     /// OpenAI-compatible providers ignore unknown top-level fields.
+    /// DeepSeek now thinks by default; `reasoning_effort = "none"` is how
+    /// such a profile turns thinking off.
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<Thinking>,
     messages: Vec<WireMessage>,
@@ -669,8 +683,10 @@ struct Thinking {
 /// reject the whole request with a permanent 400, so strip it on the wire to
 /// rescue already-poisoned sessions. Safe: such a message necessarily has no
 /// tool calls, so no later `tool` message depends on it (tool messages pair
-/// by call_id), and reasoning is never replayed to the provider anyway
-/// (AGENTS.md), so filtering loses no information.
+/// by call_id). Dropping the artifact drops any reasoning it carried, which
+/// is intended: it is not a valid assistant turn, and every assistant turn
+/// that remains still carries `reasoning_content` under the DeepSeek compat
+/// + tools contract.
 fn is_poisoned_assistant(message: &Message) -> bool {
     matches!(
         message,
@@ -689,8 +705,18 @@ impl<'a> ChatRequest<'a> {
         tools: &'a [ToolSpec],
         image_store: Option<&Path>,
     ) -> Self {
-        let (messages, encoded_images) =
-            Self::wire_messages(messages, image_store, deepseek_compat, thinking);
+        // DeepSeek Chat now defaults to thinking on: when a compat request
+        // carries tools, every historical assistant turn must replay its
+        // `reasoning_content`, regardless of the `thinking` flag or whether
+        // that turn has tool calls.
+        let replay_all_reasoning = deepseek_compat && !tools.is_empty();
+        let (messages, encoded_images) = Self::wire_messages(
+            messages,
+            image_store,
+            deepseek_compat,
+            thinking,
+            replay_all_reasoning,
+        );
         Self {
             model: model.into(),
             reasoning_effort: reasoning_effort.map(str::to_owned),
@@ -729,6 +755,7 @@ impl<'a> ChatRequest<'a> {
         image_store: Option<&Path>,
         deepseek_compat: bool,
         thinking: bool,
+        replay_all_reasoning: bool,
     ) -> (Vec<WireMessage>, Vec<ImagePart>) {
         let mut wire = Vec::new();
         let mut encoded_images = Vec::new();
@@ -742,8 +769,13 @@ impl<'a> ChatRequest<'a> {
                 let run = &messages[run_start..index];
                 // All valid role:tool text messages first.
                 for message in run {
-                    let (wire_message, images) =
-                        WireMessage::from_internal(message, image_store, deepseek_compat, thinking);
+                    let (wire_message, images) = WireMessage::from_internal(
+                        message,
+                        image_store,
+                        deepseek_compat,
+                        thinking,
+                        replay_all_reasoning,
+                    );
                     wire.push(wire_message);
                     encoded_images.extend(images);
                 }
@@ -776,8 +808,13 @@ impl<'a> ChatRequest<'a> {
                 let message = &messages[index];
                 index += 1;
                 if !is_poisoned_assistant(message) {
-                    let (wire_message, images) =
-                        WireMessage::from_internal(message, image_store, deepseek_compat, thinking);
+                    let (wire_message, images) = WireMessage::from_internal(
+                        message,
+                        image_store,
+                        deepseek_compat,
+                        thinking,
+                        replay_all_reasoning,
+                    );
                     wire.push(wire_message);
                     encoded_images.extend(images);
                 }
@@ -808,11 +845,10 @@ struct WireMessage {
     tool_calls: Option<Vec<WireToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_call_id: Option<String>,
-    /// DeepSeek Chat thinking-mode only: the assistant's original
-    /// `reasoning_content`, echoed back on a tool-call turn. Never set for
-    /// any other provider or message role (matches the official DeepSeek
-    /// thinking-mode docs: the field must participate in tool-call context
-    /// concatenation; plain assistant reasoning stays out of the wire).
+    /// DeepSeek Chat compatibility wire only: the assistant's original
+    /// `reasoning_content`. Replayed on every assistant turn of a compat
+    /// request that carries tools, and — without tools — on thinking-mode
+    /// tool-call turns. Never set for any other provider or message role.
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_content: Option<String>,
 }
@@ -823,6 +859,7 @@ impl WireMessage {
         image_store: Option<&Path>,
         deepseek_compat: bool,
         thinking: bool,
+        replay_all_reasoning: bool,
     ) -> (Self, Vec<ImagePart>) {
         match message {
             Message::System { content } => (
@@ -859,19 +896,26 @@ impl WireMessage {
                     if content.is_none() {
                         content = Some(WireContent::Text(String::new()));
                     }
-                    // Verified against the live API: on a thinking-mode
-                    // tool-call turn the field must be PRESENT (an empty
-                    // string is accepted) when that assistant turn
-                    // immediately precedes a trailing `role:"tool"` result,
-                    // or DeepSeek returns the "reasoning_content in the
-                    // thinking mode must be passed back to the API" 400. An
-                    // absent field is a 400 even though `""` is fine. So a
-                    // foreign-model turn with no stored reasoning (e.g. a
-                    // Codex turn carried into a DeepSeek profile mid
-                    // tool-loop, or a compaction `retained` snapshot of it)
-                    // emits `""` rather than omitting the field. Plain
-                    // assistant reasoning (no tool_calls) stays un-replayed.
-                    if thinking && !message.tool_calls.is_empty() {
+                    // DeepSeek Chat now defaults to thinking on, and a
+                    // request carrying a non-empty `tools` array must
+                    // replay EVERY historical assistant turn's
+                    // `reasoning_content` (missing/None wired as `""`) —
+                    // independent of the `thinking` flag and of whether the
+                    // turn carries `tool_calls`. Without tools the old rule
+                    // still holds: verified against the live API, on a
+                    // thinking-mode tool-call turn the field must be
+                    // PRESENT (an empty string is accepted) when that
+                    // assistant turn immediately precedes a trailing
+                    // `role:"tool"` result, or DeepSeek returns the
+                    // "reasoning_content in the thinking mode must be
+                    // passed back to the API" 400. An absent field is a 400
+                    // even though `""` is fine, so a foreign-model turn with
+                    // no stored reasoning (e.g. a Codex turn carried into a
+                    // DeepSeek profile mid tool-loop, or a compaction
+                    // `retained` snapshot of it) emits `""` rather than
+                    // omitting the field. Plain assistant reasoning without
+                    // tools stays un-replayed.
+                    if replay_all_reasoning || (thinking && !message.tool_calls.is_empty()) {
                         reasoning_content = Some(message.reasoning.clone().unwrap_or_default());
                     }
                 }
@@ -1039,9 +1083,9 @@ fn build_assistant(
             tool_calls,
             // `Some("")` is meaningful field presence: DeepSeek streams
             // empty reasoning chunks, and the compat wire must echo the
-            // field (even empty) on tool-call turns. Presence is tracked
-            // separately from the accumulated text because empty deltas
-            // never surface as visible thinking.
+            // field (even empty) on assistant turns it replays. Presence is
+            // tracked separately from the accumulated text because empty
+            // deltas never surface as visible thinking.
             reasoning: saw_reasoning.then_some(reasoning),
         },
         usage.map(|usage| Usage {

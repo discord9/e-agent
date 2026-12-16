@@ -726,16 +726,23 @@ function applyLiveEvent(name, payload) {
     case "BackgroundCompleted":
     case "BackgroundCompletionNotice": {
       const p = (payload && typeof payload === "object") ? payload : {};
-      // archived_only === true：新 Main 的完成在落库时发出、只服务任务面板
-      // （进入本函数前已按事件 pollTasks），绝不插入聊天、也不 freezeAssistant
-      // ——正在流式输出的回复不会被工具边界的完成事件切成两段。
+      const output = pickText(p, ["output", "text", "content"]) || "";
+      // archived_only === true：新 Main 的归档完成在聊天里渲染成默认折叠的
+      // 报告卡（与 history 同形；按 id + 内容幂等，两个事件名各发一次也只出
+      // 一张卡）。卡片只是一次本地 DOM 插入——不发请求、不触发模型 turn；
+      // 任务面板仍由进入本函数前的 pollTasks 刷新。
       // 字段缺失/false（旧记录、子代理）一律保持旧渲染方式；空闲批量送达是
       // 普通持久化 Notice，照常走 Notice 分支显示。
-      if (p.archived_only === true) break;
+      if (p.archived_only === true) {
+        appendArchivedBackgroundReport({
+          id: p.id, output, label: p.label, status: p.status,
+          exit_code: p.exit_code, duration_ms: p.duration_ms,
+        });
+        break;
+      }
       // delegate 后台完成（output 以 "subagent session: " 开头）走专门渲染，
       // 其余（bash 等）保持 appendNoticeLong 路径
-      appendBackgroundCompletion(p.id ?? "?", p.label,
-        pickText(p, ["output", "text", "content"]) || "");
+      appendBackgroundCompletion(p.id ?? "?", p.label, output);
       break;
     }
     case "Usage":

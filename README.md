@@ -47,9 +47,13 @@ vision = true                      # default; a text-only model sets false
 `vision` defaults on: a text-only profile must set `vision = false` or requests carry images — see the [upgrade note](#image-input-multimodal).
 
 A provider sets at most one of `api_key_file` / `api_key_env`; with neither it is an unauthenticated endpoint
-(vLLM, Ollama, llama.cpp) omitting `Authorization`. Provider names come from the prefix before `/`. `deepseek_compat = true` opts
-into the DeepSeek Chat thinking-mode wire: persisted reasoning is replayed on tool-call turns;
-otherwise reasoning is display-only.
+(vLLM, Ollama, llama.cpp) omitting `Authorization`. Provider names come from the prefix before `/`.
+`deepseek_compat = true` opts a Chat profile into the DeepSeek Chat wire: with tools, a request replays
+every historical assistant turn's persisted `reasoning_content` (missing/`None` as `""`, content-less turn
+as `content: ""`), independent of `thinking` and `tool_calls`; without tools, replay is limited to
+thinking-mode tool-call turns. DeepSeek thinks by default, so set `reasoning_effort = "none"` to disable
+thinking (`thinking = true` only forces it on). Everything else keeps the standard wire where reasoning is
+display-only, and the `responses` wire is unchanged.
 
 `api_format` selects `chat_completions` (default when absent) or `responses`. A `responses` provider POSTs to `{base_url}/responses` (trailing slashes trimmed)
 with plain `Authorization: Bearer` (omitted when no key), using the same SSE stream and function-call replay as the
@@ -76,11 +80,11 @@ reasoning_effort = "high"
 | `...api_key_file` / `api_key_env` | credential source, at most one; omit both when unauthenticated |
 | `...api_format` | `chat_completions` (default) or `responses` |
 | `[models."<p>/<n>"].model` | wire model name |
-| `reasoning_effort` | optional pass-through (`low`/`high`/`max` are common) |
-| `thinking` | enable provider thinking mode where supported |
+| `reasoning_effort` | optional pass-through (`low`/`high`/`max` are common; `none` disables thinking on DeepSeek Chat) |
+| `thinking` | force provider thinking mode on where supported (DeepSeek thinks by default) |
 | `context_window` | token budget used for compaction |
 | `vision` | allow image input (default true; a text-only model sets false) |
-| `deepseek_compat` | DeepSeek Chat reasoning-replay contract |
+| `deepseek_compat` | DeepSeek Chat reasoning-replay and `content: ""` wire contract |
 | `[sandbox].enabled` | run bash inside bubblewrap |
 | `[sandbox].network` / `workspace_writable` | defaults for that sandbox |
 | `[sandbox].writable_paths` / `readable_paths` | extra mounts |
@@ -191,16 +195,18 @@ mode reports a still-running task before exit, then best-effort kills its proces
 background results are not persisted.
 
 Main-session completions (background bash, adopted foreground command, or `delegate` child) persist and
-display immediately, but the model does not see the report during an active turn (not at tool-batch
-safe points, not while a blocking question is open, not via queued user input). When a turn ends
-with nothing queued, one automatic turn commits one batched notice (task id, label, delegate child
-session id, bounded preview, `read_output` ref) and the model reacts once. Queued user prompts keep priority.
-Cancel pauses the batch (reports stay archived/readable) until after the user's next normal turn;
-the notice asserts no test result or success. Deferral is main-agent only: subagent bash completions
-enter its next request immediately, and `detached` tasks produce none; rows written before this
-behavior (and all subagent rows) keep the original immediate projection. A completion while
-`request_user_input` is open shows right after the answer; the question is not ended early and the
-report is never lost.
+display immediately: the session store, task panel and transcript replay update at once. In the web chat
+such an archived report renders as one collapsed report card per completion — task id, status, label and
+length in the summary, the complete output one click away — live and on replay alike. The model does not
+see the report during an active turn (not at tool-batch safe points, not while a blocking question is
+open, not via queued user input). When a turn ends with nothing queued, one automatic turn commits one
+batched summary notice (task id, label, delegate child session id, bounded preview, `read_output` ref to
+the full persisted report) and the model reacts once. Queued user prompts keep priority. Cancel pauses the
+batch (reports stay archived/readable) until after the user's next normal turn; the notice asserts no test
+result or success. Deferral is main-agent only: subagent bash completions enter its next request
+immediately, and `detached` tasks produce none; rows written before this behavior (and all subagent rows)
+keep the original immediate projection. A completion while `request_user_input` is open shows right after
+the answer; the question is not ended early and the report is never lost.
 
 An adopted foreground command is monitored like an explicit background task: five minutes without
 output raises one stall notice (runtime, silence duration, full command, output tail) to its owning
