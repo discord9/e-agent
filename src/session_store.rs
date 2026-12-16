@@ -1418,8 +1418,33 @@ pub struct FinishedTask {
     pub status: Option<String>,
     /// "bash" | "delegate"
     pub kind: Option<String>,
+    /// The delegate child's real session id from the persisted
+    /// completion's structured `subagent_session_id`; `None` for shell,
+    /// legacy and explicit non-delegate rows. Never parsed from the output
+    /// body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_session_id: Option<String>,
     /// Explicit cancellation source, absent for normal/legacy completion.
     pub cancellation_source: Option<crate::agent::CancellationSource>,
+}
+
+/// Resolve the child session id a finished-task row may display: only the
+/// structured `subagent_session_id` stored on the completion entry (never
+/// the output body), with the same explicit-kind guard as
+/// [`crate::agent::background_session_id`]: an explicit non-delegate
+/// `kind` rejects a conflicting id. No kind (legacy/custom rows) or
+/// `"delegate"` accepts the field.
+pub(crate) fn finished_subagent_session_id(
+    kind: Option<&str>,
+    subagent_session_id: Option<&str>,
+) -> Option<String> {
+    if kind.is_some_and(|kind| kind != "delegate") {
+        return None;
+    }
+    subagent_session_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
 }
 
 /// Identifies a session's background-task projection target: the workspace
@@ -5569,6 +5594,7 @@ mod shared_helpers {
 
     fn bg_completion_payload(id: u64, status: &str) -> String {
         serde_json::to_string(&SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id,
             output: format!("exit code: 0\nstdout:\n{status}\nstderr:\n"),
@@ -5660,6 +5686,68 @@ mod shared_helpers {
         assert!(error.contains("sess-a"), "{error}");
         assert!(error.contains("seq 5"), "{error}");
         assert!(error.contains("divergent"), "{error}");
+    }
+
+    #[test]
+    fn finished_subagent_session_id_keeps_only_structured_ids() {
+        assert_eq!(
+            finished_subagent_session_id(Some("delegate"), Some(" sub-real ")).as_deref(),
+            Some("sub-real"),
+            "delegate keeps the trimmed structured id"
+        );
+        assert_eq!(
+            finished_subagent_session_id(None, Some("sub-kindless")).as_deref(),
+            Some("sub-kindless"),
+            "absent kind is not an explicit non-delegate"
+        );
+        assert_eq!(
+            finished_subagent_session_id(Some("bash"), Some("sub-conflict")),
+            None,
+            "explicit non-delegate rejects a conflicting structured id"
+        );
+        assert_eq!(
+            finished_subagent_session_id(Some("custom-tool"), Some("sub-conflict")),
+            None
+        );
+        assert_eq!(
+            finished_subagent_session_id(Some("delegate"), Some("   ")),
+            None,
+            "blank ids are not displayed"
+        );
+        assert_eq!(finished_subagent_session_id(Some("delegate"), None), None);
+    }
+
+    #[test]
+    fn finished_task_json_carries_optional_subagent_session_id() {
+        let mut task = FinishedTask {
+            session_id: "parent".into(),
+            seq: 7,
+            finished_at_us: 1_700_000_000_000_000,
+            id: 3,
+            output: "body".into(),
+            label: Some("review".into()),
+            started_at_ms: None,
+            duration_ms: None,
+            exit_code: None,
+            signal: None,
+            status: Some("completed".into()),
+            kind: Some("delegate".into()),
+            subagent_session_id: Some("sub-real".into()),
+            cancellation_source: None,
+        };
+        let json = serde_json::to_value(&task).unwrap();
+        assert_eq!(json["session_id"], "parent");
+        assert_eq!(json["subagent_session_id"], "sub-real");
+
+        // No structured id: the legacy response shape stays unchanged
+        // (the key is omitted, not emitted as an extra null).
+        task.subagent_session_id = None;
+        let legacy = serde_json::to_value(&task).unwrap();
+        assert_eq!(legacy["session_id"], "parent");
+        assert!(
+            legacy.get("subagent_session_id").is_none(),
+            "legacy row must not gain a subagent_session_id key: {legacy}"
+        );
     }
 
     // --- next_event_time_us ---------------------------------------------
@@ -5841,6 +5929,7 @@ mod shared_helpers {
                 text: "notice".into(),
             },
             SessionEntry::BackgroundCompletion {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 7,
                 output: "done".into(),

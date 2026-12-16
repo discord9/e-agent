@@ -1319,37 +1319,69 @@ function appendNoticeLong(prefix, text) {
   return n;
 }
 
+/* 后台完成通知的身份解析（live BackgroundCompleted / BackgroundCompletionNotice
+   与 history background_completion 条目共用）：
+   - 新记录：kind + 结构化 subagent_session_id（来自 TaskDisplayMeta）。
+     身份只看该字段，绝不解析正文；正文首行原样渲染（不剥首行）。
+   - 显式 kind 且 kind 不是 "delegate"：一律不认子会话，即使带结构化
+     subagent_session_id 或正文首行写着 "subagent session: …"（防误判）。
+   - 旧记录（无结构化字段）：兼容隔离的旧首行回退，仅对 delegate / 无 kind
+     旧行生效；仍按旧行为剥离首行显示。
+   返回 null 表示普通完成；{sessionId, legacy, body} 表示 delegate 完成。 */
+function isExplicitNonDelegateKind(kind) {
+  return typeof kind === "string" && kind !== "delegate";
+}
+
+function resolveBackgroundDelegate(entry) {
+  const p = (entry && typeof entry === "object") ? entry : {};
+  const kind = typeof p.kind === "string" ? p.kind : null;
+  if (isExplicitNonDelegateKind(kind)) return null;
+  const output = String(p.output == null ? "" : p.output);
+  const sid = typeof p.subagent_session_id === "string"
+    ? p.subagent_session_id.trim() : "";
+  if (sid) return { sessionId: sid, legacy: false, body: output };
+  if (kind === "delegate" || kind == null) {
+    const m = /^(?:subagent|fork) session: ([^\n]+)\n?([\s\S]*)$/.exec(output);
+    if (m) return { sessionId: m[1], legacy: true, body: m[2] };
+  }
+  return null;
+}
+
 /* 后台任务最终完成（live BackgroundCompleted 事件与 history background_completion
-   条目共用）：output 以 "subagent session: " 开头 → delegate 完成（子代理会话 +
-   markdown 答案）；否则走现有 bash 路径（appendNoticeLong）。 */
-function appendBackgroundCompletion(id, label, output) {
-  const s = String(output == null ? "" : output);
-  const m = /^subagent session: ([^\n]+)\n?([\s\S]*)$/.exec(s);
-  if (!m) {
-    return appendNoticeLong("⌛ 后台任务 #" + (id ?? "?") + " 完成"
-      + (label ? "（" + label + "）" : "") + "\n", s);
+   条目共用）：结构化 subagent_session_id（或隔离的旧行回退）识别为 delegate 完成
+   （子代理会话 + markdown 答案）；否则走普通完成 notice 路径（appendNoticeLong）。 */
+function appendBackgroundCompletion(entry) {
+  const p = (entry && typeof entry === "object") ? entry : {};
+  const id = p.id ?? "?";
+  const label = p.label;
+  const output = String(p.output == null ? "" : p.output);
+  const delegate = resolveBackgroundDelegate(p);
+  if (!delegate) {
+    return appendNoticeLong("⌛ 后台任务 #" + id + " 完成"
+      + (label ? "（" + label + "）" : "") + "\n", output);
   }
   freezeAssistant(state.acc);
   const n = el("div", "notice delegate-complete");
   const line = el("div", "delegate-bg-line");
   line.appendChild(el("span", "delegate-chip", "后台运行"));
   line.appendChild(el("span", "delegate-label",
-    "任务 #" + (id ?? "?") + (label ? " " + label : "")));
+    "任务 #" + id + (label ? " " + label : "")));
   n.appendChild(line);
-  n.appendChild(el("div", "delegate-session", "子代理会话 " + m[1]));
-  if (m[2]) {
+  n.appendChild(el("div", "delegate-session", "子代理会话 " + delegate.sessionId));
+  const body = delegate.body;
+  if (body) {
     const md = el("div", "tool-markdown");
-    md.innerHTML = renderMarkdown(m[2]);
+    md.innerHTML = renderMarkdown(body);
     // delegate 答案：长答案（>200 字符）默认折叠——包进 details.delegate-collapse
     // （不 open），summary 显示字符数，点击展开；短答案直接展开显示，避免
     // 「已完成」这类短回复也要点开。与 renderDelegateResult（delegate 工具
     // 结果）同一折叠形态（details.delegate-collapse + 相同 summary 文案）。
-    if (m[2].length <= DELEGATE_COLLAPSE_THRESHOLD) {
+    if (body.length <= DELEGATE_COLLAPSE_THRESHOLD) {
       n.appendChild(md);
     } else {
       const det = el("details", "delegate-collapse");
       det.open = false;                       // 默认折叠
-      const sum = el("summary", "", "查看完整答案（" + m[2].length + " 字符）");
+      const sum = el("summary", "", "查看完整答案（" + body.length + " 字符）");
       det.append(sum, md);
       n.appendChild(det);
     }
@@ -1391,6 +1423,11 @@ function bgReportSummaryState(p, length) {
   if (label) parts.push(label);
   if (p.exit_code != null) parts.push("exit " + p.exit_code);
   if (p.duration_ms != null) parts.push(Math.round(Number(p.duration_ms) / 100) / 10 + "s");
+  const kind = typeof p.kind === "string" ? p.kind : null;
+  if (!isExplicitNonDelegateKind(kind)
+      && typeof p.subagent_session_id === "string" && p.subagent_session_id.trim()) {
+    parts.push("子代理会话 " + p.subagent_session_id.trim());
+  }
   parts.push(length + " 字符");
   return parts.join(" · ");
 }
@@ -1588,7 +1625,7 @@ function renderEntry(entry, acc, pendingCards) {
       // 的报告卡（与 live 同一张卡；送达摘要仍是普通 Notice 条目，另行渲染）；
       // 字段缺失/false（旧记录、子代理）照旧走 appendBackgroundCompletion。
       if (entry.archived_only === true) return appendArchivedBackgroundReport(entry);
-      return appendBackgroundCompletion(entry.id ?? "?", entry.label, entry.output || "");
+      return appendBackgroundCompletion(entry);
     case "forked_from":
       // 新标记按「物理行」pin 切点（没有位置 at），旧标记才有 1-based at。
       els.messages.appendChild(el("div", "forked",

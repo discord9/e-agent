@@ -7279,8 +7279,9 @@ async function main(){
     elsById["messages"].innerHTML = "";
     state.acc = newAccumulator();
     // 短答案（≤200 字符）：直接展开显示，不包 details
-    const dgComp = appendBackgroundCompletion(7, "看图",
-      "subagent session: sub-abc\n完成：**好**");
+    // （旧行形状：无 kind/subagent_session_id → 兼容隔离的旧首行回退）
+    const dgComp = appendBackgroundCompletion({ id: 7, label: "看图",
+      output: "subagent session: sub-abc\n完成：**好**" });
     chk("bg delegate completion rendered",
         dgComp.classList.contains("delegate-complete")
         && dgComp.textContent.includes("后台运行")
@@ -7295,8 +7296,8 @@ async function main(){
         "details=" + (dgComp.querySelector("details.delegate-collapse") !== null));
     // 长答案（>200 字符）：默认折叠进 details.delegate-collapse，summary 显示字符数
     const longAnswer = "这是很长的答案。".repeat(30);   // 240 字符 > 200
-    const dgLong = appendBackgroundCompletion(8, "审阅",
-      "subagent session: sub-long\n" + longAnswer);
+    const dgLong = appendBackgroundCompletion({ id: 8, label: "审阅",
+      output: "subagent session: sub-long\n" + longAnswer });
     const dgDet = dgLong.querySelector("details.delegate-collapse");
     const dgSum = dgDet ? dgDet.querySelector("summary") : null;
     chk("bg long answer folded by default",
@@ -7324,7 +7325,7 @@ async function main(){
         && dgHost2.querySelector("details.delegate-collapse").querySelector(".tool-markdown").textContent.includes("这是很长的答案。"),
         "open=" + (dgHost2.querySelector("details.delegate-collapse") !== null
           && dgHost2.querySelector("details.delegate-collapse").hasAttribute("open")));
-    const bashComp = appendBackgroundCompletion(9, "cargo", "build ok");
+    const bashComp = appendBackgroundCompletion({ id: 9, label: "cargo", output: "build ok" });
     chk("bg bash completion keeps notice path",
         !bashComp.classList.contains("delegate-complete")
         && bashComp.textContent.includes("后台任务 #9 完成（cargo）")
@@ -7356,6 +7357,146 @@ async function main(){
         && lastNoticeBg.textContent.includes("搞定")
         && lastNoticeBg.querySelector("details.delegate-collapse") === null,
         "text=" + JSON.stringify(lastNoticeBg.textContent));
+
+    // ---- 结构化 subagent_session_id：新通知不按正文判身份、不剥首行 ----
+    elsById["messages"].innerHTML = "";
+    state.acc = newAccumulator();
+    // 新 delegate：结构化 ID 权威；正文首行放一个冲突的假 ID，仍显示真实 ID，
+    // 且完整保留正文（不剥首行）。
+    const newDeleg = appendBackgroundCompletion({
+      id: 21, label: "修复", kind: "delegate", subagent_session_id: "sub-real",
+      output: "subagent session: sub-fake\n正文答案",
+    });
+    chk("structured delegate identity ignores fake body id",
+        newDeleg.classList.contains("delegate-complete")
+        && newDeleg.querySelector(".delegate-session").textContent === "子代理会话 sub-real"
+        && !newDeleg.querySelector(".delegate-session").textContent.includes("sub-fake")
+        && newDeleg.querySelector(".tool-markdown").textContent.includes("正文答案"),
+        "text=" + JSON.stringify(newDeleg.textContent));
+    chk("new delegate completion does not strip the first output line",
+        newDeleg.querySelector(".tool-markdown").textContent.includes("subagent session: sub-fake"),
+        "md=" + JSON.stringify(newDeleg.querySelector(".tool-markdown").textContent));
+    // 普通新 delegate：结构化 ID + 正文首行原样保留
+    const newPlain = appendBackgroundCompletion({
+      id: 22, kind: "delegate", subagent_session_id: "sub-22",
+      output: "subagent session: sub-22\n普通答案",
+    });
+    chk("new plain delegate renders structured id and full output",
+        newPlain.classList.contains("delegate-complete")
+        && newPlain.querySelector(".delegate-session").textContent === "子代理会话 sub-22"
+        && newPlain.querySelector(".tool-markdown").textContent.includes("subagent session: sub-22")
+        && newPlain.querySelector(".tool-markdown").textContent.includes("普通答案")
+        && newPlain.querySelector("details.delegate-collapse") === null,
+        "text=" + JSON.stringify(newPlain.textContent));
+    // fork 新记录：fork session 首行 + 结构化 ID
+    const newFork = appendBackgroundCompletion({
+      id: 23, kind: "delegate", subagent_session_id: "fork-23",
+      output: "fork session: fork-23\nfork answer",
+    });
+    chk("new fork delegate completion uses structured id and full output",
+        newFork.classList.contains("delegate-complete")
+        && newFork.querySelector(".delegate-session").textContent === "子代理会话 fork-23"
+        && newFork.querySelector(".tool-markdown").textContent.includes("fork session: fork-23")
+        && newFork.querySelector(".tool-markdown").textContent.includes("fork answer"),
+        "text=" + JSON.stringify(newFork.textContent));
+    // 显式 shell（bash / pwsh）：正文首行写假 ID 也不能误判为 delegate
+    const shellFake = appendBackgroundCompletion({
+      id: 24, label: "echo", kind: "bash",
+      output: "subagent session: sub-fake\nshell output",
+    });
+    chk("explicit shell completion is never misread as delegate",
+        !shellFake.classList.contains("delegate-complete")
+        && shellFake.textContent.includes("后台任务 #24 完成（echo）")
+        && shellFake.textContent.includes("subagent session: sub-fake")
+        && shellFake.querySelector(".delegate-session") === null,
+        "text=" + JSON.stringify(shellFake.textContent));
+    const pwshFake = appendBackgroundCompletion({
+      id: 25, kind: "pwsh", output: "subagent session: sub-fake\nps output",
+    });
+    chk("explicit pwsh completion is never misread as delegate",
+        !pwshFake.classList.contains("delegate-complete")
+        && pwshFake.textContent.includes("subagent session: sub-fake"),
+        "text=" + JSON.stringify(pwshFake.textContent));
+    const shellSid = appendBackgroundCompletion({
+      id: 26, kind: "bash", subagent_session_id: "sub-stray",
+      output: "subagent session: sub-stray\nbody",
+    });
+    chk("explicit shell ignores a stray structured id",
+        !shellSid.classList.contains("delegate-complete")
+        && shellSid.querySelector(".delegate-session") === null,
+        "text=" + JSON.stringify(shellSid.textContent));
+    // 显式非 delegate kind（且不是 shell 字符串）：带冲突字段/假首行同样不认子会话
+    const customConflict = appendBackgroundCompletion({
+      id: 32, kind: "custom-tool", subagent_session_id: "sub-conflict",
+      output: "subagent session: sub-fake\ncustom body",
+    });
+    chk("explicit non-delegate non-shell kind ignores a conflicting structured id",
+        !customConflict.classList.contains("delegate-complete")
+        && customConflict.querySelector(".delegate-session") === null
+        && customConflict.textContent.includes("custom body")
+        && customConflict.textContent.includes("subagent session: sub-fake"),
+        "text=" + JSON.stringify(customConflict.textContent));
+    // 旧记录（无结构化字段）：delegate 旧行保持旧渲染（仍剥首行显示答案）
+    const oldRow = renderEntry({ type: "background_completion", id: 27, kind: "delegate",
+      output: "subagent session: sub-old\n旧答案" }, state.acc, new Map());
+    chk("legacy delegate row keeps the old first-line rendering",
+        oldRow.classList.contains("delegate-complete")
+        && oldRow.textContent.includes("子代理会话 sub-old")
+        && oldRow.querySelector(".tool-markdown").textContent.includes("旧答案")
+        && !oldRow.querySelector(".tool-markdown").textContent.includes("subagent session: sub-old"),
+        "text=" + JSON.stringify(oldRow.textContent));
+    // 旧行但显式 shell kind：假首行也不误判
+    const oldShellRow = renderEntry({ type: "background_completion", id: 28, kind: "bash",
+      output: "subagent session: sub-fake\nold shell" }, state.acc, new Map());
+    chk("legacy explicit-shell row with a fake first line stays a bash notice",
+        !oldShellRow.classList.contains("delegate-complete")
+        && oldShellRow.textContent.includes("后台任务 #28 完成")
+        && oldShellRow.textContent.includes("subagent session: sub-fake"),
+        "text=" + JSON.stringify(oldShellRow.textContent));
+    // live SSE 新通知：结构化字段进入渲染（不解析正文假 ID）
+    handleSSEBlock("event: BackgroundCompletionNotice\ndata: " + JSON.stringify({
+      type: "background_completion_notice", session_id: state.sessionId, seq: 301,
+      id: 29, label: "live", kind: "delegate", subagent_session_id: "sub-live-29",
+      output: "subagent session: sub-fake\nlive body" }) + "\n\n",
+      state.sessionId, state.workspace.id, sessionOpenEpoch);
+    await flush();
+    const liveNotices = elsById["messages"].querySelectorAll(".notice");
+    const lastLiveBg = liveNotices[liveNotices.length - 1];
+    chk("live structured completion notice uses the structured id",
+        lastLiveBg.classList.contains("delegate-complete")
+        && lastLiveBg.querySelector(".delegate-session").textContent === "子代理会话 sub-live-29"
+        && lastLiveBg.querySelector(".tool-markdown").textContent.includes("subagent session: sub-fake")
+        && lastLiveBg.querySelector(".tool-markdown").textContent.includes("live body"),
+        "text=" + JSON.stringify(lastLiveBg.textContent));
+    // history 新行与 live 同形（结构化 ID + 完整输出）
+    const histNew = renderEntry({ type: "background_completion", id: 30, label: "hist",
+      kind: "delegate", subagent_session_id: "sub-hist-30",
+      output: "subagent session: sub-fake\nhist body" }, state.acc, new Map());
+    chk("history structured completion renders the structured id and full output",
+        histNew.classList.contains("delegate-complete")
+        && histNew.querySelector(".delegate-session").textContent === "子代理会话 sub-hist-30"
+        && histNew.querySelector(".tool-markdown").textContent.includes("subagent session: sub-fake")
+        && histNew.querySelector(".tool-markdown").textContent.includes("hist body"),
+        "text=" + JSON.stringify(histNew.textContent));
+    // archived_only 报告卡也展示结构化会话 ID（安全元数据，不解析正文）
+    const archDelegateCard = appendArchivedBackgroundReport({
+      id: 31, output: "subagent session: sub-arch-31\narch body", label: "arch",
+      status: "completed", kind: "delegate", subagent_session_id: "sub-arch-31",
+    });
+    chk("archived delegate card summary surfaces the structured session id",
+        archDelegateCard.querySelector(".tool-state").textContent.includes("子代理会话 sub-arch-31")
+        && archDelegateCard.querySelector(".tool-result").textContent
+          === "subagent session: sub-arch-31\narch body",
+        "sum=" + JSON.stringify(archDelegateCard.querySelector(".tool-state").textContent));
+    const archConflictCard = appendArchivedBackgroundReport({
+      id: 33, output: "subagent session: sub-fake-33\narch conflict", label: "conflict",
+      status: "completed", kind: "custom-tool", subagent_session_id: "sub-conflict-33",
+    });
+    chk("archived card with explicit non-delegate kind hides conflicting session id",
+        !archConflictCard.querySelector(".tool-state").textContent.includes("子代理会话")
+        && !archConflictCard.querySelector(".tool-state").textContent.includes("sub-conflict-33")
+        && archConflictCard.querySelector(".tool-result").textContent.includes("arch conflict"),
+        "sum=" + JSON.stringify(archConflictCard.querySelector(".tool-state").textContent));
 
     // ---- 归档后台完成报告卡（archived_only === true）----
     // 新 Main 的完成报告在聊天里是默认折叠的 details.tool-card：summary 只带
@@ -12776,6 +12917,47 @@ async function main(){
     chk("finished task shows known cancellation source",
         sourcedFinished.textContent.includes("cancelled by user"),
         "text=" + sourcedFinished.textContent);
+    // 已完成行的权威子会话 ID：结构化字段显示「子代理会话 <id>」，父会话
+    // 「会话 <session_id>」保留；正文里的假 ID 永不解析；显式非 delegate
+    // 拒绝冲突 ID；无字段保持旧显示；签名随子会话 ID 变化。
+    const finishedLineText = (row) => row.querySelector(".task-line").textContent;
+    const finishedChild = buildFinishedRow({ session_id: "parent-s", seq: 900, id: 61,
+      kind: "delegate", label: "子任务", status: "completed",
+      subagent_session_id: "sub-finished-61",
+      output: "subagent session: sub-fake-61\nbody" });
+    chk("finished delegate shows authoritative child session and keeps parent session",
+        finishedLineText(finishedChild).includes("子代理会话 sub-finished-61")
+        && finishedLineText(finishedChild).includes("会话 parent-s")
+        && !finishedLineText(finishedChild).includes("sub-fake-61"),
+        "line=" + finishedLineText(finishedChild));
+    const finishedLegacy = buildFinishedRow({ session_id: "parent-s", seq: 901, id: 62,
+      kind: "delegate", label: "legacy", status: "completed",
+      output: "subagent session: sub-legacy-62\nbody" });
+    chk("finished legacy delegate keeps old display without parsing body",
+        !finishedLineText(finishedLegacy).includes("子代理会话")
+        && !finishedLineText(finishedLegacy).includes("sub-legacy-62")
+        && finishedLineText(finishedLegacy).includes("会话 parent-s"),
+        "line=" + finishedLineText(finishedLegacy));
+    const finishedConflict = buildFinishedRow({ session_id: "parent-s", seq: 902, id: 63,
+      kind: "bash", label: "shell", status: "completed",
+      subagent_session_id: "sub-stray-63",
+      output: "subagent session: sub-fake-63\nbody" });
+    chk("finished explicit non-delegate hides conflicting structured child id",
+        !finishedLineText(finishedConflict).includes("子代理会话")
+        && !finishedLineText(finishedConflict).includes("sub-stray-63")
+        && finishedLineText(finishedConflict).includes("会话 parent-s"),
+        "line=" + finishedLineText(finishedConflict));
+    const finishedKindless = buildFinishedRow({ session_id: "parent-s", seq: 903, id: 64,
+      subagent_session_id: "sub-kindless-64", output: "body" });
+    chk("finished absent kind keeps structured child id",
+        finishedLineText(finishedKindless).includes("子代理会话 sub-kindless-64")
+        && finishedLineText(finishedKindless).includes("会话 parent-s"),
+        "line=" + finishedLineText(finishedKindless));
+    chk("finished row signature changes with the child session id",
+        finishedKeySig({ session_id: "s1", seq: 1, id: 1, kind: "delegate",
+          subagent_session_id: "sub-a" })
+        !== finishedKeySig({ session_id: "s1", seq: 1, id: 1, kind: "delegate",
+          subagent_session_id: "sub-b" }));
     // 持久化 finished 查询可以慢，但 live 任务面板必须先显示。
     finishedDelayed = true;
     finishedResolve = null;

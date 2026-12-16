@@ -2156,12 +2156,17 @@ ORDER BY e.event_time DESC,e.workspace_id DESC,e.session_id DESC,e.seq DESC LIMI
                 signal,
                 status,
                 kind,
+                subagent_session_id,
                 cancellation_source,
                 ..
             } = entry
             else {
                 continue;
             };
+            let subagent_session_id = crate::session_store::finished_subagent_session_id(
+                kind.as_deref(),
+                subagent_session_id.as_deref(),
+            );
             out.push(FinishedTask {
                 session_id,
                 seq,
@@ -2175,6 +2180,7 @@ ORDER BY e.event_time DESC,e.workspace_id DESC,e.session_id DESC,e.seq DESC LIMI
                 signal,
                 status,
                 kind,
+                subagent_session_id,
                 cancellation_source,
             });
         }
@@ -4438,6 +4444,7 @@ mod tests {
                 text: "[background task 1 completed]\nexit: 0".into(),
             },
             SessionEntry::BackgroundCompletion {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 2,
                 output: "exit code: 0\nstdout:\nbuilt successfully\nstderr:\n".into(),
@@ -4452,6 +4459,7 @@ mod tests {
             },
             // Entry with a label to verify serde roundtrip with label.
             SessionEntry::BackgroundCompletion {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 3,
                 output: "some output".into(),
@@ -4510,6 +4518,7 @@ mod tests {
 
         let entries = vec![
             SessionEntry::BackgroundCompletion {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 1,
                 output: "old".into(),
@@ -4523,6 +4532,7 @@ mod tests {
                 cancellation_source: None,
             },
             SessionEntry::BackgroundCompletion {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 2,
                 output: "exit code: 3\nstdout:\n\nstderr:\n".into(),
@@ -4568,6 +4578,7 @@ mod tests {
         // with a different payload (id=2). A second completion lands at
         // seq 1. Physical rows for seq 0: 2 (one superseded, one winning).
         let first = serde_json::to_string(&SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 1,
             output: "v1".into(),
@@ -4582,6 +4593,7 @@ mod tests {
         })
         .unwrap();
         let retried = serde_json::to_string(&SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 2,
             output: "v2".into(),
@@ -4596,6 +4608,7 @@ mod tests {
         })
         .unwrap();
         let second = serde_json::to_string(&SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 3,
             output: "latest".into(),
@@ -4678,6 +4691,101 @@ mod tests {
         let limited = session.finished_tasks(&wid, 1).await.unwrap();
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].id, 3);
+    }
+
+    /// finished_tasks preserves the authoritative structured
+    /// `subagent_session_id` (never parses the body), rejects a conflicting
+    /// id on an explicit non-delegate kind, leaves legacy rows `None`, and
+    /// keeps the parent session id unchanged.
+    #[tokio::test]
+    async fn finished_tasks_preserve_structured_subagent_session_id() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let wid = finished_workspace_id();
+        let sid = format!("test-gt-finished-child-{}", crate::session::new_id());
+        let session = GreptimeSession::connect(&conn, &wid, &sid).await.unwrap();
+        let entries = vec![
+            SessionEntry::BackgroundCompletion {
+                subagent_session_id: Some("sub-authoritative".into()),
+                archived_only: false,
+                id: 1,
+                output: "subagent session: sub-fake-1\nanswer".into(),
+                label: Some("delegate structured".into()),
+                started_at_ms: None,
+                duration_ms: Some(900),
+                exit_code: None,
+                signal: None,
+                status: Some("completed".into()),
+                kind: Some("delegate".into()),
+                cancellation_source: None,
+            },
+            SessionEntry::BackgroundCompletion {
+                subagent_session_id: None,
+                archived_only: false,
+                id: 2,
+                output: "subagent session: sub-legacy-2\nanswer".into(),
+                label: Some("delegate legacy".into()),
+                started_at_ms: None,
+                duration_ms: None,
+                exit_code: None,
+                signal: None,
+                status: Some("completed".into()),
+                kind: Some("delegate".into()),
+                cancellation_source: None,
+            },
+            SessionEntry::BackgroundCompletion {
+                subagent_session_id: Some("sub-stray-3".into()),
+                archived_only: false,
+                id: 3,
+                output: "subagent session: sub-fake-3\nshell".into(),
+                label: Some("explicit shell".into()),
+                started_at_ms: None,
+                duration_ms: None,
+                exit_code: Some(0),
+                signal: None,
+                status: Some("completed".into()),
+                kind: Some("bash".into()),
+                cancellation_source: None,
+            },
+            SessionEntry::BackgroundCompletion {
+                subagent_session_id: Some("sub-kindless-4".into()),
+                archived_only: false,
+                id: 4,
+                output: "legacy row".into(),
+                label: None,
+                started_at_ms: None,
+                duration_ms: None,
+                exit_code: None,
+                signal: None,
+                status: None,
+                kind: None,
+                cancellation_source: None,
+            },
+        ];
+        session.append(&entries).await.unwrap();
+        let finished = session.finished_tasks(&wid, 100).await.unwrap();
+        assert_eq!(finished.len(), 4);
+        assert_eq!(finished[0].id, 4, "newest first");
+        assert_eq!(finished[3].id, 1);
+        for task in &finished {
+            assert_eq!(task.session_id, sid, "parent session stays unchanged");
+        }
+        assert_eq!(
+            finished[3].subagent_session_id.as_deref(),
+            Some("sub-authoritative")
+        );
+        assert_eq!(finished[2].subagent_session_id, None, "no body parsing");
+        assert_eq!(
+            finished[1].subagent_session_id, None,
+            "explicit non-delegate rejects the conflicting id"
+        );
+        assert_eq!(
+            finished[0].subagent_session_id.as_deref(),
+            Some("sub-kindless-4")
+        );
     }
 
     #[tokio::test]
@@ -6983,6 +7091,7 @@ mod tests {
                 no_current_prompt: false,
             },
             SessionEntry::BackgroundCompletion {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 7,
                 output: format!("{marker} {name_marker}"),

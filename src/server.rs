@@ -3318,6 +3318,10 @@ async fn list_tasks(State(state): State<Arc<AppState>>) -> Json<Vec<TaskMeta>> {
 /// (label/kind/status/exit_code/signal/duration/started_at) plus its
 /// session id and seq (the seq relates it to the session's other entries
 /// for turn reconstruction; `finished_at` is the row's event_time).
+/// Delegate rows also carry their authoritative structured
+/// `subagent_session_id` (never parsed from the output body; omitted for
+/// legacy/shell rows and explicit non-delegate kinds), while `session_id`
+/// stays the original parent session.
 /// Sorted newest-first with a sane limit (100). JSONL workspaces return an
 /// empty list (no `session_entries` table — same limitation as
 /// `usage_summary`).
@@ -4920,6 +4924,7 @@ fn event_payload(event: &AgentEvent) -> serde_json::Value {
             signal,
             status,
             kind,
+            subagent_session_id,
             cancellation_source,
             archived_only,
         }
@@ -4933,6 +4938,7 @@ fn event_payload(event: &AgentEvent) -> serde_json::Value {
             signal,
             status,
             kind,
+            subagent_session_id,
             cancellation_source,
             archived_only,
         } => {
@@ -4946,6 +4952,7 @@ fn event_payload(event: &AgentEvent) -> serde_json::Value {
                 "signal": signal,
                 "status": status,
                 "kind": kind,
+                "subagent_session_id": subagent_session_id,
                 // Main-session completions are archive/panel material: the
                 // chat must not insert the report before its batch Notice.
                 // Legacy/subagent events carry `false` and render as before.
@@ -6380,6 +6387,7 @@ mod tests {
         assert_eq!(name(&AgentEvent::Error("x".into())), "Error");
         assert_eq!(
             name(&AgentEvent::BackgroundCompleted {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 1,
                 output: "o".into(),
@@ -6396,6 +6404,7 @@ mod tests {
         );
         assert_eq!(
             name(&AgentEvent::BackgroundCompletionNotice {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 1,
                 output: "o".into(),
@@ -6490,6 +6499,7 @@ mod tests {
         );
         assert_eq!(
             event_payload(&AgentEvent::BackgroundCompleted {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 7,
                 output: "ok".into(),
@@ -6505,10 +6515,12 @@ mod tests {
             json!({"id": 7, "output": "ok", "label": "cargo",
                    "started_at_ms": null, "duration_ms": null, "exit_code": null,
                    "signal": null, "status": null, "kind": null,
+                   "subagent_session_id": null,
                    "cancellation_source": "user", "archived_only": false})
         );
         assert_eq!(
             event_payload(&AgentEvent::BackgroundCompletionNotice {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 7,
                 output: "ok".into(),
@@ -6524,6 +6536,31 @@ mod tests {
             json!({"id": 7, "output": "ok", "label": null,
                    "started_at_ms": 1_700_000_000_000u64, "duration_ms": 42, "exit_code": 0,
                    "signal": null, "status": "completed", "kind": "bash",
+                   "subagent_session_id": null,
+                   "archived_only": false})
+        );
+        // A structured delegate session id reaches the SSE payload verbatim,
+        // alongside the untouched output body (fake first line included).
+        assert_eq!(
+            event_payload(&AgentEvent::BackgroundCompletionNotice {
+                subagent_session_id: Some("sub-real".into()),
+                archived_only: false,
+                id: 8,
+                output: "subagent session: sub-fake\nanswer".into(),
+                label: Some("delegate".into()),
+                started_at_ms: None,
+                duration_ms: None,
+                exit_code: None,
+                signal: None,
+                status: Some("completed".into()),
+                kind: Some("delegate".into()),
+                cancellation_source: None,
+            }),
+            json!({"id": 8, "output": "subagent session: sub-fake\nanswer",
+                   "label": "delegate",
+                   "started_at_ms": null, "duration_ms": null, "exit_code": null,
+                   "signal": null, "status": "completed", "kind": "delegate",
+                   "subagent_session_id": "sub-real",
                    "archived_only": false})
         );
         assert_eq!(
@@ -6564,6 +6601,7 @@ mod tests {
             AgentEvent::ReasoningDelta("思考".into()),
             AgentEvent::Notice("后台任务完成".into()),
             AgentEvent::BackgroundCompletionNotice {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 1,
                 output: "done".into(),
@@ -13996,6 +14034,123 @@ model = "deepseek-chat"
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    /// `GET /api/tasks/finished` keeps each row's authoritative structured
+    /// `subagent_session_id` for delegate / absent-kind rows, rejects a
+    /// conflicting id on an explicit non-delegate kind, never parses the
+    /// body, omits the key for legacy rows, and leaves the parent
+    /// `session_id` unchanged.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn finished_tasks_endpoint_preserves_structured_subagent_session_id() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let root = state.factory.root().to_path_buf();
+        let sid = "finished-web-child";
+        let session = SessionStore::connect(state.factory.backend(), &root, sid)
+            .await
+            .unwrap();
+        let entries = vec![
+            crate::agent::SessionEntry::BackgroundCompletion {
+                subagent_session_id: Some("sub-authoritative".into()),
+                archived_only: false,
+                id: 1,
+                output: "subagent session: sub-fake-1\nanswer".into(),
+                label: Some("delegate structured".into()),
+                started_at_ms: None,
+                duration_ms: Some(900),
+                exit_code: None,
+                signal: None,
+                status: Some("completed".into()),
+                kind: Some("delegate".into()),
+                cancellation_source: None,
+            },
+            crate::agent::SessionEntry::BackgroundCompletion {
+                subagent_session_id: None,
+                archived_only: false,
+                id: 2,
+                output: "subagent session: sub-legacy-2\nanswer".into(),
+                label: Some("delegate legacy".into()),
+                started_at_ms: None,
+                duration_ms: None,
+                exit_code: None,
+                signal: None,
+                status: Some("completed".into()),
+                kind: Some("delegate".into()),
+                cancellation_source: None,
+            },
+            crate::agent::SessionEntry::BackgroundCompletion {
+                subagent_session_id: Some("sub-stray-3".into()),
+                archived_only: false,
+                id: 3,
+                output: "subagent session: sub-fake-3\nshell".into(),
+                label: Some("explicit shell".into()),
+                started_at_ms: None,
+                duration_ms: None,
+                exit_code: Some(0),
+                signal: None,
+                status: Some("completed".into()),
+                kind: Some("bash".into()),
+                cancellation_source: None,
+            },
+            crate::agent::SessionEntry::BackgroundCompletion {
+                subagent_session_id: Some("sub-kindless-4".into()),
+                archived_only: false,
+                id: 4,
+                output: "legacy row".into(),
+                label: None,
+                started_at_ms: None,
+                duration_ms: None,
+                exit_code: None,
+                signal: None,
+                status: None,
+                kind: None,
+                cancellation_source: None,
+            },
+        ];
+        session.append(&root, sid, &entries).await.unwrap();
+        let app = router(state);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tasks/finished")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["id"], 4, "newest first");
+        assert_eq!(rows[3]["id"], 1);
+        for row in &rows {
+            assert_eq!(
+                row["session_id"], sid,
+                "parent session stays the row's session_id"
+            );
+        }
+        assert_eq!(rows[3]["subagent_session_id"], "sub-authoritative");
+        assert!(
+            rows[2].get("subagent_session_id").is_none(),
+            "legacy delegate row stays without a key (no body parsing): {}",
+            rows[2]
+        );
+        assert!(
+            rows[1].get("subagent_session_id").is_none(),
+            "explicit non-delegate must reject the conflicting id: {}",
+            rows[1]
+        );
+        assert_eq!(rows[0]["subagent_session_id"], "sub-kindless-4");
     }
 
     /// DELETE on `/api/sessions/{id}/tasks/{task_id}` returns 404 for an

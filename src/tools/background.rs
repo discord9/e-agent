@@ -137,6 +137,10 @@ impl RunningTask {
                 .clone()
                 .map(|name| name.to_ascii_lowercase())
                 .or_else(|| Some("delegate".to_owned())),
+            subagent_session_id: self
+                .display_meta
+                .as_ref()
+                .and_then(|meta| meta.subagent_session_id.clone()),
             cancellation_source: self.cancellation_source.or(exit.cancellation_source),
         }
     }
@@ -967,6 +971,10 @@ impl BackgroundTasks {
                     .clone()
                     .map(|name| name.to_ascii_lowercase())
                     .or_else(|| Some("delegate".to_owned())),
+                subagent_session_id: task
+                    .display_meta
+                    .as_ref()
+                    .and_then(|meta| meta.subagent_session_id.clone()),
                 cancellation_source: task.cancellation_source.or(exit.cancellation_source),
             };
             drop(exit);
@@ -1076,6 +1084,7 @@ impl BackgroundTasks {
                         signal: trace.signal,
                         status: trace.status,
                         kind: trace.kind,
+                        subagent_session_id: trace.subagent_session_id,
                         cancellation_source: trace.cancellation_source,
                     });
                 }
@@ -1172,6 +1181,7 @@ impl BackgroundTasks {
                     signal: trace.signal,
                     status: trace.status,
                     kind: trace.kind,
+                    subagent_session_id: trace.subagent_session_id,
                     cancellation_source: trace.cancellation_source,
                 });
             },
@@ -1477,6 +1487,7 @@ impl BackgroundTasks {
                     signal: trace.signal,
                     status: trace.status,
                     kind: trace.kind,
+                    subagent_session_id: trace.subagent_session_id,
                     cancellation_source: trace.cancellation_source,
                 });
             },

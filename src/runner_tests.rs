@@ -8616,6 +8616,7 @@ async fn unfinished_background_bash_blocks_finish_when_idle_until_completion() {
         .as_ref()
         .expect("agent must wire the bash completion sender")
         .send(AgentEvent::BackgroundCompleted {
+            subagent_session_id: None,
             archived_only: false,
             id: 9,
             output: "build ok".into(),
@@ -8691,6 +8692,7 @@ impl Tool for BatchCompletionBash {
             .expect("completion sender");
         sender
             .send(AgentEvent::BackgroundCompleted {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 31,
                 output: format!("HEAD-MARKER\n{}\nMIDDLE-REPORT-MARKER", "b".repeat(2048)),
@@ -8706,6 +8708,7 @@ impl Tool for BatchCompletionBash {
             .unwrap();
         sender
             .send(AgentEvent::BackgroundCompleted {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 32,
                 output: "second report body".into(),
@@ -9019,6 +9022,7 @@ impl Tool for CaptureSenderBash {
                 .expect("completion sender");
             sender
                 .send(AgentEvent::BackgroundCompleted {
+                    subagent_session_id: None,
                     archived_only: false,
                     id: 41,
                     output: "NOTICE-TURN-REPORT".into(),
@@ -9390,6 +9394,7 @@ async fn cancel_does_not_wake_an_empty_request_for_a_late_completion() {
         .expect("completion sender");
     sender
         .send(AgentEvent::BackgroundCompleted {
+            subagent_session_id: None,
             archived_only: false,
             id: 77,
             output: "LATE-REPORT-BODY".into(),
@@ -10215,6 +10220,7 @@ async fn content_and_tool_calls_in_same_round_still_block_and_complete() {
         .as_ref()
         .expect("agent must wire the bash completion sender")
         .send(AgentEvent::BackgroundCompleted {
+            subagent_session_id: None,
             archived_only: false,
             id: 9,
             output: "build ok".into(),
@@ -10325,6 +10331,7 @@ async fn completion_arriving_during_last_model_round_is_committed_before_finaliz
         .as_ref()
         .expect("agent must wire the bash completion sender")
         .send(AgentEvent::BackgroundCompleted {
+            subagent_session_id: None,
             archived_only: false,
             id: 9,
             output: "build ok".into(),
@@ -10409,6 +10416,7 @@ impl Tool for SelfCompletingBash {
             .as_ref()
             .expect("agent must wire the bash completion sender")
             .send(AgentEvent::BackgroundCompleted {
+                subagent_session_id: None,
                 archived_only: false,
                 id: self.id,
                 output: "build ok".into(),
@@ -10623,6 +10631,7 @@ async fn finish_when_idle_waits_indefinitely_for_blocking_completion() {
         .as_ref()
         .expect("agent must wire the bash completion sender")
         .send(AgentEvent::BackgroundCompleted {
+            subagent_session_id: None,
             archived_only: false,
             id: 9,
             output: "build ok".into(),
@@ -11758,6 +11767,7 @@ async fn steer_cancel_then_prompt_at_idle_with_blocking_background_runs_queued_t
         .as_ref()
         .expect("agent must wire the bash completion sender")
         .send(AgentEvent::BackgroundCompleted {
+            subagent_session_id: None,
             archived_only: false,
             id: 9,
             output: "build ok".into(),
@@ -13867,6 +13877,7 @@ async fn oracle449_runner_persists_notice_before_completion_and_keeps_owner_unti
     assert_eq!(owner[0].task_id, 1);
 
     tx.send(AgentEvent::BackgroundCompleted {
+        subagent_session_id: None,
         archived_only: false,
         id: 1,
         output: "done".into(),
@@ -14124,6 +14135,7 @@ async fn oracle449_runner_notice_is_visible_once_to_attached_and_late_views() {
         .as_ref()
         .unwrap()
         .send(AgentEvent::BackgroundCompleted {
+            subagent_session_id: None,
             archived_only: false,
             id: 2,
             output: "done".into(),
@@ -14465,6 +14477,7 @@ async fn goal_continue_idle_background_followup_then_resume() {
         .as_ref()
         .unwrap()
         .send(AgentEvent::BackgroundCompleted {
+            subagent_session_id: None,
             archived_only: false,
             id: 41,
             output: "job done".into(),
@@ -17895,6 +17908,7 @@ async fn oracle718_background_during_answer_compact_keeps_resume(
         .as_ref()
         .unwrap()
         .send(AgentEvent::BackgroundCompleted {
+            subagent_session_id: None,
             archived_only: false,
             id: 9,
             output: "done".into(),
@@ -19458,6 +19472,7 @@ impl Tool for BlockingBackgroundBash {
 
 fn owned_background_completed(id: u64, output: &str, label: &str) -> AgentEvent {
     AgentEvent::BackgroundCompleted {
+        subagent_session_id: None,
         archived_only: false,
         id,
         output: output.into(),

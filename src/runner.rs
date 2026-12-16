@@ -2404,6 +2404,7 @@ impl SessionRunner {
                 signal,
                 status,
                 kind,
+                subagent_session_id,
                 cancellation_source,
                 archived_only,
             } => Some(AgentEvent::BackgroundCompletionNotice {
@@ -2417,6 +2418,7 @@ impl SessionRunner {
                 signal: signal.clone(),
                 status: status.clone(),
                 kind: kind.clone(),
+                subagent_session_id: subagent_session_id.clone(),
                 cancellation_source: *cancellation_source,
             }),
             SessionEntry::Notice { text } => Some(AgentEvent::Notice(text.clone())),
@@ -3458,6 +3460,7 @@ impl SessionRunner {
                     signal,
                     status,
                     kind,
+                    subagent_session_id,
                     cancellation_source,
                     archived_only,
                 } => AgentEvent::BackgroundCompletionNotice {
@@ -3471,6 +3474,7 @@ impl SessionRunner {
                     signal: signal.clone(),
                     status: status.clone(),
                     kind: kind.clone(),
+                    subagent_session_id: subagent_session_id.clone(),
                     cancellation_source: *cancellation_source,
                 },
                 _ => unreachable!("peek_background_entry returns a background entry"),
@@ -5429,6 +5433,7 @@ fn entry_event(entry: &SessionEntry) -> Option<AgentEvent> {
             signal,
             status,
             kind,
+            subagent_session_id,
             cancellation_source,
         } => Some(AgentEvent::BackgroundCompletionNotice {
             archived_only: *archived_only,
@@ -5441,6 +5446,7 @@ fn entry_event(entry: &SessionEntry) -> Option<AgentEvent> {
             signal: signal.clone(),
             status: status.clone(),
             kind: kind.clone(),
+            subagent_session_id: subagent_session_id.clone(),
             cancellation_source: *cancellation_source,
         }),
         SessionEntry::ForkedFrom { .. } => {
