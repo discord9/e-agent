@@ -12917,6 +12917,47 @@ async function main(){
     chk("finished task shows known cancellation source",
         sourcedFinished.textContent.includes("cancelled by user"),
         "text=" + sourcedFinished.textContent);
+    // 已完成行的权威子会话 ID：结构化字段显示「子代理会话 <id>」，父会话
+    // 「会话 <session_id>」保留；正文里的假 ID 永不解析；显式非 delegate
+    // 拒绝冲突 ID；无字段保持旧显示；签名随子会话 ID 变化。
+    const finishedLineText = (row) => row.querySelector(".task-line").textContent;
+    const finishedChild = buildFinishedRow({ session_id: "parent-s", seq: 900, id: 61,
+      kind: "delegate", label: "子任务", status: "completed",
+      subagent_session_id: "sub-finished-61",
+      output: "subagent session: sub-fake-61\nbody" });
+    chk("finished delegate shows authoritative child session and keeps parent session",
+        finishedLineText(finishedChild).includes("子代理会话 sub-finished-61")
+        && finishedLineText(finishedChild).includes("会话 parent-s")
+        && !finishedLineText(finishedChild).includes("sub-fake-61"),
+        "line=" + finishedLineText(finishedChild));
+    const finishedLegacy = buildFinishedRow({ session_id: "parent-s", seq: 901, id: 62,
+      kind: "delegate", label: "legacy", status: "completed",
+      output: "subagent session: sub-legacy-62\nbody" });
+    chk("finished legacy delegate keeps old display without parsing body",
+        !finishedLineText(finishedLegacy).includes("子代理会话")
+        && !finishedLineText(finishedLegacy).includes("sub-legacy-62")
+        && finishedLineText(finishedLegacy).includes("会话 parent-s"),
+        "line=" + finishedLineText(finishedLegacy));
+    const finishedConflict = buildFinishedRow({ session_id: "parent-s", seq: 902, id: 63,
+      kind: "bash", label: "shell", status: "completed",
+      subagent_session_id: "sub-stray-63",
+      output: "subagent session: sub-fake-63\nbody" });
+    chk("finished explicit non-delegate hides conflicting structured child id",
+        !finishedLineText(finishedConflict).includes("子代理会话")
+        && !finishedLineText(finishedConflict).includes("sub-stray-63")
+        && finishedLineText(finishedConflict).includes("会话 parent-s"),
+        "line=" + finishedLineText(finishedConflict));
+    const finishedKindless = buildFinishedRow({ session_id: "parent-s", seq: 903, id: 64,
+      subagent_session_id: "sub-kindless-64", output: "body" });
+    chk("finished absent kind keeps structured child id",
+        finishedLineText(finishedKindless).includes("子代理会话 sub-kindless-64")
+        && finishedLineText(finishedKindless).includes("会话 parent-s"),
+        "line=" + finishedLineText(finishedKindless));
+    chk("finished row signature changes with the child session id",
+        finishedKeySig({ session_id: "s1", seq: 1, id: 1, kind: "delegate",
+          subagent_session_id: "sub-a" })
+        !== finishedKeySig({ session_id: "s1", seq: 1, id: 1, kind: "delegate",
+          subagent_session_id: "sub-b" }));
     // 持久化 finished 查询可以慢，但 live 任务面板必须先显示。
     finishedDelayed = true;
     finishedResolve = null;

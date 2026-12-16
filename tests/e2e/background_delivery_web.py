@@ -426,6 +426,13 @@ async def visible_live_rows(page):
         ".map((row) => row.textContent)")
 
 
+async def finished_row_lines(page):
+    return await page.evaluate(
+        "() => [...document.querySelectorAll("
+        "'#composerTasks .tasks-finished-body .task-row-finished')]"
+        ".map((row) => ((row.querySelector('.task-line') || {}).textContent || ''))")
+
+
 async def open_task_panel(page):
     await page.wait_for_selector("#tasksToggleBar:not([hidden])", timeout=30000)
     await page.click("#tasksToggleBar")
@@ -566,6 +573,23 @@ async def run_real_case(browser, base, token, html, session_id):
         # Real finished rows at the tool continuation (not just running rows).
         for title in QUICK_TITLES:
             await wait_finished_row(page, title, timeout=30000)
+        # The finished API keeps the parent session and carries no structured
+        # child id for bash rows; the rendered rows show no child identity.
+        status, finished_api = request(base, token, "GET", "/api/tasks/finished")
+        if status != 200 or not isinstance(finished_api, list):
+            fail(f"/api/tasks/finished failed: HTTP {status}, {finished_api!r}")
+        for title in QUICK_TITLES:
+            api_row = next((row for row in finished_api
+                            if (row.get("label") or "") == title), None)
+            if api_row is None:
+                fail(f"/api/tasks/finished lacks {title!r}: {finished_api!r}")
+            if api_row.get("session_id") != session_id:
+                fail(f"finished row lost its parent session id: {api_row!r}")
+            if api_row.get("subagent_session_id") is not None:
+                fail(f"bash finished row gained a subagent_session_id: {api_row!r}")
+        for line in await finished_row_lines(page):
+            if "子代理会话" in line:
+                fail(f"bash finished row rendered a child session identity: {line!r}")
         rows = await visible_live_rows(page)
         if len(rows) != 1 or KEEPER_COMMAND not in (rows[0] or ""):
             fail(f"live panel should keep only the keeper task: {rows!r}")
@@ -748,6 +772,27 @@ COMPAT_HISTORY = {"entries": [
     {"type": "message", "message": {"Assistant": {
         "content": "compat-answer", "tool_calls": [], "reasoning": None}}},
 ], "next_before_seq": None}
+# Finished-panel rows: the same authoritative-id rules as the running panel
+# (and the durable projection), rendered from GET /api/tasks/finished.
+COMPAT_FINISHED = [
+    {"session_id": COMPAT_SESSION, "seq": 910, "id": 61,
+     "label": "finished-delegate", "kind": "delegate", "status": "completed",
+     "exit_code": 0, "duration_ms": 123,
+     "subagent_session_id": "sub-finished-61",
+     "output": "subagent session: sub-fake-61\nfinished-delegate-body"},
+    {"session_id": COMPAT_SESSION, "seq": 911, "id": 62,
+     "label": "finished-legacy", "kind": "delegate", "status": "completed",
+     "output": "subagent session: sub-legacy-62\nfinished-legacy-body"},
+    {"session_id": COMPAT_SESSION, "seq": 912, "id": 63,
+     "label": "finished-shell", "kind": "bash", "status": "completed",
+     "exit_code": 0, "subagent_session_id": "sub-stray-63",
+     "output": "subagent session: sub-fake-63\nfinished-shell-body"},
+]
+# One running task keeps the task panel visible; it is never expanded/clicked.
+COMPAT_LIVE_TASKS = [
+    {"session_id": COMPAT_SESSION, "id": 70, "kind": "bash",
+     "label": "compat-keeper", "full_command": "sleep 300", "output": ""},
+]
 COMPAT_LIVE = [
     ("BackgroundCompletionNotice", {"id": 43, "output": "compat-live-legacy",
                                     "label": "compat-live-legacy"}),
@@ -786,8 +831,10 @@ class CompatHandler(BaseHTTPRequestHandler):
             return self.reply(200, json.dumps(COMPAT_HISTORY))
         if path.endswith("/events"):
             return self.sse()
-        if path in ("/api/tasks", "/api/tasks/finished"):
-            return self.reply(200, "[]")
+        if path == "/api/tasks":
+            return self.reply(200, json.dumps(COMPAT_LIVE_TASKS))
+        if path == "/api/tasks/finished":
+            return self.reply(200, json.dumps(COMPAT_FINISHED))
         return self.reply(200, "{}")
 
     def do_POST(self):
@@ -920,6 +967,36 @@ async def run_compat_case(browser, base):
         for notice in notices:
             if mark in notice["body"] or mark in notice["text"]:
                 fail(f"explicit shell completion {mark} was misread as a delegate: {notice!r}")
+    # Finished panel rows: delegate rows display the authoritative structured
+    # child id while keeping the original parent session; a legacy delegate
+    # keeps the old display (body never parsed); an explicit non-delegate
+    # rejects its conflicting structured id.
+    await page.evaluate("() => pollTasks()")
+    await open_task_panel(page)
+    await wait_finished_row(page, "finished-delegate")
+    finished_rows = await page.evaluate("""() => [...document.querySelectorAll(
+        '#composerTasks .tasks-finished-body .task-row-finished')].map((row) => ({
+          id: (row.querySelector('.tid') || {}).textContent || '',
+          line: (row.querySelector('.task-line') || {}).textContent || '',
+        }))""")
+    finished_by_id = {row["id"]: row["line"] for row in finished_rows}
+    parent_tag = "会话 " + COMPAT_SESSION
+    delegate_line = finished_by_id.get("#61", "")
+    if ("子代理会话 sub-finished-61" not in delegate_line
+            or parent_tag not in delegate_line
+            or "sub-fake-61" in delegate_line):
+        fail(f"finished delegate row lost its authoritative child/parent ids: "
+             f"{delegate_line!r} / {finished_rows!r}")
+    legacy_line = finished_by_id.get("#62", "")
+    if ("子代理会话" in legacy_line or "sub-legacy-62" in legacy_line
+            or parent_tag not in legacy_line):
+        fail(f"finished legacy delegate row must keep the old display: "
+             f"{legacy_line!r}")
+    shell_line = finished_by_id.get("#63", "")
+    if ("子代理会话" in shell_line or "sub-stray-63" in shell_line
+            or parent_tag not in shell_line):
+        fail(f"finished explicit non-delegate row must hide the conflicting id: "
+             f"{shell_line!r}")
     # Rendering the cards must not fetch any report/task-detail endpoint: the
     # body comes from the event/history entry that was already in hand.
     unexpected = [path for path in CompatHandler.paths

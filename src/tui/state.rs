@@ -131,6 +131,10 @@ pub(crate) struct FinishedTask {
     pub(crate) exit_code: Option<i32>,
     pub(crate) signal: Option<String>,
     pub(crate) duration_ms: Option<u64>,
+    /// Authoritative delegate child session id from the structured notice
+    /// field; `None` for shell/legacy rows and explicit non-delegate kinds.
+    /// Never parsed from the output body.
+    pub(crate) subagent_session_id: Option<String>,
     pub(crate) cancellation_source: Option<crate::agent::CancellationSource>,
 }
 
@@ -2084,6 +2088,11 @@ impl TuiState {
                 // Finished section: newest first, capped. The notice fires
                 // only after the durable entry is committed, so this is a
                 // projection of `session_entries`, not a second store.
+                let finished_subagent_session_id =
+                    crate::session_store::finished_subagent_session_id(
+                        kind.as_deref(),
+                        subagent_session_id.as_deref(),
+                    );
                 self.finished_tasks.insert(
                     0,
                     FinishedTask {
@@ -2094,6 +2103,7 @@ impl TuiState {
                         exit_code,
                         signal: signal.clone(),
                         duration_ms,
+                        subagent_session_id: finished_subagent_session_id,
                         cancellation_source,
                     },
                 );

@@ -1151,7 +1151,9 @@ pub(crate) fn format_task_label(
 }
 
 /// One finished-task row for the F2 panel's finished section:
-/// `#id kind status exit_code duration label`.
+/// `#id kind status exit_code duration [session: <child>] label`.
+/// The child session tag is only the authoritative structured id; rows
+/// without one keep the old layout byte-for-byte.
 pub(crate) fn format_finished_task(task: &FinishedTask, max_chars: usize) -> String {
     let mut parts = vec![format!("#{}", task.id)];
     if let Some(kind) = &task.kind {
@@ -1177,6 +1179,14 @@ pub(crate) fn format_finished_task(task: &FinishedTask, max_chars: usize) -> Str
     }
     if let Some(ms) = task.duration_ms {
         parts.push(format_duration(ms));
+    }
+    if let Some(subagent) = task
+        .subagent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        parts.push(format!("[session: {subagent}]"));
     }
     let mut text = parts.join(" ");
     if let Some(label) = task

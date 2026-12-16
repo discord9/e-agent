@@ -2062,6 +2062,7 @@ fn finished_task_row_format_renders_metadata() {
         exit_code: Some(3),
         signal: None,
         duration_ms: Some(1234),
+        subagent_session_id: None,
         cancellation_source: None,
     };
     let text = format_finished_task(&task, 60);
@@ -2077,10 +2078,121 @@ fn finished_task_row_format_renders_metadata() {
         exit_code: None,
         signal: Some("SIGTERM".into()),
         duration_ms: Some(42),
+        subagent_session_id: None,
         cancellation_source: None,
     };
     let text = format_finished_task(&killed, 60);
     assert_eq!(text, "#8 bash killed signal 42ms", "{text}");
+
+    // Delegate row: the structured child id is shown before the label so a
+    // long label preview cannot truncate it away.
+    let delegate = FinishedTask {
+        id: 9,
+        label: Some("review".into()),
+        kind: Some("delegate".into()),
+        status: Some("completed".into()),
+        exit_code: None,
+        signal: None,
+        duration_ms: Some(900),
+        subagent_session_id: Some("sub-real-9".into()),
+        cancellation_source: None,
+    };
+    let text = format_finished_task(&delegate, 60);
+    assert_eq!(
+        text, "#9 delegate completed 900ms [session: sub-real-9] review",
+        "{text}"
+    );
+}
+
+#[test]
+fn finished_task_section_keeps_authoritative_child_session_id() {
+    use crate::tui::render::format_finished_task;
+    let mut state = TuiState::default();
+    state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        subagent_session_id: Some("sub-real-1".into()),
+        archived_only: false,
+        id: 1,
+        output: "subagent session: sub-fake-1\nanswer".into(),
+        label: Some("review".into()),
+        started_at_ms: None,
+        duration_ms: Some(900),
+        exit_code: None,
+        signal: None,
+        status: Some("completed".into()),
+        kind: Some("delegate".into()),
+        cancellation_source: None,
+    });
+    let row = &state.finished_tasks[0];
+    assert_eq!(
+        row.subagent_session_id.as_deref(),
+        Some("sub-real-1"),
+        "structured id wins over the body text"
+    );
+    let rendered = format_finished_task(row, 60);
+    assert!(rendered.contains("[session: sub-real-1]"), "{rendered}");
+    assert!(!rendered.contains("sub-fake-1"), "{rendered}");
+
+    // Explicit non-delegate: a conflicting structured id is rejected.
+    state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        subagent_session_id: Some("sub-stray-2".into()),
+        archived_only: false,
+        id: 2,
+        output: "subagent session: sub-fake-2\nok".into(),
+        label: Some("shell".into()),
+        started_at_ms: None,
+        duration_ms: None,
+        exit_code: Some(0),
+        signal: None,
+        status: Some("completed".into()),
+        kind: Some("bash".into()),
+        cancellation_source: None,
+    });
+    let row = &state.finished_tasks[0];
+    assert_eq!(row.subagent_session_id, None);
+    let rendered = format_finished_task(row, 60);
+    assert!(!rendered.contains("[session:"), "{rendered}");
+    assert!(!rendered.contains("sub-stray-2"), "{rendered}");
+
+    // Legacy delegate without the field: old display, no body parsing.
+    state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        subagent_session_id: None,
+        archived_only: false,
+        id: 3,
+        output: "subagent session: sub-legacy-3\nlegacy answer".into(),
+        label: Some("legacy".into()),
+        started_at_ms: None,
+        duration_ms: None,
+        exit_code: None,
+        signal: None,
+        status: Some("completed".into()),
+        kind: Some("delegate".into()),
+        cancellation_source: None,
+    });
+    let row = &state.finished_tasks[0];
+    assert_eq!(row.subagent_session_id, None);
+    let rendered = format_finished_task(row, 60);
+    assert_eq!(rendered, "#3 delegate completed legacy", "{rendered}");
+    assert!(!rendered.contains("sub-legacy-3"), "{rendered}");
+
+    // Absent kind is not an explicit non-delegate: the structured field is kept.
+    state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        subagent_session_id: Some("sub-kindless-4".into()),
+        archived_only: false,
+        id: 4,
+        output: "body".into(),
+        label: None,
+        started_at_ms: None,
+        duration_ms: None,
+        exit_code: None,
+        signal: None,
+        status: None,
+        kind: None,
+        cancellation_source: None,
+    });
+    assert_eq!(
+        state.finished_tasks[0].subagent_session_id.as_deref(),
+        Some("sub-kindless-4")
+    );
 }
 
 #[test]
