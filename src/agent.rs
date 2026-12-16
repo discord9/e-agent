@@ -277,6 +277,7 @@ fn repair_item_pairs(items: Vec<ContextItem>) -> Vec<ContextItem> {
                 actual_user: false,
                 keep_full: false,
                 model_visible: true,
+                static_prefix: false,
             });
         }
     }
@@ -1293,6 +1294,33 @@ pub trait Model: Send {
         on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
     ) -> anyhow::Result<(AssistantMessage, Option<Usage>)>;
 
+    /// Complete one provider request whose static session prefix
+    /// (`Agent::context_prefix`) was separated from `messages`. The default
+    /// re-prepends it as the leading `Message::System`, preserving the exact
+    /// existing request stream for Chat and scripted/test models. Only a
+    /// transport that has an explicit static-prefix slot overrides this; it
+    /// must not infer the prefix from message order, content, or role.
+    #[must_use = "model completion results must be handled"]
+    async fn complete_with_prefix(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        prefix: Option<&str>,
+        on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        match prefix {
+            Some(prefix) => {
+                let mut with_prefix = Vec::with_capacity(messages.len() + 1);
+                with_prefix.push(Message::System {
+                    content: prefix.to_owned(),
+                });
+                with_prefix.extend(messages.iter().cloned());
+                self.complete(&with_prefix, tools, on_delta).await
+            }
+            None => self.complete(messages, tools, on_delta).await,
+        }
+    }
+
     /// Display name for the UI (e.g. input-box label). Defaults to "?".
     fn name(&self) -> &str {
         "?"
@@ -1399,9 +1427,21 @@ struct ContextItem {
     /// delivered; the canonical context (compaction input, transcript) keeps
     /// the item regardless.
     model_visible: bool,
+    /// True ONLY for the synthetic leading System item projected from
+    /// `Agent::context_prefix`. The Model boundary receives that prefix
+    /// separately, so no transport ever has to infer it from message order,
+    /// role, or content.
+    static_prefix: bool,
 }
 
 impl ContextItem {
+    fn context_prefix(message: Message) -> Self {
+        Self {
+            static_prefix: true,
+            ..Self::system(message)
+        }
+    }
+
     fn system(message: Message) -> Self {
         Self {
             message,
@@ -1412,6 +1452,7 @@ impl ContextItem {
             actual_user: false,
             keep_full: false,
             model_visible: true,
+            static_prefix: false,
         }
     }
 }
@@ -2201,6 +2242,23 @@ impl Agent {
             .collect()
     }
 
+    /// Bounded provider request copy split into the structured static session
+    /// prefix (`Agent::context_prefix`) and the remaining messages with that
+    /// prefix's synthetic System item excluded. The public
+    /// [`Self::context_request`] keeps the item for canonical inspection; the
+    /// Model boundary passes the explicit prefix separately so transports
+    /// never infer it from message order, role, or content.
+    fn request_without_context_prefix(&self) -> (Option<String>, Vec<Message>) {
+        (
+            self.context_prefix.clone(),
+            self.repaired_items()
+                .into_iter()
+                .filter(|item| item.model_visible && !item.static_prefix)
+                .map(|item| self.project_item(&item))
+                .collect(),
+        )
+    }
+
     /// [`Self::context_items`] with tool-call pairing repaired (the same
     /// `repair_tool_pairs` pass, item-aware so the located metadata stays
     /// aligned with the surviving messages).
@@ -2215,7 +2273,7 @@ impl Agent {
     fn context_items(&self) -> Vec<ContextItem> {
         let mut items = Vec::new();
         if let Some(prefix) = &self.context_prefix {
-            items.push(ContextItem::system(Message::System {
+            items.push(ContextItem::context_prefix(Message::System {
                 content: prefix.clone(),
             }));
         }
@@ -2294,6 +2352,7 @@ impl Agent {
                 actual_user: false,
                 keep_full: false,
                 model_visible: true,
+                static_prefix: false,
             });
             // The compaction's retained tail is persisted inside the
             // compaction entry: its located key is the compaction entry's,
@@ -2331,6 +2390,7 @@ impl Agent {
                     actual_user: is_user && Some(i) == current_prompt_at,
                     keep_full: false,
                     model_visible: true,
+                    static_prefix: false,
                 });
             }
             start = index + 1;
@@ -2348,6 +2408,7 @@ impl Agent {
                     actual_user: matches!(message, Message::User { .. }),
                     keep_full: false,
                     model_visible: true,
+                    static_prefix: false,
                 }),
                 // Notices are system-injected events; surface them to the
                 // model as user messages so the model reacts to background
@@ -2366,6 +2427,7 @@ impl Agent {
                     actual_user: false,
                     keep_full: false,
                     model_visible: true,
+                    static_prefix: false,
                 }),
                 // Structured background completion. The canonical context
                 // keeps the full report; the REQUEST copy may carry it only
@@ -2402,6 +2464,7 @@ impl Agent {
                         // Legacy and subagent rows (`false`) project exactly
                         // as before.
                         model_visible: !archived_only,
+                        static_prefix: false,
                     });
                 }
                 // Fork provenance is audit/display only; never put it on
@@ -2755,6 +2818,7 @@ impl Agent {
         // (verbatim).
         let mut request: Vec<Message> = items[..split]
             .iter()
+            .filter(|item| !item.static_prefix)
             .map(|item| self.project_item(item))
             .collect();
         // Only non-vision models need image stripping on the compaction
@@ -2779,6 +2843,7 @@ impl Agent {
         // `None` plus the explicit marker keeps resume from mistaking a
         // user-shaped background completion for the current prompt.
         let current_prompt_at = items[split..].iter().rposition(|item| item.actual_user);
+        let context_prefix = self.context_prefix.clone();
         let model = &mut self.model;
         let event_handler = &mut self.event_handler;
         let mut on_delta = |kind: ModelDeltaKind, delta: &str| {
@@ -2792,7 +2857,14 @@ impl Agent {
         };
         // Single model call, no sanity gate: any non-empty summary without
         // tool calls is accepted and persisted as-is.
-        let (response, usage) = model.complete(&request, &[], Some(&mut on_delta)).await?;
+        let (response, usage) = model
+            .complete_with_prefix(
+                &request,
+                &[],
+                context_prefix.as_deref(),
+                Some(&mut on_delta),
+            )
+            .await?;
         if !response.tool_calls.is_empty() {
             anyhow::bail!("compaction response contains tool calls");
         }
@@ -2905,8 +2977,10 @@ impl Agent {
         let mut produced_content_delta = false;
         // The BOUNDED request copy: canonical `context()` stays full and
         // lossless; oversized eligible persisted fields are projected as
-        // head+tail + a session-local `read_output` ref.
-        let mut context = self.context_request();
+        // head+tail + a session-local `read_output` ref. The static session
+        // prefix is passed separately to the Model boundary (structured
+        // source, never inferred from messages).
+        let (context_prefix, mut context) = self.request_without_context_prefix();
         // Non-vision models cannot consume image parts. Strip them from the
         // *request* only, so the wire gate never rejects the whole history
         // and the session is not locked (this is the fallback that lets
@@ -2933,7 +3007,14 @@ impl Agent {
                     handler(event.clone());
                 }
             };
-            model.complete(&context, specs, Some(&mut on_delta)).await?
+            model
+                .complete_with_prefix(
+                    &context,
+                    specs,
+                    context_prefix.as_deref(),
+                    Some(&mut on_delta),
+                )
+                .await?
         };
         // Tools called by this round see the images of the request that
         // produced their calls: refresh the snapshot only now, and only when

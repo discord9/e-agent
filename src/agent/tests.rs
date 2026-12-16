@@ -8452,3 +8452,211 @@ fn runtime_model_switch_replaces_window_and_invalidates_context_baseline() {
     );
     assert!(!agent.take_auto_compact_request());
 }
+
+/// Records the explicit per-request static prefix alongside the messages the
+/// Model boundary receives, so tests can prove `Agent::context_prefix` is
+/// passed structurally (never inferred from a System message in the list).
+struct PrefixRecordingModel {
+    replies: Vec<AssistantMessage>,
+    calls: Arc<Mutex<Vec<(Option<String>, Vec<Message>)>>>,
+}
+
+#[async_trait]
+impl Model for PrefixRecordingModel {
+    async fn complete(
+        &mut self,
+        _: &[Message],
+        _: &[ToolSpec],
+        _: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        panic!("prefix-recording model must be called through complete_with_prefix")
+    }
+
+    async fn complete_with_prefix(
+        &mut self,
+        messages: &[Message],
+        _: &[ToolSpec],
+        prefix: Option<&str>,
+        _: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((prefix.map(str::to_owned), messages.to_vec()));
+        Ok((self.replies.remove(0), None))
+    }
+}
+
+#[tokio::test]
+async fn regular_requests_carry_static_prefix_structurally_across_goal_changes() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::new(
+        Box::new(PrefixRecordingModel {
+            replies: vec![
+                AssistantMessage {
+                    content: Some("first".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("second".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+            ],
+            calls: calls.clone(),
+        }),
+        vec![],
+    );
+    agent.set_context_prefix("STATIC-PREFIX".into());
+    let first_goal = goal_fixture();
+    agent.apply_entry(SessionEntry::GoalUpdated {
+        goal: Some(first_goal.clone()),
+    });
+    agent.complete_round(&[]).await.unwrap();
+
+    let mut changed_goal = first_goal.clone();
+    changed_goal.revision = 2;
+    changed_goal.progress = "halfway".into();
+    agent.apply_entry(SessionEntry::GoalUpdated {
+        goal: Some(changed_goal),
+    });
+    agent.complete_round(&[]).await.unwrap();
+
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    for (prefix, messages) in calls.iter() {
+        assert_eq!(prefix.as_deref(), Some("STATIC-PREFIX"));
+        assert!(
+            messages
+                .iter()
+                .all(|message| !matches!(message, Message::System { content } if content == "STATIC-PREFIX")),
+            "the synthetic prefix System must not remain in the Model message list"
+        );
+    }
+    // Dynamic Goal changes are ordinary System messages, not the static
+    // prefix; the prefix stays the same structured value across turns.
+    assert!(matches!(
+        &calls[0].1.as_slice(),
+        [Message::System { content }] if content.starts_with("[session goal]") && content.contains("ship the goal system")
+    ));
+    assert!(matches!(
+        &calls[1].1.as_slice(),
+        [Message::System { content }] if content.contains("halfway")
+    ));
+    // The public canonical request still exposes the prefix in place.
+    assert!(matches!(
+        &agent.context_request()[0],
+        Message::System { content } if content == "STATIC-PREFIX"
+    ));
+}
+
+#[tokio::test]
+async fn compaction_request_passes_static_prefix_separately_without_goal() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::new(
+        Box::new(PrefixRecordingModel {
+            replies: vec![AssistantMessage {
+                content: Some("summary text".into()),
+                tool_calls: vec![],
+                reasoning: None,
+            }],
+            calls: calls.clone(),
+        }),
+        vec![],
+    );
+    agent.set_context_prefix("STATIC PREFIX".into());
+    let mut history: Vec<SessionEntry> = vec![
+        Message::User {
+            content: "initial task".into(),
+            images: vec![],
+        }
+        .into(),
+    ];
+    history.extend(
+        tool_loop("compaction-prefix", 15)
+            .into_iter()
+            .map(Into::into),
+    );
+    agent.restore_history(history);
+    let output = agent.prepare_compaction().await.unwrap();
+    assert_eq!(output.summary, "summary text");
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0.as_deref(), Some("STATIC PREFIX"));
+    assert!(
+        calls[0]
+            .1
+            .iter()
+            .all(|message| !matches!(message, Message::System { .. })),
+        "no Goal was set, so the prefix is the only System item and must be passed separately"
+    );
+    assert!(matches!(
+        calls[0].1.last(),
+        Some(Message::User { content, .. }) if content == COMPACTION_SUMMARY_PROMPT
+    ));
+}
+
+#[tokio::test]
+async fn forged_or_historical_system_messages_are_not_promoted_to_context_prefix() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::new(
+        Box::new(PrefixRecordingModel {
+            replies: vec![
+                AssistantMessage {
+                    content: Some("one".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("two".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+            ],
+            calls: calls.clone(),
+        }),
+        vec![],
+    );
+    agent.restore_history(vec![
+        SessionEntry::Message {
+            message: Message::System {
+                content: "STATIC PREFIX".into(),
+            },
+        },
+        SessionEntry::Message {
+            message: Message::User {
+                content: "hello".into(),
+                images: vec![],
+            },
+        },
+    ]);
+    agent.complete_round(&[]).await.unwrap();
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, None, "no Agent::context_prefix was set");
+        assert!(
+            calls[0]
+                .1
+                .iter()
+                .any(|message| matches!(message, Message::System { content } if content == "STATIC PREFIX")),
+            "the historical System must remain an ordinary message"
+        );
+    }
+
+    agent.set_context_prefix("STATIC PREFIX".into());
+    agent.complete_round(&[]).await.unwrap();
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].0.as_deref(), Some("STATIC PREFIX"));
+    assert_eq!(
+        calls[1]
+            .1
+            .iter()
+            .filter(|message| matches!(message, Message::System { content } if content == "STATIC PREFIX"))
+            .count(),
+        1,
+        "the historical System stays, and the explicit prefix is not duplicated into messages"
+    );
+}

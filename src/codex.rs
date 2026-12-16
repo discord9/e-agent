@@ -208,13 +208,28 @@ impl CodexModel {
         messages: &[Message],
         tools: &[ToolSpec],
     ) -> ResponsesRequest<'a> {
-        let mut request = ResponsesRequest::from_internal(
+        self.responses_request_with_prefix(messages, tools, None)
+    }
+
+    /// [`Self::responses_request`] with the explicit per-request static
+    /// session prefix (from `Agent::context_prefix`). Only the ChatGPT wire
+    /// moves it into the first `developer` input item and omits top-level
+    /// `instructions` when no other System message remains; the API-key wire
+    /// keeps the previous instructions-only serialization.
+    fn responses_request_with_prefix<'a>(
+        &'a self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        static_prefix: Option<&str>,
+    ) -> ResponsesRequest<'a> {
+        let mut request = ResponsesRequest::from_internal_with_prefix(
             &self.model,
             self.reasoning_effort.as_deref(),
             self.wire(),
             messages,
             tools,
             self.image_store.as_deref(),
+            static_prefix,
         );
         if self.wire() == ResponsesWire::ChatGpt {
             request.prompt_cache_key = self.prompt_cache_key.clone();
@@ -386,11 +401,34 @@ impl Model for CodexModel {
         &mut self,
         messages: &[Message],
         tools: &[ToolSpec],
+        on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        self.complete_request(messages, tools, None, on_delta).await
+    }
+
+    async fn complete_with_prefix(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        prefix: Option<&str>,
+        on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        self.complete_request(messages, tools, prefix, on_delta)
+            .await
+    }
+}
+
+impl CodexModel {
+    async fn complete_request(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        static_prefix: Option<&str>,
         mut on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
     ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
         crate::agent::ensure_vision_supported(&self.model, self.vision, messages)?;
         let wire = self.wire();
-        let request = self.responses_request(messages, tools);
+        let request = self.responses_request_with_prefix(messages, tools, static_prefix);
         // Whole-request retry loop: HTTP 403/5xx responses and SSE streams cut
         // short mid-flight both restart the idempotent request (see
         // is_retryable_http_status / is_stream_decode_error). Connect/timeout
@@ -629,7 +667,8 @@ struct ResponsesRequest<'a> {
     /// public API-key Responses wire and when no session identity is bound).
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<String>,
-    instructions: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<String>,
     input: Vec<Value>,
     tools: Vec<Value>,
     tool_choice: &'static str,
@@ -656,16 +695,56 @@ impl<'a> ResponsesRequest<'a> {
         tools: &[ToolSpec],
         image_store: Option<&Path>,
     ) -> Self {
-        let instructions = messages
+        Self::from_internal_with_prefix(
+            model,
+            reasoning_effort,
+            wire,
+            messages,
+            tools,
+            image_store,
+            None,
+        )
+    }
+
+    /// [`Self::from_internal`] with the explicit per-request static session
+    /// prefix from `Agent::context_prefix`. The ChatGPT wire puts it once at
+    /// the head of `input` as a `developer` message and omits `instructions`
+    /// when no other System message remains; the API-key wire keeps its
+    /// original instructions-only serialization (prefix included there).
+    fn from_internal_with_prefix(
+        model: &'a str,
+        reasoning_effort: Option<&str>,
+        wire: ResponsesWire,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        image_store: Option<&Path>,
+        static_prefix: Option<&str>,
+    ) -> Self {
+        let systems = messages
             .iter()
             .filter_map(|message| match message {
                 Message::System { content } => Some(content.as_str()),
                 _ => None,
             })
-            .collect::<Vec<_>>()
-            .join("\n\n");
+            .collect::<Vec<_>>();
+        let instructions = match wire {
+            ResponsesWire::ChatGpt => (!systems.is_empty()).then(|| systems.join("\n\n")),
+            ResponsesWire::ApiKey => Some(
+                static_prefix
+                    .into_iter()
+                    .chain(systems.iter().copied())
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+            ),
+        };
         let mut encoded_images = Vec::new();
-        let input = messages.iter().filter_map(|message| match message {
+        let mut input = Vec::new();
+        if wire == ResponsesWire::ChatGpt
+            && let Some(prefix) = static_prefix
+        {
+            input.push(json!({"type":"message","role":"developer","content":[{"type":"input_text","text":prefix}]}));
+        }
+        input.extend(messages.iter().filter_map(|message| match message {
             Message::System { .. } => None,
             // A user message with attached images appends `input_image` parts
             // (image_url is a BARE STRING here, unlike the chat wire's object
@@ -732,7 +811,7 @@ impl<'a> ResponsesRequest<'a> {
                     Some(json!({"type":"function_call_output","call_id":call_id,"output":parts}))
                 }
             }
-        }).flat_map(|value| match value { Value::Array(values) => values, value => vec![value] }).collect();
+        }).flat_map(|value| match value { Value::Array(values) => values, value => vec![value] }));
         let tools = tools.iter().map(|tool| json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters,"strict":false})).collect();
         Self {
             model,

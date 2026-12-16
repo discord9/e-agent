@@ -2714,3 +2714,81 @@ model = "m"
         .unwrap();
     assert_eq!(message.content.as_deref(), Some("seen it"));
 }
+
+#[tokio::test]
+async fn chat_complete_with_prefix_keeps_original_system_message_stream() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let body = read_request(&mut stream).await;
+        reply_sse(
+            &mut stream,
+            &[
+                json!({"choices":[{"delta":{"content":"ok"},"finish_reason":null}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"stop"}]}),
+            ],
+        )
+        .await;
+        body
+    });
+    let model = OpenAiModel::with_timeout(
+        format!("http://{address}/v1"),
+        "".into(),
+        "test".into(),
+        None,
+        false,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let mut configured = ConfiguredModel::chat(model);
+    let messages = [
+        Message::System {
+            content: "[session goal]\ngoal text".into(),
+        },
+        Message::User {
+            content: "hello".into(),
+            images: vec![],
+        },
+    ];
+    let (message, _) =
+        Model::complete_with_prefix(&mut configured, &messages, &[], Some("STATIC PREFIX"), None)
+            .await
+            .unwrap();
+    let body = server.await.unwrap();
+    let expected_messages = [
+        Message::System {
+            content: "STATIC PREFIX".into(),
+        },
+        Message::System {
+            content: "[session goal]\ngoal text".into(),
+        },
+        Message::User {
+            content: "hello".into(),
+            images: vec![],
+        },
+    ];
+    let expected = serde_json::to_value(ChatRequest::from_internal(
+        "test",
+        None,
+        false,
+        false,
+        &expected_messages,
+        &[],
+        None,
+    ))
+    .unwrap();
+    assert_eq!(body, expected);
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert_eq!(body["messages"][0]["content"], "STATIC PREFIX");
+    assert_eq!(body["messages"][1]["role"], "system");
+    assert_eq!(body["messages"][1]["content"], "[session goal]\ngoal text");
+    assert!(
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|message| message["role"] != "developer")
+    );
+    assert_eq!(message.content.as_deref(), Some("ok"));
+}
