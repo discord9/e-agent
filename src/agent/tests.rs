@@ -2545,17 +2545,17 @@ fn context_tags_delegate_completion_notice_with_session_id() {
                 "explicit non-delegate notice must not gain a session tag: {content}"
             );
         }
-        if let Some(sid) = subagent_session_id {
-            if kind == Some("delegate") {
-                assert!(
-                    content.contains(&format!("[session: {sid}]")),
-                    "structured session id must be used: {content}"
-                );
-                assert!(
-                    !content.contains(&format!("[session: {FAKE}]")),
-                    "fake body id must never become the tag: {content}"
-                );
-            }
+        if let Some(sid) = subagent_session_id
+            && kind == Some("delegate")
+        {
+            assert!(
+                content.contains(&format!("[session: {sid}]")),
+                "structured session id must be used: {content}"
+            );
+            assert!(
+                !content.contains(&format!("[session: {FAKE}]")),
+                "fake body id must never become the tag: {content}"
+            );
         }
     }
 }
