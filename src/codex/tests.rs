@@ -972,6 +972,10 @@ async fn responses_request_hot_reloads_disk_login_headers() {
             let request = String::from_utf8_lossy(&request[..count]).to_ascii_lowercase();
             assert!(request.contains(&format!("authorization: bearer {access}")));
             assert!(request.contains(&format!("chatgpt-account-id: {account}")));
+            // No session identity is bound on this model: the cache-key
+            // headers stay absent.
+            assert!(!request.contains("session-id"), "{request}");
+            assert!(!request.contains("x-client-request-id"), "{request}");
             let body = "data: {\"type\":\"response.completed\",\"response\":{}}\n\n";
             stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await.unwrap();
         }
@@ -1010,6 +1014,38 @@ async fn read_request_head(stream: &mut tokio::net::TcpStream) -> String {
             return String::from_utf8_lossy(&buffer).to_ascii_lowercase();
         }
     }
+}
+
+/// Like [`read_request_head`], but also returns the request body as text.
+async fn read_request_head_and_body(stream: &mut tokio::net::TcpStream) -> (String, String) {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let count = stream.read(&mut chunk).await.unwrap();
+        assert!(count > 0, "client closed before sending the request");
+        buffer.extend_from_slice(&chunk[..count]);
+        let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") else {
+            continue;
+        };
+        let head = String::from_utf8_lossy(&buffer[..end]).to_ascii_lowercase();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .expect("request carries Content-Length");
+        if buffer.len() >= end + 4 + length {
+            let body = String::from_utf8_lossy(&buffer[end + 4..end + 4 + length]).to_string();
+            return (head, body);
+        }
+    }
+}
+
+/// Lowercased header value from a [`read_request_head_and_body`] head.
+fn header_value(head: &str, name: &str) -> Option<String> {
+    let prefix = format!("{name}: ");
+    head.lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .map(|value| value.trim().to_owned())
 }
 
 const SSE_COMPLETED: &str = "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n";
@@ -1062,6 +1098,10 @@ async fn api_key_responses_posts_to_base_url_responses_with_plain_bearer() {
         assert!(!head.contains("chatgpt-account-id"), "{head}");
         assert!(!head.contains("originator"), "{head}");
         assert!(!head.contains("user-agent: codex_cli_rs"), "{head}");
+        // Nor the ChatGPT-only cache-key session headers, even with a bound
+        // session identity (set below).
+        assert!(!head.contains("session-id"), "{head}");
+        assert!(!head.contains("x-client-request-id"), "{head}");
         stream
             .write_all(
                 format!(
@@ -1075,6 +1115,7 @@ async fn api_key_responses_posts_to_base_url_responses_with_plain_bearer() {
             .unwrap();
     });
     let mut model = CodexModel::with_api_key_endpoint(&base_url, "sk-test");
+    Model::set_request_session_id(&mut model, "session-identity");
     let (message, usage) = model
         .complete(
             &[Message::User {
@@ -1351,6 +1392,67 @@ fn configured_model_clone_rebinding_isolates_codex_prompt_cache_key() {
     assert!(key(&first).is_some());
     assert!(key(&second).is_some());
     assert_ne!(key(&first), key(&second));
+}
+
+#[tokio::test]
+async fn chatgpt_responses_sends_the_prompt_cache_key_as_session_headers_on_every_attempt() {
+    // The ChatGPT Responses wire sends a `session-id` and an
+    // `x-client-request-id` header carrying exactly the body's
+    // `prompt_cache_key`, on the first attempt and on the retry after a
+    // transient 503.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/responses", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut keys = Vec::new();
+        for attempt in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (head, body) = read_request_head_and_body(&mut stream).await;
+            let parsed: Value = serde_json::from_str(&body).unwrap();
+            let body_key = parsed["prompt_cache_key"]
+                .as_str()
+                .expect("attempt body carries prompt_cache_key")
+                .to_owned();
+            assert_eq!(
+                header_value(&head, "session-id").as_deref(),
+                Some(body_key.as_str())
+            );
+            assert_eq!(
+                header_value(&head, "x-client-request-id").as_deref(),
+                Some(body_key.as_str())
+            );
+            keys.push(body_key);
+            let response = if attempt == 0 {
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    SSE_COMPLETED.len(),
+                    SSE_COMPLETED
+                )
+            };
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+        assert_eq!(keys[0], keys[1], "retry changed the cache key");
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+        endpoint,
+    );
+    Model::set_request_session_id(&mut model, "session-identity");
+    model
+        .complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+            }],
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+    server.await.unwrap();
 }
 
 #[test]

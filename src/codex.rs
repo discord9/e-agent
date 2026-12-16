@@ -309,6 +309,14 @@ impl CodexModel {
             if let Some(bearer) = bearer.as_deref() {
                 builder = builder.bearer_auth(bearer);
             }
+            // Mirror the body's session-scoped `prompt_cache_key` into the two
+            // ChatGPT Responses headers. The key is `None` on the API-key wire
+            // and until a session identity is bound, so nothing is sent there.
+            if let Some(key) = request.prompt_cache_key.as_deref() {
+                builder = builder
+                    .header("session-id", key)
+                    .header("x-client-request-id", key);
+            }
             if let Some(account_id) = account_id.as_deref() {
                 builder = builder
                     .header("ChatGPT-Account-ID", account_id)
