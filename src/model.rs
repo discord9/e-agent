@@ -99,6 +99,10 @@ impl Model for ConfiguredModel {
         }
     }
 
+    fn configured_snapshot(&self) -> Option<ConfiguredModel> {
+        Some(self.clone())
+    }
+
     async fn complete(
         &mut self,
         messages: &[Message],

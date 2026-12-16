@@ -439,18 +439,19 @@ fn completed_rejection<T>(outcome: &WaitOutcome<anyhow::Result<T>>) -> Option<&I
 /// the retry notice as TRANSIENT presentation events (never a durable
 /// `SessionEntry`, never provider context), then make the failed request's
 /// image hashes sticky for the rest of this live session so later request
-/// copies skip them too.
+/// copies skip them too. The shared mirror is updated under the same lock as
+/// the events so a `fork` child spawned afterwards inherits them.
 fn recover_image_rejection(
     agent: &mut Agent,
     rejection: &ImageRejection,
     shared: &Arc<Mutex<Shared>>,
 ) {
-    {
-        let mut shared = shared.lock().unwrap();
-        shared.emit_presentation(AgentEvent::Error(rejection.to_string()));
-        shared.emit_presentation(AgentEvent::Display(IMAGE_RETRY_NOTICE.into()));
-    }
     agent.omit_images(rejection.hashes.iter().cloned());
+    let omitted = agent.omitted_images().clone();
+    let mut shared = shared.lock().unwrap();
+    shared.emit_presentation(AgentEvent::Error(rejection.to_string()));
+    shared.emit_presentation(AgentEvent::Display(IMAGE_RETRY_NOTICE.into()));
+    shared.omitted_images = omitted;
 }
 
 /// The one-shot image-free retry's own failure is labelled; a successful
@@ -678,8 +679,8 @@ pub enum SessionCommand {
     Compact,
     /// Runtime model switch (web/TUI `/model <profile>`): the caller
     /// resolves the profile to a concrete model and its context window;
-    /// the runner installs both on the agent together and remembers the
-    /// profile as the session's live routing identity.
+    /// the runner installs both on the agent together and snapshots the
+    /// installed model (profile key, wire model, effort, window) for `fork`.
     SwitchModel {
         profile: String,
         model: Box<dyn Model>,
@@ -799,6 +800,35 @@ pub struct WebAttach {
     pub status_live: watch::Receiver<SessionStatus>,
 }
 
+/// Snapshot of the model a runtime `/model` switch installed on a session's
+/// live Agent. A `fork` child inherits it verbatim instead of re-resolving
+/// the profile against the current config (a reload may have edited or
+/// deleted the profile, or repointed the same name).
+#[derive(Clone)]
+pub(crate) struct InstalledModel {
+    /// The installed configured model (profile key, wire model, reasoning
+    /// effort and provider settings), or `None` when the installed `dyn
+    /// Model` cannot be represented — fork admission then fails closed
+    /// instead of guessing.
+    pub(crate) model: Option<crate::model::ConfiguredModel>,
+    /// The context window installed with the model.
+    pub(crate) context_window: Option<u64>,
+}
+
+/// The parent state a `fork` child inherits, read together under the session
+/// mutex so a model switch and an image rejection cannot tear across two
+/// reads.
+#[derive(Clone)]
+pub(crate) struct ForkState {
+    /// The model a runtime `/model` switch installed on the live Agent, or
+    /// `None` while the startup request-head model still applies.
+    pub(crate) live_model: Option<InstalledModel>,
+    /// Image hashes the installed model's provider already rejected in this
+    /// live session (sorted); empty until a rejection and cleared by every
+    /// model switch.
+    pub(crate) omitted_images: Vec<String>,
+}
+
 #[derive(Clone, serde::Serialize)]
 pub struct WebReplayEvent {
     pub event: AgentEvent,
@@ -854,11 +884,18 @@ struct Shared {
     /// Latest goal snapshot, mirrored from the runner for UI reads
     /// (REPL `/goal`, TUI GoalBar, web `GET /api/sessions/{id}/goal`).
     goal: Option<crate::agent::GoalSnapshot>,
-    /// The session's live routing identity — `(profile key, context window)`
-    /// installed by a runtime `/model` switch — or `None` while the startup
-    /// model still applies. Fork admission reads it so a forked child never
-    /// inherits the model captured when the parent was built.
-    live_model: Option<(String, Option<u64>)>,
+    /// The model a runtime `/model` switch installed on this session's Agent
+    /// — the configured snapshot (profile key, wire model, effort) or an
+    /// unrepresentable model — plus its window, or `None` while the startup
+    /// request-head model still applies. Fork admission reads it so a child
+    /// inherits what the parent actually runs on, never a config
+    /// re-resolution or the stale build-time head.
+    live_model: Option<InstalledModel>,
+    /// Image hashes omitted from request copies after a live rejection;
+    /// mirrors the Agent's live omission set so a same-model `fork` child
+    /// inherits it. Cleared by every model replacement (the Agent's
+    /// `set_model` clears the set the replacement model does not own).
+    omitted_images: HashSet<String>,
     /// Goal-admission state only: ids of this session's own live
     /// `delegate`/btw children whose completion is not durably committed yet.
     /// Registered at spawn (before the wrapper's work runs) and released only
@@ -1099,13 +1136,19 @@ impl WeakSessionHandle {
         true
     }
 
-    /// The session's live model identity — `(profile key, context window)`
-    /// installed by the last runtime `/model` switch — or `None` while the
-    /// startup model still applies. A `fork` delegate reads it so the child
-    /// runs and reports the parent's CURRENT model, never the one captured
-    /// when the parent was built.
-    pub fn live_model(&self) -> Option<(String, Option<u64>)> {
-        self.shared.upgrade()?.lock().unwrap().live_model.clone()
+    /// The live parent state a `fork` delegate inherits: the model a runtime
+    /// `/model` switch installed on the parent's Agent (`None` while the
+    /// startup request-head model still applies) and the hashes of images
+    /// the installed model's provider already rejected, read under one lock.
+    pub(crate) fn fork_state(&self) -> Option<ForkState> {
+        let shared = self.shared.upgrade()?;
+        let shared = shared.lock().unwrap();
+        let mut omitted_images: Vec<String> = shared.omitted_images.iter().cloned().collect();
+        omitted_images.sort_unstable();
+        Some(ForkState {
+            live_model: shared.live_model.clone(),
+            omitted_images,
+        })
     }
 
     /// Test-only: this session's registered Goal children, so spawn-path
@@ -1468,7 +1511,7 @@ impl SessionHandle {
     }
     /// Switch the session's model and context window at runtime. The caller
     /// resolves the profile (web/TUI `/model`); the runner installs both from
-    /// its next call on.
+    /// its next call on and snapshots the installed model for `fork`.
     pub fn switch_model(&self, profile: &str, model: Box<dyn Model>, context_window: Option<u64>) {
         let mut shared = self.shared.lock().unwrap();
         if shared.commands_open
@@ -1673,6 +1716,7 @@ pub(crate) fn session_test_channel() -> (
         pending_questions: std::collections::HashMap::new(),
         goal: None,
         live_model: None,
+        omitted_images: HashSet::new(),
         goal_children: std::collections::HashSet::new(),
     }));
     let (commands, receiver) = mpsc::unbounded_channel();
@@ -2165,6 +2209,9 @@ impl SessionRunner {
         // the agent (resume fold: newest GoalUpdated wins — reuse the
         // agent's own fold instead of a second reverse scan).
         let goal = agent.goal();
+        // A fork child starts with the parent's live omitted-image set; mirror
+        // it so its own shared state matches its Agent from the start.
+        let omitted_images = agent.omitted_images().clone();
         // Resume has no live producer yet; seed the explicit web projection
         // from durable typed events without interpreting display text.
         let latest_usage = replay.iter().rev().find_map(|item| match &item.event {
@@ -2189,6 +2236,7 @@ impl SessionRunner {
             pending_questions: std::collections::HashMap::new(),
             goal,
             live_model: None,
+            omitted_images,
             goal_children: std::collections::HashSet::new(),
         }));
         let handler_shared = shared.clone();
@@ -3297,19 +3345,13 @@ impl SessionRunner {
                 Steering::None
             }
             SessionCommand::SwitchModel {
-                profile,
+                profile: _,
                 model,
                 context_window,
             } => {
                 // Instant, not queued: the new model applies to the next
                 // model call (a call already in flight keeps its model).
-                self.agent.set_model(model, context_window);
-                // A different model sees a different context: the rounds the
-                // wait detectors were citing no longer exist for it.
-                self.poll_watch.invalidate();
-                // The live routing identity a fork child must inherit; the
-                // request head captured at build time is stale from here on.
-                self.shared.lock().unwrap().live_model = Some((profile, context_window));
+                self.install_model(model, context_window);
                 Steering::None
             }
             SessionCommand::Cancel => {
@@ -3596,21 +3638,39 @@ impl SessionRunner {
         for command in pending {
             match command {
                 SessionCommand::SwitchModel {
-                    profile,
+                    profile: _,
                     model,
                     context_window,
-                } => {
-                    self.agent.set_model(model, context_window);
-                    // A different model sees a different context: the rounds
-                    // the detectors were citing no longer exist for it, so
-                    // nothing may be carried across the switch.
-                    self.poll_watch.invalidate();
-                    self.shared.lock().unwrap().live_model = Some((profile, context_window));
-                }
+                } => self.install_model(model, context_window),
                 other => deferred.push(other),
             }
         }
         deferred
+    }
+
+    /// Install one runtime `/model` switch on the Agent and snapshot it for
+    /// `fork`: the installed configured model (profile key, wire model,
+    /// reasoning effort, provider settings) plus its window, or an empty
+    /// snapshot when the installed `dyn Model` cannot be represented. A fork
+    /// inherits that snapshot verbatim, so a config reload that edits or
+    /// deletes the profile (or repoints the same name) never changes what a
+    /// child runs on, and `set_model`'s omission clear is mirrored so a child
+    /// on the replacement starts with the untouched request.
+    fn install_model(&mut self, model: Box<dyn Model>, context_window: Option<u64>) {
+        let installed = InstalledModel {
+            model: model.configured_snapshot(),
+            context_window,
+        };
+        self.agent.set_model(model, context_window);
+        // A different model sees a different context: the rounds the wait
+        // detectors were citing no longer exist for it, so nothing may be
+        // carried across the switch.
+        self.poll_watch.invalidate();
+        let mut shared = self.shared.lock().unwrap();
+        shared.live_model = Some(installed);
+        // `set_model` cleared the Agent's omitted-image set; mirror the clear
+        // so a fork on the replacement model does not skip the old images.
+        shared.omitted_images.clear();
     }
 
     fn has_work(&self) -> bool {

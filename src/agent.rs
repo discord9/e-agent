@@ -1315,6 +1315,15 @@ pub trait Model: Send {
     fn wire_request_images(&self, messages: &[Message]) -> Vec<ImagePart> {
         ordered_request_images(messages)
     }
+
+    /// A cloneable snapshot of the concrete configured model behind this
+    /// trait object — profile key, wire model, reasoning effort and provider
+    /// settings — when it can be represented for a forked child. Default:
+    /// `None`, an unrepresentable model; fork admission then fails closed
+    /// instead of guessing from a profile name.
+    fn configured_snapshot(&self) -> Option<crate::model::ConfiguredModel> {
+        None
+    }
 }
 
 #[async_trait]
@@ -1503,8 +1512,9 @@ pub struct Agent {
     /// Image hashes omitted from provider REQUEST COPIES after a live
     /// image-related rejection (see [`Self::omit_rejected_images`]).
     /// Transient request-layer state: never persisted, never reconstructed
-    /// from history, and cleared only when the model is replaced
-    /// ([`Self::set_model`]).
+    /// from history, cleared when the model is replaced
+    /// ([`Self::set_model`]), and inherited by a same-model `fork` child
+    /// (seeded through [`Self::omit_images`]).
     omitted_images: HashSet<String>,
     /// Ordered image references of the request that produced the current
     /// tool-call batch: the images [`Model::wire_request_images`] reports the
@@ -1724,16 +1734,26 @@ impl Agent {
         self.last_observed_context_input = 0;
         self.auto_compacted = false;
         // A replacement model gets the untouched request again — including a
-        // same-profile replacement. The omission set is live-session state,
-        // never derived from history.
+        // same-profile replacement (the set belongs to the replaced model).
+        // A fork on the replacement model therefore starts empty; only a
+        // same-model fork inherits the live set.
         self.omitted_images.clear();
     }
 
     /// Union the image hashes of a failed request into the live omission set
     /// (see [`Self::omit_rejected_images`]). Called by the runner after a
-    /// qualifying image rejection; transient request-layer state only.
+    /// qualifying image rejection, and by a `fork` child seeding the set it
+    /// inherits from the same installed model; transient request-layer state
+    /// only.
     pub(crate) fn omit_images(&mut self, hashes: impl IntoIterator<Item = String>) {
         self.omitted_images.extend(hashes);
+    }
+
+    /// The live image-omission set (see [`Self::omit_images`]). The runner
+    /// mirrors it into the session's shared state so a same-model `fork`
+    /// child inherits it.
+    pub(crate) fn omitted_images(&self) -> &HashSet<String> {
+        &self.omitted_images
     }
 
     /// Remove image references whose hash a live image rejection omitted from

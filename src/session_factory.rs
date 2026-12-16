@@ -317,10 +317,9 @@ pub struct SessionBuild {
     pub local_permit: LocalSessionPermit,
 }
 
-/// Shared body of [`SessionFactory::resolve_profile`] and the live fork-model
-/// resolver: resolve one profile against the CURRENT config, honoring the
-/// startup `--base-url`/`--model` overrides. Split out of the method so a
-/// `'static` closure can resolve a profile without capturing the factory.
+/// Shared body of [`SessionFactory::resolve_profile`]: resolve one profile
+/// against the CURRENT config, honoring the startup `--base-url`/`--model`
+/// overrides.
 fn resolve_profile_from(
     reloadable: &Arc<RwLock<ReloadableState>>,
     base_url: Option<String>,
@@ -692,22 +691,6 @@ impl SessionFactory {
             profile,
             effort,
         )
-    }
-
-    /// Resolve a model profile by name at FORK time — the `fork` delegate's
-    /// child runs on the parent's current model, so a parent `/model <profile>`
-    /// switch (which only updates the live agent) must not leave the child on
-    /// the build-time model. `None` when the profile cannot be resolved (no
-    /// config, unknown profile); the fork then fails closed instead of
-    /// silently using the stale model. The effort level is the profile's own
-    /// configured default: the live identity carries the profile name only.
-    pub fn fork_model_resolver(&self) -> crate::delegate::ForkModelSource {
-        let reloadable = self.reloadable.clone();
-        let base_url = self.base_url.clone();
-        let model = self.model.clone();
-        Arc::new(move |profile: &str| {
-            resolve_profile_from(&reloadable, base_url.clone(), model.clone(), profile, None).ok()
-        })
     }
 
     /// Every switchable model profile name (`[models]` keys + `[roles]`
@@ -1231,10 +1214,12 @@ impl SessionFactory {
                 .expect("main request head initialized")
                 .clone()
         }));
-        // A forked child runs on the parent's CURRENT model: after a runtime
-        // `/model` switch the request head above is stale, so the fork asks
-        // the runner for its live identity and re-resolves that profile here.
-        delegate = delegate.with_fork_model_source(self.fork_model_resolver());
+        // A forked child runs on the parent's INSTALLED model: after a
+        // runtime `/model` switch the request head above is stale, so the
+        // fork reads that snapshot (profile key, wire model, effort, window)
+        // from the runner instead of re-resolving the profile against the
+        // current config, which a reload may have edited, deleted or
+        // repointed. No resolver is bound here.
         let subagent_sessions = delegate.sessions();
         tools.push(Box::new(crate::delegate::SendMessage::parent(
             subagent_sessions.clone(),
