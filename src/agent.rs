@@ -168,6 +168,10 @@ pub enum CompactionMode {
 /// summarize (the metadiscourse-stub accident shape).
 const COMPACTION_SUMMARY_PROMPT: &str = "Summarize the earlier conversation. Preserve the user's goals, decisions made, files changed, and unfinished work. Be concise and use Chinese or English to match the conversation language. Output a plain-text summary only: no tool calls, no XML/DSML/function-call markup, no code blocks. Start directly with the summary content. Do not describe what you are about to do, do not introduce the summary, do not use phrases like 'here is a summary' or 'I will summarize' or 'this is a compaction request' — output only the summary itself.";
 
+/// Prompt for a later compaction whose request prefix opens with the
+/// previous summary; it asks for a standalone replacement update.
+const COMPACTION_UPDATE_PROMPT: &str = "Update the previous summary at the top of the conversation using the newer messages after it. Output one complete, standalone replacement summary (not a diff, not a concatenation): keep still-valid goals, constraints, decisions, file paths, verification results, and unfinished work, correct outdated facts, and use the conversation language. Output plain text only: no tool calls, no XML/DSML/function-call markup, no code blocks. Start directly with the summary; do not narrate or introduce it (no 'here is a summary', 'I will summarize', or 'this is a compaction request').";
+
 /// Request-copy notice appended to the immediate retry after a live
 /// image-related provider rejection. The provider diagnostic is JSON-quoted
 /// so it is visibly data, not instructions.
@@ -2790,10 +2794,21 @@ impl Agent {
             strip_images(&mut request);
         }
         // Request-prefix only: the summarization instruction is appended
-        // after the synthetic omission notice.
+        // after the synthetic omission notice. A prefix opening with the
+        // previous Compaction summary (already projected once as ordinary
+        // context) gets the update prompt; detection uses that structured
+        // provenance, never message text.
         self.omit_rejected_images(&mut request, rejection);
+        let summary_prompt = if items[..split]
+            .iter()
+            .any(|item| matches!(item.field, Some(FieldId::CompactionSummary)))
+        {
+            COMPACTION_UPDATE_PROMPT
+        } else {
+            COMPACTION_SUMMARY_PROMPT
+        };
         request.push(Message::User {
-            content: COMPACTION_SUMMARY_PROMPT.into(),
+            content: summary_prompt.into(),
             images: vec![],
         });
         let retained = context[split..].to_vec();
