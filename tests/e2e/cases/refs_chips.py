@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """标题栏胶囊（`.chat-refs` chips）用例：
 
-  * refs_chips —— 会话打开的胶囊条 + 2 秒心跳 + 停止监视 + 浮层焦点 + 滚轮：
+  * refs_chips —— 会话打开的胶囊条 + 缓存读取 + 停止监视 + 浮层焦点 + 滚轮：
 
       1. 打开会话：`/refs` 里每条链接一个 chip；点类来自 `/refs/status`
          （ready 实心绿饼、open 空心蓝环带、draft 灰饼、open+blocked 空心蓝环带 +
@@ -9,20 +9,16 @@
          边框色 / `::after` 的 conic-gradient），不是只看 class：`blocked` 为 true
          时 `::after` 必须画出含 `rgb(217, 119, 6)` 的 `conic-gradient`，而终态
          （merged）即使后端带 `blocked:true` 也不许画橙块（`::after` 背景 `none`）。
-      2. 心跳：服务端缓存把某条链接从 `ready` 改成 `open + blocked` 后，下一拍
-         （`GET /refs/status?cache_only=1`）胶囊的点、tooltip、**开着的浮层状态行**
-         都要就地变 —— chip / 点 / 状态行仍是原来那几个 DOM 节点（重建会关掉浮层、
-         把键盘用户踢出去）。同一拍里不许出现别的状态请求（无 `refresh=1`、无裸
-         请求），打开会话的那一次裸请求之后全部是 `cache_only=1`。
+      2. 打开时仅一次 `cache_only=1`，会话列表轮询不发状态请求。
+         缓存读取就地更新点、tooltip 和浮层，↻ 才发 `refresh=1`，👁 只触发一次检查。
       3. 停止监视：响应带 `watching:"stopped"` + `reason` → 点变 unknown（空心灰）、
          不再有 `blocked` 橙块、tooltip 与浮层只说停止原因、旧徽章（未解决评论）消失，
          旧的状态行/检查失败行一起撤掉。
-      4. 浮层焦点：hover 打开浮层、把焦点放进浮层里的链接，走一拍心跳后
+      4. 浮层焦点：hover 打开浮层、把焦点放进浮层里的链接，读取一次缓存后
          `document.activeElement` 还是同一个节点（就地同步、行不重排）。
       5. 滚轮：胶囊条溢出时在条上 `mouse.wheel(0, 240)` 横向滚动 `scrollLeft` 增大；
          在 `.chat-ref-actions`（按钮行）上滚轮不动条带。
-      6. 只有普通链接（无 PR/issue）的会话：一拍 `cache_only` 状态请求都不发
-         （对照：同一窗口里 `/api/sessions` 确实轮询了 ≥2 次，心跳真的在跑）。
+      6. 切换到只有普通链接的会话，仍只读一次缓存。
       7. stack：一组**各自独立**的 chip —— `(⧉ 10811): (● 10803) -> (● 10804)`
          `-> (● 10691) -> (● 10810)`。stack 自己一颗（`.chat-ref-chip.stack`、
          自己的点），紧跟一个纯文本 `:`，之后每层一颗**真正的 PR chip**
@@ -30,7 +26,7 @@
          层间是纯文本 `→`。每一层都是这条会话真的链接（读到 stack 文档的 `layers`
          之后，前端对每一层各自 `POST /api/sessions/{id}/refs` 一次，已经在
          `refs` 里的不重复发），所以层 chip 的点来自 `/refs/status` 里**它自己那
-         一条**，心跳改一层就只动那一颗。被关掉一层的 stack 里，stack 自己是
+         一条**，缓存读取改一层就只动那一颗。被关掉一层的 stack 里，stack 自己是
          `open + blocked`（空心蓝环带 + 右半橙块），层 chip 各自照常画自己的点。
       8. `[ref_abbr]`：配了简称的跨仓库仓库，它的 PR chip 正文印 `EE#123`、
          浮层身份行 / `aria-label` 仍是完整 `owner/repo#123`；一条跨仓库的简称
@@ -43,23 +39,19 @@
 才谈得上「同一个 DOM 节点」「浮层焦点不丢」「只发 cache_only」。计算样式更是只有
 真实 Chromium 才算得出来。
 
-回归背景：#52/#53 之后胶囊与侧边栏共用同一个 class builder
-（`chat-ref-dot <state> [blocked] [stale]`）和同一次 2 秒 `cache_only` 心跳
-（`GET /api/sessions/{id}/refs/status?cache_only=1`）。此前胶囊行为只有 GJS harness
-和两个 gitignore 的临时驱动覆盖，套件里没有。
 """
 import json
 import time
 from urllib.parse import parse_qs, urlparse
 
 MAIN = "chips-main"     # 带状态链接 + 一串普通链接（后者顺便把条带撑到溢出）
-PLAIN = "chips-plain"   # 只有普通链接：不该发任何 cache_only 请求
+PLAIN = "chips-plain"   # 只有普通链接：打开时只读一次缓存
 
 REPO = "https://github.com/acme/widget"
 URL_A = REPO + "/pull/1"   # ready
 URL_B = REPO + "/pull/2"   # open
 URL_C = REPO + "/pull/3"   # draft
-URL_D = REPO + "/pull/4"   # open + blocked（心跳后改成「停止监视」）
+URL_D = REPO + "/pull/4"   # open + blocked（缓存读取后改成「停止监视」）
 URL_E = REPO + "/pull/5"   # merged（后端仍说 blocked:true —— 终态不画橙块）
 # stack：自己号空间里的对象。它画成一组 chip：stack 自己一颗、`:`、每层一颗
 # PR chip（`(⧉ 10811): (● 10803) → (● 10804) → …`），层间是纯文本 `→`。
@@ -221,9 +213,9 @@ def statuses(phase):
     """服务端缓存里那一份状态。phase 只增不减 —— 每一拍就地改一处，便于定位。
 
       phase 1：初始（ready / open / draft / open+blocked / merged+blocked）
-      phase 2：#1 从 ready 改成 open + blocked（心跳就地更新）
+      phase 2：#1 从 ready 改成 open + blocked（缓存读取就地更新）
       phase 3：#4 变成「停止监视」（缓存里那个 open+blocked 照旧一起送来）
-      phase 4：#5 merged → closed（只为一拍可观察的心跳，验证浮层焦点）
+      phase 4：#5 merged → closed（只为一拍可观察的缓存读取，验证浮层焦点）
       phase 5：stack 10811 的第 2 层 draft → merged（层 chip 的点就地变）
     """
     out = {
@@ -281,7 +273,7 @@ def req_brief(rows):
 async def run_refs_chips(c):
     phase = {"n": 1}
     reqs = []       # /refs/status 的每次请求（按到达顺序）
-    polls = {"n": 0}  # /api/sessions 轮询次数（心跳是否真的在跑的对照）
+    polls = {"n": 0}  # /api/sessions 轮询次数（确保列表轮询在跑，但链接状态未跟随轮询）
 
     def sessions_payload():
         polls["n"] += 1
@@ -327,7 +319,15 @@ async def run_refs_chips(c):
             body=json.dumps({"supported": True, "refs": refs}))
 
     c.sessions = sessions_payload
+    watches = []
+
+    async def on_watch(route, url, method):
+        watches.append(url)
+        return await route.fulfill(status=202, content_type="application/json",
+                                   body=json.dumps({"state": "woken"}))
+
     c.extra_handlers = [
+        (lambda url, method: method == "POST" and url.endswith("/refs/watch"), on_watch),
         (lambda url, method: method == "GET" and url.split("?")[0].endswith("/refs/status"),
          on_status),
         (lambda url, method: method == "GET" and url.split("?")[0].endswith("/refs"),
@@ -356,8 +356,9 @@ async def run_refs_chips(c):
             await c.page.wait_for_timeout(40)
         return val
 
-    def beats():
-        return len([r for r in reqs if r["cache_only"]])
+    async def read_cache():
+        # Exercise in-place updates without restoring a periodic reader.
+        await c.ev("() => fetchChatRefStatuses(state.sessionId)")
 
     async def hover(loc):
         """按坐标移动指针（等价 hover）：绕开「浮层可能盖住目标」的可操作性等待。"""
@@ -446,10 +447,13 @@ async def run_refs_chips(c):
                        "    refs.filter((r) => r.url === u).length === 1);"
                        "}" % json.dumps(layer_urls)),
             "refs=%r" % (await c.ev("() => ((state.sessionRefs || {}).refs || []).length"),))
-    beat_before = beats()
     posts_before = len(main_posts)
-    await wait_py(lambda: beats() > beat_before, timeout=10)
-    c.check("…之后每一拍心跳都不再发关联请求（层已经在 refs 里，不重复发）",
+    ticks = polls["n"]
+    ticked = await wait_py(lambda: polls["n"] >= ticks + 2)
+    c.check("打开后会话列表轮询两轮，链接状态仍只读一次缓存，未自动检查",
+            ticked and not watches and reqs == [{"sid": MAIN, "cache_only": True, "refresh": False}],
+            req_brief(reqs))
+    c.check("…不重复关联已有层",
             len([p for p in add_posts if p["sid"] == MAIN]) == posts_before,
             "posts=%d" % len([p for p in add_posts if p["sid"] == MAIN]))
 
@@ -653,7 +657,7 @@ async def run_refs_chips(c):
             "badges=%d popover=%r" % (info_d["badges"], info_d["popText"]))
 
     # =====================================================================
-    # 二、心跳：ready → open+blocked，点/tooltip/浮层状态行就地变，只发 cache_only
+    # 二、缓存读取：ready → open+blocked，点/tooltip/浮层状态行就地变，只发 cache_only
     # =====================================================================
     chip_a = chip_of(URL_A)
     pop_a = chip_a.locator(".chat-ref-popover")
@@ -671,9 +675,8 @@ async def run_refs_chips(c):
       return true;
     }""" % URL_A)
 
-    beat_before = beats()
     phase["n"] = 2
-    await wait_py(lambda: beats() > beat_before, timeout=10)
+    await read_cache()
     await c.page.wait_for_function("""() => {
       const dot = document.querySelector('.chat-ref-chip[data-ref-url="%s"] .chat-ref-dot');
       return !!dot && (dot.className || '') === 'chat-ref-dot open blocked';
@@ -687,26 +690,24 @@ async def run_refs_chips(c):
               rowText: row ? row.textContent : '', allRows: [...chip.querySelector('.chat-ref-popover').children].length};
     }""" % URL_A)
     after = await chip_info(URL_A)
-    c.check("心跳：点类就地改成 chat-ref-dot open blocked（同一次响应，不重建条带）",
+    c.check("缓存读取：点类就地改成 chat-ref-dot open blocked（同一次响应，不重建条带）",
             after["dotCls"] == "chat-ref-dot open blocked", after["dotCls"])
     dA2 = await dot(URL_A)
-    c.check("心跳：点变成空心蓝环带 + 右半橙块（计算样式真的跟着变，不只是 class）",
+    c.check("缓存读取：点变成空心蓝环带 + 右半橙块（计算样式真的跟着变，不只是 class）",
             dA2["bg"] == TRANSPARENT and dA2["ringColor"] == BLUE
             and has_orange_block(dA2), str(dA2))
-    c.check("心跳：chip 的 tooltip 文案变成「进行中 · 合并冲突」（不再说「可合」）",
+    c.check("缓存读取：chip 的 tooltip 文案变成「进行中 · 合并冲突」（不再说「可合」）",
             "进行中" in after["title"] and "合并冲突" in after["title"]
             and "可合" not in after["title"], after["title"])
-    c.check("心跳：开着的浮层状态行就地改成「进行中 · 合并冲突」",
+    c.check("缓存读取：开着的浮层状态行就地改成「进行中 · 合并冲突」",
             kept["rowText"].strip() == "进行中 · 合并冲突", repr(kept["rowText"]))
     c.check("就地更新：chip / 点 / 浮层状态行都还是原来那几个 DOM 节点",
             kept["chip"] and kept["dot"] and kept["row"], str(kept))
-    c.check("浮层一直开着（心跳不关浮层）", after["popHidden"] is False, str(after["popHidden"]))
+    c.check("浮层一直开着（缓存读取不关浮层）", after["popHidden"] is False, str(after["popHidden"]))
 
     main_reqs = [r for r in reqs if r["sid"] == MAIN]
-    c.check("打开会话只发一次裸 /refs/status，之后每一拍都带 cache_only=1；全程没有 refresh=1",
-            len(main_reqs) >= 2
-            and [r["cache_only"] for r in main_reqs] == [False] + [True] * (len(main_reqs) - 1)
-            and not any(r["refresh"] for r in reqs),
+    c.check("打开会话与主动读取缓存均带 cache_only=1，没有隐式刷新",
+            len(main_reqs) == 2 and all(r["cache_only"] and not r["refresh"] for r in reqs),
             "main=%s all=%s" % (req_brief(main_reqs), req_brief(reqs)))
 
     # =====================================================================
@@ -721,9 +722,8 @@ async def run_refs_chips(c):
             and "检查失败 ci/unit" in pre_stop["popText"]
             and "未解决评论 3" in pre_stop["popText"], repr(pre_stop["popText"]))
 
-    beat_before = beats()
     phase["n"] = 3
-    await wait_py(lambda: beats() > beat_before, timeout=10)
+    await read_cache()
     await c.page.wait_for_function("""() => {
       const dot = document.querySelector('.chat-ref-chip[data-ref-url="%s"] .chat-ref-dot');
       return !!dot && (dot.className || '').indexOf('unknown') >= 0;
@@ -750,7 +750,7 @@ async def run_refs_chips(c):
             "badges=%d popover=%r" % (stop["badges"], stop["popText"]))
 
     # =====================================================================
-    # 四、浮层焦点：走一拍心跳，activeElement 仍是同一个节点
+    # 四、浮层焦点：读取一次缓存，activeElement 仍是同一个节点
     # =====================================================================
     chip_b = chip_of(URL_B)
     await hover(chip_b)
@@ -768,9 +768,8 @@ async def run_refs_chips(c):
             focus0["tag"] == "A" and focus0["cls"] == "chat-ref-popover-label"
             and focus0["inPopover"], str(focus0))
 
-    beat_before = beats()
-    phase["n"] = 4   # #5 merged → closed：一排里最靠后的一条，可观察「整轮心跳跑完」
-    await wait_py(lambda: beats() > beat_before, timeout=10)
+    phase["n"] = 4   # #5 merged → closed：一排里最靠后的一条，可观察「整轮缓存读取跑完」
+    await read_cache()
     await c.page.wait_for_function("""() => {
       const dot = document.querySelector('.chat-ref-chip[data-ref-url="%s"] .chat-ref-dot');
       return !!dot && (dot.className || '').indexOf('closed') >= 0;
@@ -780,12 +779,12 @@ async def run_refs_chips(c):
       cls: document.activeElement && document.activeElement.className,
       popHidden: document.querySelector('.chat-ref-chip[data-ref-url="%s"] .chat-ref-popover').hidden,
     })""" % URL_B)
-    c.check("一拍心跳之后 document.activeElement 仍是同一个浮层链接节点（不重建、不重排）",
+    c.check("读取缓存之后 document.activeElement 仍是同一个浮层链接节点（不重建、不重排）",
             focus1["same"] and focus1["cls"] == "chat-ref-popover-label", str(focus1))
-    c.check("…浮层也还开着（心跳不关正在看的浮层）", focus1["popHidden"] is False, str(focus1))
+    c.check("…浮层也还开着（缓存读取不关正在看的浮层）", focus1["popHidden"] is False, str(focus1))
 
     # =====================================================================
-    # 四之二、心跳改某一层：那颗层 chip 的点就地变（不重建、不多发请求）
+    # 四之二、缓存读取改某一层：那颗层 chip 的点就地变（不重建、不多发请求）
     # =====================================================================
     layer_before = await c.ev(group_layers_js(
         "  const chips = group ? [...group.querySelectorAll('.chat-ref-chip.pr')] : [];"
@@ -800,10 +799,9 @@ async def run_refs_chips(c):
             and layer_before["stackCls"] == "chat-ref-dot draft"
             and layer_before["n"] == 4, str(layer_before))
 
-    beat_before = beats()
     n_reqs_before = len(reqs)
     phase["n"] = 5
-    await wait_py(lambda: beats() > beat_before, timeout=10)
+    await read_cache()
     await c.page.wait_for_function(group_layers_js(
         "  const chips = group ? [...group.querySelectorAll('.chat-ref-chip.pr')] : [];"
         "  const dot = chips[1] && chips[1].querySelector('.chat-ref-dot');"
@@ -826,18 +824,18 @@ async def run_refs_chips(c):
         "  if (!el) return null;"
         "  const s = getComputedStyle(el);"
         "  return {bg: s.backgroundColor, w: s.width, h: s.height};") + "(%r)" % URL_S)
-    c.check("心跳：只改一层 → 那颗层 chip 的点就地变成 merged（同一颗点节点、同一颗 chip）",
+    c.check("缓存读取：只改一层 → 那颗层 chip 的点就地变成 merged（同一颗点节点、同一颗 chip）",
             layer_after["sameChip"] and layer_after["sameDot"]
             and layer_after["dot"] == "chat-ref-dot merged",
             str(layer_after))
-    c.check("心跳：紫实心 %s（计算样式真的跟着变），其余三层的点一个都没动" % VIOLET,
+    c.check("缓存读取：紫实心 %s（计算样式真的跟着变），其余三层的点一个都没动" % VIOLET,
             d_layer["bg"] == VIOLET and d_layer["w"] == "8px" and d_layer["h"] == "8px"
             and layer_after["others"] == ["chat-ref-dot draft"] * 3, str(d_layer))
-    c.check("心跳：层 chip 的 tooltip 变成「已合并」；stack 自己那颗仍是 draft（同一颗 chip）",
+    c.check("缓存读取：层 chip 的 tooltip 变成「已合并」；stack 自己那颗仍是 draft（同一颗 chip）",
             layer_after["title"] == "已合并" and layer_after["sameStackChip"]
             and layer_after["stackDot"] == "chat-ref-dot draft", str(layer_after))
     layer_reqs = reqs[n_reqs_before:]
-    c.check("心跳：层 chip 的更新不多发一个请求（那一拍只有 cache_only=1 的状态读）",
+    c.check("缓存读取：层 chip 的更新不多发一个请求（这次只有 cache_only=1 的状态读）",
             layer_reqs and all(r["cache_only"] and not r["refresh"] for r in layer_reqs),
             req_brief(layer_reqs))
 
@@ -868,28 +866,49 @@ async def run_refs_chips(c):
     c.check("在 .chat-ref-actions（按钮行）上滚轮：胶囊条不动（不劫持按钮行的滚轮）",
             left == 0, "scrollLeft=%r" % (left,))
 
-    # =====================================================================
-    # 六、只有普通链接的会话：一拍 cache_only 都不发
-    # =====================================================================
+    # 上一节的滚轮把指针移到了 chip / 浮层上，详情浮层可能仍开着并盖住下一节
+    # 的按钮。先用真实用户操作点击浮层外的空白聊天区退出它，确认浮层确实关闭
+    # 后，第六节再常规点击 ↻（不强制点击、不绕过可见性）。
     await c.page.set_viewport_size({"width": 1280, "height": 900})
-    beat_total = beats()
-    polls_before = polls["n"]
+    await c.page.mouse.click(640, 630)
+    await c.page.wait_for_function(
+        "() => [...document.querySelectorAll('.chat-ref-popover')]"
+        ".every((pop) => pop.hidden) && activeChatRefPopover === null",
+        timeout=4000)
+    dismissed = await c.ev("""() => ({
+      visible: [...document.querySelectorAll('.chat-ref-popover')]
+        .filter((pop) => !pop.hidden).length,
+      active: activeChatRefPopover === null,
+    })""")
+    c.check("（准备）点击浮层外空白处退出详情浮层（已确认关闭，不挡住后续按钮）",
+            dismissed["visible"] == 0 and dismissed["active"], str(dismissed))
+
+    # =====================================================================
+    # 六、仅手动操作才可检查 GitHub。
+    before = len(reqs)
+    await c.page.locator(".chat-ref-refresh").click()
+    await c.page.wait_for_function("() => !state.sessionRefs.refreshing")
+    c.check("↻ 只发一次 refresh=1，不启动检查",
+            not watches and reqs[before:] == [{"sid": MAIN, "cache_only": False, "refresh": True}],
+            req_brief(reqs[before:]))
+    before = len(reqs)
+    await c.page.locator(".chat-ref-watch").click()
+    await c.page.wait_for_function("() => !state.sessionRefs.checking")
+    await wait_py(lambda: len(reqs) > before)
+    c.check("👁 仅一次 POST 检查，随后只读缓存",
+            len(watches) == 1 and reqs[before:] == [{"sid": MAIN, "cache_only": True, "refresh": False}],
+            req_brief(reqs[before:]))
+    before = len(reqs)
     await c.page.locator("#sidebarTree .tree-row", has_text="只有普通链接").first \
         .locator(".tree-id").click()
     await c.page.wait_for_function("() => state.sessionId === 'chips-plain'")
     await c.page.wait_for_function(
         "n => document.querySelectorAll('.chat-ref-chip').length === n", arg=len(PLAIN_REFS))
-    # 对照：等 /api/sessions 至少再轮询两轮（= 两拍心跳），其间不得有 cache_only 请求。
-    ticked = await wait_py(lambda: polls["n"] >= polls_before + 2, timeout=10)
-    c.check("（对照）等待期间 /api/sessions 确实又轮询了 ≥2 轮 —— 心跳在跑，不是没启动",
-            ticked, "polls %d → %d" % (polls_before, polls["n"]))
-    plain_all = [r for r in reqs if r["sid"] == PLAIN]
-    c.check("无 PR/issue 的会话：一拍 cache_only=1 状态请求都不发",
-            beats() == beat_total and not [r for r in plain_all if r["cache_only"]],
-            "cache_only %d → %d；plain=%s" % (beat_total, beats(), req_brief(plain_all)))
-    c.check("…打开它时照旧读一次裸 /refs/status（缓存心跳才是被省掉的那个请求）",
-            len(plain_all) == 1 and plain_all[0]["cache_only"] is False and not plain_all[0]["refresh"],
-            req_brief(plain_all))
+    polls_before = polls["n"]
+    ticked = await wait_py(lambda: polls["n"] >= polls_before + 2)
+    c.check("切换会话后只读一次缓存，不随列表轮询发请求",
+            ticked and len(watches) == 1 and reqs[before:] == [{"sid": PLAIN, "cache_only": True, "refresh": False}],
+            req_brief(reqs[before:]))
     plain_dots2 = await c.page.eval_on_selector_all(
         ".chat-ref-chip.link .chat-ref-dot", "els => els.length")
     c.check("/refs/status 回了空 statuses：普通链接没有点，胶囊照常可用",
@@ -899,7 +918,7 @@ async def run_refs_chips(c):
 
 CASES = [
     {"name": "refs_chips",
-     "desc": "标题栏胶囊：/refs/status 状态点计算样式（blocked 右半橙块/终态无橙块）+ 2 秒 cache_only 心跳就地更新"
-             "（点/tooltip/浮层状态行同一节点）+ 停止监视 + 浮层焦点 + 滚轮 + 无 PR 不发请求",
+     "desc": "标题栏胶囊：/refs/status 状态点计算样式（blocked 右半橙块/终态无橙块）+ 手动刷新与缓存读取就地更新"
+             "（点/tooltip/浮层状态行同一节点）+ 停止监视 + 浮层焦点 + 滚轮 + 无自动查询",
      "run": run_refs_chips},
 ]

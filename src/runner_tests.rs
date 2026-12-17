@@ -22160,7 +22160,7 @@ async fn aborting_the_session_kills_an_in_flight_gh_child() {
         }),
         vec![Box::new(KeepAliveTool { sender: None })],
     );
-    let (runner, _handle) = SessionRunner::new(
+    let (runner, handle) = SessionRunner::new(
         agent,
         store.clone(),
         root.into(),
@@ -22169,11 +22169,11 @@ async fn aborting_the_session_kills_an_in_flight_gh_child() {
     );
     let runner = runner
         .with_background_tasks(background.clone())
-        .with_ref_watch_interval(std::time::Duration::from_millis(20))
         .with_ref_watch_program(script.display().to_string())
         .with_ref_watch();
     let mut task = runner.start(None);
 
+    manual_check(&handle).await;
     // Wait until the `gh` child is really alive.
     let pid_path = root.join("child.pid");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -22265,7 +22265,6 @@ async fn aborting_the_session_aborts_its_pr_watcher() {
     );
     let runner = runner
         .with_background_tasks(background.clone())
-        .with_ref_watch_interval(std::time::Duration::from_millis(50))
         .with_ref_watch_program("/nonexistent/gh-for-e-agent-ref-watch".into())
         .with_ref_watch();
     let mut task = runner.start(None);
@@ -22428,12 +22427,12 @@ printf 'HTTP/2.0 200 OK\r\nEtag: %s\r\n\r\n%s' "$current" "$body"
     );
     let runner = runner
         .with_background_tasks(background.clone())
-        .with_ref_watch_interval(std::time::Duration::from_millis(25))
         .with_ref_watch_program(script.display().to_string())
         .with_ref_watch();
     let (_, mut events, _status) = handle.attach();
     let mut task = runner.start(None);
 
+    manual_check(&handle).await;
     // Baseline: the main document, the aggregate decision, and the PR's
     // reviews.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -22451,6 +22450,7 @@ printf 'HTTP/2.0 200 OK\r\nEtag: %s\r\n\r\n%s' "$current" "$body"
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     std::fs::write(root.join("mode"), "red").unwrap();
+    manual_check(&handle).await;
 
     let mut seen = Vec::new();
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -22503,7 +22503,8 @@ printf 'HTTP/2.0 200 OK\r\nEtag: %s\r\n\r\n%s' "$current" "$body"
         "never persisted as a user prompt"
     );
 
-    // Let a few more polls run: the now-304 main document produces no turn.
+    // The next explicit check sees a 304 and produces no turn.
+    manual_check(&handle).await;
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     assert_eq!(
         calls.lock().unwrap().len(),
@@ -22616,8 +22617,19 @@ fn gh_calls(root: &std::path::Path) -> usize {
         .count()
 }
 
-/// Wait until the fixture stops being asked anything: the start-up baseline
-/// poll is over and (at an hour's cadence) nothing else will poll.
+#[cfg(all(unix, feature = "sqlite"))]
+async fn manual_check(handle: &SessionHandle) {
+    let reply = handle
+        .watch_refs_now()
+        .expect("runner accepts manual check");
+    let wake = tokio::time::timeout(std::time::Duration::from_secs(5), reply)
+        .await
+        .expect("watcher did not answer")
+        .expect("watcher exited");
+    assert_eq!(wake, Some(crate::ref_watch::Wake::Polled));
+}
+
+/// Wait until the explicit baseline check settles.
 #[cfg(all(unix, feature = "sqlite"))]
 async fn settle(root: &std::path::Path) -> usize {
     let mut last = usize::MAX;
@@ -22637,7 +22649,7 @@ async fn settle(root: &std::path::Path) -> usize {
     }
 }
 
-/// `👁` "check now": with an hour between scheduled polls, an explicit wake must
+/// `👁` "check now": an explicit wake must
 /// poll IMMEDIATELY — and that poll is one ordinary tick, so a real change
 /// behind it fires exactly one notice (never a second path, never a duplicate).
 #[cfg(all(unix, feature = "sqlite"))]
@@ -22681,14 +22693,14 @@ async fn a_check_now_wake_polls_immediately_and_reports_the_change_once() {
     );
     let runner = runner
         .with_background_tasks(background.clone())
-        .with_ref_watch_interval(std::time::Duration::from_secs(3600))
         .with_ref_watch_program(script.display().to_string())
         .with_ref_watch();
     let (_, mut events, _status) = handle.attach();
     let mut task = runner.start(None);
 
+    manual_check(&handle).await;
     let baseline = settle(root).await;
-    // The hour-long cadence is the whole point: no timer poll is coming.
+    // A transition stays unobserved until the next wake.
     std::fs::write(root.join("mode"), "red").unwrap();
     assert_eq!(gh_calls(root), baseline, "nothing may poll before the wake");
 
@@ -22752,6 +22764,32 @@ async fn a_check_now_wake_polls_immediately_and_reports_the_change_once() {
     task.abort();
 }
 
+/// A queued check whose HTTP client timed out is no longer authorized.
+#[cfg(all(unix, feature = "sqlite"))]
+#[tokio::test]
+async fn a_dropped_check_reply_does_not_start_gh() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let script = check_now_gh(root);
+    let session = format!("watch-expired-{}", crate::session::new_id());
+    let store = check_now_store(&session, root).await;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (reply, expired) = tokio::sync::oneshot::channel();
+    tx.send(reply).unwrap();
+    drop(expired);
+    drop(tx);
+    crate::ref_watch::watch(
+        store,
+        root.into(),
+        session,
+        script.display().to_string(),
+        |_| panic!("no notice expected"),
+        rx,
+    )
+    .await;
+    assert_eq!(gh_calls(root), 0);
+}
+
 /// Control for the test above: without a wake, the same setup polls NOTHING in
 /// the same short window — so the wake test cannot be passing on the timer.
 #[cfg(all(unix, feature = "sqlite"))]
@@ -22787,19 +22825,18 @@ async fn without_a_wake_the_same_setup_polls_nothing() {
     );
     let runner = runner
         .with_background_tasks(background.clone())
-        .with_ref_watch_interval(std::time::Duration::from_secs(3600))
         .with_ref_watch_program(script.display().to_string())
         .with_ref_watch();
     let mut task = runner.start(None);
 
-    let baseline = settle(root).await;
+    let baseline = 0;
     std::fs::write(root.join("mode"), "red").unwrap();
-    // Longer than the wake test's whole deadline: a timer poll would show up.
+    // Neither opening the session nor remaining idle may start gh.
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     assert_eq!(
         gh_calls(root),
         baseline,
-        "an hour's cadence must poll nothing inside this window"
+        "no startup baseline or periodic check is allowed"
     );
     assert_eq!(calls.lock().unwrap().len(), 0, "and no automatic turn");
     let loaded = store.load(root, &session).await.unwrap();
@@ -22857,11 +22894,11 @@ async fn a_rate_limited_watcher_is_not_woken_into_a_request() {
         SessionRunner::new(agent, store, root.into(), session, IdlePolicy::WaitForInput);
     let runner = runner
         .with_background_tasks(background.clone())
-        .with_ref_watch_interval(std::time::Duration::from_secs(3600))
         .with_ref_watch_program(script.display().to_string())
         .with_ref_watch();
     let mut task = runner.start(None);
 
+    manual_check(&handle).await;
     let baseline = settle(root).await;
     assert_eq!(baseline, 1, "one rate-limited read ends the baseline poll");
 

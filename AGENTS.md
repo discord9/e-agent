@@ -170,7 +170,7 @@ working `bwrap` (other platforms skip visibly by name); CI probes `bwrap --unsha
 - Fork `.git` guard lasts the whole session life (resume/own compaction too) for zero-copy and copy-based layouts, from stored session rows, not the compaction-bounded head.
 - Zero-copy fork compaction clamps the retained tail to the inherited boundary.
 - Streaming Markdown: raw accumulation (`acc.assistantText`) is the source of truth; whole-bubble `renderMarkdown` on a bounded throttle, one DOM rewrite per frame, no incremental parser.
-- Session links/watcher hold no persisted state (60-second in-memory `gh` cache; watcher = one disposable session background task).
+- Session link status is manual only: no startup, add-time, periodic, or retry fetches. Default GET reads last-known memory; only explicit `refresh=1` or POST watch checks GitHub. Watch state is process-local.
 - History keyset cursor `(event_time, workspace_id, session_id, seq)` + query digest; byte-budgeted pages can carry `next_cursor` with fewer than `limit`.
 - Image indices are per-request (1 = last) over the current slice via validated cache hashes; never durable or reusable across turns, no subagent forwarding, only processed results write cache, decode bounded from header (12000 px/side, 16000000 total).
 

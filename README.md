@@ -362,7 +362,7 @@ The `/api` surface (JSON except SSE):
 | GET | `/api/tasks` | running background tasks, all sessions |
 | DELETE | `/api/sessions/{id}/tasks/{task_id}` | cancel one background task |
 | GET | `/api/sessions/{id}/tasks/{task_id}/output` | full output of a running bash task |
-| GET | `/api/sessions/{id}/refs/status` | per-link chip state + detail, `gh`-backed 60 s memory cache; `?cache_only=1` returns the last observation (state, `blocked`, `state_age_secs`, `watching: "stopped"` + `reason` when stopped) without `gh` (2 s heartbeat); stack entries add `layers` (`{number, state, draft, title, head_ref}`, bottom → top, absent when unread); sidebar `refs[]` never carries them |
+| GET | `/api/sessions/{id}/refs/status` | only `?refresh=1` asks `gh`; default and `cache_only=1` (wins over refresh) return the last observation (state, `blocked`, `state_age_secs`, `watching: "stopped"` + `reason` when stopped) without `gh`; stack entries add `layers` (`{number, state, draft, title, head_ref}`, bottom → top, absent when unread); sidebar `refs[]` never carries them |
 | POST | `/api/sessions/{id}/refs/watch` | "check now": wake the live session's PR watcher for one ordinary poll (202 `woken` / `nothing` / `rate-limited`, 409 when there is no watcher) |
 | GET | `/api/refs/search?number=29` | ids of this workspace's sessions whose stored link IS PR/issue 29 (`…/pull/29` or `…/issues/29`); `supported: false` on JSONL — the sidebar filter's number union |
 
@@ -432,19 +432,19 @@ plain links have no dot/status.
 Stacks are a group of chips, one per openable thing, e.g. `(⧉ 10811): (● 10803) → (● 10804) → (● 10691)`: a stack chip with one dot for the
 WHOLE stack, `:`, then one ordinary PR chip per layer (own dot/state, `/pull/N` link), `->` between layers;
 `⧉` (never `#`) prints `⧉ 10811` and shortens like `#27` in the session's own repo. Each missing layer is
-linked via `POST /api/sessions/{id}/refs` (one call, canonical `/pull/<n>` URL) once; a removed layer is never re-added by the
-heartbeat, and a stack that lost a layer only adds. The layer chip has its own `×` (the stack's
-`×` drops stack and layers), status row, PR heartbeat and watcher; order is the stack document's
+linked locally via `POST /api/sessions/{id}/refs` (one call per canonical `/pull/<n>` URL) when the UI reads
+stack layers from cache or a manual refresh. Adding these links does not query GitHub. The layer chip has its own `×` (the stack's
+`×` drops stack and layers), status row and manual PR check; order is the stack document's
 order (bottom → top). A layer's dot is its own link status; the stack's dot/line come from one `gh api repos/{owner}/{repo}/stacks/{N}`
 read: all merged → `merged`; all closed unmerged → `closed`; `open: false` → `closed`; else the bottom-most unlanded
 layer (`draft`/`open`) decides and is named in the detail row (`底层 #10803 草稿`; state line e.g.
 `草稿 · 4 层 · 4 草稿 · 底层 #10803 草稿`). Bad layer data or an open layer with a merge time → `unknown`; no
-`ready`/`approved` for stacks; the only stack blocker is `层已关闭`. The 2-second heartbeat updates dots in
-place; only a changed link set redraws the strip. A stack link is never watched or in sidebar `refs`; its
+`ready`/`approved` for stacks; the only stack blocker is `层已关闭`. A stack link is never watched or in sidebar `refs`; its
 layers are. Old plain-link stack URLs are repaired on connect.
 
-Statuses come from `gh`, cached in memory 60 s per (repo, number), never persisted; read on opening
-links, on add (immediate, non-blocking), and on retry/header refresh. Failed is `unknown` (muted ring);
+GitHub status is **manual only**. Opening, restoring or switching sessions and adding URLs do not
+query GitHub. Last-known observations and their ages are held in memory only. Resolving an explicitly
+entered number can still use `gh` to identify the link. Failed is `unknown` (muted ring);
 never observed has no dot. Clicking opens the link; failed offers `重试`, never-observed `查询状态`, header
 `↻` refreshes all links without a model turn. `👁` wakes the **watcher** for one ordinary poll now
 (not a chip refresh) with transient banner; no watcher (subagent, closed) → 409. Tools report `status`
@@ -454,23 +454,21 @@ only from the memory cache (a miss omits it; no `gh` call): failed `"unknown"`, 
 
 ### PR/issue watcher
 
-Live sessions watch linked open PRs/issues: one hidden task in the session background registry polls
-every five minutes; `403`/`429` pauses until `X-RateLimit-Reset`. `👁` (one `POST /api/sessions/{id}/refs/watch`) runs one ordinary tick of the SAME loop
-now (skipping only the unresolved count's wait for an unstated value); it never bypasses a rate
-limit (during `403`/`429` it sends no request and reports the reset).
+`👁` (`POST /api/sessions/{id}/refs/watch`) checks the live session's linked PRs/issues once.
+There is no startup check, interval, or automatic retry. `403`/`429` blocks further checks until
+`X-RateLimit-Reset`; a blocked check reports the reset without contacting GitHub.
 
-Only transitions become a turn: checks all-passing/pending → failing, review
+The following changes can start a turn: checks all-passing/pending → failing, review
 changes-requested/approved, merge, close, new comments/reviews. Unchanged state produces nothing;
-several changes in one poll coalesce. Merged/closed links are dropped and never polled. First
-observation (including restarts) is a silent baseline (state + comment watermark); adding a live
-link uses the same silent fetch and produces no turn.
+several changes in one poll coalesce. Merged/closed links are dropped and never polled. The first manual
+check after linking or restart establishes the baseline (state and comment watermark); it cannot
+report transitions that occurred before that check.
 
 The unresolved review-thread count is the one VALUE notice: announced when it changes (`0 → N`, `N → M`,
-`N → 0`, `3 → 3+ → 3`) and never restated by timer or `👁`. Shapes: `PR owner/repo#27 有 3 条未解决评论`, `PR owner/repo#27 当前无未解决评论`, `PR owner/repo#27 未解决评论已清零` (last only if a count was READ
+`N → 0`, `3 → 3+ → 3`) and never repeated by `👁`. Shapes: `PR owner/repo#27 有 3 条未解决评论`, `PR owner/repo#27 当前无未解决评论`, `PR owner/repo#27 未解决评论已清零` (last only if a count was READ
 positive before; unknown→zero is the neutral first). Past the first page prints `3+` as a floor
-(never paged); `3+` and `3` are distinct, each stated once. Baseline threads are stated ONCE thirty
-minutes after baseline, then quiet. Unreadable counts are never stated ("not read" is not `0`). The
-add-time baseline is that first page, not the chip's total. `👁` answers a value differing from the
+(never paged); `3+` and `3` are distinct, each stated once. Unreadable counts are never stated ("not read" is not `0`).
+`👁` answers a value differing from the
 last announced (`当前无未解决评论` included) without waiting, never repeating it.
 
 The notice is durable (dim in the transcript, user-shaped for the model), arms one ordinary model
@@ -641,8 +639,8 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
   never complete.
 - MCP is local stdio servers only: no remote HTTP/SSE, OAuth, resources, prompts, or server restart.
 - Session links have no webhooks, dedicated scheduler/process, or persisted watcher state (watcher =
-  one session background task, polls open PR/issue links every five minutes, rate-limit-aware, drops
-  merged/closed). Chip state is a 60-second in-memory `gh` read (`unknown` on failure); plain links have no
+  one session background task waiting for manual checks, rate-limit-aware, drops
+  merged/closed). Chip state is an in-memory observation (`unknown` on failure); plain links have no
   status. Unresolved counts have no reminder loop/snooze/mute/repeat/per-link schedule/count history
   — a value is stated once per distinct displayed `(count, floor)` not yet announced.
 - No stack watcher, GraphQL `stack`/`stackEntry`, per-layer DESCRIBE read, or sidebar layer expansion: one REST

@@ -516,7 +516,7 @@
      对象。它是这条链上的**第一颗** chip（`(⧉ 10811): (● 10803) -> …`）。 */
   .chat-ref-chip.stack { border-color: var(--base01); }
   /* 一条 stack 链接画成一组 chip：stack 自己一颗、纯文本 `:`、每层一颗今天的
-     PR chip、层间纯文本 `→`。组只是「这几颗属于同一条 stack」的那段 DOM（心跳
+     PR chip、层间纯文本 `→`。组只是「这几颗属于同一条 stack」的那段 DOM（刷新时
      按组同步），它自己**不是一个盒子**：`display: contents` 让里面的 chip 仍然
      是条带上的直接 flex 项目，间距照旧由 `.chat-ref-scroll` 的 gap 给出 —— 组里
      的 chip 看起来和条带上任何一颗 chip 一模一样，没有新缩进、没有新边框。 */

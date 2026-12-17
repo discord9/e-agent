@@ -1,5 +1,5 @@
-//! The PR/issue watcher: a live session's linked open refs are polled every
-//! five minutes, and a real change becomes ONE automatic model turn.
+//! Manual PR/issue checks: only an explicit wake may read GitHub.
+//! A change can start one automatic model turn.
 //!
 //! The transport is the existing durable `SessionEntry::Notice` projection:
 //! the transcript shows a notice (never a user bubble) while the model reads
@@ -22,18 +22,15 @@
 //! - The first observation of a link is a SILENT baseline: it records the
 //!   current state and the comment watermark and emits nothing for the past.
 //!   A restart never replays what changed while the process was down.
-//! - An added link's baseline is the ADD-TIME observation of that link in
-//!   that session, captured once and handed over through a PENDING slot the
-//!   add reserves BEFORE its row exists. A link whose baseline is still in
-//!   flight is waited for (bounded, and only during that link's own turn),
-//!   never silently replaced by the watcher's own later read — that is how a
-//!   close right after an add used to vanish. The same slot is what tells a
-//!   fresh add apart from a restart: a restart has no pending add at all.
-//! - A removal invalidates a watch (and the terminal marker) it owned, so an
-//!   unlink → close → re-add never reports a close that happened while the
-//!   link was absent, and an unlink → re-add is watched again. Ownership is
-//!   ONE SESSION's row: unlinking a pull request in another session leaves
-//!   this watcher's baseline untouched.
+//! - Adding a link is local. Its first manual check establishes a baseline.
+//! - A removal invalidates a watch (and the terminal marker) it owned — even
+//!   a read already in flight when the unlink happened, or a result collected
+//!   before another link's read finished: that result belongs to a lifetime
+//!   that ended, so it is never announced and the next check re-baselines the
+//!   re-added link. Thus an unlink → close → re-add never reports a close
+//!   that happened while the link was absent, and an unlink → re-add is
+//!   watched again. Ownership is ONE SESSION's row: unlinking a pull request
+//!   in another session leaves this watcher's baseline untouched.
 //! - Notifications are new activity only: a transition or a new comment or
 //!   review after the baseline. Nothing re-announces a state that was already
 //!   true when the baseline was taken. Comments are matched by ID against a
@@ -63,10 +60,7 @@
 //!   deterministically unreadable, so three consecutive such reads emit ONE
 //!   notice that names the real reason and stop watching that link — the chip
 //!   keeps printing why, and a manual refresh is the one retry it gets.
-//! - Five minutes is a default cadence, not a rule: a frontend "check now"
-//!   wake runs the same tick immediately — same staging, same baselines, same
-//!   notice rules, same cursor advancement. It arrives through the session's
-//!   existing command channel. It is never a way around a rate limit: while a
+//! - A manual check never bypasses rate limits: while a
 //!   `403`/`429` window is in force the watcher issues nothing and reports
 //!   that state (and its reset) instead.
 //!
@@ -86,9 +80,6 @@ use tokio::time::Instant;
 
 use crate::link_status::{self, ReviewDecision, THREAD_PAGE, Target};
 use crate::session_store::SessionStore;
-
-/// One poll every five minutes, the cadence the owner asked for.
-pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// One `gh` call may not hang the watcher for longer than this.
 const GH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -168,8 +159,7 @@ pub(crate) struct Reply {
 /// The fetch seam: production runs `gh`, tests answer from a fixture.
 pub(crate) type Fetch = dyn Fn(Request) -> BoxFuture<'static, Reply> + Send + Sync;
 
-/// What one explicit "check now" wake did. It is the wake's own answer, not a
-/// new kind of poll: a woken watcher runs the same tick the timer would.
+/// What one explicit "check now" wake did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wake {
     /// The watcher polled its links (whatever that poll then found).
@@ -225,6 +215,9 @@ impl Unwhole {
     /// The chip's ONE detail line for a stopped link. The state word belongs
     /// to the dot, so this line has to carry both the reason and what it means
     /// for the link — never the bare `UNKNOWN` of a read that merely failed.
+    /// Only the test-only status path renders it; production's chip reads
+    /// [`reason`](Self::reason) through [`stopped_reason`].
+    #[cfg(test)]
     fn detail(self) -> &'static str {
         match self {
             Self::Cap => "无法完整读取：列表超过可读取上限（已停止监视）",
@@ -300,7 +293,9 @@ fn take_resume(key: &str) -> bool {
 
 /// The chip's detail line for a link whose watch gave up, or `None` when it is
 /// not stopped. Reuses the existing `state`/`detail` shape: nothing new on the
-/// wire.
+/// wire. Only the test-only status path and tests read it; production's
+/// [`stopped_reason`] keeps the user-visible reason.
+#[cfg(test)]
 pub(crate) fn unreadable(key: &str) -> Option<&'static str> {
     locks()
         .get(key)
@@ -1132,6 +1127,7 @@ impl Watcher {
 
     /// Poll every currently linked open PR/issue once. Returns exactly one
     /// message for the whole burst, or `None` when nothing changed.
+    #[cfg(test)]
     pub(crate) async fn poll(
         &mut self,
         links: &[Target],
@@ -1189,8 +1185,9 @@ impl Watcher {
                 watch.incomplete = 0;
             }
         }
-        let mut lines = Vec::new();
+        let mut lines: Vec<(String, String)> = Vec::new();
         let mut stopped = Vec::new();
+        let mut stops = Vec::new();
         let mut rate_limited = None;
         // The links whose baseline is settled are polled FIRST: waiting for a
         // fresh add's observation must never delay a link that is already
@@ -1201,7 +1198,20 @@ impl Watcher {
             .filter(|watch| watch.pending.is_none() && !watch.stopped)
         {
             let step = watch.poll(fetch, tick, wall).await;
-            if let Some(reset_at) = record(step, watch, &mut lines, &mut stopped) {
+            // The link may have been unlinked (and even re-added) while this
+            // read was in flight. Its answer describes a lifetime that ended:
+            // it must not notify or mark the link. A rate limit is GitHub's,
+            // not the link's, so it still pauses the watcher.
+            if link_status::unlinked(&self.session, watch.link.key()) {
+                match step {
+                    Step::RateLimited { reset_at } => {
+                        rate_limited = Some(reset_at);
+                        break;
+                    }
+                    _ => continue,
+                }
+            }
+            if let Some(reset_at) = record(step, watch, &mut lines, &mut stopped, &mut stops) {
                 rate_limited = Some(reset_at);
                 break;
             }
@@ -1217,17 +1227,33 @@ impl Watcher {
                 // silent read instead of freezing the poll.
                 if let Some(wait) = watch.pending.take()
                     && let Some((at, status)) = wait.resolve().await
-                    && let Some(baseline) = &status.watch
                 {
-                    watch.seed(at, baseline);
-                    if baseline.terminal.is_some() {
-                        // Added already terminal: dropped here, never polled.
-                        stopped.push(watch.link.key().to_owned());
+                    if link_status::unlinked(&self.session, watch.link.key()) {
                         continue;
                     }
+                    if let Some(baseline) = &status.watch {
+                        watch.seed(at, baseline);
+                        if baseline.terminal.is_some() {
+                            // Added already terminal: dropped here, never polled.
+                            stopped.push(watch.link.key().to_owned());
+                            continue;
+                        }
+                    }
+                }
+                if link_status::unlinked(&self.session, watch.link.key()) {
+                    continue;
                 }
                 let step = watch.poll(fetch, tick, wall).await;
-                if let Some(reset_at) = record(step, watch, &mut lines, &mut stopped) {
+                if link_status::unlinked(&self.session, watch.link.key()) {
+                    match step {
+                        Step::RateLimited { reset_at } => {
+                            rate_limited = Some(reset_at);
+                            break;
+                        }
+                        _ => continue,
+                    }
+                }
+                if let Some(reset_at) = record(step, watch, &mut lines, &mut stopped, &mut stops) {
                     rate_limited = Some(reset_at);
                     break;
                 }
@@ -1240,21 +1266,31 @@ impl Watcher {
             // the instant it may not poll before.
             self.paused_reset_at = Some(wall.timestamp() + wait.as_secs() as i64);
         }
+        // Retroactively key-filter too: a link can be unlinked while ANOTHER
+        // link's read or add wait is still awaited, AFTER this tick already
+        // recorded its lines (or its stop). Those belong to a lifetime that
+        // ended, so they must not be sent or marked; the next sync rebuilds
+        // the watch from the new add instead of reusing this baseline.
+        lines.retain(|(key, _)| !link_status::unlinked(&self.session, key));
+        stopped.retain(|key| !link_status::unlinked(&self.session, key));
+        // A new stopped reason is committed only for a lifetime that survived:
+        // writing it eagerly would leave the chip reporting a stop for a link
+        // this session already unlinked (and a naive cleanup must not touch a
+        // stop another session legitimately owns).
+        stops.retain(|(key, _)| !link_status::unlinked(&self.session, key));
+        for (key, reason) in stops {
+            if let Some(watch) = self.links.iter_mut().find(|watch| watch.link.key() == key) {
+                watch.stopped = true;
+            }
+            stop(&key, reason);
+        }
         for key in stopped {
             self.done.insert(key);
         }
         self.links
             .retain(|watch| !self.done.contains(watch.link.key()));
+        let lines: Vec<String> = lines.into_iter().map(|(_, line)| line).collect();
         (!lines.is_empty()).then(|| render(&lines))
-    }
-
-    /// How long the loop may sleep after a poll. A rate-limit window that
-    /// outlives the normal cadence wins.
-    pub(crate) fn next_wait(&self, interval: Duration, now: Instant) -> Duration {
-        match self.paused_until {
-            Some(until) if until > now => (until - now).max(interval),
-            _ => interval,
-        }
     }
 
     /// What an explicit "check now" may do right now. `Some` is the state to
@@ -1310,12 +1346,14 @@ impl Watcher {
                     // The new watch consumes the lifetime token: from here on
                     // its baseline describes the link that is linked NOW. A
                     // stop belongs to the lifetime it described, so a REBUILT
-                    // watch (unlink → re-add) takes that lifetime's reason with
-                    // it: the new one gets its own count. A brand-new watch
-                    // clears nothing, because a stop another session left is
-                    // that session's to consume.
+                    // watch whose OLD watch was actually stopped (unlink →
+                    // re-add) takes that lifetime's reason with it: the new one
+                    // gets its own count. A watch that never committed a stop
+                    // clears nothing, because a global reason another session
+                    // left is that session's to keep.
+                    let stopped_here = replaced.as_ref().is_some_and(|watch| watch.stopped);
                     link_status::consume_unlink(&self.session, key);
-                    if replaced.is_some() {
+                    if stopped_here {
                         forget_stop(key);
                     }
                     let pending = (!initial)
@@ -1329,9 +1367,11 @@ impl Watcher {
     }
 }
 
-/// Fold one watch's step into the poll's outputs: the lines to render, the
-/// keys whose watch just finished, and — as `Some(reset_at)` — the rate limit
-/// that pauses the whole watcher.
+/// Fold one watch's step into the poll's outputs: the lines to render (each
+/// keyed by its link, so a later unlink can drop it), the keys whose watch
+/// just finished, the stops this tick would commit (also keyed, committed
+/// only after the tick's lifetime filter), and — as `Some(reset_at)` — the
+/// rate limit that pauses the whole watcher.
 ///
 /// It also owns the one counter that has to survive a failed poll: consecutive
 /// DETERMINISTIC incompleteness. A successful observation of any kind resets
@@ -1339,8 +1379,9 @@ impl Watcher {
 fn record(
     step: Step,
     watch: &mut LinkWatch,
-    lines: &mut Vec<String>,
+    lines: &mut Vec<(String, String)>,
     stopped: &mut Vec<String>,
+    stops: &mut Vec<(String, Unwhole)>,
 ) -> Option<Option<i64>> {
     // Whatever this step is, it spends the retry a manual refresh asked for.
     let retry = std::mem::take(&mut watch.resumed);
@@ -1352,14 +1393,18 @@ fn record(
             }
             // One notice, then the link is never polled again: a read that can
             // never be whole must not leave the link permanently blind and
-            // silently healthy.
-            watch.stopped = true;
-            stop(watch.link.key(), reason);
+            // silently healthy. The stop itself is deferred to the tick's
+            // lifetime filter, so a link unlinked while another link is still
+            // awaited does not leave a stale reason behind.
+            stops.push((watch.link.key().to_owned(), reason));
             if !retry {
-                lines.push(format!(
-                    "无法完整读取 {}（{}），已停止监视该链接。",
-                    label(&watch.link),
-                    reason.reason()
+                lines.push((
+                    watch.link.key().to_owned(),
+                    format!(
+                        "无法完整读取 {}（{}），已停止监视该链接。",
+                        label(&watch.link),
+                        reason.reason()
+                    ),
                 ));
             }
             None
@@ -1368,15 +1413,17 @@ fn record(
             watch.incomplete = 0;
             None
         }
-        Step::Emit(mut emitted) => {
+        Step::Emit(emitted) => {
             watch.incomplete = 0;
-            lines.append(&mut emitted);
+            let key = watch.link.key().to_owned();
+            lines.extend(emitted.into_iter().map(|line| (key.clone(), line)));
             None
         }
-        Step::EmitStop(mut emitted) => {
+        Step::EmitStop(emitted) => {
             watch.incomplete = 0;
-            lines.append(&mut emitted);
-            stopped.push(watch.link.key().to_owned());
+            let key = watch.link.key().to_owned();
+            lines.extend(emitted.into_iter().map(|line| (key.clone(), line)));
+            stopped.push(key);
             None
         }
         Step::Stop => {
@@ -1392,14 +1439,12 @@ fn record(
 /// One whole watcher lifetime. It ends when the session's command endpoint is
 /// gone, and the runner aborts the registry task in every other exit path.
 ///
-/// `wake` is the "check now" signal: one wake is ONE ordinary tick of the same
-/// loop, run immediately instead of after `interval`. A wake never runs a
-/// different poll path, and never bypasses a rate limit.
+/// Wait for an explicit request before even listing links. No startup read,
+/// timer, or automatic retry, including after a rate limit expires.
 pub(crate) async fn watch<S>(
     store: SessionStore,
     root: PathBuf,
     session: String,
-    interval: Duration,
     program: String,
     mut send: S,
     mut wake: mpsc::UnboundedReceiver<WakeReply>,
@@ -1409,11 +1454,7 @@ where
 {
     let fetch: Box<Fetch> = Box::new(gh_fetch(program));
     let mut watcher = Watcher::for_session(&session);
-    // `Some` while one explicit wake is being served. It is answered before
-    // this tick's poll, so a caller learns whether the watcher may poll at all
-    // — never how long `gh` takes.
-    let mut manual: Option<WakeReply> = None;
-    loop {
+    while let Some(reply) = wake.recv().await {
         let wall = Utc::now();
         let now = Instant::now();
         // A pause is decided BEFORE the poll: the poll would return early
@@ -1436,56 +1477,42 @@ where
                 None
             }
         };
-        // A wake runs the same tick, with the one exception the human asked
-        // for: an unresolved value no notice has stated yet is answered NOW
-        // instead of waiting out its own delay.
-        let woken = manual.is_some();
-        if let Some(reply) = manual.take() {
-            let _ = reply.send(Some(match blocked {
-                Some(rate_limited) => rate_limited,
-                None if links.as_ref().is_some_and(Vec::is_empty) => Wake::Nothing,
-                None => Wake::Polled,
-            }));
+        // Acknowledge admission before the (possibly slow) gh commands.
+        let admission = match blocked {
+            Some(rate_limited) => rate_limited,
+            None if links.as_ref().is_some_and(Vec::is_empty) => Wake::Nothing,
+            None => Wake::Polled,
+        };
+        // A queued HTTP wake may have timed out before admission.
+        if reply.send(Some(admission)).is_err() {
+            continue;
         }
-        if let Some(links) = &links {
-            let polled = if woken {
-                watcher.poll_woken(links, &fetch, now, wall).await
-            } else {
-                watcher.poll(links, &fetch, now, wall).await
-            };
-            if let Some(text) = polled
-                && !send(text)
-            {
-                return "PR watcher stopped: session ended".into();
-            }
-        }
-        tokio::select! {
-            () = tokio::time::sleep(watcher.next_wait(interval, now)) => {}
-            // An explicit wake shortens the wait to nothing: the loop simply
-            // runs its ordinary tick again.
-            Some(reply) = wake.recv() => manual = Some(reply),
+        if let Some(links) = links
+            && let Some(text) = watcher.poll_woken(&links, &fetch, now, wall).await
+            && !send(text)
+        {
+            return "PR watcher stopped: session ended".into();
         }
     }
+    "PR watcher stopped: command channel closed".into()
 }
 
 /// Start one watcher in the session's existing background registry. The task
 /// delivers no completion event: its only output is the automatic turn.
 ///
-/// The returned sender is that watcher's "check now" handle. Dropping it (and
-/// every clone) never stops the watcher — it just stops being wakable.
+/// The returned sender is the only trigger for a check.
 pub(crate) fn spawn(
     background: &crate::tools::BackgroundTasks,
     store: SessionStore,
     root: PathBuf,
     session: String,
-    interval: Duration,
     program: String,
     send: impl FnMut(String) -> bool + Send + 'static,
 ) -> Result<(u64, mpsc::UnboundedSender<WakeReply>), String> {
     let (wake, wakes) = mpsc::unbounded_channel();
     background
         .spawn_silent("PR watch".into(), move || async move {
-            watch(store, root, session, interval, program, send, wakes).await
+            watch(store, root, session, program, send, wakes).await
         })
         .map(|id| (id, wake))
 }
@@ -2087,6 +2114,15 @@ mod tests {
     /// One endpoint's 429 answer, with the reset it carried.
     type LimitedReply = Arc<StdMutex<Option<(String, Option<i64>)>>>;
 
+    /// One request path held inside `fetch` until the test releases it. The
+    /// two signals make the block deterministic: `entered` says the poll is
+    /// suspended in this read, and `release` lets it continue.
+    struct Gate {
+        path: String,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
     #[derive(Clone, Default)]
     struct FakeGh {
         responses: Arc<StdMutex<HashMap<String, (String, Value)>>>,
@@ -2103,6 +2139,8 @@ mod tests {
         broken: Arc<StdMutex<Option<String>>>,
         /// 304 answers, so a test can prove a resource was revalidated.
         not_modified: Arc<StdMutex<usize>>,
+        /// One request path to hold open until the test releases it.
+        gate: Arc<StdMutex<Option<Gate>>>,
     }
 
     impl FakeGh {
@@ -2160,12 +2198,38 @@ mod tests {
             *self.not_modified.lock().unwrap()
         }
 
+        /// Hold the FIRST request to `path` until `release` is notified, and
+        /// answer `entered` when that request is being awaited. No sleep or
+        /// scheduling assumption decides when the block starts.
+        fn block_on(&self, path: &str) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            *self.gate.lock().unwrap() = Some(Gate {
+                path: path.to_owned(),
+                entered: entered.clone(),
+                release: release.clone(),
+            });
+            (entered, release)
+        }
+
         fn fetch(&self) -> Box<Fetch> {
             let fake = self.clone();
             Box::new(move |request| {
                 let fake = fake.clone();
                 Box::pin(async move {
                     fake.requests.lock().unwrap().push(request.clone());
+                    let gate = {
+                        let mut slot = fake.gate.lock().unwrap();
+                        if slot.as_ref().is_some_and(|gate| gate.path == request.path) {
+                            slot.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(gate) = gate {
+                        gate.entered.notify_one();
+                        gate.release.notified().await;
+                    }
                     if let Some((status, reset_at)) = *fake.forced.lock().unwrap() {
                         return Reply {
                             status,
@@ -2675,11 +2739,7 @@ mod tests {
             1,
             "one rejected request, no nested work"
         );
-        assert_eq!(
-            watcher.next_wait(POLL_INTERVAL, started),
-            POLL_INTERVAL,
-            "a reset inside the normal cadence does not extend the wait"
-        );
+        assert!(watcher.wake_block(started).is_some());
 
         // Inside the window no request is attempted at all.
         *fake.forced.lock().unwrap() = None;
@@ -3830,16 +3890,15 @@ mod tests {
     }
 
     #[test]
-    fn a_rate_limit_window_outliving_the_cadence_extends_the_sleep() {
-        let mut watcher = Watcher::default();
+    fn manual_checks_respect_the_full_reset_window() {
         let now = Instant::now();
-        watcher.paused_until = Some(now + Duration::from_secs(900));
-        assert_eq!(
-            watcher.next_wait(POLL_INTERVAL, now),
-            Duration::from_secs(900)
-        );
-        watcher.paused_until = Some(now + Duration::from_secs(30));
-        assert_eq!(watcher.next_wait(POLL_INTERVAL, now), POLL_INTERVAL);
+        let reset = now + Duration::from_secs(900);
+        let watcher = Watcher {
+            paused_until: Some(reset),
+            ..Watcher::default()
+        };
+        assert!(watcher.wake_block(reset - Duration::from_secs(1)).is_some());
+        assert!(watcher.wake_block(reset).is_none());
     }
 
     #[test]
@@ -4837,6 +4896,511 @@ mod tests {
         let _ = status_for_test;
     }
 
+    /// An established manual check that loses its link to an unlink → re-add
+    /// WHILE ITS OWN POLL IS AWAITED must discard the old lifetime's result,
+    /// keep the other link's notice, and let the next manual check baseline
+    /// the re-added link from its new add instead of the old watch.
+    #[tokio::test]
+    async fn an_unlink_readd_during_a_manual_polls_read_discards_that_result() {
+        use crate::link_status::{OPEN, seed_baseline_at_for_test, status_for_test};
+
+        let fake = FakeGh::default();
+        seed_pr(&fake, "race-poll/widget", 7, "abc123");
+        seed_pr(&fake, "race-poll-valid/widget", 8, "abc123");
+        let racy = link_in("race-poll/widget", true, 7);
+        let valid = link_in("race-poll-valid/widget", true, 8);
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("race-during-poll");
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+        assert_eq!(
+            watcher
+                .poll(
+                    &[racy.clone(), valid.clone()],
+                    &*fetch,
+                    Instant::now(),
+                    at(1)
+                )
+                .await,
+            None,
+            "both links have a silent established baseline"
+        );
+
+        let first_seen = since(at(5));
+        let second_seen = since(at(7));
+        fake.set(
+            "repos/race-poll/widget/issues/7/comments",
+            "comments-old",
+            comments(&[(1, "alice", &first_seen, "旧检查期间的评论")]),
+        );
+        fake.set(
+            "repos/race-poll-valid/widget/commits/abc123/check-runs",
+            "checks-valid-red",
+            checks(&[("test", "FAILURE")]),
+        );
+
+        let (entered, release) = fake.block_on("repos/race-poll/widget/pulls/7");
+        let task_fake = fake.clone();
+        let links = vec![racy.clone(), valid.clone()];
+        let polling = tokio::spawn(async move {
+            let fetch = task_fake.fetch();
+            let message = watcher
+                .poll_woken(&links, &*fetch, Instant::now(), at(10))
+                .await;
+            (watcher, message)
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the racy poll is held inside its read");
+
+        // Same session: unlink, then re-add with its own add-time baseline
+        // whose boundary (at(8)) is AFTER the old comment (at(5)).
+        crate::link_status::forget("race-during-poll", "pr", &racy.url);
+        seed_baseline_at_for_test(
+            "race-during-poll",
+            "pr",
+            &racy.url,
+            at(8),
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(0, false),
+        );
+        release.notify_one();
+
+        let (mut watcher, message) = polling.await.unwrap();
+        let message = message.expect("the valid link's failure is still one notice");
+        assert_eq!(
+            lines_equal(
+                &message,
+                "PR race-poll-valid/widget#8 检查失败：test（1 项）"
+            ),
+            1,
+            "{message}"
+        );
+        assert!(!message.contains("race-poll/widget#7"), "{message}");
+        assert!(!message.contains("旧检查期间的评论"), "{message}");
+
+        // A comment that landed before the re-add boundary is history for the
+        // NEW lifetime — the old watch's watermark was at(5) and would have
+        // announced it. Silence here proves the new baseline was rebuilt.
+        fake.set(
+            "repos/race-poll/widget/issues/7/comments",
+            "comments-new-life",
+            comments(&[
+                (1, "alice", &first_seen, "旧检查期间的评论"),
+                (2, "bob", &second_seen, "新关联建立前到的评论"),
+            ]),
+        );
+        let message = watcher
+            .poll_woken(
+                &[racy.clone(), valid.clone()],
+                &*fetch,
+                Instant::now(),
+                at(11),
+            )
+            .await
+            .expect("the new link's first wake answers only its unstated count");
+        assert_eq!(
+            lines_equal(&message, "PR race-poll/widget#7 当前无未解决评论"),
+            1,
+            "the re-added link's first check is a fresh baseline, not the old watch: {message}"
+        );
+        assert!(!message.contains("收到新评论"), "{message}");
+        assert!(!message.contains("新关联建立前到的评论"), "{message}");
+        assert!(!message.contains("race-poll-valid/widget#8"), "{message}");
+        assert_eq!(
+            crate::link_status::bookkeeping_for_test("race-during-poll"),
+            (0, 0),
+            "the new lifetime consumes its add baseline and unlink token"
+        );
+
+        // ...and that baseline is a real one: a later failure is still news.
+        fake.set(
+            "repos/race-poll/widget/commits/abc123/check-runs",
+            "checks-after-baseline",
+            checks(&[("build", "FAILURE")]),
+        );
+        let message = watcher
+            .poll_woken(
+                &[racy.clone(), valid.clone()],
+                &*fetch,
+                Instant::now(),
+                at(12),
+            )
+            .await
+            .expect("a failure after the new baseline is one notice");
+        assert!(
+            message.contains("PR race-poll/widget#7 检查失败：build（1 项）"),
+            "{message}"
+        );
+    }
+
+    /// The other timing: a link that WAS polled before another link's read
+    /// then stays awaited is unlinked → re-added during that wait. Its
+    /// already-collected line must be dropped by key, the awaited valid
+    /// link's notice kept, and the new lifetime baselines afresh.
+    #[tokio::test]
+    async fn an_unlink_readd_while_another_link_is_awaited_drops_the_collected_line() {
+        use crate::link_status::{OPEN, seed_baseline_at_for_test, status_for_test};
+
+        let fake = FakeGh::default();
+        seed_pr(&fake, "race-wait/widget", 11, "abc123");
+        seed_pr(&fake, "race-wait-valid/widget", 12, "abc123");
+        let racy = link_in("race-wait/widget", true, 11);
+        let valid = link_in("race-wait-valid/widget", true, 12);
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("race-other-wait");
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+        assert_eq!(
+            watcher
+                .poll(
+                    &[racy.clone(), valid.clone()],
+                    &*fetch,
+                    Instant::now(),
+                    at(1)
+                )
+                .await,
+            None,
+            "both links have a silent established baseline"
+        );
+
+        let first_seen = since(at(5));
+        let second_seen = since(at(7));
+        fake.set(
+            "repos/race-wait/widget/issues/11/comments",
+            "comments-old",
+            comments(&[(1, "alice", &first_seen, "另一链接等待期间作废的评论")]),
+        );
+        fake.set(
+            "repos/race-wait-valid/widget/commits/abc123/check-runs",
+            "checks-valid-red",
+            checks(&[("test", "FAILURE")]),
+        );
+
+        // Hold the SECOND link's read: the first link's comment line has
+        // already been collected into this tick's lines when the wait starts.
+        let (entered, release) = fake.block_on("repos/race-wait-valid/widget/pulls/12");
+        let task_fake = fake.clone();
+        let links = vec![racy.clone(), valid.clone()];
+        let polling = tokio::spawn(async move {
+            let fetch = task_fake.fetch();
+            let message = watcher
+                .poll_woken(&links, &*fetch, Instant::now(), at(10))
+                .await;
+            (watcher, message)
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the valid link's read is held after the racy one was collected");
+
+        crate::link_status::forget("race-other-wait", "pr", &racy.url);
+        seed_baseline_at_for_test(
+            "race-other-wait",
+            "pr",
+            &racy.url,
+            at(8),
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(0, false),
+        );
+        release.notify_one();
+
+        let (mut watcher, message) = polling.await.unwrap();
+        let message = message.expect("the awaited valid link's failure still fires");
+        assert_eq!(
+            lines_equal(
+                &message,
+                "PR race-wait-valid/widget#12 检查失败：test（1 项）"
+            ),
+            1,
+            "{message}"
+        );
+        assert!(!message.contains("race-wait/widget#11"), "{message}");
+        assert!(!message.contains("另一链接等待期间作废的评论"), "{message}");
+
+        // The re-added link's next manual check is a new silent baseline:
+        // a comment from before the new add boundary is history, not news.
+        fake.set(
+            "repos/race-wait/widget/issues/11/comments",
+            "comments-new-life",
+            comments(&[
+                (1, "alice", &first_seen, "另一链接等待期间作废的评论"),
+                (2, "bob", &second_seen, "重绑前到的评论"),
+            ]),
+        );
+        let message = watcher
+            .poll_woken(
+                &[racy.clone(), valid.clone()],
+                &*fetch,
+                Instant::now(),
+                at(11),
+            )
+            .await
+            .expect("the new link's first wake answers only its unstated count");
+        assert_eq!(
+            lines_equal(&message, "PR race-wait/widget#11 当前无未解决评论"),
+            1,
+            "the re-added link baselines from its new add, not the old watch: {message}"
+        );
+        assert!(!message.contains("收到新评论"), "{message}");
+        assert!(!message.contains("重绑前到的评论"), "{message}");
+        assert!(!message.contains("race-wait-valid/widget#12"), "{message}");
+        assert_eq!(
+            crate::link_status::bookkeeping_for_test("race-other-wait"),
+            (0, 0)
+        );
+    }
+
+    /// P2: an incomplete read that reaches the stop threshold must not write
+    /// its reason into the process-global stop table before the tick's
+    /// lifetime filter. Here A reaches the threshold and is then unlinked →
+    /// re-added while B's read is still awaited: A's notice AND its stop
+    /// reason are dropped, while B's valid notice still fires.
+    #[tokio::test]
+    async fn an_incomplete_stop_collected_before_another_links_wait_is_dropped_on_unlink_readd() {
+        use crate::link_status::{OPEN, seed_baseline_for_test, status_for_test};
+
+        let fake = FakeGh::default();
+        seed_pr(&fake, "race-stop/widget", 13, "abc123");
+        seed_pr(&fake, "race-stop-valid/widget", 14, "abc123");
+        let racy = link_in("race-stop/widget", true, 13);
+        let valid = link_in("race-stop-valid/widget", true, 14);
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("race-stop-wait");
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+        assert_eq!(
+            watcher
+                .poll(
+                    &[racy.clone(), valid.clone()],
+                    &*fetch,
+                    Instant::now(),
+                    at(1)
+                )
+                .await,
+            None
+        );
+
+        // Two incomplete reads put A one below the stop threshold.
+        let list = "repos/race-stop/widget/pulls/13/reviews?per_page=100";
+        fake.set(list, "reviews-v2", reviews(&[]));
+        never_ends(&fake, list);
+        for tick in 2..=3 {
+            assert_eq!(
+                watcher
+                    .poll(
+                        &[racy.clone(), valid.clone()],
+                        &*fetch,
+                        Instant::now(),
+                        at(tick),
+                    )
+                    .await,
+                None,
+                "below the threshold the incomplete read is silent"
+            );
+        }
+        assert!(crate::ref_watch::unreadable(&racy.url).is_none());
+
+        // B turns red; A's third incomplete read reaches the stop threshold.
+        fake.set(
+            "repos/race-stop-valid/widget/commits/abc123/check-runs",
+            "checks-valid-red",
+            checks(&[("test", "FAILURE")]),
+        );
+        let (entered, release) = fake.block_on("repos/race-stop-valid/widget/pulls/14");
+        let task_fake = fake.clone();
+        let links = vec![racy.clone(), valid.clone()];
+        let polling = tokio::spawn(async move {
+            let fetch = task_fake.fetch();
+            let message = watcher
+                .poll_woken(&links, &*fetch, Instant::now(), at(4))
+                .await;
+            (watcher, message)
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("B's read is held after A reached the stop threshold");
+
+        crate::link_status::forget("race-stop-wait", "pr", &racy.url);
+        seed_baseline_for_test(
+            "race-stop-wait",
+            "pr",
+            &racy.url,
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(0, false),
+        );
+        release.notify_one();
+
+        let (mut watcher, message) = polling.await.unwrap();
+        let message = message.expect("the valid link's failure still fires");
+        assert_eq!(
+            lines_equal(
+                &message,
+                "PR race-stop-valid/widget#14 检查失败：test（1 项）"
+            ),
+            1,
+            "{message}"
+        );
+        assert!(!message.contains("race-stop/widget#13"), "{message}");
+        assert!(!message.contains("已停止监视该链接"), "{message}");
+        assert_eq!(
+            crate::ref_watch::unreadable(&racy.url),
+            None,
+            "the invalidated stop reason must not be committed"
+        );
+        let stale = watcher
+            .links
+            .iter()
+            .find(|watch| watch.link.key() == racy.url)
+            .expect("the stale watch is still here until the next sync rebuilds it");
+        assert!(!stale.stopped, "the stale watch was not marked stopped");
+
+        // The next manual check rebuilds A from its new add; the filtered
+        // stop reason still never appears.
+        let message = watcher
+            .poll_woken(
+                &[racy.clone(), valid.clone()],
+                &*fetch,
+                Instant::now(),
+                at(5),
+            )
+            .await;
+        assert!(
+            message
+                .as_deref()
+                .is_none_or(|text| !text.contains("已停止监视该链接")),
+            "{message:?}"
+        );
+        assert_eq!(crate::ref_watch::unreadable(&racy.url), None);
+    }
+
+    /// P2: dropping this tick's invalidated stop must not clear a stop reason
+    /// another session legitimately owns for the same link — not when the
+    /// pending stop is filtered, and not when the next sync rebuilds the
+    /// watch whose old lifetime never committed a stop.
+    #[tokio::test]
+    async fn an_invalidated_stop_does_not_clear_another_sessions_reason() {
+        use crate::link_status::{OPEN, seed_baseline_for_test, status_for_test};
+
+        let fake = FakeGh::default();
+        seed_pr(&fake, "race-keep/widget", 15, "abc123");
+        seed_pr(&fake, "race-keep-valid/widget", 16, "abc123");
+        let racy = link_in("race-keep/widget", true, 15);
+        let valid = link_in("race-keep-valid/widget", true, 16);
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("race-keep-stop");
+        assert_eq!(
+            watcher.poll(&[], &*fetch, Instant::now(), at(0)).await,
+            None
+        );
+        assert_eq!(
+            watcher
+                .poll(
+                    &[racy.clone(), valid.clone()],
+                    &*fetch,
+                    Instant::now(),
+                    at(1)
+                )
+                .await,
+            None
+        );
+
+        // Another session legitimately stopped this link for the cap.
+        crate::ref_watch::stop_for_test("pr", &racy.url, true);
+        let legit = "无法完整读取：列表超过可读取上限（已停止监视）";
+        assert_eq!(crate::ref_watch::unreadable(&racy.url), Some(legit));
+
+        // This session's own A reads malformed records to its threshold.
+        fake.set(
+            "repos/race-keep/widget/pulls/15/reviews",
+            "reviews-bad",
+            json!([{
+                "id": "not-a-number",
+                "user": {"login": "alice"},
+                "state": "APPROVED",
+                "submitted_at": "2023-11-14T22:13:21Z",
+                "body": "",
+            }]),
+        );
+        for tick in 2..=3 {
+            assert_eq!(
+                watcher
+                    .poll(
+                        &[racy.clone(), valid.clone()],
+                        &*fetch,
+                        Instant::now(),
+                        at(tick),
+                    )
+                    .await,
+                None
+            );
+        }
+        assert_eq!(
+            crate::ref_watch::unreadable(&racy.url),
+            Some(legit),
+            "the other session's reason is still the one shown"
+        );
+
+        fake.set(
+            "repos/race-keep-valid/widget/commits/abc123/check-runs",
+            "checks-valid-red",
+            checks(&[("test", "FAILURE")]),
+        );
+        let (entered, release) = fake.block_on("repos/race-keep-valid/widget/pulls/16");
+        let task_fake = fake.clone();
+        let links = vec![racy.clone(), valid.clone()];
+        let polling = tokio::spawn(async move {
+            let fetch = task_fake.fetch();
+            let message = watcher
+                .poll_woken(&links, &*fetch, Instant::now(), at(4))
+                .await;
+            (watcher, message)
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("B's read is held after A reached the stop threshold");
+
+        crate::link_status::forget("race-keep-stop", "pr", &racy.url);
+        seed_baseline_for_test(
+            "race-keep-stop",
+            "pr",
+            &racy.url,
+            status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(0, false),
+        );
+        release.notify_one();
+
+        let (mut watcher, message) = polling.await.unwrap();
+        let message = message.expect("the valid link's failure still fires");
+        assert_eq!(
+            lines_equal(
+                &message,
+                "PR race-keep-valid/widget#16 检查失败：test（1 项）"
+            ),
+            1,
+            "{message}"
+        );
+        assert!(!message.contains("race-keep/widget#15"), "{message}");
+        assert_eq!(
+            crate::ref_watch::unreadable(&racy.url),
+            Some(legit),
+            "the filtered malformed stop must neither overwrite nor clear the other session's reason"
+        );
+
+        // The next check rebuilds A; its old watch never committed a stop, so
+        // the other session's reason survives the rebuild too.
+        let _ = watcher
+            .poll_woken(
+                &[racy.clone(), valid.clone()],
+                &*fetch,
+                Instant::now(),
+                at(5),
+            )
+            .await;
+        assert_eq!(crate::ref_watch::unreadable(&racy.url), Some(legit));
+    }
+
     /// Item 3: a removal invalidates the watch it owns, so unlink → close →
     /// re-add never reports a close that happened while the link was absent.
     #[tokio::test]
@@ -5436,8 +6000,9 @@ mod tests {
             "the GraphQL read is the one that was rejected"
         );
         assert!(
-            watcher.next_wait(POLL_INTERVAL, started + Duration::from_secs(60)) > POLL_INTERVAL,
-            "the reset instant extends the sleep past the normal cadence"
+            watcher
+                .wake_block(started + Duration::from_secs(60))
+                .is_some()
         );
 
         // Inside that window nothing is attempted at all.

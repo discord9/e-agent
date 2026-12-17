@@ -1079,7 +1079,7 @@ async function fetchChatRefs(id) {
     const refs = Array.isArray(data.refs) ? data.refs : [];
     state.sessionRefs = {
       id,
-      // 这份状态属于**哪个 workspace 的哪个会话**：心跳据它自己判断，不靠
+      // 这份状态属于**哪个 workspace 的哪个会话**：请求据它自己判断，不靠
       // 「现在打开的是谁」这种全局量去猜（切 workspace 后两者会不一致）。
       wsId,
       supported: data.supported !== false,
@@ -1101,53 +1101,36 @@ async function fetchChatRefs(id) {
   fetchChatRefStatuses(id);
 }
 
-/* 链接状态的唯一来源：打开会话或显式刷新链接时问一次 /refs/status。
-   服务端按链接缓存 60 秒，前端不轮询 GitHub。请求本身失败时保留已有状态：
-   只有「服务端问了 GitHub 但没拿到」才显示 unknown，问不到不冒充。 */
-/** Query for the status endpoint: an explicit refresh bypasses the 60 s
-    cache; `cacheOnly` asks for the sidebar's own reader (`?cache_only=1`, the
-    last known observation plus its age, never `gh`); a URL limits the refresh
-    to one link (the popover retry). */
+/* 打开、切换会话和链接变化只读一次缓存。只有手动刷新或单条重试才查询 GitHub。 */
 function chatRefStatusQuery(opts) {
-  const params = [];
-  if (opts && opts.refresh) params.push("refresh=1");
-  if (opts && opts.cacheOnly) params.push("cache_only=1");
-  if (opts && opts.url) params.push("url=" + encodeURIComponent(opts.url));
-  return params.length ? "?" + params.join("&") : "";
+  if (!opts || !opts.refresh) return "?cache_only=1";
+  return "?refresh=1" + (opts.url ? "&url=" + encodeURIComponent(opts.url) : "");
 }
 
-/* 心跳一拍：胶囊读**同一份**服务端缓存（`cache_only=1`），和侧边栏那次
-   /api/sessions 是同一个 2 秒 tick（pollRound）。此前胶囊只在打开会话时读
-   一次、把答案存进前端，于是缓存更新后侧边栏先变、胶囊停在旧值 —— 两个视图
-   各自缓存，没有共用同一个事实。这里不新建定时器：轮询停，它就不跑。
-   会话切走/关闭后 state.sessionRefs 换掉，迟到的响应据此丢弃（见
-   fetchChatRefStatuses 的守卫）；上一拍还没回来时不叠加下一次。 */
-function refreshChatRefStatusesFromCache() {
-  const st = state.sessionRefs;
-  if (!st || typeof st.id !== "string" || st.supported !== true) return;
-  // 发请求**之前**核对身份：这份 sessionRefs 必须是「现在打开的这个会话」
-  // 且仍属于「它自己那个 workspace」。切 workspace 后残留的 st（旧服务器的
-  // 会话 id）一旦发到新服务器，问的就是一个别人的会话。
-  if (st.id !== state.sessionId || st.wsId !== state.workspace.id) return;
-  // 没有 PR/issue/stack 的会话没有任何状态可读（普通链接没有状态，服务端也
-  // 不会给它条目）：这一拍不发请求。refs 还没加载完（空数组）同样等下一拍。
-  // stack 走的是**同一份**缓存和同一个 `cache_only=1` 读，所以它也算「有状态」。
-  const statusy = (st.refs || []).some((ref) => ref
-    && (ref.kind === "pr" || ref.kind === "issue" || ref.kind === "stack"));
-  if (!statusy) return;
-  if (st.syncing) return;
-  void fetchChatRefStatuses(st.id, { cacheOnly: true });
+/* 请求发射顺序 ≠ 响应到达顺序：晚到的 cache_only 读取不能覆盖已落地的手动
+   刷新（单条刷新只保护该 URL，整表刷新按完成序号整包挡住）。同类刷新由
+   st.retrying / st.refreshing 互斥，这里只记跨类型时序。 */
+function chatRefStatusRace(st) {
+  if (!st.chatRefRace) {
+    st.chatRefRace = {
+      seq: 0,
+      manualAllStart: 0,     // 最近落地的全量刷新的发射序号
+      manualAllDone: 0,      // 最近落地的全量刷新的完成序号
+      cacheAllStart: 0,      // 最近落地的整表缓存读取的发射序号
+      manualUrls: new Map(), // url -> { start, done }：最近落地的单条刷新
+    };
+  }
+  return st.chatRefRace;
 }
 
 async function fetchChatRefStatuses(id, opts) {
   const st = state.sessionRefs;
   if (!st || st.id !== id || st.supported !== true) return;
   const wsId = state.workspace.id;
-  const cacheOnly = !!(opts && opts.cacheOnly);
-  // The same identity check at the one place a request actually leaves: a
-  // cache-only read must never name a session of another workspace.
-  if (cacheOnly && (st.id !== state.sessionId || st.wsId !== wsId)) return;
-  if (cacheOnly) st.syncing = true;
+  const cacheOnly = !opts || !opts.refresh;
+  if (st.id !== state.sessionId || st.wsId !== wsId) return;
+  const race = chatRefStatusRace(st);
+  const started = ++race.seq;
   try {
     const res = await api(
       "/api/sessions/" + encodeURIComponent(id) + "/refs/status" + chatRefStatusQuery(opts),
@@ -1161,36 +1144,53 @@ async function fetchChatRefStatuses(id, opts) {
     if (opts && opts.url) {
       // A one-link retry updates the dot and the OPEN popover in place: no
       // full chip rebuild (focus stays inside the popover) and no notice.
-      if (Object.prototype.hasOwnProperty.call(next, opts.url)) {
-        st.statuses[opts.url] = next[opts.url];
-        rememberChatRefStatus(wsId, opts.url, next[opts.url]);
-        applyChatRefStatus(st, opts.url);
-      }
+      if (!Object.prototype.hasOwnProperty.call(next, opts.url)) return;
+      if (!cacheOnly && started < race.manualAllStart) return;
+      st.statuses[opts.url] = next[opts.url];
+      rememberChatRefStatus(wsId, opts.url, next[opts.url]);
+      applyChatRefStatus(st, opts.url);
+      if (!cacheOnly) race.manualUrls.set(opts.url, { start: started, done: ++race.seq });
       return;
     }
-    st.statuses = next;
-    rememberChatRefStatuses(wsId, next);
-    // 读到 stack 的层之后，把还没关联的层关联进 `refs`（一层一次，层集合变了
-    // 才做差量；见 linkChatRefStackLayers）。这一步不发任何状态请求：层进了
-    // `refs` 之后，它自己那条状态由同一份缓存/下一次心跳给出。
-    void linkChatRefStackLayers(st);
     if (cacheOnly) {
-      // 后台心跳：同一次响应就地更新**全部**三处 —— 点颜色、hover 年龄、
+      if (started < race.manualAllDone || started < race.cacheAllStart) return;
+      const merged = Object.assign({}, next);
+      for (const url of Object.keys(st.statuses || {})) {
+        const prior = race.manualUrls.get(url);
+        // 这次缓存读取在单条刷新完成前就已发射：它读到的可能是刷新前的旧缓存。
+        if (prior && prior.done > started) merged[url] = st.statuses[url];
+      }
+      race.cacheAllStart = started;
+      st.statuses = merged;
+      rememberChatRefStatuses(wsId, merged);
+      // 读到 stack 的层之后，把还没关联的层关联进 `refs`（一层一次，层集合变了
+      // 才做差量；见 linkChatRefStackLayers）。这一步不发任何状态请求：层进了
+      // `refs` 之后，它自己那条状态由同一份缓存或下次刷新给出。
+      void linkChatRefStackLayers(st);
+      // 缓存读取：同一次响应就地更新**全部**三处 —— 点颜色、hover 年龄、
       // 浮层详情（状态词 / checks / merge / 评论数）。不重建胶囊条：重建会
       // 关掉正开着的浮层、把正在打字的焦点踢出去，而这里只是同步一个答案。
       applyChatRefStatuses(st);
       return;
     }
+    const merged = Object.assign({}, next);
+    for (const url of Object.keys(st.statuses || {})) {
+      const prior = race.manualUrls.get(url);
+      // 比这次全量刷新更晚发射、已经落地的单条刷新，不能被它盖掉。
+      if (prior && prior.start > started) merged[url] = st.statuses[url];
+    }
+    race.manualAllStart = started;
+    race.manualAllDone = ++race.seq;
+    st.statuses = merged;
+    rememberChatRefStatuses(wsId, merged);
+    void linkChatRefStackLayers(st);
     renderChatRefs();
   } catch (_e) {
     // 状态是附加信息：读不到就没有小圆点，链接本身照常可用。
-  } finally {
-    if (cacheOnly && state.sessionRefs === st) st.syncing = false;
   }
 }
 
-/* 心跳的落点：每个链接，就地。没有状态（从未观测过）的链接连点一起收掉，
-   绝不保留上一拍的结论。 */
+/* 没有状态的链接连点一起收掉。 */
 function applyChatRefStatuses(st) {
   for (const ref of st.refs || []) {
     if (ref && typeof ref.url === "string") applyChatRefStatus(st, ref.url);
@@ -1198,7 +1198,7 @@ function applyChatRefStatuses(st) {
 }
 
 /* Rebuild one chip's dot, hover title and popover content from the current
-   status map. Used by the per-link retry and by the 2 s cache heartbeat so the
+   status map. Used by the per-link retry and by cache reads so the
    open popover survives the update — and so the three surfaces always quote
    the ONE status the server just handed out (a dot repainted from a new answer
    over a popover still printing the old one would be two truths again). */
@@ -1213,7 +1213,7 @@ function applyChatRefStatus(st, url) {
   const status = chatRefVisibleStatus(st.statuses && st.statuses[url]);
   paintChatRefChip(chip, ref, status, st);
   // 一条 stack 链接画出来的是**一组** chip（`⧉ N` + `:` + 每层一颗 PR chip +
-  // `→`）：心跳的落点因此是这一整组，不只是 stack 自己那一颗。层链的结构真的变
+  // `→`）：缓存读取的落点因此是这一整组，不只是 stack 自己那一颗。层链的结构真的变
   // 了（不是颜色的变化）就整条带子重画一次 —— 层是真链接，它们的归属决定了同一条
   // 链接画在哪儿。
   if (ref.kind === "stack" && syncChatRefStackGroup(chip.__stackGroup, ref, st, status)) {
@@ -1222,7 +1222,7 @@ function applyChatRefStatus(st, url) {
 }
 
 /* 一颗 chip 的内容完全由「一份状态」投影出来：点、未解决评论徽章、hover 文案、
-   浮层里的行。**就地**改写现有节点 —— 2 秒一拍的心跳走的就是这里，重建 chip
+   浮层里的行。**就地**改写现有节点 —— 缓存同步走的就是这里，重建 chip
    会关掉开着的浮层、把键盘用户踢回 body。 */
 function paintChatRefChip(chip, ref, status, st) {
   let dot = chip.querySelector(".chat-ref-dot");
@@ -1281,10 +1281,7 @@ async function refreshAllChatRefStatuses() {
   }
 }
 
-/* 立即检查（`👁`）：叫醒这个会话的监视器跑一轮普通轮询。它不是一个新路径 ——
-   服务端跑的就是 5 分钟一次的那一轮；这里只负责「正在唤醒」的即时反馈、把
-   监视器回答的状态（已唤醒 / 没有可检查的链接 / 限流到某时）如实说一遍，然后
-   照旧重读 chips。真正的变更由监视器自己发 Notice，前端不猜。 */
+/* 👁 手动发起一次变更检查。服务端负责发送变更通知，前端不轮询结果。 */
 async function wakeChatRefWatch() {
   const st = state.sessionRefs;
   if (!st || st.supported !== true || st.checking) return;
@@ -1301,11 +1298,11 @@ async function wakeChatRefWatch() {
     if (!res.ok) throw new Error(data.error || text || ("HTTP " + res.status));
     if (data.state === "rate-limited") {
       const until = data.until ? new Date(data.until * 1000).toLocaleTimeString() : "";
-      setBanner("监视器已限流" + (until ? "，到 " + until + " 之后才会检查" : "，稍后才会检查"), true);
+      setBanner("检查已限流" + (until ? "，到 " + until + " 后请手动重试" : "，请稍后手动重试"), true);
     } else if (data.state === "nothing") {
-      setBanner("这个会话没有正在监视的 PR / issue");
+      setBanner("这个会话没有可检查的 PR / issue");
     } else {
-      setBanner("已唤醒监视器");
+      setBanner("已请求检查一次 PR / issue 变更");
     }
   } catch (e) {
     // 409 这类「没有监视器可叫醒」走同一条瞬时提示，绝不弹 alert。
@@ -1314,8 +1311,7 @@ async function wakeChatRefWatch() {
     if (state.sessionRefs === st) {
       st.checking = false;
       renderChatRefs();
-      // 监视器真有了变更会自己发 Notice 并起一轮；这里只把 chips 重新读一遍，
-      // 让这一眼看到的状态和服务端一致。
+      // 只读一次当前缓存，不再发起另一次 GitHub 查询。
       fetchChatRefStatuses(id);
     }
   }
@@ -1567,7 +1563,7 @@ function chatRefPopoverRow(popover, kind) {
 }
 
 /* 一行按规范顺序就位：位置本来就对就不动它（移动 DOM 节点会让里面的焦点元素
-   失焦，而心跳每 2 秒就会跑一次这一套）。 */
+   失焦）。 */
 function placeChatRefPopoverRow(popover, node, prev) {
   const next = prev ? prev.nextSibling : popover.firstChild;
   if (node !== next) popover.insertBefore(node, next);
@@ -1605,7 +1601,7 @@ function fillChatRefActionRow(row, url, label, retrying) {
   action.disabled = retrying;
 }
 
-/* 浮层内容就地同步（心跳的落点）。每一行有稳定的身份：
+/* 浮层内容就地同步（缓存读取的落点）。每一行有稳定的身份：
    label / title / state / stopped / diff / failing / unresolved / action。
    行还在就只改文字与属性，行集合真变了才增删节点——整块 `textContent = ""`
    重建会连正在聚焦的链接与按钮一起换掉，键盘用户每拍被踢回 body 一次。 */
@@ -1808,13 +1804,12 @@ function chatRefDotClass(state, status, stale) {
 }
 
 /* 胶囊的点也有年龄：超过 5 分钟就加 `stale`（与侧边栏同一个阈值、同一种做法）。
-   胶囊通常每 2 秒心跳一次，所以这条主要在「监视已停止」或旧答案上生效。 */
+*/
 function chatRefStatusStale(status) {
   return !!status && Number(status.state_age_secs) > 300;
 }
 
-/* 观测年龄的文案 —— 两个视图共用同一句话：一分钟内不写（心跳每 2 秒一次，
-   多一个字只是噪音）；超过五分钟写「上次观测」。颜色不因过期降级，年龄才是
+/* 观测年龄的文案 —— 两个视图共用同一句话：一分钟内不写；超过五分钟写「上次观测」。颜色不因过期降级，年龄才是
    那句说明：侧边栏行与胶囊的 hover 都从这里读，措辞不会各自漂移。 */
 function refAgeText(age) {
   if (!Number.isFinite(age) || age <= 60) return "";
@@ -1920,10 +1915,10 @@ function chatRefStackTitle(ref) {
    联进会话的 `refs`（`POST /api/sessions/{id}/refs`，和 `+ 链接` 手动加一条走的
    是同一个端点、同一份存储），于是层就是**普通的 PR 链接** —— 自己的
    `data-ref-url`、自己的 `×`、自己的状态点（`/refs/status` 里那一条）、自己的
-   心跳就地更新、自己的监视器，也自然出现在侧栏的链接行里。层序就是
+   缓存读取就地更新、自己的手动变更检查，也自然出现在侧栏的链接行里。层序就是
    `/refs/status` 里 `layers` 的顺序（REST `/stacks/N` 的 `pull_requests` 顺序，
    底 → 顶），这里不重排、不排序。只有已经进了 `refs` 的层才有 chip：刚发出的关
-   联请求还在路上时先不画，下一拍心跳就画出来了。 */
+   联请求还在路上时先不画，关联完成后就画出来了。 */
 
 /* 一份 stack 状态里的层：没有 `layers`（冷缓存、普通 PR、从没观测过）就是空。 */
 function chatRefStackLayers(ref, status) {
@@ -1971,9 +1966,8 @@ function chatRefGroupedLayerUrls(st) {
   return grouped;
 }
 
-/* 已经为哪条会话把哪些层关联进 `refs`（canonical PR URL）。stack 文档每 2 秒回
-   来一次，这里就是「只做一次」的记忆：已经在 `refs` 里的不会发第二次，用户手动
-   `×` 掉的那一层也不会被下一拍默默加回来（取消 = 我不关心这一层）。键 =
+/* 已经为哪条会话把哪些层关联进 `refs`（canonical PR URL）。用户手动
+   `×` 掉的层不会在下一次读取时默默加回来。键 =
    workspace + 会话（和 `state.sessionRefs` 的 wsId 同一条约定）：跨 workspace
    同名会话互不串用。 */
 const chatRefAutoLinkedLayers = new Map();
@@ -1999,7 +1993,7 @@ function chatRefAutoLinkedSet(wsId, id) {
    `POST /api/sessions/{id}/refs`（和 `+ 链接` 同一个端点；服务端自己规范化
    URL，并在返回的 `refs` 里给出新的链接表）。层集合变了才做差量：新增的加，
    消失的不动 —— 绝不自动取消关联，用户可能自己单独链过它。失败不重试：下一次
-   心跳不该为一层反复发同一个请求，用户仍然可以手动加。 */
+   缓存读取不该为一层反复发同一个请求，用户仍然可以手动加。 */
 async function linkChatRefStackLayers(st) {
   if (!st || st.supported !== true || !Array.isArray(st.refs)) return;
   const id = st.id;
@@ -2055,7 +2049,7 @@ function chatRefStackNodes(ref, st, status) {
 }
 
 /* 组就是这几个节点的一个容器（`display: contents`，自己不生成盒子），存在的
-   唯一理由是「心跳要能一次换掉整条链」。 */
+   唯一理由是「缓存读取要能一次换掉整条链」。 */
 function buildChatRefStackGroup(ref, st) {
   const group = el("span", "chat-ref-stack-group");
   group.__stackSig = null;   // 还没填过：和任何签名都不同
@@ -2064,7 +2058,7 @@ function buildChatRefStackGroup(ref, st) {
   return group;
 }
 
-/* 一组 stack chip 的就地同步（心跳的落点）。**已经进了 `refs` 的那些层**（URL +
+/* 一组 stack chip 的就地同步（缓存读取的落点）。**已经进了 `refs` 的那些层**（URL +
    顺序）没变时一颗 chip 都不换 —— 每颗层 chip 是普通的 PR chip，它自己的点、
    tooltip、徽章和浮层由它自己那条状态就地重投影（`applyChatRefStatus`），开着的
    浮层和焦点都留着。层链真的变了（刚认领上一层、用户 `×` 掉一层、stack 上加了
@@ -2091,7 +2085,7 @@ function chatRefChipLabel(ref) {
   return String(ref.short || ref.label || ref.url).replace(/⧉\s*(\d)/g, "⧉ $1");
 }
 
-/* 一颗 chip —— 一条 `refs` 里的链接就是一颗，`data-ref-url` 指向那条链接（心跳
+/* 一颗 chip —— 一条 `refs` 里的链接就是一颗，`data-ref-url` 指向那条链接（缓存读取
    靠它找节点），`×` 移除的就是它。stack 的层也是这里画出来的：层是一条普通的
    PR 链接，没有「替身」这种第二形状。 */
 function buildChatRefChip(ref, st) {
@@ -2131,7 +2125,7 @@ function buildChatRefChip(ref, st) {
     removeChatRef(ref);
   });
   chip.append(remove);
-  // 点 / 徽章 / hover 文案 / 浮层内容都从这一份状态投影出来（心跳就地重投影的
+  // 点 / 徽章 / hover 文案 / 浮层内容都从这一份状态投影出来（缓存读取就地重投影的
   // 是同一个函数，所以建出来和更新后不可能长得不一样）。
   paintChatRefChip(chip, ref, status, st);
   return chip;
@@ -2247,17 +2241,15 @@ function renderChatRefs() {
   host.append(actions);
   const refresh = el("button", "chat-ref-refresh", st.refreshing ? "刷新中…" : "↻");
   refresh.type = "button";
-  refresh.title = "刷新全部链接状态";
+  refresh.title = "手动刷新全部链接状态（查询 GitHub）";
   refresh.setAttribute("aria-label", "刷新全部链接状态");
   refresh.disabled = !!st.refreshing;
   refresh.addEventListener("click", () => refreshAllChatRefStatuses());
   actions.append(refresh);
-  // `👁` 是「立即检查」：叫醒这个会话的 PR/issue 监视器立刻跑一轮（和 5 分钟一次的
-  // 那一轮完全同一条路径），不是刷新圆点 —— 那个仍然是 `↻`。尺寸由 CSS 的
-  // 22×22 图标格决定，所以这一行和头部都不会因为它长高。
+  // 👁 检查变更，↻ 刷新状态。
   const watch = el("button", "chat-ref-watch", st.checking ? "…" : "👁");
   watch.type = "button";
-  watch.title = "立即检查：唤醒 PR / issue 监视器现在跑一轮检查（不是刷新圆点）";
+  watch.title = "立即检查一次 PR / issue 变更（不会自动轮询）";
   watch.setAttribute("aria-label", "立即检查");
   watch.disabled = !!st.checking;
   watch.addEventListener("click", () => wakeChatRefWatch());
@@ -4182,10 +4174,6 @@ function pollRound() {
   // tick independently: per-workspace gates share that peer's request while
   // healthy workspaces make their next refresh on time.
   void runPollRound();
-  // 同一个 tick，同一个事实：打开的会话里那排胶囊也读服务端的同一份缓存
-  // （`cache_only=1`，不跑 gh）。侧边栏与胶囊因此最多差这一拍，而不是各存
-  // 一份答案、谁先更新谁先变。
-  refreshChatRefStatusesFromCache();
   if (gen === state.pollGen && state.pollTimer === null && shouldPollSessions()) {
     state.pollTimer = setTimeout(pollRound, POLL_INTERVAL_MS);
   }

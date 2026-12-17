@@ -4873,11 +4873,7 @@ impl SessionStore {
     /// its `kind`, its label and its position stay the existing ones and
     /// nothing is written.
     ///
-    /// The add-time baseline of a row this call CREATES is reserved BEFORE the
-    /// row becomes visible (see `link_status::reserve`): a watcher that scans
-    /// in between must find the reservation, because taking its own later read
-    /// as the baseline is how a close right after an add used to vanish. A
-    /// failed insert drops the reservation, so no slot and no wait outlive it.
+    /// This is a local write, not permission to fetch GitHub status.
     pub async fn add_ref(
         &self,
         root: &Path,
@@ -4899,7 +4895,6 @@ impl SessionStore {
         if existing.iter().any(|link| link.url == url) {
             return Ok(existing);
         }
-        let reservation = crate::link_status::reserve(session, kind, &url);
         match self {
             SessionStore::Jsonl => unreachable!("checked above"),
             #[cfg(feature = "greptime")]
@@ -4913,11 +4908,6 @@ impl SessionStore {
                 .add_session_ref(session, kind, &url)
                 .await
                 .map_err(anyhow::Error::msg)?,
-        }
-        if let Some(reservation) = reservation {
-            // The row exists now: fetch its add-time observation off the
-            // caller's path and hand it to that session's watcher.
-            reservation.observe();
         }
         self.list_refs(root, session).await
     }

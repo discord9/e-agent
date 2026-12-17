@@ -1,16 +1,8 @@
 //! Session-link status: the chip's state dot and the one line behind it.
 //!
-//! A status comes from the GitHub CLI (`gh`), is cached in memory for 60
-//! seconds per (repo, number, kind), and is NEVER persisted: the store keeps
-//! the link identity only, so a restarted process re-reads reality instead of
-//! trusting whatever it saw before. There is no background polling — the HTTP
-//! layer asks when a frontend opens or explicitly refreshes a session's links.
-//!
-//! Two readers, two rules. The CHIP asks "may I answer from cache?" and only
-//! a [`CACHE_TTL`]-fresh observation may ([`cached`]). The SIDEBAR asks "what
-//! was this link last seen to be?" and gets that last known state plus its
-//! age ([`last_known_state`]) — a colour does not disappear because the
-//! observation got old, it only gets older, and the age is what says so.
+//! Only a manual refresh fetches status from `gh`. The chip and sidebar
+//! show the last known observation and age; tools read only fresh entries
+//! (60 seconds). Nothing is persisted, and a cache miss never triggers gh.
 //!
 //! "Not holding an observation" is a weaker claim than "never observed": an
 //! entry is process-local, so it also goes away when [`MAX_KNOWN`] evicts it,
@@ -32,11 +24,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
-/// How long one fetched status is reused: long enough to collapse a session
-/// open plus an explicit refresh into one call, short enough that a stale
-/// chip cannot outlive the human's patience. This is the CHIP window only —
-/// an observation past it is not thrown away, because the sidebar still shows
-/// it as the last known state (see [`last_known_state`]).
+/// Tools report only fresh observations. The UI can show older ones with age.
 pub(crate) const CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// How many observations the cache keeps. Because entries now outlive
@@ -532,17 +520,6 @@ pub(crate) async fn gh_status(target: &Target) -> LinkStatus {
 #[cfg(test)]
 thread_local! {
     static FORBID_GH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-thread_local! {
-    static PREWARM_URLS: std::cell::RefCell<Vec<String>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-#[cfg(test)]
-pub(crate) fn take_prewarm_urls_for_test() -> Vec<String> {
-    PREWARM_URLS.with(|urls| std::mem::take(&mut *urls.borrow_mut()))
 }
 
 #[cfg(test)]
@@ -1293,17 +1270,15 @@ fn known_age(fetched_at: Instant, now: Instant) -> u64 {
 }
 
 /// The in-memory cache. Two READINGS, one map: "may I answer from the
-/// 60-second window?" ([`Self::fresh`], the chip opening a session) and "what
+/// 60-second window?" ([`Self::fresh`], tool queries) and "what
 /// was this link last seen to be, and how long ago?" ([`Self::last_known`] for
 /// the sidebar row, [`Self::last_known_full`] for the chip's cache-only
-/// heartbeat — one entry, one age, so the two cannot disagree). Nothing here
+/// read — one entry, one age, so the two cannot disagree). Nothing here
 /// reaches the session store.
 #[derive(Default)]
 pub(crate) struct StatusCache {
     entries: Mutex<HashMap<String, (Instant, LinkStatus)>>,
-    /// One fetch per link at a time. The chip endpoint and an add-time
-    /// prewarm race here; the loser waits and reads the winner's answer
-    /// instead of issuing a second `gh` call.
+    /// Concurrent manual refreshes of the same link share one fetch.
     in_flight: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -1376,7 +1351,7 @@ impl StatusCache {
 
     /// The WHOLE last known observation of one link with its age: the same
     /// entry, and the same age rule, as [`Self::last_known`]. The chip's
-    /// cache-only heartbeat needs the detail line, the failing checks and the
+    /// cache-only read needs the detail line, the failing checks and the
     /// counts as well as the colour, and it must not quote a different age
     /// than the sidebar row beside it quotes for the same link — so both
     /// readers come through here rather than keeping two clocks.
@@ -1500,6 +1475,7 @@ impl Added {
 /// How long one add-time baseline survives. The watcher needs it from the add
 /// until its first poll (one cadence), so an hour is generous; keeping every
 /// baseline forever would grow with every link this process ever saw.
+#[cfg(test)]
 const BASELINE_TTL: chrono::TimeDelta = chrono::TimeDelta::minutes(60);
 
 /// How long the watcher waits for an add-time observation that is still in
@@ -1512,10 +1488,12 @@ impl AddBaselines {
     /// The entry exists before the observation does, so an add whose `gh`
     /// call is still running is never mistaken for a link the watcher has
     /// simply never seen.
+    #[cfg(test)]
     fn announce(&self, session: &str, key: &str) -> tokio::sync::watch::Sender<Option<LinkStatus>> {
         self.announce_at(session, key, Utc::now())
     }
 
+    #[cfg(test)]
     fn announce_at(
         &self,
         session: &str,
@@ -1558,15 +1536,6 @@ impl AddBaselines {
             announced: added.announced,
             answer: added.answer,
         })
-    }
-
-    /// Drop one reservation nobody filled: a wait on it must end, and no slot
-    /// may outlive the add that failed.
-    fn cancel(&self, session: &str, key: &str) {
-        self.entries
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .remove(&Added::new(session, key));
     }
 
     fn unlinked(&self, session: &str, key: &str) -> bool {
@@ -1812,6 +1781,7 @@ pub(crate) fn forget(session: &str, kind: &str, url: &str) {
 /// neither a burst of clients nor a rate-limited repository becomes a
 /// fan-out storm. Concurrent callers for the same link wait for that one
 /// call instead of starting their own.
+#[cfg(test)]
 pub(crate) async fn status(cache: &StatusCache, target: &Target, now: Instant) -> LinkStatus {
     // A watch that gave up on this link knows its reads can never be whole.
     // The chip has to say so: the `UNKNOWN` of a failed read would claim the
@@ -1832,104 +1802,9 @@ pub(crate) async fn refresh(cache: &StatusCache, target: &Target, now: Instant) 
     // request where that session's watcher picks it up on its next poll: the
     // watch clears its stopped state, reads the link again, and a still
     // incomplete answer resumes the count at one instead of firing a second
-    // notice. There is no wake channel — the retry rides the normal cadence.
+    // notice. This does not wake the watcher; only a manual check does.
     crate::ref_watch::resume(target.key());
     status_force(cache, target, now, || gh_status(target)).await
-}
-
-/// One link's add-time baseline reservation: the slot exists BEFORE the row
-/// it describes, so a watcher that scans in between finds it (and waits for
-/// it during its own turn) instead of baselining on its own later read. The
-/// add fills it with [`Reservation::observe`]; dropping it unfilled CANCELS
-/// the reservation, which is what a failed insert leaves behind — no stale
-/// slot and no wait left over.
-///
-/// A STACK reserves NO slot: no watcher ever claims one (see `ref_watch`), so
-/// announcing it would leave a pending add nobody consumes, living on after
-/// the link it describes. What a stack keeps is the CHIP prewarm — the
-/// observation is still fetched and cached off the caller's path.
-pub(crate) struct Reservation {
-    session: String,
-    kind: String,
-    url: String,
-    slot: Option<tokio::sync::watch::Sender<Option<LinkStatus>>>,
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        if self.slot.take().is_some() {
-            let Some(target) = target(&self.kind, &self.url) else {
-                return;
-            };
-            baselines().cancel(&self.session, target.key());
-        }
-    }
-}
-
-impl Reservation {
-    /// Answer the reservation: fetch the add-time observation, off the
-    /// caller's path (a `gh` timeout must never stall a tool result). It lands
-    /// in the 60 s chip window AND as that session's pending baseline for the
-    /// watcher. A display refresh never overwrites the baseline, and a cache
-    /// hit older than the add is fetched again instead of reused: the baseline
-    /// has to describe the link as it was ADDED.
-    pub(crate) fn observe(mut self) {
-        // `None` is a link no watcher claims (a stack): the fetch below still
-        // happens — the chip reads the observation either way — it just does
-        // not seed a baseline.
-        let slot = self.slot.take();
-        #[cfg(test)]
-        {
-            // Unit tests must not launch real `gh` processes or pollute the
-            // process-wide cache; the fetch/baseline behavior is covered by
-            // `prewarm_for_test`. Record the call so the add path can prove it
-            // asks for exactly one observation, and leave the slot unanswered:
-            // no test waits on an add it never observed.
-            PREWARM_URLS.with(|urls| {
-                urls.borrow_mut()
-                    .push(format!("{} {}", self.kind, self.url))
-            });
-            let _ = slot;
-        }
-        #[cfg(not(test))]
-        {
-            let Some(target) = target(&self.kind, &self.url) else {
-                return;
-            };
-            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-                return;
-            };
-            // The add instant: a hit stamped before it predates the add.
-            let added = Instant::now();
-            runtime.spawn(async move {
-                let fetched = target.clone();
-                prewarm_with(
-                    &target,
-                    added,
-                    slot,
-                    || async move { gh_status(&fetched).await },
-                )
-                .await;
-            });
-        }
-    }
-}
-
-/// Reserve the add-time baseline of a link that is ABOUT TO become visible
-/// (see [`Reservation`]). `None` for a link `gh` cannot be asked about: a
-/// plain link, another forge, or an image-free shape — nothing to observe.
-///
-/// A STACK is the one object that is observed WITHOUT a reservation: the
-/// watcher never polls it, so the slot would be announced and never claimed.
-pub(crate) fn reserve(session: &str, kind: &str, url: &str) -> Option<Reservation> {
-    let target = target(kind, url)?;
-    let slot = (target.kind != Kind::Stack).then(|| baselines().announce(session, target.key()));
-    Some(Reservation {
-        session: session.to_owned(),
-        kind: kind.to_owned(),
-        url: url.to_owned(),
-        slot,
-    })
 }
 
 /// Capture one add-time baseline: reuse an observation that landed AT OR
@@ -1937,6 +1812,7 @@ pub(crate) fn reserve(session: &str, kind: &str, url: &str) -> Option<Reservatio
 /// from before the add may describe a state the user never added. The answer
 /// (including a failure) always fills the announced slot, so a waiting
 /// watcher never waits for something that already happened.
+#[cfg(test)]
 async fn prewarm_with<F, Fut>(
     target: &Target,
     added: Instant,
@@ -1960,6 +1836,7 @@ where
 
 /// `fetch` and `now` are the test seams: a counter-backed fixture instead of
 /// the real CLI, and an injected clock instead of `sleep`.
+#[cfg(test)]
 async fn status_with<F, Fut>(
     cache: &StatusCache,
     target: &Target,
@@ -4337,63 +4214,20 @@ mod tests {
         );
     }
 
-    /// Item B, the failure half: an insert that fails drops its reservation,
-    /// which CANCELS it — no stale slot for a watcher to find, and a waiter is
-    /// released at once instead of waiting out the deadline.
     #[tokio::test]
-    async fn a_dropped_reservation_leaves_no_slot_and_no_wait() {
-        let url = "https://github.com/reserve-probe/widget/pull/71";
-        let target = target_of("pr", url);
-
-        // A waiter is released by the slot going away, not only by an answer.
-        let reservation = reserve("reserve-probe", "pr", url).expect("a GitHub link reserves");
-        let wait = claim_add("reserve-probe", &target).expect("announced before the row");
-        let waiting = tokio::spawn(async move { wait.resolve().await });
+    async fn a_dropped_reservation_releases_its_waiter() {
+        let key = "https://github.com/reserve-probe/widget/pull/71";
+        let baselines = AddBaselines::default();
+        let reservation = baselines.announce("reserve-probe", key);
+        let wait = baselines.claim("reserve-probe", key).unwrap();
         drop(reservation);
         assert!(
-            tokio::time::timeout(Duration::from_secs(5), waiting)
+            tokio::time::timeout(Duration::from_secs(5), wait.resolve())
                 .await
                 .expect("a cancelled slot releases its waiter instead of leaking it")
-                .unwrap()
                 .is_none()
         );
-
-        // Nothing claims it: the drop removes the entry outright.
-        drop(reserve("reserve-probe", "pr", url).expect("a GitHub link reserves"));
-        assert_eq!(
-            bookkeeping_for_test("reserve-probe"),
-            (0, 0),
-            "a failed add leaves no slot behind"
-        );
-        assert!(claim_add("reserve-probe", &target).is_none());
-
-        // A plain link is not something `gh` answers about, so it reserves
-        // nothing at all.
-        assert!(reserve("reserve-probe", "link", "https://example.com/x").is_none());
-
-        // A STACK is warmed but never baselined: no watcher claims one, so a
-        // slot announced here would outlive the link it describes. The chip
-        // observation still happens (`observe` records it, exactly once).
-        let stack = target_of("stack", "https://github.com/acme/widget/stack/10811");
-        let _ = take_prewarm_urls_for_test();
-        reserve("reserve-probe", "stack", stack.key())
-            .expect("a stack is an object `gh` can be asked about")
-            .observe();
-        assert_eq!(
-            bookkeeping_for_test("reserve-probe"),
-            (0, 0),
-            "a stack reserves no add-time baseline"
-        );
-        assert!(
-            claim_add("reserve-probe", &stack).is_none(),
-            "nothing may wait for a baseline a stack never announces"
-        );
-        let recorded = take_prewarm_urls_for_test();
-        assert_eq!(
-            recorded,
-            vec![format!("stack {}", stack.key())],
-            "the chip prewarm still runs exactly once"
-        );
+        assert!(baselines.claim("reserve-probe", key).is_none());
     }
 
     /// One session's unlink is one session's row. The chip cache is shared
