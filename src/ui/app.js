@@ -166,6 +166,11 @@ const els = {
   usageDashboardBtn: $("usageDashboardBtn"), usageDashboard: $("usageDashboard"),
   usageTitle: $("usageTitle"), usageScopeNote: $("usageScopeNote"), usageUpdatedAt: $("usageUpdatedAt"),
   usageRefreshBtn: $("usageRefreshBtn"), usageCloseBtn: $("usageCloseBtn"),
+  githubNotifyBtn: $("githubNotifyBtn"), githubNotifyCount: $("githubNotifyCount"),
+  githubNotifyPopover: $("githubNotifyPopover"), githubNotifyClose: $("githubNotifyClose"),
+  githubNotifyError: $("githubNotifyError"), githubNotifyList: $("githubNotifyList"),
+  githubNotifyUpdated: $("githubNotifyUpdated"), githubNotifyMore: $("githubNotifyMore"),
+  githubNotifyInbox: $("githubNotifyInbox"),
   usageFilters: $("usageFilters"), usageFrom: $("usageFrom"), usageTo: $("usageTo"),
   usageRootSession: $("usageRootSession"), usageModel: $("usageModel"),
   usageRole: $("usageRole"), usageKind: $("usageKind"), usageBucket: $("usageBucket"),
@@ -516,6 +521,9 @@ async function switchWorkspace(id, epoch) {
   state.workspace = ws;
   state.token = ws.token || state.globalToken;
   saveWorkspaces();
+  // 个人 GitHub 通知属于当前 Web 服务而不是会话：切换即清空旧数据/定时器、
+  // 拒收过期响应，并按新 workspace + 鉴权重新加载一次。
+  githubNotifyReset(true);
   // 注意：不写 localStorage eagent_token——它是全局 token（state.globalToken）
   // 的持久化键。旧逻辑在这里用激活 workspace 的 token 覆盖它：A 有 token、
   // B 留空时 B 的后台轮询误用 A 的 token（workspaceToken 回退到激活派生值）；
@@ -647,12 +655,15 @@ els.tokenInput.value = state.globalToken;
 els.tokenInput.addEventListener("input", () => {
   // 顶部输入框写全局 token（独立于各 workspace 的 token；workspace 未单独
   // 配置 token 时自动回退全局，因此激活 workspace 无需额外同步字段）。
+  const prevEffectiveToken = state.token;
   state.globalToken = els.tokenInput.value.trim();
   if (state.workspace) state.token = state.workspace.token || state.globalToken;  // 重新派生激活 token
   if (state.globalToken) localStorage.setItem("eagent_token", state.globalToken);
   else localStorage.removeItem("eagent_token");
   refreshBanner();
   restartTransport();   // token 变化 → 重启轮询 / SSE
+  // 鉴权变化：清空旧通知/定时器并拒收过期响应；生效 token 没变时不重复请求。
+  if (state.token !== prevEffectiveToken) githubNotifyReset(true);
   updateTokenToggle();  // 按钮文案跟随设置状态
 });
 els.tokenToggle.addEventListener("click", () => {
@@ -705,6 +716,409 @@ async function apiFor(ws, path, opts = {}) {
    前缀激活 workspace 的 base url（空 base = 同源相对请求，既有行为不变） */
 async function api(path, opts = {}) {
   return apiFor(state.workspace, path, opts);
+}
+
+/* =====================================================================
+ * 个人 GitHub 通知（顶栏入口 + 弹层）
+ * 按当前 Web 服务（激活 workspace）查询一次，不按会话、不逐条请求；
+ * 不写 localStorage、不标已读、不触发模型。enabled:false / 旧版不支持
+ * （404/405/缺 enabled 字段）→ 无入口且不重试；启用后仅在页面可见时
+ * 按服务端 retry_after_secs 调度下一次；合法 enabled:true 带 error 也消费
+ * items/has_more，仅传输失败/无可用列表保留上次结果并提示，失败重试至少
+ * 间隔 60 秒；初始隐藏页等到可见再探测。不标已读、不触发模型。
+ * ===================================================================*/
+const GITHUB_INBOX_URL = "https://github.com/notifications";
+const GITHUB_NOTIFY_DEFAULT_RETRY = 60;
+const GITHUB_NOTIFY_TIMEOUT_MS = 30 * 1000;
+const GITHUB_NOTIFY_REASONS = {
+  assign: "被指派",
+  author: "你创建的",
+  ci_activity: "CI 活动",
+  comment: "评论",
+  invitation: "邀请",
+  manual: "手动订阅",
+  mention: "提到了你",
+  review_requested: "请求评审",
+  review_submitted: "评审已提交",
+  security_alert: "安全警报",
+  state_change: "状态变化",
+  subscribed: "已订阅",
+  team_mention: "提到了你的团队",
+};
+const GITHUB_NOTIFY_PRIORITY = new Set([
+  "mention", "team_mention", "author", "review_requested",
+]);
+const githubNotify = {
+  enabled: false,
+  items: [],
+  hasMore: false,
+  error: null,
+  updatedAt: 0,
+  retained: false,
+  retryAfter: GITHUB_NOTIFY_DEFAULT_RETRY,
+  nextAt: 0,
+  timer: null,
+  request: 0,
+  controller: null,
+  loading: false,
+  popoverOpen: false,
+  bound: false,
+  pendingProbe: false,
+};
+
+/* 只接受 GitHub 的 https 原帖链接；javascript:/data:/其他主机一律拒绝，
+   条目仍会显示（只是没有可点击链接）。 */
+function githubNotifySafeUrl(value) {
+  if (typeof value !== "string") return "";
+  const raw = value.trim();
+  if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) return "";
+  let parsed;
+  try { parsed = new URL(raw); } catch (e) { return ""; }
+  if (parsed.protocol !== "https:" || parsed.hostname !== "github.com"
+      || parsed.port || parsed.username || parsed.password) return "";
+  return parsed.href;
+}
+
+function githubNotifyReasonLabel(reason) {
+  const raw = typeof reason === "string" ? reason : "";
+  if (!raw) return "其他通知";
+  return Object.prototype.hasOwnProperty.call(GITHUB_NOTIFY_REASONS, raw)
+    ? GITHUB_NOTIFY_REASONS[raw] : raw;
+}
+
+function githubNotifyReasonValue(reason) {
+  return typeof reason === "string" ? reason : "";
+}
+
+function githubNotifyTimeText(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return String(iso);
+  const diff = Date.now() - d.getTime();
+  if (diff >= 0 && diff < 60 * 1000) return "刚刚";
+  if (diff >= 0 && diff < 60 * 60 * 1000) return Math.floor(diff / 60000) + " 分钟前";
+  if (diff >= 0 && diff < 24 * 60 * 60 * 1000) return Math.floor(diff / 3600000) + " 小时前";
+  return fmtTime(iso);
+}
+
+function githubNotifyNormalizeItem(raw, index) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const str = (v) => typeof v === "string" ? v : (v == null ? "" : String(v));
+  return {
+    id: str(raw.id) || "item-" + index,
+    repo: str(raw.repo),
+    title: str(raw.title),
+    reason: str(raw.reason),
+    kind: str(raw.kind),
+    url: githubNotifySafeUrl(raw.url),
+    updated_at: str(raw.updated_at),
+  };
+}
+
+function githubNotifyNormalizeRetry(value, fallback) {
+  const num = Number(value);
+  if (Number.isFinite(num) && num > 0) return num;
+  return (Number.isFinite(fallback) && fallback > 0) ? fallback : GITHUB_NOTIFY_DEFAULT_RETRY;
+}
+
+function githubNotifyClearTimer() {
+  if (githubNotify.timer !== null) {
+    clearTimeout(githubNotify.timer);
+    githubNotify.timer = null;
+  }
+}
+
+function githubNotifyArmTimer(delayMs) {
+  githubNotifyClearTimer();
+  if (!githubNotify.enabled) return;
+  if (typeof document !== "undefined" && document.hidden) return;
+  githubNotify.timer = setTimeout(() => {
+    githubNotify.timer = null;
+    githubNotify.nextAt = 0;
+    void githubNotifyLoad();
+  }, Math.max(1, Math.round(delayMs)));
+}
+
+function githubNotifyScheduleNext() {
+  githubNotifyClearTimer();
+  if (!githubNotify.enabled) return;
+  githubNotify.nextAt = Date.now() + Math.round(githubNotify.retryAfter * 1000);
+  if (typeof document !== "undefined" && document.hidden) return;
+  githubNotifyArmTimer(githubNotify.retryAfter * 1000);
+}
+
+function githubNotifyOnVisibilityChange() {
+  if (typeof document !== "undefined" && document.hidden) {
+    githubNotifyClearTimer();
+    return;
+  }
+  if (githubNotify.pendingProbe) {
+    githubNotify.pendingProbe = false;
+    if (workspaceToken(state.workspace)) void githubNotifyLoad();
+    return;
+  }
+  if (!githubNotify.enabled || githubNotify.timer !== null) return;
+  const remaining = githubNotify.nextAt ? githubNotify.nextAt - Date.now() : 0;
+  if (remaining <= 0) void githubNotifyLoad();
+  else githubNotifyArmTimer(remaining);
+}
+
+/* 清空当前 workspace 的通知视图和定时器，并让在途响应失效。
+   reload=true 时按当前 workspace + token 重新加载一次（仅已认证才请求）。 */
+function githubNotifyReset(reload) {
+  githubNotify.request += 1;
+  if (githubNotify.controller) {
+    try { githubNotify.controller.abort(); } catch (e) { /* 忽略 */ }
+    githubNotify.controller = null;
+  }
+  githubNotifyClearTimer();
+  githubNotify.enabled = false;
+  githubNotify.items = [];
+  githubNotify.hasMore = false;
+  githubNotify.error = null;
+  githubNotify.updatedAt = 0;
+  githubNotify.retained = false;
+  githubNotify.retryAfter = GITHUB_NOTIFY_DEFAULT_RETRY;
+  githubNotify.nextAt = 0;
+  githubNotify.loading = false;
+  githubNotify.pendingProbe = false;
+  githubNotifyClosePopover(false);
+  githubNotifyRender();
+  if (reload && workspaceToken(state.workspace)) {
+    if (typeof document !== "undefined" && document.hidden) githubNotify.pendingProbe = true;
+    else void githubNotifyLoad();
+  }
+}
+
+function githubNotifyRenderItem(item) {
+  const li = el("li", "notify-item");
+  const head = el("div", "notify-item-head");
+  head.append(el("span", "notify-repo", item.repo || "未知仓库"));
+  if (item.kind) {
+    const kind = el("span", "notify-kind", item.kind);
+    kind.title = "类型：" + item.kind;
+    head.append(kind);
+  }
+  const rawReason = githubNotifyReasonValue(item.reason);
+  const reason = el("span",
+    "notify-reason" + (GITHUB_NOTIFY_PRIORITY.has(rawReason) ? " priority" : ""),
+    githubNotifyReasonLabel(item.reason));
+  reason.title = "原因：" + (rawReason || "未知");
+  if (GITHUB_NOTIFY_PRIORITY.has(rawReason)) reason.setAttribute("data-priority", "true");
+  head.append(reason);
+  const time = el("span", "notify-time", githubNotifyTimeText(item.updated_at));
+  if (item.updated_at) time.title = item.updated_at;
+  head.append(time);
+  li.append(head);
+
+  const title = el(item.url ? "a" : "span", "notify-title", item.title || "(无标题)");
+  if (item.url) {
+    title.setAttribute("href", item.url);
+    title.setAttribute("target", "_blank");
+    title.setAttribute("rel", "noopener noreferrer");
+  }
+  li.append(title);
+
+  const foot = el("div", "notify-item-foot");
+  if (item.url) {
+    const open = el("a", "notify-open", "打开原帖");
+    open.setAttribute("href", item.url);
+    open.setAttribute("target", "_blank");
+    open.setAttribute("rel", "noopener noreferrer");
+    open.setAttribute("aria-label",
+      "在新标签页打开原帖：" + (item.title || item.repo || item.url));
+    foot.append(open);
+  } else {
+    const disabled = el("span", "notify-open disabled", "链接不可用");
+    disabled.setAttribute("aria-disabled", "true");
+    foot.append(disabled);
+  }
+  li.append(foot);
+  return li;
+}
+
+function githubNotifyRenderButton() {
+  const btn = els.githubNotifyBtn;
+  if (!btn) return;
+  btn.hidden = !githubNotify.enabled;
+  const count = githubNotify.items.length;
+  const badge = els.githubNotifyCount;
+  if (badge) {
+    badge.textContent = count > 0
+      ? (githubNotify.hasMore ? count + "+" : String(count)) : "";
+    badge.hidden = count <= 0;
+  }
+  const parts = ["GitHub 通知"];
+  if (count > 0) parts.push(count + (githubNotify.hasMore ? "+" : "") + " 个未读线程");
+  else if (githubNotify.enabled) parts.push("无未读线程");
+  if (githubNotify.error) parts.push(githubNotify.retained ? "刷新失败，保留上次结果" : "刷新失败");
+  const label = parts.join("，");
+  btn.setAttribute("aria-label", label);
+  btn.title = label;
+  btn.classList.toggle("has-error", !!githubNotify.error);
+  btn.setAttribute("aria-expanded", githubNotify.popoverOpen ? "true" : "false");
+  if (!githubNotify.enabled && githubNotify.popoverOpen) githubNotifyClosePopover(false);
+}
+
+function githubNotifyRender() {
+  if (!els.githubNotifyBtn) return;
+  githubNotifyRenderButton();
+  if (!els.githubNotifyPopover) return;
+  if (els.githubNotifyError) {
+    const err = githubNotify.error ? String(githubNotify.error) : "";
+    els.githubNotifyError.textContent = err
+      ? (githubNotify.retained ? "刷新失败，保留上次结果：" : "刷新失败：") + err
+      : "";
+    els.githubNotifyError.hidden = !err;
+  }
+  if (els.githubNotifyUpdated) {
+    els.githubNotifyUpdated.textContent = githubNotify.updatedAt
+      ? "更新于 " + new Date(githubNotify.updatedAt).toLocaleTimeString("zh-CN", {
+        hour12: false, hour: "2-digit", minute: "2-digit",
+      })
+      : "";
+  }
+  if (els.githubNotifyMore) els.githubNotifyMore.hidden = !githubNotify.hasMore;
+  const list = els.githubNotifyList;
+  if (!list) return;
+  list.replaceChildren();
+  if (!githubNotify.enabled) return;
+  if (!githubNotify.items.length) {
+    list.append(el("li", "notify-empty", "暂无未读通知"));
+    return;
+  }
+  for (const item of githubNotify.items) list.append(githubNotifyRenderItem(item));
+}
+
+function githubNotifyOpenPopover() {
+  if (!githubNotify.enabled || !els.githubNotifyPopover) return;
+  githubNotify.popoverOpen = true;
+  els.githubNotifyPopover.hidden = false;
+  if (els.githubNotifyBtn) els.githubNotifyBtn.setAttribute("aria-expanded", "true");
+  githubNotifyRender();
+  if (els.githubNotifyClose) els.githubNotifyClose.focus();
+}
+
+function githubNotifyClosePopover(restoreFocus = true) {
+  if (!els.githubNotifyPopover) return;
+  const wasOpen = githubNotify.popoverOpen;
+  githubNotify.popoverOpen = false;
+  els.githubNotifyPopover.hidden = true;
+  if (els.githubNotifyBtn) {
+    els.githubNotifyBtn.setAttribute("aria-expanded", "false");
+    if (restoreFocus && wasOpen && !els.githubNotifyBtn.hidden) els.githubNotifyBtn.focus();
+  }
+}
+
+async function githubNotifyLoad() {
+  if (!els.githubNotifyBtn) return;
+  const workspace = state.workspace;
+  const token = workspaceToken(workspace);
+  if (!token) {
+    if (githubNotify.enabled) githubNotifyReset(false);
+    return;
+  }
+  if (githubNotify.loading) return;
+  githubNotify.pendingProbe = false;
+  const request = ++githubNotify.request;
+  githubNotify.loading = true;
+  const controller = new AbortController();
+  githubNotify.controller = controller;
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    try { controller.abort(); } catch (e) { /* 忽略 */ }
+  }, GITHUB_NOTIFY_TIMEOUT_MS);
+  const stale = () => request !== githubNotify.request || state.workspace !== workspace;
+  try {
+    const res = await apiFor(workspace, "/api/github/notifications", {
+      method: "POST", signal: controller.signal,
+    });
+    if (stale()) return;
+    // 旧版服务端没有这个路由：无入口、不重试。
+    if (res.status === 404 || res.status === 405) {
+      githubNotifyReset(false);
+      return;
+    }
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    let data;
+    try { data = await res.json(); } catch (e) { throw new Error("响应解析失败"); }
+    if (stale()) return;
+    // 契约要求 enabled 必须是布尔值；缺失/不兼容按旧版处理：无入口不重试。
+    if (!data || typeof data !== "object" || typeof data.enabled !== "boolean") {
+      githubNotifyReset(false);
+      return;
+    }
+    if (!data.enabled) {
+      githubNotifyReset(false);
+      return;
+    }
+    const serverError = (typeof data.error === "string" && data.error.trim())
+      ? data.error.trim() : null;
+    const usableItems = Array.isArray(data.items);
+    githubNotify.enabled = true;
+    // 合法 enabled:true 即使带 error 也接收服务端 items / has_more（包括合法空页）；
+    // 仅当响应没有可用列表时保留上次本地结果。
+    if (usableItems) {
+      githubNotify.items = data.items
+        .map(githubNotifyNormalizeItem).filter(Boolean);
+      githubNotify.hasMore = data.has_more === true;
+    }
+    // 成功时间只在无错的合法响应上更新；错误响应保留上次时间。
+    if (!serverError && usableItems) githubNotify.updatedAt = Date.now();
+    githubNotify.retained = !usableItems && githubNotify.items.length > 0;
+    githubNotify.error = serverError || (usableItems ? null : "响应缺少通知列表");
+    githubNotify.retryAfter = githubNotifyNormalizeRetry(
+      data.retry_after_secs, githubNotify.retryAfter);
+    githubNotifyRender();
+    githubNotifyScheduleNext();
+  } catch (error) {
+    if (stale()) return;
+    // 初次加载就失败（尚未确认启用）或网络错误：没有入口可提示，不重试。
+    if (!githubNotify.enabled) {
+      githubNotifyReset(false);
+      return;
+    }
+    const detail = timedOut ? "请求超时"
+      : (error && error.message ? error.message : "网络错误");
+    githubNotify.error = detail;
+    githubNotify.retained = githubNotify.items.length > 0;
+    // 传输/HTTP 失败不得沿用上次可能极短的 retry_after_secs（例如 1 秒）：
+    // 下一次重试至少间隔 60 秒（上次剩余值更长则保留）。
+    githubNotify.retryAfter = Math.max(
+      githubNotify.retryAfter, GITHUB_NOTIFY_DEFAULT_RETRY);
+    githubNotifyRender();
+    githubNotifyScheduleNext();
+  } finally {
+    clearTimeout(timeout);
+    if (request === githubNotify.request) {
+      githubNotify.loading = false;
+      if (githubNotify.controller === controller) githubNotify.controller = null;
+    }
+  }
+}
+
+function initGithubNotifications() {
+  if (!els.githubNotifyBtn || !els.githubNotifyPopover) return;
+  if (!githubNotify.bound) {
+    githubNotify.bound = true;
+    if (els.githubNotifyInbox) els.githubNotifyInbox.setAttribute("href", GITHUB_INBOX_URL);
+    els.githubNotifyBtn.addEventListener("click", () => {
+      if (githubNotify.popoverOpen) githubNotifyClosePopover();
+      else githubNotifyOpenPopover();
+    });
+    if (els.githubNotifyClose) {
+      els.githubNotifyClose.addEventListener("click", () => githubNotifyClosePopover());
+    }
+    document.addEventListener("click", (event) => {
+      if (!githubNotify.popoverOpen) return;
+      const target = event && event.target;
+      if (!target || typeof target.closest !== "function") return;
+      if (target.closest("#githubNotifyPopover") || target.closest("#githubNotifyBtn")) return;
+      githubNotifyClosePopover(false);
+    });
+  }
+  githubNotifyReset(true);
 }
 
 /* =====================================================================

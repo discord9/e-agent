@@ -365,6 +365,7 @@ The `/api` surface (JSON except SSE):
 | GET | `/api/sessions/{id}/refs/status` | only `?refresh=1` asks `gh`; default and `cache_only=1` (wins over refresh) return the last observation (state, `blocked`, `state_age_secs`, `watching: "stopped"` + `reason` when stopped) without `gh`; stack entries add `layers` (`{number, state, draft, title, head_ref}`, bottom → top, absent when unread); sidebar `refs[]` never carries them |
 | POST | `/api/sessions/{id}/refs/watch` | "check now": wake the live session's PR watcher for one ordinary poll (202 `woken` / `nothing` / `rate-limited`, 409 when there is no watcher) |
 | GET | `/api/refs/search?number=29` | ids of this workspace's sessions whose stored link IS PR/issue 29 (`…/pull/29` or `…/issues/29`); `supported: false` on JSONL — the sidebar filter's number union |
+| POST | `/api/github/notifications` | GitHub personal unread notifications; **off by default**, enabled only by the startup env `E_AGENT_GITHUB_NOTIFICATIONS=1`; see [GitHub notifications](#github-notifications) |
 
 Answering a waiting question posts `{"text", "call_id"}` for one question, or `{"answers": [{"id", "text"}, …], "call_id"}` for several: a blocking `request_user_input` call may
 ask up to 8 questions, each its own card, submitted at once (missing/repeated/invented ids are a
@@ -372,6 +373,21 @@ ask up to 8 questions, each its own card, submitted at once (missing/repeated/in
 `call_id`. `request_user_input` options are suggestions (the human may answer freely); an ACP permission answer must be
 exactly one offered id. TUI and `--repl` answer one question at a time (TUI title `(2/3)`, REPL prompt `(1/2)`)
 and submit after the last.
+
+### GitHub notifications
+
+`POST /api/github/notifications` reports the unread notifications of the GitHub account that `gh` is logged in as. It is **off by default**: the server enables it only when the explicit startup environment value `E_AGENT_GITHUB_NOTIFICATIONS=1` is present (any other value, or changing it after startup, keeps it off), and while disabled it returns `enabled: false` without running `gh`. Enable it only on a trusted personal service: every client holding the API token can read that `gh` account's notifications, including private-repository activity (one token, no per-user isolation).
+
+When enabled, a request triggers at most one cached, read-only `gh api --hostname github.com --include --method GET 'notifications?per_page=100'` on the existing `gh` login — no shell, 15 s timeout, first page only, every notification reason and subject kind. Concurrent requests and cancelled clients share the same in-flight fetch; the cache is server-level and in memory only (no persistence, no background polling thread). Switching or logging out the `gh` account requires restarting the server to clear the old in-memory cache; until then cached items and `Last-Modified` belong to the previous account. The stored `Last-Modified` is sent verbatim as `If-Modified-Since`; a `304` keeps the last items; `X-Poll-Interval` is honoured with a 60 s floor; `Retry-After`, `X-RateLimit-Reset`, and exponential backoff pause refreshes (failures wait for the largest applicable constraint); failures keep the last successful items. Refreshes never read bodies, never query individual items, and never mark anything read.
+
+```json
+{"enabled": true,
+ "items": [{"id": "…", "repo": "owner/repo", "title": "…", "reason": "…", "kind": "PullRequest",
+            "url": "https://github.com/owner/repo/pull/12", "updated_at": "…"}],
+ "retry_after_secs": 60, "has_more": false, "error": null}
+```
+
+`items` is the first page with all reasons and kinds preserved (no local filtering); `retry_after_secs` is when the server may next contact GitHub. `url` is only a constructed `https://github.com/...` PR/issue link: any other subject kind, or a link that cannot be safely constructed, falls back to the GitHub inbox `https://github.com/notifications`. `has_more` marks an unfetched next page — open the inbox link for it. `error` is a fixed Chinese summary, never raw `gh` output. Clients call this while the view is visible; the server schedules no polling of its own.
 
 ## Session links
 
@@ -505,6 +521,7 @@ array stable so forked children can reuse the parent's prompt cache.
 - `OPENAI_MODEL` — model name, default `gpt-4o-mini`.
 - `EXA_API_KEY` — optional; non-whitespace enables `web_search` via Exa Context. `provider = "searxng"` needs no env var: its `base_url` is in
   config. See [Web tools](#web-tools).
+- `E_AGENT_GITHUB_NOTIFICATIONS=1` — optional; read only at server startup. Enables `POST /api/github/notifications` (one cached, read-only `gh api` fetch per interval). Any other value or unset keeps it disabled with zero `gh` processes. Enable only on a trusted personal service: every API client sees the logged-in `gh` account's notifications, including private repositories. Switching or logging out the `gh` account requires a server restart to clear the old in-memory cache. See [GitHub notifications](#github-notifications).
 - `RUST_BACKTRACE=1` — optional; appends a backtrace to `anyhow` chains (full Rust verbosity). Panics always print a
   forced stack regardless.
 - `RUST_LOG` — optional `tracing` filter; default `e_agent=info` (e.g. `RUST_LOG=e_agent=debug`). Logs are compact, human-readable, stderr, no
@@ -646,6 +663,9 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
 - No stack watcher, GraphQL `stack`/`stackEntry`, per-layer DESCRIBE read, or sidebar layer expansion: one REST
   read on demand by the chip; sidebar `refs[]` carries no `layers` (its layers are ordinary PR links the
   frontend created).
+- GitHub unread notifications are read-only and first-page only: off unless explicitly enabled at startup,
+  no mark-read/state writes, no second-page/per-item/body reads, no local reason/kind filtering, no persistence
+  or background timer, no multi-account selection, and no raw `gh` output in responses.
 - No cross-forge link canonicalization: only GitHub PR/issue/stack URLs fold; a GitLab/plain URL
   keeps its text, so two spellings are two links.
 - No generic "read the parent directory/main checkout" sandbox switch: the read-only view exists
