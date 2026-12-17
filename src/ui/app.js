@@ -723,7 +723,9 @@ async function api(path, opts = {}) {
  * 按当前 Web 服务（激活 workspace）查询一次，不按会话、不逐条请求；
  * 不写 localStorage、不标已读、不触发模型。enabled:false / 旧版不支持
  * （404/405/缺 enabled 字段）→ 无入口且不重试；启用后仅在页面可见时
- * 按服务端 retry_after_secs 调度下一次。错误保留上次数据并提示。
+ * 按服务端 retry_after_secs 调度下一次；合法 enabled:true 带 error 也消费
+ * items/has_more，仅传输失败/无可用列表保留上次结果并提示，失败重试至少
+ * 间隔 60 秒；初始隐藏页等到可见再探测。不标已读、不触发模型。
  * ===================================================================*/
 const GITHUB_INBOX_URL = "https://github.com/notifications";
 const GITHUB_NOTIFY_DEFAULT_RETRY = 60;
@@ -752,6 +754,7 @@ const githubNotify = {
   hasMore: false,
   error: null,
   updatedAt: 0,
+  retained: false,
   retryAfter: GITHUB_NOTIFY_DEFAULT_RETRY,
   nextAt: 0,
   timer: null,
@@ -760,6 +763,7 @@ const githubNotify = {
   loading: false,
   popoverOpen: false,
   bound: false,
+  pendingProbe: false,
 };
 
 /* 只接受 GitHub 的 https 原帖链接；javascript:/data:/其他主机一律拒绝，
@@ -848,6 +852,11 @@ function githubNotifyOnVisibilityChange() {
     githubNotifyClearTimer();
     return;
   }
+  if (githubNotify.pendingProbe) {
+    githubNotify.pendingProbe = false;
+    if (workspaceToken(state.workspace)) void githubNotifyLoad();
+    return;
+  }
   if (!githubNotify.enabled || githubNotify.timer !== null) return;
   const remaining = githubNotify.nextAt ? githubNotify.nextAt - Date.now() : 0;
   if (remaining <= 0) void githubNotifyLoad();
@@ -868,12 +877,17 @@ function githubNotifyReset(reload) {
   githubNotify.hasMore = false;
   githubNotify.error = null;
   githubNotify.updatedAt = 0;
+  githubNotify.retained = false;
   githubNotify.retryAfter = GITHUB_NOTIFY_DEFAULT_RETRY;
   githubNotify.nextAt = 0;
   githubNotify.loading = false;
+  githubNotify.pendingProbe = false;
   githubNotifyClosePopover(false);
   githubNotifyRender();
-  if (reload) void githubNotifyLoad();
+  if (reload && workspaceToken(state.workspace)) {
+    if (typeof document !== "undefined" && document.hidden) githubNotify.pendingProbe = true;
+    else void githubNotifyLoad();
+  }
 }
 
 function githubNotifyRenderItem(item) {
@@ -937,7 +951,7 @@ function githubNotifyRenderButton() {
   const parts = ["GitHub 通知"];
   if (count > 0) parts.push(count + (githubNotify.hasMore ? "+" : "") + " 个未读线程");
   else if (githubNotify.enabled) parts.push("无未读线程");
-  if (githubNotify.error) parts.push("刷新失败，保留上次结果");
+  if (githubNotify.error) parts.push(githubNotify.retained ? "刷新失败，保留上次结果" : "刷新失败");
   const label = parts.join("，");
   btn.setAttribute("aria-label", label);
   btn.title = label;
@@ -953,7 +967,7 @@ function githubNotifyRender() {
   if (els.githubNotifyError) {
     const err = githubNotify.error ? String(githubNotify.error) : "";
     els.githubNotifyError.textContent = err
-      ? (githubNotify.items.length ? "刷新失败，保留上次结果：" : "刷新失败：") + err
+      ? (githubNotify.retained ? "刷新失败，保留上次结果：" : "刷新失败：") + err
       : "";
     els.githubNotifyError.hidden = !err;
   }
@@ -970,8 +984,7 @@ function githubNotifyRender() {
   list.replaceChildren();
   if (!githubNotify.enabled) return;
   if (!githubNotify.items.length) {
-    list.append(el("li", "notify-empty",
-      githubNotify.error ? "暂无缓存的通知" : "暂无未读通知"));
+    list.append(el("li", "notify-empty", "暂无未读通知"));
     return;
   }
   for (const item of githubNotify.items) list.append(githubNotifyRenderItem(item));
@@ -1006,6 +1019,7 @@ async function githubNotifyLoad() {
     return;
   }
   if (githubNotify.loading) return;
+  githubNotify.pendingProbe = false;
   const request = ++githubNotify.request;
   githubNotify.loading = true;
   const controller = new AbortController();
@@ -1041,17 +1055,19 @@ async function githubNotifyLoad() {
     }
     const serverError = (typeof data.error === "string" && data.error.trim())
       ? data.error.trim() : null;
+    const usableItems = Array.isArray(data.items);
     githubNotify.enabled = true;
-    if (serverError) {
-      // 错误保留上次数据，只更新提示；首次加载失败则显示空列表 + 错误。
-      githubNotify.error = serverError;
-    } else {
-      githubNotify.items = (Array.isArray(data.items) ? data.items : [])
+    // 合法 enabled:true 即使带 error 也接收服务端 items / has_more（包括合法空页）；
+    // 仅当响应没有可用列表时保留上次本地结果。
+    if (usableItems) {
+      githubNotify.items = data.items
         .map(githubNotifyNormalizeItem).filter(Boolean);
       githubNotify.hasMore = data.has_more === true;
-      githubNotify.updatedAt = Date.now();
-      githubNotify.error = null;
     }
+    // 成功时间只在无错的合法响应上更新；错误响应保留上次时间。
+    if (!serverError && usableItems) githubNotify.updatedAt = Date.now();
+    githubNotify.retained = !usableItems && githubNotify.items.length > 0;
+    githubNotify.error = serverError || (usableItems ? null : "响应缺少通知列表");
     githubNotify.retryAfter = githubNotifyNormalizeRetry(
       data.retry_after_secs, githubNotify.retryAfter);
     githubNotifyRender();
@@ -1066,6 +1082,11 @@ async function githubNotifyLoad() {
     const detail = timedOut ? "请求超时"
       : (error && error.message ? error.message : "网络错误");
     githubNotify.error = detail;
+    githubNotify.retained = githubNotify.items.length > 0;
+    // 传输/HTTP 失败不得沿用上次可能极短的 retry_after_secs（例如 1 秒）：
+    // 下一次重试至少间隔 60 秒（上次剩余值更长则保留）。
+    githubNotify.retryAfter = Math.max(
+      githubNotify.retryAfter, GITHUB_NOTIFY_DEFAULT_RETRY);
     githubNotifyRender();
     githubNotifyScheduleNext();
   } finally {
@@ -1097,8 +1118,7 @@ function initGithubNotifications() {
       githubNotifyClosePopover(false);
     });
   }
-  githubNotifyReset(false);
-  if (workspaceToken(state.workspace)) void githubNotifyLoad();
+  githubNotifyReset(true);
 }
 
 /* =====================================================================

@@ -7,7 +7,8 @@
   * 外部文本与链接安全（textContent 渲染、拒绝 javascript:/非 GitHub URL）；
   * enabled:false 与旧版不支持（404 / 缺 enabled）→ 无入口且不重试；
   * 仅页面可见时按服务端 retry_after_secs 调度下一次（隐藏暂停、恢复补齐）；
-  * 错误保留上次数据并提示、恢复后清除错误；
+  * 合法 enabled+error 也接收服务端 items/has_more；成功时间仅无错时更新；
+  * 传输/HTTP 失败保留上次并至少 60 秒后再试；初始隐藏页等待可见再探测；
   * 切换/删除工作区与鉴权变化清空旧数据/定时器并拒收过期响应；
   * 移动端 390px 不溢出 + 键盘 Esc/焦点恢复。
 """
@@ -52,11 +53,16 @@ def notify_pred(url, method):
     return method == "POST" and url.split("?", 1)[0].endswith("/api/github/notifications")
 
 
-async def start_once(c, wait_rows=1):
+async def start_once(c, wait_rows=1, hidden=False):
     """单次页面加载（c.start 会 goto + reload，这里只加载一次，便于断言
-    “初次已认证加载一次”）。"""
+    “初次已认证加载一次”）。hidden=True 时在页面脚本运行前令 document.hidden
+    为 true，用于验证初始隐藏页不探测通知。"""
     await c.page.add_init_script(
         "localStorage.setItem('eagent_token', %s)" % json.dumps(c.token))
+    if hidden:
+        await c.page.add_init_script(
+            "window.__notifyHidden = true;\n"
+            "Object.defineProperty(document, 'hidden', {configurable: true, get: () => window.__notifyHidden});\n")
     await c.page.goto(common.BASE + "/", wait_until="load")
     await c.page.wait_for_function(
         "n => Array.isArray(state.lastList) && "
@@ -307,65 +313,213 @@ async def run_github_notifications_throttle_visibility(c):
     c.check("恢复后重新安排下一次（无重复请求）", len(calls) == 3, str(len(calls)))
 
 
-async def run_github_notifications_error(c):
-    """错误保留上次数据并提示；恢复后清除错误。"""
+async def run_github_notifications_error_payload(c):
+    """P1：合法 enabled:true 即使带 error 也接收 items/has_more（首次、更新、
+    合法空页）；错误单独显示；成功时间只在无错时更新；无可用列表才保留本地。"""
     c.sessions = [S("root-a", None, "根会话A")]
     calls = []
     state = {"n": 0}
-    item_a = N("a", reason="mention", title="旧通知 A")
-    item_b = N("b", reason="comment", title="错误响应里的新通知 B")
-    item_c = N("c", reason="author", title="恢复后的通知 C")
+    item_a1 = N("a1", reason="mention", title="首次错误通知 A1")
+    item_a2 = N("a2", reason="comment", title="首次错误通知 A2")
+    item_b = N("b", reason="author", title="成功更新通知 B")
+    item_c1 = N("c1", reason="mention", title="错误更新通知 C1")
+    item_c2 = N("c2", reason="team_mention", title="错误更新通知 C2")
+    item_c3 = N("c3", reason="review_requested", title="错误更新通知 C3")
+    item_d = N("d", reason="mention", title="恢复后的通知 D")
 
     async def on_notify(route, url, method):
         state["n"] += 1
         calls.append(state["n"])
+        n = state["n"]
+        if n == 1:
+            body = payload([item_a1, item_a2], retry=0.5, has_more=True, error="首次错误")
+        elif n == 2:
+            body = payload([item_b], retry=0.5)
+        elif n == 3:
+            body = payload([item_c1, item_c2, item_c3], retry=0.5,
+                           has_more=True, error="部分失败")
+        elif n == 4:
+            body = payload([], retry=0.5, has_more=False, error="空页错误")
+        elif n == 5:
+            body = payload([item_d], retry=0.5)
+        else:
+            # 无可用列表（items 缺失）→ 保留上次本地结果。
+            body = {"enabled": True, "retry_after_secs": 3600.0,
+                    "has_more": True, "error": "响应不可用"}
+        await route.fulfill(status=200, content_type="application/json",
+                            body=json.dumps(body, ensure_ascii=False))
+
+    c.extra_handlers.append((notify_pred, on_notify))
+    await start_once(c)
+    await c.page.wait_for_function("() => typeof githubNotify !== 'undefined' && githubNotify.error === '首次错误'")
+    c.check("首次缓存带 error：仍接收服务端 items/has_more，错误单独显示，成功时间为 0",
+            await c.ev("githubNotify.enabled === true && githubNotify.items.length === 2")
+            and await c.ev("githubNotify.hasMore === true")
+            and await c.ev("els.githubNotifyCount.textContent") == "2+"
+            and await c.ev("githubNotify.updatedAt === 0")
+            and await c.ev("els.githubNotifyBtn.classList.contains('has-error')")
+            and await c.ev("githubNotify.retained === false")
+            and not await c.ev("els.githubNotifyUpdated.textContent"), "")
+    c.check("首次带 error 的条目会显示在弹层且错误文案不宣称保留旧数据",
+            await c.ev("els.githubNotifyList.textContent.includes('首次错误通知 A1')")
+            and await c.ev("els.githubNotifyError.textContent.includes('首次错误')")
+            and "保留上次结果" not in await c.ev("els.githubNotifyError.textContent"), "")
+
+    c.check("下一次周期刷新成功", await wait_calls(c, calls, 2, timeout=3.0), str(calls))
+    await c.page.wait_for_function("() => githubNotify.error === null && githubNotify.items[0] && githubNotify.items[0].title === '成功更新通知 B'")
+    t1 = await c.ev("githubNotify.updatedAt")
+    c.check("成功响应更新条目/清除错误/更新时间",
+            t1 > 0 and await c.ev("githubNotify.items.length === 1")
+            and await c.ev("githubNotify.hasMore === false")
+            and await c.ev("els.githubNotifyCount.textContent") == "1"
+            and await c.ev("els.githubNotifyError.hidden === true")
+            and bool(await c.ev("els.githubNotifyUpdated.textContent")), str(t1))
+
+    c.check("更新响应带 error 仍接收 items/has_more", await wait_calls(c, calls, 3, timeout=3.0), str(calls))
+    await c.page.wait_for_function("() => githubNotify.error === '部分失败'")
+    c.check("错误更新采用服务端 3 条 + has_more，成功时间保持不变",
+            await c.ev("githubNotify.items.length === 3")
+            and await c.ev("githubNotify.hasMore === true")
+            and await c.ev("els.githubNotifyCount.textContent") == "3+"
+            and await c.ev("githubNotify.updatedAt") == t1
+            and await c.ev("githubNotify.retained === false")
+            and await c.ev("els.githubNotifyList.textContent.includes('错误更新通知 C2')"), "")
+
+    c.check("合法空页也按服务端结果接收", await wait_calls(c, calls, 4, timeout=3.0), str(calls))
+    await c.page.wait_for_function("() => githubNotify.error === '空页错误'")
+    c.check("空页带 error：清空列表与 has_more、保持成功时间、入口仍可见",
+            await c.ev("githubNotify.items.length === 0 && githubNotify.hasMore === false")
+            and await c.ev("githubNotify.updatedAt") == t1
+            and await c.ev("els.githubNotifyBtn.hidden === false")
+            and await c.ev("els.githubNotifyCount.hidden === true")
+            and await c.ev("els.githubNotifyList.textContent.trim()") == "暂无未读通知"
+            and await c.ev("els.githubNotifyError.textContent.includes('空页错误')")
+            and "保留上次结果" not in await c.ev("els.githubNotifyError.textContent"), "")
+
+    c.check("无错恢复刷新", await wait_calls(c, calls, 5, timeout=3.0), str(calls))
+    await c.page.wait_for_function("() => githubNotify.error === null && githubNotify.items[0] && githubNotify.items[0].title === '恢复后的通知 D'")
+    t2 = await c.ev("githubNotify.updatedAt")
+    c.check("无错恢复后更新时间前进并显示新条目",
+            t2 > t1 and await c.ev("githubNotify.updatedAt") == t2
+            and await c.ev("els.githubNotifyCount.textContent") == "1"
+            and await c.ev("els.githubNotifyError.hidden === true"), f"t1={t1} t2={t2}")
+
+    c.check("无可用列表（items 缺失）的响应", await wait_calls(c, calls, 6, timeout=3.0), str(calls))
+    await c.page.wait_for_function("() => githubNotify.error === '响应不可用'")
+    c.check("无可用数据保留本地结果与成功时间，并提示保留上次",
+            await c.ev("githubNotify.items.length === 1 && githubNotify.items[0].title === '恢复后的通知 D'")
+            and await c.ev("githubNotify.hasMore === false")
+            and await c.ev("githubNotify.updatedAt") == t2
+            and await c.ev("githubNotify.retained === true")
+            and "保留上次结果" in await c.ev("els.githubNotifyError.textContent")
+            and "响应不可用" in await c.ev("els.githubNotifyError.textContent"), "")
+
+
+async def run_github_notifications_transport_error(c):
+    """P2：HTTP 失败保留上次数据并提示，下一次重试至少 60 秒（不沿用上次 1s 级间隔）。"""
+    c.sessions = [S("root-a", None, "根会话A")]
+    calls = []
+    state = {"n": 0}
+    item_a = N("a", reason="mention", title="上次成功通知 A")
+
+    async def on_notify(route, url, method):
+        state["n"] += 1
+        calls.append(time.monotonic())
         if state["n"] == 1:
             await route.fulfill(status=200, content_type="application/json",
-                                body=json.dumps(payload([item_a], retry=0.3)))
-        elif state["n"] == 2:
-            await route.fulfill(status=200, content_type="application/json",
-                                body=json.dumps(payload([item_b], retry=0.3,
-                                                        has_more=True, error="gh CLI 未登录")))
-        elif state["n"] == 3:
-            await route.fulfill(status=500, content_type="application/json", body="{}")
+                                body=json.dumps(payload([item_a], retry=0.5)))
         else:
-            await route.fulfill(status=200, content_type="application/json",
-                                body=json.dumps(payload([item_c], retry=3600.0)))
+            await route.fulfill(status=500, content_type="application/json", body="{}")
 
     c.extra_handlers.append((notify_pred, on_notify))
     await start_once(c)
     await c.page.wait_for_function("() => typeof githubNotify !== 'undefined' && githubNotify.enabled === true")
-    c.check("首次加载显示旧通知 A", await c.ev("els.githubNotifyCount.textContent") == "1"
-            and "旧通知 A" in await c.ev("githubNotify.items[0].title"), "")
+    t1 = await c.ev("githubNotify.updatedAt")
+    c.check("HTTP 失败前保留成功数据", t1 > 0 and await c.ev("githubNotify.items[0].title === '上次成功通知 A'"), "")
 
-    c.check("服务端 error 字段触发下一次计划请求", await wait_calls(c, calls, 2, timeout=2.0), str(calls))
-    await c.page.wait_for_function("() => githubNotify.error === 'gh CLI 未登录'")
-    c.check("错误保留上次条目（不覆盖为错误响应里的 B）",
-            await c.ev("githubNotify.items.length === 1 && githubNotify.items[0].title === '旧通知 A'")
-            and "错误响应里的新通知 B" not in await c.ev("els.githubNotifyList.textContent"), "")
-    c.check("错误提示可见且保留未读计数/徽标",
-            await c.ev("els.githubNotifyBtn.classList.contains('has-error')")
-            and await c.ev("els.githubNotifyCount.textContent") == "1"
-            and await c.ev("els.githubNotifyMore.hidden === true"), "")
-    await c.page.click("#githubNotifyBtn")
-    c.check("弹层显示错误提示原文",
-            await c.ev("!els.githubNotifyError.hidden")
-            and "保留上次结果" in await c.ev("els.githubNotifyError.textContent")
-            and "gh CLI 未登录" in await c.ev("els.githubNotifyError.textContent"), "")
-    await c.page.keyboard.press("Escape")
+    c.check("按上次 retry_after_secs 发起刷新并得到 HTTP 500", await wait_calls(c, calls, 2, timeout=2.5), str(calls))
+    await c.page.wait_for_function("() => githubNotify.error === 'HTTP 500' && githubNotify.retryAfter >= 60")
+    c.check("HTTP 失败保留上次条目/成功时间并提示（retained）",
+            await c.ev("githubNotify.items.length === 1 && githubNotify.items[0].title === '上次成功通知 A'")
+            and await c.ev("githubNotify.updatedAt") == t1
+            and await c.ev("githubNotify.retained === true")
+            and await c.ev("els.githubNotifyBtn.classList.contains('has-error')")
+            and "HTTP 500" in await c.ev("els.githubNotifyError.textContent")
+            and "保留上次结果" in await c.ev("els.githubNotifyError.textContent"), "")
+    remain = await c.ev("githubNotify.nextAt - Date.now()")
+    c.check("HTTP 失败后下一次间隔至少 60 秒（不每秒重试）",
+            await c.ev("githubNotify.retryAfter >= 60") and remain >= 55000,
+            f"retryAfter={await c.ev('githubNotify.retryAfter')} remainMs={remain}")
+    await c.page.wait_for_timeout(900)
+    c.check("等待超过上次 0.5s 间隔仍无第 3 次请求", len(calls) == 2, str(calls))
 
-    c.check("HTTP 500 视为错误并继续保留上次数据", await wait_calls(c, calls, 3, timeout=2.0), str(calls))
-    await c.page.wait_for_function("() => githubNotify.error === 'HTTP 500'")
-    c.check("HTTP 错误后仍保留 A 并显示错误",
-            await c.ev("githubNotify.items.length === 1 && githubNotify.items[0].title === '旧通知 A'")
-            and "HTTP 500" in (await c.ev("els.githubNotifyError.textContent")), "")
 
-    c.check("服务端恢复后刷新清除错误", await wait_calls(c, calls, 4, timeout=2.0), str(calls))
-    await c.page.wait_for_function("() => githubNotify.items[0] && githubNotify.items[0].title === '恢复后的通知 C'")
-    c.check("恢复后显示新条目、错误提示消失",
-            await c.ev("githubNotify.error === null")
-            and await c.ev("els.githubNotifyError.hidden === true")
-            and await c.ev("els.githubNotifyCount.textContent") == "1", "")
+async def run_github_notifications_network_error(c):
+    """P2：网络传输失败同样保留上次数据，下一次重试至少 60 秒。"""
+    c.sessions = [S("root-a", None, "根会话A")]
+    calls = []
+    state = {"n": 0}
+    item_a = N("a", reason="mention", title="网络失败前通知 A")
+
+    async def on_notify(route, url, method):
+        state["n"] += 1
+        calls.append(time.monotonic())
+        if state["n"] == 1:
+            await route.fulfill(status=200, content_type="application/json",
+                                body=json.dumps(payload([item_a], retry=0.4)))
+        else:
+            await route.abort()
+
+    c.extra_handlers.append((notify_pred, on_notify))
+    await start_once(c)
+    await c.page.wait_for_function("() => typeof githubNotify !== 'undefined' && githubNotify.enabled === true")
+    t1 = await c.ev("githubNotify.updatedAt")
+    c.check("网络失败前有成功数据", t1 > 0 and await c.ev("githubNotify.items[0].title === '网络失败前通知 A'"), "")
+
+    c.check("周期请求发生网络失败", await wait_calls(c, calls, 2, timeout=2.0), str(calls))
+    await c.page.wait_for_function("() => githubNotify.error !== null && githubNotify.retryAfter >= 60 && !githubNotify.loading")
+    c.check("网络失败保留上次条目/成功时间并提示",
+            await c.ev("githubNotify.items.length === 1 && githubNotify.items[0].title === '网络失败前通知 A'")
+            and await c.ev("githubNotify.updatedAt") == t1
+            and await c.ev("githubNotify.retained === true")
+            and await c.ev("githubNotify.error.length > 0")
+            and "保留上次结果" in await c.ev("els.githubNotifyError.textContent"), "")
+    remain = await c.ev("githubNotify.nextAt - Date.now()")
+    c.check("网络失败后下一次间隔至少 60 秒",
+            await c.ev("githubNotify.retryAfter >= 60") and remain >= 55000,
+            f"retryAfter={await c.ev('githubNotify.retryAfter')} remainMs={remain}")
+    await c.page.wait_for_timeout(800)
+    c.check("等待超过上次 0.4s 间隔仍无第 3 次请求", len(calls) == 2, str(calls))
+
+
+async def run_github_notifications_hidden_start(c):
+    """P2：初始隐藏页面不探测，可见后只探测一次；禁用结果不重试。"""
+    c.sessions = [S("root-a", None, "根会话A")]
+    calls = []
+
+    async def on_notify(route, url, method):
+        calls.append(url)
+        await route.fulfill(status=200, content_type="application/json",
+                            body=json.dumps(payload([N("1", title="隐藏页通知")], enabled=False, retry=0.2)))
+
+    c.extra_handlers.append((notify_pred, on_notify))
+    await start_once(c, hidden=True)
+    await c.page.wait_for_timeout(300)
+    c.check("初始隐藏页等待可见：不发请求且入口隐藏",
+            calls == [] and await c.ev("githubNotify.pendingProbe === true")
+            and await c.ev("els.githubNotifyBtn.hidden === true"), str(calls))
+
+    await c.ev("""() => {
+      window.__notifyHidden = false;
+      document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    c.check("页面可见后探测一次", await wait_calls(c, calls, 1, timeout=1.5), str(calls))
+    await c.page.wait_for_function("() => githubNotify.pendingProbe === false && !githubNotify.loading")
+    c.check("探测到 enabled:false 后保持无入口且不重试",
+            len(calls) == 1 and await c.ev("els.githubNotifyBtn.hidden === true")
+            and await c.ev("githubNotify.enabled === false"), str(calls))
+    await c.page.wait_for_timeout(500)
+    c.check("禁用结果不被 retry_after_secs 触发重试", len(calls) == 1, str(calls))
 
 
 async def run_github_notifications_workspace_reset(c):
@@ -560,9 +714,18 @@ CASES = [
     {"name": "github_notifications_throttle",
      "desc": "GitHub 通知：按 retry_after_secs 节流 + 页面隐藏暂停/恢复补齐",
      "run": run_github_notifications_throttle_visibility},
-    {"name": "github_notifications_error",
-     "desc": "GitHub 通知：错误保留上次并提示、恢复清除",
-     "run": run_github_notifications_error},
+    {"name": "github_notifications_error_payload",
+     "desc": "GitHub 通知：合法 enabled+error 接收 items/has_more、成功时间仅无错更新",
+     "run": run_github_notifications_error_payload},
+    {"name": "github_notifications_transport_error",
+     "desc": "GitHub 通知：HTTP 失败保留上次并至少 60 秒后再试",
+     "run": run_github_notifications_transport_error},
+    {"name": "github_notifications_network_error",
+     "desc": "GitHub 通知：网络失败保留上次并至少 60 秒后再试",
+     "run": run_github_notifications_network_error},
+    {"name": "github_notifications_hidden_start",
+     "desc": "GitHub 通知：初始隐藏页等待可见再探测，禁用不重试",
+     "run": run_github_notifications_hidden_start},
     {"name": "github_notifications_workspace_reset",
      "desc": "GitHub 通知：切换工作区清空旧数据/定时器并拒收过期响应",
      "run": run_github_notifications_workspace_reset},
