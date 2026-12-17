@@ -53,7 +53,26 @@
     <p class="quota-cards-note">账户级，不受用量筛选影响</p>
     <div id="quotaCardsRow" class="quota-cards-row"></div>
   </div>
+  <div id="githubNotifyPopover" class="notify-popover" hidden role="dialog" aria-labelledby="githubNotifyTitle">
+    <div class="notify-popover-head">
+      <h2 id="githubNotifyTitle">GitHub 通知</h2>
+      <span id="githubNotifyUpdated" class="notify-updated" aria-live="polite"></span>
+      <button id="githubNotifyClose" type="button" class="quota-popover-close" title="关闭（Esc）" aria-label="关闭">×</button>
+    </div>
+    <p class="notify-note">个人未读线程；不标记已读，也不会创建会话。</p>
+    <div id="githubNotifyError" class="notify-error" role="status" aria-live="polite" hidden></div>
+    <ul id="githubNotifyList" class="notify-list" aria-label="未读通知"></ul>
+    <div class="notify-foot">
+      <span id="githubNotifyMore" class="notify-more" hidden>还有更多通知，请前往 GitHub 收件箱查看</span>
+      <a id="githubNotifyInbox" class="notify-inbox-link" href="https://github.com/notifications" target="_blank" rel="noopener noreferrer">打开 GitHub 收件箱</a>
+    </div>
+  </div>
   <nav class="primary-nav" aria-label="主要视图">
+    <button id="githubNotifyBtn" type="button" class="nav-btn notify-btn" hidden aria-haspopup="dialog" aria-controls="githubNotifyPopover" aria-expanded="false" aria-label="GitHub 通知" title="GitHub 通知">
+      <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 20 20" fill="currentColor">
+        <path d="M10 2a5 5 0 0 0-5 5v3.6l-1.5 2.7A.75.75 0 0 0 4.15 14.5h11.7a.75.75 0 0 0 .65-1.2L15 10.6V7a5 5 0 0 0-5-5Zm0 16a2.5 2.5 0 0 0 2.35-1.65h-4.7A2.5 2.5 0 0 0 10 18Z"/>
+      </svg><span id="githubNotifyCount" class="notify-count" hidden></span><span class="nav-label">通知</span>
+    </button>
     <button id="usageDashboardBtn" type="button" class="nav-btn" aria-controls="usageDashboard" aria-pressed="false" title="打开用量仪表盘">
       <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 20 20" fill="currentColor">
         <path d="M3 2.5v14.5h14.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>

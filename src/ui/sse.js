@@ -832,6 +832,7 @@ if (els.tasksToggleBar) {
   });
 }
 document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && githubNotify.popoverOpen) { githubNotifyClosePopover(); return; }
   if (e.key === "Escape" && state.sidebar.open) closeSidebar();
   if (e.key === "Escape" && tokenBoxOpen) setTokenBoxOpen(false);   // Esc 收起 token 输入框
 });
@@ -1018,6 +1019,9 @@ function init() {
   // 与独立的 2s 任务节奏刷新——任务面板与侧边栏无关，sidebar 关闭时仍继续。
   pollTasks();
   startTaskPolling();
+  // 个人 GitHub 通知：已认证时初次加载一次；后续只按服务端 retry_after_secs
+  // 且仅在页面可见时调度，不随会话/打开弹层重复请求。
+  initGithubNotifications();
   // 页面隐藏（切标签页/最小化）时暂停会话 2s 轮询：后台标签页无需拉取，
   // 避免 5 workspace × 多条轮询持续打服务器；重新可见时立即补一轮会话 +
   // 任务。任务节奏只受可见性约束（与侧边栏开关无关）。
@@ -1036,6 +1040,7 @@ function init() {
       pollTasks();
       startTaskPolling();
     }
+    githubNotifyOnVisibilityChange();
   });
 }
 

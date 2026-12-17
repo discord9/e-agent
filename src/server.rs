@@ -32,6 +32,7 @@
 //! | GET    | `/api/sessions/{id}/refs/status`  | chip states + detail lines, cache-only unless explicit `?refresh=1`; `cache_only=1` wins |
 //! | POST   | `/api/sessions/{id}/refs/watch`   | "check now": wake the PR watcher for one ordinary poll |
 //! | GET    | `/api/refs/search`                | sessions of this workspace linking PR/issue `number` (sidebar filter) |
+//! | POST   | `/api/github/notifications`       | GitHub unread notifications (off by default; `E_AGENT_GITHUB_NOTIFICATIONS=1` at startup enables one cached, coalesced read-only `gh` fetch) |
 //! | GET    | `/api/tasks`                        | running background tasks, all sessions |
 //! | DELETE | `/api/sessions/{id}/tasks/{task_id}` | cancel one background task          |
 //! | GET    | `/api/sessions/{id}/tasks/{task_id}/output` | full output of a running bash task |
@@ -81,6 +82,8 @@ use crate::session_store::{
     FinishedTask, ListMetaDiagnostics, SessionStore, UsageDashboardMetadata, UsageDashboardRow,
 };
 use crate::tools::{BackgroundTaskInfo, BackgroundTasks};
+
+pub(crate) mod github_notifications;
 
 /// Heartbeat interval for SSE connections (comment line `: ping`).
 const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -159,6 +162,9 @@ pub async fn run(factory: SessionFactory, host: &str, port: u16) -> anyhow::Resu
         meta_store: SessionStore::Jsonl,
         summaries: Arc::new(Mutex::new(HashMap::new())),
         summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+        github_notifications: github_notifications::GithubNotifications::production(
+            github_notifications::enabled_from_env(),
+        ),
         #[cfg(feature = "sqlite")]
         list_read_store: tokio::sync::OnceCell::new(),
         shutdown: watch::channel(()).0,
@@ -262,6 +268,12 @@ pub struct AppState {
     /// session_id -> in-flight on-demand generation (desktop pet click on a
     /// cold cache): prevents duplicate generation calls.
     pub summary_pending: Arc<SummaryPending>,
+    /// Server-scoped GitHub unread-notifications cache
+    /// (`POST /api/github/notifications`). Disabled unless the server started
+    /// with `E_AGENT_GITHUB_NOTIFICATIONS=1`; disabled instances never spawn
+    /// `gh`. The shared cache coalesces concurrent refreshes into one
+    /// read-only `gh api` call and keeps its last result across failures.
+    pub(crate) github_notifications: Arc<github_notifications::GithubNotifications>,
     /// The store `GET /api/sessions` reads through, opened on the first list
     /// poll and reused for the rest of the server's life. SQLite's `connect`
     /// is not a cheap handle — it runs the DDL/migrations and folds every
@@ -352,6 +364,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/sessions/{id}/refs/status", get(session_link_statuses))
         .route("/api/sessions/{id}/refs/watch", post(wake_session_refs))
         .route("/api/refs/search", get(refs_search))
+        .route("/api/github/notifications", post(github_notifications_post))
         .route("/api/sessions/{id}/pin", put(session_pin))
         .route("/api/sessions/{id}/archive", put(session_archive))
         .route("/api/tasks", get(list_tasks))
@@ -2518,6 +2531,18 @@ struct ModelBody {
 /// strings; `[]` when there is no config.
 async fn list_models(State(state): State<Arc<AppState>>) -> Json<Vec<String>> {
     Json(state.factory.model_profiles())
+}
+
+/// `POST /api/github/notifications` — GitHub personal unread notifications.
+/// Always 200 JSON; `enabled:false` (and zero `gh` invocations) unless the
+/// server started with `E_AGENT_GITHUB_NOTIFICATIONS=1`. The shared in-memory
+/// cache coalesces concurrent requests, honours GitHub's poll/rate-limit
+/// headers, keeps the last successful items on failure, and reports a fixed
+/// Chinese error summary — never raw `gh` output.
+async fn github_notifications_post(
+    State(state): State<Arc<AppState>>,
+) -> Json<github_notifications::NotificationsResponse> {
+    Json(state.github_notifications.query().await)
 }
 
 /// `GET /api/provider-quotas` — one balance/quota/error card per configured
@@ -5928,6 +5953,7 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -5993,6 +6019,7 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -7340,6 +7367,7 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -7436,6 +7464,7 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -7521,6 +7550,7 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -7688,6 +7718,7 @@ mod tests {
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -7823,6 +7854,7 @@ subagent = "deepseek/high"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -7864,6 +7896,7 @@ subagent = "deepseek/high"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -7943,6 +7976,7 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -8851,6 +8885,7 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -8912,6 +8947,7 @@ model = "deepseek-chat"
             meta_store,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -8933,6 +8969,7 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -9054,6 +9091,7 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -10668,6 +10706,7 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -10764,6 +10803,7 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -10957,6 +10997,7 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -11856,6 +11897,7 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -12067,6 +12109,7 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -12589,6 +12632,7 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -12679,6 +12723,7 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -12788,6 +12833,7 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -12965,6 +13011,7 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -13444,6 +13491,7 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -13540,6 +13588,7 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -15686,6 +15735,7 @@ model = "deepseek-chat"
             meta_store: SessionStore::Jsonl,
             summaries: Arc::new(Mutex::new(HashMap::new())),
             summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
             #[cfg(feature = "sqlite")]
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
@@ -16356,6 +16406,159 @@ model = "deepseek-chat"
             listed_ids(&second),
             ["child-b", "parent"],
             "a different live-id set must not reuse the previous cache entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_notifications_requires_auth_and_is_disabled_by_default() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let app = router(test_app_state("sekrit"));
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/github/notifications")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/github/notifications")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "enabled": false,
+                "items": [],
+                "retry_after_secs": 0,
+                "has_more": false,
+                "error": null,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn github_notifications_post_returns_items_and_serves_repeat_from_cache() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::util::ServiceExt;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_fetcher = calls.clone();
+        let fetcher: github_notifications::Fetcher = Arc::new(move |_if_modified_since| {
+            let calls = calls_for_fetcher.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                github_notifications::GhReply {
+                    status: 200,
+                    headers: github_notifications::GhHeaders {
+                        last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".to_owned()),
+                        poll_interval: Some(60),
+                        ..github_notifications::GhHeaders::default()
+                    },
+                    body: serde_json::to_vec(&serde_json::json!([{
+                        "id": "n1",
+                        "repository": {"full_name": "acme/widget"},
+                        "subject": {
+                            "title": "Review",
+                            "url": "https://api.github.com/repos/acme/widget/pulls/5",
+                            "type": "PullRequest",
+                        },
+                        "reason": "review_requested",
+                        "updated_at": "2024-05-01T00:00:00Z",
+                    }]))
+                    .unwrap(),
+                    failure: None,
+                }
+            })
+        });
+        let state = Arc::new(AppState {
+            factory: crate::session_factory::SessionFactory::test_factory(std::env::temp_dir()),
+            registry: Arc::new(SessionRegistry::default()),
+            token: "sekrit".to_owned(),
+            meta_store: SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: github_notifications::GithubNotifications::with_fetcher(
+                true, fetcher,
+            ),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
+            shutdown: watch::channel(()).0,
+        });
+        let app = router(state);
+        let post = || {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/github/notifications")
+                            .header(header::AUTHORIZATION, "Bearer sekrit")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+
+        let first = post().await;
+        assert_eq!(
+            first,
+            serde_json::json!({
+                "enabled": true,
+                "items": [{
+                    "id": "n1",
+                    "repo": "acme/widget",
+                    "title": "Review",
+                    "reason": "review_requested",
+                    "kind": "PullRequest",
+                    "url": "https://github.com/acme/widget/pull/5",
+                    "updated_at": "2024-05-01T00:00:00Z",
+                }],
+                "retry_after_secs": 60,
+                "has_more": false,
+                "error": null,
+            })
+        );
+        let second = post().await;
+        assert_eq!(second["items"], first["items"]);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "repeat request inside the poll interval is served from the shared cache"
         );
     }
 }
