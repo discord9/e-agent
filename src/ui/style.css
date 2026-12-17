@@ -1568,6 +1568,51 @@
     background: var(--base3);
     position: relative;   /* 斜杠菜单 absolute 定位的锚点 */
   }
+  /* 待发送图片预览：横排缩略图，最多 4 张；手机宽度下自身横滚不撑破页面 */
+  .composer-attachments {
+    display: flex;
+    gap: 6px;
+    max-width: 100%;
+    overflow-x: auto;
+    padding: 2px 0;
+    flex: 0 0 auto;
+  }
+  .composer-attachment {
+    position: relative;
+    flex: 0 0 auto;
+    width: 56px;
+    height: 56px;
+    border: 1px solid var(--base1);
+    border-radius: 4px;
+    background: var(--base2);
+  }
+  .composer-attachment-thumb {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    border-radius: 3px;
+  }
+  .composer-attachment-remove {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 20px;
+    height: 20px;
+    min-height: 0;
+    padding: 0;
+    line-height: 1;
+    border-radius: 50%;
+    border: 1px solid var(--base1);
+    background: var(--base3);
+    color: var(--base02);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .composer-attachment-remove:hover:not(:disabled) {
+    border-color: var(--red);
+    color: var(--red);
+  }
   #promptInput {
     width: 100%;
     resize: none;

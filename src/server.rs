@@ -51,9 +51,12 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll};
 
 use anyhow::{Context as AnyhowContext, anyhow};
-use axum::body::Body;
-use axum::extract::{Path, Query, State, rejection::JsonRejection};
-use axum::http::{Method, Request, StatusCode, header};
+use axum::body::{Body, Bytes};
+use axum::extract::{
+    DefaultBodyLimit, Path, Query, State,
+    rejection::{BytesRejection, JsonRejection},
+};
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
@@ -320,7 +323,10 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/sessions/{id}/history", get(session_history))
         .route("/api/sessions/{id}/summary", get(session_summary))
         .route("/api/sessions/{id}/usage", get(session_usage))
-        .route("/api/sessions/{id}/prompt", post(session_prompt))
+        .route(
+            "/api/sessions/{id}/prompt",
+            post(session_prompt).layer(DefaultBodyLimit::max(PROMPT_BODY_LIMIT)),
+        )
         .route("/api/sessions/{id}/btw", post(session_btw))
         .route("/api/sessions/{id}/fork-candidates", get(fork_candidates))
         .route("/api/sessions/{id}/fork", post(session_fork))
@@ -2080,6 +2086,34 @@ fn live(state: &AppState, id: &str) -> Result<SessionRef, (StatusCode, String)> 
     ))
 }
 
+/// Original axum JSON body limit, preserved for text-only and `answers`
+/// prompt bodies even though the prompt route allows an image payload.
+const PROMPT_TEXT_BODY_LIMIT: usize = 2 * 1024 * 1024;
+/// Max image attachments per prompt.
+const PROMPT_IMAGE_MAX_COUNT: usize = 4;
+/// Max raw bytes per image AND in total (decoded from base64).
+const PROMPT_IMAGE_TOTAL_BYTES: usize = crate::agent::IMAGE_MAX_BYTES;
+/// The prompt route's extractor limit: base64 of the total image budget,
+/// plus the text-only body allowance and JSON framing. Applied ONLY to
+/// `/api/sessions/{id}/prompt`; every other route keeps axum's 2 MiB default.
+const PROMPT_BODY_LIMIT: usize =
+    PROMPT_TEXT_BODY_LIMIT + 4 * PROMPT_IMAGE_TOTAL_BYTES.div_ceil(3) + 16 * 1024;
+/// Decode limits mirrored from `tools/images.rs` (header check before decode,
+/// plus an allocation budget).
+const PROMPT_IMAGE_MAX_SIDE: u32 = 12_000;
+const PROMPT_IMAGE_MAX_PIXELS: u64 = 16_000_000;
+const PROMPT_IMAGE_MAX_ALLOC: u64 = 256 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct PromptImageBody {
+    /// Declared MIME; validated against the actual image bytes.
+    mime: String,
+    /// Pure standard base64; transport-only, never persisted or logged. A
+    /// client-supplied `hash` (or any extra field) is ignored: the content
+    /// address is computed from the decoded bytes.
+    data: String,
+}
+
 #[derive(Deserialize)]
 struct PromptBody {
     /// The frontend sends `JSON.stringify({ text })`; accept both `text`
@@ -2096,6 +2130,10 @@ struct PromptBody {
     /// it — a body carries either a plain prompt or a complete answer set.
     #[serde(default)]
     answers: Option<Vec<AnswerBody>>,
+    /// Image attachments for an ordinary prompt. Empty/absent keeps the
+    /// original text-only path; non-empty allows an empty `text`.
+    #[serde(default)]
+    images: Vec<PromptImageBody>,
 }
 
 #[derive(Deserialize)]
@@ -2107,11 +2145,191 @@ struct AnswerBody {
     text: String,
 }
 
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            let essence = value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            essence == "application/json"
+                || (essence.starts_with("application/") && essence.ends_with("+json"))
+        })
+}
+
+/// Validate one uploaded image against its declared MIME, the 10 MiB raw
+/// cap and the shared decode limits, and return the original bytes plus the
+/// verified MIME. Full decode rejects malformed/truncated payloads; error
+/// text never includes the image bytes.
+fn validate_prompt_image(
+    declared_mime: &str,
+    data: &str,
+) -> Result<(Vec<u8>, &'static str), String> {
+    let (mime, declared_format) = match declared_mime {
+        "image/png" => ("image/png", image::ImageFormat::Png),
+        "image/jpeg" => ("image/jpeg", image::ImageFormat::Jpeg),
+        "image/webp" => ("image/webp", image::ImageFormat::WebP),
+        "image/gif" => ("image/gif", image::ImageFormat::Gif),
+        other => {
+            return Err(format!(
+                "unsupported image mime {other:?}: expected image/png, image/jpeg, image/webp, or image/gif"
+            ));
+        }
+    };
+    if data.is_empty() {
+        return Err("image data must not be empty".to_owned());
+    }
+    if data.len() > 4 * crate::agent::IMAGE_MAX_BYTES.div_ceil(3) {
+        return Err(format!(
+            "image base64 payload exceeds the {} MiB limit",
+            crate::agent::IMAGE_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
+        .map_err(|error| format!("invalid base64 image data: {error}"))?;
+    if bytes.is_empty() {
+        return Err("image data must not be empty".to_owned());
+    }
+    if bytes.len() > crate::agent::IMAGE_MAX_BYTES {
+        return Err(format!(
+            "image is {} bytes, exceeding the {} MiB limit",
+            bytes.len(),
+            crate::agent::IMAGE_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    let actual_format = image::ImageReader::new(std::io::Cursor::new(bytes.as_slice()))
+        .with_guessed_format()
+        .map_err(|error| format!("cannot read image header: {error}"))?
+        .format();
+    let actual_format = match actual_format {
+        Some(
+            format @ (image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::Gif
+            | image::ImageFormat::WebP),
+        ) => format,
+        Some(format) => {
+            return Err(format!(
+                "unsupported image format {format:?}: expected png, jpeg, webp, or gif"
+            ));
+        }
+        None => {
+            return Err(
+                "cannot determine the image format: expected png, jpeg, webp, or gif".to_owned(),
+            );
+        }
+    };
+    if actual_format != declared_format {
+        let actual_mime = match actual_format {
+            image::ImageFormat::Png => "image/png",
+            image::ImageFormat::Jpeg => "image/jpeg",
+            image::ImageFormat::WebP => "image/webp",
+            image::ImageFormat::Gif => "image/gif",
+            _ => unreachable!("only the four whitelisted formats reach here"),
+        };
+        return Err(format!(
+            "declared mime {mime} does not match the image bytes ({actual_mime})"
+        ));
+    }
+    let (width, height) =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes.as_slice()), actual_format)
+            .into_dimensions()
+            .map_err(|error| format!("cannot read image dimensions: {error}"))?;
+    let pixels = u64::from(width) * u64::from(height);
+    if width > PROMPT_IMAGE_MAX_SIDE
+        || height > PROMPT_IMAGE_MAX_SIDE
+        || pixels > PROMPT_IMAGE_MAX_PIXELS
+    {
+        return Err(format!(
+            "image is {width}x{height} ({pixels} pixels), exceeding the decode limit of {PROMPT_IMAGE_MAX_SIDE} pixels per side and {PROMPT_IMAGE_MAX_PIXELS} pixels total"
+        ));
+    }
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes.as_slice()), actual_format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(PROMPT_IMAGE_MAX_SIDE);
+    limits.max_image_height = Some(PROMPT_IMAGE_MAX_SIDE);
+    limits.max_alloc = Some(PROMPT_IMAGE_MAX_ALLOC);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map_err(|error| format!("invalid or malformed image data: {error}"))?;
+    Ok((bytes, mime))
+}
+
+/// Validate every image, enforce the per-image and total raw-byte caps, then
+/// store the validated bytes in the existing content-addressed image cache.
+/// Only `ImagePart` references leave this function.
+fn prepare_prompt_images(
+    images: Vec<PromptImageBody>,
+) -> Result<Vec<crate::agent::ImagePart>, (StatusCode, String)> {
+    let mut total = 0usize;
+    let mut validated = Vec::with_capacity(images.len());
+    for image in images {
+        let (bytes, mime) = validate_prompt_image(&image.mime, &image.data)
+            .map_err(|message| error(StatusCode::BAD_REQUEST, message))?;
+        total = total
+            .checked_add(bytes.len())
+            .ok_or_else(|| error(StatusCode::BAD_REQUEST, "total image bytes overflow"))?;
+        if total > PROMPT_IMAGE_TOTAL_BYTES {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "total image payload exceeds the {} MiB limit",
+                    PROMPT_IMAGE_TOTAL_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+        validated.push((bytes, mime));
+    }
+    let store = crate::agent::image_store_dir().ok_or_else(|| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "no image store: XDG_STATE_HOME or HOME is not set",
+        )
+    })?;
+    let mut parts = Vec::with_capacity(validated.len());
+    for (bytes, mime) in validated {
+        let hash = crate::agent::store_image_bytes(&store, &bytes)
+            .map_err(|error_text| error(StatusCode::INTERNAL_SERVER_ERROR, error_text))?;
+        parts.push(crate::agent::ImagePart {
+            hash,
+            mime: mime.to_owned(),
+        });
+    }
+    Ok(parts)
+}
+
 async fn session_prompt(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Json(body): Json<PromptBody>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    let bytes = body.map_err(|rejection| error(rejection.status(), rejection.body_text()))?;
+    if !is_json_content_type(&headers) {
+        return Err(error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected request with `Content-Type: application/json`",
+        ));
+    }
+    let body = match Json::<PromptBody>::from_bytes(&bytes) {
+        Ok(Json(body)) => body,
+        Err(rejection) => return Err(error(rejection.status(), rejection.body_text())),
+    };
+    let has_images = !body.images.is_empty();
+    // Keep the original text-only/answers body cap on this route even though
+    // the extractor limit is raised for image payloads.
+    if !has_images && bytes.len() > PROMPT_TEXT_BODY_LIMIT {
+        return Err(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "prompt body exceeds the 2 MiB text limit",
+        ));
+    }
     // Two shapes, never both: a plain prompt (optionally bound to a one-question
     // request by `call_id`) or a complete structured answer set. Mixing them
     // would leave the server guessing which one the human meant.
@@ -2127,13 +2345,34 @@ async fn session_prompt(
             "`answers` requires the `call_id` of the request it answers",
         ));
     }
+    // Images are prompt attachments only: never an answer to a question,
+    // never bound to a call_id/answers submission.
+    if has_images && body.answers.is_some() {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "images cannot be attached to an `answers` submission",
+        ));
+    }
+    if has_images && body.call_id.is_some() {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "images cannot be attached when `call_id` is set",
+        ));
+    }
     if body.answers.is_none()
+        && !has_images
         && body
             .prompt
             .as_deref()
             .is_none_or(|text| text.trim().is_empty())
     {
         return Err(error(StatusCode::BAD_REQUEST, "prompt must not be empty"));
+    }
+    if body.images.len() > PROMPT_IMAGE_MAX_COUNT {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            format!("at most {PROMPT_IMAGE_MAX_COUNT} images are allowed"),
+        ));
     }
     let session = live(&state, &id)?;
     let handle = session.handle();
@@ -2154,6 +2393,16 @@ async fn session_prompt(
                 .map(|answer| (answer.id, answer.text))
                 .collect(),
         ),
+        None if has_images => {
+            if matches!(*status.borrow(), SessionStatus::WaitingInput(_)) {
+                return Err(error(
+                    StatusCode::BAD_REQUEST,
+                    "images cannot answer a waiting question",
+                ));
+            }
+            let images = prepare_prompt_images(body.images)?;
+            handle.submit_prompt_with_images(body.prompt.unwrap_or_default(), images)
+        }
         None => handle.submit_prompt_with_call_id(body.call_id, body.prompt.unwrap_or_default()),
     };
     match submission {
@@ -3997,7 +4246,7 @@ fn parse_summary_reply(reply: &str) -> Option<(String, String)> {
 fn is_substantive(event: &AgentEvent) -> bool {
     matches!(
         event,
-        AgentEvent::UserPrompt(_)
+        AgentEvent::UserPrompt { .. }
             | AgentEvent::AssistantText(_)
             | AgentEvent::ToolCall { .. }
             | AgentEvent::ToolResult { .. }
@@ -4016,7 +4265,14 @@ fn digest_recent(events: &[AgentEvent], max: usize) -> String {
     let mut lines: Vec<String> = Vec::new();
     for event in events.iter().rev() {
         let line = match event {
-            AgentEvent::UserPrompt(text) => Some(format!("用户: {}", preview(text, 80))),
+            AgentEvent::UserPrompt { text, images } => {
+                let label = if text.trim().is_empty() && !images.is_empty() {
+                    format!("[{} image(s)]", images.len())
+                } else {
+                    text.clone()
+                };
+                Some(format!("用户: {}", preview(&label, 80)))
+            }
             AgentEvent::AssistantText(text) => Some(format!("助手: {}", preview(text, 80))),
             AgentEvent::ToolCall {
                 name, arguments, ..
@@ -4856,7 +5112,7 @@ fn event_name(event: &AgentEvent) -> &'static str {
     match event {
         AgentEvent::PromptQueued(_) => "PromptQueued",
         AgentEvent::PromptConsumed => "PromptConsumed",
-        AgentEvent::UserPrompt(_) => "UserPrompt",
+        AgentEvent::UserPrompt { .. } => "UserPrompt",
         AgentEvent::AssistantText(_) => "AssistantText",
         AgentEvent::AssistantDelta(_) => "AssistantDelta",
         AgentEvent::ReasoningDelta(_) => "ReasoningDelta",
@@ -4881,8 +5137,14 @@ fn event_name(event: &AgentEvent) -> &'static str {
 fn event_payload(event: &AgentEvent) -> serde_json::Value {
     use serde_json::json;
     match event {
+        AgentEvent::UserPrompt { text, images } => {
+            if images.is_empty() {
+                json!({ "text": text })
+            } else {
+                json!({ "text": text, "images": images })
+            }
+        }
         AgentEvent::PromptQueued(text)
-        | AgentEvent::UserPrompt(text)
         | AgentEvent::AssistantText(text)
         | AgentEvent::Notice(text)
         | AgentEvent::Display(text) => json!({ "text": text }),
@@ -5170,6 +5432,7 @@ mod tests {
     use super::*;
     use crate::agent::Tool;
     use crate::config::SandboxPolicy;
+    use crate::runner::SessionCommand;
     use crate::session_store::{RefReadCounts, take_ref_read_counts};
     use crate::tools::TaskDisplayMeta;
 
@@ -6273,6 +6536,366 @@ mod tests {
         );
     }
 
+    /// `POST /api/sessions/{id}/prompt` accepts `images: [{mime, data}]`
+    /// (pure base64, transport-only): validates/stores the real bytes in the
+    /// content-addressed image store, forwards ONLY `ImagePart` references
+    /// through the session queue, allows an empty text with images, and
+    /// requires the same authentication as every other `/api/*` route.
+    #[tokio::test]
+    async fn prompt_endpoint_accepts_images_stores_bytes_and_forwards_references() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let _env_lock = IMAGE_STORE_ENV_LOCK.lock().await;
+        let _env_guard = set_image_store_env();
+        let state = test_app_state("sekrit");
+        let (handle, emitter, mut receiver) = crate::runner::session_test_channel();
+        emitter.set_status(SessionStatus::Idle);
+        state.registry.insert(
+            "web-images".into(),
+            live_session_with_handle(handle.clone()),
+        );
+        let app = router(state);
+        let png_a = test_png(2, 2);
+        let png_b = test_png(3, 1);
+        let b64 = |bytes: &[u8]| {
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+        };
+        let b64_a = b64(&png_a);
+        let b64_b = b64(&png_b);
+        let hash_a = crate::agent::image_sha256(&png_a);
+        let hash_b = crate::agent::image_sha256(&png_b);
+
+        // Unauthenticated image prompts are rejected before any parsing.
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/web-images/prompt")
+                    .method("POST")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "text": "describe",
+                            "images": [{"mime": "image/png", "data": b64_a}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Text + image: a client-supplied hash is ignored; the server
+        // computes the content address from the decoded bytes.
+        let (status, body) = post_prompt(
+            &app,
+            "web-images",
+            serde_json::json!({
+                "text": "describe",
+                "images": [{"mime": "image/png", "data": b64_a, "hash": "deadbeef"}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        match receiver.try_recv().expect("queued image prompt") {
+            SessionCommand::PromptWithImages { text, images } => {
+                assert_eq!(text, "describe");
+                assert_eq!(
+                    images,
+                    vec![crate::agent::ImagePart {
+                        hash: hash_a.clone(),
+                        mime: "image/png".into(),
+                    }]
+                );
+            }
+            _ => panic!("expected a PromptWithImages command"),
+        }
+        assert_eq!(
+            std::fs::read(
+                crate::agent::image_store_dir()
+                    .expect("test store")
+                    .join(&hash_a)
+            )
+            .unwrap(),
+            png_a
+        );
+
+        // Non-empty images allow an empty text (image-only prompt).
+        let (status, body) = post_prompt(
+            &app,
+            "web-images",
+            serde_json::json!({"images": [{"mime": "image/png", "data": b64_b}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        match receiver.try_recv().expect("queued image-only prompt") {
+            SessionCommand::PromptWithImages { text, images } => {
+                assert_eq!(text, "");
+                assert_eq!(
+                    images,
+                    vec![crate::agent::ImagePart {
+                        hash: hash_b.clone(),
+                        mime: "image/png".into(),
+                    }]
+                );
+            }
+            _ => panic!("expected a PromptWithImages command"),
+        }
+
+        // Multiple images keep their client order.
+        let (status, body) = post_prompt(
+            &app,
+            "web-images",
+            serde_json::json!({
+                "text": "both",
+                "images": [
+                    {"mime": "image/png", "data": b64_b},
+                    {"mime": "image/png", "data": b64_a}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        match receiver.try_recv().expect("queued multi-image prompt") {
+            SessionCommand::PromptWithImages { images, .. } => {
+                assert_eq!(
+                    images
+                        .iter()
+                        .map(|image| image.hash.as_str())
+                        .collect::<Vec<_>>(),
+                    vec![hash_b.as_str(), hash_a.as_str()]
+                );
+            }
+            _ => panic!("expected a PromptWithImages command"),
+        }
+
+        // The stored bytes are served by the existing image endpoint.
+        let got = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/images/{hash_a}?mime=image/png&token=sekrit"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(got.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), png_a.as_slice());
+    }
+
+    #[tokio::test]
+    async fn prompt_endpoint_rejects_invalid_images_and_answer_shapes() {
+        let _env_lock = IMAGE_STORE_ENV_LOCK.lock().await;
+        let _env_guard = set_image_store_env();
+        let state = test_app_state("sekrit");
+        let (handle, emitter, mut receiver) = crate::runner::session_test_channel();
+        emitter.set_status(SessionStatus::Idle);
+        state
+            .registry
+            .insert("web-bad".into(), live_session_with_handle(handle));
+        let app = router(state);
+
+        let waiting_state = test_app_state("sekrit");
+        let (waiting, waiting_emitter, _waiting_receiver) = crate::runner::session_test_channel();
+        waiting_emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+            call_id: "call-wait".into(),
+            questions: vec![crate::runner::UserQuestion {
+                id: "q".into(),
+                prompt: "?".into(),
+                options: Vec::new(),
+                free_text: true,
+            }],
+        }));
+        waiting_state
+            .registry
+            .insert("web-wait-img".into(), live_session_with_handle(waiting));
+        let waiting_app = router(waiting_state);
+
+        let png = test_png(2, 2);
+        let b64 = |bytes: &[u8]| {
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+        };
+        let b64_png = b64(&png);
+        let image = |mime: &str, data: &str| serde_json::json!({"mime": mime, "data": data});
+
+        let cases: Vec<(serde_json::Value, &str)> = vec![
+            (serde_json::json!({}), "must not be empty"),
+            (
+                serde_json::json!({"images": [image("image/png", "@@@")]}),
+                "base64",
+            ),
+            (
+                serde_json::json!({"images": [image("image/png", "")]}),
+                "empty",
+            ),
+            (
+                serde_json::json!({"images": [image("image/svg+xml", &b64_png)]}),
+                "unsupported image mime",
+            ),
+            (
+                serde_json::json!({"images": [image("image/jpeg", &b64_png)]}),
+                "does not match",
+            ),
+            (
+                serde_json::json!({"images": [image("image/png", &b64(b"not an image"))]}),
+                "cannot determine",
+            ),
+            (
+                serde_json::json!({"images": [image("image/png", &b64(&png[..8]))]}),
+                "dimensions",
+            ),
+            (
+                serde_json::json!({"images": vec![image("image/png", &b64_png); 5]}),
+                "at most 4",
+            ),
+            (
+                serde_json::json!({
+                    "text": "x",
+                    "call_id": "call-wait",
+                    "images": [image("image/png", &b64_png)]
+                }),
+                "call_id",
+            ),
+            (
+                serde_json::json!({
+                    "call_id": "call-wait",
+                    "answers": [{"id": "q", "text": "a"}],
+                    "images": [image("image/png", &b64_png)]
+                }),
+                "answers",
+            ),
+        ];
+        for (body, expected) in cases {
+            let (status, detail) = post_prompt(&app, "web-bad", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{expected}: {detail}");
+            assert!(
+                detail.contains(expected),
+                "{expected} missing from {detail:?}"
+            );
+        }
+        // WaitingInput never accepts an image as the answer.
+        let (status, detail) = post_prompt(
+            &waiting_app,
+            "web-wait-img",
+            serde_json::json!({"images": [image("image/png", &b64_png)]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{detail}");
+        assert!(detail.contains("waiting"), "{detail}");
+        assert!(
+            receiver.try_recv().is_err(),
+            "no rejected image request may reach the session queue"
+        );
+    }
+
+    #[test]
+    fn validate_prompt_image_enforces_size_format_and_dimensions() {
+        let png = test_png(1, 1);
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
+        assert!(validate_prompt_image("image/png", &b64).is_ok());
+        assert!(
+            validate_prompt_image("image/jpeg", &b64)
+                .unwrap_err()
+                .contains("does not match")
+        );
+        let huge_b64 = "A".repeat(4 * crate::agent::IMAGE_MAX_BYTES.div_ceil(3) + 1);
+        assert!(
+            validate_prompt_image("image/png", &huge_b64)
+                .unwrap_err()
+                .contains("base64 payload exceeds")
+        );
+        let oversized_dimensions = test_png(12_001, 1);
+        let oversized_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            &oversized_dimensions,
+        );
+        assert!(
+            validate_prompt_image("image/png", &oversized_b64)
+                .unwrap_err()
+                .contains("decode limit")
+        );
+    }
+
+    #[test]
+    fn prepare_prompt_images_enforces_total_raw_byte_budget() {
+        let _env_lock = IMAGE_STORE_ENV_LOCK.blocking_lock();
+        let _env_guard = set_image_store_env();
+        let mut padded = test_png(1, 1);
+        // Trailing bytes after IEND are ignored by the decoder but still
+        // count toward the raw-byte budget; two copies exceed 10 MiB.
+        padded.resize(5_300_000, 0);
+        let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &padded);
+        let image = || PromptImageBody {
+            mime: "image/png".into(),
+            data: data.clone(),
+        };
+        let error = prepare_prompt_images(vec![image(), image()]).unwrap_err();
+        assert!(error.1.contains("total image payload exceeds"));
+    }
+
+    #[tokio::test]
+    async fn prompt_endpoint_keeps_text_body_limit_but_allows_images_past_it() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let _env_lock = IMAGE_STORE_ENV_LOCK.lock().await;
+        let _env_guard = set_image_store_env();
+        let state = test_app_state("sekrit");
+        let (handle, emitter, mut receiver) = crate::runner::session_test_channel();
+        emitter.set_status(SessionStatus::Idle);
+        state
+            .registry
+            .insert("web-limit".into(), live_session_with_handle(handle));
+        let app = router(state);
+        let big_text = "a".repeat(PROMPT_TEXT_BODY_LIMIT);
+        let (status, detail) =
+            post_prompt(&app, "web-limit", serde_json::json!({"text": big_text})).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{detail}");
+
+        let png = test_png(1, 1);
+        let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
+        let (status, detail) = post_prompt(
+            &app,
+            "web-limit",
+            serde_json::json!({
+                "text": big_text,
+                "images": [{"mime": "image/png", "data": data}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{detail}");
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(SessionCommand::PromptWithImages { .. })
+        ));
+
+        // Other routes keep axum's original 2 MiB body limit.
+        let other = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/web-limit/btw")
+                    .method("POST")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"prompt": big_text}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(other.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
     #[test]
     fn waiting_input_metadata_is_live_but_not_model_busy() {
         assert_eq!(
@@ -6345,7 +6968,13 @@ mod tests {
         let name = |event: &AgentEvent| event_name(event);
         assert_eq!(name(&AgentEvent::PromptQueued("x".into())), "PromptQueued");
         assert_eq!(name(&AgentEvent::PromptConsumed), "PromptConsumed");
-        assert_eq!(name(&AgentEvent::UserPrompt("x".into())), "UserPrompt");
+        assert_eq!(
+            name(&AgentEvent::UserPrompt {
+                text: "x".into(),
+                images: vec![]
+            }),
+            "UserPrompt"
+        );
         assert_eq!(
             name(&AgentEvent::AssistantText("x".into())),
             "AssistantText"
@@ -6432,7 +7061,10 @@ mod tests {
     fn event_payload_is_flat_for_frontend() {
         use serde_json::json;
         assert_eq!(
-            event_payload(&AgentEvent::UserPrompt("hello".into())),
+            event_payload(&AgentEvent::UserPrompt {
+                text: "hello".into(),
+                images: vec![]
+            }),
             json!({"text": "hello"})
         );
         assert_eq!(
@@ -6547,7 +7179,10 @@ mod tests {
     fn summary_substantive_count_and_digest() {
         let events = vec![
             AgentEvent::PromptQueued("queued".into()),
-            AgentEvent::UserPrompt("帮我修 bug".into()),
+            AgentEvent::UserPrompt {
+                text: "帮我修 bug".into(),
+                images: vec![],
+            },
             AgentEvent::AssistantDelta("增量".into()),
             AgentEvent::AssistantText("我先看看".into()),
             AgentEvent::ToolCall {
@@ -10155,6 +10790,65 @@ model = "deepseek-chat"
         })
     }
 
+    /// Tests that point the global image store at a temp `XDG_STATE_HOME`
+    /// must serialize: the variable is process-wide.
+    static IMAGE_STORE_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct ImageStoreEnvGuard {
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for ImageStoreEnvGuard {
+        fn drop(&mut self) {
+            unsafe { std::env::remove_var("XDG_STATE_HOME") };
+        }
+    }
+
+    fn set_image_store_env() -> ImageStoreEnvGuard {
+        let dir = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("XDG_STATE_HOME", dir.path()) };
+        ImageStoreEnvGuard { _dir: dir }
+    }
+
+    /// A valid tiny PNG generated from known RGBA pixels.
+    fn test_png(width: u32, height: u32) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let pixels = vec![0x80u8; width as usize * height as usize * 4];
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&pixels, width, height, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        png
+    }
+
+    async fn post_prompt(
+        app: &Router,
+        session: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, String) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/sessions/{session}/prompt"))
+                    .method("POST")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     #[tokio::test]
     #[cfg(feature = "sqlite")]
     async fn usage_dashboard_public_sqlite_scope_filters_and_rollups() {
@@ -13726,7 +14420,10 @@ model = "deepseek-chat"
         };
         let cases: &[(AgentEvent, &str, serde_json::Value)] = &[
             (
-                AgentEvent::UserPrompt("hi".into()),
+                AgentEvent::UserPrompt {
+                    text: "hi".into(),
+                    images: vec![],
+                },
                 "UserPrompt",
                 json!({"text": "hi"}),
             ),
@@ -14573,14 +15270,15 @@ model = "deepseek-chat"
     /// `GET /api/images/{hash}`：内容寻址图片存取。测试用临时目录构造
     /// image store——`image_store_dir()` 读 `XDG_STATE_HOME` 环境变量，
     /// 测试把它指向临时目录（roles/tests.rs 同款 unsafe set_var 惯例；
-    /// 无其它测试读该变量，无并行干扰），再按 `store_image_bytes` 的
-    /// 布局（`<xdg>/e-agent/images/<hash>`）写入图片字节。
+    /// 与同样改该变量的 prompt 图片测试共用 [`IMAGE_STORE_ENV_LOCK`] 串行），
+    /// 再按 `store_image_bytes` 的布局（`<xdg>/e-agent/images/<hash>`）写入图片字节。
     #[tokio::test]
     async fn serve_image_serves_stored_bytes_and_validates_hash() {
         use axum::body::Body;
         use axum::http::Request;
         use tower::util::ServiceExt;
 
+        let _env_lock = IMAGE_STORE_ENV_LOCK.lock().await;
         let dir =
             std::env::temp_dir().join(format!("e-agent-server-images-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

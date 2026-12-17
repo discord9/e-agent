@@ -427,6 +427,23 @@ async fn await_compaction(
     }
 }
 
+/// Explicit rejection text for an image-bearing prompt on a non-vision
+/// model (kept verbatim: existing UIs/tests match this notice).
+const IMAGE_INPUT_UNSUPPORTED: &str = "当前模型不支持图片输入";
+
+/// Display label for a queued prompt: an image-only prompt has no text, so
+/// the queue projection names its images instead of rendering a blank row.
+fn queued_prompt_text(text: &str, images: &[ImagePart]) -> String {
+    if !text.trim().is_empty() || images.is_empty() {
+        return text.to_owned();
+    }
+    format!(
+        "[{} image{}]",
+        images.len(),
+        if images.len() == 1 { "" } else { "s" }
+    )
+}
+
 /// The typed image rejection of a completed-and-failed operation, if any.
 fn completed_rejection<T>(outcome: &WaitOutcome<anyhow::Result<T>>) -> Option<&ImageRejection> {
     match outcome {
@@ -669,10 +686,11 @@ where
 /// `Box<dyn Model>`; tests compare via `matches!` instead.
 pub enum SessionCommand {
     Prompt(String),
-    /// A prompt with an image attached (REPL `/image <path>` entrance).
-    PromptWithImage {
+    /// A prompt with one or more image references attached (REPL `/image
+    /// <path>` and the Web image upload both ride this queue).
+    PromptWithImages {
         text: String,
-        image: ImagePart,
+        images: Vec<ImagePart>,
     },
     Cancel,
     Compact,
@@ -866,6 +884,11 @@ struct Shared {
     /// removal, Cancel, or a failed append. It owns no work and gates FRESH
     /// automatic Goal turns only.
     goal_children: std::collections::HashSet<u64>,
+    /// Whether the session's current model accepts image input. Kept in sync
+    /// at construction and runtime model switches so Web image admission can
+    /// reject an image prompt explicitly instead of queueing something the
+    /// model would drop.
+    supports_vision: bool,
 }
 impl Shared {
     /// Publish a status transition and maintain [`Self::idle_since`].
@@ -1153,13 +1176,58 @@ impl SessionHandle {
     }
 
     pub fn prompt(&self, prompt: impl Into<String>) {
-        self.prompt_inner(prompt.into(), None);
+        self.prompt_inner(prompt.into(), Vec::new());
     }
 
     /// Submit a web prompt atomically. While waiting for root user input the
     /// prompt is claimed as that answer; otherwise it is queued normally.
     pub fn submit_prompt(&self, prompt: String) -> PromptSubmission {
         self.submit_prompt_with_call_id(None, prompt)
+    }
+
+    /// Submit a plain prompt carrying image references. Images are only valid
+    /// on an ordinary prompt: they never answer a waiting question, never
+    /// ride a `call_id`, and a non-vision model refuses them explicitly
+    /// instead of silently dropping them.
+    pub fn submit_prompt_with_images(
+        &self,
+        prompt: String,
+        images: Vec<ImagePart>,
+    ) -> PromptSubmission {
+        if images.is_empty() {
+            return self.submit_prompt_with_call_id(None, prompt);
+        }
+        let mut shared = self.shared.lock().unwrap();
+        if !shared.commands_open || self.commands.is_closed() {
+            return PromptSubmission::Closed;
+        }
+        if shared.waiting_input.is_some() {
+            return PromptSubmission::Invalid("images cannot answer a waiting question".to_owned());
+        }
+        if !shared.supports_vision {
+            return PromptSubmission::Invalid(
+                "当前模型不支持图片输入 (model does not support image input)".to_owned(),
+            );
+        }
+        let label = queued_prompt_text(&prompt, &images);
+        if self
+            .commands
+            .send(SessionCommand::PromptWithImages {
+                text: prompt,
+                images,
+            })
+            .is_err()
+        {
+            shared.commands_open = false;
+            return PromptSubmission::Closed;
+        }
+        if matches!(
+            *shared.status.borrow(),
+            SessionStatus::Busy | SessionStatus::Compacting
+        ) {
+            shared.emit_presentation(AgentEvent::PromptQueued(label));
+        }
+        PromptSubmission::Queued
     }
 
     /// Submit text with an optional call-id binding. A provided id must name
@@ -1401,10 +1469,10 @@ impl SessionHandle {
     /// Queue a prompt with an image attached; the image rides along as a
     /// reference on the resulting `Message::User`.
     pub fn prompt_with_image(&self, prompt: impl Into<String>, image: ImagePart) {
-        self.prompt_inner(prompt.into(), Some(image));
+        self.prompt_inner(prompt.into(), vec![image]);
     }
 
-    fn prompt_inner(&self, prompt: String, image: Option<ImagePart>) {
+    fn prompt_inner(&self, prompt: String, images: Vec<ImagePart>) {
         let mut shared = self.shared.lock().unwrap();
         // A waiting request is answerable only through the structured Web
         // entrance; never let another frontend turn it into a normal prompt.
@@ -1414,19 +1482,21 @@ impl SessionHandle {
         if !shared.commands_open || self.commands.is_closed() {
             return;
         }
-        let command = match image {
-            Some(image) => SessionCommand::PromptWithImage {
-                text: prompt.clone(),
-                image,
-            },
-            None => SessionCommand::Prompt(prompt.clone()),
+        let label = queued_prompt_text(&prompt, &images);
+        let command = if images.is_empty() {
+            SessionCommand::Prompt(prompt)
+        } else {
+            SessionCommand::PromptWithImages {
+                text: prompt,
+                images,
+            }
         };
         if self.commands.send(command).is_ok() {
             if matches!(
                 *shared.status.borrow(),
                 SessionStatus::Busy | SessionStatus::Compacting
             ) {
-                shared.emit_presentation(AgentEvent::PromptQueued(prompt));
+                shared.emit_presentation(AgentEvent::PromptQueued(label));
             }
         } else {
             shared.commands_open = false;
@@ -1470,6 +1540,7 @@ impl SessionHandle {
     /// resolves the profile (web/TUI `/model`); the runner installs both from
     /// its next call on.
     pub fn switch_model(&self, profile: &str, model: Box<dyn Model>, context_window: Option<u64>) {
+        let supports_vision = model.supports_vision();
         let mut shared = self.shared.lock().unwrap();
         if shared.commands_open
             && !self.commands.is_closed()
@@ -1480,8 +1551,13 @@ impl SessionHandle {
                     model,
                     context_window,
                 })
-                .is_err()
+                .is_ok()
         {
+            // Admission sees the new model's vision capability before the
+            // runner processes the switch (same FIFO channel ordering keeps
+            // a following image prompt behind it).
+            shared.supports_vision = supports_vision;
+        } else if shared.commands_open {
             shared.commands_open = false;
         }
     }
@@ -1674,6 +1750,9 @@ pub(crate) fn session_test_channel() -> (
         goal: None,
         live_model: None,
         goal_children: std::collections::HashSet::new(),
+        // Test channel has no model; admit image prompts so HTTP/queue tests
+        // exercise their transport without a real runner.
+        supports_vision: true,
     }));
     let (commands, receiver) = mpsc::unbounded_channel();
     (
@@ -1781,9 +1860,10 @@ enum PendingCommand {
     Prompt {
         text: String,
         queued: bool,
-        /// Image reference attached by the REPL `/image` entrance; becomes
-        /// `Message::User.images` on the committed prompt.
-        image: Option<ImagePart>,
+        /// Image references attached to this prompt; become
+        /// `Message::User.images` on the committed prompt. Only references
+        /// (hash + MIME) are queued, never bytes.
+        images: Vec<ImagePart>,
     },
     Compact,
     Goal(GoalCommand),
@@ -2190,6 +2270,7 @@ impl SessionRunner {
             goal,
             live_model: None,
             goal_children: std::collections::HashSet::new(),
+            supports_vision: agent.supports_vision(),
         }));
         let handler_shared = shared.clone();
         agent.set_event_handler(Box::new(move |event| {
@@ -2363,7 +2444,7 @@ impl SessionRunner {
             self.pending.push_back(PendingCommand::Prompt {
                 text: prompt,
                 queued: false,
-                image: None,
+                images: Vec::new(),
             });
         }
         SessionTask {
@@ -2392,8 +2473,11 @@ impl SessionRunner {
         });
         let event = match &entry {
             SessionEntry::Message {
-                message: Message::User { content, .. },
-            } => Some(AgentEvent::UserPrompt(content.clone())),
+                message: Message::User { content, images },
+            } => Some(AgentEvent::UserPrompt {
+                text: content.clone(),
+                images: images.clone(),
+            }),
             SessionEntry::BackgroundCompletion {
                 id,
                 output,
@@ -2442,41 +2526,92 @@ impl SessionRunner {
         Ok(committed_seq)
     }
 
-    async fn commit_user_batch(
-        &mut self,
-        content: String,
-        image: Option<ImagePart>,
-        consumed: Vec<(bool, String)>,
-    ) -> anyhow::Result<()> {
-        // Explicit `/image` entrance: a non-vision model cannot consume the
-        // image, and committing it would poison every later model call via
-        // the vision gate. Reject loudly — the caller surfaces the error to
-        // the user and keeps the session alive.
-        if image.is_some() && !self.agent.supports_vision() {
-            anyhow::bail!("当前模型不支持图片输入");
+    /// Commit one consumed prompt batch. A pure-text batch keeps the
+    /// historical merge into one `Message::User`. A batch containing any
+    /// image keeps every prompt as its own `Message::User` boundary, in
+    /// order, appended in ONE durable `append_located` call so the aligned
+    /// locations match the agent history. On a non-vision model only the
+    /// image-bearing items are rejected (durable `Error` audit + explicit
+    /// error event); adjacent text items are still committed. Returns
+    /// whether at least one user message was accepted (an all-rejected batch
+    /// must not start an empty model turn). Events are emitted only after the
+    /// durable append succeeds.
+    async fn commit_user_batch(&mut self, batch: Vec<PendingCommand>) -> anyhow::Result<bool> {
+        let vision = self.agent.supports_vision();
+        let image_batch = batch.iter().any(|command| {
+            matches!(command, PendingCommand::Prompt { images, .. } if !images.is_empty())
+        });
+        let mut entries = Vec::with_capacity(batch.len());
+        let mut accepted_any = false;
+        if image_batch {
+            for command in &batch {
+                let PendingCommand::Prompt { text, images, .. } = command else {
+                    unreachable!("take_prompt_batch yields only Prompt commands")
+                };
+                if !images.is_empty() && !vision {
+                    entries.push(SessionEntry::Error {
+                        text: IMAGE_INPUT_UNSUPPORTED.to_owned(),
+                    });
+                } else {
+                    accepted_any = true;
+                    entries.push(
+                        Message::User {
+                            content: text.clone(),
+                            images: images.clone(),
+                        }
+                        .into(),
+                    );
+                }
+            }
+        } else {
+            let mut prompts = Vec::with_capacity(batch.len());
+            for command in &batch {
+                let PendingCommand::Prompt { text, .. } = command else {
+                    unreachable!("take_prompt_batch yields only Prompt commands")
+                };
+                prompts.push(text.as_str());
+            }
+            accepted_any = true;
+            entries.push(
+                Message::User {
+                    content: prompts.join("\n\n"),
+                    images: Vec::new(),
+                }
+                .into(),
+            );
         }
-        let entry: SessionEntry = Message::User {
-            content,
-            images: image.map_or_else(Vec::new, |image| vec![image]),
-        }
-        .into();
         let locations = self
             .store
-            .append_located(&self.root, &self.session, std::slice::from_ref(&entry))
+            .append_located(&self.root, &self.session, &entries)
             .await?;
-        let location = locations.into_iter().next();
-        self.agent.apply_entry_located(entry, location);
+        let mut locations = locations.into_iter();
+        for entry in entries {
+            self.agent.apply_entry_located(entry, locations.next());
+        }
         let mut shared = self.shared.lock().unwrap();
         shared.set_history_boundary(self.agent.history().len());
-        for (queued, prompt) in consumed {
+        for command in batch {
+            let PendingCommand::Prompt {
+                text,
+                queued,
+                images,
+            } = command
+            else {
+                unreachable!("take_prompt_batch yields only Prompt commands")
+            };
             if queued {
                 // Queue state is presentation-only: consuming it must not
-                // resurrect a stale queue on a later Web attach.
+                // resurrect a stale queue on a later Web attach. This also
+                // clears the placeholder of a rejected image-only prompt.
                 shared.emit_presentation(AgentEvent::PromptConsumed);
             }
-            shared.emit_durable(AgentEvent::UserPrompt(prompt));
+            if image_batch && !vision && !images.is_empty() {
+                shared.emit_durable(AgentEvent::Error(IMAGE_INPUT_UNSUPPORTED.to_owned()));
+            } else {
+                shared.emit_durable(AgentEvent::UserPrompt { text, images });
+            }
         }
-        Ok(())
+        Ok(accepted_any)
     }
 
     /// Commit an accepted live agent message. It becomes visible and model
@@ -3223,10 +3358,9 @@ impl SessionRunner {
                         }
                     }
                     Some(PendingCommand::Prompt { .. }) => {
-                        let (prompt, image, consumed) = self.take_prompt_batch();
-                        if !consumed.is_empty()
-                            && let Err(error) =
-                                self.commit_user_batch(prompt, image, consumed).await
+                        let batch = self.take_prompt_batch();
+                        if !batch.is_empty()
+                            && let Err(error) = self.commit_user_batch(batch).await
                         {
                             self.commit_error(format!(
                                 "persisting accepted prompt while terminating: {error:#}"
@@ -3271,16 +3405,16 @@ impl SessionRunner {
                 self.pending.push_back(PendingCommand::Prompt {
                     text: prompt,
                     queued: true,
-                    image: None,
+                    images: Vec::new(),
                 });
                 Steering::None
             }
-            SessionCommand::PromptWithImage { text, image } => {
+            SessionCommand::PromptWithImages { text, images } => {
                 self.armed_trigger = None;
                 self.pending.push_back(PendingCommand::Prompt {
                     text,
                     queued: true,
-                    image: Some(image),
+                    images,
                 });
                 Steering::None
             }
@@ -3309,6 +3443,12 @@ impl SessionRunner {
                 self.poll_watch.invalidate();
                 // The live routing identity a fork child must inherit; the
                 // request head captured at build time is stale from here on.
+                // `shared.supports_vision` is deliberately NOT written here:
+                // every entry updates it when the switch is successfully
+                // enqueued, and applying an older command must never
+                // overwrite a newer enqueued model's capability. Admission /
+                // consumption checks use that latest enqueued value, while
+                // the commit gate checks the actually installed model.
                 self.shared.lock().unwrap().live_model = Some((profile, context_window));
                 Steering::None
             }
@@ -3603,7 +3743,10 @@ impl SessionRunner {
                     self.agent.set_model(model, context_window);
                     // A different model sees a different context: the rounds
                     // the detectors were citing no longer exist for it, so
-                    // nothing may be carried across the switch.
+                    // nothing may be carried across the switch. As in
+                    // `queue`, leave `shared.supports_vision` alone: it
+                    // already tracks the newest successfully enqueued switch
+                    // and an older buffered command must not overwrite it.
                     self.poll_watch.invalidate();
                     self.shared.lock().unwrap().live_model = Some((profile, context_window));
                 }
@@ -3617,26 +3760,20 @@ impl SessionRunner {
         !self.pending.is_empty()
     }
 
-    fn take_prompt_batch(&mut self) -> (String, Option<ImagePart>, Vec<(bool, String)>) {
-        let mut prompts = Vec::new();
-        let mut consumed = Vec::new();
-        let mut image = None;
+    /// Pop the contiguous leading Prompt commands as one batch. The commands
+    /// themselves are returned (no parallel tuples): `commit_user_batch`
+    /// consumes the same `PendingCommand::Prompt { text, queued, images }`
+    /// values the queue already holds, preserving each item's text/image
+    /// boundary and enqueue order.
+    fn take_prompt_batch(&mut self) -> Vec<PendingCommand> {
+        let mut batch = Vec::new();
         while matches!(self.pending.front(), Some(PendingCommand::Prompt { .. })) {
-            let Some(PendingCommand::Prompt {
-                text,
-                queued,
-                image: pending_image,
-            }) = self.pending.pop_front()
-            else {
+            let Some(command) = self.pending.pop_front() else {
                 unreachable!()
             };
-            if image.is_none() {
-                image = pending_image;
-            }
-            consumed.push((queued, text.clone()));
-            prompts.push(text);
+            batch.push(command);
         }
-        (prompts.join("\n\n"), image, consumed)
+        batch
     }
 
     /// Handle a release that preempted an in-flight operation (or arrived at
@@ -4153,13 +4290,13 @@ impl SessionRunner {
                     }
                 }
             }
-            let (prompt, image, consumed) = self.take_prompt_batch();
+            let batch = self.take_prompt_batch();
             // A trigger classifies only an empty pending batch. A real user
             // batch always starts a User turn, even when maintenance retained
             // the Goal trigger behind it. A user turn never consumes the
             // pending background batch: that latch is cleared only by the
             // batched Notice below.
-            let user_batch = !consumed.is_empty();
+            let user_batch = !batch.is_empty();
             if user_batch {
                 // A real user turn is what re-arms a batch a Cancel had
                 // paused. Clearing at the START (not the end) keeps a cancel
@@ -4180,29 +4317,27 @@ impl SessionRunner {
                 && self.background_delivery_armed;
             self.background_delivery_armed = false;
             let mut background_batch_reported = false;
-            let goal_turn = consumed.is_empty() && trigger == Some(RunnerTrigger::Goal);
-            let resume_turn = consumed.is_empty()
+            let goal_turn = batch.is_empty() && trigger == Some(RunnerTrigger::Goal);
+            let resume_turn = batch.is_empty()
                 && (trigger == Some(RunnerTrigger::Resume) || self.maintenance_resume);
             self.maintenance_resume = false;
             self.turn_just_ended = false;
 
             self.status(SessionStatus::Busy);
-            if !consumed.is_empty() {
-                let image_rejected = image.is_some() && !self.agent.supports_vision();
-                if let Err(error) = self.commit_user_batch(prompt, image, consumed).await {
-                    if image_rejected {
-                        // Explicit `/image` on a non-vision model is a
-                        // user-facing rejection, not a session failure:
-                        // surface the error and return to Idle so the user
-                        // can retry without the image. Nothing was committed
-                        // (a poisoned User message would lock every later
-                        // model call behind the vision gate).
-                        self.commit_error(format!("{error:#}")).await;
-                        continue;
+            if user_batch {
+                let accepted = match self.commit_user_batch(batch).await {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        self.terminate(SessionResult::Failed(format!("{error:#}")), Vec::new())
+                            .await;
+                        return;
                     }
-                    self.terminate(SessionResult::Failed(format!("{error:#}")), Vec::new())
-                        .await;
-                    return;
+                };
+                if !accepted {
+                    // Every item was a rejected image: the durable error was
+                    // recorded and queued placeholders were consumed; do not
+                    // start an empty model turn.
+                    continue;
                 }
             }
             // A genuinely NEW automatic Goal turn announces itself once with
@@ -5394,8 +5529,11 @@ fn entry_event(entry: &SessionEntry) -> Option<AgentEvent> {
             message: Message::System { .. },
         } => None,
         SessionEntry::Message {
-            message: Message::User { content, .. },
-        } => Some(AgentEvent::UserPrompt(content.clone())),
+            message: Message::User { content, images },
+        } => Some(AgentEvent::UserPrompt {
+            text: content.clone(),
+            images: images.clone(),
+        }),
         SessionEntry::Message {
             message: Message::Assistant(message),
         } => message.content.clone().map(AgentEvent::AssistantText),

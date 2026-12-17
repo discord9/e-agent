@@ -2525,6 +2525,7 @@ function saveSessionState() {
     webGapAnchor: state.webGapAnchor,
     // The answer draft is call-bound above; the ordinary composer draft stays separate.
     draft: state.waitingInput ? state.waitingInput.priorDraft : els.promptInput.value,
+    images: state.composerImages ? state.composerImages.slice() : [],
   };
 }
 
@@ -2652,6 +2653,8 @@ function openSession(id, onReady, epoch, timeoutMs) {
     pruneMessages();               // 缓存快照也可能超上限（功能上线前的旧快照）：维持有界
     els.messages.scrollTop = cached.scrollTop;
     els.promptInput.value = cached.draft || "";
+    state.composerImages = Array.isArray(cached.images) ? cached.images.slice() : [];
+    renderComposerImages();
     autosizeInput();
     const cachedStatus = state.lastStatusPayload[wsId + ":" + id];
     if (cachedStatus && cachedStatus.status === "WaitingInput") applyStatus(cachedStatus);
@@ -2677,10 +2680,13 @@ function openSession(id, onReady, epoch, timeoutMs) {
     els.messages.innerHTML = "";
     els.jumpBottomBtn.hidden = true;
     els.promptInput.value = "";    // 输入框草稿跟随会话：新会话从空开始
+    state.composerImages = [];     // 待发送图片同样 per-session，不串到新会话
+    renderComposerImages();
     autosizeInput();
     userScrolled = false;          // 打开新会话：恢复自动跟随
     openWith(id, true, onReady, wsId, claimed, timeoutMs);   // onReady 在 loadHistory 渲染完成后触发
   }
+  syncComposerDraftLock();   // 切回仍在提交图片的会话时恢复原稿锁/提示
   if (!els.sidebar.hidden) renderSidebarTree();   // 更新 .current 高亮（侧边栏可见时）
   fetchGoal();   // 会话切换/恢复：从 GET /goal 初始化 GoalBar（只读；SSE 也会刷新）
 }
@@ -3117,18 +3123,23 @@ async function submitWaitingAnswer(optionId) {
 
 async function sendPrompt() {
   closeSlashMenu();                    // 发送（按钮/回车）时关闭菜单
+  const raw = els.promptInput.value;   // 命令解析用原始输入（/rename 空标题=清除需区分尾部空格）
+  const text = raw.trim();
+  const pendingImages = (state.composerImages || []).slice();
+  if (!state.sessionId) return;
   // 多问的阻塞等待：composer 不作答（它是空的），底部按钮一次提交全部回答。
   if (state.status === "WaitingInput" && state.waitingInput && state.waitingInput.multi) {
     await submitWaitingAnswer();
     return;
   }
-  const raw = els.promptInput.value;   // 命令解析用原始输入（/rename 空标题=清除需区分尾部空格）
-  const text = raw.trim();
-  if (!text || !state.sessionId) return;
+  if (!text && !pendingImages.length) return;
   if (state.status === "WaitingInput") {
-    await submitWaitingAnswer();
+    // 回答走 call_id，不混入图片；附件留在 composer 不吞掉，待下一轮普通发送。
+    if (text) await submitWaitingAnswer();
     return; // 回答必须携带 call_id，失败时也绝不降级成普通 prompt
   }
+  if (composerImageReadPending()) { setBanner(IMAGE_READ_HINT); return; }
+  if (currentImageLock()) { setBanner(IMAGE_SEND_LOCK_HINT); return; }
   // 斜杠命令：只拦截已知命令（与 TUI 语义一致），未知 /xxx 当普通消息发给模型。
   // 命中命令一律不 POST /prompt。
   if (text === "/compact") {
@@ -3334,37 +3345,77 @@ async function sendPrompt() {
     setBanner("⚠ 会话已结束，无法发送消息。", true);
     return;
   }
-  // Record the local submission before clearing or awaiting HTTP. This is a
-  // composer-only recall source and does not claim server acceptance.
   const sid = state.sessionId, wid = state.workspace.id, ep = sessionOpenEpoch;
-  state.latestLocalPrompts.set(pendingPromptKey(wid, sid), text);
-  // Keep a pre-HTTP record so every outcome has one lifecycle.
-  const record = addPendingPrompt(wid, sid, ep, text);
   const stillCurrent = () => state.sessionId === sid
     && state.workspace.id === wid && sessionOpenEpoch === ep;
-  els.promptInput.value = "";
-  autosizeInput();
+  // 纯文字路径保持原行为（立即清输入，失败只提示，不引入图片锁）。
+  if (!pendingImages.length) {
+    // Record the local submission before clearing or awaiting HTTP. This is a
+    // composer-only recall source and does not claim server acceptance.
+    state.latestLocalPrompts.set(pendingPromptKey(wid, sid), text);
+    const record = addPendingPrompt(wid, sid, ep, text);
+    els.promptInput.value = "";
+    autosizeInput();
+    try {
+      const res = await apiFor(state.workspaces.find((w) => w.id === wid) || state.workspace,
+        "/api/sessions/" + encodeURIComponent(sid) + "/prompt",
+        { method: "POST", body: JSON.stringify({ text }) });
+      if (res.status === 401 || res.status === 403) {
+        discardPendingPrompt(record);
+        if (stillCurrent()) setBanner("⚠ 认证失败：请检查 Token。");
+        return;
+      }
+      if (res.status !== 202) throw new Error("HTTP " + res.status);
+      if (!stillCurrent()) {
+        discardPendingPrompt(record);
+        return;
+      }
+      const records = state.pendingPrompts.get(pendingPromptKey(wid, sid));
+      if (records && records.indexOf(record) >= 0) record.accepted = true;
+    } catch (e) {
+      discardPendingPrompt(record);
+      if (stillCurrent()) setBanner("⚠ 发送失败：" + e.message);
+    }
+    return;
+  }
+  // 带图提交：原稿保留在 composer，等待 202 期间只锁本会话原稿；失败原封不动。
+  const lockKey = imageDraftKey(wid, sid);
+  if (imageSendLocks.has(lockKey)) { setBanner(IMAGE_SEND_LOCK_HINT); return; }
+  const sendRecord = { wsId: wid, sid, draftText: raw, images: pendingImages };
+  imageSendLocks.set(lockKey, sendRecord);
+  state.latestLocalPrompts.set(pendingPromptKey(wid, sid), text);
+  const record = addPendingPrompt(wid, sid, ep, text);
+  renderComposerImages();
+  syncComposerDraftLock();
+  setBanner(IMAGE_SEND_LOCK_HINT);
+  const body = JSON.stringify({
+    text,
+    images: pendingImages.map((img) => ({ mime: img.mime, data: img.data })),
+  });
   try {
     const res = await apiFor(state.workspaces.find((w) => w.id === wid) || state.workspace,
       "/api/sessions/" + encodeURIComponent(sid) + "/prompt",
-      { method: "POST", body: JSON.stringify({ text }) });
+      { method: "POST", body });
     if (res.status === 401 || res.status === 403) {
       discardPendingPrompt(record);
-      if (stillCurrent()) setBanner("⚠ 认证失败：请检查 Token。");
+      finishImageSendFailure(sendRecord, "⚠ 认证失败：请检查 Token。");
       return;
     }
-    if (res.status !== 202) throw new Error("HTTP " + res.status);
-    if (!stillCurrent()) {
+    if (res.status !== 202) {
+      const detail = await res.text().catch(() => "");
+      const trimmed = String(detail || "").trim().slice(0, 300);
+      throw new Error("HTTP " + res.status + (trimmed ? "：" + trimmed : ""));
+    }
+    if (stillCurrent()) {
+      const records = state.pendingPrompts.get(pendingPromptKey(wid, sid));
+      if (records && records.indexOf(record) >= 0) record.accepted = true;
+    } else {
       discardPendingPrompt(record);
-      return;
     }
-    // UserPrompt may have arrived while the HTTP continuation was pending. In
-    // that case its FIFO removal wins and this response must not add it back.
-    const records = state.pendingPrompts.get(pendingPromptKey(wid, sid));
-    if (records && records.indexOf(record) >= 0) record.accepted = true;
+    finishImageSendSuccess(sendRecord);
   } catch (e) {
     discardPendingPrompt(record);
-    if (stillCurrent()) setBanner("⚠ 发送失败：" + e.message);
+    finishImageSendFailure(sendRecord, "⚠ 发送失败：" + e.message);
   }
 }
 
@@ -3538,6 +3589,376 @@ function autosizeInput() {
   t.style.height = Math.min(t.scrollHeight, 160) + "px";
 }
 
+/* =====================================================================
+ * Composer 图片附件（本地选择 / 截图粘贴 / 预览移除 / 校验）
+ * 仅保存在内存 state.composerImages（随会话视图缓存切换），绝不写
+ * localStorage；预览只用 data URL，提交时发送纯 base64。
+ * ===================================================================*/
+const COMPOSER_IMAGE_MAX = 4;
+const COMPOSER_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
+const COMPOSER_IMAGE_MAX_SIDE = 12000;
+const COMPOSER_IMAGE_MAX_PIXELS = 16000000;
+const COMPOSER_IMAGE_MIMES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const IMAGE_SEND_LOCK_HINT = "图片发送中，请稍候…";
+const IMAGE_READ_HINT = "图片读取中，请稍候…";
+const imageSendLocks = new Map();    // wsId:sid -> 提交中的原稿记录（仅锁该会话）
+const composerReadQueues = new Map(); // wsId:sid:epoch -> {count, tail} 读取串行化
+let imagePickerTarget = null;        // 打开文件选择器时绑定的 ws/session/epoch
+
+function composerOwner() {
+  return { wsId: state.workspace.id, sid: state.sessionId, epoch: sessionOpenEpoch };
+}
+function composerOwnerCurrent(o) {
+  return !!o && !!state.workspace && state.sessionId === o.sid
+    && state.workspace.id === o.wsId && sessionOpenEpoch === o.epoch;
+}
+function imageDraftKey(wsId, sid) { return wsId + ":" + sid; }
+function currentImageLock() {
+  if (!state.workspace || !state.sessionId) return null;
+  return imageSendLocks.get(imageDraftKey(state.workspace.id, state.sessionId)) || null;
+}
+function readQueueKey(o) { return o.wsId + ":" + o.sid + ":" + o.epoch; }
+function composerImageReadPending() {
+  if (!state.workspace || !state.sessionId) return false;
+  const q = composerReadQueues.get(readQueueKey(composerOwner()));
+  return !!q && q.count > 0;
+}
+
+function syncComposerDraftLock() {
+  const locked = !!currentImageLock();
+  const reading = composerImageReadPending();
+  const waiting = state.status === "WaitingInput";
+  const finished = !!state.status && state.status.startsWith("Finished");
+  if (els.imageBtn) els.imageBtn.disabled = finished || locked || reading;
+  if (locked && els.banner && els.banner.hidden) setBanner(IMAGE_SEND_LOCK_HINT);
+  if (waiting) return;   // 等待回答的输入/按钮由 waiting 面板管理，不受图片锁影响
+  if (els.promptInput) els.promptInput.disabled = finished || locked || !!state.waitingSubmit;
+  if (els.sendBtn) {
+    els.sendBtn.disabled = finished || locked || reading || !!state.waitingSubmit;
+  }
+}
+
+function updateComposerReadUi() {
+  syncComposerDraftLock();
+  if (els.composerAttachments && !els.composerAttachments.hidden) renderComposerImages();
+  const reading = composerImageReadPending();
+  if (reading) {
+    if (els.bannerText && els.bannerText.textContent !== IMAGE_READ_HINT) setBanner(IMAGE_READ_HINT);
+  } else if (els.bannerText && els.bannerText.textContent === IMAGE_READ_HINT) {
+    setBanner("");
+  }
+}
+function clearImageLockHint() {
+  if (els.bannerText && els.bannerText.textContent === IMAGE_SEND_LOCK_HINT) setBanner("");
+}
+
+function readU16BE(b, o) { return (b[o] << 8) | b[o + 1]; }
+function readU16LE(b, o) { return b[o] | (b[o + 1] << 8); }
+function readU24LE(b, o) { return b[o] | (b[o + 1] << 8) | (b[o + 2] << 16); }
+function readU32BE(b, o) { return ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0; }
+
+/* 从文件头取 {mime,width,height}：尺寸上限在 decode 之前就拦下，避免为
+   超大图分配解码内存；decoded 之后还会实际 decode 验证破图。 */
+function inspectImageBytes(b) {
+  if (!b || b.length < 10) return null;
+  if (b.length >= 24 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47
+      && b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a
+      && b[12] === 0x49 && b[13] === 0x48 && b[14] === 0x44 && b[15] === 0x52) {
+    return { mime: "image/png", width: readU32BE(b, 16), height: readU32BE(b, 20) };
+  }
+  if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38
+      && (b[4] === 0x37 || b[4] === 0x39) && b[5] === 0x61) {
+    return { mime: "image/gif", width: readU16LE(b, 6), height: readU16LE(b, 8) };
+  }
+  if (b.length >= 30 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46
+      && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) {
+    const tag = String.fromCharCode(b[12], b[13], b[14], b[15]);
+    if (tag === "VP8X") return { mime: "image/webp", width: 1 + readU24LE(b, 24), height: 1 + readU24LE(b, 27) };
+    if (tag === "VP8L" && b[20] === 0x2f) {
+      const bits = (b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24)) >>> 0;
+      return { mime: "image/webp", width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
+    }
+    if (tag === "VP8 " && b[23] === 0x9d && b[24] === 0x01 && b[25] === 0x2a) {
+      return { mime: "image/webp", width: readU16LE(b, 26) & 0x3fff, height: readU16LE(b, 28) & 0x3fff };
+    }
+    return null;
+  }
+  if (b[0] === 0xff && b[1] === 0xd8) {
+    let off = 2;
+    while (off + 4 <= b.length) {
+      if (b[off] !== 0xff) { off++; continue; }
+      while (off < b.length && b[off] === 0xff) off++;
+      if (off >= b.length) break;
+      const marker = b[off++];
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (off + 2 > b.length) break;
+      const segLen = readU16BE(b, off);
+      if (segLen < 2) break;
+      if ((marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7)
+          || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf)) {
+        if (segLen < 7 || off + 7 > b.length) break;
+        return { mime: "image/jpeg", height: readU16BE(b, off + 3), width: readU16BE(b, off + 5) };
+      }
+      off += segLen;
+    }
+    return null;
+  }
+  return null;
+}
+
+function readImageFileBytes(file) {
+  if (file && typeof file.arrayBuffer === "function") {
+    return file.arrayBuffer().then((buf) => new Uint8Array(buf));
+  }
+  return new Promise((resolve, reject) => {
+    if (typeof FileReader !== "function") { reject(new Error("no reader")); return; }
+    const reader = new FileReader();
+    reader.onload = () => resolve(new Uint8Array(reader.result));
+    reader.onerror = () => reject(reader.error || new Error("read failed"));
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+function bytesToBase64(bytes) {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+async function imageDecodes(bytes, mime, data) {
+  if (typeof createImageBitmap === "function") {
+    try {
+      const bmp = await createImageBitmap(new Blob([bytes], { type: mime }));
+      const ok = !!bmp && bmp.width > 0 && bmp.height > 0
+        && bmp.width <= COMPOSER_IMAGE_MAX_SIDE && bmp.height <= COMPOSER_IMAGE_MAX_SIDE
+        && bmp.width * bmp.height <= COMPOSER_IMAGE_MAX_PIXELS;
+      if (bmp && typeof bmp.close === "function") bmp.close();
+      return ok;
+    } catch (_e) {
+      return false;
+    }
+  }
+  return new Promise((resolve) => {
+    if (typeof Image !== "function") { resolve(false); return; }
+    const img = new Image();
+    img.onload = () => resolve(img.naturalWidth > 0 && img.naturalHeight > 0
+      && img.naturalWidth <= COMPOSER_IMAGE_MAX_SIDE && img.naturalHeight <= COMPOSER_IMAGE_MAX_SIDE
+      && img.naturalWidth * img.naturalHeight <= COMPOSER_IMAGE_MAX_PIXELS);
+    img.onerror = () => resolve(false);
+    img.src = "data:" + mime + ";base64," + data;
+  });
+}
+
+async function processComposerImageFiles(files, owner) {
+  for (const file of files) {
+    if (!composerOwnerCurrent(owner)) return;
+    if (imageSendLocks.has(imageDraftKey(owner.wsId, owner.sid))) {
+      setBanner(IMAGE_SEND_LOCK_HINT);
+      return;
+    }
+    if (state.composerImages.length >= COMPOSER_IMAGE_MAX) {
+      setBanner("⚠ 最多添加 4 张图片", true);
+      break;
+    }
+    if (typeof file.size === "number" && file.size > COMPOSER_IMAGE_MAX_BYTES) {
+      setBanner("⚠ 单张图片不能超过 10 MiB", true);
+      continue;
+    }
+    try {
+      const bytes = await readImageFileBytes(file);
+      if (!composerOwnerCurrent(owner)) return;
+      const info = inspectImageBytes(bytes);
+      if (!info || !COMPOSER_IMAGE_MIMES.includes(info.mime)) {
+        setBanner("⚠ 仅支持 PNG/JPEG/WebP/GIF 图片", true);
+        continue;
+      }
+      if (!info.width || !info.height || info.width > COMPOSER_IMAGE_MAX_SIDE
+          || info.height > COMPOSER_IMAGE_MAX_SIDE
+          || info.width * info.height > COMPOSER_IMAGE_MAX_PIXELS) {
+        setBanner("⚠ 图片尺寸超过限制（边长 ≤12000，总像素 ≤16000000）", true);
+        continue;
+      }
+      if (bytes.length > COMPOSER_IMAGE_MAX_BYTES) {
+        setBanner("⚠ 单张图片不能超过 10 MiB", true);
+        continue;
+      }
+      const used = state.composerImages.reduce((n, img) => n + (img.bytes || 0), 0);
+      if (used + bytes.length > COMPOSER_IMAGE_MAX_BYTES) {
+        setBanner("⚠ 图片总大小不能超过 10 MiB", true);
+        continue;
+      }
+      const data = bytesToBase64(bytes);
+      if (!(await imageDecodes(bytes, info.mime, data))) {
+        if (!composerOwnerCurrent(owner)) return;
+        setBanner("⚠ 图片无法解码或已损坏", true);
+        continue;
+      }
+      if (!composerOwnerCurrent(owner)) return;
+      if (state.composerImages.length >= COMPOSER_IMAGE_MAX) {
+        setBanner("⚠ 最多添加 4 张图片", true);
+        break;
+      }
+      const usedNow = state.composerImages.reduce((n, img) => n + (img.bytes || 0), 0);
+      if (usedNow + bytes.length > COMPOSER_IMAGE_MAX_BYTES) {
+        setBanner("⚠ 图片总大小不能超过 10 MiB", true);
+        continue;
+      }
+      const att = {
+        name: typeof file.name === "string" && file.name ? file.name : "image-" + info.mime.split("/")[1],
+        mime: info.mime,
+        data,
+        bytes: bytes.length,
+      };
+      state.composerImages.push(att);
+      renderComposerImages();
+    } catch (_e) {
+      if (composerOwnerCurrent(owner)) setBanner("⚠ 无法读取图片", true);
+    }
+  }
+}
+
+/* 同一会话的读取批次串行执行：并发选择/粘贴不会把数量或总字节冲过上限；
+   切走会话后，旧 owner 的后续步骤在 owner 校验处停止，不写入新会话。 */
+async function addComposerImageFiles(fileList, ownerOverride) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length || !state.workspace || !state.sessionId) return;
+  const owner = ownerOverride || composerOwner();
+  if (!composerOwnerCurrent(owner)) return;
+  if (imageSendLocks.has(imageDraftKey(owner.wsId, owner.sid))) {
+    setBanner(IMAGE_SEND_LOCK_HINT);
+    return;
+  }
+  const key = readQueueKey(owner);
+  let q = composerReadQueues.get(key);
+  if (!q) {
+    q = { count: 0, tail: Promise.resolve() };
+    composerReadQueues.set(key, q);
+  }
+  q.count += 1;
+  updateComposerReadUi();
+  const run = q.tail.then(() => processComposerImageFiles(files, owner));
+  q.tail = run.catch(() => {});
+  try {
+    await run;
+  } finally {
+    q.count -= 1;
+    if (q.count <= 0) composerReadQueues.delete(key);
+    updateComposerReadUi();
+  }
+}
+
+function renderComposerImages() {
+  const box = els.composerAttachments;
+  if (!box) return;
+  const items = state.composerImages || [];
+  if (!items.length) {
+    box.hidden = true;
+    box.textContent = "";
+    return;
+  }
+  box.hidden = false;
+  box.textContent = "";
+  box.setAttribute("aria-label", "待发送图片（" + items.length + "）");
+  const locked = !!currentImageLock();
+  const reading = composerImageReadPending();
+  for (const att of items) {
+    const item = el("div", "composer-attachment");
+    item.setAttribute("data-mime", att.mime);
+    const img = el("img", "composer-attachment-thumb");
+    img.setAttribute("src", "data:" + att.mime + ";base64," + att.data);
+    img.setAttribute("alt", att.name || "待发送图片");
+    img.setAttribute("title", att.name || "");
+    const rm = el("button", "composer-attachment-remove", "×");
+    rm.type = "button";
+    rm.disabled = locked || reading;
+    rm.setAttribute("aria-label", "移除图片");
+    rm.setAttribute("title", locked ? IMAGE_SEND_LOCK_HINT : reading ? IMAGE_READ_HINT : "移除图片");
+    rm.addEventListener("click", () => {
+      if (currentImageLock()) { setBanner(IMAGE_SEND_LOCK_HINT); return; }
+      if (composerImageReadPending()) { setBanner(IMAGE_READ_HINT); return; }
+      const i = state.composerImages.indexOf(att);
+      if (i < 0) return;
+      state.composerImages.splice(i, 1);
+      renderComposerImages();
+    });
+    item.append(img, rm);
+    box.appendChild(item);
+  }
+}
+
+/* 切换会话/工作区时只清 active 列表（旧会话缓存仍持有自己的附件，切回可
+   原样恢复），绝不把旧附件带进新上下文。 */
+function resetComposerImagesForSwitch() {
+  state.composerImages = [];
+  renderComposerImages();
+}
+
+function bindComposerImagePicker() {
+  if (state.workspace && state.sessionId) imagePickerTarget = composerOwner();
+}
+
+function openComposerImagePicker() {
+  if (!state.sessionId) { setBanner("⚠ 请先打开会话。", true); return; }
+  if (currentImageLock()) { setBanner(IMAGE_SEND_LOCK_HINT); return; }
+  if (composerImageReadPending()) { setBanner(IMAGE_READ_HINT); return; }
+  bindComposerImagePicker();
+  if (els.imageInput) els.imageInput.click();
+}
+
+function handleComposerImageInput() {
+  const input = els.imageInput;
+  if (!input) return;
+  const files = input.files ? Array.from(input.files) : [];
+  input.value = "";   // 允许再次选择同一个文件
+  const target = imagePickerTarget;
+  imagePickerTarget = null;
+  if (!files.length) return;
+  if (target && !composerOwnerCurrent(target)) {
+    setBanner("⚠ 会话已切换，已忽略迟到的图片选择。", true);
+    return;
+  }
+  void addComposerImageFiles(files, target || composerOwner());
+}
+
+function cancelComposerImagePicker() {
+  imagePickerTarget = null;
+}
+
+function handleComposerPaste(ev) {
+  const dt = ev && ev.clipboardData;
+  if (!dt) return;
+  let text = "";
+  try {
+    if (typeof dt.getData === "function") text = dt.getData("text/plain") || "";
+  } catch (_e) { text = ""; }
+  const files = [];
+  if (dt.items && dt.items.length) {
+    for (const item of dt.items) {
+      if (!item || item.kind !== "file" || !item.type || !item.type.startsWith("image/")) continue;
+      const file = typeof item.getAsFile === "function" ? item.getAsFile() : null;
+      if (file) files.push(file);
+    }
+  }
+  if (!files.length && dt.files && dt.files.length) {
+    for (const file of dt.files) {
+      if (file && file.type && file.type.startsWith("image/")) files.push(file);
+    }
+  }
+  if (!files.length) return;
+  if (currentImageLock()) {
+    if (!text) ev.preventDefault();
+    setBanner(IMAGE_SEND_LOCK_HINT);
+    return;
+  }
+  // 剪贴板同时有文字时不 preventDefault，文字仍正常粘贴；图片另行入列。
+  if (!text) ev.preventDefault();
+  void addComposerImageFiles(files, composerOwner());
+}
+
 /* composer 内容变化后的统一刷新。键盘恢复与真实 input 事件共用它，确保
    自动增高、per-session 草稿和斜杠菜单状态不会因程序赋值而不同步。 */
 function refreshComposerInput() {
@@ -3610,6 +4031,55 @@ function latestCurrentSessionUserText() {
     if (typeof text === "string" && text.trim()) return text;
   }
   return null;
+}
+
+/* 202 成功：只清这次提交的原稿及其会话缓存；失败则原稿原封不动。 */
+function clearSubmittedImageDraft(record) {
+  const remove = new Set(record.images);
+  const waiting = state.status === "WaitingInput" && !!state.waitingInput;
+  state.composerImages = (state.composerImages || []).filter((img) => !remove.has(img));
+  renderComposerImages();
+  if (waiting) {
+    if (state.waitingInput.priorDraft === record.draftText) state.waitingInput.priorDraft = "";
+  } else if (els.promptInput.value === record.draftText) {
+    els.promptInput.value = "";
+    autosizeInput();
+  }
+  const st = state.sessionStates[imageDraftKey(record.wsId, record.sid)];
+  if (st) {
+    if (st.draft === record.draftText) st.draft = "";
+    st.images = (st.images || []).filter((img) => !remove.has(img));
+  }
+}
+
+function finishImageSendSuccess(record) {
+  const key = imageDraftKey(record.wsId, record.sid);
+  if (imageSendLocks.get(key) === record) imageSendLocks.delete(key);
+  const current = !!state.workspace && state.workspace.id === record.wsId
+    && state.sessionId === record.sid;
+  if (current) {
+    clearImageLockHint();
+    clearSubmittedImageDraft(record);
+    syncComposerDraftLock();
+    return;
+  }
+  const st = state.sessionStates[key];
+  if (!st) return;
+  if (st.draft === record.draftText) st.draft = "";
+  const remove = new Set(record.images);
+  st.images = (st.images || []).filter((img) => !remove.has(img));
+}
+
+function finishImageSendFailure(record, bannerMessage) {
+  const key = imageDraftKey(record.wsId, record.sid);
+  if (imageSendLocks.get(key) === record) imageSendLocks.delete(key);
+  const current = !!state.workspace && state.workspace.id === record.wsId
+    && state.sessionId === record.sid;
+  if (!current) return;   // 其它会话的迟到失败：不动当前 UI，原会话草稿原封不动
+  clearImageLockHint();
+  renderComposerImages();
+  syncComposerDraftLock();
+  if (bannerMessage) setBanner(bannerMessage);
 }
 
 function restoreLatestUserMessage() {
@@ -4553,6 +5023,7 @@ function clearCurrentSession() {
   els.chatView.classList.add("no-session");
   els.messages.innerHTML = "";
   els.promptInput.value = "";
+  resetComposerImagesForSwitch();
   els.backParentBtn.hidden = true;
   els.chatSessionId.textContent = "";
   clearChatRefs();

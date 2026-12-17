@@ -1986,7 +1986,9 @@ impl TuiState {
     pub(crate) fn push_agent_event_inner(&mut self, event: AgentEvent) {
         let ends_delta = matches!(
             &event,
-            AgentEvent::UserPrompt(_) | AgentEvent::ToolCall { .. } | AgentEvent::ToolResult { .. }
+            AgentEvent::UserPrompt { .. }
+                | AgentEvent::ToolCall { .. }
+                | AgentEvent::ToolResult { .. }
         );
         match event {
             AgentEvent::PromptQueued(text) => self.queued.push_back(text),
@@ -2005,8 +2007,17 @@ impl TuiState {
                 self.active_lane = None;
                 self.push_line(format!("error: {text}"), LineKind::Dim);
             }
-            AgentEvent::UserPrompt(text) => {
-                self.push_line(format!("you> {text}"), LineKind::User);
+            AgentEvent::UserPrompt { text, images } => {
+                let text = if text.trim().is_empty() && !images.is_empty() {
+                    format!(
+                        "you> [{} image{}]",
+                        images.len(),
+                        if images.len() == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!("you> {text}")
+                };
+                self.push_line(text, LineKind::User);
             }
             AgentEvent::AssistantText(text) => self.push_line(text, LineKind::Normal),
             // Empty deltas carry nothing; letting them flip the active lane
