@@ -3,9 +3,11 @@
 //! Read-only by construction: the server runs ONE `gh api --include` GET of
 //! `notifications?per_page=100` on the current `gh` login, never a shell,
 //! never a second page, never a per-item body request, never a mark-read.
-//! The feature is on by default and disabled only by the explicit startup
-//! value `E_AGENT_GITHUB_NOTIFICATIONS=0`; while disabled, no `gh` process is
-//! spawned.
+//! The feature is on by default. It is disabled by the global config
+//! `[github] notifications = false` or by the released startup value
+//! `E_AGENT_GITHUB_NOTIFICATIONS=0` (any other env value never overrides
+//! TOML); both are read once at server startup, so a change requires a
+//! restart. While disabled, no `gh` process is spawned.
 //!
 //! The cache is server-scoped, in memory only (lost on restart), and shared
 //! by every API client. Concurrent requests and cancelled waiters coalesce
@@ -195,10 +197,10 @@ impl GithubNotifications {
         }
     }
 
-    /// The production cache: on by default and disabled only by the explicit
-    /// startup environment value `E_AGENT_GITHUB_NOTIFICATIONS=0`. When
-    /// disabled no `gh` process is ever spawned and every query answers
-    /// `enabled:false`.
+    /// The production cache. `enabled` is the startup decision from the
+    /// global `[github] notifications` switch and the released
+    /// `E_AGENT_GITHUB_NOTIFICATIONS=0` override. When disabled no `gh`
+    /// process is ever spawned and every query answers `enabled:false`.
     pub fn production(enabled: bool) -> Arc<Self> {
         Arc::new(Self::from_parts(enabled))
     }
@@ -273,10 +275,16 @@ impl GithubNotifications {
     }
 }
 
-/// Whether the startup environment leaves the feature enabled: on by
-/// default, disabled only by the exact value `0`.
-pub fn enabled_from_env() -> bool {
-    enabled_from_var(std::env::var_os(ENV_NAME).as_deref())
+/// Resolve the startup switch from the global `[github] notifications` value
+/// (already defaulted to true when absent) and the released environment
+/// override: only the exact value `0` forces the feature off, while every
+/// other env value (including `1`) leaves the TOML value unchanged.
+pub fn enabled_from_config_and_env(toml_enabled: bool) -> bool {
+    enabled_from_parts(toml_enabled, std::env::var_os(ENV_NAME).as_deref())
+}
+
+fn enabled_from_parts(toml_enabled: bool, env: Option<&OsStr>) -> bool {
+    toml_enabled && enabled_from_var(env)
 }
 
 fn enabled_from_var(value: Option<&OsStr>) -> bool {
@@ -845,6 +853,47 @@ mod tests {
             !enabled_from_var(Some(OsStr::new("0"))),
             "0 is the only disabling value"
         );
+    }
+
+    #[test]
+    fn config_and_env_switch_combinations() {
+        // Config true (or the absent-config default true) stays enabled for
+        // every env value except the exact released "0".
+        for value in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("true"),
+            Some("false"),
+            Some("0 "),
+            Some(" 0"),
+        ] {
+            let env = value.map(OsStr::new);
+            assert!(
+                enabled_from_parts(true, env),
+                "config true + env {value:?} must stay enabled"
+            );
+        }
+        assert!(
+            !enabled_from_parts(true, Some(OsStr::new("0"))),
+            "env 0 forces off even when config says true"
+        );
+        // Config false stays disabled for every env value; env "1" or any
+        // other non-zero value never overrides the TOML value.
+        for value in [
+            None,
+            Some(""),
+            Some("1"),
+            Some("true"),
+            Some("false"),
+            Some("0"),
+        ] {
+            let env = value.map(OsStr::new);
+            assert!(
+                !enabled_from_parts(false, env),
+                "config false + env {value:?} must stay disabled"
+            );
+        }
     }
 
     #[tokio::test]

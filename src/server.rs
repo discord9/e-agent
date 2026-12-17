@@ -32,7 +32,7 @@
 //! | GET    | `/api/sessions/{id}/refs/status`  | chip states + detail lines, cache-only unless explicit `?refresh=1`; `cache_only=1` wins |
 //! | POST   | `/api/sessions/{id}/refs/watch`   | "check now": wake the PR watcher for one ordinary poll |
 //! | GET    | `/api/refs/search`                | sessions of this workspace linking PR/issue `number` (sidebar filter) |
-//! | POST   | `/api/github/notifications`       | GitHub unread notifications (on by default; startup `E_AGENT_GITHUB_NOTIFICATIONS=0` disables it; one cached, coalesced read-only `gh` fetch) |
+//! | POST   | `/api/github/notifications`       | GitHub unread notifications (on by default; global `[github] notifications = false` or startup `E_AGENT_GITHUB_NOTIFICATIONS=0` disables it; one cached, coalesced read-only `gh` fetch) |
 //! | GET    | `/api/tasks`                        | running background tasks, all sessions |
 //! | DELETE | `/api/sessions/{id}/tasks/{task_id}` | cancel one background task          |
 //! | GET    | `/api/sessions/{id}/tasks/{task_id}/output` | full output of a running bash task |
@@ -143,9 +143,29 @@ fn killed_notice_text(own: &[String], killed_subagents: &[(String, usize)]) -> O
     Some(text)
 }
 
+/// The startup GitHub notifications cache: the global `[github] notifications`
+/// switch from the already-loaded config (default true when no config) is
+/// combined with the released `E_AGENT_GITHUB_NOTIFICATIONS=0` forced-off env
+/// value. Both are read once here; changing either requires a server restart,
+/// and no config file is read again.
+fn startup_github_notifications(
+    factory: &SessionFactory,
+) -> Arc<github_notifications::GithubNotifications> {
+    let config_enabled = factory
+        .current_config()
+        .map(|config| config.github_notifications_enabled())
+        .unwrap_or(true);
+    github_notifications::GithubNotifications::production(
+        github_notifications::enabled_from_config_and_env(config_enabled),
+    )
+}
+
 /// Bind, authenticate, and serve until Ctrl-C. The factory is resolved once
 /// here and reused by every session `build()`.
 pub async fn run(factory: SessionFactory, host: &str, port: u16) -> anyhow::Result<()> {
+    // Resolve the server-scoped GitHub notifications cache before the config
+    // watcher can hot-reload edits: this switch is startup-only.
+    let github_notifications = startup_github_notifications(&factory);
     // Config hot reload: a background task polls the config files and, on a
     // valid change, atomically swaps the factory's config so new sessions
     // and `/model` switches pick up edited `[models]`/`[providers]`/`[roles]`
@@ -162,9 +182,7 @@ pub async fn run(factory: SessionFactory, host: &str, port: u16) -> anyhow::Resu
         meta_store: SessionStore::Jsonl,
         summaries: Arc::new(Mutex::new(HashMap::new())),
         summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
-        github_notifications: github_notifications::GithubNotifications::production(
-            github_notifications::enabled_from_env(),
-        ),
+        github_notifications,
         #[cfg(feature = "sqlite")]
         list_read_store: tokio::sync::OnceCell::new(),
         shutdown: watch::channel(()).0,
@@ -269,11 +287,11 @@ pub struct AppState {
     /// cold cache): prevents duplicate generation calls.
     pub summary_pending: Arc<SummaryPending>,
     /// Server-scoped GitHub unread-notifications cache
-    /// (`POST /api/github/notifications`). On by default; disabled only when
-    /// the server started with `E_AGENT_GITHUB_NOTIFICATIONS=0`, and disabled
-    /// instances never spawn `gh`. The shared cache coalesces concurrent
-    /// refreshes into one read-only `gh api` call and keeps its last result
-    /// across failures.
+    /// (`POST /api/github/notifications`). On by default; disabled by global
+    /// `[github] notifications = false` or startup
+    /// `E_AGENT_GITHUB_NOTIFICATIONS=0`, and disabled instances never spawn
+    /// `gh`. The shared cache coalesces concurrent refreshes into one
+    /// read-only `gh api` call and keeps its last result across failures.
     pub(crate) github_notifications: Arc<github_notifications::GithubNotifications>,
     /// The store `GET /api/sessions` reads through, opened on the first list
     /// poll and reused for the rest of the server's life. SQLite's `connect`
@@ -2536,11 +2554,11 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Vec<String>> {
 
 /// `POST /api/github/notifications` — GitHub personal unread notifications.
 /// Always 200 JSON; enabled by default, `enabled:false` (and zero `gh`
-/// invocations) only when the server started with
-/// `E_AGENT_GITHUB_NOTIFICATIONS=0`. The shared in-memory cache coalesces
-/// concurrent requests, honours GitHub's poll/rate-limit headers, keeps the
-/// last successful items on failure, and reports a fixed Chinese error
-/// summary — never raw `gh` output.
+/// invocations) when the server started with global
+/// `[github] notifications = false` or `E_AGENT_GITHUB_NOTIFICATIONS=0`. The
+/// shared in-memory cache coalesces concurrent requests, honours GitHub's
+/// poll/rate-limit headers, keeps the last successful items on failure, and
+/// reports a fixed Chinese error summary — never raw `gh` output.
 async fn github_notifications_post(
     State(state): State<Arc<AppState>>,
 ) -> Json<github_notifications::NotificationsResponse> {
@@ -16408,6 +16426,25 @@ model = "deepseek-chat"
             listed_ids(&second),
             ["child-b", "parent"],
             "a different live-id set must not reuse the previous cache entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_github_notifications_reads_global_config_switch() {
+        // The helper reads the factory's already-loaded config snapshot (no
+        // file access); global `notifications = false` disables the server
+        // cache regardless of the process environment.
+        let config: crate::config::Config =
+            toml::from_str("[github]\nnotifications = false\n").unwrap();
+        let factory = crate::session_factory::SessionFactory::test_factory_with_config(
+            std::env::temp_dir(),
+            Some(config),
+        );
+        let notifications = startup_github_notifications(&factory);
+        let response = notifications.query().await;
+        assert!(
+            !response.enabled,
+            "global [github] notifications = false must disable the endpoint"
         );
     }
 

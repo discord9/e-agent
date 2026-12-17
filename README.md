@@ -91,9 +91,10 @@ reasoning_effort = "high"
 | `[session].backend` | `sqlite` (default), `jsonl`, or `greptime` |
 | `[roles]` | role → model profile routing |
 | `[bash].timeout_secs`, `[background].timeout_secs` | command timeouts |
+| `[github].notifications` | `POST /api/github/notifications` switch (default true; global-only; server restart required) |
 
 A workspace `.e-agent/config.toml` may add or override models, roles, MCP servers, `[bash]`, and `[background]`; it cannot define
-providers or the session backend. `--model`, `--base-url`, `--profile` override for one run.
+providers, the session backend, or `[github]` (a project `[github]` section is ignored). `--model`, `--base-url`, `--profile` override for one run.
 
 ## Safety boundaries
 
@@ -365,7 +366,7 @@ The `/api` surface (JSON except SSE):
 | GET | `/api/sessions/{id}/refs/status` | only `?refresh=1` asks `gh`; default and `cache_only=1` (wins over refresh) return the last observation (state, `blocked`, `state_age_secs`, `watching: "stopped"` + `reason` when stopped) without `gh`; stack entries add `layers` (`{number, state, draft, title, head_ref}`, bottom → top, absent when unread); sidebar `refs[]` never carries them |
 | POST | `/api/sessions/{id}/refs/watch` | "check now": wake the live session's PR watcher for one ordinary poll (202 `woken` / `nothing` / `rate-limited`, 409 when there is no watcher) |
 | GET | `/api/refs/search?number=29` | ids of this workspace's sessions whose stored link IS PR/issue 29 (`…/pull/29` or `…/issues/29`); `supported: false` on JSONL — the sidebar filter's number union |
-| POST | `/api/github/notifications` | GitHub personal unread notifications; **on by default**, disabled by the startup env `E_AGENT_GITHUB_NOTIFICATIONS=0`; see [GitHub notifications](#github-notifications) |
+| POST | `/api/github/notifications` | GitHub personal unread notifications; **on by default**, disabled by global `[github] notifications = false` or the startup env `E_AGENT_GITHUB_NOTIFICATIONS=0` (server restart required); see [GitHub notifications](#github-notifications) |
 
 Answering a waiting question posts `{"text", "call_id"}` for one question, or `{"answers": [{"id", "text"}, …], "call_id"}` for several: a blocking `request_user_input` call may
 ask up to 8 questions, each its own card, submitted at once (missing/repeated/invented ids are a
@@ -376,7 +377,14 @@ and submit after the last.
 
 ### GitHub notifications
 
-`POST /api/github/notifications` reports the unread notifications of the GitHub account that `gh` is logged in as. It is **on by default**: the server enables it unless the explicit startup environment value `E_AGENT_GITHUB_NOTIFICATIONS=0` is present (changing the environment after startup has no effect), and while disabled it returns `enabled: false` without running `gh`. It is read-only, but every client holding the API token can read that `gh` account's notifications, including private-repository activity (one token, no per-user isolation); on a shared service, set `E_AGENT_GITHUB_NOTIFICATIONS=0` at startup unless every API client may see those private notifications.
+`POST /api/github/notifications` reports the unread notifications of the GitHub account that `gh` is logged in as. It is **on by default**. To turn it off in the global config (`$XDG_CONFIG_HOME/e-agent/config.toml`, fallback `~/.config/e-agent/config.toml`):
+
+```toml
+[github]
+notifications = false   # default true; read at server startup, so restart the server after changing it
+```
+
+Omitted or `notifications = true` keeps it enabled. **Priority and restart:** the endpoint is enabled only when global `[github] notifications` is `true` or omitted **and** the startup environment value `E_AGENT_GITHUB_NOTIFICATIONS=0` is absent. `E_AGENT_GITHUB_NOTIFICATIONS=0` still forces it off even when TOML says `true`; any other environment value (including `1`) never overrides the TOML value. Both the global config switch and the environment are read only at server startup — changing either requires a server restart. A workspace `.e-agent/config.toml` cannot enable or override this global-only switch (its `[github]` section is ignored). While disabled it returns `enabled: false` without running `gh`. It is read-only, but every client holding the API token can read that `gh` account's notifications, including private-repository activity (one token, no per-user isolation); on a shared service, set `[github] notifications = false` or `E_AGENT_GITHUB_NOTIFICATIONS=0` at startup unless every API client may see those private notifications.
 
 When enabled, a request triggers at most one cached, read-only `gh api --hostname github.com --include --method GET 'notifications?per_page=100'` on the existing `gh` login — no shell, 15 s timeout, first page only, every notification reason and subject kind. Concurrent requests and cancelled clients share the same in-flight fetch; the cache is server-level and in memory only (no persistence, no background polling thread). Switching or logging out the `gh` account requires restarting the server to clear the old in-memory cache; until then cached items and `Last-Modified` belong to the previous account. The stored `Last-Modified` is sent verbatim as `If-Modified-Since`; a `304` keeps the last items; `X-Poll-Interval` is honoured with a 60 s floor; `Retry-After`, `X-RateLimit-Reset`, and exponential backoff pause refreshes (failures wait for the largest applicable constraint); failures keep the last successful items. Refreshes never read bodies, never query individual items, and never mark anything read.
 
@@ -521,7 +529,7 @@ array stable so forked children can reuse the parent's prompt cache.
 - `OPENAI_MODEL` — model name, default `gpt-4o-mini`.
 - `EXA_API_KEY` — optional; non-whitespace enables `web_search` via Exa Context. `provider = "searxng"` needs no env var: its `base_url` is in
   config. See [Web tools](#web-tools).
-- `E_AGENT_GITHUB_NOTIFICATIONS=0` — optional; read only at server startup. Disables `POST /api/github/notifications`, which is otherwise on by default (one cached, read-only `gh api` fetch per interval). Unset, `1`, or any other value keeps it enabled; `0` disables it with zero `gh` processes. Every API client sees the logged-in `gh` account's notifications, including private repositories, so set `0` on a shared service that must not expose them. Switching or logging out the `gh` account requires a server restart to clear the old in-memory cache. See [GitHub notifications](#github-notifications).
+- `E_AGENT_GITHUB_NOTIFICATIONS=0` — optional; read only at server startup. Forces `POST /api/github/notifications` off with zero `gh` processes, even when global `[github] notifications = true`; unset, `1`, or any other value leaves the global `[github] notifications` value in effect (default on). The global config switch and this env value both require a server restart to change. Every API client sees the logged-in `gh` account's notifications, including private repositories, so set `[github] notifications = false` or `0` on a shared service that must not expose them. Switching or logging out the `gh` account requires a server restart to clear the old in-memory cache. See [GitHub notifications](#github-notifications).
 - `RUST_BACKTRACE=1` — optional; appends a backtrace to `anyhow` chains (full Rust verbosity). Panics always print a
   forced stack regardless.
 - `RUST_LOG` — optional `tracing` filter; default `e_agent=info` (e.g. `RUST_LOG=e_agent=debug`). Logs are compact, human-readable, stderr, no
@@ -663,7 +671,8 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
 - No stack watcher, GraphQL `stack`/`stackEntry`, per-layer DESCRIBE read, or sidebar layer expansion: one REST
   read on demand by the chip; sidebar `refs[]` carries no `layers` (its layers are ordinary PR links the
   frontend created).
-- GitHub unread notifications are read-only and first-page only: off unless explicitly enabled at startup,
+- GitHub unread notifications are read-only and first-page only: on by default unless disabled in global
+  `[github] notifications = false` or by startup `E_AGENT_GITHUB_NOTIFICATIONS=0` (restart required),
   no mark-read/state writes, no second-page/per-item/body reads, no local reason/kind filtering, no persistence
   or background timer, no multi-account selection, and no raw `gh` output in responses.
 - No cross-forge link canonicalization: only GitHub PR/issue/stack URLs fold; a GitLab/plain URL
