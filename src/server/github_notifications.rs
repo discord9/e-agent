@@ -3,8 +3,9 @@
 //! Read-only by construction: the server runs ONE `gh api --include` GET of
 //! `notifications?per_page=100` on the current `gh` login, never a shell,
 //! never a second page, never a per-item body request, never a mark-read.
-//! The feature is off unless the server started with
-//! `E_AGENT_GITHUB_NOTIFICATIONS=1`; while off, no `gh` process is spawned.
+//! The feature is on by default and disabled only by the explicit startup
+//! value `E_AGENT_GITHUB_NOTIFICATIONS=0`; while disabled, no `gh` process is
+//! spawned.
 //!
 //! The cache is server-scoped, in memory only (lost on restart), and shared
 //! by every API client. Concurrent requests and cancelled waiters coalesce
@@ -194,9 +195,10 @@ impl GithubNotifications {
         }
     }
 
-    /// The production cache: enabled only by the explicit startup environment
-    /// value `E_AGENT_GITHUB_NOTIFICATIONS=1`. When disabled no `gh` process
-    /// is ever spawned and every query answers `enabled:false`.
+    /// The production cache: on by default and disabled only by the explicit
+    /// startup environment value `E_AGENT_GITHUB_NOTIFICATIONS=0`. When
+    /// disabled no `gh` process is ever spawned and every query answers
+    /// `enabled:false`.
     pub fn production(enabled: bool) -> Arc<Self> {
         Arc::new(Self::from_parts(enabled))
     }
@@ -271,14 +273,14 @@ impl GithubNotifications {
     }
 }
 
-/// Whether the startup environment explicitly enables the feature: exactly
-/// the value `1`, nothing else.
+/// Whether the startup environment leaves the feature enabled: on by
+/// default, disabled only by the exact value `0`.
 pub fn enabled_from_env() -> bool {
     enabled_from_var(std::env::var_os(ENV_NAME).as_deref())
 }
 
 fn enabled_from_var(value: Option<&OsStr>) -> bool {
-    value == Some(OsStr::new("1"))
+    value != Some(OsStr::new("0"))
 }
 
 fn response_from(inner: &Inner, now: Instant) -> NotificationsResponse {
@@ -826,23 +828,27 @@ mod tests {
     }
 
     #[test]
-    fn environment_enables_only_on_the_exact_value_one() {
-        assert!(enabled_from_var(Some(OsStr::new("1"))));
+    fn environment_defaults_on_and_only_exact_zero_disables() {
+        assert!(enabled_from_var(None), "unset defaults to enabled");
+        assert!(enabled_from_var(Some(OsStr::new("1"))), "1 stays enabled");
         for value in [
-            None,
             Some(""),
-            Some("0"),
             Some("true"),
-            Some("1 "),
-            Some(" 1"),
+            Some("false"),
+            Some("0 "),
+            Some(" 0"),
         ] {
             let value = value.map(OsStr::new);
-            assert!(!enabled_from_var(value), "{value:?}");
+            assert!(enabled_from_var(value), "{value:?}");
         }
+        assert!(
+            !enabled_from_var(Some(OsStr::new("0"))),
+            "0 is the only disabling value"
+        );
     }
 
     #[tokio::test]
-    async fn disabled_default_never_calls_the_fetcher() {
+    async fn disabled_instance_never_calls_the_fetcher() {
         let mock = MockGh::new(vec![ok(json!([]))]);
         let notifications = GithubNotifications::with_fetcher(false, mock.fetcher());
         let response = notifications.query().await;

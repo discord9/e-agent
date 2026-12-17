@@ -32,7 +32,7 @@
 //! | GET    | `/api/sessions/{id}/refs/status`  | chip states + detail lines, cache-only unless explicit `?refresh=1`; `cache_only=1` wins |
 //! | POST   | `/api/sessions/{id}/refs/watch`   | "check now": wake the PR watcher for one ordinary poll |
 //! | GET    | `/api/refs/search`                | sessions of this workspace linking PR/issue `number` (sidebar filter) |
-//! | POST   | `/api/github/notifications`       | GitHub unread notifications (off by default; `E_AGENT_GITHUB_NOTIFICATIONS=1` at startup enables one cached, coalesced read-only `gh` fetch) |
+//! | POST   | `/api/github/notifications`       | GitHub unread notifications (on by default; startup `E_AGENT_GITHUB_NOTIFICATIONS=0` disables it; one cached, coalesced read-only `gh` fetch) |
 //! | GET    | `/api/tasks`                        | running background tasks, all sessions |
 //! | DELETE | `/api/sessions/{id}/tasks/{task_id}` | cancel one background task          |
 //! | GET    | `/api/sessions/{id}/tasks/{task_id}/output` | full output of a running bash task |
@@ -269,10 +269,11 @@ pub struct AppState {
     /// cold cache): prevents duplicate generation calls.
     pub summary_pending: Arc<SummaryPending>,
     /// Server-scoped GitHub unread-notifications cache
-    /// (`POST /api/github/notifications`). Disabled unless the server started
-    /// with `E_AGENT_GITHUB_NOTIFICATIONS=1`; disabled instances never spawn
-    /// `gh`. The shared cache coalesces concurrent refreshes into one
-    /// read-only `gh api` call and keeps its last result across failures.
+    /// (`POST /api/github/notifications`). On by default; disabled only when
+    /// the server started with `E_AGENT_GITHUB_NOTIFICATIONS=0`, and disabled
+    /// instances never spawn `gh`. The shared cache coalesces concurrent
+    /// refreshes into one read-only `gh api` call and keeps its last result
+    /// across failures.
     pub(crate) github_notifications: Arc<github_notifications::GithubNotifications>,
     /// The store `GET /api/sessions` reads through, opened on the first list
     /// poll and reused for the rest of the server's life. SQLite's `connect`
@@ -2534,11 +2535,12 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Vec<String>> {
 }
 
 /// `POST /api/github/notifications` — GitHub personal unread notifications.
-/// Always 200 JSON; `enabled:false` (and zero `gh` invocations) unless the
-/// server started with `E_AGENT_GITHUB_NOTIFICATIONS=1`. The shared in-memory
-/// cache coalesces concurrent requests, honours GitHub's poll/rate-limit
-/// headers, keeps the last successful items on failure, and reports a fixed
-/// Chinese error summary — never raw `gh` output.
+/// Always 200 JSON; enabled by default, `enabled:false` (and zero `gh`
+/// invocations) only when the server started with
+/// `E_AGENT_GITHUB_NOTIFICATIONS=0`. The shared in-memory cache coalesces
+/// concurrent requests, honours GitHub's poll/rate-limit headers, keeps the
+/// last successful items on failure, and reports a fixed Chinese error
+/// summary — never raw `gh` output.
 async fn github_notifications_post(
     State(state): State<Arc<AppState>>,
 ) -> Json<github_notifications::NotificationsResponse> {
@@ -16410,7 +16412,7 @@ model = "deepseek-chat"
     }
 
     #[tokio::test]
-    async fn github_notifications_requires_auth_and_is_disabled_by_default() {
+    async fn github_notifications_requires_auth_and_reports_disabled_when_off() {
         use axum::body::Body;
         use axum::http::Request;
         use tower::util::ServiceExt;
