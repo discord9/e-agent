@@ -637,7 +637,7 @@ impl Tool for GetGoal {
     fn spec(&self) -> ToolSpec {
         goal_spec(
             "get_goal",
-            "Read the session's current goal as a FULL JSON snapshot: id, revision, objective, success_criteria, status, progress, evidence, blocked_reason. Goals are created by the user (/goal set …), never by the model.",
+            "Read the session's current goal as a FULL JSON snapshot: id, revision, objective, success_criteria, status, progress, evidence, blocked_reason, plus `continuation` ({state, unit, total, remaining, reason}) for the live /goal continue driver. Goals are created by the user (/goal set …), never by the model.",
             json!({}),
             &[],
         )

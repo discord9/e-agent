@@ -90,6 +90,7 @@ class Case:
         self.archive_status = 200            # PUT /archive 的 mock 状态码
         self.btw_status = 201                # POST /btw 的 mock 状态码
         self.goals = {}                      # sid -> goal 快照（None=无）；GET /goal 按会话返回
+        self.goal_continuations = {}         # sid -> continuation 对象；缺省键 = 旧服务不返回该字段
         self.goal_delay = {}                 # sid -> (skip, 秒)：前 skip 次 GET /goal 不延迟，之后延迟（stale 测试）
         self.goal_post_status = 202          # POST /goal 返回的状态码（409 = finished/closed mock）
         self.goal_post_delay = None          # 秒；POST /goal 延迟响应（跨会话 stale 测试）
@@ -228,8 +229,11 @@ def make_intercept(c):
                     c.goal_delay[sid] = (skip - 1, secs)   # 前 skip 次不延迟
                 else:
                     await asyncio.sleep(secs)              # stale 测试：延迟响应
+            payload = {"goal": c.goals.get(sid)}
+            if sid in c.goal_continuations:
+                payload["continuation"] = c.goal_continuations[sid]
             return await route.fulfill(status=200, content_type="application/json",
-                                       body=json.dumps({"goal": c.goals.get(sid)}))
+                                       body=json.dumps(payload))
         if method == "POST" and url.endswith("/goal"):
             # 模拟服务端 goal 状态：set/pause/resume/clear 就地更新该会话的
             # goals[sid]，使随后的 GET /goal（GoalBar 初始化/刷新）返回最新

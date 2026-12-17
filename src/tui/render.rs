@@ -70,12 +70,16 @@ pub(crate) fn draw<'a, B: ratatui::backend::Backend>(
             queued.len() as u16
         };
         // Fixed GoalBar: one row above the tasks/input while a goal exists
-        // (current session's goal, or the attached subagent view's own).
-        let goal = state
+        // or the continuation is not off (current session's, or the attached
+        // subagent view's own). Always shows continuation state, remaining
+        // balance and stop reason beside the goal.
+        let (goal, continuation) = state
             .attached
             .as_ref()
-            .map_or(&state.goal, |attached| &attached.state.goal);
-        let goal_height = u16::from(goal.is_some());
+            .map_or((&state.goal, &state.goal_continuation), |attached| {
+                (&attached.state.goal, &attached.state.goal_continuation)
+            });
+        let goal_height = u16::from(goal.is_some() || !continuation.is_off());
         let running: Vec<crate::tools::BackgroundTaskInfo> = state
             .background
             .as_ref()
@@ -155,17 +159,19 @@ pub(crate) fn draw<'a, B: ratatui::backend::Backend>(
             Constraint::Length(input_height),
         ])
         .areas(frame.area());
-        if goal_height > 0
-            && let Some(goal) = goal
-        {
+        if goal_height > 0 {
+            let goal_text = match goal {
+                Some(goal) => format!(
+                    "🎯 [{}] {} (rev {})",
+                    goal.status.label(),
+                    preview(&goal.objective, 60),
+                    goal.revision
+                ),
+                None => "🎯 no goal".to_owned(),
+            };
             frame.render_widget(
                 Paragraph::new(Line::styled(
-                    format!(
-                        "🎯 [{}] {} (rev {})",
-                        goal.status.label(),
-                        preview(&goal.objective, 60),
-                        goal.revision
-                    ),
+                    format!("{goal_text} · 🤖 {}", continuation.describe()),
                     Style::default()
                         .fg(SOLARIZED_LIGHT.muted)
                         .bg(SOLARIZED_LIGHT.panel)

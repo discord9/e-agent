@@ -56,7 +56,7 @@ const state = {
   pollGen: 0,              // 轮询代次：stopPolling 递增，使在途轮询的续调度失效
   lastValidateSig: null,     // 上一轮校验问题签名（相同则不再刷 banner）
   validateBannerUp: false,   // 当前 banner 是否由校验提示占用（恢复数据后只清自己的）
-  sse: { ctrl: null, retryTimer: null, stopped: false },
+  sse: { ctrl: null, retryTimer: null, stopped: false, gen: 0 },
   acc: null,                 // 增量渲染累积器（见 newAccumulator）
   nextBeforeSeq: null,       // 历史分页游标：下一段更早历史的 before_seq（loadHistory 响应里取；null=没有更多）
   nextOlderSession: null,    // 该游标所属的会话 id（zero-copy fork 的继承前缀：更早的行存在源会话里；null=本会话）
@@ -75,6 +75,18 @@ const state = {
                              // 打开会话时拉 /usage 填充，切换/关闭时置 null；null → 用量行回退 live 进程计数
   lastUsage: null,           // 最近一次 live Usage 事件（applyUsage 记录）：context_input/context_window 来源；
                              // /usage 响应到达时 refreshUsageLine 按它重刷；切换/关闭会话时置 null
+  // GoalBar 的续跑投影：GET /goal 的 continuation 与 SSE GoalContinuation 共用同一份状态。
+  // goalContinuation=null 表示「未知/旧服务没提供」而不是 off（旧服务绝不误报）。
+  goalSnapshot: null,        // 当前显示的 goal 快照（null=无 goal / 换会话清空）
+  goalContinuation: null,    // 归一化后的 {state,unit,total,remaining,reason} | null
+  goalVersion: 0,            // goal 快照更新代次（防慢 GET 覆盖较新的 SSE/快照状态）
+  goalContVersion: 0,        // continuation 更新代次（同上，按字段独立守卫）
+  goalConn: -1,              // 最新 GET /goal 发起时所属的连接代次（只由 fetchGoal 写入）
+  goalGetSeq: 0,             // 最新 GET /goal 请求身份（迟到的旧请求响应据此丢弃）
+  goalLiveConn: -1,          // 本连接代次上是否已应用 live GoalUpdated（早期快照不得覆盖它）
+  goalContLiveConn: -1,      // 本连接代次上是否已应用 live GoalContinuation
+  goalCommandSeq: 0,         // 最新 /goal POST 命令身份（同会话迟到 POST 不得覆盖较新输入/回执）
+  goalContinueReceipt: null, // /goal continue 待观察回执 {sid,wid,ep,expect,accepted,applied}
   usagePreCompaction: false, // 用量行标注“（压缩前）”：压缩成功（Display "compacted: …"；旧 Notice 兼容）后置 true，
                              // 下一次普通模型轮的 fresh Usage 到达时清 false。压缩自身发出的旧基线
                              // Usage 不清除它（见 sse.js 的 compactionUsagePending 挂起逻辑）。
@@ -542,6 +554,7 @@ async function switchWorkspace(id, epoch) {
   els.usageInfo.textContent = "";
   els.composerMeta.hidden = true;
   els.composerMeta.textContent = "";
+  renderGoalBar(null);              // 切 workspace：旧会话 goal/续跑投影不残留
   els.tokenInput.value = state.globalToken;   // 顶部输入框编辑的是全局 token
   applyStatus("Idle");               // 重置状态条/按钮/placeholder
   syncDocumentTitle();               // 新 workspace 空会话：标签页回到默认标题

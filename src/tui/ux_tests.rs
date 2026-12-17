@@ -1194,9 +1194,66 @@ fn parse_goal_distinguishes_show_set_and_actions() {
     );
     assert_eq!(
         parse_goal("  /goal continue  "),
-        Some(GoalCommand::Continue(None))
+        Some(GoalCommand::Continue(
+            crate::agent::GoalContinuationBudget::Unlimited
+        ))
     );
-    assert_eq!(parse_goal("/goal continue now"), Some(GoalCommand::Usage));
+    // Bare numbers and `t` are net-new token budgets; `r` counts automatic
+    // turns; k/m/b are decimal token shorthand (case-insensitive).
+    assert_eq!(
+        parse_goal("/goal continue 100000"),
+        Some(GoalCommand::Continue(
+            crate::agent::GoalContinuationBudget::Tokens(100000)
+        ))
+    );
+    assert_eq!(
+        parse_goal("/goal continue 100000t"),
+        Some(GoalCommand::Continue(
+            crate::agent::GoalContinuationBudget::Tokens(100000)
+        ))
+    );
+    assert_eq!(
+        parse_goal("/goal continue 10r"),
+        Some(GoalCommand::Continue(
+            crate::agent::GoalContinuationBudget::Turns(10)
+        ))
+    );
+    assert_eq!(
+        parse_goal("/goal continue 10R"),
+        Some(GoalCommand::Continue(
+            crate::agent::GoalContinuationBudget::Turns(10)
+        ))
+    );
+    assert_eq!(
+        parse_goal("/goal continue 500m"),
+        Some(GoalCommand::Continue(
+            crate::agent::GoalContinuationBudget::Tokens(500_000_000)
+        ))
+    );
+    assert_eq!(
+        parse_goal("/goal continue 2B"),
+        Some(GoalCommand::Continue(
+            crate::agent::GoalContinuationBudget::Tokens(2_000_000_000)
+        ))
+    );
+    assert_eq!(
+        parse_goal("/goal continue 10k"),
+        Some(GoalCommand::Continue(
+            crate::agent::GoalContinuationBudget::Tokens(10_000)
+        ))
+    );
+    for invalid in [
+        "/goal continue 0",
+        "/goal continue 0r",
+        "/goal continue 0k",
+        "/goal continue 10x",
+        "/goal continue 10kb",
+        "/goal continue 999999999999999999999999",
+        "/goal continue 18446744073709551615b",
+        "/goal continue now",
+    ] {
+        assert_eq!(parse_goal(invalid), Some(GoalCommand::Usage), "{invalid}");
+    }
     assert_eq!(parse_goal("/goal nope"), Some(GoalCommand::Usage));
     // Not a goal command: stays a prompt.
     assert_eq!(parse_goal("/goalx"), None);
@@ -1303,7 +1360,9 @@ fn attached_goal_commands_use_the_attached_handle_never_prompt_history() {
     state.handle_attached_key(enter, 80);
     assert!(matches!(
         source.try_recv(),
-        Ok(crate::runner::SessionCommand::Continue(None))
+        Ok(crate::runner::SessionCommand::Continue(
+            crate::agent::GoalContinuationBudget::Unlimited
+        ))
     ));
     assert!(
         source.try_recv().is_err(),

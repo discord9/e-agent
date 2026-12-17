@@ -585,6 +585,9 @@ fn read_body(entry: &SessionEntry) -> (String, Option<FieldId>) {
                 .unwrap_or_else(|| "goal cleared".to_owned()),
             None,
         ),
+        SessionEntry::GoalContinuation { continuation } => {
+            ("continuation ".to_owned() + &continuation.describe(), None)
+        }
     }
 }
 

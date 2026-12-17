@@ -1465,6 +1465,56 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
 
     /// `MAX(seq)` of the newest compaction entry with `seq < before`
     /// (`None` = no upper bound), i.e. the last compaction overall.
+    /// The newest row of `kind` at or below `seq`, as `(seq, entry)`: ONE
+    /// bounded row selected by the indexed `entry_kind` column, never the
+    /// transcript. It answers fork-cut goals (`goal_updated`) and the
+    /// continuation fact / fork-boundary probes (`goal_continuation`,
+    /// `forked_from`) without loading history.
+    pub async fn latest_kind_before(
+        &self,
+        kind: &str,
+        seq: i64,
+    ) -> Result<Option<(i64, crate::agent::SessionEntry)>, String> {
+        let conn = self.conn.lock().await;
+        let mut rows = conn
+            .query(
+                "SELECT seq, payload FROM session_entries \
+                 WHERE workspace_id = ?1 AND session_id = ?2 \
+                 AND entry_kind = ?3 AND seq <= ?4 \
+                 ORDER BY seq DESC, event_time_us DESC LIMIT 1",
+                (
+                    self.workspace_id.as_str(),
+                    self.session_id.as_str(),
+                    kind,
+                    seq,
+                ),
+            )
+            .await
+            .map_err(|e| format!("cannot query latest {kind} row: {e}"))?;
+        let Some(row) = rows
+            .next()
+            .await
+            .map_err(|e| format!("cannot query latest {kind} row: {e}"))?
+        else {
+            return Ok(None);
+        };
+        let row_seq = row
+            .get_value(0)
+            .map_err(|e| format!("cannot query latest {kind} row: {e}"))?
+            .as_integer()
+            .copied()
+            .ok_or_else(|| format!("cannot query latest {kind} row: seq is not an integer"))?;
+        let payload: String = row
+            .get_value(1)
+            .map_err(|e| format!("cannot query latest {kind} row: {e}"))?
+            .as_text()
+            .ok_or_else(|| format!("cannot query latest {kind} row: payload is not text"))?
+            .to_owned();
+        let entry = serde_json::from_str::<crate::agent::SessionEntry>(&payload)
+            .map_err(|e| format!("cannot decode latest {kind} row: {e}"))?;
+        Ok(Some((row_seq, entry)))
+    }
+
     /// The newest `goal_updated` row at or below `seq` (the fork cut), as a
     /// decoded [`crate::agent::SessionEntry`]. One bounded row, never the
     /// transcript: a fork must resolve the goal that applies AT ITS CUT, and a
@@ -1473,33 +1523,10 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
         &self,
         seq: i64,
     ) -> Result<Option<crate::agent::SessionEntry>, String> {
-        let conn = self.conn.lock().await;
-        let mut rows = conn
-            .query(
-                "SELECT payload FROM session_entries \
-                 WHERE workspace_id = ?1 AND session_id = ?2 \
-                 AND entry_kind = 'goal_updated' AND seq <= ?3 \
-                 ORDER BY seq DESC, event_time_us DESC LIMIT 1",
-                (self.workspace_id.as_str(), self.session_id.as_str(), seq),
-            )
-            .await
-            .map_err(|e| format!("cannot query the fork cut goal: {e}"))?;
-        let Some(row) = rows
-            .next()
-            .await
-            .map_err(|e| format!("cannot query the fork cut goal: {e}"))?
-        else {
-            return Ok(None);
-        };
-        let payload: String = row
-            .get_value(0)
-            .map_err(|e| format!("cannot query the fork cut goal: {e}"))?
-            .as_text()
-            .ok_or_else(|| "cannot query the fork cut goal: payload is not text".to_string())?
-            .to_owned();
-        let entry = serde_json::from_str::<crate::agent::SessionEntry>(&payload)
-            .map_err(|e| format!("cannot decode the fork cut goal: {e}"))?;
-        Ok(Some(entry))
+        Ok(self
+            .latest_kind_before("goal_updated", seq)
+            .await?
+            .map(|(_, entry)| entry))
     }
 
     /// Whether this session's LOGICAL rows include a `ForkedFrom` marker at

@@ -163,6 +163,9 @@ pub struct Session;
 /// never drift.
 const FORKED_FROM_KIND: &str = "forked_from";
 
+/// The `goal_continuation` top-level tag of a persisted continuation fact.
+const GOAL_CONTINUATION_KIND: &str = "goal_continuation";
+
 /// Just enough of a stored entry to read its TOP-LEVEL `type` tag: the format
 /// that decides what the row IS, as opposed to anything a payload may contain.
 /// `serde` ignores the remaining fields, so classifying a line costs one tag
@@ -268,6 +271,71 @@ impl Session {
                 return Ok(true);
             }
         }
+    }
+
+    /// The newest persisted Goal continuation fact in THIS physical
+    /// session's OWN rows: after its latest `ForkedFrom` marker, so a
+    /// copy-based fork's copied parent prefix can never leak a fact, while a
+    /// zero-copy child physically stores no parent rows at all (its inherited
+    /// prefix is never followed here). One streaming pass that decodes only
+    /// the top-level kind tag and the matching fact rows: no transcript is
+    /// materialized and no history is fabricated.
+    pub fn latest_goal_continuation(
+        root: &Path,
+        name: &str,
+    ) -> anyhow::Result<Option<crate::agent::GoalContinuation>> {
+        let jsonl = session_path(root, name, "jsonl")?;
+        if jsonl.exists() {
+            let file = std::fs::File::open(&jsonl)
+                .with_context(|| format!("cannot open session {}", jsonl.display()))?;
+            let mut reader = std::io::BufReader::new(file);
+            let mut line = String::new();
+            let mut position: i64 = 0;
+            let mut marker: Option<i64> = None;
+            let mut fact: Option<(i64, crate::agent::GoalContinuation)> = None;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line)? == 0 {
+                    break;
+                }
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let current = position;
+                position += 1;
+                let kind: EntryKindOnly = match serde_json::from_str(&line) {
+                    Ok(kind) => kind,
+                    // A row the real loader would reject cannot carry the
+                    // fact either; the full load reports it if it matters.
+                    Err(_) => continue,
+                };
+                match kind.kind.as_str() {
+                    FORKED_FROM_KIND => marker = Some(current),
+                    GOAL_CONTINUATION_KIND => {
+                        if let Ok(SessionEntry::GoalContinuation { continuation }) =
+                            serde_json::from_str::<SessionEntry>(&line)
+                        {
+                            fact = Some((current, continuation));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(fact
+                .filter(|(current, _)| marker.is_none_or(|marker| *current > marker))
+                .map(|(_, continuation)| continuation));
+        }
+        // Legacy whole-document `.json` sessions predate fork provenance;
+        // they have no physical JSONL prefix to bound, but still answer.
+        let loaded = Self::load(root, name)?;
+        Ok(loaded
+            .entries
+            .into_iter()
+            .rev()
+            .find_map(|entry| match entry {
+                SessionEntry::GoalContinuation { continuation } => Some(continuation),
+                _ => None,
+            }))
     }
 
     /// Append new entries to the JSONL log, creating the file (0600) if needed.

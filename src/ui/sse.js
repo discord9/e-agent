@@ -111,6 +111,12 @@ function connectSSE(id, wsId, epoch, webAttach) {
   delete state.lastStatusPayload[wsId + ":" + id];
   stopSSE();
   state.sse.stopped = false;
+  // 连接代次：每次起流（含重连）递增。旧连接的迟到响应/分块即使三元组
+  // 相同（同会话重连）也必须被丢弃；新连接的 snapshot/replay 属于新代次，
+  // 可以覆盖旧连接缓存的 goal/continuation 状态。
+  state.sse.gen = (state.sse.gen || 0) + 1;
+  state.goalGetSeq++;   // 连接换代：旧 GET /goal 请求身份作废（其迟到响应不得落盘）
+  const connGen = state.sse.gen;
   // 每次会话连接重置“（压缩前）”用量标注：标注是 per-session 状态，旧的
   // 压缩标注绝不能串到新会话（新会话的 snapshot/live 事件会重新推导）。
   state.usagePreCompaction = false;
@@ -126,6 +132,7 @@ function connectSSE(id, wsId, epoch, webAttach) {
     },
     signal: ctrl.signal,
   }).then((res) => {
+    if (connGen !== state.sse.gen) { try { ctrl.abort(); } catch (e) { /* 忽略 */ } return; }
     if (res.status === 401 || res.status === 403) {
       setBanner("⚠ 认证失败：请检查 Token。");
       throw new Error("auth");
@@ -199,16 +206,18 @@ function connectSSE(id, wsId, epoch, webAttach) {
     }
     if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
     // 响应回来时上下文可能已被取代（新打开/切换）：不起流、不画连接状态
-    if (!stillCurrent(id, wsId, epoch)) { try { ctrl.abort(); } catch (e) { /* 忽略 */ } return; }
+    if (!stillCurrent(id, wsId, epoch)
+        || connGen !== state.sse.gen) { try { ctrl.abort(); } catch (e) { /* 忽略 */ } return; }
     setConn("ok", "● 已连接");
     // 深链 attempt 已完成（live 流建立）：清标记
     state.deepLink.probing = false;
     state.deepLink.attemptEpoch = -1;
-    return readSSEStream(res.body.getReader(), id, wsId, epoch, ctrl);
+    return readSSEStream(res.body.getReader(), id, wsId, epoch, ctrl, connGen);
   }).then(() => {
     // 正常结束（后端关闭流）→ 按断线处理
     throw new Error("stream end");
   }).catch((err) => {
+    if (connGen !== state.sse.gen) return;   // 已被新连接取代：其结束/错误不得重连或改状态
     if (err && err.name === "AbortError") return;   // 主动停止
     if (state.sse.stopped) return;
     if (err && (err.message === "auth" || err.message === "gone" || err.message === "silent-gone")) {
@@ -221,21 +230,30 @@ function connectSSE(id, wsId, epoch, webAttach) {
 
 /* 逐块读取 SSE：按空行切分事件块（兼容 \r\n 行尾）。
    每次 read 前后都做三重校验：停止/切换后迟到的流立即早退（abort 的是
-   本流自己的 ctrl——绝不能动 state.sse.ctrl，那可能已是新流的控制器）。 */
-async function readSSEStream(reader, id, wsId, epoch, ctrl) {
+   本流自己的 ctrl——绝不能动 state.sse.ctrl，那可能已是新流的控制器）。
+   连接代次 connGen 不匹配（同会话重连后的旧流分块）同样立即丢弃。 */
+async function readSSEStream(reader, id, wsId, epoch, ctrl, connGen) {
   const decoder = new TextDecoder();
   let buf = "";
   for (;;) {
-    if (!stillCurrent(id, wsId, epoch)) { try { ctrl && ctrl.abort(); } catch (e) { /* 忽略 */ } return; }
+    if (!stillCurrent(id, wsId, epoch)
+        || (connGen !== undefined && connGen !== state.sse.gen)) {
+      try { ctrl && ctrl.abort(); } catch (e) { /* 忽略 */ }
+      return;
+    }
     const { done, value } = await reader.read();
     if (done) break;
-    if (!stillCurrent(id, wsId, epoch)) { try { ctrl && ctrl.abort(); } catch (e) { /* 忽略 */ } return; }
+    if (!stillCurrent(id, wsId, epoch)
+        || (connGen !== undefined && connGen !== state.sse.gen)) {
+      try { ctrl && ctrl.abort(); } catch (e) { /* 忽略 */ }
+      return;
+    }
     buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
     let idx;
     while ((idx = buf.indexOf("\n\n")) !== -1) {
       const block = buf.slice(0, idx);
       buf = buf.slice(idx + 2);
-      handleSSEBlock(block, id, wsId, epoch);
+      handleSSEBlock(block, id, wsId, epoch, connGen);
     }
   }
 }
@@ -350,9 +368,12 @@ function reconcileSnapshotAssistantTail(entries, id) {
 }
 
 /* 解析单个 SSE 事件块：任何分支（snapshot/status/resync/live）动手改 UI 前
-   必须通过三重校验——陈旧流的块整块丢弃，绝不画进当前会话/workspace。 */
-function handleSSEBlock(block, id, wsId, epoch) {
+   必须通过三重校验——陈旧流的块整块丢弃，绝不画进当前会话/workspace。
+   connGen（可选，真实流总是传入）再校验连接代次：同会话重连后旧连接的
+   迟到分块同样丢弃（三元组不变但连接已经不是同一条）。 */
+function handleSSEBlock(block, id, wsId, epoch, connGen) {
   if (!stillCurrent(id, wsId, epoch)) return;
+  if (connGen !== undefined && connGen !== state.sse.gen) return;
   let eventName = "message";
   const dataLines = [];
   for (const line of block.split("\n")) {
@@ -514,6 +535,27 @@ function handleSSEBlock(block, id, wsId, epoch) {
     state.queueExpanded = false;
     delete state.queues[wsId + ":" + id];
     renderQueueBar();
+    // bootstrap 头部里最新的 goal_updated 是本次连接的持久化基线：新连接
+    // 代次可以覆盖旧连接缓存；同一连接代次里已应用 live GoalUpdated 时
+    // 不回退（早期快照不得覆盖更新 live）。goal_continuation 历史条目
+    // 只作为审计行渲染（renderEntry），不驱动 live 续跑投影。
+    let bootstrapGoal = undefined;
+    for (const ev of bootstrap.entries) {
+      if (ev && ev.type === "goal_updated") {
+        bootstrapGoal = Object.prototype.hasOwnProperty.call(ev, "goal")
+          ? ev.goal
+          : (ev.data && typeof ev.data === "object" ? ev.data.goal : null);
+      }
+    }
+    if (bootstrapGoal !== undefined && state.goalLiveConn !== state.sse.gen) {
+      renderGoalBar(bootstrapGoal, true);
+    }
+    const replayHasValidCont = (bootstrap.replay || []).some((item) => {
+      const ev = item && item.event;
+      if (!ev || ev.type !== "goal_continuation") return false;
+      const raw = ev.data !== undefined ? ev.data : ev;
+      return normalizeGoalContinuation(raw) !== null;
+    });
     for (const item of postHead) {
       const ev = item.event;
       const TYPE = { prompt_queued:"PromptQueued", prompt_consumed:"PromptConsumed",
@@ -521,11 +563,19 @@ function handleSSEBlock(block, id, wsId, epoch) {
         reasoning_delta:"ReasoningDelta", tool_call:"ToolCall", tool_result:"ToolResult",
         notice:"Notice", display:"Display", error:"Error", background_completed:"BackgroundCompleted",
         background_completion_notice:"BackgroundCompletionNotice",
-        goal_updated:"GoalUpdated", usage:"Usage" };
+        goal_updated:"GoalUpdated", goal_continuation:"GoalContinuation", usage:"Usage" };
       const name = TYPE[ev.type];
       if (!name || (!item.transient && !item.after_head)) continue;
       const payload = ev.data !== undefined ? ev.data : ev;
-      applyLiveEvent(name, payload);
+      // replay 是本次连接的基线：允许覆盖旧连接缓存（applyGoalContinuation
+      // 只在同一连接代次已应用 live 时拒绝，绝不用状态内容猜新旧）。
+      applyLiveEvent(name, payload, "replay");
+    }
+    // 本次基线没有给出可用 continuation（replay 无有效 GoalContinuation）：
+    // 新连接需要自己的当前 GET /goal（不因缓存 null/旧 GET 在途跳过；同连接
+    // 已有 live 或已发起的 GET 则由代次/请求身份判定）。
+    if (!replayHasValidCont && state.goalContLiveConn !== state.sse.gen) {
+      ensureGoalGet(id, wsId, epoch);
     }
     return;
   }
@@ -560,15 +610,40 @@ function handleSSEBlock(block, id, wsId, epoch) {
       }
       // GoalBar：snapshot 里最新的 goal_updated（set 或 clear 墓碑）折叠
       // 出来刷新 GoalBar——history 失败走 snapshot 兜底时 GET /goal 可能
-      // 还没返回，这里保证 GoalBar 不依赖那次 GET；幂等，无 stale 风险
-      //（handleSSEBlock 顶部已校验三元组）。
+      // 还没返回，这里保证 GoalBar 不依赖那次 GET。
+      // snapshot 是本次连接（连接代次 state.sse.gen）的基线：
+      //   * 新连接代次可覆盖旧连接缓存（旧 armed → 新 stopped）；
+      //   * 同一连接代次已经应用 live 事件时，早期快照不得覆盖它；
+      //   * 不用 revision 等内容猜新旧（只认代次）。
       let snapshotGoal = undefined;   // undefined = snapshot 无 goal_updated
+      let snapshotCont = undefined;   // undefined = snapshot 无 goal_continuation
       for (const ev of entries) {
-        if (ev && ev.type === "goal_updated" && ev.data && "goal" in ev.data) {
-          snapshotGoal = ev.data.goal;   // null = cleared
+        if (ev && ev.type === "goal_updated") {
+          if (ev.data && typeof ev.data === "object" && "goal" in ev.data) {
+            snapshotGoal = ev.data.goal;   // null = cleared
+          } else if (Object.prototype.hasOwnProperty.call(ev, "goal")) {
+            snapshotGoal = ev.goal;
+          }
+        }
+        if (ev && ev.type === "goal_continuation") {
+          snapshotCont = (ev.data !== undefined) ? ev.data
+            : (ev.continuation !== undefined ? ev.continuation : ev);
         }
       }
-      if (snapshotGoal !== undefined) renderGoalBar(snapshotGoal);
+      if (snapshotGoal !== undefined && state.goalLiveConn !== state.sse.gen) {
+        renderGoalBar(snapshotGoal, true);
+      }
+      // 续跑状态：snapshot 里缺失不清空缓存（旧服务/快照无该事件时不误报
+      // off）；同一连接代次的 live 已写入时 applyGoalContinuation 拒绝基线
+      // 覆盖。新连接代次的 snapshot 基线可以覆盖旧缓存。
+      const snapshotContValid = snapshotCont !== undefined
+        && normalizeGoalContinuation(snapshotCont) !== null;
+      if (snapshotCont !== undefined) {
+        applyGoalContinuation(snapshotCont, "snapshot");
+      }
+      if (!snapshotContValid && state.goalContLiveConn !== state.sse.gen) {
+        ensureGoalGet(id, wsId, epoch);
+      }
     }
     return;
   }
@@ -604,6 +679,7 @@ function handleSSEBlock(block, id, wsId, epoch) {
       background_completed: "BackgroundCompleted",
       background_completion_notice: "BackgroundCompletionNotice",
       goal_updated: "GoalUpdated",   // set 与 clear（goal:null）都刷新 GoalBar
+      goal_continuation: "GoalContinuation",   // 续跑状态直传对象
       usage: "Usage",
     };
     try {
@@ -614,7 +690,7 @@ function handleSSEBlock(block, id, wsId, epoch) {
         // 已过去的排队事件：不重放（它们不该出现在 queueBar；已在上方清空）
         if (name === "PromptQueued" || name === "PromptConsumed") continue;
         const payload = (ev && ev.data !== undefined) ? ev.data : (ev || {});
-        applyLiveEvent(name, payload);
+        applyLiveEvent(name, payload, "resync");
       }
       // Mount the SAME replayed nodes instead of copying temp.innerHTML. A
       // replay that ends mid-stream keeps its last deltas only in the
@@ -656,8 +732,9 @@ function handleSSEBlock(block, id, wsId, epoch) {
   applyLiveEvent(eventName, payload);
 }
 
-/* live AgentEvent → 增量渲染 */
-function applyLiveEvent(name, payload) {
+/* live AgentEvent → 增量渲染。source="replay" 表示来自 bootstrap replay / 历史
+   呈现桥（本次连接的基线），其余（缺省 "live"）是当前连接上的新事件。 */
+function applyLiveEvent(name, payload, source) {
   const acc = state.acc;
   switch (name) {
     case "UserPrompt": {
@@ -768,13 +845,22 @@ function applyLiveEvent(name, payload) {
       break;
     case "GoalUpdated": {
       // goal 快照/墓碑：刷新 GoalBar + 一行 notice（与历史 goal_updated
-      // 渲染一致；不当作普通用户消息）。
+      // 渲染一致；不当作普通用户消息）。续跑状态独立由 GoalContinuation 维护，
+      // 这里不清空/不覆盖它（preserveContinuation）。
       const p = (payload && typeof payload === "object") ? payload : {};
       const goal = p.goal || null;
-      renderGoalBar(goal);
+      const baseline = source === "replay";
+      if (baseline && state.goalLiveConn === state.sse.gen) break;
+      if (!baseline) state.goalLiveConn = state.sse.gen;
+      renderGoalBar(goal, true);
       appendNotice(goal
         ? "goal [" + (goal.status || "?") + "] " + (goal.objective || "")
         : "goal cleared");
+      break;
+    }
+    case "GoalContinuation": {
+      // payload 直接是 {state,unit,total,remaining,reason}；无效/旧服务不发即不改
+      applyGoalContinuation(payload, source || "live");
       break;
     }
     default:

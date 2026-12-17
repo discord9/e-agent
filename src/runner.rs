@@ -719,8 +719,8 @@ pub enum SessionCommand {
         /// `answers`.
         option: Option<String>,
     },
-    /// Arm the in-memory continuation driver; `None` means indefinite.
-    Continue(Option<u64>),
+    /// Arm (or replace) the in-memory continuation driver budget.
+    Continue(crate::agent::GoalContinuationBudget),
     /// Web-only attach barrier. The runner services it from operation waits
     /// against a head frozen before the model/tool future can mutate Agent.
     WebAttach(oneshot::Sender<WebAttach>),
@@ -872,6 +872,9 @@ struct Shared {
     /// Latest goal snapshot, mirrored from the runner for UI reads
     /// (REPL `/goal`, TUI GoalBar, web `GET /api/sessions/{id}/goal`).
     goal: Option<crate::agent::GoalSnapshot>,
+    /// Live Goal continuation projection mirrored from the runner. Pure
+    /// process-local state; never part of the goal revision or model context.
+    goal_continuation: crate::agent::GoalContinuation,
     /// The session's live routing identity — `(profile key, context window)`
     /// installed by a runtime `/model` switch — or `None` while the startup
     /// model still applies. Fork admission reads it so a forked child never
@@ -1602,8 +1605,14 @@ impl SessionHandle {
         }
         false
     }
-    /// Arm the runner-local goal continuation driver. `None` means no cap.
-    pub fn continue_goal(&self, budget: Option<u64>) -> bool {
+    /// Arm (or replace) the runner-local goal continuation driver. The
+    /// budget is converted through `Into`: `None` is unlimited (legacy),
+    /// `Some(tokens)` is the net-new token cap, and
+    /// [`crate::agent::GoalContinuationBudget`] selects tokens or turns.
+    /// Queuing is not applying: the runner answers at its next safe point
+    /// with a real armed/error feedback event.
+    pub fn continue_goal(&self, budget: impl Into<crate::agent::GoalContinuationBudget>) -> bool {
+        let budget = budget.into();
         let mut shared = self.shared.lock().unwrap();
         if shared.commands_open && !self.commands.is_closed() {
             if self
@@ -1623,6 +1632,13 @@ impl SessionHandle {
     /// model's `update_goal` tool.
     pub fn goal(&self) -> Option<crate::agent::GoalSnapshot> {
         self.shared.lock().unwrap().goal.clone()
+    }
+    /// The live Goal continuation projection: state, unit, total, current
+    /// remaining balance and the last readable stop reason. Pure read shared
+    /// by the REPL, TUI (including attached subagents), HTTP GET /goal and
+    /// the model's `get_goal` tool.
+    pub fn goal_continuation(&self) -> crate::agent::GoalContinuation {
+        self.shared.lock().unwrap().goal_continuation.clone()
     }
     pub async fn web_attach(&self) -> anyhow::Result<WebAttach> {
         let (tx, rx) = oneshot::channel();
@@ -1748,6 +1764,7 @@ pub(crate) fn session_test_channel() -> (
         ask_reserved: None,
         pending_questions: std::collections::HashMap::new(),
         goal: None,
+        goal_continuation: crate::agent::GoalContinuation::off(),
         live_model: None,
         goal_children: std::collections::HashSet::new(),
         // Test channel has no model; admit image prompts so HTTP/queue tests
@@ -1867,7 +1884,7 @@ enum PendingCommand {
     },
     Compact,
     Goal(GoalCommand),
-    Continue(Option<u64>),
+    Continue(crate::agent::GoalContinuationBudget),
     /// A human answer to a process-local asynchronous question. It becomes
     /// one durable user-shaped Notice at the next safe point; it is never a
     /// prompt and never resumes a waiting turn (that is the blocking path).
@@ -1928,12 +1945,34 @@ pub struct SessionRunner {
     last_answer: Option<String>,
     /// Internal trigger for the next turn; Goal is the in-memory driver mount.
     armed_trigger: Option<RunnerTrigger>,
-    /// In-memory driver state. It is never reconstructed or persisted.
+    /// Arm the runner-local goal continuation driver. It is never
+    /// reconstructed as armed: a restart only restores the last persisted
+    /// fact as a stopped state.
     goal_continuation_armed: bool,
-    /// None is an indefinite driver; Some is its remaining actual-token cap.
+    /// What the budget counts (None = unlimited / no budget yet).
+    goal_continuation_unit: Option<crate::agent::GoalContinuationUnit>,
+    /// The budget total chosen by the last `/goal continue` (None = unlimited).
+    goal_continuation_total: Option<u64>,
+    /// Remaining budget: net-new tokens or fresh Goal turns left.
     goal_continuation_remaining: Option<u64>,
-    /// A capped continuation spent a provider call without usage. It stops
-    /// automatic calls only after already-required sibling results commit.
+    /// Runner-side estimate of the current history's token mass from the
+    /// last provider usage (`input + context credit`). Seeds a fresh
+    /// continuation baseline; process-local, never persisted.
+    observed_context_tokens: Option<u64>,
+    /// Estimated token mass of context already covered by the CURRENT token
+    /// budget. Net-new charging subtracts this from each charged request's
+    /// input; `None` means the next charged request's input establishes the
+    /// baseline (pre-existing history is free). Reset on re-arm and rebased
+    /// after a successful compaction (no refund, no re-charge of old history).
+    goal_token_baseline: Option<u64>,
+    /// Last readable stop reason (Some while stopped; None while armed/off).
+    goal_continuation_reason: Option<String>,
+    /// A sync cancel path (the command queue) recorded a stopped fact that
+    /// still needs its one durable row; the next async safe point flushes it.
+    goal_continuation_fact_pending: bool,
+    /// A capped token continuation spent a provider call without usage. It
+    /// stops automatic calls only after already-required sibling results
+    /// commit.
     goal_continuation_usage_unavailable: bool,
     /// A natural turn end is the only mount point for the driver.
     turn_just_ended: bool,
@@ -1966,6 +2005,8 @@ pub struct SessionRunner {
     before_finalize: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     before_goal_notice_drain: Option<Box<dyn FnOnce() + Send>>,
+    #[cfg(test)]
+    before_goal_continuation_persist: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     before_read_only_tool: Option<Box<dyn FnOnce() + Send>>,
     /// Wait-thrash detectors behind the advisory notices: consecutive-call
@@ -2210,7 +2251,7 @@ impl SessionRunner {
         }
     }
 
-    pub fn new(
+    fn build(
         mut agent: Agent,
         store: SessionStore,
         root: PathBuf,
@@ -2268,6 +2309,7 @@ impl SessionRunner {
             ask_reserved: None,
             pending_questions: std::collections::HashMap::new(),
             goal,
+            goal_continuation: crate::agent::GoalContinuation::off(),
             live_model: None,
             goal_children: std::collections::HashSet::new(),
             supports_vision: agent.supports_vision(),
@@ -2314,7 +2356,13 @@ impl SessionRunner {
                 background_delivery_after_cancel: false,
                 goal_notice_unconsumed: false,
                 poll_watch: PollWatch::default(),
+                goal_continuation_unit: None,
+                goal_continuation_total: None,
                 goal_continuation_remaining: None,
+                observed_context_tokens: None,
+                goal_token_baseline: None,
+                goal_continuation_reason: None,
+                goal_continuation_fact_pending: false,
                 goal_continuation_usage_unavailable: false,
                 goal_continuation_armed: false,
                 bootstrap: None,
@@ -2323,10 +2371,24 @@ impl SessionRunner {
                 #[cfg(test)]
                 before_goal_notice_drain: None,
                 #[cfg(test)]
+                before_goal_continuation_persist: None,
+                #[cfg(test)]
                 before_read_only_tool: None,
             },
             handle,
         )
+    }
+
+    pub fn new(
+        agent: Agent,
+        store: SessionStore,
+        root: PathBuf,
+        session: String,
+        policy: IdlePolicy,
+    ) -> (Self, SessionHandle) {
+        let (mut runner, handle) = Self::build(agent, store, root, session, policy);
+        runner.initialize_goal_continuation();
+        (runner, handle)
     }
 
     pub(crate) async fn new_with_bootstrap(
@@ -2337,10 +2399,263 @@ impl SessionRunner {
         policy: IdlePolicy,
         bootstrap: SessionBootstrap,
     ) -> anyhow::Result<(Self, SessionHandle)> {
-        let (mut runner, handle) = Self::new(agent, store, root, session, policy);
+        let (mut runner, handle) = Self::build(agent, store, root, session, policy);
         runner.bootstrap = Some(bootstrap);
         runner.bootstrap().await?;
+        // Fold the continuation fact AFTER bootstrap: a fork child's own
+        // `ForkedFrom` marker must exist first so an inherited parent row
+        // can never be mistaken for this session's continuation permission.
+        runner.initialize_goal_continuation();
         Ok((runner, handle))
+    }
+
+    /// Fold the last persisted continuation fact from THIS session's own
+    /// rows (after its latest `ForkedFrom` marker, so a fork inherits none)
+    /// and seed the live projection. An `armed` fact is read as `stopped`
+    /// ("interrupted by restart"): a restart never re-executes. Nothing is
+    /// written here, and `goal.revision` is never touched.
+    fn initialize_goal_continuation(&mut self) {
+        // A head-only resume restores the store's own latest fact separately
+        // (it may precede the newest compaction); otherwise fold the loaded
+        // rows. Both paths only produce a stopped/off display — never armed.
+        let initial = match self.agent.goal_continuation_projection() {
+            Some(fact) => Self::stopped_goal_continuation(fact),
+            None => Self::restored_goal_continuation(self.agent.history()),
+        };
+        self.goal_continuation_armed = false;
+        self.goal_continuation_unit = initial.unit;
+        self.goal_continuation_total = initial.total;
+        self.goal_continuation_remaining = initial.remaining;
+        self.goal_continuation_reason =
+            if initial.state == crate::agent::GoalContinuationState::Stopped {
+                initial.reason.clone()
+            } else {
+                None
+            };
+        self.goal_continuation_usage_unavailable = false;
+        self.observed_context_tokens = None;
+        self.goal_token_baseline = None;
+        let mut shared = self.shared.lock().unwrap();
+        shared.goal_continuation = initial.clone();
+        if !initial.is_off() {
+            shared.log.push(LogEvent {
+                event: AgentEvent::GoalContinuation {
+                    continuation: initial,
+                },
+                history_boundary: self.agent.history().len(),
+                transient: true,
+            });
+        }
+    }
+
+    fn restored_goal_continuation(history: &[SessionEntry]) -> crate::agent::GoalContinuation {
+        use crate::agent::GoalContinuation;
+        let own_start = history
+            .iter()
+            .rposition(|entry| matches!(entry, SessionEntry::ForkedFrom { .. }))
+            .map_or(0, |index| index + 1);
+        let fact = history[own_start..]
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                SessionEntry::GoalContinuation { continuation } => Some(continuation),
+                _ => None,
+            });
+        let Some(fact) = fact else {
+            return GoalContinuation::off();
+        };
+        Self::stopped_goal_continuation(fact)
+    }
+
+    /// Map a persisted continuation fact to its restart display: armed or
+    /// waiting facts report `stopped: interrupted by restart`, a stopped fact
+    /// keeps its reason, and `off` stays off. The restart projection is
+    /// display-only and never re-authorizes the driver.
+    fn stopped_goal_continuation(
+        fact: &crate::agent::GoalContinuation,
+    ) -> crate::agent::GoalContinuation {
+        use crate::agent::{GoalContinuation, GoalContinuationState};
+        let (state, reason) = match fact.state {
+            GoalContinuationState::Off => return GoalContinuation::off(),
+            GoalContinuationState::Armed | GoalContinuationState::Waiting => (
+                GoalContinuationState::Stopped,
+                Some("interrupted by restart".to_owned()),
+            ),
+            GoalContinuationState::Stopped => (
+                GoalContinuationState::Stopped,
+                Some(fact.reason.clone().unwrap_or_else(|| "stopped".to_owned())),
+            ),
+        };
+        GoalContinuation {
+            state,
+            unit: fact.unit,
+            total: fact.total,
+            remaining: fact.remaining,
+            reason,
+        }
+    }
+
+    /// Current public projection of the continuation driver. `waiting` is
+    /// derived from this session's own non-detached background work: it
+    /// means a NEW automatic Goal turn is suspended until that work's
+    /// completion has been handled.
+    fn goal_continuation_view(&self) -> crate::agent::GoalContinuation {
+        use crate::agent::{GoalContinuation, GoalContinuationState};
+        let waiting = self.goal_continuation_armed && self.goal_owned_background_outstanding();
+        let state = if self.goal_continuation_armed {
+            if waiting {
+                GoalContinuationState::Waiting
+            } else {
+                GoalContinuationState::Armed
+            }
+        } else if self.goal_continuation_reason.is_some() {
+            GoalContinuationState::Stopped
+        } else {
+            GoalContinuationState::Off
+        };
+        if state == GoalContinuationState::Off {
+            return GoalContinuation::off();
+        }
+        GoalContinuation {
+            state,
+            unit: self.goal_continuation_unit,
+            total: self.goal_continuation_total,
+            remaining: self.goal_continuation_remaining,
+            reason: if state == GoalContinuationState::Stopped {
+                self.goal_continuation_reason.clone()
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Mirror the current projection into Shared and fan out one presentation
+    /// event when it changed (state, balance or stop reason). The in-memory
+    /// shared log keeps it for reconnect replay; it is never persisted here.
+    fn publish_goal_continuation(&mut self) {
+        let view = self.goal_continuation_view();
+        let mut shared = self.shared.lock().unwrap();
+        if shared.goal_continuation == view {
+            return;
+        }
+        shared.goal_continuation = view.clone();
+        shared.emit_presentation(AgentEvent::GoalContinuation { continuation: view });
+    }
+
+    fn goal_continuation_persist_view(&self) -> crate::agent::GoalContinuation {
+        use crate::agent::GoalContinuationState;
+        let mut view = self.goal_continuation_view();
+        if view.state == GoalContinuationState::Waiting {
+            view.state = GoalContinuationState::Armed;
+        }
+        view
+    }
+
+    /// Append the minimal durable continuation fact (arming or stopping
+    /// transition only — never per provider request). Best-effort for a
+    /// stop transition; callers that arm check the result themselves.
+    async fn persist_goal_continuation_fact(&mut self) -> anyhow::Result<()> {
+        let fact = self.goal_continuation_persist_view();
+        self.commit(SessionEntry::GoalContinuation { continuation: fact })
+            .await
+            .map(|_| ())
+    }
+
+    fn goal_continuation_token_exhausted(&self) -> bool {
+        self.goal_continuation_unit == Some(crate::agent::GoalContinuationUnit::Tokens)
+            && self.goal_continuation_remaining == Some(0)
+    }
+
+    fn goal_continuation_turns_exhausted(&self) -> bool {
+        self.goal_continuation_unit == Some(crate::agent::GoalContinuationUnit::Turns)
+            && self.goal_continuation_remaining == Some(0)
+    }
+
+    /// Whether a NEW automatic Goal turn may start (fresh-turn admission).
+    fn goal_continuation_can_start_fresh_goal_turn(&self) -> bool {
+        self.goal_continuation_armed
+            && !self.goal_continuation_usage_unavailable
+            && !self.goal_continuation_token_exhausted()
+            && !self.goal_continuation_turns_exhausted()
+    }
+
+    /// Whether the driver may issue another provider request INSIDE the
+    /// Goal turn already running. Only the net-new token cap (and
+    /// missing usage) stops mid-turn; a turns cap lets its last turn finish
+    /// naturally (tool loops and maintenance resumes are free).
+    fn goal_continuation_allows_mid_turn_request(&self) -> bool {
+        self.goal_continuation_armed
+            && !self.goal_continuation_usage_unavailable
+            && !self.goal_continuation_token_exhausted()
+    }
+
+    /// Compaction suppression predicate: token exhaustion / missing usage
+    /// only. A turns budget never suppresses compaction.
+    fn goal_continuation_allows_compaction(&self) -> bool {
+        !self.goal_continuation_token_exhausted() && !self.goal_continuation_usage_unavailable
+    }
+
+    /// Estimated non-replayed reasoning tokens that must NOT be credited as
+    /// already-covered context (that would act like a cache-hit gift for
+    /// later fresh input). Providers report `reasoning_tokens` inside
+    /// `output_tokens` (or not at all); when absent we cannot separate them
+    /// and credit the full output (documented approximation).
+    fn goal_context_credit_tokens(usage: &crate::agent::Usage) -> u64 {
+        let reasoning = usage.reasoning_tokens.unwrap_or(0).min(usage.output_tokens);
+        usage.output_tokens.saturating_sub(reasoning)
+    }
+
+    /// Record the current history token-mass estimate from one provider
+    /// usage. Used only for seeding a later arm/reset baseline.
+    fn observe_context_usage(&mut self, usage: &crate::agent::Usage) {
+        self.observed_context_tokens = Some(
+            usage
+                .input_tokens
+                .saturating_add(Self::goal_context_credit_tokens(usage)),
+        );
+    }
+
+    /// Net-new token accounting for one charged request: charge the input
+    /// growth over the covered baseline plus the whole output once; repeated
+    /// context and previously charged output re-entering input cost nothing.
+    /// Returns true when this charge exhausts the remaining cap.
+    fn charge_goal_continuation_tokens(&mut self, usage: &crate::agent::Usage) -> bool {
+        let Some(remaining_before) = self.goal_continuation_remaining else {
+            self.observe_context_usage(usage);
+            return false;
+        };
+        let baseline = self.goal_token_baseline;
+        let fresh_input = baseline.map_or(0, |base| usage.input_tokens.saturating_sub(base));
+        let charge = fresh_input.saturating_add(usage.output_tokens);
+        let covered = usage
+            .input_tokens
+            .saturating_add(Self::goal_context_credit_tokens(usage));
+        self.goal_token_baseline = Some(match baseline {
+            Some(base) => base.max(covered),
+            None => covered,
+        });
+        self.observed_context_tokens = Some(covered);
+        let remaining = remaining_before.saturating_sub(charge);
+        self.goal_continuation_remaining = Some(remaining);
+        remaining == 0
+    }
+
+    /// Stop an armed driver with a readable short reason, preserving the
+    /// unit/total/remaining balance for terminal display. Writes the minimal
+    /// stopped fact (best effort) and publishes the state transition. A
+    /// stopped driver keeps its last reason; `off` is never turned into
+    /// `stopped` by a no-op.
+    async fn stop_goal_continuation(&mut self, reason: &str) {
+        if !self.goal_continuation_armed {
+            return;
+        }
+        self.goal_continuation_armed = false;
+        self.goal_continuation_reason = Some(reason.to_owned());
+        self.goal_continuation_fact_pending = false;
+        if let Err(error) = self.persist_goal_continuation_fact().await {
+            tracing::warn!("e-agent: cannot persist goal continuation stop: {error:#}");
+        }
+        self.publish_goal_continuation();
     }
 
     async fn bootstrap(&mut self) -> anyhow::Result<()> {
@@ -2671,16 +2986,31 @@ impl SessionRunner {
             .emit_durable(AgentEvent::Error(text));
     }
 
-    /// Arm the runner-local continuation driver. This state is deliberately
-    /// ephemeral: it is never represented in history or reconstructed.
-    fn arm_goal_continuation(&mut self, budget: Option<u64>) {
+    /// Arm (or replace) the runner-local continuation driver. Queuing is not
+    /// applying: this runs at a runner safe point and answers with a real
+    /// event — an armed display + GoalContinuation state, or a plain Error
+    /// when there is no active goal (never a silent drop). The arm is only
+    /// durable as one minimal fact so a restart can report why it stopped;
+    /// a restart never re-executes it.
+    async fn arm_goal_continuation(&mut self, budget: crate::agent::GoalContinuationBudget) {
+        use crate::agent::GoalContinuationBudget;
         if !matches!(
             self.agent.goal().as_ref().map(|goal| goal.status),
             Some(GoalStatus::Active)
         ) {
-            self.goal_continuation_armed = false;
-            self.goal_continuation_remaining = None;
-            self.goal_continuation_usage_unavailable = false;
+            if self.goal_continuation_armed {
+                self.stop_goal_continuation("goal is not active").await;
+            } else {
+                self.publish_goal_continuation();
+            }
+            self.shared
+                .lock()
+                .unwrap()
+                .emit_presentation(AgentEvent::Error(
+                    "goal continuation requires an active goal: create one with /goal set, or \
+                     resume the paused goal, then try again"
+                        .into(),
+                ));
             // Continue changes only the driver. An accepted input answer
             // remains owned by its interrupted tool turn.
             if self.armed_trigger != Some(RunnerTrigger::Resume) || !self.maintenance_resume {
@@ -2688,16 +3018,72 @@ impl SessionRunner {
             }
             return;
         }
+        // Commit the durable prospective ARMED fact FIRST, then install the
+        // in-memory budget. The persisted arming view is always Armed (a
+        // waiting live display is persisted as Armed), so it derives from the
+        // requested budget alone; a failed commit leaves the previous budget
+        // and permission untouched without a field-by-field rollback.
+        let fact = crate::agent::GoalContinuation {
+            state: crate::agent::GoalContinuationState::Armed,
+            unit: budget.unit(),
+            total: budget.total(),
+            remaining: budget.total(),
+            reason: None,
+        };
+        #[cfg(test)]
+        if let Some(hook) = self.before_goal_continuation_persist.take() {
+            hook();
+        }
+        if let Err(error) = self
+            .commit(SessionEntry::GoalContinuation { continuation: fact })
+            .await
+        {
+            // A failed persist changes nothing: the previous budget, the
+            // armed permission, any already-scheduled trigger and a
+            // maintenance_resume belonging to an interrupted turn all stay
+            // exactly as they were. Only the error is reported.
+            self.publish_goal_continuation();
+            self.shared
+                .lock()
+                .unwrap()
+                .emit_presentation(AgentEvent::Error(format!(
+                    "goal continuation not armed: cannot persist its state: {error:#}"
+                )));
+            return;
+        }
+        // Arming again replaces the whole budget (never adds to it).
         self.goal_continuation_armed = true;
-        self.goal_continuation_remaining = budget;
+        self.goal_continuation_unit = budget.unit();
+        self.goal_continuation_total = budget.total();
+        self.goal_continuation_remaining = budget.total();
+        self.goal_continuation_reason = None;
         self.goal_continuation_usage_unavailable = false;
+        // A reset/re-arm treats the whole existing history as the free
+        // baseline; if no provider usage was observed yet, the first
+        // charged request's input becomes the baseline.
+        self.goal_token_baseline =
+            if budget.unit() == Some(crate::agent::GoalContinuationUnit::Tokens) {
+                self.observed_context_tokens
+            } else {
+                None
+            };
+        self.goal_continuation_fact_pending = false;
         self.shared
             .lock()
             .unwrap()
             .emit_presentation(AgentEvent::Display(match budget {
-                Some(budget) => format!("goal continuation armed (token cap: {budget})"),
-                None => "goal continuation armed".into(),
+                GoalContinuationBudget::Tokens(budget) => {
+                    format!("goal continuation armed (token cap: {budget})")
+                }
+                GoalContinuationBudget::Turns(budget) => {
+                    format!("goal continuation armed (turn cap: {budget})")
+                }
+                GoalContinuationBudget::Unlimited => "goal continuation armed".into(),
             }));
+        // Publish after the durable fact so a late attach sees the same
+        // balance; the public state reports `waiting` when owned background
+        // work suspends the fresh turn.
+        self.publish_goal_continuation();
         if self.armed_trigger == Some(RunnerTrigger::Resume) && self.maintenance_resume {
             // The accepted answer's regular request also consumes pending ingress.
             return;
@@ -2789,8 +3175,7 @@ impl SessionRunner {
             self.agent.goal().as_ref().map(|goal| goal.status),
             Some(GoalStatus::Active)
         ) {
-            self.goal_continuation_armed = false;
-            self.goal_continuation_remaining = None;
+            self.stop_goal_continuation("goal is not active").await;
             self.goal_continuation_usage_unavailable = false;
             if self.armed_trigger == Some(RunnerTrigger::Resume) && self.maintenance_resume {
                 // FIFO maintenance interrupted a human-required tool turn.
@@ -2845,7 +3230,10 @@ impl SessionRunner {
                     .ok_or("get_goal arguments must be a JSON object")?;
                 reject_unknown_goal_fields(object, &[], "get_goal")?;
                 Ok(ToolOutput::text(match self.agent.goal() {
-                    Some(goal) => crate::agent::goal_snapshot_json(&goal),
+                    Some(goal) => crate::agent::goal_snapshot_with_continuation_json(
+                        &goal,
+                        &self.goal_continuation_view(),
+                    ),
                     None => "No goal is set for this session. Goals are created by the user \
                              (/goal set …); you can update an existing one with update_goal."
                         .into(),
@@ -2948,8 +3336,7 @@ impl SessionRunner {
                     next.as_ref().map(|goal| goal.status),
                     Some(GoalStatus::Active)
                 ) {
-                    self.goal_continuation_armed = false;
-                    self.goal_continuation_remaining = None;
+                    self.stop_goal_continuation("goal is not active").await;
                     self.goal_continuation_usage_unavailable = false;
                     self.turn_just_ended = false;
                     if self.armed_trigger != Some(RunnerTrigger::Resume) || !self.maintenance_resume
@@ -3328,8 +3715,14 @@ impl SessionRunner {
     }
 
     async fn terminate(&mut self, result: SessionResult, pending: Vec<SessionCommand>) {
-        self.goal_continuation_armed = false;
-        self.goal_continuation_remaining = None;
+        self.flush_goal_continuation_fact().await;
+        let continuation_reason = match &result {
+            SessionResult::Completed(_) => "session finished",
+            SessionResult::Failed(_) => "session failed",
+            SessionResult::Cancelled => "session cancelled",
+            SessionResult::Closed => "session closed",
+        };
+        self.stop_goal_continuation(continuation_reason).await;
         self.goal_continuation_usage_unavailable = false;
         self.armed_trigger = None;
         self.maintenance_resume = false;
@@ -3458,7 +3851,7 @@ impl SessionRunner {
                 // queued after this removal and may explicitly re-arm.
                 self.pending
                     .retain(|pending| !matches!(pending, PendingCommand::Continue(_)));
-                self.invalidate_trigger_for_cancel();
+                self.disarm_for_cancel();
                 self.release_steering()
             }
             SessionCommand::Answer {
@@ -3522,12 +3915,20 @@ impl SessionRunner {
     }
 
     /// Cancel disarms the live continuation without affecting background work.
-    fn invalidate_trigger_for_cancel(&mut self) {
+    /// The stop reason and last balance stay visible (`stopped: cancelled`);
+    /// an already-stopped/off driver keeps the reason it had. Pure in-memory
+    /// part, shared by the sync command queue and the async operation paths.
+    fn disarm_for_cancel(&mut self) {
         if self.goal_continuation_armed {
             self.shared
                 .lock()
                 .unwrap()
                 .emit_presentation(AgentEvent::Display("goal continuation cancelled".into()));
+            self.goal_continuation_armed = false;
+            self.goal_continuation_reason = Some("cancelled".to_owned());
+            self.goal_continuation_fact_pending = true;
+            self.publish_goal_continuation();
+            self.goal_continuation_usage_unavailable = false;
         }
         self.turn_just_ended = false;
         self.maintenance_resume = false;
@@ -3542,9 +3943,25 @@ impl SessionRunner {
         self.background_delivery_after_cancel = true;
         // An explicit release is the sole non-request consumption path.
         self.pending_regular_reaction = false;
-        self.goal_continuation_armed = false;
-        self.goal_continuation_remaining = None;
-        self.goal_continuation_usage_unavailable = false;
+    }
+
+    /// Async cancel path: the in-memory disarm plus the one durable stopped
+    /// fact.
+    async fn invalidate_trigger_for_cancel(&mut self) {
+        self.disarm_for_cancel();
+        self.flush_goal_continuation_fact().await;
+    }
+
+    /// Flush a stopped fact recorded by a sync cancel path at the next async
+    /// safe point (never per provider request).
+    async fn flush_goal_continuation_fact(&mut self) {
+        if !self.goal_continuation_fact_pending {
+            return;
+        }
+        self.goal_continuation_fact_pending = false;
+        if let Err(error) = self.persist_goal_continuation_fact().await {
+            tracing::warn!("e-agent: cannot persist goal continuation stop: {error:#}");
+        }
     }
 
     async fn commit_backgrounds(&mut self) -> anyhow::Result<bool> {
@@ -3818,7 +4235,7 @@ impl SessionRunner {
     async fn compact_operation(
         &mut self,
         source: CompactionSource,
-        charge_goal_continuation: bool,
+        goal_owned_compaction: bool,
     ) -> OperationFlow {
         self.status(SessionStatus::Compacting);
         self.prepare_web_attach();
@@ -3828,17 +4245,14 @@ impl SessionRunner {
         match waited.outcome {
             WaitOutcome::Completed(Ok(out)) => {
                 let usage = out.usage;
-                if charge_goal_continuation && self.goal_continuation_remaining.is_some() {
+                if goal_owned_compaction
+                    && self.goal_continuation_unit
+                        == Some(crate::agent::GoalContinuationUnit::Tokens)
+                {
                     match usage.as_ref() {
                         Some(usage) => {
-                            let used = usage.input_tokens.saturating_add(usage.output_tokens);
-                            let exhausted =
-                                if let Some(remaining) = &mut self.goal_continuation_remaining {
-                                    *remaining = remaining.saturating_sub(used);
-                                    *remaining == 0
-                                } else {
-                                    false
-                                };
+                            let exhausted = self.charge_goal_continuation_tokens(usage);
+                            self.publish_goal_continuation();
                             if exhausted {
                                 self.emit_goal_cap_exhausted();
                                 // This maintenance operation cannot resume the
@@ -3847,9 +4261,8 @@ impl SessionRunner {
                             }
                         }
                         None => {
-                            self.goal_continuation_armed = false;
-                            self.goal_continuation_remaining = None;
                             self.goal_continuation_usage_unavailable = true;
+                            self.stop_goal_continuation("model usage unavailable").await;
                             self.armed_trigger = None;
                             // The charged maintenance cannot resume its
                             // interrupted turn after usage is unavailable.
@@ -3877,6 +4290,14 @@ impl SessionRunner {
                 // notice can never refer to rounds that no longer exist in
                 // context (nor claim a repeat across a rewritten history).
                 self.poll_watch.invalidate();
+                // A successful compaction rewrites the context: the next
+                // charged request establishes a fresh baseline (old history is
+                // neither refunded nor re-charged), and the current token-mass
+                // estimate is unknown until that request reports usage.
+                self.observed_context_tokens = None;
+                if self.goal_continuation_unit == Some(crate::agent::GoalContinuationUnit::Tokens) {
+                    self.goal_token_baseline = None;
+                }
                 // Publish the complete projection only after durable commit. Streaming
                 // deltas were sent live-only while the operation was in flight.
                 self.shared.lock().unwrap().emit_durable(projection);
@@ -3920,9 +4341,8 @@ impl SessionRunner {
             }
             WaitOutcome::Completed(Err(error)) => {
                 self.agent.reset_auto_compact_request();
-                if charge_goal_continuation {
-                    self.goal_continuation_armed = false;
-                    self.goal_continuation_remaining = None;
+                if goal_owned_compaction {
+                    self.stop_goal_continuation("compaction failed").await;
                     self.goal_continuation_usage_unavailable = false;
                     self.armed_trigger = None;
                     self.maintenance_resume = false;
@@ -3940,7 +4360,7 @@ impl SessionRunner {
                 OperationFlow::Done(steering, false)
             }
             WaitOutcome::Released => {
-                self.invalidate_trigger_for_cancel();
+                self.invalidate_trigger_for_cancel().await;
                 // The in-flight compaction future was dropped: no entry, no
                 // projection. The release is known (the Cancel was consumed
                 // by wait_for_operation); classify from what is now queued.
@@ -3966,6 +4386,7 @@ impl SessionRunner {
 
     async fn run(&mut self) {
         loop {
+            self.flush_goal_continuation_fact().await;
             // An armed Goal has a single precedence boundary: commands that
             // are already ready get first refusal. Compact/Goal commands are
             // handled below in FIFO order; only after that queue is clear do
@@ -3992,6 +4413,9 @@ impl SessionRunner {
                     }
                 }
             }
+            // Keep the public continuation projection in step with owned
+            // background work (waiting vs armed) after completions commit.
+            self.publish_goal_continuation();
             let mut steering = self.drain_ready_commands();
             if goal_boundary && self.armed_trigger != Some(RunnerTrigger::Goal) {
                 // The first drain may invalidate an armed Goal with a real
@@ -4047,16 +4471,18 @@ impl SessionRunner {
             }
             if matches!(self.pending.front(), Some(PendingCommand::Compact)) {
                 self.pending.pop_front();
-                // A manual compaction queued while the driver is armed is
-                // charged to its cap. At an exhausted boundary the driver is
-                // resolved first, so the explicitly requested maintenance is
-                // ordinary work rather than an uncharged continuation call.
-                let charge_goal_continuation = self.armed_trigger == Some(RunnerTrigger::Goal)
+                // A manual compaction queued while the driver is armed at its
+                // Goal boundary belongs to the continuation regardless of the
+                // budget unit: its result is charged only for a token budget
+                // (guarded inside `compact_operation`), while a failure stops
+                // every Goal continuation. At an exhausted boundary the
+                // driver is resolved first, so the explicitly requested
+                // maintenance is ordinary work rather than a continuation.
+                let goal_owned_compaction = self.armed_trigger == Some(RunnerTrigger::Goal)
                     && self.goal_continuation_armed
-                    && self.goal_continuation_remaining != Some(0);
-                if self.goal_continuation_remaining == Some(0) {
-                    self.goal_continuation_armed = false;
-                    self.goal_continuation_remaining = None;
+                    && !self.goal_continuation_token_exhausted();
+                if self.goal_continuation_token_exhausted() {
+                    self.stop_goal_continuation("token budget exhausted").await;
                     // A human-required continuation may be resuming through
                     // this FIFO compaction; do not discard its genuine
                     // same-turn resume while resolving the exhausted driver.
@@ -4066,7 +4492,7 @@ impl SessionRunner {
                     }
                 }
                 match self
-                    .compact_operation(CompactionSource::Manual, charge_goal_continuation)
+                    .compact_operation(CompactionSource::Manual, goal_owned_compaction)
                     .await
                 {
                     OperationFlow::Done(steering, _) => {
@@ -4105,7 +4531,7 @@ impl SessionRunner {
                 let Some(PendingCommand::Continue(budget)) = self.pending.pop_front() else {
                     unreachable!()
                 };
-                self.arm_goal_continuation(budget);
+                self.arm_goal_continuation(budget).await;
                 continue;
             }
             // A human answer to an asynchronous question is durable ingress,
@@ -4169,21 +4595,33 @@ impl SessionRunner {
                 // resume); every other eligibility rule applies to both.
                 let owned_background_blocks =
                     !self.maintenance_resume && self.goal_owned_background_outstanding();
+                let goal_active = matches!(
+                    self.agent.goal().as_ref().map(|goal| goal.status),
+                    Some(GoalStatus::Active)
+                );
+                let fresh_goal_turn = !self.maintenance_resume;
                 let eligible = self.goal_continuation_armed
-                    && matches!(
-                        self.agent.goal().as_ref().map(|goal| goal.status),
-                        Some(GoalStatus::Active)
-                    )
+                    && goal_active
                     && !owned_background_blocks
-                    && self.goal_continuation_remaining != Some(0)
-                    && !self.goal_continuation_usage_unavailable;
+                    && !self.goal_continuation_usage_unavailable
+                    && !self.goal_continuation_token_exhausted()
+                    && (!fresh_goal_turn || !self.goal_continuation_turns_exhausted());
                 if !eligible {
                     self.armed_trigger = None;
                     self.turn_just_ended = false;
-                    if self.goal_continuation_remaining == Some(0) {
-                        self.goal_continuation_armed = false;
-                        self.goal_continuation_remaining = None;
-                        self.goal_continuation_usage_unavailable = false;
+                    if self.goal_continuation_armed && !goal_active {
+                        self.stop_goal_continuation("goal is not active").await;
+                    } else if self.goal_continuation_armed
+                        && self.goal_continuation_token_exhausted()
+                    {
+                        self.stop_goal_continuation("token budget exhausted").await;
+                    } else if self.goal_continuation_armed
+                        && fresh_goal_turn
+                        && self.goal_continuation_turns_exhausted()
+                    {
+                        self.stop_goal_continuation("turn limit reached").await;
+                    } else {
+                        self.publish_goal_continuation();
                     }
                     continue;
                 }
@@ -4227,10 +4665,7 @@ impl SessionRunner {
                         self.agent.goal().as_ref().map(|goal| goal.status),
                         Some(GoalStatus::Active)
                     );
-                    if goal_active
-                        && self.goal_continuation_remaining != Some(0)
-                        && !self.goal_continuation_usage_unavailable
-                    {
+                    if goal_active && self.goal_continuation_can_start_fresh_goal_turn() {
                         if !self.goal_owned_background_outstanding() {
                             self.armed_trigger = Some(RunnerTrigger::Goal);
                             continue;
@@ -4238,10 +4673,18 @@ impl SessionRunner {
                         // Owned non-detached work suspends the live driver;
                         // its completion gets the ordinary follow-up, whose
                         // natural end mounts this still-armed Goal again.
+                        self.publish_goal_continuation();
                     } else {
-                        self.goal_continuation_armed = false;
-                        self.goal_continuation_remaining = None;
                         self.armed_trigger = None;
+                        if !goal_active {
+                            self.stop_goal_continuation("goal is not active").await;
+                        } else if self.goal_continuation_token_exhausted() {
+                            self.stop_goal_continuation("token budget exhausted").await;
+                        } else if self.goal_continuation_turns_exhausted() {
+                            self.stop_goal_continuation("turn limit reached").await;
+                        } else {
+                            self.publish_goal_continuation();
+                        }
                     }
                 }
                 self.status(SessionStatus::Idle);
@@ -4441,17 +4884,23 @@ impl SessionRunner {
             // FIFO maintenance resumes that same work through Resume.
             let mut human_required_continuation =
                 resume_turn && trigger == Some(RunnerTrigger::Resume);
+            // A turns budget charges exactly ONE turn per fresh Goal turn:
+            // the first actual provider request, latched here. Tool loops,
+            // same-turn maintenance resumes, user/background turns, and a
+            // last turn finishing naturally are never charged again.
+            let mut goal_turn_counted = false;
             'turn: loop {
-                // A capped continuation may overshoot on the call that spends
-                // its final tokens. This guard applies only to its own Goal
-                // turn; a queued human prompt always starts a regular turn.
+                // A capped TOKEN continuation may overshoot on the call that
+                // spends its final tokens and must not issue another provider
+                // call. A turns budget never cuts its last turn short: that
+                // turn finishes naturally (tool loops included) and stops at
+                // its natural end.
                 if goal_turn
                     && !human_required_continuation
                     && self.goal_continuation_armed
-                    && self.goal_continuation_remaining == Some(0)
+                    && self.goal_continuation_token_exhausted()
                 {
-                    self.goal_continuation_armed = false;
-                    self.goal_continuation_remaining = None;
+                    self.stop_goal_continuation("token budget exhausted").await;
                     self.goal_continuation_usage_unavailable = false;
                     self.armed_trigger = None;
                     break 'turn;
@@ -4505,6 +4954,22 @@ impl SessionRunner {
                 if reaction_request {
                     self.pending_regular_reaction = false;
                 }
+                // The first actual provider request of a NEW Goal turn is the
+                // only point that consumes a turns-budget unit. This runs
+                // after every admission/steering check and immediately before
+                // the request: an abandoned attempt does not count.
+                if goal_turn && !resume_turn && !human_required_continuation && !goal_turn_counted {
+                    goal_turn_counted = true;
+                    if self.goal_continuation_armed
+                        && self.goal_continuation_unit
+                            == Some(crate::agent::GoalContinuationUnit::Turns)
+                    {
+                        if let Some(remaining) = &mut self.goal_continuation_remaining {
+                            *remaining = remaining.saturating_sub(1);
+                        }
+                        self.publish_goal_continuation();
+                    }
+                }
                 self.prepare_web_attach();
                 // One round per provider request: the index a notice cites.
                 let poll_round = self.poll_watch.begin_round();
@@ -4513,8 +4978,8 @@ impl SessionRunner {
                 let round = match waited.outcome {
                     WaitOutcome::Completed(Ok(round)) => round,
                     WaitOutcome::Completed(Err(error)) => {
-                        self.goal_continuation_armed = false;
-                        self.goal_continuation_remaining = None;
+                        self.stop_goal_continuation("model call failed").await;
+                        self.goal_continuation_usage_unavailable = false;
                         self.armed_trigger = None;
                         self.turn_just_ended = false;
                         if self.policy == IdlePolicy::FinishWhenIdle {
@@ -4534,7 +4999,7 @@ impl SessionRunner {
                         break 'turn; // 外层循环自然回 Idle
                     }
                     WaitOutcome::Released => {
-                        self.invalidate_trigger_for_cancel();
+                        self.invalidate_trigger_for_cancel().await;
                         // The in-flight model future was dropped (preempted):
                         // its output is never committed. Queued prompts are
                         // consumed by the outer loop; with none queued the
@@ -4560,25 +5025,23 @@ impl SessionRunner {
                 let assistant = round.assistant;
                 let usage = round.usage;
                 let streamed = round.produced_content_delta;
-                if goal_turn && !human_required_continuation && self.goal_continuation_armed {
+                if goal_turn
+                    && !human_required_continuation
+                    && self.goal_continuation_armed
+                    && self.goal_continuation_unit
+                        == Some(crate::agent::GoalContinuationUnit::Tokens)
+                {
                     match usage.as_ref() {
                         Some(usage) => {
-                            let used = usage.input_tokens.saturating_add(usage.output_tokens);
-                            let exhausted =
-                                if let Some(remaining) = &mut self.goal_continuation_remaining {
-                                    *remaining = remaining.saturating_sub(used);
-                                    *remaining == 0
-                                } else {
-                                    false
-                                };
+                            let exhausted = self.charge_goal_continuation_tokens(usage);
+                            self.publish_goal_continuation();
                             if exhausted {
                                 self.emit_goal_cap_exhausted();
                             }
                         }
                         None if self.goal_continuation_remaining.is_some() => {
                             self.goal_continuation_usage_unavailable = true;
-                            self.goal_continuation_armed = false;
-                            self.goal_continuation_remaining = None;
+                            self.stop_goal_continuation("model usage unavailable").await;
                             self.armed_trigger = None;
                             self.shared
                                 .lock()
@@ -4589,6 +5052,9 @@ impl SessionRunner {
                         }
                         None => {}
                     }
+                }
+                if let Some(usage) = usage.as_ref() {
+                    self.observe_context_usage(usage);
                 }
                 let calls = assistant.tool_calls.clone();
                 let content = assistant.content.clone();
@@ -4678,8 +5144,7 @@ impl SessionRunner {
                 let mut charged_compaction_failed = false;
                 let auto_compaction_allowed = !goal_turn
                     || human_required_continuation
-                    || (self.goal_continuation_remaining != Some(0)
-                        && !self.goal_continuation_usage_unavailable);
+                    || self.goal_continuation_allows_compaction();
                 if auto_compaction_allowed && self.agent.take_auto_compact_request() {
                     self.shared
                         .lock()
@@ -4942,7 +5407,7 @@ impl SessionRunner {
                             }
                             WaitOutcome::Released => {
                                 self.clear_waiting_input(SessionStatus::Idle);
-                                self.invalidate_trigger_for_cancel();
+                                self.invalidate_trigger_for_cancel().await;
                                 self.intake_after_cancel(waited.pending);
                                 self.shared
                                     .lock()
@@ -5000,8 +5465,7 @@ impl SessionRunner {
                         let request_compaction_allowed = !charged_compaction_failed
                             && (!goal_turn
                                 || human_required_continuation
-                                || (self.goal_continuation_remaining != Some(0)
-                                    && !self.goal_continuation_usage_unavailable));
+                                || self.goal_continuation_allows_compaction());
                         let result = self
                             .execute_request_compaction(
                                 &call,
@@ -5141,7 +5605,7 @@ impl SessionRunner {
                     let result = match waited.outcome {
                         WaitOutcome::Completed(result) => result,
                         WaitOutcome::Released => {
-                            self.invalidate_trigger_for_cancel();
+                            self.invalidate_trigger_for_cancel().await;
                             // The in-flight tool future was dropped; the
                             // interrupted tool call is never committed (the
                             // next provider context synthesizes an error
@@ -5340,8 +5804,7 @@ impl SessionRunner {
                     Some(GoalStatus::Active)
                 );
                 if goal_inactive && self.goal_continuation_armed {
-                    self.goal_continuation_armed = false;
-                    self.goal_continuation_remaining = None;
+                    self.stop_goal_continuation("goal is not active").await;
                     self.goal_continuation_usage_unavailable = false;
                     self.turn_just_ended = false;
                     if !human_required_continuation {
@@ -5399,10 +5862,7 @@ impl SessionRunner {
                         // driver. Resume without rearming or resetting tools.
                         self.armed_trigger = Some(RunnerTrigger::Resume);
                         self.maintenance_resume = true;
-                    } else if goal_turn
-                        && self.goal_continuation_armed
-                        && self.goal_continuation_remaining != Some(0)
-                    {
+                    } else if goal_turn && self.goal_continuation_allows_mid_turn_request() {
                         // Goal commands and compaction are FIFO maintenance
                         // within this interrupted Goal turn. A successful
                         // pause/clear clears the trigger in apply_goal_command.
@@ -5590,6 +6050,10 @@ fn entry_event(entry: &SessionEntry) -> Option<AgentEvent> {
         // resumed or late-attached view sees the audit trail.
         SessionEntry::Error { text } => Some(AgentEvent::Error(text.clone())),
         SessionEntry::GoalUpdated { goal } => Some(AgentEvent::GoalUpdated { goal: goal.clone() }),
+        // The persisted continuation fact seeds its own effective (post-
+        // restart) projection in Shared; replaying the raw row would show a
+        // stale `armed` after a restart.
+        SessionEntry::GoalContinuation { .. } => None,
     }
 }
 

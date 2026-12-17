@@ -7533,3 +7533,127 @@ async fn the_add_time_baseline_is_reserved_before_the_row_is_visible() {
     );
     drop(root);
 }
+
+/// The continuation-fact lookup is a bounded per-kind query over THIS
+/// session's own physical rows: a fact at or below the newest `ForkedFrom`
+/// marker belongs to a copy fork's copied prefix and is ignored, while the
+/// child's own fact is found even when a later compaction hides it from the
+/// model-context head.
+#[tokio::test]
+async fn latest_goal_continuation_reads_only_own_rows_after_fork_marker() {
+    use crate::agent::{GoalContinuation, GoalContinuationState, GoalContinuationUnit};
+    use crate::session_store::SessionStore;
+
+    let (dir, path) = temp_db();
+    let root = dir.path();
+    let backend = crate::config::SessionBackend::Sqlite {
+        path: Some(path.to_string_lossy().into_owned()),
+    };
+    let parent_fact = GoalContinuation {
+        state: GoalContinuationState::Stopped,
+        unit: Some(GoalContinuationUnit::Tokens),
+        total: Some(9),
+        remaining: Some(4),
+        reason: Some("parent fact".into()),
+    };
+    let own_fact = GoalContinuation {
+        state: GoalContinuationState::Stopped,
+        unit: Some(GoalContinuationUnit::Turns),
+        total: Some(2),
+        remaining: Some(1),
+        reason: Some("own fact".into()),
+    };
+    let marker = SessionEntry::ForkedFrom {
+        source: "parent".into(),
+        at: None,
+        event_time: None,
+        seq: Some(0),
+    };
+    let summary = SessionEntry::Compaction {
+        summary: "summary".into(),
+        retained: vec![],
+        current_prompt_at: None,
+        no_current_prompt: false,
+    };
+
+    let own_session = "sql-latest-own-continuation";
+    let store = SessionStore::connect(&backend, root, own_session)
+        .await
+        .unwrap();
+    store
+        .append(
+            root,
+            own_session,
+            &[
+                SessionEntry::GoalContinuation {
+                    continuation: parent_fact.clone(),
+                },
+                marker.clone(),
+                SessionEntry::GoalContinuation {
+                    continuation: own_fact.clone(),
+                },
+                summary.clone(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .latest_goal_continuation(root, own_session)
+            .await
+            .unwrap(),
+        Some(own_fact.clone()),
+        "only the child's own post-marker fact counts"
+    );
+
+    let inherited_session = "sql-latest-inherited-continuation";
+    let inherited = SessionStore::connect(&backend, root, inherited_session)
+        .await
+        .unwrap();
+    inherited
+        .append(
+            root,
+            inherited_session,
+            &[
+                SessionEntry::GoalContinuation {
+                    continuation: parent_fact,
+                },
+                marker,
+                summary.clone(),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        inherited
+            .latest_goal_continuation(root, inherited_session)
+            .await
+            .unwrap(),
+        None,
+        "a copied prefix fact below the marker is never this session's own"
+    );
+
+    let pre_compaction_session = "sql-latest-pre-compaction-own";
+    let pre = SessionStore::connect(&backend, root, pre_compaction_session)
+        .await
+        .unwrap();
+    pre.append(
+        root,
+        pre_compaction_session,
+        &[
+            SessionEntry::GoalContinuation {
+                continuation: own_fact.clone(),
+            },
+            summary,
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pre.latest_goal_continuation(root, pre_compaction_session)
+            .await
+            .unwrap(),
+        Some(own_fact),
+        "the own fact below the newest compaction is still answered"
+    );
+}

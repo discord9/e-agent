@@ -2696,13 +2696,19 @@ async fn session_undo(
 }
 
 /// `GET /api/sessions/{id}/goal` — the committed goal snapshot (`null`
-/// when none is set / cleared). 200; 404 for an unknown session.
+/// when none is set / cleared) beside the live continuation projection
+/// (`{state, unit, total, remaining, reason}`). 200; 404 for an unknown
+/// session.
 async fn session_goal_get(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let session = live(&state, &id)?;
-    Ok(Json(serde_json::json!({ "goal": session.handle().goal() })))
+    let handle = session.handle();
+    Ok(Json(serde_json::json!({
+        "goal": handle.goal(),
+        "continuation": handle.goal_continuation(),
+    })))
 }
 
 #[derive(Deserialize)]
@@ -2714,8 +2720,12 @@ struct GoalBody {
     /// Required for `set`.
     objective: Option<String>,
     success_criteria: Option<Vec<String>>,
-    /// Optional positive cumulative actual-token cap for `continue`.
+    /// Optional positive net-new token cap for `continue` (mutually
+    /// exclusive with `turns`).
     budget: Option<u64>,
+    /// Optional positive automatic-turn cap for `continue` (mutually
+    /// exclusive with `budget`).
+    turns: Option<u64>,
 }
 
 /// `POST /api/sessions/{id}/goal` — human goal mutation, applied by the
@@ -2758,13 +2768,30 @@ async fn session_goal_post(
                 "goal continue does not accept objective or success_criteria",
             ));
         }
+        if body.budget.is_some() && body.turns.is_some() {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "goal continue accepts either budget or turns, not both",
+            ));
+        }
         if let Some(0) = body.budget {
             return Err(error(
                 StatusCode::BAD_REQUEST,
                 "goal continuation budget must be a positive integer",
             ));
         }
-        if !handle.continue_goal(body.budget) {
+        if let Some(0) = body.turns {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "goal continuation turns must be a positive integer",
+            ));
+        }
+        let budget = match (body.budget, body.turns) {
+            (Some(tokens), None) => crate::agent::GoalContinuationBudget::Tokens(tokens),
+            (None, Some(turns)) => crate::agent::GoalContinuationBudget::Turns(turns),
+            _ => crate::agent::GoalContinuationBudget::Unlimited,
+        };
+        if !handle.continue_goal(budget) {
             return Err(error(
                 StatusCode::CONFLICT,
                 "session is finished or its command channel is closed: goal continuation not accepted",
@@ -2772,10 +2799,10 @@ async fn session_goal_post(
         }
         return Ok(StatusCode::ACCEPTED);
     }
-    if body.budget.is_some() {
+    if body.budget.is_some() || body.turns.is_some() {
         return Err(error(
             StatusCode::BAD_REQUEST,
-            "budget is only accepted for goal continue",
+            "budget/turns is only accepted for goal continue",
         ));
     }
     let command = match body.action.as_str() {
@@ -4066,6 +4093,9 @@ fn entry_preview(entry: &SessionEntry) -> String {
             Some(goal) => format!("🎯 [{}] {}", goal.status.label(), goal.objective),
             None => "🎯 goal cleared".to_owned(),
         },
+        SessionEntry::GoalContinuation { continuation } => {
+            format!("🤖 continuation {}", continuation.describe())
+        }
         _ => "（系统条目）".to_owned(),
     };
     preview(&text, MAX)
@@ -5124,6 +5154,7 @@ fn event_name(event: &AgentEvent) -> &'static str {
         AgentEvent::BackgroundCompleted { .. } => "BackgroundCompleted",
         AgentEvent::BackgroundCompletionNotice { .. } => "BackgroundCompletionNotice",
         AgentEvent::GoalUpdated { .. } => "GoalUpdated",
+        AgentEvent::GoalContinuation { .. } => "GoalContinuation",
         AgentEvent::Usage { .. } => "Usage",
     }
 }
@@ -5219,6 +5250,11 @@ fn event_payload(event: &AgentEvent) -> serde_json::Value {
             payload
         }
         AgentEvent::GoalUpdated { goal } => json!({ "goal": goal }),
+        // The wire payload IS the continuation object itself (same fields as
+        // `GET /goal`'s `continuation`), not a wrapper.
+        AgentEvent::GoalContinuation { continuation } => {
+            serde_json::to_value(continuation).unwrap_or(serde_json::Value::Null)
+        }
         AgentEvent::Usage {
             context_input,
             context_window,
@@ -8140,6 +8176,66 @@ model = "deepseek-chat"
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
     }
 
+    #[test]
+    fn goal_continuation_wire_payload_is_the_continuation_object() {
+        use crate::agent::{GoalContinuation, GoalContinuationState, GoalContinuationUnit};
+        let continuation = GoalContinuation {
+            state: GoalContinuationState::Armed,
+            unit: Some(GoalContinuationUnit::Turns),
+            total: Some(10),
+            remaining: Some(9),
+            reason: None,
+        };
+        let event = AgentEvent::GoalContinuation {
+            continuation: continuation.clone(),
+        };
+        assert_eq!(event_name(&event), "GoalContinuation");
+        assert_eq!(
+            event_payload(&event),
+            serde_json::json!({
+                "state": "armed",
+                "unit": "turns",
+                "total": 10,
+                "remaining": 9,
+                "reason": null
+            })
+        );
+        assert_eq!(
+            event_payload(&AgentEvent::GoalContinuation {
+                continuation: GoalContinuation {
+                    state: GoalContinuationState::Stopped,
+                    unit: Some(GoalContinuationUnit::Tokens),
+                    total: Some(100),
+                    remaining: Some(40),
+                    reason: Some("cancelled".into()),
+                },
+            }),
+            serde_json::json!({
+                "state": "stopped",
+                "unit": "tokens",
+                "total": 100,
+                "remaining": 40,
+                "reason": "cancelled"
+            })
+        );
+        assert_eq!(
+            event_payload(&AgentEvent::GoalContinuation {
+                continuation: GoalContinuation::off(),
+            }),
+            serde_json::json!({
+                "state": "off",
+                "unit": null,
+                "total": null,
+                "remaining": null,
+                "reason": null
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&event).unwrap()["type"],
+            "goal_continuation"
+        );
+    }
+
     /// Goal endpoints on a REAL runner (WaitForInput, no prompt — the
     /// runner never calls the model): GET returns the committed snapshot,
     /// POST set creates revision 1, a second set is pre-validated 409,
@@ -8267,24 +8363,44 @@ model = "deepseek-chat"
             panic!("goal condition not met in time");
         }
 
-        // `continue` is a live-only runner command: with no goal it is
-        // accepted, but it must not change the snapshot, append an entry, or
-        // manufacture a policy notice.
-        let before_continue = handle.snapshot();
+        // `continue` is a live-only runner command and queuing is not
+        // applying: with no active goal the runner answers at its safe point
+        // with a real Error feedback event (never silently) and the goal /
+        // continuation / durable entries stay untouched.
         assert_eq!(
             post_goal(app.clone(), r#"{"action":"continue"}"#.to_owned()).await,
             StatusCode::ACCEPTED
         );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let mut reported = false;
+        for _ in 0..400 {
+            if handle.snapshot().iter().any(|event| {
+                matches!(event, AgentEvent::Error(text) if text.contains("requires an active goal"))
+            }) {
+                reported = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(reported, "invalid continue must report a real error event");
         assert!(handle.goal().is_none());
-        assert_eq!(handle.snapshot(), before_continue);
+        assert_eq!(
+            handle.goal_continuation().state,
+            crate::agent::GoalContinuationState::Off
+        );
         let after_continue = SessionStore::Jsonl
             .load(temp.path(), "web-goal")
             .await
             .unwrap();
-        assert!(after_continue.entries.is_empty());
-        // Handler parsing: omitted budget is indefinite, a positive integer
-        // is accepted, and zero/type errors never enter the command stream.
+        assert!(
+            after_continue
+                .entries
+                .iter()
+                .all(|entry| !matches!(entry, SessionEntry::GoalContinuation { .. })),
+            "an unapplied continue must not persist a continuation fact"
+        );
+        // Handler parsing: omitted budget is unlimited, a positive integer is
+        // a token cap, a positive `turns` is a turn cap, and both/zero/type
+        // errors never enter the command stream.
         assert_eq!(
             post_goal(
                 app.clone(),
@@ -8292,6 +8408,18 @@ model = "deepseek-chat"
             )
             .await,
             StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            post_goal(app.clone(), r#"{"action":"continue","turns":2}"#.to_owned()).await,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            post_goal(
+                app.clone(),
+                r#"{"action":"continue","budget":7,"turns":2}"#.to_owned()
+            )
+            .await,
+            StatusCode::BAD_REQUEST
         );
         assert_eq!(
             post_goal(
@@ -8302,6 +8430,10 @@ model = "deepseek-chat"
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
+            post_goal(app.clone(), r#"{"action":"continue","turns":0}"#.to_owned()).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
             post_goal(
                 app.clone(),
                 r#"{"action":"continue","budget":"bad"}"#.to_owned()
@@ -8309,9 +8441,19 @@ model = "deepseek-chat"
             .await,
             StatusCode::BAD_REQUEST
         );
+        assert_eq!(
+            post_goal(app.clone(), r#"{"action":"pause","turns":2}"#.to_owned()).await,
+            StatusCode::BAD_REQUEST
+        );
 
-        // Fresh session: GET → null.
-        assert!(get_goal(app.clone()).await["goal"].is_null());
+        // Fresh session: GET → goal null beside an explicit off continuation.
+        let fresh = get_goal(app.clone()).await;
+        assert!(fresh["goal"].is_null());
+        assert_eq!(fresh["continuation"]["state"], "off");
+        assert!(fresh["continuation"]["unit"].is_null());
+        assert!(fresh["continuation"]["total"].is_null());
+        assert!(fresh["continuation"]["remaining"].is_null());
+        assert!(fresh["continuation"]["reason"].is_null());
 
         // set → 202; the runner applies asynchronously and GET reflects it.
         assert_eq!(
@@ -8380,6 +8522,178 @@ model = "deepseek-chat"
             .filter(|entry| matches!(entry, SessionEntry::GoalUpdated { .. }))
             .count();
         assert_eq!(updates, 4);
+    }
+
+    #[tokio::test]
+    async fn goal_continuation_get_reflects_armed_turns_on_a_live_session() {
+        use async_trait::async_trait;
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        use crate::agent::Agent;
+        use crate::runner::SessionRunner;
+
+        struct HoldSender(Option<tokio::sync::mpsc::UnboundedSender<crate::agent::AgentEvent>>);
+        #[async_trait]
+        impl crate::agent::Tool for HoldSender {
+            fn spec(&self) -> crate::agent::ToolSpec {
+                crate::agent::ToolSpec {
+                    name: "hold_sender".into(),
+                    description: "test".into(),
+                    parameters: serde_json::json!({}),
+                }
+            }
+            async fn execute(
+                &self,
+                _: serde_json::Value,
+            ) -> Result<crate::agent::ToolOutput, String> {
+                Err("unused".into())
+            }
+            fn set_event_sender(
+                &mut self,
+                sender: tokio::sync::mpsc::UnboundedSender<crate::agent::AgentEvent>,
+            ) {
+                self.0 = Some(sender);
+            }
+        }
+
+        struct PendingModel {
+            entered: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl crate::agent::Model for PendingModel {
+            async fn complete(
+                &mut self,
+                _: &[crate::agent::Message],
+                _: &[crate::agent::ToolSpec],
+                _: Option<&mut (dyn for<'a> FnMut(crate::agent::ModelDeltaKind, &'a str) + Send)>,
+            ) -> anyhow::Result<(crate::agent::AssistantMessage, Option<crate::agent::Usage>)>
+            {
+                self.entered.notify_one();
+                std::future::pending().await
+            }
+        }
+
+        let state = test_app_state("sekrit");
+        let temp = tempfile::tempdir().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (runner, handle) = SessionRunner::new(
+            Agent::new(
+                Box::new(PendingModel {
+                    entered: entered.clone(),
+                }),
+                vec![Box::new(HoldSender(None))],
+            ),
+            SessionStore::Jsonl,
+            temp.path().into(),
+            "web-goal-cont".into(),
+            IdlePolicy::WaitForInput,
+        );
+        let runner_task = runner.start(None);
+        let workspace = crate::workspace::Workspace::new(std::env::temp_dir()).unwrap();
+        let (_tools, background) =
+            crate::tools::builtins(workspace, SandboxPolicy::fixed(None), false, None);
+        state.registry.insert(
+            "web-goal-cont".into(),
+            Arc::new(LiveSession {
+                handle: handle.clone(),
+                task: runner_task,
+                store: SessionStore::Jsonl,
+                background,
+                sessions: Sessions::default(),
+                model_name: Mutex::new("test-model".into()),
+                role_name: None,
+                created_at: chrono::Utc::now(),
+                local_permit: None,
+            }),
+        );
+        let app = router(state.clone());
+        let post = |app: Router, body: &'static str| async move {
+            app.oneshot(
+                Request::builder()
+                    .uri("/api/sessions/web-goal-cont/goal")
+                    .method("POST")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        };
+        assert_eq!(
+            post(
+                app.clone(),
+                r#"{"action":"set","objective":"ship the continuation"}"#
+            )
+            .await,
+            StatusCode::ACCEPTED
+        );
+        for _ in 0..400 {
+            if handle.goal().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(handle.goal().is_some());
+        assert_eq!(
+            post(app.clone(), r#"{"action":"continue","turns":3}"#).await,
+            StatusCode::ACCEPTED
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .expect("the first automatic Goal request must be issued");
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/web-goal-cont/goal")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["goal"]["objective"], "ship the continuation");
+        assert_eq!(
+            json["continuation"],
+            serde_json::json!({
+                "state": "armed",
+                "unit": "turns",
+                "total": 3,
+                "remaining": 2,
+                "reason": null
+            })
+        );
+        // The realtime log tail carries the same object for reconnect.
+        assert!(handle.snapshot().iter().any(|event| matches!(
+            event,
+            AgentEvent::GoalContinuation { continuation }
+                if continuation.state == crate::agent::GoalContinuationState::Armed
+                    && continuation.unit == Some(crate::agent::GoalContinuationUnit::Turns)
+                    && continuation.total == Some(3)
+                    && continuation.remaining == Some(2)
+        )));
+        handle.cancel();
+        for _ in 0..400 {
+            if handle.goal_continuation().state == crate::agent::GoalContinuationState::Stopped {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            handle.goal_continuation().reason.as_deref(),
+            Some("cancelled")
+        );
+        drop(handle);
+        // Give the runner a moment to observe the closed channel and exit.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
     #[tokio::test]
@@ -14482,6 +14796,48 @@ model = "deepseek-chat"
                 AgentEvent::GoalUpdated { goal: None },
                 "GoalUpdated",
                 json!({ "goal": null }),
+            ),
+            // GoalContinuation frames carry the live continuation object
+            // itself (never a wrapper), in every lifecycle state that can be
+            // streamed live — including `waiting` beside the persisted-armed
+            // state and a terminal stopped reason/balance.
+            (
+                AgentEvent::GoalContinuation {
+                    continuation: crate::agent::GoalContinuation {
+                        state: crate::agent::GoalContinuationState::Waiting,
+                        unit: Some(crate::agent::GoalContinuationUnit::Tokens),
+                        total: Some(9000),
+                        remaining: Some(4000),
+                        reason: None,
+                    },
+                },
+                "GoalContinuation",
+                json!({
+                    "state": "waiting",
+                    "unit": "tokens",
+                    "total": 9000,
+                    "remaining": 4000,
+                    "reason": null
+                }),
+            ),
+            (
+                AgentEvent::GoalContinuation {
+                    continuation: crate::agent::GoalContinuation {
+                        state: crate::agent::GoalContinuationState::Stopped,
+                        unit: Some(crate::agent::GoalContinuationUnit::Turns),
+                        total: Some(3),
+                        remaining: Some(2),
+                        reason: Some("turn limit reached".into()),
+                    },
+                },
+                "GoalContinuation",
+                json!({
+                    "state": "stopped",
+                    "unit": "turns",
+                    "total": 3,
+                    "remaining": 2,
+                    "reason": "turn limit reached"
+                }),
             ),
         ];
         for (event, name, payload) in cases {

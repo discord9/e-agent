@@ -1596,11 +1596,27 @@ function renderEntry(entry, acc, pendingCards) {
         (entry.at != null ? " @ 条目 #" + entry.at
           : entry.seq != null ? " @ 行 " + entry.seq : "")));
       return scrollBottom(false);
-    case "goal_updated":
-      // goal 快照/墓碑：一行 notice（不当作用户消息）
-      return entry.goal
-        ? appendNotice("goal [" + entry.goal.status + "] " + (entry.goal.objective || ""))
+    case "goal_updated": {
+      // goal 快照/墓碑：一行 notice（不当作用户消息）。兼容 SessionEntry
+      //（扁平 goal）与 AgentEvent snapshot 形状（data.goal）。
+      const goal = Object.prototype.hasOwnProperty.call(entry, "goal")
+        ? entry.goal
+        : (entry.data && typeof entry.data === "object" ? entry.data.goal : null);
+      return goal
+        ? appendNotice("goal [" + (goal.status || "?") + "] " + (goal.objective || ""))
         : appendNotice("goal cleared");
+    }
+    case "goal_continuation": {
+      // 续跑状态是 runner 状态/审计行，不是消息：显示可读的一行，
+      // 绝不落入 default 的「未知条目」JSON 包装。
+      const raw = entry.continuation !== undefined
+        ? entry.continuation
+        : (entry.data && typeof entry.data === "object" ? entry.data : null);
+      const cont = normalizeGoalContinuation(raw);
+      return appendNotice(cont
+        ? "🤖 continuation " + goalContinuationDescribe(cont)
+        : "🤖 continuation");
+    }
     case "prompt_queued":
       // 历史记录里的排队提示（后端演进若引入）：显示为 notice，不落入默认分支
       return appendNotice("⏳ 提示已排队: "
@@ -1706,9 +1722,10 @@ function renderMessage(m, acc, pendingCards) {
 function applyBootstrapPresentation(item) {
   const ev = item.event;
   const TYPE = { notice:"Notice", display:"Display", error:"Error", background_completed:"BackgroundCompleted",
-    background_completion_notice:"BackgroundCompletionNotice", goal_updated:"GoalUpdated" };
+    background_completion_notice:"BackgroundCompletionNotice", goal_updated:"GoalUpdated",
+    goal_continuation:"GoalContinuation" };
   const name = TYPE[ev.type];
-  if (name) applyLiveEvent(name, ev.data !== undefined ? ev.data : ev);
+  if (name) applyLiveEvent(name, ev.data !== undefined ? ev.data : ev, "replay");
 }
 
 function renderEntries(entries, prepend, locations, before, presentationAt) {
