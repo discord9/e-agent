@@ -325,7 +325,7 @@ globalThis.document={ createElement:t=>new El(t), createComment:t=>new El("#comm
   removeEventListener(type){ delete _docListeners[type]; },
   dispatchEvent(e){ if(_docListeners[e.type]) _docListeners[e.type](e); }, documentElement:_docEl,
   /* 焦点：真实浏览器里移除/重建含焦点的子树会把 activeElement 打回 body
-     （这里的 body 就是 null）。「心跳重建浮层会不会把键盘用户踢出去」只能
+     （这里的 body 就是 null）。「缓存更新重建浮层会不会把键盘用户踢出去」只能
      靠这个可观测。 */
   activeElement: null };
 globalThis.navigator={ onLine:true };
@@ -1336,7 +1336,7 @@ async function main(){
       const ready={state:"ready", detail:"READY · merge clean · review approved · checks 2✓ · head 255e5c0 · One identity for a link", state_line:"READY · merge clean · review approved · checks 2✓ · head 255e5c0", title:"One identity for a link", head:"255e5c0deadbeefcafe", additions:1234, deletions:567, changed_files:12, failing:["build","test"], unresolved:3};
       const unknown={state:"unknown", detail:"UNKNOWN", state_line:"UNKNOWN"};
       state.sessionRefs={
-        id:"refs-test", supported:true,
+        id:"refs-test", wsId:"refs-ws", supported:true,
         refs:[
           {kind:"pr", url:prUrl, label:"acme/widget#27", short:"#27"},
           {kind:"pr", url:unknownUrl, label:"acme/widget#28", short:"#28"},
@@ -1366,10 +1366,10 @@ async function main(){
           !!watchBtn && watchBtn.tag==="button"
           && refreshAt>=0 && rowButtons.indexOf(watchBtn)===refreshAt+1,
           "buttons="+rowButtons.map((b)=>b.className).join("|"));
-        focusedChk("👁 is labelled 立即检查 and its title names the monitor",
+        focusedChk("👁 is labelled 立即检查 and its title explains a one-shot check",
           !!watchBtn && watchBtn.getAttribute("aria-label")==="立即检查"
           && watchBtn.textContent==="👁"
-          && /监视器/.test(String(watchBtn.title||""))
+          && /检查一次/.test(String(watchBtn.title||""))
           && !/刷新全部/.test(String(watchBtn.title||"")));
         focusedChk("👁 adds no header row: chips row + one 3-button action row",
           host.children.length===2
@@ -1392,7 +1392,7 @@ async function main(){
                 resp(202, JSON.stringify({state:"woken"}), opts.signal)); });
             }
             if (text.includes("/refs/status")) {
-              if (text.includes("refresh=1")) chipRefreshes++;
+              if (!text.endsWith("?cache_only=1")) chipRefreshes++;
               return resp(200, JSON.stringify({supported:true, statuses:{[prUrl]:ready}}), opts.signal);
             }
             return beforeFetch(url, opts);
@@ -1414,7 +1414,7 @@ async function main(){
             (host.querySelector(".chat-ref-watch")||{}).disabled===false
             && (host.querySelector(".chat-ref-watch")||{}).textContent==="👁"
             && chipRefreshes===0,
-            "refresh=1 count="+chipRefreshes);
+            "non-cache reads="+chipRefreshes);
 
           // 409（没有监视器可叫醒）走瞬时提示条，不弹 alert。
           globalThis.fetch=(url, opts={})=>{
@@ -1453,7 +1453,7 @@ async function main(){
           focusedChk("↻ still means the chip refresh",
             refreshAgain.textContent==="↻"
             && refreshAgain.getAttribute("aria-label")==="刷新全部链接状态"
-            && refreshAgain.title==="刷新全部链接状态");
+            && refreshAgain.title==="手动刷新全部链接状态（查询 GitHub）");
           refreshAgain._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
           await flush();
           focusedChk("↻ still issues one refresh=1 status read and no wake",
@@ -1628,7 +1628,7 @@ async function main(){
         && !stackPop.textContent.includes("10691"),
         stackTitle && stackTitle.textContent);
       for (const fn of stackChip._listeners["keydown"]||[]) fn({key:"Escape", preventDefault(){}, stopPropagation(){}});
-      /* 心跳（2 秒一拍，就地）：某一层自己的状态从 draft 变成 merged → 那一颗层
+      /* 缓存刷新（就地）：某一层自己的状态从 draft 变成 merged → 那一颗层
          chip 的点原地改类名，同一颗点节点、同一颗 chip、同一颗 stack chip，也不
          重建条带（层现在是真链接，它的状态来自 `/refs/status` 里它自己那条）。 */
       const keptLayerChip=layerChips[1];
@@ -1636,7 +1636,7 @@ async function main(){
       state.sessionRefs.statuses[layerUrl(10804)]=
         Object.assign({}, layerStatuses[layerUrl(10804)], {state:"merged", state_line:"已合并"});
       applyChatRefStatuses(state.sessionRefs);
-      focusedChk("the heartbeat repaints ONE layer dot in place (same chip / dot / stack chip)",
+      focusedChk("the cache read repaints ONE layer dot in place (same chip / dot / stack chip)",
         chipFor(stackUrl)===stackChip
         && chipFor(layerUrl(10804))===keptLayerChip
         && keptLayerChip.parentNode===stackGroup
@@ -1663,7 +1663,7 @@ async function main(){
       state.sessionRefs.refs=refsBeforeDrop;
       applyChatRefStatuses(state.sessionRefs);
       /* stack 文档里多了一层、但那一层还没进 `refs`：组里不多画一颗（层是真链接，
-         没有链接就没有 chip）；它被关联进 refs 之后（下一次心跳前后）才画出来。 */
+         没有链接就没有 chip）；它被关联进 refs 之后（下一次缓存更新前后）才画出来。 */
       const grownStatus=Object.assign({}, stackStatus, {layers:
         stackStatus.layers.concat([{number:10812, state:"open", draft:false}])});
       state.sessionRefs.statuses[stackUrl]=grownStatus;
@@ -1688,7 +1688,7 @@ async function main(){
       /* 层进 refs：读到一条 stack 的 `layers` 之后，前端把每一层关联进这个会话的
          `refs` —— 一层一次 `POST /api/sessions/{id}/refs`（和 `+ 链接` 同一个端点：
          服务端自己规范化 URL，响应里就是新的链接表）。已经在 `refs` 里的（同一条
-         canonical URL）不发第二次，心跳每 2 秒读到同一份 stack 文档也不重复发。 */
+         canonical URL）不发第二次，重新读到同一份 stack 文档也不重复发。 */
       const savedRefsState=state.sessionRefs;
       const savedSessionId=state.sessionId;
       const beforeLinkFetch=globalThis.fetch;
@@ -1741,10 +1741,10 @@ async function main(){
         focusedChk("…and each newly linked layer is a real chip in its group",
           linkedChips.join("|")===[10901,10902,10903].map(layerUrl).join("|"),
           linkedChips.join("|"));
-        // 同一份 stack 文档再来一次（心跳）：一条都不再发 —— 层已经在 refs 里。
+        // 同一份 stack 文档再来一次（缓存更新）：一条都不再发 —— 层已经在 refs 里。
         await fetchChatRefStatuses("refs-layers");
         await flush();
-        focusedChk("…the next heartbeat re-reads the same layers and posts nothing",
+        focusedChk("…the next cache read re-reads the same layers and posts nothing",
           posts.length===3, JSON.stringify(posts));
         // 已经在 refs 里的层（用户自己链过）永远不会被再发一次，哪怕它刚出现在
         // stack 文档里。
@@ -1764,7 +1764,7 @@ async function main(){
         applyChatRefStatuses(state.sessionRefs);
         await fetchChatRefStatuses("refs-layers");
         await flush();
-        focusedChk("a layer the user dropped is not re-linked by the next heartbeat",
+        focusedChk("a layer the user dropped is not re-linked by the next cache read",
           posts.length===3
           && !host.querySelectorAll(".chat-ref-chip")
             .filter((c)=>c.getAttribute("data-ref-url")===layerUrl(10902)).length,
@@ -2073,7 +2073,7 @@ async function main(){
                `chat-ref-dot <state> [+ blocked] [+ stale]`：形状/颜色说明
                「这是什么」，橙色外环说明「有什么挡着」。两根轴能同时出现，
                谁也不会把谁吃掉；终态（已合并/已关闭）不画环——那时候已经没
-               有人需要处理它了。类名由 chatRefDotClass 一处产生，胶囊、心跳
+               有人需要处理它了。类名由 chatRefDotClass 一处产生，胶囊、缓存更新
                就地刷新、侧边栏三处共用。 */
             const axisChip = (state_, blocked) => {
               const u = "https://github.com/acme/widget/pull/9" + state_;
@@ -2456,6 +2456,7 @@ async function main(){
                 const text=String(url);
                 const method=String((opts&&opts.method)||"GET").toUpperCase();
                 if (text.includes("/refs/status")) {
+                  focusedChk("link changes read only cached status", text.endsWith("?cache_only=1"), text);
                   return resp(200, JSON.stringify({supported:true, statuses:{}}), opts.signal);
                 }
                 if (text.endsWith("/refs") && method==="POST") {
@@ -2951,6 +2952,7 @@ async function main(){
               const id = Object.keys(refsBySession)
                 .find((k) => text.includes("/api/sessions/" + k + "/"));
               if (id && text.includes("/refs/status")) {
+                focusedChk("opening/switching a session reads only cached link state", text.endsWith("?cache_only=1"), text);
                 const body = () => statusBody(statusesBySession[id] || {});
                 if (hold[id]) return new Promise((resolve) => {
                   hold[id] = () => resolve(resp(200, body(), signal));
@@ -3097,12 +3099,7 @@ async function main(){
             focusedChk("session-switch dot memo assertions", false, String(e && e.stack || e));
           }
 
-          /* ---- 胶囊与侧边栏读同一份服务端缓存（同一个 2 秒心跳）-------------
-             回归：侧边栏每 2 秒读 /api/sessions 的 refs[].state（服务端的
-             last_known 缓存），胶囊却只在打开会话时读一次 /refs/status、把答案
-             存在前端 —— 缓存一更新，侧边栏先变，胶囊停在旧值（两份事实）。
-             现在胶囊挂在**同一个** tick 上读 `cache_only=1`，用同一次响应更新
-             点颜色、hover 年龄与浮层文案（状态词 / checks / merge / 评论数）。 */
+          /* 列表轮询不会读取链接状态。显式读取缓存时仍应就地更新，不打断焦点。 */
           try {
             const liveUrl = "https://github.com/acme/widget/pull/47";
             const liveWs = { id: "refs-live-ws", name: "Live", url: "", token: "" };
@@ -3185,14 +3182,19 @@ async function main(){
             };
             try {
               globalThis.fetch = liveStub;
-              pollRound();            // 就是那个 2 秒心跳（不是新定时器）
+              pollRound();
+              await flush();
+              await flush();
+              focusedChk("sidebar tick reads neither status nor watch", listCalls.length > 0
+                && statusCalls.length === 0 && liveDot() === "chat-ref-dot ready");
+              await fetchChatRefStatuses(state.sessionId);
               await flush();
               await flush();
             } finally {
               globalThis.fetch = liveRealFetch;
               stopPolling();
             }
-            focusedChk("one heartbeat later the chip's dot follows the shared cache (state + blocked)",
+            focusedChk("after a cache read the chip's dot follows the shared cache (state + blocked)",
               liveDot() === "chat-ref-dot open blocked", "dot=" + liveDot());
             focusedChk("…and the SAME response rewrote the detail text (word / checks / comments)",
               /合并冲突/.test(livePop()) && /检查失败 build/.test(livePop())
@@ -3201,8 +3203,8 @@ async function main(){
             focusedChk("…and the hover age came from that same status, not a second read",
               /分钟前/.test(String(liveChip().title)) && /合并冲突/.test(String(liveChip().title)),
               "title=" + String(liveChip() && liveChip().title));
-            focusedChk("the heartbeat asks for the cache only — never the gh-backed status path",
-              statusCalls.length >= 1 && statusCalls.every((u) => u.includes("cache_only=1")),
+            focusedChk("the default status query asks for the cache only — never the gh-backed status path",
+              statusCalls.length === 1 && statusCalls.every((u) => u.includes("cache_only=1")),
               "calls=" + JSON.stringify(statusCalls));
             const liveTreeDot = (() => {
               const items = elsById["sidebarTree"].querySelectorAll(".tree-ref");
@@ -3256,6 +3258,7 @@ async function main(){
             try {
               globalThis.fetch = stoppedStub;
               pollRound();
+              await fetchChatRefStatuses(state.sessionId);
               await flush();
               await flush();
             } finally {
@@ -3277,6 +3280,7 @@ async function main(){
             try {
               globalThis.fetch = stoppedStub;
               pollRound();
+              await fetchChatRefStatuses(state.sessionId);
               await flush();
               await flush();
             } finally {
@@ -3299,13 +3303,13 @@ async function main(){
               && !String(stoppedTreeDot).includes("blocked"),
               "sidebar=" + stoppedTreeDot + " chip=" + liveDot());
 
-            /* ---- 心跳不换节点：浮层里正在聚焦的链接/按钮仍是同一个节点 ----
+            /* ---- 缓存更新不换节点：浮层里正在聚焦的链接/按钮仍是同一个节点 ----
                整块 `textContent = ""` 重建会把 `<a>`/按钮一起换掉，键盘用户每
                拍被踢回 body 一次。现在只改文本与属性。 */
             const settle = async (stub) => {
               try {
                 globalThis.fetch = stub;
-                pollRound();
+                await fetchChatRefStatuses(state.sessionId);
                 await flush();
                 await flush();
               } finally {
@@ -3322,7 +3326,7 @@ async function main(){
             }
             await settle(liveStub);
             const labelAfter = liveChip().querySelector(".chat-ref-popover-label");
-            focusedChk("one heartbeat keeps the focused link node itself (no rebuild)",
+            focusedChk("one cache read keeps the focused link node itself (no rebuild)",
               focusOk && labelAfter === focusLabel && document.activeElement === focusLabel,
               "sameNode=" + String(labelAfter === focusLabel)
               + " focusOk=" + String(focusOk)
@@ -3343,7 +3347,7 @@ async function main(){
               + " active=" + String(document.activeElement === focusAction)
               + " text=" + String(actionAfter && actionAfter.textContent));
 
-            /* ---- 切 workspace：旧 sessionRefs 必须清掉，心跳不许把旧会话 ID
+            /* ---- 切 workspace：旧 sessionRefs 必须清掉，缓存更新不许把旧会话 ID
                发到新服务器 --------------------------------------------------- */
             const liveWsB = { id: "refs-live-ws-b", name: "Live B", url: "", token: "" };
             state.workspaces = [liveWs, liveWsB];
@@ -3377,7 +3381,7 @@ async function main(){
             focusedChk("switching workspace drops the old session's chips",
               state.sessionRefs === null && state.workspace.id === liveWsB.id,
               "refs=" + String(state.sessionRefs) + " ws=" + state.workspace.id);
-            focusedChk("…and no heartbeat names the old session after the switch",
+            focusedChk("…and no cache read names the old session after the switch",
               switchCalls.every((u) => u.indexOf("/refs/status") < 0)
               && switchCalls.every((u) => u.indexOf("refs-live") < 0),
               "calls=" + JSON.stringify(switchCalls));
@@ -3459,7 +3463,184 @@ async function main(){
             state.pollGen = savedLive.pollGen;
             renderChatRefs();
           } catch (e) {
-            focusedChk("chip heartbeat cache sync", false, String(e && e.stack || e));
+            focusedChk("chip cache read cache sync", false, String(e && e.stack || e));
+          }
+          /* ---- 慢的 cache_only 读取不能回滚已经落地的手动刷新 ---------------
+             挂起的 fetch 模拟延迟：单条与整表刷新都必须保住，单条刷新后旧
+             缓存里其它链接照常补上（按 URL 合并），全程不增加状态请求。 */
+          try {
+            const raceWs = { id: "refs-race-ws", name: "Race", url: "", token: "" };
+            const raceA = "https://github.com/acme/widget/pull/701";
+            const raceB = "https://github.com/acme/widget/pull/702";
+            const raceRef = (url, n) => ({ kind: "pr", url, label: "acme/widget#" + n, short: "#" + n });
+            const raceStatus = (state_, title) => ({ state: state_, state_line: state_.toUpperCase(), title });
+            const oldA = raceStatus("ready", "old A");
+            const oldB = raceStatus("draft", "old B");
+            const freshA = raceStatus("merged", "fresh A");
+            const freshB = raceStatus("open", "fresh B");
+            const raceSaved = {
+              workspaces: state.workspaces, workspace: state.workspace,
+              token: state.token, sessionId: state.sessionId, sessionRefs: state.sessionRefs,
+            };
+            const raceFetch = globalThis.fetch;
+            const raceCalls = [];
+            let releaseCache = null;
+            let releaseManual = null;
+            let holdManual = false;
+            globalThis.fetch = (url, opts = {}) => {
+              const text = String(url);
+              if (text.includes("/refs/status")) {
+                raceCalls.push(text);
+                if (text.endsWith("?cache_only=1")) {
+                  return new Promise((resolve) => {
+                    releaseCache = () => resolve(resp(200, JSON.stringify({
+                      supported: true, statuses: { [raceA]: oldA, [raceB]: oldB },
+                    }), opts.signal));
+                  });
+                }
+                if (text.includes("url=")) {
+                  const body = JSON.stringify({
+                    supported: true, statuses: { [raceA]: freshA },
+                  });
+                  if (holdManual) {
+                    return new Promise((resolve) => {
+                      releaseManual = () => resolve(resp(200, body, opts.signal));
+                    });
+                  }
+                  return resp(200, body, opts.signal);
+                }
+                return resp(200, JSON.stringify({
+                  supported: true, statuses: { [raceA]: freshA, [raceB]: freshB },
+                }), opts.signal);
+              }
+              return raceFetch(url, opts);
+            };
+            const raceDot = (url) => {
+              const chip = [...elsById["chatRefs"].querySelectorAll(".chat-ref-chip")]
+                .find((c) => c.getAttribute("data-ref-url") === url);
+              const d = chip ? chip.querySelector(".chat-ref-dot") : null;
+              return d ? String(d.className) : null;
+            };
+            const raceSession = (id) => {
+              raceCalls.length = 0;
+              releaseCache = null;
+              releaseManual = null;
+              holdManual = false;
+              state.sessionId = id;
+              state.sessionRefs = {
+                id, wsId: raceWs.id, supported: true,
+                refs: [raceRef(raceA, 701), raceRef(raceB, 702)],
+                statuses: {}, editorOpen: false, draft: "", error: "", busy: false,
+                retrying: "", refreshing: false, checking: false,
+              };
+              renderChatRefs();
+            };
+            state.workspaces = [raceWs];
+            state.workspace = raceWs;
+            state.token = "";
+            raceSession("refs-race-single");
+            const slowCache = fetchChatRefStatuses("refs-race-single");
+            await flush();
+            focusedChk("race prep: cache_only read is slow and held",
+              raceCalls.length === 1 && raceCalls[0].endsWith("?cache_only=1")
+              && releaseCache !== null, JSON.stringify(raceCalls));
+            await refreshChatRefStatus(raceRef(raceA, 701));
+            await flush();
+            focusedChk("single-link refresh lands before the old cache response",
+              state.sessionRefs.statuses[raceA]
+              && state.sessionRefs.statuses[raceA].state === "merged"
+              && raceDot(raceA) === "chat-ref-dot merged",
+              JSON.stringify(state.sessionRefs.statuses) + " dot=" + raceDot(raceA));
+            releaseCache();
+            await slowCache;
+            await flush();
+            focusedChk("late cache_only read does not overwrite the single-link refresh",
+              state.sessionRefs.statuses[raceA]
+              && state.sessionRefs.statuses[raceA].state === "merged"
+              && raceDot(raceA) === "chat-ref-dot merged",
+              JSON.stringify(state.sessionRefs.statuses) + " dot=" + raceDot(raceA));
+            focusedChk("…but the same cache response still fills the other link",
+              state.sessionRefs.statuses[raceB]
+              && state.sessionRefs.statuses[raceB].state === "draft"
+              && raceDot(raceB) === "chat-ref-dot draft",
+              JSON.stringify(state.sessionRefs.statuses) + " dot=" + raceDot(raceB));
+            focusedChk("single refresh race issues no extra status request",
+              raceCalls.length === 2, JSON.stringify(raceCalls));
+
+            raceSession("refs-race-all");
+            const slowCacheAll = fetchChatRefStatuses("refs-race-all");
+            await flush();
+            focusedChk("race prep: whole-table cache_only read is slow and held",
+              raceCalls.length === 1 && releaseCache !== null, JSON.stringify(raceCalls));
+            await refreshAllChatRefStatuses();
+            await flush();
+            focusedChk("whole-table refresh lands before the old cache response",
+              state.sessionRefs.statuses[raceA]
+              && state.sessionRefs.statuses[raceA].state === "merged"
+              && state.sessionRefs.statuses[raceB]
+              && state.sessionRefs.statuses[raceB].state === "open",
+              JSON.stringify(state.sessionRefs.statuses));
+            releaseCache();
+            await slowCacheAll;
+            await flush();
+            focusedChk("late cache_only read does not overwrite the whole-table refresh",
+              state.sessionRefs.statuses[raceA]
+              && state.sessionRefs.statuses[raceA].state === "merged"
+              && state.sessionRefs.statuses[raceB]
+              && state.sessionRefs.statuses[raceB].state === "open"
+              && raceDot(raceA) === "chat-ref-dot merged"
+              && raceDot(raceB) === "chat-ref-dot open",
+              JSON.stringify(state.sessionRefs.statuses)
+              + " dots=" + raceDot(raceA) + "|" + raceDot(raceB));
+            focusedChk("whole-table refresh race issues no extra status request",
+              raceCalls.length === 2, JSON.stringify(raceCalls));
+
+            /* 手动刷新先发射、缓存后发射，但手动先完成：按发射序比较会误判，
+               必须按完成边界保住手动结果，同时缓存里其它链接照常补上。 */
+            raceSession("refs-race-manual-first");
+            holdManual = true;
+            const manualFirst = refreshChatRefStatus(raceRef(raceA, 701));
+            await flush();
+            focusedChk("manual-first prep: single refresh is issued and held",
+              raceCalls.length === 1 && raceCalls[0].includes("refresh=1")
+              && releaseManual !== null, JSON.stringify(raceCalls));
+            const lateCache = fetchChatRefStatuses("refs-race-manual-first");
+            await flush();
+            focusedChk("manual-first prep: cache_only read is issued after the refresh",
+              raceCalls.length === 2 && raceCalls[1].endsWith("?cache_only=1")
+              && releaseCache !== null, JSON.stringify(raceCalls));
+            releaseManual();
+            await manualFirst;
+            await flush();
+            focusedChk("manual refresh completes before the cache response",
+              state.sessionRefs.statuses[raceA]
+              && state.sessionRefs.statuses[raceA].state === "merged"
+              && raceDot(raceA) === "chat-ref-dot merged",
+              JSON.stringify(state.sessionRefs.statuses) + " dot=" + raceDot(raceA));
+            releaseCache();
+            await lateCache;
+            await flush();
+            focusedChk("late cache_only read issued during the refresh cannot overwrite it",
+              state.sessionRefs.statuses[raceA]
+              && state.sessionRefs.statuses[raceA].state === "merged"
+              && raceDot(raceA) === "chat-ref-dot merged",
+              JSON.stringify(state.sessionRefs.statuses) + " dot=" + raceDot(raceA));
+            focusedChk("…and that late cache still fills the other link",
+              state.sessionRefs.statuses[raceB]
+              && state.sessionRefs.statuses[raceB].state === "draft"
+              && raceDot(raceB) === "chat-ref-dot draft",
+              JSON.stringify(state.sessionRefs.statuses) + " dot=" + raceDot(raceB));
+            focusedChk("manual-first race issues no extra status request",
+              raceCalls.length === 2, JSON.stringify(raceCalls));
+            globalThis.fetch = raceFetch;
+            state.workspaces = raceSaved.workspaces;
+            state.workspace = raceSaved.workspace;
+            state.token = raceSaved.token;
+            state.sessionId = raceSaved.sessionId;
+            state.sessionRefs = raceSaved.sessionRefs;
+            renderChatRefs();
+          } catch (e) {
+            focusedChk("slow cache read vs manual refresh regression", false, String(e && e.stack || e));
           }
           console.log(focusedFail===0 ? "ALL PASS" : focusedFail+" FAILURES");
           imports.system.exit(0);

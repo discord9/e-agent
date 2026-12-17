@@ -29,7 +29,7 @@
 //! | GET    | `/api/sessions/{id}/refs`         | PR/issue links (`supported: false` on JSONL) |
 //! | POST   | `/api/sessions/{id}/refs`         | add one PR/issue link             |
 //! | DELETE | `/api/sessions/{id}/refs`         | remove one PR/issue link          |
-//! | GET    | `/api/sessions/{id}/refs/status`  | chip states + detail lines, `gh`-backed, 60 s cache; `?cache_only=1` = the list's last-known read, never `gh` |
+//! | GET    | `/api/sessions/{id}/refs/status`  | chip states + detail lines, cache-only unless explicit `?refresh=1`; `cache_only=1` wins |
 //! | POST   | `/api/sessions/{id}/refs/watch`   | "check now": wake the PR watcher for one ordinary poll |
 //! | GET    | `/api/refs/search`                | sessions of this workspace linking PR/issue `number` (sidebar filter) |
 //! | GET    | `/api/tasks`                        | running background tasks, all sessions |
@@ -3003,20 +3003,10 @@ struct SessionLinkStatusView {
     statuses: std::collections::BTreeMap<String, crate::link_status::LinkStatus>,
 }
 
-/// `GET /api/sessions/{id}/refs/status` — the chip's state dot and the one
-/// line behind it, for every PR/issue link, from the 60-second in-memory
-/// cache. Nothing is persisted and nothing polls: the frontend asks when it
-/// opens a session and when it refreshes the link list.
-///
-/// Two modes, one map:
-///  - default — the chip's own query. A fresh entry answers, otherwise exactly
-///    one `gh` call per link happens (`refresh=1` forces that call).
-///  - `cache_only=1` — the SIDEBAR'S reader (the same
-///    [`crate::link_status::last_known_status`] the session list paints, age
-///    included) and nothing else: no `gh`, ever. `state_age_secs` says how old
-///    the observation is, so the frontend can print the age instead of
-///    presenting a stale colour as a live one; `watching`/`reason` carry the
-///    watcher's stop state, which outranks that stale state.
+/// `GET /api/sessions/{id}/refs/status` returns the last known observations.
+/// Only `refresh=1` may contact GitHub. `cache_only=1` always wins.
+/// The default response includes the age of the sidebar's last known
+/// observation and any stop reason, even when the cached state is stale.
 ///
 /// A link GitHub cannot be asked about (another forge, a plain link, a fetch
 /// that failed) stays listed: a PR/issue reports `unknown`, and a plain link
@@ -3029,11 +3019,7 @@ struct LinkStatusQuery {
     /// explicit per-link retry and the header's refresh-all action.
     #[serde(default)]
     refresh: Option<String>,
-    /// `cache_only=1` answers from the observations this process already
-    /// holds and never runs `gh` (the chip's 2 s heartbeat; see
-    /// `fetchChatRefStatuses(id, {cacheOnly:true})` in `sessions.js`). It wins
-    /// over `refresh` — a cache-only read has nothing to force — while `url`
-    /// still limits which links are read.
+    /// `cache_only=1` forbids gh even when `refresh=1` is also set.
     #[serde(default)]
     cache_only: Option<String>,
     /// Limit a refresh to one stored URL (the popover retry).
@@ -3058,19 +3044,13 @@ async fn session_link_statuses(
         .list_refs(state.factory.root(), &id)
         .await
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    // `1`/`true` mean on; absent, `0` and anything else mean off (the old
-    // spelling of the same flag keeps working).
-    let flag_on = |value: &Option<String>| {
-        value
+    // Older clients issue an unqualified GET on open. Only the literal
+    // `refresh=1` opts in, and the cache-only override always wins.
+    let cache_only = query.refresh.as_deref() != Some("1")
+        || query
+            .cache_only
             .as_deref()
-            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-    };
-    let refresh = flag_on(&query.refresh);
-    // `cache_only=1`: answer from what this process already observed, exactly
-    // as the session list does, and never ask `gh`. This is the chip's 2 s
-    // heartbeat — the tick that keeps it honest with the sidebar row beside
-    // it — so a cache miss is NOT a reason to fetch.
-    let cache_only = flag_on(&query.cache_only);
+            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     let now = std::time::Instant::now();
     // One fetch per distinct stored URL, even if a backend ever returns the
     // same identity twice. A per-link retry only looks at that URL.
@@ -3089,11 +3069,6 @@ async fn session_link_statuses(
             // paints its empty ring for it, and a made-up `0` here would
             // claim an observation nobody made. A plain link never has one.
             //
-            // The watcher's stop state rides along, in its own fields: the
-            // cached `state` of a stopped link may be an old `ready`, and this
-            // is the ONLY read the chip gets every 2 seconds, so a stop that
-            // lived only in the default (gh-backed) answer would be erased by
-            // the next tick.
             let stopped = crate::link_status::watch_stopped(&link.kind, &link.url);
             match crate::link_status::last_known_status(&link.kind, &link.url) {
                 Some((mut status, age)) => {
@@ -3118,15 +3093,8 @@ async fn session_link_statuses(
         }
         match crate::link_status::target(&link.kind, &link.url) {
             Some(target) => {
-                // Both answers are DISPLAY observations: they update the chip
-                // and the 60-second window. Neither replaces the watcher's
-                // add-time baseline, so a refresh can never erase the change
-                // the watcher has yet to report.
-                let status = if refresh {
-                    crate::link_status::refresh(crate::link_status::cache(), &target, now).await
-                } else {
-                    crate::link_status::status(crate::link_status::cache(), &target, now).await
-                };
+                let status =
+                    crate::link_status::refresh(crate::link_status::cache(), &target, now).await;
                 statuses.insert(link.url.clone(), status);
             }
             // A plain link has no state; a PR/issue we cannot ask GitHub
@@ -3258,9 +3226,7 @@ async fn add_session_link(
             ));
         }
     };
-    // The store canonicalizes the URL (one PR is one row whatever the caller
-    // typed) and starts the add-time observation itself, BEFORE the row is
-    // visible — the same path the tool takes.
+    // As in the tool path, adding the resolved URL is a local write.
     let refs = store
         .add_ref(root, &id, &kind, &url)
         .await
@@ -3314,12 +3280,8 @@ struct RefWatchWakeView {
     until: Option<i64>,
 }
 
-/// `POST /api/sessions/{id}/refs/watch` — "check now": wake this session's
-/// PR/issue watcher so it polls its links immediately instead of waiting out
-/// the five-minute cadence.
-///
-/// It is ONE ORDINARY poll of that loop — same staging, same baselines, same
-/// notice rules, same cursor advancement — and it never bypasses a rate limit:
+/// `POST /api/sessions/{id}/refs/watch` requests one manual PR/issue check.
+/// It never bypasses a rate limit:
 /// while a `403`/`429` window is in force the watcher issues no request and
 /// reports the reset instead. 202 with what the wake did, 409 when the session
 /// is not live or has no watcher to wake (a subagent, a closed session).
@@ -9519,7 +9481,7 @@ model = "deepseek-chat"
         .await;
         assert_eq!(response.status(), StatusCode::OK);
 
-        let response = call("GET", "/api/sessions/status/refs/status", None).await;
+        let response = call("GET", "/api/sessions/status/refs/status?refresh=1", None).await;
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await
@@ -9541,8 +9503,7 @@ model = "deepseek-chat"
         // ...and it carries NO diff size: `additions`/`deletions`/`changed_files`
         // are absent, never a placeholder `0` that would read as "+0 / −0".
         let unread = &view["statuses"]["https://gitlab.com/acme/widget/pull/3"];
-        // The default query is a fresh observation, not the sidebar's
-        // last-known read: it carries no age (only `?cache_only=1` does).
+        // An explicit refresh is not a last-known read.
         assert!(
             unread.get("state_age_secs").is_none(),
             "the gh-backed answer claims no age: {unread}"
@@ -9740,7 +9701,7 @@ model = "deepseek-chat"
             "a PR gains no layers: {view}"
         );
 
-        // The cache-only read (the 2-second heartbeat) answers the SAME layers
+        // The explicit cache-only read answers the SAME layers
         // from memory — a stack does not lose them on the tick.
         let response = app
             .oneshot(
@@ -9770,7 +9731,7 @@ model = "deepseek-chat"
         );
     }
 
-    /// The chip's 2-second heartbeat reads the SIDEBAR'S cache — the same
+    /// The default chip query reads the SIDEBAR'S cache — the same
     /// `last_known_status` the session list paints, with the same age — and
     /// runs no `gh`. The old shape of this bug was two clients holding two
     /// answers: the list kept up with the cache while the chip kept the state
@@ -9820,6 +9781,29 @@ model = "deepseek-chat"
 
         let app = router(state);
         let _no_gh = crate::link_status::NoGhGuard::arm();
+        for query in ["", "?refresh=0", "?refresh=true", "?refresh=1&cache_only=1"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/sessions/cache-only/refs/status{query}"))
+                        .header(header::AUTHORIZATION, "Bearer sekrit")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                view["statuses"][observed]["state"],
+                crate::link_status::READY
+            );
+            assert!(view["statuses"].get(never_observed).is_none());
+        }
         let response = app
             .oneshot(
                 Request::builder()
@@ -9879,11 +9863,7 @@ model = "deepseek-chat"
         assert_eq!(statuses.len(), 1, "exactly the observed PR: {view}");
     }
 
-    /// The chip's heartbeat REPLACES its whole status table every 2 s, so the
-    /// cache-only answer has to carry the WATCHER's stop state: the cached
-    /// `state` of a stopped link can still be an old `ready`, and a stop that
-    /// lived only in the default (gh-backed) answer would be erased by the
-    /// next tick — the chip would go back to painting a link nobody polls.
+    /// A last-known read retains the stop reason even for a stale ready state.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn refs_status_cache_only_carries_a_stopped_watch_and_its_reason() {

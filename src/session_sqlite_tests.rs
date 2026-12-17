@@ -7481,12 +7481,9 @@ async fn re_adding_a_linked_object_under_another_kind_keeps_its_kind() {
     drop(root);
 }
 
-/// Item B: the add-time baseline slot is announced BEFORE the row becomes
-/// visible. A watcher that scans in between must find the reservation — a
-/// missing one makes it baseline on its own later read, and a close that
-/// happened in the gap is then never reported.
+/// Linking a PR never starts or reserves an observation.
 #[tokio::test]
-async fn the_add_time_baseline_is_reserved_before_the_row_is_visible() {
+async fn adding_a_link_does_not_schedule_an_observation() {
     use crate::session_store::SessionStore;
 
     let (dir, session, sid) = fresh_session().await;
@@ -7513,8 +7510,7 @@ async fn the_add_time_baseline_is_reserved_before_the_row_is_visible() {
         }
     });
 
-    // The watcher's scan: as soon as the row is readable, the reservation it
-    // needs must already be there.
+    // Check both during insertion and after the add returns.
     let mut mid_flight = None;
     for _ in 0..10_000 {
         if !store.list_refs(&root, &sid).await.unwrap().is_empty() {
@@ -7528,8 +7524,8 @@ async fn the_add_time_baseline_is_reserved_before_the_row_is_visible() {
     let reserved =
         mid_flight.unwrap_or_else(|| crate::link_status::claim_add(&sid, &target).is_some());
     assert!(
-        reserved,
-        "the row exists, so its reserved add-time baseline must too"
+        !reserved && crate::link_status::claim_add(&sid, &target).is_none(),
+        "a local add must not schedule a GitHub read"
     );
     drop(root);
 }

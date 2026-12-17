@@ -236,10 +236,7 @@ pub(crate) async fn execute(
         return Ok(render(refs));
     }
     let resolved = resolve_selector(workspace, selector).await?;
-    // The store canonicalizes the URL, and only a row this add CREATES gets a
-    // new add-time baseline: an idempotent re-add of an already-linked object
-    // keeps the one that is still running, and the row, label and url it
-    // returns are the existing ones.
+    // Canonicalization and linking do not request a status refresh.
     let refs = store
         .add_ref(root, session, resolved.kind, &resolved.url)
         .await
@@ -2395,88 +2392,34 @@ mod tool_tests {
         assert_eq!(linked["stacks"].as_array().unwrap().len(), 1);
     }
 
-    /// The tool's status field is a CACHE READ, never a fetch. A cold cache
-    /// omits the field (no gh at all); a cached failure is `unknown`; a warm
-    /// token is the token. The shared `render` is used by all three verbs.
-    /// Adding a link asks for exactly one immediate status observation. The
-    /// test-only prewarm recorder proves the call happens once; the actual
-    /// one-fetch/warm-skip behavior lives in `link_status`'s seam test.
+    /// Neither initial links, idempotent adds, nor re-inserts prewarm status.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
-    async fn adding_a_link_requests_exactly_one_immediate_observation() {
+    async fn linking_and_relinking_never_request_a_status_observation() {
         let store = in_memory_store().await;
         let root = std::path::Path::new("/not-a-repo");
-        let url = "https://github.com/prewarm-call/widget/pull/303";
-        let before = crate::link_status::take_prewarm_urls_for_test();
-        let listed = execute("link_ref", &store, root, None, "s", &json!({ "ref": url }))
-            .await
-            .unwrap();
-        let after = crate::link_status::take_prewarm_urls_for_test();
-        let observation = format!("pr {url}");
-        assert_eq!(
-            after
-                .iter()
-                .filter(|recorded| *recorded == &observation)
-                .count(),
-            1,
-            "adding one link must request one observation, not zero or two: before={before:?} after={after:?}"
-        );
-        assert!(listed.contains(&format!("\"url\":\"{url}\"")));
-    }
-
-    /// An IDEMPOTENT re-add keeps the row (and its original position) and
-    /// must keep its original add-time baseline too: re-observing the link
-    /// would move the baseline past any change between the two adds, and the
-    /// watcher would never report it. Only a row the add actually CREATED
-    /// asks for an observation.
-    #[cfg(feature = "sqlite")]
-    #[tokio::test]
-    async fn readding_a_still_linked_url_keeps_its_original_baseline() {
-        let store = in_memory_store().await;
-        let root = std::path::Path::new("/not-a-repo");
-        let url = "https://github.com/readd-call/widget/pull/304";
-        let arguments = json!({ "ref": url });
-        let _ = crate::link_status::take_prewarm_urls_for_test();
-        execute("link_ref", &store, root, None, "s", &arguments)
-            .await
-            .unwrap();
-        let observation = format!("pr {url}");
-        assert_eq!(
-            crate::link_status::take_prewarm_urls_for_test(),
-            vec![observation],
-            "a new row asks for exactly one observation"
-        );
-
-        // The same URL, again: the row already exists, so the ROW's baseline
-        // stays the one captured when it was added.
-        execute("link_ref", &store, root, None, "s", &arguments)
-            .await
-            .unwrap();
-        assert!(
-            crate::link_status::take_prewarm_urls_for_test().is_empty(),
-            "an idempotent re-add must not re-baseline a live link"
-        );
-
-        // Unlinked and re-added is a real re-insert: exactly one observation,
-        // and it is the baseline of the NEW lifetime.
-        execute(
-            "unlink_ref",
-            &store,
-            root,
-            None,
-            "s",
-            &json!({ "ref": url }),
-        )
-        .await
-        .unwrap();
-        execute("link_ref", &store, root, None, "s", &arguments)
-            .await
-            .unwrap();
-        assert_eq!(
-            crate::link_status::take_prewarm_urls_for_test(),
-            vec![format!("pr {url}")],
-            "a real re-insert seeds exactly one new baseline"
-        );
+        let _no_gh = crate::link_status::NoGhGuard::arm();
+        for (kind, path) in [("pr", "pull"), ("issue", "issues"), ("stack", "stack")] {
+            let url = format!("https://github.com/local-add/widget/{path}/303");
+            let target = crate::link_status::target(kind, &url).unwrap();
+            for verb in ["link_ref", "link_ref", "unlink_ref", "link_ref"] {
+                let listed = execute(
+                    verb,
+                    &store,
+                    root,
+                    None,
+                    "local-add",
+                    &json!({ "ref": url }),
+                )
+                .await
+                .unwrap();
+                if verb == "link_ref" {
+                    assert!(listed.contains(&url));
+                }
+                assert!(crate::link_status::claim_add("local-add", &target).is_none());
+                assert!(crate::link_status::cached(&target).is_none());
+            }
+        }
     }
 
     #[cfg(feature = "sqlite")]

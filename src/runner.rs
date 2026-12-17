@@ -1915,8 +1915,6 @@ pub struct SessionRunner {
     /// so a session without a watcher has nothing to wake.
     ref_watch_wake: Option<mpsc::UnboundedSender<crate::ref_watch::WakeReply>>,
     #[cfg(test)]
-    ref_watch_interval: Option<std::time::Duration>,
-    #[cfg(test)]
     ref_watch_program: Option<String>,
     background: Option<crate::tools::BackgroundTasks>,
     projected_background: Option<Vec<crate::session_store::ProjectedBackgroundTask>>,
@@ -2096,14 +2094,6 @@ impl SessionRunner {
     /// waiting for an answer nobody can give.
     pub(crate) fn with_user_input_allowed(self) -> Self {
         self.shared.lock().unwrap().user_input_allowed = true;
-        self
-    }
-
-    /// Test-only cadence/executable seams for the PR watcher: production
-    /// uses five minutes and `gh`.
-    #[cfg(test)]
-    pub(crate) fn with_ref_watch_interval(mut self, interval: std::time::Duration) -> Self {
-        self.ref_watch_interval = Some(interval);
         self
     }
 
@@ -2294,8 +2284,6 @@ impl SessionRunner {
                 ref_watch: None,
                 ref_watch_wake: None,
                 #[cfg(test)]
-                ref_watch_interval: None,
-                #[cfg(test)]
                 ref_watch_program: None,
                 background: None,
                 projected_background: None,
@@ -2404,12 +2392,6 @@ impl SessionRunner {
             return;
         }
         #[cfg(test)]
-        let interval = self
-            .ref_watch_interval
-            .unwrap_or(crate::ref_watch::POLL_INTERVAL);
-        #[cfg(not(test))]
-        let interval = crate::ref_watch::POLL_INTERVAL;
-        #[cfg(test)]
         let program = self
             .ref_watch_program
             .clone()
@@ -2422,7 +2404,6 @@ impl SessionRunner {
             self.store.clone(),
             self.root.clone(),
             self.session.clone(),
-            interval,
             program,
             move |text| sender.send(AgentEvent::Notice(text)).is_ok(),
         ) {
