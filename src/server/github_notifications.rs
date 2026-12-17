@@ -647,47 +647,68 @@ async fn fetch_gh(if_modified_since: Option<String>) -> GhReply {
     }
 }
 
-/// Interpret one `gh` stdout + exit status. Non-UTF-8 output and a non-zero
-/// exit paired with a 2xx HTTP status are failures (never a cache overwrite);
-/// a `304` (which `gh` reports with a non-zero exit) and HTTP error statuses
-/// are preserved.
+/// Interpret one `gh` stdout + exit status. Headers and body are split at
+/// the byte level first, so valid response headers survive even when the body
+/// is not UTF-8. A non-zero exit paired with a 2xx HTTP status and a corrupted
+/// (non-UTF-8) 2xx body only set `failure`; `status` and `headers` stay intact
+/// for [`failure_wait`]. A `304` (which `gh` reports with a non-zero exit) and
+/// HTTP error statuses are preserved as-is.
 fn gh_reply_from_output(stdout: &[u8], exit_success: bool) -> GhReply {
-    let reply = parse_gh_output(stdout);
+    let mut reply = parse_gh_output(stdout);
     if reply.status == 0 {
-        return GhReply::failed(GhFailure::Io);
+        reply.failure = Some(GhFailure::Io);
+        return reply;
     }
-    if !exit_success && (200..300).contains(&reply.status) {
-        return GhReply::failed(GhFailure::Io);
+    if (200..300).contains(&reply.status) {
+        if std::str::from_utf8(&reply.body).is_err() {
+            reply.failure = Some(GhFailure::Io);
+            return reply;
+        }
+        if !exit_success {
+            reply.failure = Some(GhFailure::Io);
+        }
     }
     reply
 }
 
-/// Split a `gh api --include` output into its header block and body, handling
-/// CRLF, LF, or a mix. Returns the whole input as headers when no blank line
-/// is present.
-fn split_headers_body(text: &str) -> (&str, &str) {
+/// Split a `gh api --include` output into its header block and body by bytes,
+/// handling CRLF, LF, or a mix. Returns the whole input as headers when no
+/// blank line is present.
+fn split_headers_body(stdout: &[u8]) -> (&[u8], &[u8]) {
     let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_end_matches('\n').trim_end_matches('\r');
-        if trimmed.is_empty() {
-            return (&text[..offset], &text[offset + line.len()..]);
+    while offset < stdout.len() {
+        let rest = &stdout[offset..];
+        let line_len = rest
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(rest.len(), |position| position + 1);
+        let mut line = &rest[..line_len];
+        if line.ends_with(b"\n") {
+            line = &line[..line.len() - 1];
         }
-        offset += line.len();
+        if line.ends_with(b"\r") {
+            line = &line[..line.len() - 1];
+        }
+        if line.is_empty() {
+            return (&stdout[..offset], &stdout[offset + line_len..]);
+        }
+        offset += line_len;
     }
-    (text, "")
+    (stdout, &[])
 }
 
-/// Parse one `gh api --include` stdout. Header names are matched
+/// Parse one `gh api --include` stdout. The header block is parsed
+/// independently of the body bytes; header names are matched
 /// case-insensitively and `Last-Modified` is stored verbatim (apart from
 /// surrounding whitespace).
 fn parse_gh_output(stdout: &[u8]) -> GhReply {
-    let Ok(text) = std::str::from_utf8(stdout) else {
-        return GhReply::default();
-    };
-    let (head, body) = split_headers_body(text);
+    let (head_bytes, body) = split_headers_body(stdout);
     let mut reply = GhReply {
-        body: body.as_bytes().to_vec(),
+        body: body.to_vec(),
         ..GhReply::default()
+    };
+    let Ok(head) = std::str::from_utf8(head_bytes) else {
+        return reply;
     };
     for line in head.lines() {
         let line = line.trim_end_matches('\r');
@@ -1511,20 +1532,22 @@ mod tests {
         assert_eq!(gh_reply_from_output(stdout_200, true).status, 200);
         let nonzero_200 = gh_reply_from_output(stdout_200, false);
         assert_eq!(nonzero_200.failure, Some(GhFailure::Io));
-        assert_eq!(nonzero_200.status, 0);
-        let not_modified = b"HTTP/2.0 304 Not Modified\r\n\r\n";
+        assert_eq!(nonzero_200.status, 200);
+        let not_modified = b"HTTP/2.0 304 Not Modified\r\nRetry-After: 600\r\n\r\n";
         let reply = gh_reply_from_output(not_modified, false);
         assert_eq!(reply.status, 304);
         assert_eq!(reply.failure, None);
-        let unauthorized = b"HTTP/2.0 401 Unauthorized\r\n\r\n";
+        assert_eq!(reply.headers.retry_after.as_deref(), Some("600"));
+        let unauthorized = b"HTTP/2.0 401 Unauthorized\r\nRetry-After: 600\r\n\r\n";
         let reply = gh_reply_from_output(unauthorized, false);
         assert_eq!(reply.status, 401);
         assert_eq!(reply.failure, None);
+        assert_eq!(reply.headers.retry_after.as_deref(), Some("600"));
         let invalid_utf8 = b"HTTP/2.0 200 OK\r\n\r\n[\xff]";
-        assert_eq!(parse_gh_output(invalid_utf8).status, 0);
+        assert_eq!(parse_gh_output(invalid_utf8).status, 200);
         let invalid_reply = gh_reply_from_output(invalid_utf8, true);
         assert_eq!(invalid_reply.failure, Some(GhFailure::Io));
-        assert_eq!(invalid_reply.status, 0);
+        assert_eq!(invalid_reply.status, 200);
 
         let initial = ok(json!([notification(
             "1",
@@ -1574,6 +1597,82 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn nonzero_exit_200_with_retry_after_keeps_headers_and_cache_then_waits_600s() {
+        let stdout = concat!(
+            "HTTP/2.0 200 OK\r\n",
+            "Content-Type: application/json\r\n",
+            "Retry-After: 600\r\n",
+            "\r\n",
+            "[]"
+        );
+        let reply = gh_reply_from_output(stdout.as_bytes(), false);
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.failure, Some(GhFailure::Io));
+        assert_eq!(reply.headers.retry_after.as_deref(), Some("600"));
+
+        let initial = ok(json!([notification(
+            "1",
+            "acme/widget",
+            "One",
+            "PullRequest",
+            "https://api.github.com/repos/acme/widget/pulls/1",
+            "mention",
+        )]));
+        let mock = MockGh::new(vec![initial.clone(), reply]);
+        let notifications = GithubNotifications::with_fetcher(true, mock.fetcher());
+        let before = notifications.query().await;
+        assert_eq!(before.items.len(), 1);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let after = notifications.query().await;
+        assert_eq!(mock.calls(), 2);
+        assert_eq!(
+            after.items, before.items,
+            "failure does not overwrite the cache"
+        );
+        assert_eq!(after.error.as_deref(), Some(ERR_GH_IO));
+        assert!(
+            after.retry_after_secs >= 600,
+            "Retry-After must survive as the failure wait: {}",
+            after.retry_after_secs
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invalid_utf8_200_body_with_retry_after_keeps_headers_and_cache_then_waits_600s() {
+        let stdout = b"HTTP/2.0 200 OK\r\nRetry-After: 600\r\n\r\n[\xff]";
+        let reply = gh_reply_from_output(stdout, true);
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.headers.retry_after.as_deref(), Some("600"));
+        assert_eq!(reply.failure, Some(GhFailure::Io));
+        assert_eq!(reply.body, b"[\xff]");
+
+        let initial = ok(json!([notification(
+            "1",
+            "acme/widget",
+            "One",
+            "Issue",
+            "https://api.github.com/repos/acme/widget/issues/1",
+            "mention",
+        )]));
+        let mock = MockGh::new(vec![initial.clone(), reply]);
+        let notifications = GithubNotifications::with_fetcher(true, mock.fetcher());
+        let before = notifications.query().await;
+        assert_eq!(before.items.len(), 1);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let after = notifications.query().await;
+        assert_eq!(mock.calls(), 2);
+        assert_eq!(
+            after.items, before.items,
+            "failure does not overwrite the cache"
+        );
+        assert_eq!(after.error.as_deref(), Some(ERR_GH_IO));
+        assert!(
+            after.retry_after_secs >= 600,
+            "Retry-After must survive as the failure wait: {}",
+            after.retry_after_secs
+        );
+    }
     #[tokio::test(start_paused = true)]
     async fn legal_empty_page_replaces_the_cache_and_keeps_success_state() {
         let mut first_reply = ok(json!([notification(
