@@ -1287,7 +1287,7 @@ mod tests {
             let mock = MockGh::new(vec![reply]);
             let notifications = GithubNotifications::with_fetcher(true, mock.fetcher());
             let response = notifications.query().await;
-            assert_eq!(response.enabled, true);
+            assert!(response.enabled);
             assert_eq!(response.error.as_deref(), Some(expected));
             assert!(response.items.is_empty());
             assert!(response.retry_after_secs >= 60);
