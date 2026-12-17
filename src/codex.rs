@@ -201,12 +201,15 @@ impl CodexModel {
     }
 
     /// Build the wire body for one model call. Only the ChatGPT Responses
-    /// wire carries the session-scoped `prompt_cache_key`; the public
-    /// API-key Responses body is unchanged.
+    /// wire carries the session-scoped `prompt_cache_key` and, when the
+    /// Agent's structured marker says so, moves the first System message to
+    /// the static `developer` input item; the public API-key Responses body
+    /// is unchanged.
     fn responses_request<'a>(
         &'a self,
         messages: &[Message],
         tools: &[ToolSpec],
+        has_static_prefix: bool,
     ) -> ResponsesRequest<'a> {
         let mut request = ResponsesRequest::from_internal(
             &self.model,
@@ -215,6 +218,7 @@ impl CodexModel {
             messages,
             tools,
             self.image_store.as_deref(),
+            has_static_prefix,
         );
         if self.wire() == ResponsesWire::ChatGpt {
             request.prompt_cache_key = self.prompt_cache_key.clone();
@@ -386,11 +390,35 @@ impl Model for CodexModel {
         &mut self,
         messages: &[Message],
         tools: &[ToolSpec],
-        mut on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+        on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        self.complete_request(messages, tools, false, on_delta)
+            .await
+    }
+
+    async fn complete_with_prefix(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        has_static_prefix: bool,
+        on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        self.complete_request(messages, tools, has_static_prefix, on_delta)
+            .await
+    }
+}
+
+impl CodexModel {
+    async fn complete_request(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        has_static_prefix: bool,
+        mut on_delta: DeltaSink<'_>,
     ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
         crate::agent::ensure_vision_supported(&self.model, self.vision, messages)?;
         let wire = self.wire();
-        let request = self.responses_request(messages, tools);
+        let request = self.responses_request(messages, tools, has_static_prefix);
         // Whole-request retry loop: HTTP 403/5xx responses and SSE streams cut
         // short mid-flight both restart the idempotent request (see
         // is_retryable_http_status / is_stream_decode_error). Connect/timeout
@@ -629,7 +657,8 @@ struct ResponsesRequest<'a> {
     /// public API-key Responses wire and when no session identity is bound).
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_cache_key: Option<String>,
-    instructions: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instructions: Option<String>,
     input: Vec<Value>,
     tools: Vec<Value>,
     tool_choice: &'static str,
@@ -655,17 +684,39 @@ impl<'a> ResponsesRequest<'a> {
         messages: &[Message],
         tools: &[ToolSpec],
         image_store: Option<&Path>,
+        has_static_prefix: bool,
     ) -> Self {
-        let instructions = messages
+        // `has_static_prefix` is the Agent's structured marker
+        // (`Agent::context_prefix.is_some()`); the full message list always
+        // begins with that synthetic System item when the marker is set.
+        // Only the ChatGPT wire separates it, and only from the marked
+        // first item — never by content or from an unmarked first System.
+        let (static_prefix, body_messages) = if wire == ResponsesWire::ChatGpt && has_static_prefix
+        {
+            match messages.split_first() {
+                Some((Message::System { content }, rest)) => (Some(content.as_str()), rest),
+                _ => (None, messages),
+            }
+        } else {
+            (None, messages)
+        };
+        let systems = body_messages
             .iter()
             .filter_map(|message| match message {
                 Message::System { content } => Some(content.as_str()),
                 _ => None,
             })
-            .collect::<Vec<_>>()
-            .join("\n\n");
+            .collect::<Vec<_>>();
+        let instructions = match (wire, systems.is_empty()) {
+            (ResponsesWire::ChatGpt, true) => None,
+            _ => Some(systems.join("\n\n")),
+        };
         let mut encoded_images = Vec::new();
-        let input = messages.iter().filter_map(|message| match message {
+        let mut input = Vec::new();
+        if let Some(prefix) = static_prefix {
+            input.push(json!({"type":"message","role":"developer","content":[{"type":"input_text","text":prefix}]}));
+        }
+        input.extend(body_messages.iter().filter_map(|message| match message {
             Message::System { .. } => None,
             // A user message with attached images appends `input_image` parts
             // (image_url is a BARE STRING here, unlike the chat wire's object
@@ -732,7 +783,7 @@ impl<'a> ResponsesRequest<'a> {
                     Some(json!({"type":"function_call_output","call_id":call_id,"output":parts}))
                 }
             }
-        }).flat_map(|value| match value { Value::Array(values) => values, value => vec![value] }).collect();
+        }).flat_map(|value| match value { Value::Array(values) => values, value => vec![value] }));
         let tools = tools.iter().map(|tool| json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters,"strict":false})).collect();
         Self {
             model,

@@ -111,6 +111,27 @@ impl Model for ConfiguredModel {
             ConfiguredModelKind::Codex(model) => model.complete(messages, tools, on_delta).await,
         }
     }
+
+    async fn complete_with_prefix(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        has_static_prefix: bool,
+        on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        match &mut self.kind {
+            ConfiguredModelKind::Chat(model) => {
+                model
+                    .complete_with_prefix(messages, tools, has_static_prefix, on_delta)
+                    .await
+            }
+            ConfiguredModelKind::Codex(model) => {
+                model
+                    .complete_with_prefix(messages, tools, has_static_prefix, on_delta)
+                    .await
+            }
+        }
+    }
 }
 
 /// A provider stream that ended with a tool call missing its id or name.

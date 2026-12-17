@@ -1300,6 +1300,22 @@ pub trait Model: Send {
         on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
     ) -> anyhow::Result<(AssistantMessage, Option<Usage>)>;
 
+    /// Complete one provider request carrying the Agent's structured
+    /// `has_static_prefix` marker (`Agent::context_prefix.is_some()`). The
+    /// full message list is passed unchanged to `complete` by default, so
+    /// Chat and scripted/test models keep the exact existing stream; only a
+    /// transport with an explicit static-prefix slot overrides this.
+    #[must_use = "model completion results must be handled"]
+    async fn complete_with_prefix(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        _has_static_prefix: bool,
+        on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        self.complete(messages, tools, on_delta).await
+    }
+
     /// Display name for the UI (e.g. input-box label). Defaults to "?".
     fn name(&self) -> &str {
         "?"
@@ -2786,6 +2802,7 @@ impl Agent {
         // `None` plus the explicit marker keeps resume from mistaking a
         // user-shaped background completion for the current prompt.
         let current_prompt_at = items[split..].iter().rposition(|item| item.actual_user);
+        let has_static_prefix = self.context_prefix.is_some();
         let model = &mut self.model;
         let event_handler = &mut self.event_handler;
         let mut on_delta = |kind: ModelDeltaKind, delta: &str| {
@@ -2799,7 +2816,9 @@ impl Agent {
         };
         // Single model call, no sanity gate: any non-empty summary without
         // tool calls is accepted and persisted as-is.
-        let (response, usage) = model.complete(&request, &[], Some(&mut on_delta)).await?;
+        let (response, usage) = model
+            .complete_with_prefix(&request, &[], has_static_prefix, Some(&mut on_delta))
+            .await?;
         if !response.tool_calls.is_empty() {
             anyhow::bail!("compaction response contains tool calls");
         }
@@ -2913,6 +2932,7 @@ impl Agent {
         // The BOUNDED request copy: canonical `context()` stays full and
         // lossless; oversized eligible persisted fields are projected as
         // head+tail + a session-local `read_output` ref.
+        let has_static_prefix = self.context_prefix.is_some();
         let mut context = self.context_request();
         // Non-vision models cannot consume image parts. Strip them from the
         // *request* only, so the wire gate never rejects the whole history
@@ -2940,7 +2960,9 @@ impl Agent {
                     handler(event.clone());
                 }
             };
-            model.complete(&context, specs, Some(&mut on_delta)).await?
+            model
+                .complete_with_prefix(&context, specs, has_static_prefix, Some(&mut on_delta))
+                .await?
         };
         // Tools called by this round see the images of the request that
         // produced their calls: refresh the snapshot only now, and only when
