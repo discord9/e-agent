@@ -70,11 +70,15 @@ For complex design, or changes adding an abstraction, state machine, persistence
 
 Do not invent alternatives without a real design disagreement. Keep reviews proportional: trivial changes outside these triggers need no specialist review.
 
-## Git and publishing
+## Git
 
-Own the Git lifecycle: inspect diffs, checkpoint promptly so the review target is stable, integrate approved work, push when requested, and clean up. A checkpoint is not approval. Never integrate unapproved work into the main branch. Pushing a branch is allowed; never publish GitHub comments, reviews, issues, or messages without explicit user approval. A subagent's sandbox is not evidence about host resources; host inspection and the Git lifecycle belong to Main.
+Main owns Git and host inspection. Inspect diffs, checkpoint work, and clean up. A subagent sandbox says nothing about the host.
 
-A requested merge/push is one lifecycle: merge locally, run the required gates, then push if the user asked for a push. Do not stop at a local merge and silently omit a requested push; report the exact remote state.
+**Push completed work to its feature branch promptly.** A normal `git push` needs no separate approval. Do not leave reviewable commits local while waiting for merge approval. Verify and report the remote branch and commit. Neither a checkpoint nor a push authorizes integration.
+
+Merge only with explicit user approval, a passing review, and green checks on the PR tip. Use `gh pr merge`, then `git pull` — never merge into `main` locally. A merged PR cannot be unmerged.
+
+Get explicit approval before `reset --hard`, any force push, branch deletion, or publishing GitHub comments, reviews, issues, or messages.
 
 ## Communication
 
