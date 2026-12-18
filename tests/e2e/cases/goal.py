@@ -1116,6 +1116,38 @@ async def run_goal_receipt_attribution(c):
     c.check("重复预算：真实 live 20r 才升级为已开启",
             "已开启" in banner and "20 回合" in banner, banner)
 
+    # 同额度重开：旧授权 3/10 → 2/10 的扣减不是本次应用凭证。
+    async def live(remaining):
+        await c.page.evaluate(
+            "(p) => handleSSEBlock('event: GoalContinuation\\ndata: ' + JSON.stringify(p)"
+            " + '\\n\\n', state.sessionId, state.workspace.id, sessionOpenEpoch)",
+            cont("armed", "turns", 10, remaining))
+
+    for before in (True, False):
+        when = "202 前" if before else "202 后"
+        await live(3)
+        c.goal_continuations["main-idle"] = cont("armed", "turns", 10, 2 if before else 3)
+        await c.page.fill("#promptInput", "/goal continue 10r")
+        async with c.page.expect_request(lambda r: r.method == "POST" and r.url.endswith("/goal")):
+            await c.page.press("#promptInput", "Enter")
+        if before:
+            await live(2)
+            c.check("旧扣减抵达时 202 仍在途", await c.ev("els.promptInput.value") == "/goal continue 10r")
+        await c.page.wait_for_function("() => els.promptInput.value === ''")
+        if not before:
+            await live(2)
+        banner = await banner_text(c)
+        bar = await goal_bar_text(c)
+        c.check(when + "旧扣减不升级回执",
+                "请求已接受" in banner and "排队" in banner and "已开启" not in banner, banner)
+        c.check(when + "旧扣减刷新 GoalBar", "余额 2 / 总量 10 回合" in bar, bar)
+        await live(10)
+        banner = await banner_text(c)
+        bar = await goal_bar_text(c)
+        c.check(when + "旧扣减之后，满额 live 才升级回执并刷新余额",
+                "已开启" in banner and "排队" not in banner and "余额 10 / 总量 10 回合" in bar,
+                banner + bar)
+
     # 同会话迟到 POST 202 不清空较新的输入草稿
     await c.page.fill("#promptInput", "/goal continue 10r")
     await c.page.press("#promptInput", "Enter")

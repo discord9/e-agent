@@ -2658,6 +2658,26 @@ impl SessionRunner {
         self.publish_goal_continuation();
     }
 
+    /// Stop an armed continuation whose hard stop (spent token cap or missing
+    /// usage) is already in effect before queued FIFO work is handed off.
+    /// Persists the stopped fact before returning.
+    async fn stop_goal_continuation_for_hard_stop(&mut self) {
+        if !self.goal_continuation_armed {
+            return;
+        }
+        let reason = if self.goal_continuation_usage_unavailable {
+            "model usage unavailable"
+        } else if self.goal_continuation_token_exhausted() {
+            "token budget exhausted"
+        } else {
+            return;
+        };
+        self.stop_goal_continuation(reason).await;
+        self.armed_trigger = None;
+        self.maintenance_resume = false;
+        self.turn_just_ended = false;
+    }
+
     async fn bootstrap(&mut self) -> anyhow::Result<()> {
         let Some(bootstrap) = self.bootstrap.take() else {
             return Ok(());
@@ -3332,12 +3352,21 @@ impl SessionRunner {
                     .map(|_| ())?;
                 // A successful inactive transition disarms immediately, so
                 // a later sibling resume cannot revive this continuation.
+                // A hard stop already in force (token cap spent / usage
+                // unavailable) keeps its reason: a sibling resume must not
+                // launder the stop into a fresh automatic request.
                 if !matches!(
                     next.as_ref().map(|goal| goal.status),
                     Some(GoalStatus::Active)
                 ) {
-                    self.stop_goal_continuation("goal is not active").await;
-                    self.goal_continuation_usage_unavailable = false;
+                    let reason = if self.goal_continuation_token_exhausted() {
+                        "token budget exhausted"
+                    } else if self.goal_continuation_usage_unavailable {
+                        "model usage unavailable"
+                    } else {
+                        "goal is not active"
+                    };
+                    self.stop_goal_continuation(reason).await;
                     self.turn_just_ended = false;
                     if self.armed_trigger != Some(RunnerTrigger::Resume) || !self.maintenance_resume
                     {
@@ -3683,7 +3712,7 @@ impl SessionRunner {
         let _ = shared.publish_status(SessionStatus::Finished(result));
     }
 
-    fn finalize_when_idle(&mut self, result: SessionResult) -> bool {
+    async fn finalize_when_idle(&mut self, result: SessionResult) -> bool {
         #[cfg(test)]
         if let Some(hook) = self.before_finalize.take() {
             hook();
@@ -3692,26 +3721,47 @@ impl SessionRunner {
             let mut shared = self.shared.lock().unwrap();
             match self.commands.try_recv() {
                 Ok(command) => Some(command),
-                Err(mpsc::error::TryRecvError::Empty) => {
-                    Self::publish_finished(&mut shared, result);
-                    return true;
-                }
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    Self::publish_finished(&mut shared, result);
-                    return true;
+                Err(mpsc::error::TryRecvError::Empty)
+                | Err(mpsc::error::TryRecvError::Disconnected) => {
+                    // Claim the terminal state atomically with the final
+                    // no-command check: commands are admitted under this same
+                    // lock, so none can slip in while the stop fact is
+                    // persisted below (and no lock is held across the await).
+                    shared.commands_open = false;
+                    None
                 }
             }
         };
-        let command = command.expect("received command");
-        if let SessionCommand::WebAttach(reply) = command {
-            // The runner received the request at its terminal safe point.
-            // No live runner will remain after this response.
-            self.prepare_web_attach();
-            respond_web_attach_shared(&self.shared, reply);
-        } else {
-            self.queue(command);
+        if let Some(command) = command {
+            if let SessionCommand::WebAttach(reply) = command {
+                // The runner received the request at its terminal safe point.
+                // No live runner will remain after this response.
+                self.prepare_web_attach();
+                respond_web_attach_shared(&self.shared, reply);
+            } else {
+                self.queue(command);
+            }
+            return false;
         }
-        false
+        // The final no-command decision is made: stop the continuation and
+        // persist its reason (including a sync Cancel's pending stop fact)
+        // BEFORE publishing Finished. A Waiting projection must never be
+        // reported as Finished while its live child is simply not awaited.
+        self.flush_goal_continuation_fact().await;
+        let continuation_reason = match &result {
+            SessionResult::Completed(_) => "session finished",
+            SessionResult::Failed(_) => "session failed",
+            SessionResult::Cancelled => "session cancelled",
+            SessionResult::Closed => "session closed",
+        };
+        self.stop_goal_continuation(continuation_reason).await;
+        self.goal_continuation_usage_unavailable = false;
+        self.armed_trigger = None;
+        self.maintenance_resume = false;
+        self.turn_just_ended = false;
+        let mut shared = self.shared.lock().unwrap();
+        Self::publish_finished(&mut shared, result);
+        true
     }
 
     async fn terminate(&mut self, result: SessionResult, pending: Vec<SessionCommand>) {
@@ -3777,7 +3827,7 @@ impl SessionRunner {
                     None => unreachable!(),
                 }
             }
-            if self.finalize_when_idle(result.clone()) {
+            if self.finalize_when_idle(result.clone()).await {
                 return;
             }
         }
@@ -4177,6 +4227,59 @@ impl SessionRunner {
         !self.pending.is_empty()
     }
 
+    /// FIFO/same-turn handoff after a safe point with queued work: the caller
+    /// ends this turn so the outer loop consumes the queue. Preserves an
+    /// accepted input answer's same-turn resume, keeps Goal maintenance
+    /// inside its interrupted automatic turn (stopping first if maintenance
+    /// spent the hard cap), and reopens a blank ordinary turn for queued
+    /// maintenance without displacing a real prompt.
+    async fn defer_turn_for_queued_work(
+        &mut self,
+        goal_turn: bool,
+        human_required_continuation: bool,
+        compaction_completed: bool,
+    ) {
+        if human_required_continuation {
+            // Accepted input remains owned by this tool turn even when FIFO
+            // maintenance follows an exhausted Goal driver. Resume without
+            // rearming or resetting tools.
+            self.armed_trigger = Some(RunnerTrigger::Resume);
+            self.maintenance_resume = true;
+        } else if goal_turn {
+            if self.goal_continuation_allows_mid_turn_request() {
+                // Goal commands and compaction are FIFO maintenance within
+                // this interrupted Goal turn. A successful pause/clear clears
+                // the trigger in apply_goal_command.
+                self.armed_trigger = Some(RunnerTrigger::Goal);
+                self.maintenance_resume = true;
+            } else {
+                // A charged compaction may have spent the token cap (or
+                // recorded missing usage): stop and persist before handing
+                // off FIFO work, never Idle still Armed at remaining 0.
+                self.stop_goal_continuation_for_hard_stop().await;
+            }
+        } else if !self
+            .pending
+            .iter()
+            .any(|command| matches!(command, PendingCommand::Prompt { .. }))
+            && self.pending.iter().any(|command| match command {
+                PendingCommand::Compact | PendingCommand::AgentMessage { .. } => true,
+                // A Goal command or Continue queued while an accepted
+                // compaction ran is FIFO maintenance; the ordinary tool turn
+                // still owes its final answer, and an effective Continue arms
+                // the driver without replacing that turn. Real prompts above
+                // always own the next turn.
+                PendingCommand::Goal(_) | PendingCommand::Continue(_) => compaction_completed,
+                _ => false,
+            })
+        {
+            // Commit queued maintenance before the next round, then resume
+            // without resetting tools.
+            self.armed_trigger = Some(RunnerTrigger::Resume);
+            self.maintenance_resume = true;
+        }
+    }
+
     /// Pop the contiguous leading Prompt commands as one batch. The commands
     /// themselves are returned (no parallel tuples): `commit_user_batch`
     /// consumes the same `PendingCommand::Prompt { text, queued, images }`
@@ -4202,7 +4305,7 @@ impl SessionRunner {
     /// (`ReleasedWithPrompts`) or just continue (`ReleasedIdle` under
     /// WaitForInput, which returns to Idle and stays alive for future
     /// input).
-    fn release_after_preempt(&mut self, steering: Steering) -> bool {
+    async fn release_after_preempt(&mut self, steering: Steering) -> bool {
         match steering {
             Steering::None => unreachable!("release_after_preempt requires a release"),
             Steering::ReleasedWithPrompts => {
@@ -4223,7 +4326,7 @@ impl SessionRunner {
                     // last `finalize_when_idle` check still gives a
                     // concurrently queued prompt the chance to open a new
                     // turn instead.
-                    self.finalize_when_idle(SessionResult::Cancelled)
+                    self.finalize_when_idle(SessionResult::Cancelled).await
                 } else {
                     self.status(SessionStatus::Idle);
                     false
@@ -4245,15 +4348,16 @@ impl SessionRunner {
         match waited.outcome {
             WaitOutcome::Completed(Ok(out)) => {
                 let usage = out.usage;
+                let mut token_cap_exhausted = false;
                 if goal_owned_compaction
                     && self.goal_continuation_unit
                         == Some(crate::agent::GoalContinuationUnit::Tokens)
                 {
                     match usage.as_ref() {
                         Some(usage) => {
-                            let exhausted = self.charge_goal_continuation_tokens(usage);
+                            token_cap_exhausted = self.charge_goal_continuation_tokens(usage);
                             self.publish_goal_continuation();
-                            if exhausted {
+                            if token_cap_exhausted {
                                 self.emit_goal_cap_exhausted();
                                 // This maintenance operation cannot resume the
                                 // interrupted turn after consuming its cap.
@@ -4333,6 +4437,12 @@ impl SessionRunner {
                     {
                         tracing::warn!("e-agent: cannot record compaction usage: {error:#}");
                     }
+                }
+                if token_cap_exhausted {
+                    // Persist the stop fact after the compaction entry (so it
+                    // remains the last continuation fact) but before Idle or
+                    // queued FIFO handoff can observe an Armed zero balance.
+                    self.stop_goal_continuation_for_hard_stop().await;
                 }
                 let steering = self.intake_after_operation(waited.pending);
                 self.publish_web_attaches();
@@ -4451,7 +4561,7 @@ impl SessionRunner {
             // steer_release_with_queued_compact_finish_when_idle_drops_the_compact).
             // ReleasedWithPrompts falls through: the queued batch is consumed
             // below and the turn(s) started from it decide the end naturally.
-            if steering == Steering::ReleasedIdle && self.release_after_preempt(steering) {
+            if steering == Steering::ReleasedIdle && self.release_after_preempt(steering).await {
                 return;
             }
             if matches!(
@@ -4496,12 +4606,13 @@ impl SessionRunner {
                     .await
                 {
                     OperationFlow::Done(steering, _) => {
-                        if steering != Steering::None && self.release_after_preempt(steering) {
+                        if steering != Steering::None && self.release_after_preempt(steering).await
+                        {
                             return;
                         }
                     }
                     OperationFlow::Released(steering) => {
-                        if self.release_after_preempt(steering) {
+                        if self.release_after_preempt(steering).await {
                             return;
                         }
                         // Queued prompts (if any) are consumed by the outer
@@ -4579,7 +4690,7 @@ impl SessionRunner {
                 };
                 let steering = self.drain_ready_commands();
                 if self.has_work() || steering != Steering::None {
-                    if steering != Steering::None && self.release_after_preempt(steering) {
+                    if steering != Steering::None && self.release_after_preempt(steering).await {
                         return;
                     }
                     continue;
@@ -4631,7 +4742,9 @@ impl SessionRunner {
                 // a continuation racing another sender.
                 let steering = self.drain_ready_commands();
                 if self.has_work() || steering != Steering::None {
-                    if steering == Steering::ReleasedIdle && self.release_after_preempt(steering) {
+                    if steering == Steering::ReleasedIdle
+                        && self.release_after_preempt(steering).await
+                    {
                         return;
                     }
                     continue;
@@ -4653,7 +4766,7 @@ impl SessionRunner {
                     continue;
                 }
                 if steering != Steering::None {
-                    if self.release_after_preempt(steering) {
+                    if self.release_after_preempt(steering).await {
                         return;
                     }
                     continue;
@@ -4692,7 +4805,7 @@ impl SessionRunner {
                     && !self.agent.has_blocking_background()
                 {
                     let result = SessionResult::Completed(self.last_answer.clone());
-                    if self.finalize_when_idle(result) {
+                    if self.finalize_when_idle(result).await {
                         return;
                     }
                     continue;
@@ -4715,7 +4828,7 @@ impl SessionRunner {
                             self.publish_web_attaches();
                             if steering != Steering::None
                                 && !self.has_prompt_work()
-                                && self.release_after_preempt(steering)
+                                && self.release_after_preempt(steering).await
                             {
                                 return;
                             }
@@ -4834,7 +4947,7 @@ impl SessionRunner {
                         .lock()
                         .unwrap()
                         .emit_presentation(AgentEvent::Display("turn cancelled".into()));
-                    if self.release_after_preempt(steering) {
+                    if self.release_after_preempt(steering).await {
                         return;
                     }
                     continue;
@@ -4897,7 +5010,6 @@ impl SessionRunner {
                 // its natural end.
                 if goal_turn
                     && !human_required_continuation
-                    && self.goal_continuation_armed
                     && self.goal_continuation_token_exhausted()
                 {
                     self.stop_goal_continuation("token budget exhausted").await;
@@ -5012,7 +5124,7 @@ impl SessionRunner {
                             .lock()
                             .unwrap()
                             .emit_presentation(AgentEvent::Display("turn cancelled".into()));
-                        if self.release_after_preempt(steering) {
+                        if self.release_after_preempt(steering).await {
                             return;
                         }
                         break 'turn;
@@ -5132,7 +5244,7 @@ impl SessionRunner {
                         .lock()
                         .unwrap()
                         .emit_presentation(AgentEvent::Display("turn cancelled".into()));
-                    if self.release_after_preempt(steering) {
+                    if self.release_after_preempt(steering).await {
                         return;
                     }
                     break 'turn;
@@ -5174,14 +5286,14 @@ impl SessionRunner {
                                     .emit_presentation(AgentEvent::Display(
                                         "turn cancelled".into(),
                                     ));
-                                if self.release_after_preempt(steering) {
+                                if self.release_after_preempt(steering).await {
                                     return;
                                 }
                                 break 'turn;
                             }
                         }
                         OperationFlow::Released(steering) => {
-                            if self.release_after_preempt(steering) {
+                            if self.release_after_preempt(steering).await {
                                 return;
                             }
                             break 'turn;
@@ -5247,7 +5359,7 @@ impl SessionRunner {
                             {
                                 Ok(Steering::None) => {}
                                 Ok(steering) => {
-                                    if self.release_after_preempt(steering) {
+                                    if self.release_after_preempt(steering).await {
                                         return;
                                     }
                                     break 'turn;
@@ -5330,7 +5442,7 @@ impl SessionRunner {
                             {
                                 Ok(Steering::None) => {}
                                 Ok(steering) => {
-                                    if self.release_after_preempt(steering) {
+                                    if self.release_after_preempt(steering).await {
                                         return;
                                     }
                                     break 'turn;
@@ -5445,7 +5557,7 @@ impl SessionRunner {
                         {
                             Ok(Steering::None) => {}
                             Ok(steering) => {
-                                if self.release_after_preempt(steering) {
+                                if self.release_after_preempt(steering).await {
                                     return;
                                 }
                                 break 'turn;
@@ -5487,7 +5599,7 @@ impl SessionRunner {
                         {
                             Ok(Steering::None) => {}
                             Ok(steering) => {
-                                if self.release_after_preempt(steering) {
+                                if self.release_after_preempt(steering).await {
                                     return;
                                 }
                                 break 'turn;
@@ -5519,7 +5631,7 @@ impl SessionRunner {
                         {
                             Ok(Steering::None) => {}
                             Ok(steering) => {
-                                if self.release_after_preempt(steering) {
+                                if self.release_after_preempt(steering).await {
                                     return;
                                 }
                                 break 'turn;
@@ -5619,7 +5731,7 @@ impl SessionRunner {
                                 .lock()
                                 .unwrap()
                                 .emit_presentation(AgentEvent::Display("turn cancelled".into()));
-                            if self.release_after_preempt(steering) {
+                            if self.release_after_preempt(steering).await {
                                 return;
                             }
                             break 'turn;
@@ -5706,7 +5818,7 @@ impl SessionRunner {
                             .lock()
                             .unwrap()
                             .emit_presentation(AgentEvent::Display("turn cancelled".into()));
-                        if self.release_after_preempt(steering) {
+                        if self.release_after_preempt(steering).await {
                             return;
                         }
                         break 'turn;
@@ -5791,7 +5903,7 @@ impl SessionRunner {
                         .lock()
                         .unwrap()
                         .emit_presentation(AgentEvent::Display("turn cancelled".into()));
-                    if self.release_after_preempt(steering) {
+                    if self.release_after_preempt(steering).await {
                         return;
                     }
                     break 'turn;
@@ -5856,32 +5968,12 @@ impl SessionRunner {
                     // A queued compact is maintenance inside this existing
                     // turn, not its conclusion. Reopen a blank ordinary or
                     // Goal turn after the FIFO compaction completes.
-                    if human_required_continuation {
-                        // Accepted input remains owned by this tool turn even
-                        // when FIFO maintenance follows an exhausted Goal
-                        // driver. Resume without rearming or resetting tools.
-                        self.armed_trigger = Some(RunnerTrigger::Resume);
-                        self.maintenance_resume = true;
-                    } else if goal_turn && self.goal_continuation_allows_mid_turn_request() {
-                        // Goal commands and compaction are FIFO maintenance
-                        // within this interrupted Goal turn. A successful
-                        // pause/clear clears the trigger in apply_goal_command.
-                        self.armed_trigger = Some(RunnerTrigger::Goal);
-                        self.maintenance_resume = true;
-                    } else if !goal_turn
-                        && self.pending.iter().any(|command| {
-                            matches!(
-                                command,
-                                PendingCommand::Compact | PendingCommand::AgentMessage { .. }
-                            )
-                        })
-                    {
-                        // A message or compaction that arrived during this
-                        // tool turn is FIFO maintenance. Commit it before the
-                        // next round, then resume without resetting tools.
-                        self.armed_trigger = Some(RunnerTrigger::Resume);
-                        self.maintenance_resume = true;
-                    }
+                    self.defer_turn_for_queued_work(
+                        goal_turn,
+                        human_required_continuation,
+                        auto_compacted,
+                    )
+                    .await;
                     break 'turn;
                 }
                 // A goal update in this sibling batch can make the driver
@@ -5929,7 +6021,7 @@ impl SessionRunner {
                     {
                         OperationFlow::Done(steering, committed) => {
                             if steering != Steering::None {
-                                if self.release_after_preempt(steering) {
+                                if self.release_after_preempt(steering).await {
                                     return;
                                 }
                                 break 'turn;
@@ -5962,6 +6054,34 @@ impl SessionRunner {
                                 .await;
                                 return;
                             }
+                            // A command queued while the compaction was in
+                            // flight (or during the answer/background safe
+                            // point) is FIFO work: it must be processed before
+                            // this old automatic request, exactly like the
+                            // post-tool-batch safe point.
+                            let steering = self.drain_ready_commands();
+                            self.publish_web_attaches();
+                            if steering != Steering::None {
+                                self.shared
+                                    .lock()
+                                    .unwrap()
+                                    .emit_presentation(AgentEvent::Display(
+                                        "turn cancelled".into(),
+                                    ));
+                                if self.release_after_preempt(steering).await {
+                                    return;
+                                }
+                                break 'turn;
+                            }
+                            if self.has_work() {
+                                self.defer_turn_for_queued_work(
+                                    goal_turn,
+                                    human_required_continuation,
+                                    true,
+                                )
+                                .await;
+                                break 'turn;
+                            }
                             if goal_turn
                                 && !human_required_continuation
                                 && self.pending_regular_reaction
@@ -5971,7 +6091,7 @@ impl SessionRunner {
                             }
                         }
                         OperationFlow::Released(steering) => {
-                            if self.release_after_preempt(steering) {
+                            if self.release_after_preempt(steering).await {
                                 return;
                             }
                             break 'turn;

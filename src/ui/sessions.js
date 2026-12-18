@@ -3158,7 +3158,7 @@ async function sendPrompt() {
       compact: "/compact - 压缩上下文（触发上下文压缩），释放 token 继续长对话。\n用法：/compact（无参数）。",
       rename: "/rename <标题> - 重命名当前会话。\n用法：/rename 新标题；/rename（无参数）显示用法；/rename 后只跟空白则清除标题。",
       btw: "/btw <问题> - fork 旁路 subagent 继续探讨。\n用法：/btw 为什么……？\n注意：主会话不受影响，新 subagent 可在侧边栏切换。",
-      goal: "/goal [set <目标>|pause|resume|clear|continue [10R|10r|100T|100000t|100000|10k|500m|2b]] - 查看/设置当前 goal。\n用法：/goal（查看）；/goal set <目标>（创建，需无当前 goal 或旧 goal 已完成）；/goal pause|resume|clear（状态操作）；/goal continue [10R|10r|100T|100000t|100000|10k|500m|2b]（arm live continuation: r=自动回合上限（R 同义）；t=token 上限（T 同义，裸数字同义）；k/m/b=十进制千/百万/十亿 token，大小写兼容，无需 t；留空=不限；数量须为正安全整数）。\n预算口径：token 上限是净新增 Token 预算（估算），不重复扣历史上下文，不是 API 账单；余额由后端维护，前端不自行计算。\n注意：goal 每次变化以完整快照追加进会话历史；continue 仅为 live runner 操作，不持久化；模型只能通过 get_goal/update_goal 更新，只有人能创建。",
+      goal: "/goal [set <目标>|pause|resume|clear|continue [10R|10r|100T|100000t|100000|10k|500m|2b]] - 查看/设置当前 goal。\n用法：/goal（查看）；/goal set <目标>（创建，需无当前 goal 或旧 goal 已完成）；/goal pause|resume|clear（状态操作）；/goal continue [10R|10r|100T|100000t|100000|10k|500m|2b]（arm live continuation: r=自动回合上限（R 同义）；t=token 上限（T 同义，裸数字同义）；k/m/b=十进制千/百万/十亿 token，大小写兼容，无需 t；留空=不限；数量须为正安全整数）。\n预算口径：token 上限是净新增 Token 预算（估算），不重复扣历史上下文，不是 API 账单；余额由后端维护，前端不自行计算。\n注意：goal 每次变化以完整快照追加进会话历史；continue 仅为 live runner 操作，只保存启停记录、重启不恢复授权；模型只能通过 get_goal/update_goal 更新，只有人能创建。",
       fork: "/fork [N] - 从历史消息 fork 出新会话。\n用法：/fork（默认最近完成的回合边界）或 /fork N（从最新往上第 N 个完成的回合边界）。\n注意：网页端 /fork 会弹出面板选择 fork 边界。",
       undo: "/undo - 撤销最近一次文件操作（edit_file / write_file）。\n用法：/undo（无参数）。\n注意：撤销后该操作不可重做；连续 /undo 可逐条向前撤销。",
       help: "/help [命令] - 显示帮助。\n用法：/help（命令列表）或 /help <命令>（如 /help fork）。",
@@ -3599,12 +3599,17 @@ function goalContinuationSummary(c) {
 
 /* 只有真实 live GoalContinuation 才可能作为本次 /goal continue 的
    「已应用」凭证，且预算形状必须与命令请求一致（无法归因就不宣称）。
-   GET / 快照 / replay 只能独立刷新 GoalBar 的当前状态，绝不当凭证。 */
+   有限额度还必须是完整新额度（remaining === total）：旧授权扣减后的
+   live（如 3/10→2/10）与命令形状相同，无协议 nonce 无法逐事件区分，
+   不完整时只报已接受，绝不误报新授权已开启；GoalBar 仍独立刷新。
+   无限额行为不变。GET / 快照 / replay 只能独立刷新 GoalBar 的当前状态，
+   绝不当凭证。 */
 function goalContinueReceiptMatches(r, c) {
   if (!r || !r.expect) return false;
   if (c.state !== "armed" && c.state !== "waiting") return false;
   if (r.expect.unit === null) return c.unit === null && c.total === null;
-  return c.unit === r.expect.unit && c.total === r.expect.total;
+  return c.unit === r.expect.unit && c.total === r.expect.total
+    && c.remaining === c.total;
 }
 
 function noteGoalContinuationReceipt(c, source) {

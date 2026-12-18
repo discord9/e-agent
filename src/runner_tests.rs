@@ -24328,3 +24328,1217 @@ async fn a_rate_limited_watcher_is_not_woken_into_a_request() {
     );
     task.abort();
 }
+
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+// Oracle #127 blockers (goal continuation compaction / hard stops /
+// FinishWhenIdle waiting projection)
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+/// #127 blocker 1 (1r): a Goal pause queued while a model-requested
+/// compaction is in flight must run after that compaction and BEFORE the old
+/// automatic Goal request the tool turn was about to issue.
+#[tokio::test]
+async fn oracle127_requested_compaction_queues_goal_pause_before_old_goal_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::new(
+        Box::new(GatedCompactionModel {
+            replies: VecDeque::from(vec![
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "compact".into(),
+                        name: "request_compaction".into(),
+                        arguments: "{}".into(),
+                    }],
+                    reasoning: None,
+                },
+                assistant_reply("summary"),
+                assistant_reply("unexpected old automatic request"),
+            ]),
+            calls: calls.clone(),
+            entered: entered.clone(),
+            release: release.clone(),
+        }),
+        vec![
+            Box::new(crate::tools::RequestCompaction),
+            Box::new(KeepAliveTool { sender: None }),
+        ],
+    );
+    history_for_compaction(&mut agent);
+    let (runner, handle) = SessionRunner::new_with_bootstrap(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "oracle127-compact-pause".into(),
+        IdlePolicy::WaitForInput,
+        SessionBootstrap {
+            recovery_tasks: vec![],
+            legacy: false,
+            initial_entries: vec![test_goal_entry()],
+        },
+    )
+    .await
+    .unwrap();
+    let task = runner.start(None);
+    let mut status = handle.status();
+    handle.continue_goal(crate::agent::GoalContinuationBudget::Turns(1));
+    wait_for_notify(&entered, "requested compaction entry").await;
+    assert!(handle.goal_command(GoalCommand::Action(crate::agent::GoalAction::Pause)));
+    release.notify_one();
+    wait_for_goal(&handle, |goal| {
+        goal.map(|goal| goal.status) == Some(crate::agent::GoalStatus::Paused)
+    })
+    .await;
+    wait_for_status(&mut status, |status| matches!(status, SessionStatus::Idle)).await;
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        2,
+        "initial Goal call + requested compaction only; the queued pause must preempt the old automatic request"
+    );
+    assert!(
+        !handle.snapshot().iter().any(|event| matches!(
+            event,
+            AgentEvent::AssistantText(text) if text == "unexpected old automatic request"
+        )),
+        "the old automatic Goal request must not run after the queued pause"
+    );
+    let entries = SessionStore::Jsonl
+        .load(temp.path(), "oracle127-compact-pause")
+        .await
+        .unwrap()
+        .entries;
+    assert!(
+        entries.iter().any(|entry| matches!(
+            entry,
+            SessionEntry::Message { message: Message::Tool { call_id, name, is_error: false, synthetic: false, .. } }
+                if call_id == "compact" && name == "request_compaction"
+        )),
+        "the requested-compaction tool result is committed"
+    );
+    assert!(
+        entries.iter().any(|entry| matches!(
+            entry,
+            SessionEntry::Compaction { summary, .. } if summary == "summary"
+        )),
+        "the requested compaction commits before the queued FIFO pause"
+    );
+    assert_eq!(
+        handle.goal_continuation().state,
+        crate::agent::GoalContinuationState::Stopped,
+        "the queued pause stops the continuation instead of the old automatic request"
+    );
+    drop(handle);
+    task.join().await.unwrap();
+}
+
+/// #127 blocker 1 (1r): a normal prompt queued while a model-requested
+/// compaction is in flight must run after that compaction and BEFORE the old
+/// automatic Goal request.
+#[tokio::test]
+async fn oracle127_requested_compaction_queues_prompt_before_old_goal_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::new(
+        Box::new(GatedCompactionModel {
+            replies: VecDeque::from(vec![
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "compact".into(),
+                        name: "request_compaction".into(),
+                        arguments: "{}".into(),
+                    }],
+                    reasoning: None,
+                },
+                assistant_reply("summary"),
+                assistant_reply("queued prompt answer"),
+                assistant_reply("unexpected old automatic request"),
+            ]),
+            calls: calls.clone(),
+            entered: entered.clone(),
+            release: release.clone(),
+        }),
+        vec![
+            Box::new(crate::tools::RequestCompaction),
+            Box::new(KeepAliveTool { sender: None }),
+        ],
+    );
+    history_for_compaction(&mut agent);
+    let (runner, handle) = SessionRunner::new_with_bootstrap(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "oracle127-compact-prompt".into(),
+        IdlePolicy::WaitForInput,
+        SessionBootstrap {
+            recovery_tasks: vec![],
+            legacy: false,
+            initial_entries: vec![test_goal_entry()],
+        },
+    )
+    .await
+    .unwrap();
+    let task = runner.start(None);
+    let mut status = handle.status();
+    handle.continue_goal(crate::agent::GoalContinuationBudget::Turns(1));
+    wait_for_notify(&entered, "requested compaction entry").await;
+    handle.prompt("queued prompt");
+    release.notify_one();
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::AssistantText(text) if text == "queued prompt answer"),
+    )
+    .await;
+    wait_for_status(&mut status, |status| matches!(status, SessionStatus::Idle)).await;
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            3,
+            "initial Goal call, requested compaction, then the queued prompt turn; no old automatic request"
+        );
+        assert!(
+            calls[2].iter().any(|message| matches!(
+                message,
+                Message::User { content, .. } if content == "queued prompt"
+            )),
+            "the third request belongs to the queued prompt, not the old automatic Goal turn"
+        );
+    }
+    assert!(
+        !handle.snapshot().iter().any(|event| matches!(
+            event,
+            AgentEvent::AssistantText(text) if text == "unexpected old automatic request"
+        )),
+        "the old automatic Goal request must not run before the queued prompt"
+    );
+    drop(handle);
+    task.join().await.unwrap();
+}
+
+/// #127 blocker 2: a same-tool-batch pause→resume must not bypass the hard
+/// stops (token exhaustion or missing usage). Every sibling tool result still
+/// commits, and the continuation is stopped with the hard-stop reason.
+async fn oracle127_pause_resume_tool_batch_hard_stop(
+    usage: Option<Usage>,
+    session: &str,
+    expected_reason: &str,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: vec![
+                (
+                    AssistantMessage {
+                        content: None,
+                        tool_calls: vec![
+                            ToolCall {
+                                id: "pause".into(),
+                                name: "update_goal".into(),
+                                arguments: serde_json::json!({"id":"goal-test","revision":1,"action":"pause"}).to_string(),
+                            },
+                            ToolCall {
+                                id: "resume".into(),
+                                name: "update_goal".into(),
+                                arguments: serde_json::json!({"id":"goal-test","revision":2,"action":"resume"}).to_string(),
+                            },
+                            ToolCall {
+                                id: "sibling".into(),
+                                name: "read_image".into(),
+                                arguments: "{}".into(),
+                            },
+                        ],
+                        reasoning: None,
+                    },
+                    usage,
+                ),
+                (
+                    AssistantMessage {
+                        content: Some("unexpected automatic request".into()),
+                        tool_calls: vec![],
+                        reasoning: None,
+                    },
+                    Some(Usage::default()),
+                ),
+            ]
+            .into(),
+            calls: calls.clone(),
+        }),
+        vec![Box::new(MarkerTool), Box::new(KeepAliveTool { sender: None })],
+    );
+    let (runner, handle) = SessionRunner::new_with_bootstrap(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        session.into(),
+        IdlePolicy::WaitForInput,
+        SessionBootstrap {
+            recovery_tasks: vec![],
+            legacy: false,
+            initial_entries: vec![test_goal_entry()],
+        },
+    )
+    .await
+    .unwrap();
+    let task = runner.start(None);
+    let mut status = handle.status();
+    handle.continue_goal(Some(10));
+    wait_for_log_event(&handle, |event| {
+        matches!(
+            event,
+            AgentEvent::ToolResult { call_id: Some(call_id), .. } if call_id == "sibling"
+        )
+    })
+    .await;
+    wait_for_status(&mut status, |status| matches!(status, SessionStatus::Idle)).await;
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        1,
+        "{session}: all sibling results commit, but the hard stop forbids another provider request"
+    );
+    assert!(
+        !handle.snapshot().iter().any(|event| matches!(
+            event,
+            AgentEvent::AssistantText(text) if text == "unexpected automatic request"
+        )),
+        "{session}: the pause→resume pair must not bypass the hard stop"
+    );
+    let stopped = wait_for_continuation(&handle, |continuation| {
+        continuation.state == crate::agent::GoalContinuationState::Stopped
+    })
+    .await;
+    assert_eq!(
+        stopped.reason.as_deref(),
+        Some(expected_reason),
+        "{session}"
+    );
+    let entries = SessionStore::Jsonl
+        .load(temp.path(), session)
+        .await
+        .unwrap()
+        .entries;
+    for (call_id, name) in [
+        ("pause", "update_goal"),
+        ("resume", "update_goal"),
+        ("sibling", "read_image"),
+    ] {
+        assert!(
+            tool_entries(&entries).iter().any(|message| matches!(
+                message,
+                Message::Tool { call_id: id, name: tool, is_error: false, synthetic: false, .. }
+                    if id == call_id && tool == name
+            )),
+            "{session}: every sibling tool result must actually commit ({call_id})"
+        );
+    }
+    drop(handle);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn oracle127_pause_resume_cannot_bypass_token_cap_hard_stop() {
+    oracle127_pause_resume_tool_batch_hard_stop(
+        Some(Usage {
+            input_tokens: 10,
+            output_tokens: 10,
+            ..Usage::default()
+        }),
+        "oracle127-pause-resume-token",
+        "token budget exhausted",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn oracle127_pause_resume_cannot_bypass_missing_usage_hard_stop() {
+    oracle127_pause_resume_tool_batch_hard_stop(
+        None,
+        "oracle127-pause-resume-usage",
+        "model usage unavailable",
+    )
+    .await;
+}
+
+/// #127 blocker 3: FinishWhenIdle still finalizes without waiting for a live
+/// delegate child, but it must stop the waiting continuation and persist the
+/// reason BEFORE publishing Finished, and a restart must restore that stopped
+/// reason rather than an authorization.
+#[tokio::test]
+async fn oracle127_finish_when_idle_stops_waiting_continuation_with_live_delegate() {
+    let temp = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let session = "oracle127-finish-waiting-delegate";
+    let (handle, task, background) = parent_with_delegate_child(
+        temp.path(),
+        DelegateParent {
+            session: session.into(),
+            policy: IdlePolicy::FinishWhenIdle,
+            replies: vec![
+                AssistantMessage {
+                    content: Some("user turn".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![delegate_call(temp.path(), "audit the workspace")],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("goal turn done".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("unexpected automatic call".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+            ],
+            block_call: 4,
+            initial_prompt: Some("start".into()),
+            arm_goal: true,
+        },
+        Arc::new(Notify::new()),
+        calls.clone(),
+    )
+    .await;
+    let mut status = handle.status();
+    let finished = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        wait_for_status(&mut status, |status| {
+            matches!(status, SessionStatus::Finished(_))
+        }),
+    )
+    .await
+    .expect("FinishWhenIdle must finalize without waiting for the live delegate child");
+    assert!(
+        matches!(&finished, SessionStatus::Finished(SessionResult::Completed(answer)) if answer.as_deref() == Some("goal turn done")),
+        "FinishWhenIdle finalizes on its own rule, got {finished:?}"
+    );
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        3,
+        "user turn, Goal turn, closing round"
+    );
+    assert_eq!(
+        background.running().len(),
+        1,
+        "the delegated child is still live and untouched by the finalize"
+    );
+    let continuation = handle.goal_continuation();
+    assert_eq!(
+        continuation.state,
+        crate::agent::GoalContinuationState::Stopped,
+        "Finished must not report a waiting continuation: {continuation:?}"
+    );
+    assert_eq!(continuation.reason.as_deref(), Some("session finished"));
+    let entries = SessionStore::Jsonl
+        .load(temp.path(), session)
+        .await
+        .unwrap()
+        .entries;
+    let fact = entries
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            SessionEntry::GoalContinuation { continuation } => Some(continuation.clone()),
+            _ => None,
+        })
+        .expect("stopping before Finished persists the continuation fact");
+    assert_eq!(fact.state, crate::agent::GoalContinuationState::Stopped);
+    assert_eq!(fact.reason.as_deref(), Some("session finished"));
+    let live = background.running();
+    background.cancel_with_source(live[0].id, crate::agent::CancellationSource::System);
+    drop(handle);
+    task.join().await.unwrap();
+    // Real restart from the persisted rows: the stopped reason is restored,
+    // never an armed/waiting authorization.
+    let calls2 = Arc::new(Mutex::new(Vec::new()));
+    let mut agent2 = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: VecDeque::new(),
+            calls: calls2.clone(),
+        }),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    agent2.restore_history(entries);
+    let (runner2, handle2) = SessionRunner::new(
+        agent2,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        session.into(),
+        IdlePolicy::WaitForInput,
+    );
+    let restored = handle2.goal_continuation();
+    assert_eq!(restored.state, crate::agent::GoalContinuationState::Stopped);
+    assert_eq!(restored.reason.as_deref(), Some("session finished"));
+    let task2 = runner2.start(None);
+    let mut status2 = handle2.status();
+    wait_for_status(&mut status2, |status| matches!(status, SessionStatus::Idle)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        calls2.lock().unwrap().is_empty(),
+        "a restart restores the stopped reason, not a continuation permission"
+    );
+    drop(handle2);
+    task2.join().await.unwrap();
+}
+
+/// #127 blocker 3: a sync Cancel records its stop fact in memory; the
+/// FinishWhenIdle path must flush that pending fact before publishing
+/// Finished instead of leaving the last durable row Armed.
+#[tokio::test]
+async fn oracle127_finish_when_idle_flushes_sync_cancel_fact_before_finished() {
+    let temp = tempfile::tempdir().unwrap();
+    let sender = Arc::new(Mutex::new(None));
+    let session = "oracle127-finish-cancel-flush";
+    let agent = Agent::new(
+        Box::new(ScriptedAssistantModel {
+            replies: vec![
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![background_bash_call("job", false)],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("waiting on job".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+            ]
+            .into(),
+        }),
+        vec![Box::new(MockBackgroundBash {
+            id: 9,
+            label: "job",
+            sender: sender.clone(),
+        })],
+    );
+    let (runner, handle) = SessionRunner::new_with_bootstrap(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        session.into(),
+        IdlePolicy::FinishWhenIdle,
+        SessionBootstrap {
+            recovery_tasks: vec![],
+            legacy: false,
+            initial_entries: vec![test_goal_entry()],
+        },
+    )
+    .await
+    .unwrap();
+    let (_, mut live, mut status) = handle.attach();
+    let task = runner.start(Some("run job".into()));
+    loop {
+        match live.recv().await.unwrap() {
+            AgentEvent::AssistantText(text) if text == "waiting on job" => break,
+            AgentEvent::Error(text) => panic!("turn failed: {text}"),
+            _ => {}
+        }
+    }
+    wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)).await;
+    handle.continue_goal(None);
+    let waiting = wait_for_continuation(&handle, |continuation| {
+        continuation.state == crate::agent::GoalContinuationState::Waiting
+    })
+    .await;
+    assert_eq!(
+        waiting.state,
+        crate::agent::GoalContinuationState::Waiting,
+        "precondition: the armed driver waits on its owned background job: {waiting:?}"
+    );
+    handle.cancel();
+    let finished = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        wait_for_status(&mut status, |s| matches!(s, SessionStatus::Finished(_))),
+    )
+    .await
+    .expect("cancel at idle must finalize immediately without waiting for the job");
+    assert_eq!(finished, SessionStatus::Finished(SessionResult::Cancelled));
+    drop(handle);
+    task.join().await.unwrap();
+    let entries = SessionStore::Jsonl
+        .load(temp.path(), session)
+        .await
+        .unwrap()
+        .entries;
+    let fact = entries
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            SessionEntry::GoalContinuation { continuation } => Some(continuation.clone()),
+            _ => None,
+        })
+        .expect("the sync cancel stop fact must be flushed before Finished");
+    assert_eq!(fact.state, crate::agent::GoalContinuationState::Stopped);
+    assert_eq!(fact.reason.as_deref(), Some("cancelled"));
+    let calls2 = Arc::new(Mutex::new(Vec::new()));
+    let mut agent2 = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: VecDeque::new(),
+            calls: calls2.clone(),
+        }),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    agent2.restore_history(entries);
+    let (runner2, handle2) = SessionRunner::new(
+        agent2,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        session.into(),
+        IdlePolicy::WaitForInput,
+    );
+    let restored = handle2.goal_continuation();
+    assert_eq!(restored.state, crate::agent::GoalContinuationState::Stopped);
+    assert_eq!(restored.reason.as_deref(), Some("cancelled"));
+    let task2 = runner2.start(None);
+    let mut status2 = handle2.status();
+    wait_for_status(&mut status2, |status| matches!(status, SessionStatus::Idle)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        calls2.lock().unwrap().is_empty(),
+        "a restart restores the cancelled reason, not a continuation permission"
+    );
+    drop(handle2);
+    task2.join().await.unwrap();
+}
+
+/// #127 blocker 4: an automatic token-budget Goal turn whose model-requested
+/// compaction exhausts the cap must stop and persist that stop fact before a
+/// queued (invalid) Goal maintenance command is handed off. Otherwise the
+/// session lands in Idle still Armed at remaining=0.
+#[tokio::test]
+async fn oracle127_requested_compaction_token_exhaustion_stops_before_queued_goal() {
+    let temp = tempfile::tempdir().unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let session = "oracle127-exhaustion-goal-handoff";
+    let mut agent = Agent::new(
+        Box::new(GatedContextCaptureModel {
+            replies: VecDeque::from(vec![
+                (
+                    AssistantMessage {
+                        content: None,
+                        tool_calls: vec![ToolCall {
+                            id: "compact".into(),
+                            name: "request_compaction".into(),
+                            arguments: "{}".into(),
+                        }],
+                        reasoning: None,
+                    },
+                    Some(Usage {
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        ..Usage::default()
+                    }),
+                ),
+                (
+                    assistant_reply("exhausting summary"),
+                    Some(Usage {
+                        input_tokens: 0,
+                        output_tokens: 10,
+                        ..Usage::default()
+                    }),
+                ),
+                (
+                    assistant_reply("unexpected automatic goal request"),
+                    Some(Usage::default()),
+                ),
+            ]),
+            block_call: 2,
+            entered: entered.clone(),
+            release: release.clone(),
+            calls: calls.clone(),
+            call_count: 0,
+        }),
+        vec![
+            Box::new(crate::tools::RequestCompaction),
+            Box::new(KeepAliveTool { sender: None }),
+        ],
+    );
+    history_for_compaction(&mut agent);
+    let (runner, handle) = SessionRunner::new_with_bootstrap(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        session.into(),
+        IdlePolicy::WaitForInput,
+        SessionBootstrap {
+            recovery_tasks: vec![],
+            legacy: false,
+            initial_entries: vec![test_goal_entry()],
+        },
+    )
+    .await
+    .unwrap();
+    let task = runner.start(None);
+    let mut status = handle.status();
+    handle.continue_goal(crate::agent::GoalContinuationBudget::Tokens(10));
+    wait_for_notify(&entered, "gated requested compaction").await;
+    assert!(handle.goal_command(GoalCommand::Action(crate::agent::GoalAction::Resume)));
+    release.notify_one();
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::Error(text) if text.contains("cannot resume")),
+    )
+    .await;
+    wait_for_status(&mut status, |status| matches!(status, SessionStatus::Idle)).await;
+    let stopped = handle.goal_continuation();
+    assert_eq!(
+        stopped.state,
+        crate::agent::GoalContinuationState::Stopped,
+        "exhaustion during the accepted compaction must stop before queued FIFO handoff"
+    );
+    assert_eq!(stopped.reason.as_deref(), Some("token budget exhausted"));
+    assert_eq!(stopped.remaining, Some(0));
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        2,
+        "only the initial Goal request and the already-accepted compaction may run"
+    );
+    assert!(
+        !handle.snapshot().iter().any(|event| matches!(
+            event,
+            AgentEvent::AssistantText(text) if text == "unexpected automatic goal request"
+        )),
+        "the exhausted driver must not issue another automatic Goal request"
+    );
+    let entries = SessionStore::Jsonl
+        .load(temp.path(), session)
+        .await
+        .unwrap()
+        .entries;
+    let fact = entries
+        .iter()
+        .rev()
+        .find_map(|entry| match entry {
+            SessionEntry::GoalContinuation { continuation } => Some(continuation.clone()),
+            _ => None,
+        })
+        .expect("the stop fact must be durable");
+    assert_eq!(fact.state, crate::agent::GoalContinuationState::Stopped);
+    assert_eq!(fact.reason.as_deref(), Some("token budget exhausted"));
+    assert_eq!(fact.remaining, Some(0));
+    drop(handle);
+    task.join().await.unwrap();
+}
+
+async fn oracle127_ordinary_requested_compaction_goal_command_resumes(
+    action: crate::agent::GoalAction,
+    session: &str,
+) {
+    let temp = tempfile::tempdir().unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::new(
+        Box::new(GatedContextCaptureModel {
+            replies: VecDeque::from(vec![
+                (
+                    AssistantMessage {
+                        content: None,
+                        tool_calls: vec![ToolCall {
+                            id: "compact".into(),
+                            name: "request_compaction".into(),
+                            arguments: "{}".into(),
+                        }],
+                        reasoning: None,
+                    },
+                    Some(Usage::default()),
+                ),
+                (
+                    assistant_reply("ordinary requested compaction summary"),
+                    Some(Usage::default()),
+                ),
+                (
+                    assistant_reply("ordinary final answer"),
+                    Some(Usage::default()),
+                ),
+                (
+                    assistant_reply("unexpected extra goal request"),
+                    Some(Usage::default()),
+                ),
+            ]),
+            block_call: 2,
+            entered: entered.clone(),
+            release: release.clone(),
+            calls: calls.clone(),
+            call_count: 0,
+        }),
+        vec![
+            Box::new(crate::tools::RequestCompaction),
+            Box::new(KeepAliveTool { sender: None }),
+        ],
+    );
+    history_for_compaction(&mut agent);
+    let (runner, handle) = SessionRunner::new_with_bootstrap(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        session.into(),
+        IdlePolicy::WaitForInput,
+        SessionBootstrap {
+            recovery_tasks: vec![],
+            legacy: false,
+            initial_entries: vec![test_goal_entry()],
+        },
+    )
+    .await
+    .unwrap();
+    let task = runner.start(Some("ordinary prompt".into()));
+    wait_for_notify(&entered, "gated ordinary requested compaction").await;
+    assert!(handle.goal_command(GoalCommand::Action(action.clone())));
+    release.notify_one();
+    match action {
+        crate::agent::GoalAction::Pause => {
+            wait_for_goal(&handle, |goal| {
+                goal.map(|goal| goal.status) == Some(GoalStatus::Paused)
+            })
+            .await;
+        }
+        crate::agent::GoalAction::Resume => {
+            wait_for_log_event(
+                &handle,
+                |event| matches!(event, AgentEvent::Error(text) if text.contains("cannot resume")),
+            )
+            .await;
+        }
+        other => panic!("unexpected action: {other:?}"),
+    }
+    wait_for_status(&mut handle.status(), |status| {
+        matches!(status, SessionStatus::Idle)
+    })
+    .await;
+    assert!(
+        handle.snapshot().iter().any(|event| matches!(
+            event,
+            AgentEvent::AssistantText(text) if text == "ordinary final answer"
+        )),
+        "the queued Goal command must not drop the ordinary turn's final answer"
+    );
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            3,
+            "ordinary tool call, requested compaction, then the ordinary final answer; no Goal request"
+        );
+        assert!(
+            calls[2].iter().any(|message| matches!(
+                message,
+                Message::User { content, .. } if content == "ordinary prompt"
+            )),
+            "the resumed request belongs to the ordinary user turn: {:?}",
+            calls[2]
+        );
+        assert!(
+            calls[2].iter().all(|message| !matches!(
+                message,
+                Message::User { content, .. } if content.starts_with("[goal continuation]")
+            )),
+            "the resumed request must not be a Goal automatic request: {:?}",
+            calls[2]
+        );
+    }
+    assert!(
+        !handle.snapshot().iter().any(|event| matches!(
+            event,
+            AgentEvent::AssistantText(text) if text == "unexpected extra goal request"
+        )),
+        "no automatic Goal request may follow the ordinary final answer"
+    );
+    drop(handle);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn oracle127_ordinary_requested_compaction_queued_pause_still_answers() {
+    oracle127_ordinary_requested_compaction_goal_command_resumes(
+        crate::agent::GoalAction::Pause,
+        "oracle127-ordinary-compact-pause",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn oracle127_ordinary_requested_compaction_queued_invalid_resume_still_answers() {
+    oracle127_ordinary_requested_compaction_goal_command_resumes(
+        crate::agent::GoalAction::Resume,
+        "oracle127-ordinary-compact-resume",
+    )
+    .await;
+}
+
+/// A real prompt queued behind a Goal maintenance command during an ordinary
+/// model-requested compaction keeps priority: the prompt owns the next user
+/// turn and no synthetic Goal request precedes or replaces it.
+#[tokio::test]
+async fn oracle127_ordinary_requested_compaction_goal_command_keeps_prompt_priority() {
+    let temp = tempfile::tempdir().unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let session = "oracle127-ordinary-compact-prompt-priority";
+    let mut agent = Agent::new(
+        Box::new(GatedContextCaptureModel {
+            replies: VecDeque::from(vec![
+                (
+                    AssistantMessage {
+                        content: None,
+                        tool_calls: vec![ToolCall {
+                            id: "compact".into(),
+                            name: "request_compaction".into(),
+                            arguments: "{}".into(),
+                        }],
+                        reasoning: None,
+                    },
+                    Some(Usage::default()),
+                ),
+                (
+                    assistant_reply("ordinary prompt priority summary"),
+                    Some(Usage::default()),
+                ),
+                (
+                    assistant_reply("real prompt answer"),
+                    Some(Usage::default()),
+                ),
+                (
+                    assistant_reply("unexpected extra goal request"),
+                    Some(Usage::default()),
+                ),
+            ]),
+            block_call: 2,
+            entered: entered.clone(),
+            release: release.clone(),
+            calls: calls.clone(),
+            call_count: 0,
+        }),
+        vec![
+            Box::new(crate::tools::RequestCompaction),
+            Box::new(KeepAliveTool { sender: None }),
+        ],
+    );
+    history_for_compaction(&mut agent);
+    let (runner, handle) = SessionRunner::new_with_bootstrap(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        session.into(),
+        IdlePolicy::WaitForInput,
+        SessionBootstrap {
+            recovery_tasks: vec![],
+            legacy: false,
+            initial_entries: vec![test_goal_entry()],
+        },
+    )
+    .await
+    .unwrap();
+    let task = runner.start(Some("ordinary prompt".into()));
+    wait_for_notify(&entered, "gated ordinary requested compaction").await;
+    assert!(handle.goal_command(GoalCommand::Action(crate::agent::GoalAction::Pause)));
+    handle.prompt("real prompt");
+    release.notify_one();
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::AssistantText(text) if text == "real prompt answer"),
+    )
+    .await;
+    wait_for_status(&mut handle.status(), |status| {
+        matches!(status, SessionStatus::Idle)
+    })
+    .await;
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            3,
+            "ordinary tool call, requested compaction, then the real prompt turn"
+        );
+        assert!(
+            calls[2].iter().any(|message| matches!(
+                message,
+                Message::User { content, .. } if content == "real prompt"
+            )),
+            "the queued real prompt owns the next request: {:?}",
+            calls[2]
+        );
+    }
+    assert!(matches!(handle.goal(), Some(goal) if goal.status == GoalStatus::Paused));
+    assert!(
+        !handle.snapshot().iter().any(|event| matches!(
+            event,
+            AgentEvent::AssistantText(text) if text == "unexpected extra goal request"
+        )),
+        "no automatic Goal request may run before the real prompt"
+    );
+    drop(handle);
+    task.join().await.unwrap();
+}
+
+/// #127 follow-up: an ordinary tool turn whose requested compaction completes
+/// must still deliver its final answer when a `/goal continue` queued during
+/// that compaction is rejected for lack of an active goal.
+#[tokio::test]
+async fn oracle127_ordinary_requested_compaction_rejected_continue_still_answers() {
+    let temp = tempfile::tempdir().unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let session = "oracle127-ordinary-compact-rejected-continue";
+    let mut agent = Agent::new(
+        Box::new(GatedContextCaptureModel {
+            replies: VecDeque::from(vec![
+                (
+                    AssistantMessage {
+                        content: None,
+                        tool_calls: vec![ToolCall {
+                            id: "compact".into(),
+                            name: "request_compaction".into(),
+                            arguments: "{}".into(),
+                        }],
+                        reasoning: None,
+                    },
+                    Some(Usage::default()),
+                ),
+                (
+                    assistant_reply("rejected continue summary"),
+                    Some(Usage::default()),
+                ),
+                (
+                    assistant_reply("ordinary answer after rejected continue"),
+                    Some(Usage::default()),
+                ),
+                (
+                    assistant_reply("unexpected goal request without an active goal"),
+                    Some(Usage::default()),
+                ),
+            ]),
+            block_call: 2,
+            entered: entered.clone(),
+            release: release.clone(),
+            calls: calls.clone(),
+            call_count: 0,
+        }),
+        vec![
+            Box::new(crate::tools::RequestCompaction),
+            Box::new(KeepAliveTool { sender: None }),
+        ],
+    );
+    history_for_compaction(&mut agent);
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        session.into(),
+        IdlePolicy::WaitForInput,
+    );
+    let task = runner.start(Some("ordinary prompt without goal".into()));
+    wait_for_notify(&entered, "gated ordinary requested compaction").await;
+    assert!(handle.continue_goal(crate::agent::GoalContinuationBudget::Turns(1)));
+    release.notify_one();
+    wait_for_log_event(&handle, |event| {
+        matches!(
+            event,
+            AgentEvent::Error(text) if text.contains("goal continuation requires an active goal")
+        )
+    })
+    .await;
+    wait_for_status(&mut handle.status(), |status| {
+        matches!(status, SessionStatus::Idle)
+    })
+    .await;
+    assert!(
+        handle.snapshot().iter().any(|event| matches!(
+            event,
+            AgentEvent::AssistantText(text) if text == "ordinary answer after rejected continue"
+        )),
+        "rejecting the queued Continue must not drop the ordinary final answer"
+    );
+    let continuation = handle.goal_continuation();
+    assert_eq!(continuation.state, crate::agent::GoalContinuationState::Off);
+    assert!(handle.goal().is_none());
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            3,
+            "ordinary tool call, requested compaction, then the ordinary final answer"
+        );
+        assert!(
+            calls[2].iter().any(|message| matches!(
+                message,
+                Message::User { content, .. } if content == "ordinary prompt without goal"
+            )),
+            "the resumed request belongs to the ordinary user turn: {:?}",
+            calls[2]
+        );
+        assert_eq!(
+            notices_in_request(&calls[2]),
+            0,
+            "the ordinary resumed request must not carry a Goal turn notice"
+        );
+    }
+    assert!(
+        !handle.snapshot().iter().any(|event| matches!(
+            event,
+            AgentEvent::AssistantText(text) if text == "unexpected goal request without an active goal"
+        )),
+        "a rejected Continue must not fabricate an automatic Goal request"
+    );
+    drop(handle);
+    task.join().await.unwrap();
+}
+
+/// #127 follow-up: a valid Continue(1r) queued during an ordinary turn's
+/// requested compaction must arm the driver without replacing that turn: the
+/// ordinary final answer runs first (no Goal notice, no budget charge), then
+/// exactly one automatic Goal turn runs and spends the single turn.
+#[tokio::test]
+async fn oracle127_ordinary_requested_compaction_continue_answers_then_runs_goal_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let session = "oracle127-ordinary-compact-continue";
+    let mut agent = Agent::new(
+        Box::new(GatedContextCaptureModel {
+            replies: VecDeque::from(vec![
+                (
+                    AssistantMessage {
+                        content: None,
+                        tool_calls: vec![ToolCall {
+                            id: "compact".into(),
+                            name: "request_compaction".into(),
+                            arguments: "{}".into(),
+                        }],
+                        reasoning: None,
+                    },
+                    Some(Usage::default()),
+                ),
+                (
+                    assistant_reply("ordinary continue summary"),
+                    Some(Usage::default()),
+                ),
+                (
+                    assistant_reply("ordinary answer before automatic goal"),
+                    Some(Usage::default()),
+                ),
+                (
+                    assistant_reply("automatic goal answer"),
+                    Some(Usage::default()),
+                ),
+                (
+                    assistant_reply("unexpected second automatic goal answer"),
+                    Some(Usage::default()),
+                ),
+            ]),
+            block_call: 2,
+            entered: entered.clone(),
+            release: release.clone(),
+            calls: calls.clone(),
+            call_count: 0,
+        }),
+        vec![
+            Box::new(crate::tools::RequestCompaction),
+            Box::new(KeepAliveTool { sender: None }),
+        ],
+    );
+    history_for_compaction(&mut agent);
+    let (runner, handle) = SessionRunner::new_with_bootstrap(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        session.into(),
+        IdlePolicy::WaitForInput,
+        SessionBootstrap {
+            recovery_tasks: vec![],
+            legacy: false,
+            initial_entries: vec![test_goal_entry()],
+        },
+    )
+    .await
+    .unwrap();
+    let task = runner.start(Some("ordinary prompt with active goal".into()));
+    wait_for_notify(&entered, "gated ordinary requested compaction").await;
+    assert!(handle.continue_goal(crate::agent::GoalContinuationBudget::Turns(1)));
+    release.notify_one();
+    wait_for_status(&mut handle.status(), |status| {
+        matches!(status, SessionStatus::Idle)
+    })
+    .await;
+    let snapshot = handle.snapshot();
+    assert!(
+        snapshot.iter().any(|event| matches!(
+            event,
+            AgentEvent::AssistantText(text) if text == "ordinary answer before automatic goal"
+        )),
+        "the ordinary turn must finish before the automatic Goal turn"
+    );
+    assert!(
+        snapshot.iter().any(|event| matches!(
+            event,
+            AgentEvent::AssistantText(text) if text == "automatic goal answer"
+        )),
+        "the valid Continue must start one automatic Goal turn after the ordinary answer"
+    );
+    assert!(
+        !snapshot.iter().any(|event| matches!(
+            event,
+            AgentEvent::AssistantText(text) if text == "unexpected second automatic goal answer"
+        )),
+        "1r must allow exactly one automatic Goal turn"
+    );
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            4,
+            "ordinary tool call, requested compaction, ordinary final answer, then one Goal turn"
+        );
+        assert!(
+            calls[2].iter().any(|message| matches!(
+                message,
+                Message::User { content, .. } if content == "ordinary prompt with active goal"
+            )),
+            "the third request belongs to the ordinary user turn: {:?}",
+            calls[2]
+        );
+        assert_eq!(
+            notices_in_request(&calls[2]),
+            0,
+            "the ordinary resumed request must not be polluted by a Goal notice"
+        );
+        assert_eq!(
+            notices_in_request(&calls[3]),
+            1,
+            "the one fresh automatic Goal turn carries exactly one Goal notice"
+        );
+    }
+    let continuation = wait_for_continuation(&handle, |c| {
+        c.state == crate::agent::GoalContinuationState::Stopped
+    })
+    .await;
+    assert_eq!(
+        continuation.unit,
+        Some(crate::agent::GoalContinuationUnit::Turns)
+    );
+    assert_eq!(continuation.total, Some(1));
+    assert_eq!(continuation.remaining, Some(0));
+    assert_eq!(continuation.reason.as_deref(), Some("turn limit reached"));
+    assert_eq!(
+        goal_notice_history(temp.path(), session).await.len(),
+        1,
+        "exactly one durable Goal turn notice is written"
+    );
+    drop(handle);
+    task.join().await.unwrap();
+}
