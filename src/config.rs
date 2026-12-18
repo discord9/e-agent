@@ -40,6 +40,11 @@ pub struct Config {
     /// Optional `[bash]` policy (foreground bash timeout).
     #[serde(default)]
     bash: Option<BashConfig>,
+    /// Optional global `[github]` switch section. Global-only: a project
+    /// `[github]` section is white-listed in `ProjectConfig` but ignored, so
+    /// a workspace file cannot enable or override the switch.
+    #[serde(default)]
+    github: Option<GithubConfig>,
     /// Optional `[acp]` section: the external ACP (Agent Client Protocol)
     /// stdio agent behind the main session's `acp_prompt` tool. Absent = no
     /// tool (opt-in, like a `[web_search]` without a usable credential).
@@ -139,6 +144,16 @@ pub const DEFAULT_BASH_TIMEOUT_SECS: u64 = 30;
 pub struct CodeModeConfig {
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// Global `[github]` feature switches.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GithubConfig {
+    /// Whether `POST /api/github/notifications` is enabled (default true).
+    /// Read only at server startup, so a change requires a restart.
+    #[serde(default = "default_true")]
+    pub notifications: bool,
 }
 
 /// The `[tui]` section: submit/newline key mapping. A project-level
@@ -777,8 +792,8 @@ impl Config {
     /// keep their workspace-aware resolvers (`resolve_sandbox`,
     /// `resolve_background_timeout`, `resolve_bash_timeout`), which read
     /// the project file themselves and apply per-key overrides. The
-    /// remaining sections (`providers`, `web_search`, `session`) stay
-    /// global-only — a project file that carries them is accepted for
+    /// remaining sections (`providers`, `web_search`, `session`, `github`)
+    /// stay global-only — a project file that carries them is accepted for
     /// compatibility but the sections are ignored. `[acp]` is global-only
     /// too, but is NOT white-listed: it names a program to spawn, so a
     /// project `[acp]` fails `deny_unknown_fields` instead of being
@@ -1140,6 +1155,17 @@ impl Config {
     pub fn code_mode_enabled(&self) -> bool {
         self.code_mode.as_ref().is_some_and(|c| c.enabled)
     }
+
+    /// Whether the global `[github] notifications` switch leaves
+    /// `POST /api/github/notifications` enabled: an absent section or field
+    /// defaults to true, and only an explicit `false` disables it. The
+    /// server combines this at startup with `E_AGENT_GITHUB_NOTIFICATIONS=0`.
+    pub fn github_notifications_enabled(&self) -> bool {
+        self.github
+            .as_ref()
+            .is_none_or(|github| github.notifications)
+    }
+
     /// The session backend from `[session] backend`, defaulting to Sqlite
     /// (`<workspace>/.e-agent/sessions.db`).
     pub fn session_backend(&self) -> SessionBackend {
@@ -1527,9 +1553,10 @@ pub fn resolve_background_timeout(
 /// below: the merged ones (`default`, `[models]`, `[mcp]`, `[roles]`,
 /// `[tui]`, `[pet]`, `[ref_abbr]`) are applied by `merged_with_project`; `[sandbox]`, `[bash]`,
 /// `[background]` is consumed by its own workspace-aware resolver; and `[providers]`, `[web_search]`,
-/// `[session]` are white-listed for compatibility — they parse but stay
-/// global-only and are silently ignored by the project layer (a project
-/// file that carried them before this strictness was added keeps starting).
+/// `[session]`, `[github]` are white-listed for compatibility — they parse
+/// but stay global-only and are silently ignored by the project layer (a
+/// project file that carried them before this strictness was added keeps
+/// starting).
 /// `[acp]` is deliberately absent from this list: it names a program to
 /// spawn, so a project file carrying it is refused rather than ignored.
 #[derive(Deserialize)]
@@ -1569,6 +1596,8 @@ struct ProjectConfig {
     web_search: Option<WebSearch>,
     #[allow(dead_code)]
     session: Option<SessionConfig>,
+    #[allow(dead_code)]
+    github: Option<GithubConfig>,
     #[serde(skip)]
     diagnostic_source: Option<toml::Value>,
 }
@@ -2160,7 +2189,7 @@ fn classify_source_edit_with_snapshots(
             }
             return ("effective", None);
         }
-        if matches!(section, "providers" | "web_search" | "session") {
+        if matches!(section, "providers" | "web_search" | "session" | "github") {
             return ("shadowed", Some("project compatibility section is ignored"));
         }
         if section == "tui" {
@@ -2218,7 +2247,7 @@ fn classify_source_edit_with_snapshots(
     }
     if matches!(
         section,
-        "session" | "web_search" | "code_mode" | "tui" | "acp"
+        "session" | "web_search" | "code_mode" | "tui" | "acp" | "github"
     ) {
         return ("shadowed", Some("setting requires restart"));
     }

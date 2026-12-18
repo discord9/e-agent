@@ -1021,6 +1021,12 @@ impl Shared {
 pub struct SessionHandle {
     shared: Arc<Mutex<Shared>>,
     commands: mpsc::UnboundedSender<SessionCommand>,
+    /// The agent's background ingress — the same channel the PR watcher sends
+    /// its `AgentEvent::Notice` into. A server-level watcher (GitHub account
+    /// notifications) delivers one automatic Notice here; the runner commits
+    /// it as a durable `Notice` at its next safe point and arms one ordinary
+    /// turn, never interrupting a busy turn.
+    background: mpsc::UnboundedSender<AgentEvent>,
 }
 
 /// Non-owning live command endpoint. It cannot keep a runner alive.
@@ -1159,6 +1165,31 @@ impl SessionHandle {
             shared: Arc::downgrade(&self.shared),
             commands: self.commands.downgrade(),
         }
+    }
+    /// The one admission gate every prompt/notice submission uses: the
+    /// runner has not finalized and its command channel is still open.
+    fn admits(&self, shared: &Shared) -> bool {
+        shared.commands_open && !self.commands.is_closed()
+    }
+    /// Whether this live endpoint currently satisfies the same admission
+    /// condition a prompt or automatic notice must pass. A finished runner
+    /// and a handle whose command receiver is gone both answer `false`.
+    pub(crate) fn is_admitting(&self) -> bool {
+        let shared = self.shared.lock().unwrap();
+        self.admits(&shared)
+    }
+    /// Deliver one automatic background `Notice` through the session's
+    /// existing background ingress (the PR watcher's channel). The runner
+    /// commits it at its next safe point as a durable `SessionEntry::Notice`
+    /// and arms one ordinary turn; a busy turn is never interrupted or
+    /// preempted. `false` means the session is no longer accepting work or
+    /// its runner is gone.
+    pub fn submit_automatic_notice(&self, text: String) -> bool {
+        let shared = self.shared.lock().unwrap();
+        if !self.admits(&shared) {
+            return false;
+        }
+        self.background.send(AgentEvent::Notice(text)).is_ok()
     }
     /// Admit an agent message without turning it into a human prompt. The
     /// shared admission lock also serializes against finalization.
@@ -1681,6 +1712,8 @@ impl SessionHandle {
 #[cfg(test)]
 pub(crate) struct TestSessionEmitter {
     shared: Arc<Mutex<Shared>>,
+    /// Keeps the test handle's background ingress open for its lifetime.
+    _background: mpsc::UnboundedReceiver<AgentEvent>,
 }
 #[cfg(test)]
 impl TestSessionEmitter {
@@ -1755,12 +1788,17 @@ pub(crate) fn session_test_channel() -> (
         supports_vision: true,
     }));
     let (commands, receiver) = mpsc::unbounded_channel();
+    let (background, background_receiver) = mpsc::unbounded_channel();
     (
         SessionHandle {
             shared: shared.clone(),
             commands,
+            background,
         },
-        TestSessionEmitter { shared },
+        TestSessionEmitter {
+            shared,
+            _background: background_receiver,
+        },
         receiver,
     )
 }
@@ -2270,6 +2308,7 @@ impl SessionRunner {
         let handle = SessionHandle {
             shared: shared.clone(),
             commands: tx,
+            background: agent.background_sender(),
         };
         agent.set_session_handle(&session, handle.clone());
         (

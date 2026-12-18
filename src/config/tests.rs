@@ -1940,6 +1940,9 @@ timeout_secs = 1800
 [bash]
 timeout_secs = 30
 
+[github]
+notifications = false
+
 [tui]
 submit = "enter"
 newline = "alt+enter"
@@ -1973,6 +1976,7 @@ EE = "https://github.com/GreptimeTeam/greptimedb-enterprise"
     assert!(config.session.is_some());
     assert!(config.background.is_some());
     assert!(config.bash.is_some());
+    assert!(!config.github_notifications_enabled());
     assert!(config.tui.is_some());
     assert!(config.pet.is_some());
     assert_eq!(
@@ -2847,10 +2851,111 @@ model = "k3"
 }
 
 #[test]
+fn github_notifications_switch_defaults_on_and_parses_false() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // Absent [github] section: enabled.
+    let absent = Config::from_path(&write_config(temp.path(), "")).unwrap();
+    assert!(absent.github_notifications_enabled());
+
+    // Present [github] with the field omitted: enabled.
+    let omitted = Config::from_path(&write_config(temp.path(), "[github]\n")).unwrap();
+    assert!(omitted.github_notifications_enabled());
+
+    // Explicit true: enabled.
+    let on = Config::from_path(&write_config(
+        temp.path(),
+        "[github]\nnotifications = true\n",
+    ))
+    .unwrap();
+    assert!(on.github_notifications_enabled());
+
+    // Explicit false: disabled.
+    let off = Config::from_path(&write_config(
+        temp.path(),
+        "[github]\nnotifications = false\n",
+    ))
+    .unwrap();
+    assert!(!off.github_notifications_enabled());
+
+    // A misspelled key is refused instead of silently ignored.
+    let error = Config::from_path(&write_config(
+        temp.path(),
+        "[github]\nnotification = false\n",
+    ))
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("unknown field"), "{error:#}");
+}
+
+#[test]
+fn merged_with_project_github_is_global_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path().join("ws");
+    std::fs::create_dir_all(ws.join(".e-agent")).unwrap();
+
+    // A project [github] cannot re-enable a globally disabled switch.
+    let disabled = Config::from_path(&write_config(
+        temp.path(),
+        "[github]\nnotifications = false\n",
+    ))
+    .unwrap();
+    std::fs::write(
+        ws.join(".e-agent/config.toml"),
+        "[github]\nnotifications = true\n",
+    )
+    .unwrap();
+    let merged = disabled.merged_with_project(&ws).unwrap();
+    assert!(
+        !merged.github_notifications_enabled(),
+        "a workspace [github] section must not enable or override the global switch"
+    );
+
+    // A project [github] cannot disable an enabled global switch either.
+    let enabled = Config::from_path(&write_config(
+        temp.path(),
+        "[github]\nnotifications = true\n",
+    ))
+    .unwrap();
+    std::fs::write(
+        ws.join(".e-agent/config.toml"),
+        "[github]\nnotifications = false\n",
+    )
+    .unwrap();
+    let merged = enabled.merged_with_project(&ws).unwrap();
+    assert!(
+        merged.github_notifications_enabled(),
+        "a workspace [github] section must not override the global switch"
+    );
+
+    // With no global setting, the default stays enabled even if the
+    // workspace writes notifications = false.
+    let absent = Config::from_path(&write_config(temp.path(), "")).unwrap();
+    std::fs::write(
+        ws.join(".e-agent/config.toml"),
+        "[github]\nnotifications = false\n",
+    )
+    .unwrap();
+    let merged = absent.merged_with_project(&ws).unwrap();
+    assert!(
+        merged.github_notifications_enabled(),
+        "a workspace cannot change the global-only default"
+    );
+
+    // Unknown keys inside a project [github] are still rejected.
+    std::fs::write(
+        ws.join(".e-agent/config.toml"),
+        "[github]\nnotification = true\n",
+    )
+    .unwrap();
+    let error = absent.merged_with_project(&ws).unwrap_err();
+    assert!(format!("{error:#}").contains("unknown field"), "{error:#}");
+}
+
+#[test]
 fn project_config_white_lists_global_only_sections() {
-    // `[providers]`, `[web_search]` and `[session]` are legal TOML
-    // sections that a project file must not carry — but they were silently
-    // ignored before deny_unknown_fields, so they stay white-listed
+    // `[providers]`, `[web_search]`, `[session]` and `[github]` are legal
+    // TOML sections that a project file must not carry — but they were
+    // silently ignored before deny_unknown_fields, so they stay white-listed
     // (parsed, never merged) instead of breaking existing project files.
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(temp.path().join("key"), "key").unwrap();
@@ -2878,6 +2983,8 @@ api_key_file = "key"
 api_key_file = "key"
 [session]
 backend = "jsonl"
+[github]
+notifications = false
 "#,
     )
     .unwrap();
@@ -2894,12 +3001,13 @@ backend = "jsonl"
         "https://test.test/v1"
     );
     assert!(!merged.providers.contains_key("project"));
-    // Global web_search / session are untouched (they were absent).
+    // Global web_search / session / github are untouched (they were absent).
     assert!(merged.web_search_key().unwrap().is_none());
     assert!(matches!(
         merged.session_backend(),
         SessionBackend::Sqlite { path: None }
     ));
+    assert!(merged.github_notifications_enabled());
 }
 
 #[test]
@@ -3633,6 +3741,26 @@ writable_paths = ["./p"]
         )
         .0,
         "shadowed"
+    );
+    assert_eq!(
+        classify_source_edit(
+            "global",
+            &["github".into(), "notifications".into()],
+            Some(&global),
+            Some(&project),
+            None
+        ),
+        ("shadowed", Some("setting requires restart"))
+    );
+    assert_eq!(
+        classify_source_edit(
+            "project",
+            &["github".into(), "notifications".into()],
+            Some(&global),
+            Some(&project),
+            None
+        ),
+        ("shadowed", Some("project compatibility section is ignored"))
     );
     assert_eq!(
         classify_source_edit(

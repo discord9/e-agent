@@ -91,9 +91,10 @@ reasoning_effort = "high"
 | `[session].backend` | `sqlite` (default), `jsonl`, or `greptime` |
 | `[roles]` | role → model profile routing |
 | `[bash].timeout_secs`, `[background].timeout_secs` | command timeouts |
+| `[github].notifications` | GitHub notifications switch: `POST`/`PUT /api/github/notifications` and the automatic linked-session notices (default true; global-only; server restart required) |
 
 A workspace `.e-agent/config.toml` may add or override models, roles, MCP servers, `[bash]`, and `[background]`; it cannot define
-providers or the session backend. `--model`, `--base-url`, `--profile` override for one run.
+providers, the session backend, or `[github]` (a project `[github]` section is ignored). `--model`, `--base-url`, `--profile` override for one run.
 
 ## Safety boundaries
 
@@ -365,7 +366,8 @@ The `/api` surface (JSON except SSE):
 | GET | `/api/sessions/{id}/refs/status` | only `?refresh=1` asks `gh`; default and `cache_only=1` (wins over refresh) return the last observation (state, `blocked`, `state_age_secs`, `watching: "stopped"` + `reason` when stopped) without `gh`; stack entries add `layers` (`{number, state, draft, title, head_ref}`, bottom → top, absent when unread); sidebar `refs[]` never carries them |
 | POST | `/api/sessions/{id}/refs/watch` | "check now": wake the live session's PR watcher for one ordinary poll (202 `woken` / `nothing` / `rate-limited`, 409 when there is no watcher) |
 | GET | `/api/refs/search?number=29` | ids of this workspace's sessions whose stored link IS PR/issue 29 (`…/pull/29` or `…/issues/29`); `supported: false` on JSONL — the sidebar filter's number union |
-| POST | `/api/github/notifications` | GitHub personal unread notifications; **on by default**, disabled by the startup env `E_AGENT_GITHUB_NOTIFICATIONS=0`; see [GitHub notifications](#github-notifications) |
+| GET/POST | `/api/github/notifications` | GitHub account notifications from the shared incremental read; **on by default**, disabled by global `[github] notifications = false` or the startup env `E_AGENT_GITHUB_NOTIFICATIONS=0` (server restart required); responses include `items[].delivered`, optional `items[].delivery_pending`, and `read_pending`; see [GitHub notifications](#github-notifications) |
+| PUT | `/api/github/notifications` | 「全部已读」: explicit authenticated whole-account mark-read (no request body; the server picks the UTC cutoff when the request arrives, including undisplayed history) — the only GitHub write. The authenticated handler returns `200` JSON (`read_pending`, `error`); `205` confirmed / `202` accepted-but-unconfirmed are GitHub's responses, and an unconfirmed write is never auto-resent; same switch; see [GitHub notifications](#github-notifications) |
 
 Answering a waiting question posts `{"text", "call_id"}` for one question, or `{"answers": [{"id", "text"}, …], "call_id"}` for several: a blocking `request_user_input` call may
 ask up to 8 questions, each its own card, submitted at once (missing/repeated/invented ids are a
@@ -376,18 +378,38 @@ and submit after the last.
 
 ### GitHub notifications
 
-`POST /api/github/notifications` reports the unread notifications of the GitHub account that `gh` is logged in as. It is **on by default**: the server enables it unless the explicit startup environment value `E_AGENT_GITHUB_NOTIFICATIONS=0` is present (changing the environment after startup has no effect), and while disabled it returns `enabled: false` without running `gh`. It is read-only, but every client holding the API token can read that `gh` account's notifications, including private-repository activity (one token, no per-user isolation); on a shared service, set `E_AGENT_GITHUB_NOTIFICATIONS=0` at startup unless every API client may see those private notifications.
+`POST /api/github/notifications` reports the notifications of the GitHub account that `gh` is logged in as from the server's shared incremental read described below; the authenticated `PUT` form (no request body) is the user's explicit「全部已读」GitHub write. The same switch enables the automatic linked-session notices (`[自动检测 · 非用户消息]`, an ordinary model turn by default) described below; both are **on by default**. To turn them off in the global config (`$XDG_CONFIG_HOME/e-agent/config.toml`, fallback `~/.config/e-agent/config.toml`):
 
-When enabled, a request triggers at most one cached, read-only `gh api --hostname github.com --include --method GET 'notifications?per_page=100'` on the existing `gh` login — no shell, 15 s timeout, first page only, every notification reason and subject kind. Concurrent requests and cancelled clients share the same in-flight fetch; the cache is server-level and in memory only (no persistence, no background polling thread). Switching or logging out the `gh` account requires restarting the server to clear the old in-memory cache; until then cached items and `Last-Modified` belong to the previous account. The stored `Last-Modified` is sent verbatim as `If-Modified-Since`; a `304` keeps the last items; `X-Poll-Interval` is honoured with a 60 s floor; `Retry-After`, `X-RateLimit-Reset`, and exponential backoff pause refreshes (failures wait for the largest applicable constraint); failures keep the last successful items. Refreshes never read bodies, never query individual items, and never mark anything read.
+```toml
+[github]
+notifications = false   # default true; read at server startup, so restart the server after changing it
+```
+
+Omitted or `notifications = true` keeps it enabled. **Priority and restart:** the endpoint is enabled only when global `[github] notifications` is `true` or omitted **and** the startup environment value `E_AGENT_GITHUB_NOTIFICATIONS=0` is absent. `E_AGENT_GITHUB_NOTIFICATIONS=0` still forces it off even when TOML says `true`; any other environment value (including `1`) never overrides the TOML value. Both the global config switch and the environment are read only at server startup — changing either requires a server restart. A workspace `.e-agent/config.toml` cannot enable or override this global-only switch (its `[github]` section is ignored). While disabled it returns `enabled: false` without running `gh`. Polling and Agent delivery are read-only — Agent delivery does not mark GitHub read; the only GitHub-side write is the explicit authenticated「全部已读」`PUT /api/github/notifications` described below. Every client holding the API token can read that `gh` account's notifications, including private-repository activity, and can invoke the whole-account「全部已读」write (one token, no per-user isolation); on a shared service, set `[github] notifications = false` or `E_AGENT_GITHUB_NOTIFICATIONS=0` at startup unless every API client may see and mark those notifications read.
+
+When enabled, the account-level read — a shared `gh api --hostname github.com --include --method GET 'notifications?all=true&since=<startup-time>&per_page=50'` on the existing `gh` login (no shell, 15 s timeout, all reasons and subject kinds) — serves this endpoint and the independent watcher; concurrent requests and the watcher coalesce onto one in-flight fetch. State is server-level and in memory only (no persistence; lost on restart). The `since` window starts at server startup and moves only on a successful fetch: successful windows overlap and `(id, updated_at)` dedupe absorbs the boundary repeats, while a failed fetch keeps the last items and the error summary and does not advance the window. Additional pages are followed only as needed (`Link: rel="next"`), not as a complete-history backfill. `X-Poll-Interval` is honoured with a 60 s floor; `Retry-After`, `X-RateLimit-Reset`, and exponential backoff pause refreshes. Reads do not fetch bodies or individual items. Switching or logging out the `gh` account requires restarting the server to clear the retained in-memory state; until then items and the window belong to the previous account.
+
+**Automatic detection (default on).** While the bell view is visible, that page drives `POST /api/github/notifications` refreshes; the independent server watcher queries GitHub only while at least one live main session has a stored link that normalizes to a GitHub pull request or issue, and makes zero `gh` queries with none (an explicit `POST` may still query). `since` starts at server startup, so the first fetch is not a silent baseline: every unseen `(id, updated_at)` version updated since startup is a delivery candidate. An updated version may deliver again; the same version is not delivered twice, and dedupe uses the raw pair only, never displayed fields, so identically rendered entries stay separate events in original order.
+
+New notifications are matched at delivery time against every live main session's current stored links by normalized `owner/repo` + PR/issue URL (same identity as session links: owner/repo case-folded, `/pulls/` → `/pull/`, `/issues/`); a removed, replaced, or closed session is neither queried nor delivered to. A matched session gets one batched `[自动检测 · 非用户消息]` notice through the same background Notice safe point as per-link notices: an idle session starts an ordinary model turn, a busy turn waits for its next safe point, unlinked notifications never wake/create/resume a session, and removing a link stops delivery. If a session's stored-link read fails, its pending events stay in memory (never persisted or truncated — the 50-item page is a per-fetch bound, not a lifetime cap) and a retry re-reads that session's current links without querying GitHub; a resolved event is not delivered twice. A removed link, exited session, or shutdown discards the retained events. The notice carries only trusted metadata from the validated link — PR/issue type, `owner/repo#number`, the canonical link, a whitelisted reason label, and a UTC update time; titles, bodies, `raw`, and raw reason strings do not reach the model. The per-link `POST /api/sessions/{id}/refs/watch` and `?refresh=1` checks stay manual and separate.
+
+**CI notifications.** A `CheckSuite` notification with `reason: ci_activity` can wake a linked PR session only if `subject.url` itself is a canonical GitHub API or web PR link for the same repository. GitHub does not guarantee such a link. A missing URL, workflow run link, or check suite link leaves the notification in the bell without waking a session. No PR number is inferred from the title and no extra lookup is made.
+
+**Agent priority, bell, and「全部已读」.** Agent delivery takes priority: the same incremental stream feeds the automatic notices and the web bell, and an already-read item is still delivered once per new version when matched to a live session, but read items do not appear in the bell. The bell keeps only the latest unread entries; an unread entry delivered to an Agent remains viewable with `delivered: true`, while only an unread entry that is still undelivered (`delivered: false` after initial matching, including failed first-match deliveries awaiting retry) lights the red dot. There is no complete-history inbox and no restart catch-up guarantee: `since` resets at each server startup, so older notifications (including downtime) are outside the new window and not replayed; the GitHub inbox link remains available for history. `PUT /api/github/notifications` is the only GitHub write and is sent only by the user's explicit authenticated「全部已读」click (no request body): the server takes the UTC cutoff when it receives that click request and asks GitHub to mark the whole account's notifications before it as read, including undisplayed history. The authenticated `GET`, `POST`, and `PUT` handlers return `200` JSON (`error`, `read_pending`); `205` confirmed success and `202` accepted-but-not-yet-confirmed are GitHub's answers to that upstream write. A `205` clears the cached items up to the cutoff at once; a `202` leaves them in place with `read_pending: true` until a later normal read confirms, and an unconfirmed or failed write is never resent automatically (only another explicit click sends it again). This state lives only in the server's in-memory cache, lost on restart: there is no persistent read-state store, and read state lives on GitHub and is refreshed by later reads. Stopping the server, thread merges, and read-state changes made outside this server are not guaranteed to synchronize in real time.
+
+Stopping the server cancels in-progress notification reads; a disconnecting HTTP client only cancels its own request and never the shared fetch.
 
 ```json
 {"enabled": true,
  "items": [{"id": "…", "repo": "owner/repo", "title": "…", "reason": "…", "kind": "PullRequest",
-            "url": "https://github.com/owner/repo/pull/12", "updated_at": "…"}],
- "retry_after_secs": 60, "has_more": false, "error": null}
+            "url": "https://github.com/owner/repo/pull/12", "updated_at": "…",
+            "delivered": false, "delivery_pending": true,
+            "raw": { "id": "…", "repository": {"full_name": "owner/repo"}, "subject": { … }, … }}],
+ "read_pending": false,
+ "retry_after_secs": 60, "error": null}
 ```
 
-`items` is the first page with all reasons and kinds preserved (no local filtering); `retry_after_secs` is when the server may next contact GitHub. `url` is only a constructed `https://github.com/...` PR/issue link: any other subject kind, or a link that cannot be safely constructed, falls back to the GitHub inbox `https://github.com/notifications`. `has_more` marks an unfetched next page — open the inbox link for it. `error` is a fixed Chinese summary, never raw `gh` output. Clients call this while the view is visible; the server schedules no polling of its own.
+`items` is the bell's latest-unread view from the same incremental stream (all reasons and kinds preserved; no server-side reason/kind filtering); read items do not appear. `items[].delivered` marks an unread entry already delivered to an Agent (viewable, no red dot); optional `items[].delivery_pending` is true only during initial matching (no red dot yet). A failed attempt awaiting retry is no longer pending for display and counts toward the red dot while unread. `read_pending` is `true` while an accepted「全部已读」write is not yet confirmed by a later read (it is never auto-resent). `retry_after_secs` is when the server may next contact GitHub. `url` is only a constructed `https://github.com/...` PR/issue link; a notification without a validated target falls back to the GitHub inbox `https://github.com/notifications`. `raw` is the complete original object for that one notification item as returned by GitHub — display-only: it is not persisted, not copied into the automatic-delivery queue, and not sent to the model; response headers, credentials, and logs are not included. `error` is a fixed Chinese summary, not raw `gh` output. A visible bell page drives `POST`; the independent watcher polls only while a linked live main session exists.
 
 ## Session links
 
@@ -521,7 +543,7 @@ array stable so forked children can reuse the parent's prompt cache.
 - `OPENAI_MODEL` — model name, default `gpt-4o-mini`.
 - `EXA_API_KEY` — optional; non-whitespace enables `web_search` via Exa Context. `provider = "searxng"` needs no env var: its `base_url` is in
   config. See [Web tools](#web-tools).
-- `E_AGENT_GITHUB_NOTIFICATIONS=0` — optional; read only at server startup. Disables `POST /api/github/notifications`, which is otherwise on by default (one cached, read-only `gh api` fetch per interval). Unset, `1`, or any other value keeps it enabled; `0` disables it with zero `gh` processes. Every API client sees the logged-in `gh` account's notifications, including private repositories, so set `0` on a shared service that must not expose them. Switching or logging out the `gh` account requires a server restart to clear the old in-memory cache. See [GitHub notifications](#github-notifications).
+- `E_AGENT_GITHUB_NOTIFICATIONS=0` — optional; read only at server startup. Forces `POST`/`PUT /api/github/notifications` and the automatic linked-session notices off with zero `gh` processes, even when global `[github] notifications = true`; unset, `1`, or any other value leaves the global `[github] notifications` value in effect (default on). The global config switch and this env value both require a server restart to change. Every API client sees the logged-in `gh` account's notifications, including private repositories, and can invoke whole-account「全部已读」, so set `[github] notifications = false` or `0` on a shared service that must not expose or mark them read. Switching or logging out the `gh` account requires a server restart to clear the old in-memory cache. See [GitHub notifications](#github-notifications).
 - `RUST_BACKTRACE=1` — optional; appends a backtrace to `anyhow` chains (full Rust verbosity). Panics always print a
   forced stack regardless.
 - `RUST_LOG` — optional `tracing` filter; default `e_agent=info` (e.g. `RUST_LOG=e_agent=debug`). Logs are compact, human-readable, stderr, no
@@ -663,9 +685,19 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
 - No stack watcher, GraphQL `stack`/`stackEntry`, per-layer DESCRIBE read, or sidebar layer expansion: one REST
   read on demand by the chip; sidebar `refs[]` carries no `layers` (its layers are ordinary PR links the
   frontend created).
-- GitHub unread notifications are read-only and first-page only: off unless explicitly enabled at startup,
-  no mark-read/state writes, no second-page/per-item/body reads, no local reason/kind filtering, no persistence
-  or background timer, no multi-account selection, and no raw `gh` output in responses.
+- GitHub notifications: on by default (the endpoint and automatic linked-session notices) unless disabled in
+  global `[github] notifications = false` or by startup `E_AGENT_GITHUB_NOTIFICATIONS=0` (restart required); no
+  complete-history inbox and no restart catch-up/replay (each server startup starts a new `since` window), no
+  persistent read-state store (no browser-local cutoffs and no server ledger; the cache is memory-only), no
+  server persistence (items, dedupe, and pending state are lost on restart), no server-side reason/kind filtering,
+  no multi-account selection, no raw `gh` output in responses, and no body/per-item reads. Automatic notices only
+  wake existing linked live main sessions: no session creation/resume, no unlinked delivery, and only validated
+  link metadata plus whitelisted reasons reach the model. Agent delivery does not mark GitHub read; the only
+  GitHub write is the user's explicit「全部已读」`PUT /api/github/notifications` (whole account before the
+  server-received click time cutoff, including undisplayed history; local replies stay `200` JSON, with
+  GitHub's `205`/`202` giving confirmed vs accepted-with-`read_pending`, errors retained, no auto-resend).
+  Failed reads do not advance the incremental window, and pending-retry events are not truncated (the 50-item
+  page is a per-fetch bound, not a lifetime cap).
 - No cross-forge link canonicalization: only GitHub PR/issue/stack URLs fold; a GitLab/plain URL
   keeps its text, so two spellings are two links.
 - No generic "read the parent directory/main checkout" sandbox switch: the read-only view exists
