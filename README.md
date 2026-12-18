@@ -698,6 +698,9 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
 - `api_format` is one two-value enum with one adapter each, not a protocol framework: no sniffing, protocol
   catalog, third wire, or per-format auth; API-key `responses` has no OAuth login/token refresh (401
   reported, not retried).
+- Model-call retries have no configuration surface: the exact Responses overload message
+  (`Our servers are currently overloaded`) uses the fixed whole-request retry budget only before
+  any visible delta streams, while other provider terminal errors surface without retry.
 - `AGENTS.md` loading is workspace-root only: no parent/nested discovery.
 - Subagents are runtime tasks, not processes: no agent-to-agent messaging beyond live parent/child
   `send_message`, no delegation past one level.
