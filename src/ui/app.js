@@ -722,15 +722,16 @@ async function api(path, opts = {}) {
 /* =====================================================================
  * 个人 GitHub 通知（顶栏入口 + 弹层）
  * 按当前 Web 服务（激活 workspace）查询一次，不按会话、不逐条请求；
- * 服务端返回全部 GitHub 未读并带 delivered/delivery_pending，红点只计
- * !delivered && !delivery_pending 的无人接手线程。只有用户点「全部已读」
+ * 服务端仅返回服务启动后增量窗口内的未读通知并带 delivered/delivery_pending，
+ * 红点只计 !delivered && !delivery_pending 的无人接手线程。只有用户点「全部已读」
  * 才通过 apiFor PUT /api/github/notifications（无 body、单次、作用于同一
  * 服务全部 GitHub 通知含未展示历史）提交已读；受理中保留未确认项、不自动
  * 重发写入，错误保留列表和红点。enabled:false / 旧版不支持（404/405/缺
  * enabled 字段）→ 无入口且不重试；启用后仅在页面可见时按服务端
  * retry_after_secs 调度下一次；合法 enabled:true 带 error 也消费
  * items/has_more，仅传输失败/无可用列表保留上次结果并提示，失败重试至少
- * 间隔 60 秒；初始隐藏页等到可见再探测。不创建会话、不触发模型。
+ * 间隔 60 秒；初始隐藏页等到可见再探测。页面不直接创建会话或发模型请求，
+ * 但共享通知刷新可向已关联的活跃会话触发自动投递。
  * ===================================================================*/
 const GITHUB_INBOX_URL = "https://github.com/notifications";
 const GITHUB_NOTIFY_DEFAULT_RETRY = 60;

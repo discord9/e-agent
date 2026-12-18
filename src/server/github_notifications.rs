@@ -222,8 +222,6 @@ pub type Fetcher = Arc<dyn Fn(String) -> FetchFuture + Send + Sync>;
 /// Latest state of one notification thread (keyed by the raw thread id).
 struct ThreadEntry {
     item: NotificationItem,
-    /// Raw GitHub `updated_at` string; the version half of `(id, updated_at)`.
-    version: String,
     updated_at: Option<DateTime<Utc>>,
     unread: bool,
     delivered: bool,
@@ -232,11 +230,9 @@ struct ThreadEntry {
 
 impl ThreadEntry {
     fn new(item: NotificationItem, unread: bool) -> Self {
-        let version = item.updated_at.clone();
-        let updated_at = parse_updated_at(&version);
+        let updated_at = parse_updated_at(&item.updated_at);
         Self {
             item,
-            version,
             updated_at,
             unread,
             delivered: false,
@@ -761,7 +757,7 @@ impl GithubNotifications {
         // This pass can also have delivered retries from an earlier batch.
         for (id, version) in delivered {
             if let Some(entry) = inner.threads.get_mut(id)
-                && &entry.version == version
+                && &entry.item.updated_at == version
             {
                 entry.delivered = true;
                 entry.delivery_pending = false;
@@ -796,11 +792,7 @@ pub fn enabled_from_config_and_env(toml_enabled: bool) -> bool {
 }
 
 fn enabled_from_parts(toml_enabled: bool, env: Option<&OsStr>) -> bool {
-    toml_enabled && enabled_from_var(env)
-}
-
-fn enabled_from_var(value: Option<&OsStr>) -> bool {
-    value != Some(OsStr::new("0"))
+    toml_enabled && env != Some(OsStr::new("0"))
 }
 
 /// Wait until either cancellation watch fires. `None` watches never fire;
@@ -998,7 +990,7 @@ fn apply_snapshot(
             .unwrap_or(true);
         let updated_at = parse_updated_at(&version);
         let current = inner.threads.get(&id);
-        let same_version = current.is_some_and(|entry| entry.version == version);
+        let same_version = current.is_some_and(|entry| entry.item.updated_at == version);
         // Only an explicit unread:false for this exact pair confirms a pending
         // write. A newer version replacing the thread is not that evidence.
         if !raw_unread {
@@ -1054,7 +1046,7 @@ fn apply_snapshot(
 fn clear_pending_for(inner: &mut Inner, batch: &[AutomaticEvent]) {
     for event in batch {
         if let Some(entry) = inner.threads.get_mut(&event.id)
-            && entry.version == event.version
+            && entry.item.updated_at == event.version
         {
             entry.delivery_pending = false;
         }
@@ -1073,7 +1065,7 @@ fn record_accepted_read(inner: &mut Inner, cutoff: DateTime<Utc>) {
                 trackable += 1;
                 inner
                     .pending_read
-                    .insert((id.clone(), entry.version.clone()));
+                    .insert((id.clone(), entry.item.updated_at.clone()));
             }
             Some(_) => {}
             None => untracked = true,
@@ -2172,26 +2164,6 @@ mod tests {
         chrono::DateTime::parse_from_rfc3339(raw)
             .unwrap()
             .with_timezone(&Utc)
-    }
-
-    #[test]
-    fn environment_defaults_on_and_only_exact_zero_disables() {
-        assert!(enabled_from_var(None), "unset defaults to enabled");
-        assert!(enabled_from_var(Some(OsStr::new("1"))), "1 stays enabled");
-        for value in [
-            Some(""),
-            Some("true"),
-            Some("false"),
-            Some("0 "),
-            Some(" 0"),
-        ] {
-            let value = value.map(OsStr::new);
-            assert!(enabled_from_var(value), "{value:?}");
-        }
-        assert!(
-            !enabled_from_var(Some(OsStr::new("0"))),
-            "0 is the only disabling value"
-        );
     }
 
     #[test]

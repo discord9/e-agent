@@ -343,12 +343,13 @@ pub struct AppState {
     /// session_id -> in-flight on-demand generation (desktop pet click on a
     /// cold cache): prevents duplicate generation calls.
     pub summary_pending: Arc<SummaryPending>,
-    /// Server-scoped GitHub unread-notifications cache
-    /// (`POST /api/github/notifications`). On by default; disabled by global
-    /// `[github] notifications = false` or startup
+    /// Server-scoped GitHub notifications cache shared by the automatic
+    /// watcher and `GET`/`POST /api/github/notifications`. On by default;
+    /// disabled by global `[github] notifications = false` or startup
     /// `E_AGENT_GITHUB_NOTIFICATIONS=0`, and disabled instances never spawn
-    /// `gh`. The shared cache coalesces concurrent refreshes into one
-    /// read-only `gh api` call and keeps its last result across failures.
+    /// `gh`. Concurrent reads coalesce onto one account-level incremental `gh`
+    /// window walk since startup and keep the last result across failures;
+    /// only an explicit `PUT /api/github/notifications` writes GitHub.
     pub(crate) github_notifications: Arc<github_notifications::GithubNotifications>,
     /// The store `GET /api/sessions` reads through, opened on the first list
     /// poll and reused for the rest of the server's life. SQLite's `connect`
@@ -16579,14 +16580,11 @@ model = "deepseek-chat"
 
     #[tokio::test]
     async fn github_notifications_post_returns_items_and_serves_repeat_from_cache() {
-        use axum::body::Body;
-        use axum::http::Request;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tower::util::ServiceExt;
 
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_for_fetcher = calls.clone();
-        let fetcher: github_notifications::Fetcher = Arc::new(move |_if_modified_since| {
+        let fetcher: github_notifications::Fetcher = Arc::new(move |_query| {
             let calls = calls_for_fetcher.clone();
             Box::pin(async move {
                 calls.fetch_add(1, Ordering::SeqCst);
@@ -16612,44 +16610,10 @@ model = "deepseek-chat"
                 }
             })
         });
-        let state = Arc::new(AppState {
-            factory: crate::session_factory::SessionFactory::test_factory(std::env::temp_dir()),
-            registry: Arc::new(SessionRegistry::default()),
-            token: "sekrit".to_owned(),
-            meta_store: SessionStore::Jsonl,
-            summaries: Arc::new(Mutex::new(HashMap::new())),
-            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
-            github_notifications: github_notifications::GithubNotifications::with_fetcher(
-                true, fetcher,
-            ),
-            #[cfg(feature = "sqlite")]
-            list_read_store: tokio::sync::OnceCell::new(),
-            shutdown: watch::channel(()).0,
-        });
-        let app = router(state);
-        let post = || {
-            let app = app.clone();
-            async move {
-                let response = app
-                    .oneshot(
-                        Request::builder()
-                            .method("POST")
-                            .uri("/api/github/notifications")
-                            .header(header::AUTHORIZATION, "Bearer sekrit")
-                            .body(Body::empty())
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(response.status(), StatusCode::OK);
-                let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-                    .await
-                    .unwrap();
-                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
-            }
-        };
+        let notifications = github_notifications::GithubNotifications::with_fetcher(true, fetcher);
+        let app = router(app_state_with_notifications(notifications));
 
-        let first = post().await;
+        let first = github_notifications_ok(app.clone(), "POST").await;
         assert_eq!(
             first,
             serde_json::json!({
@@ -16682,7 +16646,7 @@ model = "deepseek-chat"
                 "read_pending": false,
             })
         );
-        let second = post().await;
+        let second = github_notifications_ok(app, "POST").await;
         assert_eq!(second["items"], first["items"]);
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -16697,11 +16661,8 @@ model = "deepseek-chat"
     /// and a cache-served repeat produces none.
     #[tokio::test(start_paused = true)]
     async fn github_notifications_refresh_shares_delivery_and_never_duplicates() {
-        use axum::body::Body;
-        use axum::http::Request;
         use std::collections::VecDeque;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tower::util::ServiceExt;
 
         fn gh_ok(body: serde_json::Value) -> github_notifications::GhReply {
             github_notifications::GhReply {
@@ -16744,42 +16705,9 @@ model = "deepseek-chat"
         let notifications = github_notifications::GithubNotifications::with_fetcher(true, fetcher);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         notifications.set_delivery_sink(tx);
-        let state = Arc::new(AppState {
-            factory: crate::session_factory::SessionFactory::test_factory(std::env::temp_dir()),
-            registry: Arc::new(SessionRegistry::default()),
-            token: "sekrit".to_owned(),
-            meta_store: SessionStore::Jsonl,
-            summaries: Arc::new(Mutex::new(HashMap::new())),
-            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
-            github_notifications: notifications,
-            #[cfg(feature = "sqlite")]
-            list_read_store: tokio::sync::OnceCell::new(),
-            shutdown: watch::channel(()).0,
-        });
-        let app = router(state);
-        let post = || {
-            let app = app.clone();
-            async move {
-                let response = app
-                    .oneshot(
-                        Request::builder()
-                            .method("POST")
-                            .uri("/api/github/notifications")
-                            .header(header::AUTHORIZATION, "Bearer sekrit")
-                            .body(Body::empty())
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(response.status(), StatusCode::OK);
-                let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-                    .await
-                    .unwrap();
-                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
-            }
-        };
+        let app = router(app_state_with_notifications(notifications));
 
-        post().await;
+        github_notifications_ok(app.clone(), "POST").await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let batch = rx
             .try_recv()
@@ -16789,7 +16717,7 @@ model = "deepseek-chat"
         assert_eq!(batch[0].updated_at, "2099-05-01T00:00:00Z");
 
         tokio::time::advance(std::time::Duration::from_secs(60)).await;
-        post().await;
+        github_notifications_ok(app.clone(), "POST").await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         let batch = rx
             .try_recv()
@@ -16798,7 +16726,7 @@ model = "deepseek-chat"
         assert_eq!(batch[0].link, "https://github.com/acme/widget/pull/5");
         assert_eq!(batch[0].updated_at, "2099-05-02T00:00:00Z");
 
-        let cached = post().await;
+        let cached = github_notifications_ok(app, "POST").await;
         assert_eq!(cached["items"][0]["updated_at"], "2099-05-02T00:00:00Z");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(
@@ -18298,6 +18226,26 @@ model = "deepseek-chat"
         })
     }
 
+    async fn github_notifications_ok(app: Router, method: &str) -> serde_json::Value {
+        use tower::util::ServiceExt;
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri("/api/github/notifications")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    }
+
     #[tokio::test]
     async fn github_notifications_manual_mark_read_requires_auth_and_disabled_never_writes() {
         use axum::body::Body;
@@ -18372,11 +18320,8 @@ model = "deepseek-chat"
 
     #[tokio::test]
     async fn github_notifications_put_205_and_202_route_contract() {
-        use axum::body::Body;
-        use axum::http::Request;
         use std::collections::VecDeque;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use tower::util::ServiceExt;
 
         fn gh_reply(status: u16, body: serde_json::Value) -> github_notifications::GhReply {
             github_notifications::GhReply {
@@ -18448,29 +18393,8 @@ model = "deepseek-chat"
             mark_fetcher,
         );
         let app = router(app_state_with_notifications(notifications));
-        let query = |method: &str, app: axum::Router| {
-            let method = method.to_owned();
-            async move {
-                let response = app
-                    .oneshot(
-                        Request::builder()
-                            .method(method.as_str())
-                            .uri("/api/github/notifications")
-                            .header(header::AUTHORIZATION, "Bearer sekrit")
-                            .body(Body::empty())
-                            .unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(response.status(), StatusCode::OK);
-                let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-                    .await
-                    .unwrap();
-                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
-            }
-        };
 
-        let first = query("GET", app.clone()).await;
+        let first = github_notifications_ok(app.clone(), "GET").await;
         assert_eq!(first["items"].as_array().unwrap().len(), 1);
         assert_eq!(first["read_pending"], false);
         assert_eq!(get_calls.load(Ordering::SeqCst), 1);
@@ -18481,7 +18405,7 @@ model = "deepseek-chat"
         );
 
         // 205 Reset Content with an empty body: cache updated synchronously.
-        let cleared = query("PUT", app.clone()).await;
+        let cleared = github_notifications_ok(app.clone(), "PUT").await;
         assert_eq!(mark_calls.load(Ordering::SeqCst), 1);
         assert_eq!(cleared["read_pending"], false);
         assert_eq!(cleared["error"], serde_json::Value::Null);
@@ -18519,9 +18443,9 @@ model = "deepseek-chat"
             mark_fetcher2,
         );
         let app2 = router(app_state_with_notifications(notifications2));
-        let fresh = query("POST", app2.clone()).await;
+        let fresh = github_notifications_ok(app2.clone(), "POST").await;
         assert_eq!(fresh["items"].as_array().unwrap().len(), 1);
-        let accepted = query("PUT", app2.clone()).await;
+        let accepted = github_notifications_ok(app2, "PUT").await;
         assert_eq!(mark_calls2.load(Ordering::SeqCst), 1);
         assert_eq!(accepted["read_pending"], true);
         assert_eq!(
