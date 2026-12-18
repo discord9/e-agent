@@ -21,9 +21,12 @@
   * goal_post_stale_409 —— A 迟到 409 对 B 同样完全 no-op（快照逐字段不变）
   * goal_continue_command —— /goal continue 参数（含 10R/100T 大小写兼容）→
                         正确 POST body + 正安全整数校验 + 帮助口径 + 排队回执
-  * goal_continuation_ui / stale / mobile —— 续跑状态常显/面板/窄屏与慢中继时序
+  * goal_continuation_ui / stale / mobile —— 折叠栏固定单行：goal 状态图标 + objective +
+                        续跑状态图标 + 紧凑预算标签（不限 ∞ / 剩余 12k 或 3轮；完整单位在 aria/title/面板，
+                        单位按后端 tokens/turns；off 无标签），完整续跑/预算/原因在展开面板；
+                        窄屏 objective 省略号截断、预算标签保持可见、不换行不撑高；慢中继时序
   * goal_null_stopped_get —— GET goal:null + continuation.stopped 同一响应不被
-                        goal 更新吞掉、bar 可见并展示停止原因；旧 GET 不覆盖新 live
+                        goal 更新吞掉、bar 仍可见（无目标图标，详情在展开面板）；旧 GET 不覆盖新 live
   * goal_history_continuation —— 历史 goal_continuation 条目渲染可读 notice，
                         不落入未知 JSON
   * goal_continuation_reconnect —— 新连接 snapshot/replay 可用新 stopped 覆盖旧
@@ -47,6 +50,58 @@ def S(id_, parent=None, title=None, active=True):
 
 def goal_bar_text(c):
     return c.ev("(els.goalBar.hidden ? '' : els.goalBar.textContent) || ''")
+
+
+async def goal_bar_state_aria(c):
+    """折叠 bar 唯一的状态图标：只显示字形（▶ active / ⏸ paused / ⛔ blocked /
+    ✓ completed / ○ 无目标），文字语义在 aria-label 里。"""
+    return await c.ev("(() => { const el = els.goalBar.querySelector('.goal-bar-state');"
+                      " return el ? (el.getAttribute('aria-label') || '') : ''; })()")
+
+
+async def goal_bar_state_glyph(c):
+    """折叠 bar 的第一个图标（goal 状态）字形。"""
+    return await c.ev("(() => { const el = els.goalBar.querySelector('.goal-bar-state');"
+                      " return el ? el.textContent : ''; })()")
+
+
+async def goal_bar_cont_aria(c):
+    """折叠 bar 的第二个图标（续跑状态）的 aria-label。"""
+    return await c.ev("(() => { const el = els.goalBar.querySelector('.goal-bar-cont');"
+                      " return el ? (el.getAttribute('aria-label') || '') : ''; })()")
+
+
+async def goal_bar_cont_glyph(c):
+    """折叠 bar 的续跑状态图标字形（● armed / ⏳ waiting / ⏹ stopped / ◦ off）。"""
+    return await c.ev("(() => { const el = els.goalBar.querySelector('.goal-bar-cont');"
+                      " return el ? el.textContent : ''; })()")
+
+
+async def goal_bar_budget_text(c):
+    """折叠 bar 末尾的紧凑预算标签文本（∞ / 12k / 3轮；off 时不存在）。"""
+    return await c.ev("(() => { const el = els.goalBar.querySelector('.goal-bar-budget');"
+                      " return el ? el.textContent : ''; })()")
+
+
+async def goal_bar_budget_aria(c):
+    """折叠 bar 末尾预算标签的 aria-label（完整预算口径：余额/总量/单位或不限）。"""
+    return await c.ev("(() => { const el = els.goalBar.querySelector('.goal-bar-budget');"
+                      " return el ? (el.getAttribute('aria-label') || '') : ''; })()")
+
+
+async def goal_panel_text(c):
+    """折叠 bar 只有「两个状态图标（goal 状态 + 续跑状态）+ objective」；状态
+    文字 / revision / criteria / 续跑 / 预算 / 停止原因都在展开面板里。需要时
+    点开面板取全文，再恢复原状，保持后续点击语义不变。"""
+    was_hidden = await c.ev("els.goalPanel.hidden")
+    if was_hidden:
+        await c.page.locator("#goalBar").click()
+        await c.page.wait_for_function("() => !els.goalPanel.hidden")
+    text = (await c.page.locator("#goalPanel").text_content()) or ""
+    if was_hidden:
+        await c.page.locator("#goalBar").click()
+        await c.page.wait_for_function("() => els.goalPanel.hidden")
+    return text
 
 
 def banner_text(c):
@@ -158,9 +213,12 @@ async def run_goal_crud(c):
     c.check("/goal set：202 文案只宣称「请求已接受」",
             "请求已接受" in await banner_text(c) and "已创建" not in await banner_text(c),
             await banner_text(c))
-    c.check("/goal set：GoalBar 显示新 goal",
-            "修复 oracle blockers" in await goal_bar_text(c)
-            and "[active]" in await goal_bar_text(c), await goal_bar_text(c))
+    c.check("/goal set：GoalBar = 状态图标 + objective（文字详情在展开面板）",
+            await goal_bar_text(c) == "▶ 修复 oracle blockers"
+            and await goal_bar_state_aria(c) == "目标状态：进行中（active）"
+            and "active" not in await goal_bar_text(c)
+            and "rev 1 · active" in await goal_panel_text(c),
+            await goal_bar_text(c) + " | " + await goal_panel_text(c))
     c.check("/goal set：输入框清空", await c.ev("els.promptInput.value") == "", "")
 
     # ---------- /goal pause -> POST /goal action=pause ----------
@@ -170,8 +228,12 @@ async def run_goal_crud(c):
     ok = (len(c.records["goal"]) == 2
           and json.loads(c.records["goal"][1][1]) == {"action": "pause"})
     c.check("/goal pause：POST /goal action=pause", ok, str(c.records["goal"]))
-    c.check("/goal pause：GoalBar 显示 paused",
-            "[paused]" in await goal_bar_text(c), await goal_bar_text(c))
+    c.check("/goal pause：图标换成 paused（无文字），展开面板 foot 显示 paused",
+            await goal_bar_text(c) == "⏸ 修复 oracle blockers"
+            and await goal_bar_state_aria(c) == "目标状态：已暂停（paused）"
+            and "paused" not in await goal_bar_text(c)
+            and "rev 2 · paused" in await goal_panel_text(c),
+            await goal_bar_text(c) + " | " + await goal_panel_text(c))
 
     # ---------- /goal resume -> POST /goal action=resume，bar 回 active ----------
     await c.page.fill("#promptInput", "/goal resume")
@@ -182,8 +244,11 @@ async def run_goal_crud(c):
           and len(c.records["prompt"]) == 0)
     c.check("/goal resume：POST /goal action=resume（不 POST /prompt）", ok,
             str(c.records["goal"]) + " prompt=" + str(c.records["prompt"]))
-    c.check("/goal resume：GoalBar 回 active",
-            "[active]" in await goal_bar_text(c), await goal_bar_text(c))
+    c.check("/goal resume：图标回 active，展开面板 foot 也回 active",
+            await goal_bar_text(c) == "▶ 修复 oracle blockers"
+            and await goal_bar_state_aria(c) == "目标状态：进行中（active）"
+            and "rev 3 · active" in await goal_panel_text(c),
+            await goal_bar_text(c) + " | " + await goal_panel_text(c))
 
     # ---------- /goal clear -> POST /goal action=clear，GoalBar 隐藏 ----------
     await c.page.fill("#promptInput", "/goal clear")
@@ -236,15 +301,23 @@ async def run_goal_panel(c):
     await c.start()
     await open_main(c)
     await c.page.wait_for_function(
-        "() => !els.goalBar.hidden && els.goalBar.textContent.includes('点击展开')")
+        "() => !els.goalBar.hidden"
+        " && els.goalBar.textContent.includes('让网页端看到 agent 记在 goal 里的全部内容')")
     bar = c.page.locator("#goalBar")
     panel = c.page.locator("#goalPanel")
     bar_line = await goal_bar_text(c)
     c.check("goal 面板默认收起", not await panel.is_visible(),
             "panel.hidden=" + str(await c.ev("els.goalPanel.hidden")))
-    c.check("GoalBar 仍是单行（[status] + 前两条 criteria + rev）",
-            "[blocked]" in bar_line and "点击展开" in bar_line
-            and "第四条也要在" not in bar_line and "(rev 4)" in bar_line, bar_line)
+    c.check("折叠 GoalBar = blocked 状态图标 + objective（status/criteria/rev 都不上 bar）",
+            bar_line == "⛔ 让网页端看到 agent 记在 goal 里的全部内容"
+            and await goal_bar_state_glyph(c) == "⛔"
+            and await goal_bar_state_aria(c) == "目标状态：受阻（blocked）"
+            and "blocked" not in bar_line and "再点收起" not in bar_line
+            and "第四条也要在" not in bar_line and "(rev 4)" not in bar_line, bar_line)
+    c.check("旧服务无 continuation 字段：bar 只有 goal 状态图标 + 目标正文，没有续跑图标",
+            await c.ev("!!els.goalBar.querySelector('.goal-bar-main')"
+                       " && !!els.goalBar.querySelector('.goal-bar-state')"
+                       " && !els.goalBar.querySelector('.goal-bar-cont')"), bar_line)
     await bar.click()
     await c.page.wait_for_function("() => !els.goalPanel.hidden")
     panel_text = await panel.text_content()
@@ -290,9 +363,11 @@ async def run_goal_panel(c):
             and "第 3 步：画展开面板" not in panel_text
             and "rev 5 · active" in panel_text
             and "等另一个 PR 修 goal_sse 抖动" not in panel_text, panel_text)
-    c.check("SSE 同时刷新 bar 单行（rev 5）",
-            "(rev 5)" in await goal_bar_text(c)
-            and "[active]" in await goal_bar_text(c), await goal_bar_text(c))
+    c.check("SSE 同时刷新：bar 图标换成 active（无文字），rev/status 文字只在面板",
+            await goal_bar_text(c) == "▶ 让网页端看到 agent 记在 goal 里的全部内容"
+            and await goal_bar_state_aria(c) == "目标状态：进行中（active）"
+            and "(rev 5)" not in await goal_bar_text(c)
+            and "active" not in await goal_bar_text(c), await goal_bar_text(c))
 
 
 async def run_goal_switch(c):
@@ -306,11 +381,12 @@ async def run_goal_switch(c):
                                  sid="goal-other", criteria=["跑通"])
     await switch_to(c, "other-sess")
     await c.page.wait_for_timeout(500)
-    c.check("会话切换：GET /goal 初始化 GoalBar（含完整字段）",
-            "另一个会话的目标" in await goal_bar_text(c)
-            and "[blocked]" in await goal_bar_text(c)
-            and "rev 3" in await goal_bar_text(c),
-            await goal_bar_text(c))
+    c.check("会话切换：GET /goal 初始化 GoalBar（bar=状态图标+objective，详情在展开面板）",
+            await goal_bar_text(c) == "⛔ 另一个会话的目标"
+            and await goal_bar_state_aria(c) == "目标状态：受阻（blocked）"
+            and "rev 3 · blocked" in await goal_panel_text(c)
+            and "跑通" in await goal_panel_text(c),
+            await goal_bar_text(c) + " | " + await goal_panel_text(c))
     # 切回 main-idle（无 goal）：GoalBar 隐藏（GET /goal 返回 null）
     await switch_to(c, "main-idle")
     await c.page.wait_for_timeout(500)
@@ -331,9 +407,11 @@ async def run_goal_resume(c):
     c.check("resume：POST /api/sessions 恢复历史会话",
             any("old-sess" in (p or "") for p in c.records["create"]),
             str(c.records["create"]))
-    c.check("resume：GoalBar 从 GET /goal 初始化",
-            "历史会话的目标" in await goal_bar_text(c)
-            and "[paused]" in await goal_bar_text(c), await goal_bar_text(c))
+    c.check("resume：GoalBar 从 GET /goal 初始化（bar=暂停图标+objective，面板=rev/status）",
+            await goal_bar_text(c) == "⏸ 历史会话的目标"
+            and await goal_bar_state_aria(c) == "目标状态：已暂停（paused）"
+            and "rev 2 · paused" in await goal_panel_text(c),
+            await goal_bar_text(c) + " | " + await goal_panel_text(c))
 
 
 async def run_goal_stale_get(c):
@@ -535,7 +613,7 @@ async def run_goal_continue_command(c):
     await c.start()
     await open_main(c)
     await c.page.wait_for_function(
-        "() => !els.goalBar.hidden && els.goalBar.textContent.includes('续跑：关')")
+        "() => !els.goalBar.hidden && els.goalPanel.textContent.includes('续跑：关')")
 
     await send_line(c, "/goal continue")
     bodies = goal_post_bodies(c)
@@ -618,9 +696,10 @@ async def run_goal_continue_command(c):
 
 
 async def run_goal_continuation_ui(c):
-    """GoalBar 常显续跑状态（off/armed/waiting/stopped、预算余额/总量/单位/
-    不限、关闭原因）；展开面板与 /goal 查看同一摘要；SSE GoalContinuation
-    直传 payload 刷新；旧服务无 continuation 字段时不误报。"""
+    """折叠 GoalBar 固定单行：goal 状态图标 + objective（中间可省略号）+ 续跑状态
+    图标 + 紧凑预算标签（不限 ∞ / 有限预算只显示剩余：12k 或 3轮；off 无
+    预算标签）；完整单位/状态/余额/总量/原因在预算标签 aria-label/title 与展开
+    面板、/goal 摘要；SSE 直传 payload 刷新；旧服务无 continuation 字段时不误报。"""
     c.sessions = [S("main-idle", None, "主会话"), S("other-sess", None, "另一会话")]
     c.goals["main-idle"] = snap("续跑界面目标")
     c.goal_continuations["main-idle"] = cont("armed", "tokens", 100000, 90000)
@@ -629,23 +708,83 @@ async def run_goal_continuation_ui(c):
     await c.start()
     await open_main(c)
     await c.page.wait_for_function(
-        "() => !els.goalBar.hidden && els.goalBar.textContent.includes('续跑：已开启')")
+        "() => !els.goalBar.hidden && els.goalPanel.textContent.includes('续跑：已开启')")
     bar_text = await goal_bar_text(c)
-    c.check("GoalBar 常显已开启 + 余额/总量/token + 净新增预算口径",
-            "续跑：已开启" in bar_text and "余额 90000 / 总量 100000 tokens" in bar_text
-            and "净新增 Token 预算（估算）" in bar_text, bar_text)
-    c.check("GoalBar 拆成目标正文与续跑状态两个 span",
-            await c.ev("!!els.goalBar.querySelector('.goal-bar-main')"
-                       " && !!els.goalBar.querySelector('.goal-bar-cont')"), "")
+    c.check("折叠 GoalBar = goal 图标 + objective + 续跑图标 + 紧凑剩余预算（90k，不显示全文）",
+            bar_text == "▶ 续跑界面目标 ● 90k"
+            and await goal_bar_state_glyph(c) == "▶"
+            and await goal_bar_state_aria(c) == "目标状态：进行中（active）"
+            and await goal_bar_cont_glyph(c) == "●"
+            and await goal_bar_cont_aria(c) == "续跑：已开启（armed）"
+            and await goal_bar_budget_text(c) == "90k"
+            and await goal_bar_budget_aria(c) ==
+                "续跑：已开启（armed） · 预算 余额 90000 / 总量 100000 tokens（净新增 Token 预算（估算））"
+            and "续跑：" not in bar_text and "余额" not in bar_text
+            and "预算" not in bar_text and "armed" not in bar_text
+            and "100k" not in bar_text, bar_text)
+    c.check("折叠 GoalBar 两个图标与预算标签都带 role/aria-label/title，且都在 .goal-bar-main 内",
+            await c.ev("(() => { const main = els.goalBar.querySelector('.goal-bar-main');"
+                       " const s = els.goalBar.querySelector('.goal-bar-state'),"
+                       " c = els.goalBar.querySelector('.goal-bar-cont'),"
+                       " b = els.goalBar.querySelector('.goal-bar-budget');"
+                       " const ok = (el) => !!el && el.getAttribute('role') === 'img'"
+                       " && !!el.getAttribute('aria-label') && el.title === el.getAttribute('aria-label');"
+                       " return !!main && ok(s) && ok(c) && ok(b)"
+                       " && main.contains(s) && main.contains(c) && main.contains(b); })()"), "")
+    folded = await c.ev("""() => {
+      const bar = els.goalBar, cs = getComputedStyle(bar), r = bar.getBoundingClientRect();
+      const st = bar.querySelector('.goal-bar-state');
+      const obj = bar.querySelector('.goal-bar-objective');
+      const ct = bar.querySelector('.goal-bar-cont');
+      const bg = bar.querySelector('.goal-bar-budget');
+      const rect = (el) => el ? el.getBoundingClientRect() : null;
+      const sr = rect(st), or = rect(obj), cr = rect(ct), br = rect(bg);
+      const ocs = obj ? getComputedStyle(obj) : null;
+      return {
+        whiteSpace: cs.whiteSpace,
+        height: r.height,
+        scrollW: bar.scrollWidth, clientW: bar.clientWidth,
+        barLeft: r.left, barRight: r.right,
+        objectiveText: obj ? obj.textContent : '',
+        objectiveTextOverflow: ocs ? ocs.textOverflow : '',
+        objectiveWhiteSpace: ocs ? ocs.whiteSpace : '',
+        stateLeft: sr ? sr.left : null, stateWidth: sr ? sr.width : null,
+        objLeft: or ? or.left : null, objRight: or ? or.right : null,
+        objWidth: or ? or.width : null,
+        contLeft: cr ? cr.left : null, contRight: cr ? cr.right : null,
+        contWidth: cr ? cr.width : null,
+        budgetLeft: br ? br.left : null, budgetRight: br ? br.right : null,
+        budgetWidth: br ? br.width : null,
+      };
+    }""")
+    c.check("折叠 GoalBar 固定单行（nowrap、不撑高、不横向溢出、objective 可 ellipsis）",
+            folded["whiteSpace"] == "nowrap" and folded["height"] <= 32
+            and folded["scrollW"] <= folded["clientW"] + 1
+            and folded["objectiveText"] == "续跑界面目标"
+            and folded["objectiveTextOverflow"] == "ellipsis"
+            and folded["objectiveWhiteSpace"] == "nowrap", str(folded))
+    c.check("goal 状态图标在行首，续跑图标 + 预算标签在行尾可见（不会被 objective 挤掉）",
+            folded["stateWidth"] and folded["stateWidth"] > 0
+            and folded["stateLeft"] <= folded["barLeft"] + 16
+            and folded["objWidth"] and folded["objWidth"] > 0
+            and folded["objLeft"] >= folded["stateLeft"] - 1
+            and folded["contWidth"] and folded["contWidth"] > 0
+            and folded["budgetWidth"] and folded["budgetWidth"] > 0
+            and folded["contLeft"] >= folded["objLeft"] - 1
+            and folded["budgetLeft"] >= folded["contRight"] - 1
+            and folded["budgetRight"] <= folded["barRight"] + 1
+            and folded["budgetRight"] >= folded["barRight"] - 100, str(folded))
 
     bar = c.page.locator("#goalBar")
     panel = c.page.locator("#goalPanel")
     await bar.click()
     await c.page.wait_for_function("() => !els.goalPanel.hidden")
     panel_text = await panel.text_content()
-    c.check("展开面板含同一份续跑摘要与完整目标正文",
+    c.check("展开面板含续跑全文（状态 + 余额/总量/token + 净新增口径）与完整目标正文",
             "续跑：已开启" in panel_text and "余额 90000 / 总量 100000 tokens" in panel_text
-            and "续跑界面目标" in panel_text, panel_text)
+            and "净新增 Token 预算（估算）" in panel_text
+            and "续跑界面目标" in panel_text
+            and await goal_bar_budget_text(c) == "90k", panel_text)
 
     await c.page.fill("#promptInput", "/goal")
     await c.page.click("#sendBtn")
@@ -664,9 +803,14 @@ async def run_goal_continuation_ui(c):
     bar_text = await goal_bar_text(c)
     panel_text = await panel.text_content()
     panel_hidden = await c.ev("els.goalPanel.hidden")
-    c.check("SSE 等待后台（回合）刷新 bar 与展开面板且面板不收起",
-            "续跑：等待后台" in bar_text and "余额 3 / 总量 10 回合" in bar_text
-            and "等待后台" in panel_text and panel_hidden is False, bar_text)
+    c.check("SSE 等待后台（回合）：行尾 ⏳ 3轮（剩余、真实 turns 单位），面板余额刷新，面板不收起",
+            bar_text == "▶ 续跑界面目标 ⏳ 3轮"
+            and await goal_bar_cont_aria(c) == "续跑：等待后台（waiting）"
+            and await goal_bar_budget_text(c) == "3轮"
+            and await goal_bar_budget_aria(c) == "续跑：等待后台（waiting） · 预算 余额 3 / 总量 10 回合"
+            and "10轮" not in bar_text
+            and "等待后台" in panel_text and "余额 3 / 总量 10 回合" in panel_text
+            and panel_hidden is False, bar_text + " | " + panel_text)
 
     await c.page.evaluate(
         "(p) => handleSSEBlock('event: GoalContinuation\\ndata: ' + JSON.stringify(p)"
@@ -675,10 +819,18 @@ async def run_goal_continuation_ui(c):
     await c.page.wait_for_timeout(150)
     bar_text = await goal_bar_text(c)
     panel_text = await panel.text_content()
-    c.check("停止状态显示余额 0 / 总量与关闭原因（bar + 面板）",
-            "续跑：已停止" in bar_text and "余额 0 / 总量 100000 tokens" in bar_text
-            and "原因：token cap exhausted" in bar_text
-            and "原因：token cap exhausted" in panel_text, bar_text)
+    c.check("停止状态：行尾 ⏹ 0（剩余 0，不是总量），面板显示余额/总量与关闭原因",
+            bar_text == "▶ 续跑界面目标 ⏹ 0"
+            and await goal_bar_cont_aria(c) == "续跑：已停止（stopped）"
+            and await goal_bar_budget_text(c) == "0"
+            and await goal_bar_budget_aria(c) ==
+                "续跑：已停止（stopped） · 预算 余额 0 / 总量 100000 tokens（净新增 Token 预算（估算）） · 原因：token cap exhausted"
+            and await c.ev("els.goalBar.querySelector('.goal-bar-budget').title") ==
+                await goal_bar_budget_aria(c)
+            and "100k tokens" not in bar_text
+            and "余额 0 / 总量 100000 tokens" in panel_text
+            and "原因：token cap exhausted" in panel_text,
+            bar_text + " | " + panel_text)
 
     await c.page.evaluate(
         "(p) => handleSSEBlock('event: GoalContinuation\\ndata: ' + JSON.stringify(p)"
@@ -686,22 +838,48 @@ async def run_goal_continuation_ui(c):
         cont("armed", None, None, None))
     await c.page.wait_for_timeout(150)
     bar_text = await goal_bar_text(c)
-    c.check("无上限续跑显示不限", "续跑：已开启" in bar_text and "预算 不限" in bar_text, bar_text)
+    panel_text = await panel.text_content()
+    c.check("无上限续跑：行尾 ● ∞，展开面板显示预算 不限（bar 无长预算文案）",
+            bar_text == "▶ 续跑界面目标 ● ∞"
+            and await goal_bar_cont_aria(c) == "续跑：已开启（armed）"
+            and await goal_bar_budget_text(c) == "∞"
+            and await goal_bar_budget_aria(c) == "续跑：已开启（armed） · 预算 不限"
+            and "预算 不限" in panel_text and "预算" not in bar_text,
+            bar_text + " | " + panel_text)
+
+    await c.page.evaluate(
+        "(p) => handleSSEBlock('event: GoalContinuation\\ndata: ' + JSON.stringify(p)"
+        " + '\\n\\n', state.sessionId, state.workspace.id, sessionOpenEpoch)",
+        cont("armed", "tokens", 12000, 12000))
+    await c.page.wait_for_timeout(150)
+    bar_text = await goal_bar_text(c)
+    c.check("有限 token 预算紧凑标签：12k（k 缩写、无 tokens 后缀，显示剩余预算）",
+            bar_text == "▶ 续跑界面目标 ● 12k"
+            and await goal_bar_budget_text(c) == "12k"
+            and await goal_bar_budget_aria(c) ==
+                "续跑：已开启（armed） · 预算 余额 12000 / 总量 12000 tokens（净新增 Token 预算（估算））"
+            and "预算" not in bar_text, bar_text + " | " + await goal_bar_budget_aria(c))
 
     await c.page.evaluate(
         "(p) => handleSSEBlock('event: GoalContinuation\\ndata: ' + JSON.stringify(p)"
         " + '\\n\\n', state.sessionId, state.workspace.id, sessionOpenEpoch)",
         cont("off"))
     await c.page.wait_for_timeout(150)
-    c.check("off 状态仍常显「续跑：关」",
-            "续跑：关" in await goal_bar_text(c), await goal_bar_text(c))
+    c.check("off 状态：无预算标签，行尾只留 ◦；面板显示续跑：关",
+            await goal_bar_text(c) == "▶ 续跑界面目标 ◦"
+            and await goal_bar_cont_aria(c) == "续跑：关（off）"
+            and await c.ev("!els.goalBar.querySelector('.goal-bar-budget')")
+            and "续跑：关" in await goal_panel_text(c), await goal_bar_text(c))
 
     await switch_to(c, "other-sess")
     await c.page.wait_for_function(
         "() => !els.goalBar.hidden && els.goalBar.textContent.includes('旧服务目标')")
     old_text = await goal_bar_text(c)
-    c.check("旧服务无 continuation 字段：GoalBar 不误报续跑状态",
-            "旧服务目标" in old_text and "续跑" not in old_text, old_text)
+    c.check("旧服务无 continuation 字段：GoalBar 没有续跑图标/预算标签，面板也没有续跑行",
+            old_text == "▶ 旧服务目标" and "续跑" not in old_text
+            and await c.ev("!els.goalBar.querySelector('.goal-bar-cont')")
+            and await c.ev("!els.goalBar.querySelector('.goal-bar-budget')")
+            and "续跑" not in await goal_panel_text(c), old_text)
 
 
 async def run_goal_continuation_stale(c):
@@ -715,7 +893,7 @@ async def run_goal_continuation_stale(c):
     await c.start()
     await open_main(c)
     await c.page.wait_for_function(
-        "() => !els.goalBar.hidden && els.goalBar.textContent.includes('余额 90000')")
+        "() => !els.goalBar.hidden && els.goalPanel.textContent.includes('续跑：已开启')")
 
     # 触发慢 GET（/goal 查看），期间 SSE 推来较新的 stopped 状态
     c.goal_continuations["main-idle"] = cont("armed", "tokens", 100000, 80000)
@@ -728,10 +906,13 @@ async def run_goal_continuation_stale(c):
         cont("stopped", "tokens", 100000, 0, "newer stop"))
     await c.page.wait_for_timeout(1200)   # 越过慢 GET 的 1s 延迟
     bar_text = await goal_bar_text(c)
-    c.check("慢 GET /goal 迟到不覆盖较新的 SSE 停止状态",
-            "续跑：已停止" in bar_text and "原因：newer stop" in bar_text
-            and "余额 90000" not in bar_text and "余额 80000" not in bar_text
-            and "已开启" not in bar_text, bar_text)
+    panel_text = await goal_panel_text(c)
+    c.check("慢 GET /goal 迟到不覆盖较新的 SSE 停止状态（行尾 ⏹ 0，面板=原因）",
+            bar_text == "▶ 主目标 ⏹ 0"
+            and await goal_bar_budget_text(c) == "0"
+            and "原因：newer stop" in panel_text
+            and "余额 90000" not in panel_text and "余额 80000" not in panel_text
+            and "已开启" not in bar_text, bar_text + " | " + panel_text)
 
     # snapshot 重放旧的 armed 续跑状态不覆盖当前较新 stopped
     await c.page.evaluate(
@@ -741,89 +922,160 @@ async def run_goal_continuation_stale(c):
         cont("armed", "tokens", 100000, 90000))
     await c.page.wait_for_timeout(150)
     bar_text = await goal_bar_text(c)
+    panel_text = await goal_panel_text(c)
     c.check("SSE snapshot 重放旧状态不覆盖较新续跑状态",
-            "续跑：已停止" in bar_text and "原因：newer stop" in bar_text
-            and "已开启" not in bar_text, bar_text)
+            bar_text == "▶ 主目标 ⏹ 0"
+            and "原因：newer stop" in panel_text and "已开启" not in panel_text,
+            bar_text + " | " + panel_text)
 
     # 切到 other-sess：旧主会话续跑状态立即清空，新会话显示自己的 off
     await switch_to(c, "other-sess")
     await c.page.wait_for_function(
         "() => !els.goalBar.hidden && els.goalBar.textContent.includes('另一目标')")
     bar_text = await goal_bar_text(c)
-    c.check("切会话清空旧续跑状态并显示新会话自己的状态",
-            "续跑：关" in bar_text and "newer stop" not in bar_text
-            and "余额 0" not in bar_text, bar_text)
+    panel_text = await goal_panel_text(c)
+    c.check("切会话清空旧续跑状态并显示新会话自己的状态（off 无预算标签，旧原因不进面板）",
+            bar_text == "▶ 另一目标 ◦" and "newer stop" not in panel_text
+            and "余额 0" not in panel_text and "余额" not in bar_text
+            and not await c.ev("!!els.goalBar.querySelector('.goal-bar-budget')"),
+            bar_text + " | " + panel_text)
 
 
 async def run_goal_continuation_mobile(c):
-    """390px 窄屏：续跑状态换行完整可读（不被省略号裁掉），目标正文仍可点击展开。
+    """390px 窄屏：折叠 bar 仍固定单行（nowrap、不撑高、不横向溢出）：
+    goal 状态图标在行首，objective 在中间被省略号截断，续跑状态图标 + 紧凑
+    剩余预算标签（9k）在行尾保持可见；完整状态/余额/总量/原因只在
+    点击展开的 #goalPanel 里。
 
     viewport 由 CASES 的 spec 属性在创建浏览器 context 前设置（见 regression.py
     run_one/mobile.py 同款做法），用例内只确认 window.innerWidth == 390。"""
+    mobile_objective = "窄屏目标正文需要点击展开才能完整看到，末尾的额度标签必须保持可见"
     c.sessions = [S("main-idle", None, "主会话")]
-    c.goals["main-idle"] = snap("窄屏目标正文需要点击展开才能完整看到")
-    c.goal_continuations["main-idle"] = cont("waiting", "tokens", 1000, 900)
+    c.goals["main-idle"] = snap(mobile_objective)
+    c.goal_continuations["main-idle"] = cont("waiting", "tokens", 12000, 9000)
     await c.start()
     await open_main(c)
     await c.page.wait_for_function(
-        "() => !els.goalBar.hidden && els.goalBar.textContent.includes('续跑：等待后台')")
+        "() => !els.goalBar.hidden && els.goalPanel.textContent.includes('续跑：等待后台')")
     info = await c.ev("""() => {
       const bar = els.goalBar;
-      const cont = bar.querySelector('.goal-bar-cont');
+      const st = bar.querySelector('.goal-bar-state');
+      const obj = bar.querySelector('.goal-bar-objective');
+      const ct = bar.querySelector('.goal-bar-cont');
+      const bg = bar.querySelector('.goal-bar-budget');
       const r = bar.getBoundingClientRect();
-      const cr = cont ? cont.getBoundingClientRect() : null;
-      const cs = cont ? getComputedStyle(cont) : null;
+      const rect = (el) => el ? el.getBoundingClientRect() : null;
+      const sr = rect(st), or = rect(obj), cr = rect(ct), br = rect(bg);
+      const cs = getComputedStyle(bar);
+      const ocs = obj ? getComputedStyle(obj) : null;
       return {
         text: bar.textContent,
-        contText: cont ? cont.textContent : '',
-        whiteSpace: cs ? cs.whiteSpace : '',
+        stateGlyph: st ? st.textContent : '',
+        stateAria: st ? (st.getAttribute('aria-label') || '') : '',
+        contGlyph: ct ? ct.textContent : '',
+        contAria: ct ? (ct.getAttribute('aria-label') || '') : '',
+        contNodes: bar.querySelectorAll('.goal-bar-cont').length,
+        budgetText: bg ? bg.textContent : '',
+        budgetAria: bg ? (bg.getAttribute('aria-label') || '') : '',
+        budgetTitle: bg ? bg.title : '',
+        budgetNodes: bar.querySelectorAll('.goal-bar-budget').length,
+        objectiveText: obj ? obj.textContent : '',
+        objectiveOverflow: ocs ? ocs.textOverflow : '',
+        objectiveWhiteSpace: ocs ? ocs.whiteSpace : '',
+        objectiveScrollW: obj ? obj.scrollWidth : null,
+        objectiveClientW: obj ? obj.clientWidth : null,
+        whiteSpace: cs.whiteSpace,
+        barH: r.height,
         barScrollW: bar.scrollWidth,
         barClientW: bar.clientWidth,
+        barLeft: r.left,
         barRight: r.right,
+        stateLeft: sr ? sr.left : null,
+        stateRight: sr ? sr.right : null,
+        stateWidth: sr ? sr.width : null,
+        objLeft: or ? or.left : null,
+        objRight: or ? or.right : null,
+        objWidth: or ? or.width : null,
         contLeft: cr ? cr.left : null,
         contRight: cr ? cr.right : null,
+        contWidth: cr ? cr.width : null,
+        budgetLeft: br ? br.left : null,
+        budgetRight: br ? br.right : null,
+        budgetWidth: br ? br.width : null,
         innerW: window.innerWidth,
       };
     }""")
     c.check("窄屏视口生效：window.innerWidth == 390", info["innerW"] == 390,
             str(info["innerW"]))
-    c.check("窄屏 GoalBar 续跑状态完整渲染（等待后台 + 余额/总量/token）",
-            "续跑：等待后台" in info["contText"]
-            and "余额 900 / 总量 1000 tokens" in info["contText"], str(info))
-    c.check("窄屏续跑状态换行不裁切、不横向溢出",
-            info["whiteSpace"] == "normal"
+    c.check("窄屏 GoalBar 仍固定单行（nowrap、不撑高、不横向溢出）",
+            info["whiteSpace"] == "nowrap" and info["barH"] <= 32
             and info["barScrollW"] <= info["barClientW"] + 1
-            and info["contLeft"] is not None and info["contLeft"] >= -1
-            and info["contRight"] <= info["innerW"] + 1, str(info))
+            and info["barRight"] <= info["innerW"] + 1, str(info))
+    c.check("窄屏折叠栏 = 行首状态图标 + 中间 objective + 行尾 ⏳ 9k（无长续跑/预算文案）",
+            info["text"] == "▶ " + mobile_objective + " ⏳ 9k"
+            and info["stateGlyph"] == "▶"
+            and info["stateAria"] == "目标状态：进行中（active）"
+            and info["contGlyph"] == "⏳"
+            and info["contAria"] == "续跑：等待后台（waiting）"
+            and info["contNodes"] == 1
+            and info["budgetText"] == "9k"
+            and info["budgetAria"] ==
+                "续跑：等待后台（waiting） · 预算 余额 9000 / 总量 12000 tokens（净新增 Token 预算（估算））"
+            and info["budgetTitle"] == info["budgetAria"]
+            and info["budgetNodes"] == 1
+            and "续跑：" not in info["text"] and "预算" not in info["text"]
+            and "余额" not in info["text"] and "12k" not in info["text"], str(info))
+    c.check("窄屏 objective 真正被省略号截断（单行、不撑高）且保留完整 textContent",
+            info["objectiveText"] == mobile_objective
+            and info["objectiveOverflow"] == "ellipsis"
+            and info["objectiveWhiteSpace"] == "nowrap"
+            and info["objWidth"] and info["objWidth"] > 0
+            and info["objectiveScrollW"] > info["objectiveClientW"] + 1, str(info))
+    c.check("窄屏行首状态图标与行尾预算标签都可见（不会被 objective 挤掉/被视口裁掉）",
+            info["stateWidth"] and info["stateWidth"] > 0
+            and info["stateLeft"] >= -1 and info["stateLeft"] <= info["barLeft"] + 12
+            and info["objLeft"] >= info["stateLeft"] - 1
+            and info["contWidth"] and info["contWidth"] > 0
+            and info["budgetWidth"] and info["budgetWidth"] > 0
+            and info["contLeft"] >= info["objLeft"] - 1
+            and info["budgetLeft"] >= info["contRight"] - 1
+            and info["budgetRight"] <= info["barRight"] + 1
+            and info["budgetRight"] >= info["barRight"] - 100
+            and info["budgetRight"] <= info["innerW"] + 1, str(info))
     await c.page.locator("#goalBar").click()
     await c.page.wait_for_function("() => !els.goalPanel.hidden")
     panel_text = await c.page.locator("#goalPanel").text_content()
-    c.check("窄屏点击仍展开完整目标正文与续跑面板",
-            "窄屏目标正文需要点击展开才能完整看到" in panel_text
-            and "续跑：等待后台" in panel_text, panel_text)
+    c.check("窄屏点击仍展开完整目标正文与续跑面板（含预算余额/总量）",
+            mobile_objective in panel_text
+            and "续跑：等待后台" in panel_text
+            and "余额 9000 / 总量 12000 tokens" in panel_text, panel_text)
 
 
 async def run_goal_null_stopped_get(c):
     """GET /goal 的 goal:null + continuation.stopped 同一响应：不得被 goal 更新
-    代次吞掉，且 bar 即使没有 goal 也显示停止原因；旧 GET 迟到不覆盖更新 live。"""
+    代次吞掉，且 bar 即使没有 goal 也可见并显示续跑状态（停止原因在展开面板）；
+    旧 GET 迟到不覆盖更新 live。"""
     c.sessions = [S("main-idle", None, "主会话")]
     c.goals["main-idle"] = None
     c.goal_continuations["main-idle"] = cont("stopped", "tokens", 100000, 0, "goal cleared")
     await c.start()
     await open_main(c)
     await c.page.wait_for_function(
-        "() => !els.goalBar.hidden && els.goalBar.textContent.includes('续跑：已停止')")
+        "() => !els.goalBar.hidden && els.goalPanel.textContent.includes('续跑：已停止')")
     bar = await goal_bar_text(c)
-    c.check("GET goal:null + stopped：bar 可见且显示停止原因（未被 goal 更新吞掉）",
-            "续跑：已停止" in bar and "原因：goal cleared" in bar
+    c.check("GET goal:null + stopped：bar 可见（无目标图标 + 续跑图标），细节在面板/tooltip",
+            bar == "○ ⏹ 0"
+            and await goal_bar_state_aria(c) == "无目标"
+            and await goal_bar_budget_text(c) == "0"
+            and await goal_bar_cont_aria(c) == "续跑：已停止（stopped）"
+            and "原因：goal cleared" in await c.ev("els.goalBar.title")
             and await c.ev("state.goalSnapshot === null")
             and await c.ev("state.goalContinuation && state.goalContinuation.state === 'stopped'"),
             bar)
-    await c.page.locator("#goalBar").click()
-    await c.page.wait_for_function("() => !els.goalPanel.hidden")
-    panel = await c.page.locator("#goalPanel").text_content()
+    panel = await goal_panel_text(c)
     c.check("无 goal 时展开面板仍显示续跑停止原因",
-            "原因：goal cleared" in panel and "续跑：已停止" in panel, panel)
+            "原因：goal cleared" in panel and "续跑：已停止" in panel
+            and "余额 0 / 总量 100000 tokens" in panel, panel)
 
     # 慢 GET（旧 stopped reason）迟到：不得覆盖更新的 live 停止原因，也不得隐藏 bar
     c.goal_delay["main-idle"] = (0, 1.0)
@@ -837,9 +1089,13 @@ async def run_goal_null_stopped_get(c):
         cont("stopped", "tokens", 100000, 0, "newer live stop"))
     await c.page.wait_for_timeout(1200)
     bar = await goal_bar_text(c)
+    panel = await goal_panel_text(c)
     c.check("旧 GET goal:null+stopped 不覆盖更新 live 停止原因且 bar 保持可见",
-            "原因：newer live stop" in bar and "old get stop" not in bar
-            and await c.ev("els.goalBar.hidden === false"), bar)
+            bar == "○ ⏹ 0" and await goal_bar_state_aria(c) == "无目标"
+            and await goal_bar_budget_text(c) == "0"
+            and await goal_bar_cont_aria(c) == "续跑：已停止（stopped）"
+            and "原因：newer live stop" in panel and "old get stop" not in panel
+            and await c.ev("els.goalBar.hidden === false"), bar + " | " + panel)
 
 
 async def run_goal_history_continuation(c):
@@ -876,7 +1132,7 @@ async def run_goal_continuation_reconnect(c):
     await c.start()
     await open_main(c)
     await c.page.wait_for_function(
-        "() => !els.goalBar.hidden && els.goalBar.textContent.includes('余额 900')")
+        "() => !els.goalBar.hidden && els.goalPanel.textContent.includes('续跑：已开启')")
 
     # 新连接 snapshot 携带新 stopped（模拟断线期间续跑已停止）
     c.sse_body = "event: snapshot\ndata: " + json.dumps([
@@ -884,11 +1140,12 @@ async def run_goal_continuation_reconnect(c):
     ]) + "\n\n"
     await c.page.evaluate("() => connectSSE(state.sessionId, state.workspace.id, sessionOpenEpoch, true)")
     await c.page.wait_for_function(
-        "() => !els.goalBar.hidden && els.goalBar.textContent.includes('原因：missed while away')")
+        "() => !els.goalBar.hidden && els.goalPanel.textContent.includes('原因：missed while away')")
     bar = await goal_bar_text(c)
+    panel = await goal_panel_text(c)
     c.check("新连接 snapshot 用新 stopped 覆盖旧缓存 armed",
-            "续跑：已停止" in bar and "原因：missed while away" in bar
-            and "已开启" not in bar and "余额 900" not in bar, bar)
+            bar == "▶ 重连目标 ⏹ 0" and "原因：missed while away" in panel
+            and "已开启" not in panel and "余额 900" not in panel, bar + " | " + panel)
     await c.page.evaluate("stopSSE()")
 
     # 同一连接上：先 live waiting，再注入早期 snapshot 旧 armed → 不覆盖 live
@@ -903,9 +1160,12 @@ async def run_goal_continuation_reconnect(c):
         cont("armed", "tokens", 1000, 900))
     await c.page.wait_for_timeout(150)
     bar = await goal_bar_text(c)
+    panel = await goal_panel_text(c)
     c.check("同一连接早期 snapshot 旧 armed 不覆盖更新 live waiting",
-            "续跑：等待后台" in bar and "余额 3 / 总量 10 回合" in bar
-            and "余额 900" not in bar, bar)
+            bar == "▶ 重连目标 ⏳ 3轮"
+            and await goal_bar_budget_text(c) == "3轮"
+            and "余额 3 / 总量 10 回合" in panel and "余额 900" not in panel,
+            bar + " | " + panel)
 
     # 新连接没有任何 continuation 基线：无法判断缓存新旧 → 当前 GET /goal 对账
     c.goal_continuations["main-idle"] = cont("stopped", "tokens", 1000, 0, "reconciled by get")
@@ -913,13 +1173,14 @@ async def run_goal_continuation_reconnect(c):
     gets_before = len([u for u in c.records["goal_get"] if u.endswith("/main-idle/goal")])
     await c.page.evaluate("() => connectSSE(state.sessionId, state.workspace.id, sessionOpenEpoch, true)")
     await c.page.wait_for_function(
-        "() => els.goalBar.textContent.includes('原因：reconciled by get')")
+        "() => els.goalPanel.textContent.includes('原因：reconciled by get')")
     gets_after = len([u for u in c.records["goal_get"] if u.endswith("/main-idle/goal")])
     bar = await goal_bar_text(c)
+    panel = await goal_panel_text(c)
     c.check("新连接无 continuation 基线时用当前 GET /goal 对账",
-            "续跑：已停止" in bar and "原因：reconciled by get" in bar
-            and gets_after == gets_before + 1,
-            bar + " gets=" + str(gets_before) + "->" + str(gets_after))
+            bar == "▶ 重连目标 ⏹ 0"
+            and "原因：reconciled by get" in panel and gets_after == gets_before + 1,
+            bar + " | " + panel + " gets=" + str(gets_before) + "->" + str(gets_after))
     await c.page.evaluate("stopSSE()")
 
 
@@ -935,7 +1196,7 @@ async def run_goal_continue_timing(c):
     await c.start()
     await open_main(c)
     await c.page.wait_for_function(
-        "() => !els.goalBar.hidden && els.goalBar.textContent.includes('续跑：关')")
+        "() => !els.goalBar.hidden && els.goalPanel.textContent.includes('续跑：关')")
 
     # 服务端应用后 GET 会看到 armed；POST 响应本身延迟 1.5s
     c.goal_continuations["main-idle"] = cont("armed", "turns", 10, 10)
@@ -952,8 +1213,12 @@ async def run_goal_continue_timing(c):
     c.check("SSE 比 POST 回执早：202 到达后回执升级为已开启（不停留在排队）",
             "已开启" in banner and "排队" not in banner
             and "总量 10 回合" in banner, banner)
-    c.check("SSE 比 POST 回执早：GoalBar 显示 armed 回合预算",
-            "续跑：已开启" in bar and "余额 10 / 总量 10 回合" in bar, bar)
+    c.check("SSE 比 POST 回执早：GoalBar 行尾换 ● 10轮，面板显示 armed 与回合预算",
+            bar == "▶ 时序目标 ● 10轮"
+            and await goal_bar_budget_text(c) == "10轮"
+            and await goal_bar_cont_aria(c) == "续跑：已开启（armed）"
+            and "续跑：已开启" in await goal_panel_text(c)
+            and "余额 10 / 总量 10 回合" in await goal_panel_text(c), bar)
     c.check("10R POST body 与后端一致", goal_post_bodies(c)[-1] ==
             {"action": "continue", "turns": 10}, str(goal_post_bodies(c)[-1:]))
 
@@ -1015,7 +1280,7 @@ async def run_goal_crossgen_old_get(c):
     await c.start()
     await open_main(c)
     await c.page.wait_for_function(
-        "() => els.goalBar.textContent.includes('余额 900 / 总量 1000 tokens')")
+        "() => els.goalPanel.textContent.includes('续跑：已开启')")
     # 旧 GET A（第 2 次）在途：/goal 裸命令触发并等待 release
     await c.page.fill("#promptInput", "/goal")
     await c.page.click("#sendBtn")
@@ -1023,7 +1288,7 @@ async def run_goal_crossgen_old_get(c):
     # 同会话新连接 G2：bootstrap 没有 continuation 基线
     await c.page.evaluate("() => connectSSE(state.sessionId, state.workspace.id, sessionOpenEpoch, true)")
     await c.page.wait_for_function(
-        "() => els.goalBar.textContent.includes('原因：cross-gen stopped')")
+        "() => els.goalPanel.textContent.includes('原因：cross-gen stopped')")
     c.check("新连接 bootstrap 无基线：不被在途旧 GET 阻塞，发出当前 GET",
             calls["n"] == 3, "calls=" + str(calls["n"]))
     await c.ev('setBanner("跨代后 banner 保持不变", true)')
@@ -1031,9 +1296,12 @@ async def run_goal_crossgen_old_get(c):
     release.set()
     await c.page.wait_for_timeout(300)
     bar = await goal_bar_text(c)
+    panel = await goal_panel_text(c)
     banner_after = await banner_text(c)
     c.check("跨代旧 GET 迟到的 armed 不覆盖当前 stopped",
-            "原因：cross-gen stopped" in bar and "已开启" not in bar, bar)
+            bar == "▶ 跨代目标 ⏹ 0"
+            and "原因：cross-gen stopped" in panel and "已开启" not in panel,
+            bar + " | " + panel)
     c.check("被淘汰的旧 /goal 请求回调完全 no-op：banner 保持不变",
             banner_after == banner_before and "当前无 goal" not in banner_after,
             banner_after)
@@ -1047,8 +1315,9 @@ async def run_goal_crossgen_old_get(c):
     c.check("当前 /goal 请求失败：显式提示查询失败，不报无目标",
             "查询 goal 失败" in banner and "HTTP 500" in banner
             and "当前无 goal" not in banner, banner)
-    c.check("查询失败不改写已有 stopped bar",
-            "原因：cross-gen stopped" in bar and "已开启" not in bar, bar)
+    c.check("查询失败不改写已有 stopped bar/面板",
+            bar == "▶ 跨代目标 ⏹ 0"
+            and "原因：cross-gen stopped" in await goal_panel_text(c), bar)
     # 成功且确认 goal:null 才报无目标（续跑仍 stopped 时 bar 保留原因）
     await c.page.fill("#promptInput", "/goal")
     await c.page.click("#sendBtn")
@@ -1056,9 +1325,12 @@ async def run_goal_crossgen_old_get(c):
         "() => els.bannerText.textContent.includes('当前无 goal')")
     banner = await banner_text(c)
     bar = await goal_bar_text(c)
-    c.check("成功且确认 goal:null 才报无目标（保留续跑停止原因）",
+    c.check("成功且确认 goal:null 才报无目标（bar 留无目标图标+续跑图标+0，面板保留停止原因）",
             "当前无 goal" in banner and "查询 goal 失败" not in banner
-            and "原因：cross-gen stopped" in bar, banner + " | " + bar)
+            and bar == "○ ⏹ 0" and await goal_bar_state_aria(c) == "无目标"
+            and await goal_bar_cont_aria(c) == "续跑：已停止（stopped）"
+            and "原因：cross-gen stopped" in await goal_panel_text(c),
+            banner + " | " + bar + " | " + await goal_panel_text(c))
     await c.page.evaluate("stopSSE()")
 
 
@@ -1072,7 +1344,7 @@ async def run_goal_receipt_attribution(c):
     await c.start()
     await open_main(c)
     await c.page.wait_for_function(
-        "() => els.goalBar.textContent.includes('余额 10 / 总量 10 回合')")
+        "() => els.goalPanel.textContent.includes('续跑：已开启')")
 
     # 10r→20r 慢 202 期间注入旧 snapshot 10r
     await c.page.fill("#promptInput", "/goal continue 20r")
@@ -1088,8 +1360,11 @@ async def run_goal_receipt_attribution(c):
     bar = await goal_bar_text(c)
     c.check("慢 202 遇旧 snapshot/replay 10r：只报已接受，不误报已开启 10r",
             "请求已接受" in banner and "排队" in banner and "已开启" not in banner, banner)
-    c.check("GoalBar 独立展示当前 10r 状态（不因回执未归因而丢状态）",
-            "余额 10 / 总量 10 回合" in bar, bar)
+    c.check("GoalBar/面板独立展示当前 10r 状态（不因回执未归因而丢状态）",
+            bar == "▶ 回执归因目标 ● 10轮"
+            and await goal_bar_budget_text(c) == "10轮"
+            and "续跑：已开启" in await goal_panel_text(c)
+            and "余额 10 / 总量 10 回合" in await goal_panel_text(c), bar)
     await c.page.evaluate(
         "(p) => handleSSEBlock('event: GoalContinuation\\ndata: ' + JSON.stringify(p)"
         " + '\\n\\n', state.sessionId, state.workspace.id, sessionOpenEpoch)",
@@ -1140,13 +1415,17 @@ async def run_goal_receipt_attribution(c):
         bar = await goal_bar_text(c)
         c.check(when + "旧扣减不升级回执",
                 "请求已接受" in banner and "排队" in banner and "已开启" not in banner, banner)
-        c.check(when + "旧扣减刷新 GoalBar", "余额 2 / 总量 10 回合" in bar, bar)
+        c.check(when + "旧扣减刷新面板与行尾剩余预算（2轮）",
+                bar == "▶ 回执归因目标 ● 2轮"
+                and await goal_bar_budget_text(c) == "2轮"
+                and "余额 2 / 总量 10 回合" in await goal_panel_text(c), bar)
         await live(10)
         banner = await banner_text(c)
         bar = await goal_bar_text(c)
-        c.check(when + "旧扣减之后，满额 live 才升级回执并刷新余额",
-                "已开启" in banner and "排队" not in banner and "余额 10 / 总量 10 回合" in bar,
-                banner + bar)
+        c.check(when + "旧扣减之后，满额 live 才升级回执并刷新面板余额",
+                "已开启" in banner and "排队" not in banner
+                and "余额 10 / 总量 10 回合" in await goal_panel_text(c),
+                banner + " | " + bar)
 
     # 同会话迟到 POST 202 不清空较新的输入草稿
     await c.page.fill("#promptInput", "/goal continue 10r")
@@ -1163,7 +1442,7 @@ CASES = [
     {"name": "goal_crud", "desc": "/goal set→pause→resume→clear 走 POST /goal（不 POST /prompt）+ GoalBar + 202 文案",
      "run": run_goal_crud},
     {"name": "goal_sse", "desc": "SSE GoalUpdated live 事件（wire 契约）刷新 GoalBar + notice", "run": run_goal_sse},
-    {"name": "goal_panel", "desc": "点击 GoalBar 展开面板（progress/evidence/blocked_reason/全部 criteria）+ 再点收起 + 键盘 + SSE 更新面板",
+    {"name": "goal_panel", "desc": "折叠 GoalBar 显示「状态图标 + objective」（无 continuation 时无续跑图标/预算标签）；点击展开面板（status/progress/evidence/blocked_reason/全部 criteria/rev）+ 再点收起 + 键盘 + SSE 更新面板",
      "run": run_goal_panel},
     {"name": "goal_switch", "desc": "会话切换从 GET /goal 初始化 GoalBar + 切换即清空", "run": run_goal_switch},
     {"name": "goal_resume", "desc": "历史会话 resume 后 GET /goal 初始化 GoalBar", "run": run_goal_resume},
@@ -1177,13 +1456,13 @@ CASES = [
     {"name": "goal_post_stale_409", "desc": "A 迟到 409 对 B 完全 no-op", "run": run_goal_post_stale_409},
     {"name": "goal_continue_command", "desc": "/goal continue 参数（空/10r/t/裸数字/k/m/b 大小写）→ 正确 POST body + 无效原因 + 帮助口径 + 排队回执",
      "run": run_goal_continue_command},
-    {"name": "goal_continuation_ui", "desc": "GoalBar/面板常显续跑状态（off/armed/waiting/stopped、预算/不限/原因）、/goal 一致、SSE 直传、旧服务不误报",
+    {"name": "goal_continuation_ui", "desc": "折叠 GoalBar 固定单行：goal 图标 + objective + 续跑图标 + 紧凑预算标签（∞/剩余 12k/3轮，无 tokens 后缀，off 无标签），role/aria-label/title 齐全且预算标签 title/aria 含完整续跑状态+余额/总量/单位/原因；展开面板与 /goal 一致、SSE 直传、旧服务不误报",
      "run": run_goal_continuation_ui},
     {"name": "goal_continuation_stale", "desc": "慢 GET/snapshot/切会话不覆盖较新续跑状态",
      "run": run_goal_continuation_stale},
-    {"name": "goal_continuation_mobile", "desc": "390px 窄屏续跑状态换行可读且目标正文仍可展开",
+    {"name": "goal_continuation_mobile", "desc": "390px 窄屏 GoalBar 仍固定单行（nowrap/不撑高/不溢出），objective 真正省略号截断，状态图标与行尾续跑图标+剩余预算标签保持可见，面板仍可展开",
      "viewport": {"width": 390, "height": 800}, "run": run_goal_continuation_mobile},
-    {"name": "goal_null_stopped_get", "desc": "GET goal:null + continuation.stopped 同响应不被 goal 更新吞掉、bar 可见并显示停止原因；旧 GET 不覆盖新 live",
+    {"name": "goal_null_stopped_get", "desc": "GET goal:null + continuation.stopped 同响应不被 goal 更新吞掉、bar 仍可见（无目标 + 续跑图标，文字详情在面板）；旧 GET 不覆盖新 live",
      "run": run_goal_null_stopped_get},
     {"name": "goal_history_continuation", "desc": "历史 goal_continuation 条目渲染可读 notice（非未知 JSON）",
      "run": run_goal_history_continuation},

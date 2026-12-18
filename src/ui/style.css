@@ -1891,10 +1891,14 @@
   }
   .queue-bar .queue-toggle:hover { background: #f6e7b8; }
 
-  /* GoalBar：输入区上方紧凑固定一行（与 TUI 固定 GoalBar 对齐）。左侧目标
-     单行省略号截断，右侧续跑状态常显（预算/等待后台/停止原因），窄屏换行
-     保证可读；点击 / Enter / Space 切换下方展开面板看完整目标正文。
-     更新走 SSE GoalUpdated/GoalContinuation + GET /goal 幂等刷新。 */
+  /* GoalBar：输入区上方紧凑固定一行（与 TUI 固定 GoalBar 对齐）。折叠态
+     同一行：goal 状态图标（▶ active / ⏸ paused / ⛔ blocked / ✓ completed /
+     ○ 无目标）在行首；objective 占中间、可省略号截断；末尾是续跑状态图标
+     （● armed / ⏳ waiting / ⏹ stopped / ◦ off）+ 紧凑预算标签（不限 ∞，或
+     剩余预算 12k / 3轮，完整单位在 aria/title/面板；off 无预算标签）。图标与预算标签都配
+     role/aria-label/title；status / criteria / revision / 续跑全文 / 停止原因
+     只在点击展开的 #goalPanel 里。任何宽度都不换行；更新走
+     SSE GoalUpdated/GoalContinuation + GET /goal 幂等刷新。 */
   .goal-bar {
     font-size: 12px;
     color: var(--base1);
@@ -1904,7 +1908,6 @@
     padding: 3px 8px;
     white-space: nowrap;
     overflow: hidden;
-    text-overflow: ellipsis;
     flex: 0 0 auto;
     line-height: 1.5;
     cursor: pointer;
@@ -1916,37 +1919,35 @@
   .goal-bar-main {
     flex: 1 1 auto;
     min-width: 0;
+    display: flex;
+    align-items: baseline;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  /* objective 是唯一可收缩/省略号的项：它先被截断，行首状态图标和行尾
+     续跑图标 + 预算标签都是 flex: 0 0 auto，始终保持可见。 */
+  .goal-bar-state {
+    flex: 0 0 auto;
+  }
+  .goal-bar-objective {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin-left: 4px;
     overflow: hidden;
     text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .goal-bar-tail {
+    flex: 0 0 auto;
+    margin-left: 4px;
     white-space: nowrap;
   }
   .goal-bar-cont {
-    flex: 0 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    font-variant-numeric: tabular-nums;
+    flex: 0 0 auto;
   }
-  .goal-bar[data-cont-state="waiting"] .goal-bar-cont { color: var(--orange); }
-  .goal-bar[data-cont-state="stopped"] .goal-bar-cont { color: var(--status-red); }
-  @media (max-width: 640px) {
-    .goal-bar {
-      flex-wrap: wrap;
-      white-space: normal;
-      overflow: visible;
-      text-overflow: clip;
-      align-items: flex-start;
-    }
-    .goal-bar-main,
-    .goal-bar-cont {
-      flex: 1 1 100%;
-      min-width: 0;
-      white-space: normal;
-      overflow: visible;
-      text-overflow: clip;
-      overflow-wrap: anywhere;
-    }
+  .goal-bar-budget {
+    flex: 0 0 auto;
+    font-variant-numeric: tabular-nums;
   }
   .goal-bar.open { border-color: var(--blue); }   /* 与 tasks-toggle-bar.open 同一套展开提示 */
 

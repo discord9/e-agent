@@ -3275,16 +3275,20 @@ async function sendPrompt() {
         setBanner("⚠ 查询 goal 失败：" + (r.error || "请求失败"), true);
         return;
       }
-      const bar = els.goalBar;
       const goal = state.goalSnapshot;
+      const cont = state.goalContinuation;
+      const contText = cont ? goalContinuationSummary(cont) : "";
       if (goal && typeof goal === "object") {
-        const text = (bar && !bar.hidden) ? ("当前 goal：" + bar.textContent)
-          : ("当前 goal：[" + (goal.status || "?") + "] " + (goal.objective || ""));
+        // /goal 查看的一行契约（objective/status/revision + 续跑全文含预算与
+        // 停止原因）不依赖折叠 bar 的可见文案（bar 只显示 objective + 续跑状态）。
+        let text = "当前 goal：[" + (goal.status || "?") + "] " + (goal.objective || "")
+          + " (rev " + (goal.revision == null ? "?" : goal.revision) + ")";
+        if (contText) text += " · " + contText;
         setBanner(text);
-      } else if (bar && !bar.hidden) {
+      } else if (cont && cont.state !== "off") {
         // 当前无 goal（goal:null 已被本次响应或更新 SSE 确认）；续跑仍非
-        // off 时 bar 可见，附带显示其当前状态。
-        setBanner("当前无 goal；" + bar.textContent);
+        // off 时把它的当前状态（预算/停止原因）一并显示。
+        setBanner("当前无 goal；" + contText);
       } else {
         setBanner("当前无 goal（创建：/goal set <目标>）");
       }
@@ -3526,8 +3530,10 @@ async function compactSession() {
  * 人类变更只有一条持久化路径：/goal 命令 → POST /goal → SessionHandle
  * 命令 → runner 持久化 → SSE；本函数从不本地臆造状态。
  *
- * bar 单行形态（宽度/位置/文案）不变；点击 bar 展开它的下一个兄弟节点
- * #goalPanel，把同一份快照里「一行塞不下的」全部内容显示出来。展开状态
+ * bar 固定单行（任何宽度都不换行）：goal 状态图标 + objective（可省略号）
+ * + 续跑状态图标 + 紧凑预算标签（不限 ∞ / 剩余 tokens 或轮），status /
+ * criteria / revision / 续跑全文 / 停止原因都不上 bar。点击 bar 展开
+ * 它的下一个兄弟节点 #goalPanel，同一份快照的完整详情都在那里。展开状态
  * 只存在于 DOM（panel.hidden + bar 的 aria-expanded）上，所以 SSE/GET 的
  * 每次重绘只换内容、不关面板；换会话或 goal 被清空（renderGoalBar(null)）
  * 才收起。所有文本都走 textContent：goal 内容是 agent 写的，不当 HTML。
@@ -3577,8 +3583,8 @@ function goalContinuationDescribe(c) {
   return c.state;
 }
 
-/* 目标栏与展开面板、/goal 回执共用同一份续跑文本（面板和 /goal 一致）：
-   关 / 已开启 / 等待后台 / 已停止 + 预算余额/总量及单位或不限 + 停止原因。 */
+/* 展开面板与 /goal 回执共用同一份续跑全文：关 / 已开启 / 等待后台 / 已停止
+   + 预算余额/总量及单位或不限 + 停止原因。 */
 function goalContinuationSummary(c) {
   if (!c) return "";
   let s = "续跑：" + goalContinuationStateLabel(c.state);
@@ -3587,6 +3593,79 @@ function goalContinuationSummary(c) {
     if (c.state === "stopped" && c.reason) s += " · 原因：" + c.reason;
   }
   return s;
+}
+
+/* 折叠的 GoalBar 固定单行：行首图标表达 goal 状态
+   （▶ active / ⏸ paused / ⛔ blocked / ✓ completed / ○ 无目标），中间是
+   objective（可省略号截断），末尾是续跑状态图标
+   （● armed / ⏳ waiting / ⏹ stopped / ◦ off）+ 紧凑预算标签
+   （不限 ∞；有限预算只显示剩余：tokens 如 12k、turns 如 3轮）。off 没有
+   预算标签。图标与预算标签的可读语义走 aria-label/title（预算标签含完整
+   continuation 状态/余额/总量/单位/停止原因），完整详情也在展开面板里。 */
+function goalStatusIcon(st) {
+  if (st === "active") return "▶";
+  if (st === "paused") return "⏸";
+  if (st === "blocked") return "⛔";
+  if (st === "completed") return "✓";
+  return "○";                       // 无 goal
+}
+
+function goalStatusBarText(st) {
+  if (st == null) return "无目标";
+  if (st === "active") return "目标状态：进行中（active）";
+  if (st === "paused") return "目标状态：已暂停（paused）";
+  if (st === "blocked") return "目标状态：受阻（blocked）";
+  if (st === "completed") return "目标状态：已完成（completed）";
+  return "目标状态：" + st;
+}
+
+/* 续跑状态图标（状态可识别性保留；预算标签紧跟其后）。 */
+function goalContinuationIcon(c) {
+  if (!c) return "";
+  if (c.state === "armed") return "●";
+  if (c.state === "waiting") return "⏳";
+  if (c.state === "stopped") return "⏹";
+  return "◦";                       // off（未开启）
+}
+
+function goalContinuationBarText(c) {
+  if (!c) return "";
+  return "续跑：" + goalContinuationStateLabel(c.state);
+}
+
+/* 紧凑数字：tokens 上 12k / 1.5m / 2b 的十进制缩写；轮次/小数字保持原值。 */
+function goalContinuationCompactCount(n) {
+  if (!(typeof n === "number" && Number.isFinite(n) && n >= 0)) return "?";
+  if (n < 1000) return String(n);
+  const scales = [[1e9, "b"], [1e6, "m"], [1e3, "k"]];
+  for (const [factor, suffix] of scales) {
+    if (n >= factor) {
+      const value = Math.round((n / factor) * 10) / 10;
+      return value + suffix;
+    }
+  }
+  return String(n);
+}
+
+/* 折叠栏末尾的紧凑预算标签：不限 → ∞；有限预算只显示「剩余」（remaining，
+   缺失时才退回 total）。可见短标签按后端 unit 区分：tokens → "12k"/"0"/
+   "1.5k"（不带后缀），turns → "3轮"（中文轮单位）。完整单位、余额/总量、
+   状态与停止原因在 budget 的 aria-label/title（goalContinuationSummary）
+   与展开面板里。off 没有预算，返回空串。 */
+function goalContinuationBudgetBadge(c) {
+  if (!c || c.state === "off") return "";
+  const total = c.total, remaining = c.remaining;
+  if (total == null && remaining == null) return "∞";
+  const value = remaining != null ? remaining : total;
+  const suffix = c.unit === "turns" ? "轮" : "";
+  return goalContinuationCompactCount(value) + suffix;
+}
+
+/* 预算标签的 title/aria-label：悬浮剩余预算标签本身即可看到完整续跑详情
+   （状态 + 余额/总量/单位或不限 + 停止原因），与展开面板和 /goal 回执共用
+   同一份 goalContinuationSummary 文案；可见短标签不变，长文案只放 aria/title。 */
+function goalContinuationBudgetLabel(c) {
+  return goalContinuationSummary(c);
 }
 
 /* 只有真实 live GoalContinuation 才可能作为本次 /goal continue 的
@@ -3744,39 +3823,75 @@ function renderGoalBarView() {
   const goal = (state.goalSnapshot && typeof state.goalSnapshot === "object")
     ? state.goalSnapshot : null;
   const cont = state.goalContinuation;
-  // 无 goal 但续跑仍是 armed/waiting/stopped 时必须可见（停止原因不能丢）；
-  // off/未知且无 goal 才隐藏。目标被清空（goal:null）不再吞掉续跑状态。
+  // 无 goal 但续跑仍是 armed/waiting/stopped 时必须可见（面板里的状态/停止
+  // 原因不能无处可达）；off/未知且无 goal 才隐藏。目标被清空（goal:null）
+  // 不再吞掉续跑状态。
   if (!goal && !(cont && cont.state !== "off")) {
     bar.hidden = true;
     bar.textContent = "";
     bar.title = "";
-    bar.removeAttribute("data-cont-state");
     setGoalPanelOpen(false);
     if (els.goalPanel) els.goalPanel.textContent = "";
     return;
   }
   bar.replaceChildren();
+  // 折叠栏固定单行：goal 状态图标在行首；objective 占中间并可省略号截断
+  // （绝不撑高）；末尾是续跑状态图标 + 紧凑预算标签（只显示剩余预算或 ∞，
+  // 不换行也不被 objective 挤掉）。续跑全文/停止原因仍只在展开面板/tooltip。
+  const stateSt = goal ? goal.status : null;
+  const stateText = goalStatusBarText(stateSt);
+  const main = document.createElement("span");
+  main.className = "goal-bar-main";
+  const stateEl = document.createElement("span");
+  stateEl.className = "goal-bar-state";
+  stateEl.setAttribute("role", "img");
+  stateEl.setAttribute("aria-label", stateText);
+  stateEl.title = stateText;
+  stateEl.textContent = goalStatusIcon(stateSt);
+  main.appendChild(stateEl);
   if (goal) {
-    const criteria = (Array.isArray(goal.success_criteria) && goal.success_criteria.length)
-      ? " · " + goal.success_criteria.slice(0, 2).join("；") : "";
-    const main = document.createElement("span");
-    main.className = "goal-bar-main";
-    main.textContent = "🎯 [" + (goal.status || "?") + "] " + (goal.objective || "") + criteria
-      + " (rev " + (goal.revision == null ? "?" : goal.revision) + ")";
-    bar.appendChild(main);
+    main.appendChild(document.createTextNode(" "));
+    const objectiveEl = document.createElement("span");
+    objectiveEl.className = "goal-bar-objective";
+    objectiveEl.textContent = goal.objective || "";
+    main.appendChild(objectiveEl);
   }
   if (cont) {
+    main.appendChild(document.createTextNode(" "));
+    const tail = document.createElement("span");
+    tail.className = "goal-bar-tail";
+    const contLabel = goalContinuationBarText(cont);
     const contEl = document.createElement("span");
     contEl.className = "goal-bar-cont";
-    contEl.textContent = (goal ? " · " : "") + goalContinuationSummary(cont);
-    bar.appendChild(contEl);
-    bar.setAttribute("data-cont-state", cont.state);
-  } else {
-    bar.removeAttribute("data-cont-state");
+    contEl.setAttribute("role", "img");
+    contEl.setAttribute("aria-label", contLabel);
+    contEl.title = contLabel;
+    contEl.textContent = goalContinuationIcon(cont);
+    tail.appendChild(contEl);
+    const budgetText = goalContinuationBudgetBadge(cont);
+    if (budgetText) {
+      tail.appendChild(document.createTextNode(" "));
+      const budgetEl = document.createElement("span");
+      budgetEl.className = "goal-bar-budget";
+      const budgetLabel = goalContinuationBudgetLabel(cont);
+      budgetEl.setAttribute("role", "img");
+      budgetEl.setAttribute("aria-label", budgetLabel);
+      budgetEl.title = budgetLabel;
+      budgetEl.textContent = budgetText;
+      tail.appendChild(budgetEl);
+    }
+    main.appendChild(tail);
   }
+  bar.appendChild(main);
+  // tooltip 仍可看完整 objective + 状态 + 续跑全文（预算/停止原因）。
   const contText = cont ? goalContinuationSummary(cont) : "";
   const titleParts = [];
-  if (goal) titleParts.push("goal " + (goal.id || ""));
+  if (goal) {
+    titleParts.push(stateText);
+    if (goal.objective) titleParts.push(goal.objective);
+  } else {
+    titleParts.push("无目标");
+  }
   if (contText) titleParts.push(contText);
   bar.title = titleParts.join(" · ");
   bar.hidden = false;
