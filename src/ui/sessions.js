@@ -3530,8 +3530,9 @@ async function compactSession() {
  * 人类变更只有一条持久化路径：/goal 命令 → POST /goal → SessionHandle
  * 命令 → runner 持久化 → SSE；本函数从不本地臆造状态。
  *
- * bar 固定单行（任何宽度都不换行）：只有「🎯 + objective」和续跑状态本身
- * （status / criteria / revision / 预算 / 停止原因都不上 bar）。点击 bar 展开
+ * bar 固定单行（任何宽度都不换行）：goal 状态图标 + objective（可省略号）
+ * + 续跑状态图标 + 紧凑预算标签（不限 ∞ / 剩余 tokens 或轮），status /
+ * criteria / revision / 续跑全文 / 停止原因都不上 bar。点击 bar 展开
  * 它的下一个兄弟节点 #goalPanel，同一份快照的完整详情都在那里。展开状态
  * 只存在于 DOM（panel.hidden + bar 的 aria-expanded）上，所以 SSE/GET 的
  * 每次重绘只换内容、不关面板；换会话或 goal 被清空（renderGoalBar(null)）
@@ -3594,11 +3595,13 @@ function goalContinuationSummary(c) {
   return s;
 }
 
-/* 折叠的 GoalBar 只有「两个状态图标 + objective」：第一个图标表达 goal 状态
-   （▶ active / ⏸ paused / ⛔ blocked / ✓ completed / ○ 无目标），第二个图标
-   表达续跑状态（● armed / ⏳ waiting / ⏹ stopped / ◦ off）。折叠态不出现
-   status / criteria / revision / 续跑 / 预算 等任何文字，两个图标的可读语义
-   走 aria-label/title，文字详情全部在展开面板里。 */
+/* 折叠的 GoalBar 固定单行：行首图标表达 goal 状态
+   （▶ active / ⏸ paused / ⛔ blocked / ✓ completed / ○ 无目标），中间是
+   objective（可省略号截断），末尾是续跑状态图标
+   （● armed / ⏳ waiting / ⏹ stopped / ◦ off）+ 紧凑预算标签
+   （不限 ∞；有限预算只显示剩余：tokens 如 12k、turns 如 3轮）。off 没有
+   预算标签。图标与预算标签的可读语义走 aria-label/title（预算标签含完整
+   continuation 状态/余额/总量/单位/停止原因），完整详情也在展开面板里。 */
 function goalStatusIcon(st) {
   if (st === "active") return "▶";
   if (st === "paused") return "⏸";
@@ -3616,7 +3619,7 @@ function goalStatusBarText(st) {
   return "目标状态：" + st;
 }
 
-/* 第二个图标：续跑状态（只表达状态，预算与停止原因不上折叠栏）。 */
+/* 续跑状态图标（状态可识别性保留；预算标签紧跟其后）。 */
 function goalContinuationIcon(c) {
   if (!c) return "";
   if (c.state === "armed") return "●";
@@ -3628,6 +3631,41 @@ function goalContinuationIcon(c) {
 function goalContinuationBarText(c) {
   if (!c) return "";
   return "续跑：" + goalContinuationStateLabel(c.state);
+}
+
+/* 紧凑数字：tokens 上 12k / 1.5m / 2b 的十进制缩写；轮次/小数字保持原值。 */
+function goalContinuationCompactCount(n) {
+  if (!(typeof n === "number" && Number.isFinite(n) && n >= 0)) return "?";
+  if (n < 1000) return String(n);
+  const scales = [[1e9, "b"], [1e6, "m"], [1e3, "k"]];
+  for (const [factor, suffix] of scales) {
+    if (n >= factor) {
+      const value = Math.round((n / factor) * 10) / 10;
+      return value + suffix;
+    }
+  }
+  return String(n);
+}
+
+/* 折叠栏末尾的紧凑预算标签：不限 → ∞；有限预算只显示「剩余」（remaining，
+   缺失时才退回 total）。可见短标签按后端 unit 区分：tokens → "12k"/"0"/
+   "1.5k"（不带后缀），turns → "3轮"（中文轮单位）。完整单位、余额/总量、
+   状态与停止原因在 budget 的 aria-label/title（goalContinuationSummary）
+   与展开面板里。off 没有预算，返回空串。 */
+function goalContinuationBudgetBadge(c) {
+  if (!c || c.state === "off") return "";
+  const total = c.total, remaining = c.remaining;
+  if (total == null && remaining == null) return "∞";
+  const value = remaining != null ? remaining : total;
+  const suffix = c.unit === "turns" ? "轮" : "";
+  return goalContinuationCompactCount(value) + suffix;
+}
+
+/* 预算标签的 title/aria-label：悬浮剩余预算标签本身即可看到完整续跑详情
+   （状态 + 余额/总量/单位或不限 + 停止原因），与展开面板和 /goal 回执共用
+   同一份 goalContinuationSummary 文案；可见短标签不变，长文案只放 aria/title。 */
+function goalContinuationBudgetLabel(c) {
+  return goalContinuationSummary(c);
 }
 
 /* 只有真实 live GoalContinuation 才可能作为本次 /goal continue 的
@@ -3797,9 +3835,9 @@ function renderGoalBarView() {
     return;
   }
   bar.replaceChildren();
-  // 折叠栏只有「两个状态图标 + objective」：第一个表达 goal 状态，第二个表达
-  // 续跑状态；status / criteria / revision / 续跑 / 预算 的文字一律不上 bar。
-  // 两个图标都在行首，所以 objective 用省略号截断时它们不会被挤掉。
+  // 折叠栏固定单行：goal 状态图标在行首；objective 占中间并可省略号截断
+  // （绝不撑高）；末尾是续跑状态图标 + 紧凑预算标签（只显示剩余预算或 ∞，
+  // 不换行也不被 objective 挤掉）。续跑全文/停止原因仍只在展开面板/tooltip。
   const stateSt = goal ? goal.status : null;
   const stateText = goalStatusBarText(stateSt);
   const main = document.createElement("span");
@@ -3811,7 +3849,17 @@ function renderGoalBarView() {
   stateEl.title = stateText;
   stateEl.textContent = goalStatusIcon(stateSt);
   main.appendChild(stateEl);
+  if (goal) {
+    main.appendChild(document.createTextNode(" "));
+    const objectiveEl = document.createElement("span");
+    objectiveEl.className = "goal-bar-objective";
+    objectiveEl.textContent = goal.objective || "";
+    main.appendChild(objectiveEl);
+  }
   if (cont) {
+    main.appendChild(document.createTextNode(" "));
+    const tail = document.createElement("span");
+    tail.className = "goal-bar-tail";
     const contLabel = goalContinuationBarText(cont);
     const contEl = document.createElement("span");
     contEl.className = "goal-bar-cont";
@@ -3819,9 +3867,21 @@ function renderGoalBarView() {
     contEl.setAttribute("aria-label", contLabel);
     contEl.title = contLabel;
     contEl.textContent = goalContinuationIcon(cont);
-    main.appendChild(contEl);
+    tail.appendChild(contEl);
+    const budgetText = goalContinuationBudgetBadge(cont);
+    if (budgetText) {
+      tail.appendChild(document.createTextNode(" "));
+      const budgetEl = document.createElement("span");
+      budgetEl.className = "goal-bar-budget";
+      const budgetLabel = goalContinuationBudgetLabel(cont);
+      budgetEl.setAttribute("role", "img");
+      budgetEl.setAttribute("aria-label", budgetLabel);
+      budgetEl.title = budgetLabel;
+      budgetEl.textContent = budgetText;
+      tail.appendChild(budgetEl);
+    }
+    main.appendChild(tail);
   }
-  if (goal) main.appendChild(document.createTextNode(" " + (goal.objective || "")));
   bar.appendChild(main);
   // tooltip 仍可看完整 objective + 状态 + 续跑全文（预算/停止原因）。
   const contText = cont ? goalContinuationSummary(cont) : "";

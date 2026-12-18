@@ -1892,12 +1892,12 @@
   .queue-bar .queue-toggle:hover { background: #f6e7b8; }
 
   /* GoalBar：输入区上方紧凑固定一行（与 TUI 固定 GoalBar 对齐）。折叠态
-     只有「两个状态图标 + objective」同一行：第一个图标表达 goal 状态
-     （▶ active / ⏸ paused / ⛔ blocked / ✓ completed / ○ 无目标），第二个图标
-     表达续跑状态（● armed / ⏳ waiting / ⏹ stopped / ◦ off），都配
-     aria-label/title；两个图标都在行首常显，objective 占其余宽度、可省略号
-     截断。status / criteria / revision / 续跑 / 预算 / 停止原因的文字都不上
-     bar，全部在点击展开的 #goalPanel 里。任何宽度都不换行；更新走
+     同一行：goal 状态图标（▶ active / ⏸ paused / ⛔ blocked / ✓ completed /
+     ○ 无目标）在行首；objective 占中间、可省略号截断；末尾是续跑状态图标
+     （● armed / ⏳ waiting / ⏹ stopped / ◦ off）+ 紧凑预算标签（不限 ∞，或
+     剩余预算 12k / 3轮，完整单位在 aria/title/面板；off 无预算标签）。图标与预算标签都配
+     role/aria-label/title；status / criteria / revision / 续跑全文 / 停止原因
+     只在点击展开的 #goalPanel 里。任何宽度都不换行；更新走
      SSE GoalUpdated/GoalContinuation + GET /goal 幂等刷新。 */
   .goal-bar {
     font-size: 12px;
@@ -1908,7 +1908,6 @@
     padding: 3px 8px;
     white-space: nowrap;
     overflow: hidden;
-    text-overflow: ellipsis;
     flex: 0 0 auto;
     line-height: 1.5;
     cursor: pointer;
@@ -1920,17 +1919,35 @@
   .goal-bar-main {
     flex: 1 1 auto;
     min-width: 0;
+    display: flex;
+    align-items: baseline;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+  /* objective 是唯一可收缩/省略号的项：它先被截断，行首状态图标和行尾
+     续跑图标 + 预算标签都是 flex: 0 0 auto，始终保持可见。 */
+  .goal-bar-state {
+    flex: 0 0 auto;
+  }
+  .goal-bar-objective {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin-left: 4px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  /* 两个状态图标都在行首：objective 的省略号在它们之后截断，所以图标不会被
-     挤掉；文字语义只在 aria-label/title 与展开面板里。 */
-  .goal-bar-state {
-    margin-right: 2px;
+  .goal-bar-tail {
+    flex: 0 0 auto;
+    margin-left: 4px;
+    white-space: nowrap;
   }
   .goal-bar-cont {
-    margin-right: 2px;
+    flex: 0 0 auto;
+  }
+  .goal-bar-budget {
+    flex: 0 0 auto;
+    font-variant-numeric: tabular-nums;
   }
   .goal-bar.open { border-color: var(--blue); }   /* 与 tasks-toggle-bar.open 同一套展开提示 */
 

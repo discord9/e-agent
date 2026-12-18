@@ -13314,6 +13314,14 @@ async function main(){
       const el = elsById["goalBar"].querySelector(".goal-bar-cont");
       return el ? (el.getAttribute("aria-label") || "") : "";
     };
+    const goalBarBudgetText = () => {
+      const el = elsById["goalBar"].querySelector(".goal-bar-budget");
+      return el ? el.textContent : "";
+    };
+    const goalBarBudgetAria = () => {
+      const el = elsById["goalBar"].querySelector(".goal-bar-budget");
+      return el ? (el.getAttribute("aria-label") || "") : "";
+    };
     const goalPanelDomText = () => elsById["goalPanel"].textContent;
     const runGoalCommand = async (textCommand) => {
       elsById["promptInput"].value = textCommand;
@@ -13338,49 +13346,79 @@ async function main(){
 
     renderGoalBar(goalFull);
     applyGoalContinuation({ state: "off", unit: null, total: null, remaining: null, reason: null }, "live");
-    chk("collapsed bar = goal 状态图标 + 续跑状态图标 + objective（仅图标，无续跑文字）",
-        goalBarText() === "⛔◦ 让网页端看到 goal 全量内容"
+    chk("collapsed bar = goal 状态图标 + 中间 objective + 末尾续跑状态图标（off 无预算标签）",
+        goalBarText() === "⛔ 让网页端看到 goal 全量内容 ◦"
+        && goalBarEl.querySelector(".goal-bar-objective").textContent === goalFull.objective
         && goalBarStateText() === "⛔" && goalBarStateAria() === "目标状态：受阻（blocked）"
         && goalBarContText() === "◦" && goalBarContAria() === "续跑：关（off）"
         && goalBarEl.querySelector(".goal-bar-cont").title === "续跑：关（off）"
+        && goalBarEl.querySelector(".goal-bar-budget") === null
         && !goalBarText().includes("续跑") && !goalBarText().includes("预算")
         && !goalBarText().includes("余额") && !goalBarText().includes("off"),
         goalBarText());
     applyGoalContinuation({ state: "armed", unit: "tokens", total: 100000, remaining: 90000, reason: null }, "live");
-    chk("armed continuation: bar swaps only the second icon (●), budget stays in the panel",
-        goalBarText() === "⛔● 让网页端看到 goal 全量内容"
+    chk("armed tokens: bar tail shows compact REMAINING badge (90k, no suffix), full budget in aria/panel",
+        goalBarText() === "⛔ 让网页端看到 goal 全量内容 ● 90k"
         && goalBarContText() === "●" && goalBarContAria() === "续跑：已开启（armed）"
+        && goalBarBudgetText() === "90k"
+        && goalBarBudgetAria() === "续跑：已开启（armed） · 预算 余额 90000 / 总量 100000 tokens（净新增 Token 预算（估算））"
+        && goalBarEl.querySelector(".goal-bar-budget").title === goalBarBudgetAria()
+        && goalBarEl.querySelector(".goal-bar-budget").getAttribute("role") === "img"
+        && !goalBarText().includes("100k")
         && goalBarEl.title.includes("续跑：已开启（armed） · 预算 余额 90000 / 总量 100000 tokens")
         && goalPanelDomText().includes("续跑：已开启（armed） · 预算 余额 90000 / 总量 100000 tokens")
         && goalPanelDomText().includes("净新增 Token 预算（估算）"),
-        goalBarText() + " | " + goalPanelDomText());
+        goalBarText() + " | " + goalBarBudgetAria() + " | " + goalPanelDomText());
     goalClick();
-    chk("expanded panel carries the full continuation summary (budget/unit) the bar omits",
+    chk("expanded panel carries the full continuation summary (budget/unit) the bar compresses",
         goalPanelEl.hidden === false
         && goalPanelDomText().includes("续跑：已开启（armed） · 预算 余额 90000 / 总量 100000 tokens")
         && goalPanelEl.querySelector(".goal-panel-cont") !== null, goalPanelDomText());
     applyGoalContinuation({ state: "waiting", unit: "turns", total: 10, remaining: 3, reason: null }, "live");
-    chk("waiting-background: panel keeps the turns budget, bar shows the ⏳ icon only",
+    chk("waiting turns: bar tail shows ⏳ 3轮 (remaining, real turns unit), panel keeps 回合 full text",
         goalPanelEl.hidden === false
-        && goalBarText() === "⛔⏳ 让网页端看到 goal 全量内容"
+        && goalBarText() === "⛔ 让网页端看到 goal 全量内容 ⏳ 3轮"
         && goalBarContText() === "⏳" && goalBarContAria() === "续跑：等待后台（waiting）"
+        && goalBarBudgetText() === "3轮"
+        && goalBarBudgetAria() === "续跑：等待后台（waiting） · 预算 余额 3 / 总量 10 回合"
         && !goalBarText().includes("余额") && !goalBarText().includes("续跑")
+        && !goalBarText().includes("10轮")
         && goalPanelDomText().includes("等待后台")
         && goalPanelDomText().includes("余额 3 / 总量 10 回合"),
-        goalBarText() + " | " + goalPanelDomText());
+        goalBarText() + " | " + goalBarBudgetAria() + " | " + goalPanelDomText());
     applyGoalContinuation({ state: "stopped", unit: "tokens", total: 100000, remaining: 0,
       reason: "token cap exhausted" }, "live");
-    chk("stopped state: panel shows budget and close reason, bar shows the ⏹ icon only",
-        goalBarText() === "⛔⏹ 让网页端看到 goal 全量内容"
+    chk("stopped: bar tail shows ⏹ 0 (remaining 0, not total), aria/title+panel keep state/reason",
+        goalBarText() === "⛔ 让网页端看到 goal 全量内容 ⏹ 0"
         && goalBarContText() === "⏹" && goalBarContAria() === "续跑：已停止（stopped）"
+        && goalBarBudgetText() === "0"
+        && goalBarBudgetAria() === "续跑：已停止（stopped） · 预算 余额 0 / 总量 100000 tokens（净新增 Token 预算（估算）） · 原因：token cap exhausted"
+        && goalBarEl.querySelector(".goal-bar-budget").title === goalBarBudgetAria()
+        && goalBarEl.querySelector(".goal-bar-budget").title.includes("原因：token cap exhausted")
         && !goalBarText().includes("续跑") && !goalBarText().includes("原因")
+        && !goalBarText().includes("100k")
         && goalPanelDomText().includes("余额 0 / 总量 100000 tokens")
         && goalPanelDomText().includes("原因：token cap exhausted"),
         goalBarText() + " | " + goalPanelDomText());
     applyGoalContinuation({ state: "armed", unit: null, total: null, remaining: null, reason: null }, "live");
-    chk("unlimited continuation renders 不限 in the panel (bar stays icon + objective)",
-        goalPanelDomText().includes("预算 不限") && !goalBarText().includes("预算"),
-        goalPanelDomText());
+    chk("unlimited continuation: bar tail shows ∞, panel shows 不限",
+        goalBarText() === "⛔ 让网页端看到 goal 全量内容 ● ∞"
+        && goalBarBudgetText() === "∞"
+        && goalBarBudgetAria() === "续跑：已开启（armed） · 预算 不限"
+        && goalPanelDomText().includes("预算 不限") && !goalBarText().includes("预算"),
+        goalBarText() + " | " + goalPanelDomText());
+    applyGoalContinuation({ state: "armed", unit: "tokens", total: 12000, remaining: 12000, reason: null }, "live");
+    chk("compact token label uses decimal k shorthand (12k, no suffix; backend unit tokens)",
+        goalBarText() === "⛔ 让网页端看到 goal 全量内容 ● 12k"
+        && goalBarBudgetText() === "12k"
+        && goalBarBudgetAria() === "续跑：已开启（armed） · 预算 余额 12000 / 总量 12000 tokens（净新增 Token 预算（估算））",
+        goalBarText() + " | " + goalBarBudgetAria());
+    applyGoalContinuation({ state: "armed", unit: "tokens", total: 12000, remaining: 1500, reason: null }, "live");
+    chk("compact token label keeps one decimal and shows remaining (1.5k, not total 12k)",
+        goalBarText() === "⛔ 让网页端看到 goal 全量内容 ● 1.5k"
+        && goalBarBudgetText() === "1.5k",
+        goalBarText() + " | " + goalBarBudgetAria());
+    applyGoalContinuation({ state: "armed", unit: null, total: null, remaining: null, reason: null }, "live");
     const beforeInvalidCont = goalPanelDomText();
     chk("invalid continuation payload is ignored (never false-reported)",
         applyGoalContinuation({ state: "bogus", unit: "tokens" }, "live") === false
@@ -13388,9 +13426,10 @@ async function main(){
     handleSSEBlock("event: GoalContinuation\ndata: "
       + JSON.stringify({ state: "waiting", unit: "turns", total: 10, remaining: 2, reason: null }) + "\n\n",
       state.sessionId, state.workspace.id, sessionOpenEpoch);
-    chk("SSE GoalContinuation direct payload updates the second icon and the panel",
-        goalBarText() === "⛔⏳ 让网页端看到 goal 全量内容"
+    chk("SSE GoalContinuation direct payload updates the tail icon + budget badge and the panel",
+        goalBarText() === "⛔ 让网页端看到 goal 全量内容 ⏳ 2轮"
         && goalBarContAria() === "续跑：等待后台（waiting）"
+        && goalBarBudgetText() === "2轮"
         && goalPanelDomText().includes("等待后台")
         && goalPanelDomText().includes("余额 2 / 总量 10 回合"),
         goalBarText() + " | " + goalPanelDomText());
@@ -13400,7 +13439,7 @@ async function main(){
     ]) + "\n\n", state.sessionId, state.workspace.id, sessionOpenEpoch);
     chk("snapshot replay does not overwrite a newer continuation state",
         state.goalContinuation && state.goalContinuation.state === "waiting"
-        && goalPanelDomText() === newerContPanel, goalPanelDomText());
+        && goalPanelDomText() === newerContPanel && goalBarText().includes("⏳ 2轮"), goalPanelDomText());
     handleSSEBlock("event: snapshot\ndata: " + JSON.stringify([
       { type: "notice", text: "snapshot without continuation" },
     ]) + "\n\n", state.sessionId, state.workspace.id, sessionOpenEpoch);
@@ -13410,9 +13449,11 @@ async function main(){
     handleSSEBlock("event: resync\ndata: " + JSON.stringify([
       { type: "goal_continuation", data: { state: "stopped", unit: "turns", total: 7, remaining: 0, reason: "cancelled" } },
     ]) + "\n\n", state.sessionId, state.workspace.id, sessionOpenEpoch);
-    chk("resync goal_continuation maps to GoalContinuation (icon on bar, reason in panel)",
-        goalBarText() === "⛔⏹ 让网页端看到 goal 全量内容"
+    chk("resync goal_continuation maps to GoalContinuation (tail icon+badge on bar, reason in panel)",
+        goalBarText() === "⛔ 让网页端看到 goal 全量内容 ⏹ 0轮"
         && goalBarContAria() === "续跑：已停止（stopped）"
+        && goalBarBudgetText() === "0轮"
+        && goalBarBudgetAria() === "续跑：已停止（stopped） · 预算 余额 0 / 总量 7 回合 · 原因：cancelled"
         && goalPanelDomText().includes("原因：cancelled"),
         goalBarText() + " | " + goalPanelDomText());
     renderGoalBar(null);
@@ -13522,8 +13563,9 @@ async function main(){
     await flush();
     chk("slow GET /goal does not overwrite newer continuation state",
         state.goalContinuation && state.goalContinuation.state === "stopped"
-        && goalBarText() === "⛔⏹ 让网页端看到 goal 全量内容"
+        && goalBarText() === "⛔ 让网页端看到 goal 全量内容 ⏹ 0"
         && goalBarContAria() === "续跑：已停止（stopped）"
+        && goalBarBudgetText() === "0"
         && goalPanelDomText().includes("cap gone")
         && !goalPanelDomText().includes("已开启")
         && !goalBarText().includes("cap gone"), goalBarText() + " | " + goalPanelDomText());
@@ -13540,9 +13582,10 @@ async function main(){
         state.goalSnapshot === null
         && state.goalContinuation && state.goalContinuation.state === "stopped"
         && goalBarEl.hidden === false
-        && goalBarText() === "○⏹"
+        && goalBarText() === "○ ⏹ 0"
         && goalBarStateText() === "○" && goalBarStateAria() === "无目标"
         && goalBarContText() === "⏹" && goalBarContAria() === "续跑：已停止（stopped）"
+        && goalBarBudgetText() === "0"
         && goalBarEl.title.includes("原因：goal cleared")
         && goalPanelDomText().includes("原因：goal cleared"),
         goalBarText() + " | " + goalBarEl.title + " | " + goalPanelDomText());
@@ -13573,7 +13616,7 @@ async function main(){
     chk("slow GET goal:null + stale stopped cannot overwrite newer live stop",
         state.goalContinuation && state.goalContinuation.state === "stopped"
         && goalBarEl.hidden === false
-        && goalBarText() === "○⏹" && goalBarStateAria() === "无目标"
+        && goalBarText() === "○ ⏹ 0" && goalBarStateAria() === "无目标"
         && goalBarContAria() === "续跑：已停止（stopped）"
         && goalPanelDomText().includes("原因：newer stop")
         && !goalPanelDomText().includes("old stop"),
@@ -13674,7 +13717,7 @@ async function main(){
     await flush(); await flush();
     chk("new connection bootstrap replay overrides old cached armed with new stopped",
         state.goalContinuation && state.goalContinuation.state === "stopped"
-        && goalBarText() === "⛔⏹ 让网页端看到 goal 全量内容"
+        && goalBarText() === "⛔ 让网页端看到 goal 全量内容 ⏹ 0"
         && goalBarContAria() === "续跑：已停止（stopped）"
         && goalPanelDomText().includes("missed while disconnected")
         && !goalPanelDomText().includes("已开启"),
@@ -13871,7 +13914,7 @@ async function main(){
         elsById["bannerText"].textContent.includes("请求已接受")
         && elsById["bannerText"].textContent.includes("排队")
         && !elsById["bannerText"].textContent.includes("已开启")
-        && goalBarText() === "⛔● 让网页端看到 goal 全量内容"
+        && goalBarText() === "⛔ 让网页端看到 goal 全量内容 ● 10轮"
         && goalPanelDomText().includes("余额 10 / 总量 10 回合"),
         elsById["bannerText"].textContent + " | " + goalBarText() + " | " + goalPanelDomText());
     handleSSEBlock("event: GoalContinuation\ndata: "
@@ -14007,7 +14050,7 @@ async function main(){
         && elsById["bannerText"].textContent.includes("HTTP 500")
         && !elsById["bannerText"].textContent.includes("当前无 goal")
         && goalPanelDomText().includes("existing stopped")
-        && goalBarText() === "⛔⏹ 让网页端看到 goal 全量内容",
+        && goalBarText() === "⛔ 让网页端看到 goal 全量内容 ⏹ 0",
         elsById["bannerText"].textContent + " | " + goalPanelDomText());
 
     resetGoalRun();
@@ -14049,7 +14092,7 @@ async function main(){
     chk("裸 /goal 成功且确认 goal:null 才报无目标（无目标图标仍在，面板保留停止原因）",
         elsById["bannerText"].textContent.includes("当前无 goal")
         && !elsById["bannerText"].textContent.includes("查询 goal 失败")
-        && goalBarText() === "○⏹" && goalBarStateAria() === "无目标"
+        && goalBarText() === "○ ⏹ 0" && goalBarStateAria() === "无目标"
         && goalBarContAria() === "续跑：已停止（stopped）"
         && goalPanelDomText().includes("no goal stop"),
         elsById["bannerText"].textContent + " | " + goalBarText() + " | " + goalPanelDomText());
@@ -14688,26 +14731,39 @@ def _media_blocks(css):
 _goal_bar_rule = re.search(r'\.goal-bar\s*\{([^}]*)\}', _css)
 _goal_bar_main_rule = re.search(r'\.goal-bar-main\s*\{([^}]*)\}', _css)
 _goal_bar_state_rule = re.search(r'\.goal-bar-state\s*\{([^}]*)\}', _css)
+_goal_bar_objective_rule = re.search(r'\.goal-bar-objective\s*\{([^}]*)\}', _css)
+_goal_bar_tail_rule = re.search(r'\.goal-bar-tail\s*\{([^}]*)\}', _css)
 _goal_bar_cont_rule = re.search(r'\.goal-bar-cont\s*\{([^}]*)\}', _css)
+_goal_bar_budget_rule = re.search(r'\.goal-bar-budget\s*\{([^}]*)\}', _css)
 _goal_cont_css_ok = bool(
-    _goal_bar_rule and _goal_bar_main_rule and _goal_bar_state_rule and _goal_bar_cont_rule
+    _goal_bar_rule and _goal_bar_main_rule and _goal_bar_state_rule
+    and _goal_bar_objective_rule and _goal_bar_tail_rule
+    and _goal_bar_cont_rule and _goal_bar_budget_rule
     and 'display: flex' in _goal_bar_rule.group(1)
     and 'white-space: nowrap' in _goal_bar_rule.group(1)
     and 'overflow: hidden' in _goal_bar_rule.group(1)
-    and 'text-overflow: ellipsis' in _goal_bar_rule.group(1)
     and 'flex-wrap' not in _goal_bar_rule.group(1)
-    # objective + 两个状态图标：单行、可收缩、省略号截断
+    # main 是单行 flex 行；objective 是唯一可收缩/省略号截断的项
+    and 'display: flex' in _goal_bar_main_rule.group(1)
     and 'white-space: nowrap' in _goal_bar_main_rule.group(1)
     and 'min-width: 0' in _goal_bar_main_rule.group(1)
-    and 'text-overflow: ellipsis' in _goal_bar_main_rule.group(1)
-    # 两个图标（goal 状态 + 续跑状态）都是行首 inline 图标，只靠 margin 分隔
-    and 'margin-right' in _goal_bar_state_rule.group(1)
-    and 'margin-right' in _goal_bar_cont_rule.group(1)
+    and 'overflow: hidden' in _goal_bar_main_rule.group(1)
+    and 'flex: 1 1 auto' in _goal_bar_objective_rule.group(1)
+    and 'min-width: 0' in _goal_bar_objective_rule.group(1)
+    and 'overflow: hidden' in _goal_bar_objective_rule.group(1)
+    and 'white-space: nowrap' in _goal_bar_objective_rule.group(1)
+    and 'text-overflow: ellipsis' in _goal_bar_objective_rule.group(1)
+    # 行首状态图标、行尾续跑图标 + 预算标签都不可收缩（永远不会被挤掉）
+    and 'flex: 0 0 auto' in _goal_bar_state_rule.group(1)
+    and 'flex: 0 0 auto' in _goal_bar_tail_rule.group(1)
+    and 'white-space: nowrap' in _goal_bar_tail_rule.group(1)
+    and 'flex: 0 0 auto' in _goal_bar_cont_rule.group(1)
+    and 'flex: 0 0 auto' in _goal_bar_budget_rule.group(1)
     and 'goal-bar[data-cont-state' not in _css
     # 任何 @media 都不再给 .goal-bar 加换行/取消裁切的规则
     and '.goal-bar' not in _media_blocks(_css))
 print(("PASS" if _goal_cont_css_ok else "FAIL")
-      + " goal bar is one nowrap line: two status icons + objective (no continuation text)")
+      + " goal bar is one nowrap line: objective ellipsis + trailing continuation icon/budget badge")
 if not (_usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok
         and _refs_strip_css_ok and _goal_cont_css_ok):
     sys.exit(1)
