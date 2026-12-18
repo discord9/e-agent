@@ -320,3 +320,68 @@ fn core_directive_stops_at_next_heading() {
     let template = "## Core directive\nFirst line\n\n## Details\nSecond line";
     assert_eq!(core_directive(template).as_deref(), Some("First line"));
 }
+
+/// Trim and collapse internal whitespace so two descriptions differing only in
+/// spacing count as the same description.
+fn normalized_description(description: &str) -> String {
+    description.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Every shipped role template in the repository's `agents/` directory must
+/// declare its OWN non-empty `description`, no two roles may share one, and
+/// each file must parse as a role template. The `delegate` tool discloses
+/// exactly this text to the model, so a missing or duplicated description
+/// leaves room for the model to hang one role's persona on another role's
+/// name. `main.md` is exempt: it is the orchestrator template, not a
+/// delegable role.
+#[test]
+fn repo_agents_declare_distinct_non_empty_descriptions() {
+    // Other tests swap XDG_CONFIG_HOME; the global layer is lowest priority and
+    // cannot change the outcome, but holding the lock keeps the scan quiet.
+    let _guard = XDG_TEST_LOCK.lock().unwrap();
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let agents_dir = repo.join(AGENTS_DIR);
+    let mut seen: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(&agents_dir)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", agents_dir.display()))
+    {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+            continue;
+        }
+        let role = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .expect("role file names are UTF-8")
+            .to_owned();
+        if role == MAIN_ROLE {
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).unwrap();
+        let template = parse_role_template(content)
+            .unwrap_or_else(|error| panic!("{} must parse: {error}", path.display()));
+        let description = template.description.unwrap_or_else(|| {
+            panic!("agents/{role}.md must declare a non-empty frontmatter description")
+        });
+        let description = normalized_description(&description);
+        assert!(
+            !description.is_empty(),
+            "agents/{role}.md frontmatter description must not be blank"
+        );
+        assert!(
+            role_template(repo, &role).unwrap().is_some(),
+            "role_template must resolve `{role}` from the repository agents directory"
+        );
+        if let Some(first) = seen.insert(description.clone(), role.clone()) {
+            panic!(
+                "roles `{first}` and `{role}` share the description {description:?}; the \
+                 delegate tool would disclose the same persona twice"
+            );
+        }
+    }
+    assert!(
+        !seen.is_empty(),
+        "no role templates found in {}",
+        agents_dir.display()
+    );
+}
