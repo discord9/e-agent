@@ -748,6 +748,7 @@ const GITHUB_NOTIFY_REASONS = {
 const GITHUB_NOTIFY_PRIORITY = new Set([
   "mention", "team_mention", "author", "review_requested",
 ]);
+let githubNotifyDetailSeq = 0;
 const githubNotify = {
   enabled: false,
   items: [],
@@ -779,6 +780,45 @@ function githubNotifySafeUrl(value) {
   return parsed.href;
 }
 
+function githubNotifyRepoPart(part) {
+  return typeof part === "string" && part !== "" && part !== "."
+    && part !== ".." && /^[A-Za-z0-9._-]+$/.test(part);
+}
+
+/* 列表里的 PR #N / Issue #N 只从验证过的 github.com 规范链接
+   /owner/repo/pull/N 或 /owner/repo/issues/N 派生，绝不使用通知线程 id。
+   带查询/片段、非规范数字或仓库与条目不一致时一律不显示编号。 */
+function githubNotifyCanonicalRef(url, repo) {
+  if (!url) return null;
+  let parsed;
+  try { parsed = new URL(url); } catch (e) { return null; }
+  if (parsed.protocol !== "https:" || parsed.hostname !== "github.com"
+      || parsed.port || parsed.username || parsed.password
+      || parsed.search || parsed.hash) return null;
+  const match = /^\/([^/]+)\/([^/]+)\/(pull|issues)\/([1-9][0-9]{0,17})$/
+    .exec(parsed.pathname);
+  if (!match) return null;
+  const owner = match[1];
+  const name = match[2];
+  if (!githubNotifyRepoPart(owner) || !githubNotifyRepoPart(name)) return null;
+  if (repo) {
+    const parts = repo.split("/");
+    if (parts.length !== 2 || !githubNotifyRepoPart(parts[0])
+        || !githubNotifyRepoPart(parts[1])
+        || parts[0].toLowerCase() !== owner.toLowerCase()
+        || parts[1].toLowerCase() !== name.toLowerCase()) return null;
+  }
+  const kind = match[3];
+  return {
+    owner,
+    repo: name,
+    fullName: owner + "/" + name,
+    kind,
+    number: match[4],
+    label: (kind === "pull" ? "PR #" : "Issue #") + match[4],
+  };
+}
+
 function githubNotifyReasonLabel(reason) {
   const raw = typeof reason === "string" ? reason : "";
   if (!raw) return "其他通知";
@@ -788,6 +828,13 @@ function githubNotifyReasonLabel(reason) {
 
 function githubNotifyReasonValue(reason) {
   return typeof reason === "string" ? reason : "";
+}
+
+function githubNotifyReasonDetail(reason) {
+  const raw = githubNotifyReasonValue(reason);
+  if (!raw) return "其他通知（未提供）";
+  const label = githubNotifyReasonLabel(raw);
+  return label === raw ? raw : label + "（" + raw + "）";
 }
 
 function githubNotifyTimeText(iso) {
@@ -804,15 +851,52 @@ function githubNotifyTimeText(iso) {
 function githubNotifyNormalizeItem(raw, index) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const str = (v) => typeof v === "string" ? v : (v == null ? "" : String(v));
+  const url = githubNotifySafeUrl(raw.url);
+  const repo = str(raw.repo);
+  const rawObject = raw.raw && typeof raw.raw === "object" && !Array.isArray(raw.raw)
+    ? raw.raw : null;
+  const ref = githubNotifyCanonicalRef(url, repo);
   return {
     id: str(raw.id) || "item-" + index,
-    repo: str(raw.repo),
+    threadId: str(raw.id),
+    repo: repo || (ref ? ref.fullName : ""),
     title: str(raw.title),
     reason: str(raw.reason),
     kind: str(raw.kind),
-    url: githubNotifySafeUrl(raw.url),
+    url,
+    ref,
     updated_at: str(raw.updated_at),
+    raw: rawObject,
   };
+}
+
+function githubNotifyRawGet(raw, key) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  return Object.prototype.hasOwnProperty.call(raw, key) ? raw[key] : undefined;
+}
+
+function githubNotifyRawShow(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  return "";
+}
+
+function githubNotifyLatestCommentUrl(raw) {
+  const direct = githubNotifyRawShow(githubNotifyRawGet(raw, "latest_comment_url")).trim();
+  if (direct) return direct;
+  const subject = githubNotifyRawGet(raw, "subject");
+  return githubNotifyRawShow(githubNotifyRawGet(subject, "latest_comment_url")).trim();
+}
+
+function githubNotifyLinkNode(text, cls) {
+  const safe = githubNotifySafeUrl(text);
+  if (!safe) return null;
+  const link = el("a", cls, text);
+  link.setAttribute("href", safe);
+  link.setAttribute("target", "_blank");
+  link.setAttribute("rel", "noopener noreferrer");
+  return link;
 }
 
 function githubNotifyNormalizeRetry(value, fallback) {
@@ -890,11 +974,116 @@ function githubNotifyReset(reload) {
   }
 }
 
+function githubNotifyDetailRow(dl, label, value) {
+  dl.append(el("dt", "notify-fact-label", label));
+  const dd = el("dd", "notify-fact-value");
+  if (value && typeof value === "object" && typeof value.nodeType === "number") {
+    dd.append(value);
+  } else {
+    dd.textContent = value;
+  }
+  dl.append(dd);
+  return dd;
+}
+
+/* 展开详情才渲染：摘要字段直接可读，随后是完整的原始对象树（不截断）。
+   raw 缺失（旧版服务端）只显示摘要并明确说明缺少原始字段。 */
+function githubNotifyRenderDetail(detail, item) {
+  const raw = item.raw;
+  const facts = el("dl", "notify-detail-facts");
+  const updated = item.updated_at
+    || githubNotifyRawShow(githubNotifyRawGet(raw, "updated_at"));
+  githubNotifyDetailRow(facts, "完整时间", updated || "未提供");
+  const reason = item.reason
+    || githubNotifyRawShow(githubNotifyRawGet(raw, "reason"));
+  githubNotifyDetailRow(facts, "原因", githubNotifyReasonDetail(reason));
+  const threadId = item.threadId
+    || githubNotifyRawShow(githubNotifyRawGet(raw, "id")) || "未提供";
+  githubNotifyDetailRow(facts, "线程 ID", threadId);
+  const lastRead = raw
+    ? (githubNotifyRawShow(githubNotifyRawGet(raw, "last_read_at")) || "未提供")
+    : "旧版服务端未提供";
+  githubNotifyDetailRow(facts, "上次阅读", lastRead);
+  const latest = githubNotifyLatestCommentUrl(raw);
+  if (latest) {
+    const link = githubNotifyLinkNode(latest, "notify-fact-link");
+    githubNotifyDetailRow(facts, "最新评论定位", link || latest);
+  }
+  detail.append(facts);
+  if (!raw) {
+    detail.append(el("p", "notify-detail-note",
+      "旧版服务端未提供原始字段（item.raw），以上信息来自条目字段。"));
+    return;
+  }
+  detail.append(el("div", "notify-raw-title", "完整原始字段"));
+  detail.append(githubNotifyRawValueTree(raw));
+}
+
+function githubNotifyRawValueTree(value) {
+  const list = el("ul", "notify-raw-tree");
+  githubNotifyRawAppend(list, value);
+  return list;
+}
+
+function githubNotifyRawAppend(list, value) {
+  if (Array.isArray(value)) {
+    if (!value.length) {
+      list.append(el("li", "notify-raw-empty", "（空数组）"));
+      return;
+    }
+    value.forEach((entry, i) => list.append(githubNotifyRawEntry(String(i), entry)));
+    return;
+  }
+  if (value && typeof value === "object") {
+    const keys = Object.keys(value);
+    if (!keys.length) {
+      list.append(el("li", "notify-raw-empty", "（空对象）"));
+      return;
+    }
+    for (const key of keys) list.append(githubNotifyRawEntry(key, value[key]));
+    return;
+  }
+  list.append(githubNotifyRawScalar(value));
+}
+
+function githubNotifyRawEntry(key, value) {
+  const li = el("li", "notify-raw-entry");
+  li.append(el("span", "notify-raw-key", key));
+  if (value && typeof value === "object") li.append(githubNotifyRawValueTree(value));
+  else li.append(githubNotifyRawScalar(value));
+  return li;
+}
+
+function githubNotifyRawScalar(value) {
+  if (value === null || value === undefined) {
+    return el("span", "notify-raw-value notify-raw-null", "null");
+  }
+  if (typeof value === "string") {
+    if (!value) return el("span", "notify-raw-value notify-raw-null", "（空字符串）");
+    const link = githubNotifyLinkNode(value, "notify-raw-value notify-raw-link");
+    return link || el("span", "notify-raw-value", value);
+  }
+  if (typeof value === "boolean") {
+    return el("span", "notify-raw-value", value ? "true" : "false");
+  }
+  if (typeof value === "number") {
+    return el("span", "notify-raw-value", String(value));
+  }
+  return el("span", "notify-raw-value", String(value));
+}
+
 function githubNotifyRenderItem(item) {
   const li = el("li", "notify-item");
   const head = el("div", "notify-item-head");
   head.append(el("span", "notify-repo", item.repo || "未知仓库"));
-  if (item.kind) {
+  if (item.ref) {
+    const ref = el("span", "notify-ref", item.ref.label);
+    ref.setAttribute("data-ref-kind", item.ref.kind);
+    ref.setAttribute("data-ref-number", item.ref.number);
+    ref.title = "来自规范 GitHub 链接：" + item.url;
+    head.append(ref);
+  }
+  if (item.kind && !(item.ref && (item.kind === "PullRequest" || item.kind === "Issue"))) {
     const kind = el("span", "notify-kind", item.kind);
     kind.title = "类型：" + item.kind;
     head.append(kind);
@@ -920,6 +1109,27 @@ function githubNotifyRenderItem(item) {
   li.append(title);
 
   const foot = el("div", "notify-item-foot");
+  const detailId = "githubNotifyDetail" + (++githubNotifyDetailSeq);
+  const detail = el("div", "notify-detail");
+  detail.id = detailId;
+  detail.hidden = true;
+  const toggle = el("button", "notify-detail-toggle", "详情");
+  toggle.type = "button";
+  toggle.setAttribute("aria-expanded", "false");
+  toggle.setAttribute("aria-controls", detailId);
+  toggle.setAttribute("aria-label", "展开通知详情：" + (item.title || item.repo || item.id));
+  toggle.addEventListener("click", () => {
+    const open = toggle.getAttribute("aria-expanded") !== "true";
+    toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    toggle.textContent = open ? "收起" : "详情";
+    if (open) {
+      if (!detail.firstChild) githubNotifyRenderDetail(detail, item);
+      detail.hidden = false;
+    } else {
+      detail.hidden = true;
+    }
+  });
+  foot.append(toggle);
   if (item.url) {
     const open = el("a", "notify-open", "打开原帖");
     open.setAttribute("href", item.url);
@@ -934,6 +1144,7 @@ function githubNotifyRenderItem(item) {
     foot.append(disabled);
   }
   li.append(foot);
+  li.append(detail);
   return li;
 }
 
