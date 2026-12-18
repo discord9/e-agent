@@ -3275,16 +3275,20 @@ async function sendPrompt() {
         setBanner("⚠ 查询 goal 失败：" + (r.error || "请求失败"), true);
         return;
       }
-      const bar = els.goalBar;
       const goal = state.goalSnapshot;
+      const cont = state.goalContinuation;
+      const contText = cont ? goalContinuationSummary(cont) : "";
       if (goal && typeof goal === "object") {
-        const text = (bar && !bar.hidden) ? ("当前 goal：" + bar.textContent)
-          : ("当前 goal：[" + (goal.status || "?") + "] " + (goal.objective || ""));
+        // /goal 查看的一行契约（objective/status/revision + 续跑全文含预算与
+        // 停止原因）不依赖折叠 bar 的可见文案（bar 只显示 objective + 续跑状态）。
+        let text = "当前 goal：[" + (goal.status || "?") + "] " + (goal.objective || "")
+          + " (rev " + (goal.revision == null ? "?" : goal.revision) + ")";
+        if (contText) text += " · " + contText;
         setBanner(text);
-      } else if (bar && !bar.hidden) {
+      } else if (cont && cont.state !== "off") {
         // 当前无 goal（goal:null 已被本次响应或更新 SSE 确认）；续跑仍非
-        // off 时 bar 可见，附带显示其当前状态。
-        setBanner("当前无 goal；" + bar.textContent);
+        // off 时把它的当前状态（预算/停止原因）一并显示。
+        setBanner("当前无 goal；" + contText);
       } else {
         setBanner("当前无 goal（创建：/goal set <目标>）");
       }
@@ -3526,8 +3530,9 @@ async function compactSession() {
  * 人类变更只有一条持久化路径：/goal 命令 → POST /goal → SessionHandle
  * 命令 → runner 持久化 → SSE；本函数从不本地臆造状态。
  *
- * bar 单行形态（宽度/位置/文案）不变；点击 bar 展开它的下一个兄弟节点
- * #goalPanel，把同一份快照里「一行塞不下的」全部内容显示出来。展开状态
+ * bar 固定单行（任何宽度都不换行）：只有「🎯 + objective」和续跑状态本身
+ * （status / criteria / revision / 预算 / 停止原因都不上 bar）。点击 bar 展开
+ * 它的下一个兄弟节点 #goalPanel，同一份快照的完整详情都在那里。展开状态
  * 只存在于 DOM（panel.hidden + bar 的 aria-expanded）上，所以 SSE/GET 的
  * 每次重绘只换内容、不关面板；换会话或 goal 被清空（renderGoalBar(null)）
  * 才收起。所有文本都走 textContent：goal 内容是 agent 写的，不当 HTML。
@@ -3577,8 +3582,8 @@ function goalContinuationDescribe(c) {
   return c.state;
 }
 
-/* 目标栏与展开面板、/goal 回执共用同一份续跑文本（面板和 /goal 一致）：
-   关 / 已开启 / 等待后台 / 已停止 + 预算余额/总量及单位或不限 + 停止原因。 */
+/* 展开面板与 /goal 回执共用同一份续跑全文：关 / 已开启 / 等待后台 / 已停止
+   + 预算余额/总量及单位或不限 + 停止原因。 */
 function goalContinuationSummary(c) {
   if (!c) return "";
   let s = "续跑：" + goalContinuationStateLabel(c.state);
@@ -3587,6 +3592,42 @@ function goalContinuationSummary(c) {
     if (c.state === "stopped" && c.reason) s += " · 原因：" + c.reason;
   }
   return s;
+}
+
+/* 折叠的 GoalBar 只有「两个状态图标 + objective」：第一个图标表达 goal 状态
+   （▶ active / ⏸ paused / ⛔ blocked / ✓ completed / ○ 无目标），第二个图标
+   表达续跑状态（● armed / ⏳ waiting / ⏹ stopped / ◦ off）。折叠态不出现
+   status / criteria / revision / 续跑 / 预算 等任何文字，两个图标的可读语义
+   走 aria-label/title，文字详情全部在展开面板里。 */
+function goalStatusIcon(st) {
+  if (st === "active") return "▶";
+  if (st === "paused") return "⏸";
+  if (st === "blocked") return "⛔";
+  if (st === "completed") return "✓";
+  return "○";                       // 无 goal
+}
+
+function goalStatusBarText(st) {
+  if (st == null) return "无目标";
+  if (st === "active") return "目标状态：进行中（active）";
+  if (st === "paused") return "目标状态：已暂停（paused）";
+  if (st === "blocked") return "目标状态：受阻（blocked）";
+  if (st === "completed") return "目标状态：已完成（completed）";
+  return "目标状态：" + st;
+}
+
+/* 第二个图标：续跑状态（只表达状态，预算与停止原因不上折叠栏）。 */
+function goalContinuationIcon(c) {
+  if (!c) return "";
+  if (c.state === "armed") return "●";
+  if (c.state === "waiting") return "⏳";
+  if (c.state === "stopped") return "⏹";
+  return "◦";                       // off（未开启）
+}
+
+function goalContinuationBarText(c) {
+  if (!c) return "";
+  return "续跑：" + goalContinuationStateLabel(c.state);
 }
 
 /* 只有真实 live GoalContinuation 才可能作为本次 /goal continue 的
@@ -3744,39 +3785,53 @@ function renderGoalBarView() {
   const goal = (state.goalSnapshot && typeof state.goalSnapshot === "object")
     ? state.goalSnapshot : null;
   const cont = state.goalContinuation;
-  // 无 goal 但续跑仍是 armed/waiting/stopped 时必须可见（停止原因不能丢）；
-  // off/未知且无 goal 才隐藏。目标被清空（goal:null）不再吞掉续跑状态。
+  // 无 goal 但续跑仍是 armed/waiting/stopped 时必须可见（面板里的状态/停止
+  // 原因不能无处可达）；off/未知且无 goal 才隐藏。目标被清空（goal:null）
+  // 不再吞掉续跑状态。
   if (!goal && !(cont && cont.state !== "off")) {
     bar.hidden = true;
     bar.textContent = "";
     bar.title = "";
-    bar.removeAttribute("data-cont-state");
     setGoalPanelOpen(false);
     if (els.goalPanel) els.goalPanel.textContent = "";
     return;
   }
   bar.replaceChildren();
-  if (goal) {
-    const criteria = (Array.isArray(goal.success_criteria) && goal.success_criteria.length)
-      ? " · " + goal.success_criteria.slice(0, 2).join("；") : "";
-    const main = document.createElement("span");
-    main.className = "goal-bar-main";
-    main.textContent = "🎯 [" + (goal.status || "?") + "] " + (goal.objective || "") + criteria
-      + " (rev " + (goal.revision == null ? "?" : goal.revision) + ")";
-    bar.appendChild(main);
-  }
+  // 折叠栏只有「两个状态图标 + objective」：第一个表达 goal 状态，第二个表达
+  // 续跑状态；status / criteria / revision / 续跑 / 预算 的文字一律不上 bar。
+  // 两个图标都在行首，所以 objective 用省略号截断时它们不会被挤掉。
+  const stateSt = goal ? goal.status : null;
+  const stateText = goalStatusBarText(stateSt);
+  const main = document.createElement("span");
+  main.className = "goal-bar-main";
+  const stateEl = document.createElement("span");
+  stateEl.className = "goal-bar-state";
+  stateEl.setAttribute("role", "img");
+  stateEl.setAttribute("aria-label", stateText);
+  stateEl.title = stateText;
+  stateEl.textContent = goalStatusIcon(stateSt);
+  main.appendChild(stateEl);
   if (cont) {
+    const contLabel = goalContinuationBarText(cont);
     const contEl = document.createElement("span");
     contEl.className = "goal-bar-cont";
-    contEl.textContent = (goal ? " · " : "") + goalContinuationSummary(cont);
-    bar.appendChild(contEl);
-    bar.setAttribute("data-cont-state", cont.state);
-  } else {
-    bar.removeAttribute("data-cont-state");
+    contEl.setAttribute("role", "img");
+    contEl.setAttribute("aria-label", contLabel);
+    contEl.title = contLabel;
+    contEl.textContent = goalContinuationIcon(cont);
+    main.appendChild(contEl);
   }
+  if (goal) main.appendChild(document.createTextNode(" " + (goal.objective || "")));
+  bar.appendChild(main);
+  // tooltip 仍可看完整 objective + 状态 + 续跑全文（预算/停止原因）。
   const contText = cont ? goalContinuationSummary(cont) : "";
   const titleParts = [];
-  if (goal) titleParts.push("goal " + (goal.id || ""));
+  if (goal) {
+    titleParts.push(stateText);
+    if (goal.objective) titleParts.push(goal.objective);
+  } else {
+    titleParts.push("无目标");
+  }
   if (contText) titleParts.push(contText);
   bar.title = titleParts.join(" · ");
   bar.hidden = false;
