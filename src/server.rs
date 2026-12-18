@@ -32,7 +32,7 @@
 //! | GET    | `/api/sessions/{id}/refs/status`  | chip states + detail lines, cache-only unless explicit `?refresh=1`; `cache_only=1` wins |
 //! | POST   | `/api/sessions/{id}/refs/watch`   | "check now": wake the PR watcher for one ordinary poll |
 //! | GET    | `/api/refs/search`                | sessions of this workspace linking PR/issue `number` (sidebar filter) |
-//! | POST   | `/api/github/notifications`       | GitHub unread notifications (on by default; global `[github] notifications = false` or startup `E_AGENT_GITHUB_NOTIFICATIONS=0` disables it; one cached, coalesced read-only `gh` fetch) |
+//! | POST   | `/api/github/notifications`       | GitHub unread notifications (on by default; global `[github] notifications = false` or startup `E_AGENT_GITHUB_NOTIFICATIONS=0` disables it; one cached, coalesced read-only `gh` fetch shared with the automatic linked-session notice watcher) |
 //! | GET    | `/api/tasks`                        | running background tasks, all sessions |
 //! | DELETE | `/api/sessions/{id}/tasks/{task_id}` | cancel one background task          |
 //! | GET    | `/api/sessions/{id}/tasks/{task_id}/output` | full output of a running bash task |
@@ -160,6 +160,57 @@ fn startup_github_notifications(
     )
 }
 
+/// Owner guard for the server-lifetime GitHub notification tasks. Dropping it
+/// aborts the tasks (`JoinSet` drop) AND fires the owner-cancel watch so an
+/// independently spawned shared fetch stops even while other `AppState` arcs
+/// remain alive. Individual HTTP waiters still never cancel the shared fetch.
+struct NotificationTasks {
+    tasks: tokio::task::JoinSet<()>,
+    cancel: Option<watch::Sender<()>>,
+}
+
+impl NotificationTasks {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.tasks.len()
+    }
+}
+
+impl Drop for NotificationTasks {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+        self.tasks.abort_all();
+    }
+}
+
+/// Spawn the server-lifetime GitHub notification tasks into one owner guard.
+/// Both cancellation watches are subscribed synchronously BEFORE spawning, so
+/// a shutdown sent immediately afterwards is observed; dropping the guard
+/// aborts the tasks and cancels an in-flight shared fetch. Called only after
+/// the listener is bound.
+fn spawn_notification_tasks(state: &Arc<AppState>) -> NotificationTasks {
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut cancel = None;
+    if state.github_notifications.is_enabled() {
+        let (deliveries, batches) = mpsc::unbounded_channel();
+        state.github_notifications.set_delivery_sink(deliveries);
+        let shutdown = state.shutdown.subscribe();
+        state.github_notifications.set_shutdown(shutdown.clone());
+        let (owner_tx, owner_rx) = watch::channel(());
+        state.github_notifications.set_owner_cancel(owner_rx);
+        cancel = Some(owner_tx);
+        tasks.spawn(github_notifications::run_delivery(
+            state.clone(),
+            batches,
+            shutdown.clone(),
+        ));
+        tasks.spawn(github_notifications::run_watcher(state.clone(), shutdown));
+    }
+    NotificationTasks { tasks, cancel }
+}
+
 /// Bind, authenticate, and serve until Ctrl-C. The factory is resolved once
 /// here and reused by every session `build()`.
 pub async fn run(factory: SessionFactory, host: &str, port: u16) -> anyhow::Result<()> {
@@ -198,6 +249,11 @@ pub async fn run(factory: SessionFactory, host: &str, port: u16) -> anyhow::Resu
     let listener = tokio::net::TcpListener::bind((host, port))
         .await
         .with_context(|| format!("cannot bind {host}:{port}"))?;
+    // GitHub 通知自动检测与 UI 共用同一个服务级缓存。Start only after the
+    // listener is bound: a bind failure returns with no task spawned, and the
+    // JoinSet aborts both tasks on every later exit or if this future is
+    // dropped. They also stop on the shutdown watch.
+    let _notification_tasks = spawn_notification_tasks(&state);
     // Ctrl-C 触发 graceful shutdown：axum 停 accept，放行 in-flight 请求收尾
     // （持久化写入在 handler 响应前已同步落盘，drain 截断不影响数据安全）。
     // 但 graceful shutdown 会无限等待 in-flight 连接——浏览器标签页挂着的
@@ -16586,6 +16642,17 @@ model = "deepseek-chat"
                     "kind": "PullRequest",
                     "url": "https://github.com/acme/widget/pull/5",
                     "updated_at": "2024-05-01T00:00:00Z",
+                    "raw": {
+                        "id": "n1",
+                        "repository": {"full_name": "acme/widget"},
+                        "subject": {
+                            "title": "Review",
+                            "url": "https://api.github.com/repos/acme/widget/pulls/5",
+                            "type": "PullRequest",
+                        },
+                        "reason": "review_requested",
+                        "updated_at": "2024-05-01T00:00:00Z",
+                    },
                 }],
                 "retry_after_secs": 60,
                 "has_more": false,
@@ -16599,5 +16666,1591 @@ model = "deepseek-chat"
             1,
             "repeat request inside the poll interval is served from the shared cache"
         );
+    }
+
+    /// A UI-triggered refresh shares the SAME cache/single-flight as the
+    /// automatic watcher: the first successful snapshot is a silent baseline,
+    /// a fresh updated snapshot produces exactly ONE delivery batch, and a
+    /// cache-served repeat produces none.
+    #[tokio::test(start_paused = true)]
+    async fn github_notifications_refresh_shares_delivery_and_never_duplicates() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::util::ServiceExt;
+
+        fn gh_ok(body: serde_json::Value) -> github_notifications::GhReply {
+            github_notifications::GhReply {
+                status: 200,
+                headers: github_notifications::GhHeaders::default(),
+                body: serde_json::to_vec(&body).unwrap(),
+                failure: None,
+            }
+        }
+        fn item(updated_at: &str) -> serde_json::Value {
+            serde_json::json!([{
+                "id": "n1",
+                "repository": {"full_name": "acme/widget"},
+                "subject": {
+                    "title": "Title",
+                    "url": "https://api.github.com/repos/acme/widget/pulls/5",
+                    "type": "PullRequest",
+                },
+                "reason": "review_requested",
+                "updated_at": updated_at,
+            }])
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let replies = Arc::new(Mutex::new(VecDeque::from(vec![
+            gh_ok(item("2024-05-01T00:00:00Z")),
+            gh_ok(item("2024-05-02T00:00:00Z")),
+        ])));
+        let fetcher: github_notifications::Fetcher = {
+            let calls = calls.clone();
+            let replies = replies.clone();
+            Arc::new(move |_| {
+                let calls = calls.clone();
+                let replies = replies.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    replies.lock().unwrap().pop_front().unwrap_or_default()
+                })
+            })
+        };
+        let notifications = github_notifications::GithubNotifications::with_fetcher(true, fetcher);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        notifications.set_delivery_sink(tx);
+        let state = Arc::new(AppState {
+            factory: crate::session_factory::SessionFactory::test_factory(std::env::temp_dir()),
+            registry: Arc::new(SessionRegistry::default()),
+            token: "sekrit".to_owned(),
+            meta_store: SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: notifications,
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
+            shutdown: watch::channel(()).0,
+        });
+        let app = router(state);
+        let post = || {
+            let app = app.clone();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/github/notifications")
+                            .header(header::AUTHORIZATION, "Bearer sekrit")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+
+        post().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(
+            rx.try_recv().is_err(),
+            "the first successful snapshot is a silent baseline"
+        );
+
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        post().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let batch = rx
+            .try_recv()
+            .expect("a fresh updated snapshot is delivered once");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].link, "https://github.com/acme/widget/pull/5");
+        assert_eq!(batch[0].updated_at, "2024-05-02T00:00:00Z");
+
+        let cached = post().await;
+        assert_eq!(cached["items"][0]["updated_at"], "2024-05-02T00:00:00Z");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            rx.try_recv().is_err(),
+            "a cache-served repeat never delivers twice"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    struct RecordingModel {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        inputs: Arc<Mutex<Vec<Vec<Message>>>>,
+        first_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[async_trait::async_trait]
+    impl crate::agent::Model for RecordingModel {
+        async fn complete(
+            &mut self,
+            messages: &[Message],
+            _tools: &[crate::agent::ToolSpec],
+            _on_delta: Option<
+                &mut (dyn for<'a> FnMut(crate::agent::ModelDeltaKind, &'a str) + Send),
+            >,
+        ) -> anyhow::Result<(crate::agent::AssistantMessage, Option<crate::agent::Usage>)> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inputs.lock().unwrap().push(messages.to_vec());
+            if call == 0
+                && let Some((entered, release)) = &self.first_gate
+            {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok((
+                crate::agent::AssistantMessage {
+                    content: Some("ok".into()),
+                    tool_calls: Vec::new(),
+                    reasoning: None,
+                },
+                None,
+            ))
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn sqlite_session_store_at(
+        root: &std::path::Path,
+        db_path: &std::path::Path,
+        session: &str,
+    ) -> SessionStore {
+        let backend = crate::config::SessionBackend::Sqlite {
+            path: Some(db_path.display().to_string()),
+        };
+        SessionStore::connect(&backend, root, session)
+            .await
+            .unwrap()
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn sqlite_session_store(root: &std::path::Path, session: &str) -> SessionStore {
+        sqlite_session_store_at(root, &root.join("sessions.db"), session).await
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn notification_state_with(
+        root: &std::path::Path,
+        notifications: Arc<github_notifications::GithubNotifications>,
+    ) -> Arc<AppState> {
+        let backend = crate::config::SessionBackend::Sqlite {
+            path: Some(root.join("sessions.db").display().to_string()),
+        };
+        let factory = crate::session_factory::SessionFactory::test_factory_with_backend(
+            root.to_path_buf(),
+            backend.clone(),
+        );
+        let meta_store = SessionStore::connect_meta(&backend, root).await.unwrap();
+        Arc::new(AppState {
+            factory,
+            registry: Arc::new(SessionRegistry::default()),
+            token: "sekrit".to_owned(),
+            meta_store,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: notifications,
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
+            shutdown: watch::channel(()).0,
+        })
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn recording_live_session(
+        root: &std::path::Path,
+        session: &str,
+        links: &[&str],
+        first_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    ) -> (
+        Arc<LiveSession>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<Mutex<Vec<Vec<Message>>>>,
+    ) {
+        let store = sqlite_session_store(root, session).await;
+        recording_live_session_with_store(root, session, store, links, first_gate).await
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn recording_live_session_with_store(
+        root: &std::path::Path,
+        session: &str,
+        store: SessionStore,
+        links: &[&str],
+        first_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    ) -> (
+        Arc<LiveSession>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<Mutex<Vec<Vec<Message>>>>,
+    ) {
+        for link in links {
+            let kind = if link.contains("/issues/") {
+                "issue"
+            } else {
+                "pr"
+            };
+            store.add_ref(root, session, kind, link).await.unwrap();
+        }
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inputs = Arc::new(Mutex::new(Vec::new()));
+        let model = RecordingModel {
+            calls: calls.clone(),
+            inputs: inputs.clone(),
+            first_gate,
+        };
+        let agent = crate::agent::Agent::new(Box::new(model), Vec::new());
+        let (runner, handle) = crate::runner::SessionRunner::new(
+            agent,
+            store.clone(),
+            root.to_path_buf(),
+            session.to_owned(),
+            IdlePolicy::WaitForInput,
+        );
+        let task = runner.start(None);
+        let workspace = crate::workspace::Workspace::new(root).unwrap();
+        let (_tools, background) =
+            crate::tools::builtins(workspace, SandboxPolicy::fixed(None), false, None);
+        (
+            Arc::new(LiveSession {
+                handle,
+                task,
+                store,
+                background,
+                sessions: Sessions::default(),
+                model_name: Mutex::new("test-model".into()),
+                role_name: None,
+                created_at: chrono::Utc::now(),
+                local_permit: None,
+            }),
+            calls,
+            inputs,
+        )
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn automatic(
+        link: &str,
+        subject: &str,
+        reason: &'static str,
+    ) -> github_notifications::AutomaticEvent {
+        automatic_at(link, subject, reason, "2024-05-01T00:00:00Z")
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn automatic_at(
+        link: &str,
+        subject: &str,
+        reason: &'static str,
+        updated_at: &str,
+    ) -> github_notifications::AutomaticEvent {
+        github_notifications::AutomaticEvent {
+            link: link.to_owned(),
+            subject: subject.to_owned(),
+            reason,
+            updated_at: updated_at.to_owned(),
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn wait_for_snapshot_notice(handle: &SessionHandle, expected: &str) -> String {
+        for _ in 0..400 {
+            for event in handle.snapshot() {
+                if let AgentEvent::Notice(text) = event
+                    && text.contains(expected)
+                {
+                    return text;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("automatic notice {expected:?} was not committed in time");
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn wait_for_model_calls(calls: &Arc<std::sync::atomic::AtomicUsize>, expected: usize) {
+        for _ in 0..400 {
+            if calls.load(std::sync::atomic::Ordering::SeqCst) >= expected {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("model calls did not reach {expected}");
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn notice_in_inputs(inputs: &Arc<Mutex<Vec<Vec<Message>>>>, needle: &str) -> bool {
+        inputs.lock().unwrap().iter().any(|messages| {
+            messages.iter().any(|message| match message {
+                Message::User { content, .. } => content.contains(needle),
+                _ => false,
+            })
+        })
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn automatic_delivery_wakes_all_linked_live_main_sessions_without_a_browser() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let state = notification_state_with(root, Arc::default()).await;
+        let pr_link = "https://github.com/Acme/Widget/pulls/5";
+        let issue_link = "https://github.com/acme/widget/issues/7";
+        let (pr_session, pr_calls, pr_inputs) =
+            recording_live_session(root, "linked-pr", &[pr_link], None).await;
+        // A second live main session linking the SAME PR (different spelling
+        // of the stored URL) must also be woken: all matching sessions, not
+        // just the first one.
+        let (pr_copy_session, pr_copy_calls, pr_copy_inputs) = recording_live_session(
+            root,
+            "linked-pr-copy",
+            &["https://github.com/acme/widget/pull/5"],
+            None,
+        )
+        .await;
+        let (issue_session, issue_calls, issue_inputs) =
+            recording_live_session(root, "linked-issue", &[issue_link], None).await;
+        let (unlinked_session, unlinked_calls, _) = recording_live_session(
+            root,
+            "unlinked",
+            &["https://github.com/acme/widget/pull/99"],
+            None,
+        )
+        .await;
+        // A stored-but-not-live session must never be resumed or woken.
+        let dormant = sqlite_session_store(root, "dormant").await;
+        dormant
+            .add_ref(
+                root,
+                "dormant",
+                "pr",
+                "https://github.com/acme/widget/pull/5",
+            )
+            .await
+            .unwrap();
+        state
+            .registry
+            .insert("linked-pr".into(), pr_session.clone());
+        state
+            .registry
+            .insert("linked-pr-copy".into(), pr_copy_session.clone());
+        state
+            .registry
+            .insert("linked-issue".into(), issue_session.clone());
+        state
+            .registry
+            .insert("unlinked".into(), unlinked_session.clone());
+
+        let delivered = github_notifications::deliver_snapshot(
+            &state,
+            vec![
+                automatic(
+                    "https://github.com/acme/widget/pull/5",
+                    "PR acme/widget#5",
+                    "请求你审查",
+                ),
+                automatic(
+                    "https://github.com/acme/widget/issues/7",
+                    "Issue acme/widget#7",
+                    "被提及",
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(
+            delivered, 3,
+            "one matched notice per linked live session, including both sessions linking the same PR"
+        );
+
+        wait_for_model_calls(&pr_calls, 1).await;
+        wait_for_model_calls(&pr_copy_calls, 1).await;
+        wait_for_model_calls(&issue_calls, 1).await;
+        let pr_notice = wait_for_snapshot_notice(&pr_session.handle, "PR acme/widget#5").await;
+        let pr_copy_notice =
+            wait_for_snapshot_notice(&pr_copy_session.handle, "PR acme/widget#5").await;
+        let issue_notice =
+            wait_for_snapshot_notice(&issue_session.handle, "Issue acme/widget#7").await;
+        assert!(pr_copy_notice.starts_with("[自动检测 · 非用户消息] "));
+        assert!(pr_notice.starts_with("[自动检测 · 非用户消息] "));
+        assert!(pr_notice.contains("请求你审查"));
+        assert!(pr_notice.contains("2024-05-01T00:00:00Z"));
+        assert!(pr_notice.contains("https://github.com/acme/widget/pull/5"));
+        assert!(issue_notice.contains("https://github.com/acme/widget/issues/7"));
+        assert!(
+            notice_in_inputs(&pr_inputs, "PR acme/widget#5"),
+            "the ordinary model turn receives the automatic notice"
+        );
+        assert!(
+            notice_in_inputs(&issue_inputs, "Issue acme/widget#7"),
+            "the issue-linked session gets its own ordinary turn"
+        );
+        assert!(notice_in_inputs(&pr_copy_inputs, "PR acme/widget#5"));
+        assert_eq!(unlinked_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            !unlinked_session
+                .handle
+                .snapshot()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Notice(_))),
+            "the unlinked session is never woken"
+        );
+        assert!(
+            dormant
+                .load(root, "dormant")
+                .await
+                .is_ok_and(|loaded| loaded.entries.is_empty()),
+            "no notice is written to a session that is not live"
+        );
+        assert_eq!(state.registry.list().len(), 4, "no session was created");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn automatic_delivery_skips_sessions_after_the_link_is_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let state = notification_state_with(root, Arc::default()).await;
+        let (session, calls, _) = recording_live_session(
+            root,
+            "unlinked-before-delivery",
+            &["https://github.com/acme/widget/pull/5"],
+            None,
+        )
+        .await;
+        session
+            .store
+            .remove_ref(
+                root,
+                "unlinked-before-delivery",
+                "https://github.com/Acme/Widget/pull/5",
+            )
+            .await
+            .unwrap();
+        state
+            .registry
+            .insert("unlinked-before-delivery".into(), session.clone());
+
+        let delivered = github_notifications::deliver_snapshot(
+            &state,
+            vec![automatic(
+                "https://github.com/acme/widget/pull/5",
+                "PR acme/widget#5",
+                "请求你审查",
+            )],
+        )
+        .await;
+        assert_eq!(delivered, 0);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            !session
+                .handle
+                .snapshot()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Notice(_))),
+            "a removed link must not receive the notice"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn automatic_delivery_waits_for_the_safe_point_when_busy() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let state = notification_state_with(root, Arc::default()).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (session, calls, inputs) = recording_live_session(
+            root,
+            "busy-session",
+            &["https://github.com/acme/widget/pull/5"],
+            Some((entered.clone(), release.clone())),
+        )
+        .await;
+        state
+            .registry
+            .insert("busy-session".into(), session.clone());
+        session.handle.prompt("do work");
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("the busy turn entered its model call");
+        let delivered = github_notifications::deliver_snapshot(
+            &state,
+            vec![automatic(
+                "https://github.com/acme/widget/pull/5",
+                "PR acme/widget#5",
+                "请求你审查",
+            )],
+        )
+        .await;
+        assert_eq!(delivered, 1);
+
+        // The in-flight model call is not interrupted or cancelled.
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the busy turn must not be preempted"
+        );
+        assert!(
+            !session.handle.snapshot().iter().any(
+                |event| matches!(event, AgentEvent::Display(text) if text == "turn cancelled")
+            ),
+            "delivery never cancels the running turn"
+        );
+        assert!(
+            !inputs.lock().unwrap()[0]
+                .iter()
+                .any(|message| matches!(message, Message::User { content, .. } if content.contains("[自动检测 · 非用户消息]"))),
+            "the first request already in flight cannot see the later notice"
+        );
+
+        release.notify_one();
+        wait_for_model_calls(&calls, 2).await;
+        wait_for_snapshot_notice(&session.handle, "PR acme/widget#5").await;
+        assert!(
+            notice_in_inputs(&inputs, "PR acme/widget#5"),
+            "the notice starts an ordinary turn at the next safe point"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn drop_session_refs_table(db_path: &std::path::Path) {
+        let path = db_path.display().to_string();
+        let db = turso::Builder::new_local(&path).build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute("DROP TABLE session_refs", ()).await.unwrap();
+    }
+
+    /// Restore the dropped `session_refs` table AND its one link atomically,
+    /// so a running retry sees either "table missing" (still failing) or
+    /// "table plus link present" — never a transient empty table that would
+    /// look like an unbind.
+    #[cfg(feature = "sqlite")]
+    async fn restore_session_refs_with_link(
+        root: &std::path::Path,
+        db_path: &std::path::Path,
+        session: &str,
+        link: &str,
+    ) {
+        let (kind, url) = crate::session_store::canonical_ref_object(link).unwrap();
+        let workspace = crate::session_store::derive_workspace_id(root);
+        let path = db_path.display().to_string();
+        let db = turso::Builder::new_local(&path).build().await.unwrap();
+        let mut conn = db.connect().unwrap();
+        let tx = conn
+            .transaction_with_behavior(turso::transaction::TransactionBehavior::Immediate)
+            .await
+            .unwrap();
+        tx.execute(
+            "CREATE TABLE session_refs ( \
+             workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, url TEXT NOT NULL, \
+             kind TEXT NOT NULL, created_at_us INTEGER NOT NULL, \
+             PRIMARY KEY (workspace_id, session_id, url))",
+            (),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO session_refs \
+             (workspace_id, session_id, url, kind, created_at_us) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (
+                workspace.as_str(),
+                session,
+                url.as_str(),
+                kind,
+                1_000_000i64,
+            ),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn ref_only_live_session(
+        root: &std::path::Path,
+        session: &str,
+        link: &str,
+    ) -> Arc<LiveSession> {
+        let store = sqlite_session_store(root, session).await;
+        let kind = if link.contains("/issues/") {
+            "issue"
+        } else {
+            "pr"
+        };
+        store.add_ref(root, session, kind, link).await.unwrap();
+        let (handle, _emitter, _commands) = crate::runner::session_test_channel();
+        let workspace = crate::workspace::Workspace::new(root).unwrap();
+        let (_tools, background) =
+            crate::tools::builtins(workspace, SandboxPolicy::fixed(None), false, None);
+        Arc::new(LiveSession {
+            handle,
+            task: crate::runner::SessionTask::from_join_handle(tokio::spawn(async {})),
+            store,
+            background,
+            sessions: Sessions::default(),
+            model_name: Mutex::new("test-model".into()),
+            role_name: None,
+            created_at: chrono::Utc::now(),
+            local_permit: None,
+        })
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn notification_watcher_polls_only_with_a_linked_main_session_and_stops_on_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fetcher: github_notifications::Fetcher = {
+            let calls = calls.clone();
+            Arc::new(move |_| {
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    github_notifications::GhReply {
+                        status: 200,
+                        headers: github_notifications::GhHeaders::default(),
+                        body: b"[]".to_vec(),
+                        failure: None,
+                    }
+                })
+            })
+        };
+        let notifications = github_notifications::GithubNotifications::with_fetcher(true, fetcher);
+        let state = notification_state_with(root, notifications).await;
+
+        // No linked live main session: the watcher must not call gh at all.
+        let watcher = github_notifications::spawn_watcher(state.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "no linked main session means no background gh query"
+        );
+        let _ = state.shutdown.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), watcher)
+            .await
+            .expect("watcher exits with the server shutdown watch")
+            .unwrap();
+
+        // With a linked live main session the watcher does detect without a
+        // browser: one baseline fetch, then it waits for the poll interval and
+        // exits on shutdown without another query.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fetcher: github_notifications::Fetcher = {
+            let calls = calls.clone();
+            Arc::new(move |_| {
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    github_notifications::GhReply {
+                        status: 200,
+                        headers: github_notifications::GhHeaders::default(),
+                        body: b"[]".to_vec(),
+                        failure: None,
+                    }
+                })
+            })
+        };
+        let notifications = github_notifications::GithubNotifications::with_fetcher(true, fetcher);
+        let state = notification_state_with(root, notifications).await;
+        // A real runner keeps the handle admitting; a dropped test-channel
+        // receiver would (correctly) fail the admission filter.
+        let (session, _, _) = recording_live_session(
+            root,
+            "watched",
+            &["https://github.com/acme/widget/pull/5"],
+            None,
+        )
+        .await;
+        state.registry.insert("watched".into(), session);
+        let watcher = github_notifications::spawn_watcher(state.clone());
+        for _ in 0..400 {
+            if calls.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the background watcher fetches once for a linked live main session"
+        );
+        let _ = state.shutdown.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), watcher)
+            .await
+            .expect("watcher exits with the server shutdown watch")
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "nothing is polled after shutdown"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn notification_watcher_is_disabled_with_zero_queries_when_config_is_off() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fetcher: github_notifications::Fetcher = {
+            let calls = calls.clone();
+            Arc::new(move |_| {
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    github_notifications::GhReply::default()
+                })
+            })
+        };
+        let notifications = github_notifications::GithubNotifications::with_fetcher(false, fetcher);
+        let state = notification_state_with(root, notifications).await;
+        let session =
+            ref_only_live_session(root, "watched-off", "https://github.com/acme/widget/pull/5")
+                .await;
+        state.registry.insert("watched-off".into(), session);
+        let watcher = github_notifications::spawn_watcher(state.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(2), watcher)
+            .await
+            .expect("a disabled watcher exits immediately")
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "disabled means zero automatic gh queries"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn delivery_task_drains_batches_and_exits_on_shutdown() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let state = notification_state_with(root, Arc::default()).await;
+        let (session, calls, _) = recording_live_session(
+            root,
+            "delivery-task",
+            &["https://github.com/acme/widget/pull/5"],
+            None,
+        )
+        .await;
+        state
+            .registry
+            .insert("delivery-task".into(), session.clone());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = github_notifications::spawn_delivery(state.clone(), rx);
+        tx.send(vec![automatic(
+            "https://github.com/acme/widget/pull/5",
+            "PR acme/widget#5",
+            "请求你审查",
+        )])
+        .unwrap();
+        wait_for_model_calls(&calls, 1).await;
+        wait_for_snapshot_notice(&session.handle, "PR acme/widget#5").await;
+        let _ = state.shutdown.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("delivery task exits with the server shutdown watch")
+            .unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn pending_retry_recovers_after_a_failed_refs_read_without_new_snapshot_or_gh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let flaky_db = root.join("flaky.db");
+        let flaky_store = sqlite_session_store_at(root, &flaky_db, "flaky").await;
+        let (flaky_session, flaky_calls, flaky_inputs) = recording_live_session_with_store(
+            root,
+            "flaky",
+            flaky_store,
+            &["https://github.com/acme/widget/pull/5"],
+            None,
+        )
+        .await;
+        let (healthy_session, healthy_calls, _) = recording_live_session(
+            root,
+            "healthy",
+            &["https://github.com/acme/widget/pull/5"],
+            None,
+        )
+        .await;
+        let gh_calls = Arc::new(AtomicUsize::new(0));
+        let fetcher: github_notifications::Fetcher = {
+            let gh_calls = gh_calls.clone();
+            Arc::new(move |_| {
+                let gh_calls = gh_calls.clone();
+                Box::pin(async move {
+                    gh_calls.fetch_add(1, Ordering::SeqCst);
+                    github_notifications::GhReply::default()
+                })
+            })
+        };
+        let notifications = github_notifications::GithubNotifications::with_fetcher(true, fetcher);
+        let state = notification_state_with(root, notifications).await;
+        state.registry.insert("flaky".into(), flaky_session.clone());
+        state
+            .registry
+            .insert("healthy".into(), healthy_session.clone());
+
+        drop_session_refs_table(&flaky_db).await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let delivery = github_notifications::spawn_delivery(state.clone(), rx);
+        tx.send(vec![automatic(
+            "https://github.com/acme/widget/pull/5",
+            "PR acme/widget#5",
+            "请求你审查",
+        )])
+        .unwrap();
+
+        wait_for_model_calls(&healthy_calls, 1).await;
+        wait_for_snapshot_notice(&healthy_session.handle, "PR acme/widget#5").await;
+        assert_eq!(
+            flaky_calls.load(Ordering::SeqCst),
+            0,
+            "the failing session is deferred, not delivered or dropped"
+        );
+        assert_eq!(gh_calls.load(Ordering::SeqCst), 0);
+
+        // Recover the failed refs read while the delivery task stays alive.
+        // No second batch is sent and no GitHub query may happen: only the
+        // delayed retry delivers the retained event.
+        restore_session_refs_with_link(
+            root,
+            &flaky_db,
+            "flaky",
+            "https://github.com/acme/widget/pull/5",
+        )
+        .await;
+        wait_for_model_calls(&flaky_calls, 1).await;
+        wait_for_snapshot_notice(&flaky_session.handle, "PR acme/widget#5").await;
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert_eq!(
+            healthy_calls.load(Ordering::SeqCst),
+            1,
+            "the healthy session was delivered exactly once"
+        );
+        assert_eq!(
+            flaky_calls.load(Ordering::SeqCst),
+            1,
+            "the recovered session receives the pending event exactly once"
+        );
+        assert_eq!(
+            gh_calls.load(Ordering::SeqCst),
+            0,
+            "pending retry never queries GitHub"
+        );
+        assert!(notice_in_inputs(&flaky_inputs, "PR acme/widget#5"));
+
+        let _ = state.shutdown.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), delivery)
+            .await
+            .expect("delivery task exits on shutdown")
+            .unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn pending_events_are_not_backfilled_after_the_link_is_removed() {
+        use std::sync::atomic::Ordering;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let flaky_db = root.join("flaky.db");
+        let flaky_store = sqlite_session_store_at(root, &flaky_db, "flaky").await;
+        let (session, calls, _) = recording_live_session_with_store(
+            root,
+            "flaky",
+            flaky_store,
+            &["https://github.com/acme/widget/pull/5"],
+            None,
+        )
+        .await;
+        let state = notification_state_with(root, Arc::default()).await;
+        state.registry.insert("flaky".into(), session.clone());
+        drop_session_refs_table(&flaky_db).await;
+
+        let mut pending = github_notifications::PendingDeliveries::default();
+        let shutdown = state.shutdown.subscribe();
+        let delivered = github_notifications::deliver_batch(
+            &state,
+            vec![automatic(
+                "https://github.com/acme/widget/pull/5",
+                "PR acme/widget#5",
+                "请求你审查",
+            )],
+            &mut pending,
+            &shutdown,
+        )
+        .await;
+        assert_eq!(delivered, 0, "the failed read retained the event");
+
+        // Recover the table, then unbind the PR before the retry fires.
+        let _restored = sqlite_session_store_at(root, &flaky_db, "flaky").await;
+        session
+            .store
+            .add_ref(root, "flaky", "pr", "https://github.com/acme/widget/pull/5")
+            .await
+            .unwrap();
+        session
+            .store
+            .remove_ref(root, "flaky", "https://github.com/acme/widget/pull/5")
+            .await
+            .unwrap();
+
+        github_notifications::retry_pending(&state, &mut pending, &shutdown).await;
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "an unbound link must not receive a backfilled notice"
+        );
+        assert!(
+            !session
+                .handle
+                .snapshot()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Notice(_)))
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn pending_retry_does_not_revive_exited_or_replaced_sessions() {
+        use std::sync::atomic::Ordering;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let db = root.join("flaky.db");
+        let gone_store = sqlite_session_store_at(root, &db, "gone").await;
+        let (gone, gone_calls, _) = recording_live_session_with_store(
+            root,
+            "gone",
+            gone_store,
+            &["https://github.com/acme/widget/pull/5"],
+            None,
+        )
+        .await;
+        let replaced_store = sqlite_session_store_at(root, &db, "replaced").await;
+        let (replaced_old, replaced_old_calls, _) = recording_live_session_with_store(
+            root,
+            "replaced",
+            replaced_store,
+            &["https://github.com/acme/widget/pull/5"],
+            None,
+        )
+        .await;
+        let state = notification_state_with(root, Arc::default()).await;
+        state.registry.insert("gone".into(), gone.clone());
+        state
+            .registry
+            .insert("replaced".into(), replaced_old.clone());
+        drop_session_refs_table(&db).await;
+
+        let mut pending = github_notifications::PendingDeliveries::default();
+        let shutdown = state.shutdown.subscribe();
+        let delivered = github_notifications::deliver_batch(
+            &state,
+            vec![automatic(
+                "https://github.com/acme/widget/pull/5",
+                "PR acme/widget#5",
+                "请求你审查",
+            )],
+            &mut pending,
+            &shutdown,
+        )
+        .await;
+        assert_eq!(delivered, 0);
+
+        // `gone` exits; `replaced` exits and a NEW live instance takes the
+        // same id and link. Pending work belongs to the old instances only.
+        state.registry.remove("gone");
+        drop(gone);
+        state.registry.remove("replaced");
+        let _restored = sqlite_session_store_at(root, &db, "replaced").await;
+        let new_store = sqlite_session_store_at(root, &db, "replaced").await;
+        let (replaced_new, replaced_new_calls, _) = recording_live_session_with_store(
+            root,
+            "replaced",
+            new_store,
+            &["https://github.com/acme/widget/pull/5"],
+            None,
+        )
+        .await;
+        state
+            .registry
+            .insert("replaced".into(), replaced_new.clone());
+        drop(replaced_old);
+
+        github_notifications::retry_pending(&state, &mut pending, &shutdown).await;
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(gone_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(replaced_old_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            replaced_new_calls.load(Ordering::SeqCst),
+            0,
+            "pending work is pinned to the old live instance and never revives or hits a replacement"
+        );
+        assert!(
+            !replaced_new
+                .handle
+                .snapshot()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Notice(_)))
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn pending_delivery_shutdown_cancels_an_in_progress_refs_scan() {
+        use std::sync::atomic::Ordering;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let state = notification_state_with(root, Arc::default()).await;
+        let (session, calls, _) = recording_live_session(
+            root,
+            "locked",
+            &["https://github.com/acme/widget/pull/5"],
+            None,
+        )
+        .await;
+        state.registry.insert("locked".into(), session.clone());
+        let SessionStore::Sqlite {
+            session: db_session,
+            ..
+        } = &session.store
+        else {
+            panic!("expected a sqlite session store");
+        };
+        // Hold the store connection lock so list_refs blocks mid-scan.
+        let guard = db_session.lock().await;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let delivery = github_notifications::spawn_delivery(state.clone(), rx);
+        tx.send(vec![automatic(
+            "https://github.com/acme/widget/pull/5",
+            "PR acme/widget#5",
+            "请求你审查",
+        )])
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let _ = state.shutdown.send(());
+        let exited = tokio::time::timeout(std::time::Duration::from_secs(2), delivery).await;
+        drop(guard);
+        exited
+            .expect("shutdown cancels an in-progress refs scan")
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn notification_watcher_ignores_a_closed_handle_with_zero_queries() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fetcher: github_notifications::Fetcher = {
+            let calls = calls.clone();
+            Arc::new(move |_| {
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    github_notifications::GhReply::default()
+                })
+            })
+        };
+        let notifications = github_notifications::GithubNotifications::with_fetcher(true, fetcher);
+        let state = notification_state_with(root, notifications).await;
+        // ref_only_live_session drops the command receiver, so the handle is
+        // no longer admitting: it must neither qualify for a query nor receive
+        // a delivery.
+        let session =
+            ref_only_live_session(root, "closed", "https://github.com/acme/widget/pull/5").await;
+        assert!(!session.handle.is_admitting());
+        state.registry.insert("closed".into(), session.clone());
+
+        let watcher = github_notifications::spawn_watcher(state.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a closed session must not trigger a background gh query"
+        );
+        let mut pending = github_notifications::PendingDeliveries::default();
+        let shutdown = state.shutdown.subscribe();
+        let delivered = github_notifications::deliver_batch(
+            &state,
+            vec![automatic(
+                "https://github.com/acme/widget/pull/5",
+                "PR acme/widget#5",
+                "请求你审查",
+            )],
+            &mut pending,
+            &shutdown,
+        )
+        .await;
+        assert_eq!(delivered, 0, "a closed session is filtered from delivery");
+
+        let _ = state.shutdown.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), watcher)
+            .await
+            .expect("watcher exits with the server shutdown watch")
+            .unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn notification_task_set_aborts_both_tasks_on_drop_and_spawns_none_when_disabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let fetcher: github_notifications::Fetcher =
+            Arc::new(|_| Box::pin(async { github_notifications::GhReply::default() }));
+        let notifications = github_notifications::GithubNotifications::with_fetcher(true, fetcher);
+        let state = notification_state_with(root, notifications).await;
+        let tasks = spawn_notification_tasks(&state);
+        assert_eq!(tasks.len(), 2, "enabled state spawns delivery + watcher");
+        assert!(
+            Arc::strong_count(&state) >= 3,
+            "both spawned tasks hold the state"
+        );
+        drop(tasks);
+        for _ in 0..400 {
+            if Arc::strong_count(&state) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            Arc::strong_count(&state),
+            1,
+            "dropping the JoinSet aborts both notification tasks (covers early returns/dropped run)"
+        );
+
+        let disabled_state = notification_state_with(root, Arc::default()).await;
+        let disabled_tasks = spawn_notification_tasks(&disabled_state);
+        assert_eq!(
+            disabled_tasks.len(),
+            0,
+            "a disabled cache spawns no notification task"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn pending_events_across_batches_are_not_capped_at_one_page() {
+        use std::sync::atomic::Ordering;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let flaky_db = root.join("flaky.db");
+        let link = "https://github.com/acme/widget/pull/5";
+        let flaky_store = sqlite_session_store_at(root, &flaky_db, "flaky").await;
+        let (session, calls, _) =
+            recording_live_session_with_store(root, "flaky", flaky_store, &[link], None).await;
+        let state = notification_state_with(root, Arc::default()).await;
+        state.registry.insert("flaky".into(), session.clone());
+        drop_session_refs_table(&flaky_db).await;
+        let snippet = |i: usize| {
+            automatic_at(
+                link,
+                "PR acme/widget#5",
+                "请求你审查",
+                &format!("2024-05-01T00:{:02}:{:02}Z", i / 60, i % 60),
+            )
+        };
+        let mut first = Vec::new();
+        for i in 0..80 {
+            first.push(snippet(i));
+        }
+        let mut second = Vec::new();
+        for i in 80..160 {
+            second.push(snippet(i));
+        }
+        let mut pending = github_notifications::PendingDeliveries::default();
+        let shutdown = state.shutdown.subscribe();
+        assert_eq!(
+            github_notifications::deliver_batch(&state, first, &mut pending, &shutdown).await,
+            0
+        );
+        assert_eq!(
+            github_notifications::deliver_batch(&state, second, &mut pending, &shutdown).await,
+            0
+        );
+
+        restore_session_refs_with_link(root, &flaky_db, "flaky", link).await;
+        github_notifications::retry_pending(&state, &mut pending, &shutdown).await;
+        wait_for_model_calls(&calls, 1).await;
+        let notice = wait_for_snapshot_notice(&session.handle, link).await;
+        assert_eq!(
+            notice.matches(link).count(),
+            160,
+            "retained events across batches must not be truncated at 100"
+        );
+
+        github_notifications::retry_pending(&state, &mut pending, &shutdown).await;
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no redelivery");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn pending_retry_delivers_a_matching_first_event_even_when_later_ones_do_not_match() {
+        use std::sync::atomic::Ordering;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let flaky_db = root.join("flaky.db");
+        let link = "https://github.com/acme/widget/pull/5";
+        let other = "https://github.com/acme/widget/issues/6";
+        let flaky_store = sqlite_session_store_at(root, &flaky_db, "flaky").await;
+        let (session, calls, _) =
+            recording_live_session_with_store(root, "flaky", flaky_store, &[link], None).await;
+        let state = notification_state_with(root, Arc::default()).await;
+        state.registry.insert("flaky".into(), session.clone());
+        drop_session_refs_table(&flaky_db).await;
+
+        let mut pending = github_notifications::PendingDeliveries::default();
+        let shutdown = state.shutdown.subscribe();
+        let delivered = github_notifications::deliver_batch(
+            &state,
+            vec![
+                automatic(link, "PR acme/widget#5", "请求你审查"),
+                automatic(other, "Issue acme/widget#6", "被提及"),
+            ],
+            &mut pending,
+            &shutdown,
+        )
+        .await;
+        assert_eq!(delivered, 0);
+
+        restore_session_refs_with_link(root, &flaky_db, "flaky", link).await;
+        github_notifications::retry_pending(&state, &mut pending, &shutdown).await;
+        wait_for_model_calls(&calls, 1).await;
+        let notice = wait_for_snapshot_notice(&session.handle, link).await;
+        assert!(notice.contains(link));
+        assert!(
+            !notice.contains(other),
+            "only the matching first event is delivered, later unlinked events are dropped"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn new_batch_merges_pending_events_for_the_same_instance_into_one_delivery() {
+        use std::sync::atomic::Ordering;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let flaky_db = root.join("flaky.db");
+        let link = "https://github.com/acme/widget/pull/5";
+        let flaky_store = sqlite_session_store_at(root, &flaky_db, "flaky").await;
+        let (session, calls, _) =
+            recording_live_session_with_store(root, "flaky", flaky_store, &[link], None).await;
+        let state = notification_state_with(root, Arc::default()).await;
+        state.registry.insert("flaky".into(), session.clone());
+        drop_session_refs_table(&flaky_db).await;
+
+        let mut pending = github_notifications::PendingDeliveries::default();
+        let shutdown = state.shutdown.subscribe();
+        assert_eq!(
+            github_notifications::deliver_batch(
+                &state,
+                vec![automatic_at(
+                    link,
+                    "PR acme/widget#5",
+                    "请求你审查",
+                    "2024-05-01T00:00:00Z",
+                )],
+                &mut pending,
+                &shutdown,
+            )
+            .await,
+            0
+        );
+
+        // The same live instance's refs read now succeeds when the next batch
+        // arrives: old retained + new events must match/deliver together.
+        restore_session_refs_with_link(root, &flaky_db, "flaky", link).await;
+        assert_eq!(
+            github_notifications::deliver_batch(
+                &state,
+                vec![automatic_at(
+                    link,
+                    "PR acme/widget#5",
+                    "请求你审查",
+                    "2024-05-01T00:01:00Z",
+                )],
+                &mut pending,
+                &shutdown,
+            )
+            .await,
+            1
+        );
+        wait_for_model_calls(&calls, 1).await;
+        let notice = wait_for_snapshot_notice(&session.handle, link).await;
+        assert_eq!(notice.matches(link).count(), 2);
+        assert!(notice.contains("2024-05-01T00:00:00Z"));
+        assert!(notice.contains("2024-05-01T00:01:00Z"));
+        assert!(
+            notice.find("2024-05-01T00:00:00Z") < notice.find("2024-05-01T00:01:00Z"),
+            "retained old event precedes the new one"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        github_notifications::retry_pending(&state, &mut pending, &shutdown).await;
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "not delivered twice");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn delivery_keeps_display_identical_events_and_original_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let link = "https://github.com/acme/widget/pull/5";
+        let (session, calls, _) = recording_live_session(root, "ordered", &[link], None).await;
+        let state = notification_state_with(root, Arc::default()).await;
+        state.registry.insert("ordered".into(), session.clone());
+        let shutdown = state.shutdown.subscribe();
+        let mut pending = github_notifications::PendingDeliveries::default();
+        let delivered = github_notifications::deliver_batch(
+            &state,
+            vec![
+                automatic_at(link, "PR acme/widget#5", "被提及", "2024-05-01T00:00:00Z"),
+                automatic_at(
+                    link,
+                    "PR acme/widget#5",
+                    "请求你审查",
+                    "2024-05-01T00:00:00Z",
+                ),
+                // Display-identical to the previous line but a distinct raw
+                // pair (different id/sub-second time) in production.
+                automatic_at(
+                    link,
+                    "PR acme/widget#5",
+                    "请求你审查",
+                    "2024-05-01T00:00:00Z",
+                ),
+            ],
+            &mut pending,
+            &shutdown,
+        )
+        .await;
+        assert_eq!(delivered, 1);
+        wait_for_model_calls(&calls, 1).await;
+        let notice = wait_for_snapshot_notice(&session.handle, link).await;
+        let lines: Vec<&str> = notice.lines().collect();
+        assert_eq!(notice.matches(link).count(), 3, "no display-field dedup");
+        assert!(lines[0].contains("被提及"));
+        assert!(lines[1].contains("请求你审查"));
+        assert!(lines[2].contains("请求你审查"));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn blocked_refs_read_rechecks_the_same_live_instance_before_query_or_delivery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let link = "https://github.com/acme/widget/pull/5";
+        let store_a = sqlite_session_store(root, "watched").await;
+        let (session_a, calls_a, _) =
+            recording_live_session_with_store(root, "watched", store_a, &[link], None).await;
+        let store_b = sqlite_session_store(root, "watched").await;
+        let (session_b, calls_b, _) =
+            recording_live_session_with_store(root, "watched", store_b, &[link], None).await;
+        let gh_calls = Arc::new(AtomicUsize::new(0));
+        let fetcher: github_notifications::Fetcher = {
+            let gh_calls = gh_calls.clone();
+            Arc::new(move |_| {
+                let gh_calls = gh_calls.clone();
+                Box::pin(async move {
+                    gh_calls.fetch_add(1, Ordering::SeqCst);
+                    github_notifications::GhReply::default()
+                })
+            })
+        };
+        let notifications = github_notifications::GithubNotifications::with_fetcher(true, fetcher);
+        let state = notification_state_with(root, notifications).await;
+        state.registry.insert("watched".into(), session_a.clone());
+        let SessionStore::Sqlite {
+            session: db_session,
+            ..
+        } = &session_a.store
+        else {
+            panic!("expected a sqlite session store");
+        };
+        let guard = db_session.lock().await;
+        let watcher = github_notifications::spawn_watcher(state.clone());
+        let delivery_state = state.clone();
+        let delivery = tokio::spawn(async move {
+            let shutdown = delivery_state.shutdown.subscribe();
+            let mut pending = github_notifications::PendingDeliveries::default();
+            github_notifications::deliver_batch(
+                &delivery_state,
+                vec![automatic(link, "PR acme/widget#5", "请求你审查")],
+                &mut pending,
+                &shutdown,
+            )
+            .await
+        });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        // Replace the live instance for the same id while both reads block.
+        state.registry.remove("watched");
+        state.registry.insert("watched".into(), session_b.clone());
+        drop(guard);
+
+        let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), delivery)
+            .await
+            .expect("blocked delivery resumes")
+            .unwrap();
+        assert_eq!(
+            delivered, 0,
+            "a read that returns after the instance was replaced must not deliver"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(calls_a.load(Ordering::SeqCst), 0);
+        assert_eq!(calls_b.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            gh_calls.load(Ordering::SeqCst),
+            0,
+            "a read that returns after replacement must not qualify the watcher"
+        );
+        assert!(
+            !session_b
+                .handle
+                .snapshot()
+                .iter()
+                .any(|event| matches!(event, AgentEvent::Notice(_)))
+        );
+
+        let _ = state.shutdown.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), watcher)
+            .await
+            .expect("watcher exits with the server shutdown watch")
+            .unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn notification_tasks_observe_shutdown_sent_immediately_after_spawn() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let fetcher: github_notifications::Fetcher =
+            Arc::new(|_| Box::pin(async { github_notifications::GhReply::default() }));
+        let notifications = github_notifications::GithubNotifications::with_fetcher(true, fetcher);
+        let state = notification_state_with(root, notifications).await;
+        let tasks = spawn_notification_tasks(&state);
+        assert_eq!(tasks.len(), 2);
+        // Send shutdown synchronously before yielding to either spawned task:
+        // both receivers were subscribed before spawn, so neither may miss it.
+        let _ = state.shutdown.send(());
+        for _ in 0..400 {
+            if Arc::strong_count(&state) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            Arc::strong_count(&state),
+            1,
+            "both tasks exit from the pre-subscribed shutdown receiver even when shutdown precedes their first poll"
+        );
+        drop(tasks);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn dropping_notification_task_owner_cancels_a_blocked_shared_fetch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct NotifyProbe(Arc<tokio::sync::Notify>);
+        impl Drop for NotifyProbe {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fetcher: github_notifications::Fetcher = {
+            let started = started.clone();
+            let dropped = dropped.clone();
+            let calls = calls.clone();
+            Arc::new(move |_| {
+                let started = started.clone();
+                let dropped = dropped.clone();
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let _probe = NotifyProbe(dropped);
+                    started.notify_one();
+                    std::future::pending::<()>().await;
+                    github_notifications::GhReply::default()
+                })
+            })
+        };
+        let notifications = github_notifications::GithubNotifications::with_fetcher(true, fetcher);
+        let state = notification_state_with(root, notifications).await;
+        let tasks = spawn_notification_tasks(&state);
+        assert_eq!(tasks.len(), 2);
+        let waiter = tokio::spawn({
+            let notifications = state.github_notifications.clone();
+            async move { notifications.query().await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+            .await
+            .expect("the shared fetch started");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Drop the task owner while `state` (and therefore AppState) still has
+        // live Arcs and WITHOUT sending the server shutdown: the owner-cancel
+        // watch must still cancel the blocked shared fetch.
+        drop(tasks);
+        tokio::time::timeout(std::time::Duration::from_secs(2), dropped.notified())
+            .await
+            .expect("owner drop cancels the blocked shared fetch");
+        let response = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter wakes after owner-drop cancellation")
+            .unwrap();
+        assert_eq!(response.error, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
