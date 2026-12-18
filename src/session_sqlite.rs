@@ -528,6 +528,26 @@ impl SqliteSession {
         conn.execute(CREATE_TABLE, ())
             .await
             .map_err(|e| format!("cannot create session_entries table: {e}"))?;
+        // Index for the `entry_kind`-filtered probes (last compaction seq,
+        // latest goal before a fork cut, fork marker detection, unfinished
+        // background lookup): without it each is a full scan of the
+        // session's entries. Idempotent, so an existing database picks it
+        // up on its next connect. A failed CREATE INDEX does NOT block the
+        // connection — the probes stay correct, just unindexed (same
+        // philosophy as the ALTER migrations above).
+        if let Err(error) = conn
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_session_entries_kind \
+                 ON session_entries (workspace_id, session_id, entry_kind, seq, event_time_us)",
+                (),
+            )
+            .await
+        {
+            tracing::warn!(
+                "e-agent: cannot create session_entries kind index \
+                 (kind-filtered session lookups remain unindexed): {error}"
+            );
+        }
         conn.execute(CREATE_TABLE_RUNNING_TASKS, ())
             .await
             .map_err(|e| format!("cannot create running_tasks table: {e}"))?;
@@ -1671,14 +1691,14 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
     /// - the oldest segment = `[0, before)`.
     ///
     /// seq is not necessarily contiguous (compaction rows, retried writes),
-    /// so paging uses `seq >= start AND seq < before_seq ORDER BY seq DESC
-    /// LIMIT n` (the tail of the segment) and reverses the page to
-    /// ascending order. On the paged path the limit applies AFTER a
-    /// SQL-side dedup (latest `event_time_us` per seq, a subquery join —
-    /// `MAX(event_time_us)` GROUP BY seq) so same-seq duplicate physical
-    /// rows from retried writes never consume limit slots: every page is
-    /// exactly `min(n, remaining distinct seqs)` entries and the cursor
-    /// chain covers each seq exactly once.
+    /// so paging selects `seq >= start AND seq < before_seq` winner keys
+    /// (`MAX(event_time_us)` GROUP BY seq ORDER BY seq DESC LIMIT n — the
+    /// tail of the segment), fetches each winning key's payload by primary
+    /// key, and reverses the page to ascending order. On the paged path the
+    /// limit applies AFTER that SQL-side dedup so same-seq duplicate
+    /// physical rows from retried writes never consume limit slots: every
+    /// page is exactly `min(n, remaining distinct seqs)` entries and the
+    /// cursor chain covers each seq exactly once.
     pub async fn load_older_located(
         &self,
         before_seq: i64,
@@ -1691,91 +1711,89 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
             // Middle segment: [prev_comp, before).
             Some(prev) => {
                 let conn = self.conn.lock().await;
-                let rows = if let Some(n) = page {
-                    // Dedup by seq (latest event_time_us wins) IN SQL
-                    // before LIMIT: same-seq duplicate physical rows
-                    // (retried writes) must not consume limit slots, or a
-                    // page could come back smaller than `limit` after the
-                    // Rust-side dedup and the cursor chain could skip or
-                    // repeat entries. The join keeps ties (same seq, same
-                    // max event_time) for the Rust-side conflict check.
-                    conn.query(
-                        "SELECT t.seq, t.event_time_us, t.payload FROM session_entries t \
-                         JOIN ( \
-                             SELECT seq, MAX(event_time_us) AS me FROM session_entries \
+                if let Some(n) = page {
+                    // Winner KEYS only first (`MAX(event_time_us)` per seq,
+                    // newest `n` distinct seqs in the segment): the LIMIT
+                    // counts distinct seqs, so same-seq duplicate physical
+                    // rows (retried writes) cannot consume limit slots and
+                    // the cursor chain covers each seq exactly once. Then
+                    // fetch each winning key's payload by primary key — no
+                    // self-join over the whole session.
+                    let key_rows = conn
+                        .query(
+                            "SELECT seq, MAX(event_time_us) AS me FROM session_entries \
                              WHERE workspace_id = ?1 AND session_id = ?2 \
                              AND seq >= ?3 AND seq < ?4 \
-                             GROUP BY seq \
-                         ) g ON t.seq = g.seq AND t.event_time_us = g.me \
-                         WHERE t.workspace_id = ?1 AND t.session_id = ?2 \
-                         ORDER BY t.seq DESC LIMIT ?5",
-                        (
-                            self.workspace_id.as_str(),
-                            self.session_id.as_str(),
-                            prev,
-                            before_seq,
-                            n as i64,
-                        ),
-                    )
-                    .await
-                    .map_err(|e| format!("cannot load middle segment page: {e}"))?
+                             GROUP BY seq ORDER BY seq DESC LIMIT ?5",
+                            (
+                                self.workspace_id.as_str(),
+                                self.session_id.as_str(),
+                                prev,
+                                before_seq,
+                                n as i64,
+                            ),
+                        )
+                        .await
+                        .map_err(|e| format!("cannot load middle segment page keys: {e}"))?;
+                    let keys = rows_to_winner_keys(key_rows).await?;
+                    rows_for_winner_keys(&conn, &self.workspace_id, &self.session_id, &keys).await?
                 } else {
-                    conn.query(
-                        "SELECT seq, event_time_us, payload FROM session_entries \
-                         WHERE workspace_id = ?1 AND session_id = ?2 \
-                         AND seq >= ?3 AND seq < ?4 \
-                         ORDER BY event_time_us ASC, seq ASC",
-                        (
-                            self.workspace_id.as_str(),
-                            self.session_id.as_str(),
-                            prev,
-                            before_seq,
-                        ),
-                    )
-                    .await
-                    .map_err(|e| format!("cannot load middle segment: {e}"))?
-                };
-                rows_to_raw(rows).await?
+                    let rows = conn
+                        .query(
+                            "SELECT seq, event_time_us, payload FROM session_entries \
+                             WHERE workspace_id = ?1 AND session_id = ?2 \
+                             AND seq >= ?3 AND seq < ?4 \
+                             ORDER BY event_time_us ASC, seq ASC",
+                            (
+                                self.workspace_id.as_str(),
+                                self.session_id.as_str(),
+                                prev,
+                                before_seq,
+                            ),
+                        )
+                        .await
+                        .map_err(|e| format!("cannot load middle segment: {e}"))?;
+                    rows_to_raw(rows).await?
+                }
             }
             // Oldest segment: [0, before). Nothing older follows.
             None => {
                 let conn = self.conn.lock().await;
-                let rows = if let Some(n) = page {
-                    // Same SQL-side dedup-before-LIMIT as the middle
-                    // segment: limit counts DISTINCT seqs only.
-                    conn.query(
-                        "SELECT t.seq, t.event_time_us, t.payload FROM session_entries t \
-                         JOIN ( \
-                             SELECT seq, MAX(event_time_us) AS me FROM session_entries \
+                if let Some(n) = page {
+                    // Same winner-key-then-PK lookup as the middle segment:
+                    // the LIMIT counts DISTINCT seqs only.
+                    let key_rows = conn
+                        .query(
+                            "SELECT seq, MAX(event_time_us) AS me FROM session_entries \
                              WHERE workspace_id = ?1 AND session_id = ?2 AND seq < ?3 \
-                             GROUP BY seq \
-                         ) g ON t.seq = g.seq AND t.event_time_us = g.me \
-                         WHERE t.workspace_id = ?1 AND t.session_id = ?2 \
-                         ORDER BY t.seq DESC LIMIT ?4",
-                        (
-                            self.workspace_id.as_str(),
-                            self.session_id.as_str(),
-                            before_seq,
-                            n as i64,
-                        ),
-                    )
-                    .await
-                    .map_err(|e| format!("cannot load oldest segment page: {e}"))?
+                             GROUP BY seq ORDER BY seq DESC LIMIT ?4",
+                            (
+                                self.workspace_id.as_str(),
+                                self.session_id.as_str(),
+                                before_seq,
+                                n as i64,
+                            ),
+                        )
+                        .await
+                        .map_err(|e| format!("cannot load oldest segment page keys: {e}"))?;
+                    let keys = rows_to_winner_keys(key_rows).await?;
+                    rows_for_winner_keys(&conn, &self.workspace_id, &self.session_id, &keys).await?
                 } else {
-                    conn.query(
-                        "SELECT seq, event_time_us, payload FROM session_entries \
-                         WHERE workspace_id = ?1 AND session_id = ?2 AND seq < ?3 \
-                         ORDER BY event_time_us ASC, seq ASC",
-                        (
-                            self.workspace_id.as_str(),
-                            self.session_id.as_str(),
-                            before_seq,
-                        ),
-                    )
-                    .await
-                    .map_err(|e| format!("cannot load oldest segment: {e}"))?
-                };
-                rows_to_raw(rows).await?
+                    let rows = conn
+                        .query(
+                            "SELECT seq, event_time_us, payload FROM session_entries \
+                             WHERE workspace_id = ?1 AND session_id = ?2 AND seq < ?3 \
+                             ORDER BY event_time_us ASC, seq ASC",
+                            (
+                                self.workspace_id.as_str(),
+                                self.session_id.as_str(),
+                                before_seq,
+                            ),
+                        )
+                        .await
+                        .map_err(|e| format!("cannot load oldest segment: {e}"))?;
+                    rows_to_raw(rows).await?
+                }
             }
         };
 
@@ -1822,28 +1840,26 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
     /// A numeric `seq < n` cutoff would be wrong: sequences may be sparse (a
     /// child can store its `GoalUpdated` at seq 0 and its `ForkedFrom` marker
     /// at seq 10), and a segment page's LIMIT counts physical retry versions
-    /// rather than logical rows. Never reads the whole transcript: the join
-    /// aggregates `(seq, event_time_us)` only and the LIMIT bounds the
-    /// returned payloads.
+    /// rather than logical rows. Never reads the whole transcript: an
+    /// aggregate query selects `(seq, MAX(event_time_us))` keys only and the
+    /// LIMIT bounds the per-key payload lookups.
     pub async fn load_first(&self, n: usize) -> Result<Vec<SessionEntry>, String> {
         if n == 0 {
             return Ok(Vec::new());
         }
         let raw = {
             let conn = self.conn.lock().await;
-            // Same winner join as the segment loaders: keep every physical row
-            // at each seq's max event time so the tie/conflict check below
-            // still sees divergent duplicates.
-            let rows = conn
+            // Winner KEYS only first: the first `n` logical `(seq, max
+            // event_time_us)` keys ordered by winning event time, then seq.
+            // The LIMIT counts distinct seqs, so the probe stays bounded on
+            // a sparse or retried transcript. Payloads are fetched per
+            // winning key by primary key, keeping every physical row at that
+            // key for the tie/conflict check below.
+            let key_rows = conn
                 .query(
-                    "SELECT t.seq, t.event_time_us, t.payload FROM session_entries t \
-                     JOIN ( \
-                         SELECT seq, MAX(event_time_us) AS me FROM session_entries \
-                         WHERE workspace_id = ?1 AND session_id = ?2 \
-                         GROUP BY seq \
-                     ) g ON t.seq = g.seq AND t.event_time_us = g.me \
-                     WHERE t.workspace_id = ?1 AND t.session_id = ?2 \
-                     ORDER BY t.event_time_us ASC, t.seq ASC LIMIT ?3",
+                    "SELECT seq, MAX(event_time_us) AS me FROM session_entries \
+                     WHERE workspace_id = ?1 AND session_id = ?2 \
+                     GROUP BY seq ORDER BY me ASC, seq ASC LIMIT ?3",
                     (
                         self.workspace_id.as_str(),
                         self.session_id.as_str(),
@@ -1852,7 +1868,8 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
                 )
                 .await
                 .map_err(|e| format!("cannot load oldest entries: {e}"))?;
-            rows_to_raw(rows).await?
+            let keys = rows_to_winner_keys(key_rows).await?;
+            rows_for_winner_keys(&conn, &self.workspace_id, &self.session_id, &keys).await?
         };
         let mut entries =
             dedup_raw_entries(&raw, &self.session_id, &self.workspace_id, "event_time_us")?;
@@ -4291,6 +4308,66 @@ fn meta_from_row_values(row: &turso::Row, session_id: &str) -> Result<SessionMet
             .cloned(),
         label: None, // label lives in running_tasks, resolved at list time
     })
+}
+
+/// Map raw turso rows (seq, event_time_us) to winning `(seq, max
+/// event_time_us)` keys. Consumes the `Rows` iterator. Callers aggregate
+/// keys only (`GROUP BY seq`) with their range filter and `LIMIT`, so the
+/// returned key list is bounded before any payload is read.
+async fn rows_to_winner_keys(mut rows: turso::Rows) -> Result<Vec<(i64, i64)>, String> {
+    let mut keys = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("cannot load session entry keys: {e}"))?
+    {
+        let seq = row
+            .get_value(0)
+            .map_err(|e| format!("cannot load session entry keys: {e}"))?
+            .as_integer()
+            .copied()
+            .ok_or_else(|| "cannot load session entry keys: seq is not an integer".to_string())?;
+        let et_us = row
+            .get_value(1)
+            .map_err(|e| format!("cannot load session entry keys: {e}"))?
+            .as_integer()
+            .copied()
+            .ok_or_else(|| {
+                "cannot load session entry keys: event_time is not an integer".to_string()
+            })?;
+        keys.push((seq, et_us));
+    }
+    Ok(keys)
+}
+
+/// Fetch the physical payload rows for winning `(seq, max event_time_us)`
+/// keys, in the order the keys were given, one primary-key lookup per key
+/// (`(workspace_id, session_id, seq, event_time_us)` is the PK). The key
+/// list is already bounded by the caller's SQL `LIMIT`, so the lookup count
+/// and total rows stay bounded too and no unbounded `IN` list is built.
+/// Matching on the exact winning event time keeps every physical row at
+/// that key for the Rust-side tie/conflict check while old superseded
+/// versions are never fetched.
+async fn rows_for_winner_keys(
+    conn: &turso::Connection,
+    workspace_id: &str,
+    session_id: &str,
+    keys: &[(i64, i64)],
+) -> Result<Vec<(i64, chrono::NaiveDateTime, String)>, String> {
+    let mut raw = Vec::with_capacity(keys.len());
+    for &(seq, event_time_us) in keys {
+        let rows = conn
+            .query(
+                "SELECT seq, event_time_us, payload FROM session_entries \
+                 WHERE workspace_id = ?1 AND session_id = ?2 \
+                 AND seq = ?3 AND event_time_us = ?4",
+                (workspace_id, session_id, seq, event_time_us),
+            )
+            .await
+            .map_err(|e| format!("cannot load session entry payload: {e}"))?;
+        raw.extend(rows_to_raw(rows).await?);
+    }
+    Ok(raw)
 }
 
 /// Map raw turso rows (seq, event_time_us, payload) to the dedup input

@@ -5669,9 +5669,246 @@ async fn located_pages_keep_sparse_seq_contents_and_cursors() {
 #[test]
 fn located_sqlite_paged_query_is_deduplicated_and_limited_in_sql() {
     let source = include_str!("session_sqlite.rs");
+    // Paged winners are selected as keys only with the LIMIT applied to
+    // DISTINCT seqs; payload rows are fetched per winning key by primary
+    // key. The old full-session self-join must be gone.
     assert!(source.contains("SELECT seq, MAX(event_time_us) AS me FROM session_entries"));
-    assert!(source.contains("ORDER BY t.seq DESC LIMIT ?5"));
-    assert!(source.contains("ORDER BY t.seq DESC LIMIT ?4"));
+    assert!(source.contains("GROUP BY seq ORDER BY seq DESC LIMIT ?5"));
+    assert!(source.contains("GROUP BY seq ORDER BY seq DESC LIMIT ?4"));
+    assert!(source.contains("AND seq = ?3 AND event_time_us = ?4"));
+    assert!(!source.contains("ON t.seq = g.seq"));
+}
+
+/// Winner-key selection + per-key PK payload reads must preserve the
+/// logical contract: multiple distinct (sparse) seqs, same-seq retry
+/// versions with newer event times (the newest payload wins and the old
+/// version is never returned), and a continuous paged chain that visits
+/// every distinct seq exactly once.
+#[tokio::test]
+async fn winner_key_loaders_fold_retries_across_sparse_seqs_and_page_continuously() {
+    let (_dir, session, _sid) = fresh_session().await;
+    let user = |text: &str| -> SessionEntry {
+        Message::User {
+            content: text.into(),
+            images: vec![],
+        }
+        .into()
+    };
+    let original: Vec<SessionEntry> = ["m0", "m1", "m2", "m3", "m4", "m5"]
+        .into_iter()
+        .map(user)
+        .collect();
+    session.append(&original).await.unwrap();
+
+    // Retry versions for seqs 2 and 5 with strictly newer event times and a
+    // DIFFERENT payload: the newer row wins, the old one must never appear.
+    let two_v2 = user("two-v2");
+    let five_v2 = user("five-v2");
+    let two_v2_time = next_event_time_us();
+    let five_v2_time = next_event_time_us();
+    {
+        let conn = session.conn.lock().await;
+        for (seq, et, entry) in [
+            (2_i64, two_v2_time, &two_v2),
+            (5_i64, five_v2_time, &five_v2),
+        ] {
+            conn.execute(
+                "INSERT INTO session_entries \
+                 (workspace_id, session_id, seq, event_time_us, entry_kind, payload, \
+                  schema_version, is_error) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0)",
+                (
+                    session.workspace_id.as_str(),
+                    session.session_id.as_str(),
+                    seq,
+                    et,
+                    entry_kind(entry),
+                    serde_json::to_string(entry).unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        // Make the physical seqs sparse: 0, 10, 2, 3, 30, 5.
+        for (old, new) in [(1_i64, 10_i64), (4_i64, 30_i64)] {
+            conn.execute(
+                "UPDATE session_entries SET seq = ?1 \
+                 WHERE workspace_id = ?2 AND session_id = ?3 AND seq = ?4",
+                (
+                    new,
+                    session.workspace_id.as_str(),
+                    session.session_id.as_str(),
+                    old,
+                ),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    // Canonical order is winning event_time ASC, seq ASC: seq 2's newer
+    // version moved to the end of the order.
+    let expected_first = vec![
+        original[0].clone(),
+        original[1].clone(),
+        original[3].clone(),
+        original[4].clone(),
+    ];
+    assert_eq!(
+        session.load_first(4).await.unwrap(),
+        expected_first,
+        "load_first keeps the canonical winning order"
+    );
+    let first_all = session.load_first(6).await.unwrap();
+    assert_eq!(
+        first_all,
+        vec![
+            original[0].clone(),
+            original[1].clone(),
+            original[3].clone(),
+            original[4].clone(),
+            two_v2.clone(),
+            five_v2.clone(),
+        ],
+        "load_first returns one logical row per seq, latest version only"
+    );
+    assert!(
+        !first_all.contains(&original[2]) && !first_all.contains(&original[5]),
+        "superseded versions must never be returned by load_first"
+    );
+    assert!(session.load_first(0).await.unwrap().is_empty());
+
+    // Page the whole session two distinct seqs per page (sparse seqs, so
+    // the cursors are real seqs: 10, then 3, then None at seq 0).
+    let (page1, cursor1) = session.load_older_located(i64::MAX, Some(2)).await.unwrap();
+    assert_eq!(
+        page1.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>(),
+        vec![original[1].clone(), original[4].clone()],
+        "page 1 returns the newest two distinct seqs in event-time order"
+    );
+    assert_eq!(cursor1, Some(10));
+
+    let (page2, cursor2) = session
+        .load_older_located(cursor1.unwrap(), Some(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        page2.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>(),
+        vec![original[3].clone(), five_v2.clone()],
+        "page 2 folds the retried seq 5 to its newer version"
+    );
+    assert_eq!(cursor2, Some(3));
+
+    let (page3, cursor3) = session
+        .load_older_located(cursor2.unwrap(), Some(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        page3.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>(),
+        vec![original[0].clone(), two_v2.clone()],
+        "page 3 folds the retried seq 2 to its newer version"
+    );
+    assert_eq!(cursor3, None, "seq 0 ends the paged chain");
+    assert!(
+        matches!(
+            page3[1].0.key,
+            LocatedKey::Sqlite {
+                seq: 2,
+                event_time_us,
+            } if event_time_us == two_v2_time
+        ),
+        "the located key pins the winning event_time"
+    );
+
+    // Exactly-once coverage of the six logical entries, no old versions.
+    let mut seen: Vec<SessionEntry> = Vec::new();
+    seen.extend(page1.into_iter().map(|(_, e)| e));
+    seen.extend(page2.into_iter().map(|(_, e)| e));
+    seen.extend(page3.into_iter().map(|(_, e)| e));
+    assert_eq!(seen.len(), 6, "paged chain loses or repeats no seq");
+    for want in [
+        &original[0],
+        &original[1],
+        &original[3],
+        &original[4],
+        &two_v2,
+        &five_v2,
+    ] {
+        assert!(seen.contains(want), "missing logical entry: {want:?}");
+    }
+    assert!(
+        !seen.contains(&original[2]) && !seen.contains(&original[5]),
+        "superseded versions must never be returned by the paged loader"
+    );
+}
+
+/// Existing databases created before the kind index existed get it back on
+/// the next connect, and reconnect stays idempotent.
+#[tokio::test]
+async fn connect_creates_kind_index_and_backfills_existing_database() {
+    async fn has_kind_index(session: &SqliteSession) -> bool {
+        let conn = session.conn.lock().await;
+        let mut rows = conn
+            .query("PRAGMA index_list(session_entries)", ())
+            .await
+            .unwrap();
+        let mut found = false;
+        while let Some(row) = rows.next().await.unwrap() {
+            if row.get_value(1).unwrap().as_text().map(String::as_str)
+                == Some("idx_session_entries_kind")
+            {
+                found = true;
+            }
+        }
+        found
+    }
+
+    let source = include_str!("session_sqlite.rs");
+    assert!(
+        source.contains(
+            "ON session_entries (workspace_id, session_id, entry_kind, seq, event_time_us)"
+        ),
+        "index covers the kind-filtered probe prefix"
+    );
+
+    let (dir, path) = temp_db();
+    let sid = format!("test-sql-kind-index-{}", crate::session::new_id());
+    let p = path.to_str().unwrap();
+    let session = SqliteSession::connect(p, &workspace_id(), &sid)
+        .await
+        .unwrap();
+    assert!(
+        has_kind_index(&session).await,
+        "fresh database gets the index"
+    );
+
+    // Simulate a database created before the index existed.
+    {
+        let conn = session.conn.lock().await;
+        conn.execute("DROP INDEX idx_session_entries_kind", ())
+            .await
+            .unwrap();
+    }
+    assert!(
+        !has_kind_index(&session).await,
+        "precondition: the simulated legacy database has no kind index"
+    );
+    drop(session);
+
+    let session = SqliteSession::connect(p, &workspace_id(), &sid)
+        .await
+        .unwrap();
+    assert!(
+        has_kind_index(&session).await,
+        "connect backfills the index on an existing database"
+    );
+    let again = SqliteSession::connect(p, &workspace_id(), &sid)
+        .await
+        .unwrap();
+    assert!(
+        has_kind_index(&again).await,
+        "reconnect is idempotent with the index present"
+    );
+    drop((dir, session, again));
 }
 
 /// Zero-copy fork on SQLite: the child's store holds ONE marker row (the
