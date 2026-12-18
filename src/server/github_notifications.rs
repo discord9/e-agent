@@ -2,7 +2,7 @@
 //! and the automatic delivery of new linked PR/issue activity.
 //!
 //! Read-only by construction: the server runs ONE `gh api --include` GET of
-//! `notifications?per_page=100` on the current `gh` login, never a shell,
+//! `notifications?per_page=50` on the current `gh` login, never a shell,
 //! never a second page, never a per-item body request, never a mark-read.
 //! The feature is on by default. It is disabled by the global config
 //! `[github] notifications = false` or by the released startup value
@@ -902,7 +902,7 @@ impl PendingDeliveries {
     /// events of this SAME instance, or replace an entry that belonged to an
     /// older/replaced instance. The cache's `seen` set already makes batches
     /// distinct, so no quadratic containment scan is needed, and events are
-    /// never truncated (100 is the per-fetch first-page bound, not a lifetime
+    /// never truncated (50 is the per-fetch first-page bound, not a lifetime
     /// retry cap).
     fn retain_failed(
         &mut self,
@@ -1299,7 +1299,8 @@ fn item_from_value(value: Value, id: String) -> NotificationItem {
         .unwrap_or_default()
         .to_owned();
     let subject_url = value.pointer("/subject/url").and_then(Value::as_str);
-    let url = safe_subject_url(&kind, &repo, subject_url).unwrap_or_else(|| INBOX_URL.to_owned());
+    let url = safe_subject_url(&kind, &reason, &repo, subject_url)
+        .unwrap_or_else(|| INBOX_URL.to_owned());
     let updated_at = value
         .get("updated_at")
         .and_then(Value::as_str)
@@ -1317,12 +1318,18 @@ fn item_from_value(value: Value, id: String) -> NotificationItem {
     }
 }
 
-/// Only PR/issue subjects with a validated `owner/name` and a matching
+/// Only explicit PR/issue links with a validated `owner/name` and a matching
 /// GitHub API (or github.com) subject URL become a constructed web link.
 /// Everything else falls back to the inbox entry.
-fn safe_subject_url(kind: &str, repo: &str, subject_url: Option<&str>) -> Option<String> {
+fn safe_subject_url(
+    kind: &str,
+    reason: &str,
+    repo: &str,
+    subject_url: Option<&str>,
+) -> Option<String> {
     let (web_segment, api_segment) = match kind {
         "PullRequest" => ("pull", "pulls"),
+        "CheckSuite" if reason == "ci_activity" => ("pull", "pulls"),
         "Issue" => ("issues", "issues"),
         _ => return None,
     };
@@ -1367,9 +1374,16 @@ fn safe_subject_url(kind: &str, repo: &str, subject_url: Option<&str>) -> Option
     if number == 0 {
         return None;
     }
-    Some(format!(
-        "https://github.com/{owner}/{name}/{web_segment}/{number}"
-    ))
+    let web = format!("https://github.com/{owner}/{name}/{web_segment}/{number}");
+    if kind == "CheckSuite" {
+        // Compare the original string: URL parsing can erase :443 or dot segments.
+        let api = format!("https://api.github.com/repos/{owner}/{name}/pulls/{number}");
+        let raw = subject_url?;
+        if !raw.eq_ignore_ascii_case(&web) && !raw.eq_ignore_ascii_case(&api) {
+            return None;
+        }
+    }
+    Some(web)
 }
 
 fn valid_repo(repo: &str) -> Option<(&str, &str)> {
@@ -1413,7 +1427,7 @@ fn gh_command_args(if_modified_since: Option<&str>) -> Vec<String> {
         args.push("-H".to_owned());
         args.push(format!("If-Modified-Since: {value}"));
     }
-    args.push("notifications?per_page=100".to_owned());
+    args.push("notifications?per_page=50".to_owned());
     args
 }
 
@@ -2187,7 +2201,7 @@ mod tests {
                 "--include",
                 "--method",
                 "GET",
-                "notifications?per_page=100",
+                "notifications?per_page=50",
             ]
         );
         assert_eq!(
@@ -2201,7 +2215,7 @@ mod tests {
                 "GET",
                 "-H",
                 "If-Modified-Since: Wed, 21 Oct 2015 07:28:00 GMT",
-                "notifications?per_page=100",
+                "notifications?per_page=50",
             ]
         );
     }
@@ -2721,6 +2735,59 @@ mod tests {
         restarted.query().await;
         assert!(restarted_rx.try_recv().is_err());
         assert_eq!(restarted_mock.calls(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ci_check_suite_only_routes_explicit_same_repo_pr_links_without_extra_fetches() {
+        let mut items = Vec::new();
+        for url in [
+            Some("https://api.github.com/repos/Acme/Widget/pulls/5"),
+            Some("https://github.com/acme/widget/pull/6"),
+            None,
+            Some("https://api.github.com/repos/acme/widget/check-suites/5"),
+            Some("https://github.com/acme/widget/actions/runs/5"),
+            Some("https://github.com/other/widget/pull/5"),
+            Some("https://github.com/acme/widget/issues/5"),
+            Some("https://user:pass@github.com/acme/widget/pull/5"),
+            Some("https://api.github.com:443/repos/acme/widget/pulls/5"),
+            Some("https://github.com/acme/widget/pull/5?x"),
+            Some("https://github.com/acme/widget/pull/5#x"),
+            Some("https://github.com/acme/widget/pull/5/files"),
+            Some("https://github.com/acme/widget/foo/../pull/5"),
+            Some("https://github.com/acme/widget/pull/05"),
+        ] {
+            items.push(json!({
+                "id": items.len().to_string(),
+                "repository": {"full_name": "acme/widget"},
+                "subject": {"type": "CheckSuite", "title": "CI failed PR #99", "url": url},
+                "reason": "ci_activity",
+                "updated_at": "2024-05-01T00:00:00Z"
+            }));
+        }
+        let mut other_reason = items[0].clone();
+        other_reason["id"] = json!("other");
+        other_reason["reason"] = json!("comment");
+        items.push(other_reason);
+        let (notifications, mock, mut rx) =
+            silent_baseline_notifications(vec![ok(json!([])), ok(json!(items))]);
+        notifications.query().await;
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let response = notifications.query().await;
+        assert_eq!(mock.calls(), 2);
+        assert_eq!(response.items.len(), items.len());
+        for (i, item) in response.items.iter().enumerate() {
+            assert_eq!(item.raw, items[i]);
+            assert_eq!(item.kind, "CheckSuite");
+            if i >= 2 {
+                assert_eq!(item.url, INBOX_URL);
+            }
+        }
+        let batch = rx.try_recv().unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].link, "https://github.com/acme/widget/pull/5");
+        assert_eq!(batch[1].link, "https://github.com/acme/widget/pull/6");
+        assert_eq!(batch[0].reason, "CI 运行结果");
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test(start_paused = true)]
