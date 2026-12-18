@@ -3122,9 +3122,38 @@
   .notify-popover-head { display: flex; align-items: center; gap: 10px; }
   .notify-popover-head h2 { margin: 0; color: var(--base02); font-size: 14px; }
   .notify-updated { margin-left: auto; color: var(--base01); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .notify-mark-read {
+    padding: 2px 8px;
+    border: 1px solid var(--base1);
+    border-radius: 4px;
+    background: transparent;
+    color: var(--blue);
+    font-size: 11px;
+    line-height: 1.5;
+    white-space: nowrap;
+  }
+  .notify-mark-read:hover:not(:disabled) { background: var(--base2); }
+  .notify-mark-read:disabled { color: var(--base01); opacity: .55; cursor: default; }
   .notify-popover .quota-popover-close { padding: 2px 6px; border: none; font-size: 16px; line-height: 1; }
   .notify-popover .quota-popover-close:hover { background: var(--base01); }
-  .notify-note { margin: 6px 0 10px; color: var(--base01); font-size: 11px; line-height: 1.5; }
+  .notify-note { margin: 6px 0 4px; color: var(--base01); font-size: 11px; line-height: 1.5; }
+  .notify-read-scope { margin: 0 0 8px; color: var(--base01); font-size: 11px; line-height: 1.5; }
+  .notify-read-status {
+    margin: 0 0 8px;
+    padding: 6px 8px;
+    border: 1px solid var(--base1);
+    border-radius: 4px;
+    background: var(--base2);
+    color: var(--base02);
+    font-size: 11px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+  .notify-read-status.error {
+    border-color: var(--yellow);
+    background: #fdf3d7;
+    color: var(--status-yellow);
+  }
   .notify-error {
     margin: 0 0 8px;
     padding: 6px 8px;
@@ -3180,6 +3209,28 @@
     background: color-mix(in srgb, var(--orange) 14%, var(--base3));
     color: #8a2f00;
     font-weight: bold;
+  }
+  .notify-delivery {
+    padding: 1px 6px;
+    border: 1px solid var(--base1);
+    border-radius: 999px;
+    font-size: 10px;
+    white-space: nowrap;
+  }
+  .notify-delivery.delivered {
+    border-color: color-mix(in srgb, var(--green) 55%, var(--base1));
+    background: color-mix(in srgb, var(--green) 14%, var(--base3));
+    color: var(--green);
+  }
+  .notify-delivery.pending {
+    border-color: color-mix(in srgb, var(--yellow) 55%, var(--base1));
+    background: color-mix(in srgb, var(--yellow) 14%, var(--base3));
+    color: var(--status-yellow);
+  }
+  .notify-delivery.unclaimed {
+    border-color: color-mix(in srgb, var(--red) 55%, var(--base1));
+    background: color-mix(in srgb, var(--red) 12%, var(--base3));
+    color: var(--red);
   }
   .notify-time { margin-left: auto; color: var(--base01); font-size: 11px; white-space: nowrap; }
   .notify-title {

@@ -57,9 +57,12 @@
     <div class="notify-popover-head">
       <h2 id="githubNotifyTitle">GitHub 通知</h2>
       <span id="githubNotifyUpdated" class="notify-updated" aria-live="polite"></span>
+      <button id="githubNotifyMarkRead" type="button" class="notify-mark-read" title="将整个 GitHub 账号的通知标为已读（包括未展示的历史）" aria-label="全部已读（影响整个 GitHub 账号，包括未展示的历史）" disabled>全部已读</button>
       <button id="githubNotifyClose" type="button" class="quota-popover-close" title="关闭（Esc）" aria-label="关闭">×</button>
     </div>
-    <p class="notify-note">个人未读线程；不标记已读，也不会创建会话。</p>
+    <p class="notify-note">服务启动后检测到的未读 GitHub 线程；红点只计无人接手（尚未投递给任何 Agent 且不在初次匹配中）的线程；不创建会话。</p>
+    <p id="githubNotifyReadScope" class="notify-read-scope">「全部已读」会影响整个 GitHub 账号（当前服务提交，包括未展示的历史）。</p>
+    <div id="githubNotifyReadStatus" class="notify-read-status" role="status" aria-live="polite" hidden></div>
     <div id="githubNotifyError" class="notify-error" role="status" aria-live="polite" hidden></div>
     <ul id="githubNotifyList" class="notify-list" aria-label="未读通知"></ul>
     <div class="notify-foot">

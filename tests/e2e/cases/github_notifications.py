@@ -16,7 +16,12 @@
     latest_comment_url/完整嵌套原始字段，不截断）、恶意内容纯文本无注入、
     仅安全 github.com 外链、旧服务缺 raw 与未知类型降级、全程无额外请求；
   * 自动刷新/失败重绘按当前 DOM 展开线程的真实 ID 保留展开状态（乱序/内容更新/
-    移除不残留，不按编号或下标恢复、无全局表），aria-label 与展开/收起匹配。
+    移除不残留，不按编号或下标恢复、无全局表），aria-label 与展开/收起匹配；
+  * 红点只计 !delivered && !delivery_pending；所有 GitHub 未读仍可见并含完整
+    详情，标识已投递/待匹配/无人接手；只有用户点击「全部已读」才单次 PUT
+    （无 body、既有鉴权、同服务全部通知含未展示历史），受理中保留未确认项并
+    显示等待确认、不自动重发，失败保留列表和红点；慢 POST/token/workspace
+    切换/双击不覆盖已读结果且不自动写；共享轮询、折叠详情与移动端保持。
 """
 import asyncio
 import json
@@ -33,7 +38,8 @@ def S(id_, parent=None, title=None):
 
 
 def N(id_, reason="mention", title=None, repo="acme/widget", kind="Issue",
-      url=None, updated_at="2026-01-02T03:04:05Z", raw=None):
+      url=None, updated_at="2026-01-02T03:04:05Z", raw=None,
+      delivered=None, delivery_pending=None):
     item = {
         "id": id_,
         "repo": repo,
@@ -45,21 +51,30 @@ def N(id_, reason="mention", title=None, repo="acme/widget", kind="Issue",
     }
     if raw is not None:
         item["raw"] = raw
+    if delivered is not None:
+        item["delivered"] = delivered
+    if delivery_pending is not None:
+        item["delivery_pending"] = delivery_pending
     return item
 
 
-def payload(items, enabled=True, retry=3600.0, has_more=False, error=None):
-    return {
+def payload(items, enabled=True, retry=3600.0, has_more=False, error=None,
+            read_pending=None):
+    body = {
         "enabled": enabled,
         "items": items,
         "retry_after_secs": retry,
         "has_more": has_more,
         "error": error,
     }
+    if read_pending is not None:
+        body["read_pending"] = read_pending
+    return body
 
 
 def notify_pred(url, method):
-    return method == "POST" and url.split("?", 1)[0].endswith("/api/github/notifications")
+    return method in ("POST", "PUT") and url.split("?", 1)[0].endswith(
+        "/api/github/notifications")
 
 
 async def start_once(c, wait_rows=1, hidden=False):
@@ -542,7 +557,7 @@ async def run_github_notifications_workspace_reset(c):
         calls.append(auth)
         if auth == "Bearer test-token-123":       # 默认 workspace A：短 retry 验证定时器被清
             await route.fulfill(status=200, content_type="application/json",
-                                body=json.dumps(payload([N("a", title="工作区A通知")], retry=0.25)))
+                                body=json.dumps(payload([N("a", title="工作区A通知")], retry=1.0)))
         elif auth == "Bearer token-b":
             b_count["n"] += 1
             await asyncio.sleep(0.2)   # 留出观察「切换瞬间已清空」的窗口
@@ -578,8 +593,8 @@ async def run_github_notifications_workspace_reset(c):
             and await c.ev("els.githubNotifyBtn.hidden === true"), "")
     await c.page.wait_for_function("() => githubNotify.enabled === true && githubNotify.items[0] && githubNotify.items[0].title === '工作区B通知1'")
     c.check("新工作区加载自己的通知", "Bearer token-b" in calls, str(calls))
-    await c.page.wait_for_timeout(500)
-    c.check("旧工作区 0.25s 定时器被清除（无额外请求）", len(calls) == 2, str(calls))
+    await c.page.wait_for_timeout(1200)
+    c.check("旧工作区短 retry 定时器被清除（无额外请求）", len(calls) == 2, str(calls))
 
     # 迟到的 C 响应：切到 C 后立刻切回 B，C 的慢响应不能覆盖 B。
     await c.page.evaluate("async () => { await switchWorkspace('ws-c'); }")
@@ -602,7 +617,7 @@ async def run_github_notifications_auth_reset(c):
         calls.append(auth)
         if auth == "Bearer test-token-123":
             await route.fulfill(status=200, content_type="application/json",
-                                body=json.dumps(payload([N("old", title="旧 token 通知")], retry=0.2)))
+                                body=json.dumps(payload([N("old", title="旧 token 通知")], retry=1.0)))
         else:
             await asyncio.sleep(0.2)
             await route.fulfill(status=200, content_type="application/json",
@@ -622,7 +637,7 @@ async def run_github_notifications_auth_reset(c):
             and await c.ev("els.githubNotifyBtn.hidden === true")
             and calls[-1] == "Bearer new-token-456", str(calls))
     await c.page.wait_for_function("() => githubNotify.enabled === true && githubNotify.items[0] && githubNotify.items[0].title === '新 token 通知'")
-    await c.page.wait_for_timeout(450)
+    await c.page.wait_for_timeout(1200)
     c.check("旧 token 数据/定时器不再生效，新 token 数据唯一",
             await c.ev("githubNotify.items.length === 1 && githubNotify.items[0].title === '新 token 通知'")
             and "旧 token 通知" not in await c.ev("els.githubNotifyList.textContent")
@@ -1264,6 +1279,1131 @@ async def run_github_notifications_refresh_state(c):
             f"calls={calls} notify_after={after_notify}")
 
 
+
+async def run_github_notifications_delivery_and_mark_read(c):
+    """红点只计无人接手未读；全部未读可见含完整详情与投递状态；只有点击
+    「全部已读」才一次 PUT（无 body、既有鉴权、同服务全部通知）；受理中保留
+    未确认项/等待确认/不自动重发；成功据实更新；错误保留列表与红点。"""
+    c.sessions = [S("root-a", None, "根会话A")]
+    posts = []
+    puts = []
+    state = {"n": 0, "p": 0}
+    raw_d = {"id": "d1", "note": "已投递原始字段 D",
+             "subject": {"title": "已投递 D"}}
+    u1 = N("u1", reason="mention", title="无人接手 U1")
+    u2 = N("u2", reason="comment", title="无人接手 U2",
+           delivered=False, delivery_pending=False)
+    d1 = N("d1", reason="comment", title="已投递 D",
+           delivered=True, raw=raw_d)
+    p1 = N("p1", reason="author", title="待匹配 P",
+           delivery_pending=True)
+    both = N("both", reason="comment", title="已投递且待匹配 B",
+             delivered=True, delivery_pending=True)
+
+    async def manual_refresh():
+        await c.page.evaluate("async () => { await githubNotifyLoad(); }")
+        await c.page.wait_for_function("() => !githubNotify.loading")
+
+    async def on_notify(route, url, method):
+        if method == "PUT":
+            state["p"] += 1
+            p = state["p"]
+            puts.append({
+                "url": url, "method": method,
+                "body": route.request.post_data,
+                "auth": route.request.headers.get("authorization"),
+                "content_type": route.request.headers.get("content-type"),
+            })
+            if p == 1:
+                await asyncio.sleep(0.4)
+                body = payload([], retry=3600.0, has_more=False, read_pending=False)
+                await route.fulfill(status=200, content_type="application/json",
+                                    body=json.dumps(body, ensure_ascii=False))
+            elif p == 2:
+                body = payload([], retry=3600.0, has_more=False, read_pending=True)
+                await route.fulfill(status=200, content_type="application/json",
+                                    body=json.dumps(body, ensure_ascii=False))
+            elif p == 3:
+                await route.fulfill(status=500, content_type="application/json", body="{}")
+            elif p == 4:
+                body = payload([], retry=3600.0, has_more=False,
+                               error="GitHub 拒绝", read_pending=False)
+                await route.fulfill(status=200, content_type="application/json",
+                                    body=json.dumps(body, ensure_ascii=False))
+            else:
+                body = payload([d1], retry=3600.0, has_more=True,
+                               read_pending=False)
+                await route.fulfill(status=200, content_type="application/json",
+                                    body=json.dumps(body, ensure_ascii=False))
+            return
+        state["n"] += 1
+        n = state["n"]
+        posts.append({"url": url, "method": method,
+                      "body": route.request.post_data,
+                      "auth": route.request.headers.get("authorization")})
+        if n == 1:
+            body = payload([u1, u2, d1, p1, both], retry=3600.0, has_more=True)
+        elif n == 2:
+            body = payload([d1, p1], retry=3600.0, has_more=False)
+        elif n == 3:
+            body = payload([], retry=3600.0, has_more=False, read_pending=False)
+        elif n == 4:
+            body = payload([u1, d1], retry=3600.0, has_more=False)
+        else:
+            body = payload([], retry=3600.0)
+        await route.fulfill(status=200, content_type="application/json",
+                            body=json.dumps(body, ensure_ascii=False))
+
+    c.extra_handlers.append((notify_pred, on_notify))
+    await start_once(c)
+    await c.page.wait_for_function(
+        "() => githubNotify.enabled === true && githubNotify.items.length === 5")
+    await c.page.click("#githubNotifyBtn")
+    await c.page.wait_for_selector("#githubNotifyPopover:not([hidden])")
+    init = await c.ev("""() => {
+      const rows = [...document.querySelectorAll('#githubNotifyList .notify-item')];
+      return {
+        badge: els.githubNotifyCount.textContent,
+        badgeHidden: els.githubNotifyCount.hidden,
+        badgeAria: els.githubNotifyBtn.getAttribute('aria-label'),
+        rows: rows.length,
+        titles: rows.map(r => r.querySelector('.notify-title').textContent),
+        delivery: rows.map(r => {
+          const d = r.querySelector('.notify-delivery');
+          return d ? {text: d.textContent.trim(), state: d.dataset.delivery,
+                      title: d.title} : null;
+        }),
+        red: githubNotifyRedCount(),
+        popText: els.githubNotifyPopover.textContent,
+        scope: document.getElementById('githubNotifyReadScope').textContent,
+        markText: els.githubNotifyMarkRead.textContent.trim(),
+        markDisabled: els.githubNotifyMarkRead.disabled,
+        markTitle: els.githubNotifyMarkRead.title,
+        moreHidden: els.githubNotifyMore.hidden,
+      };
+    }""")
+    c.check("红点只计 !delivered && !delivery_pending（2+），全部未读仍在列表且可查看",
+            init["moreHidden"] is False
+            and "还有更多通知" in init["popText"]
+            and "全部可见" not in init["popText"]
+            and init["badge"] == "2+" and not init["badgeHidden"]
+            and "2+" in init["badgeAria"]
+            and init["rows"] == 5 and init["red"] == 2
+            and sorted(init["titles"]) == sorted(
+                ["无人接手 U1", "无人接手 U2", "已投递 D", "待匹配 P", "已投递且待匹配 B"]),
+            str(init))
+    c.check("每条标识已投递/待匹配/无人接手，红点含义与全部已读范围可见",
+            [d["state"] for d in init["delivery"]] ==
+                ["unclaimed", "unclaimed", "delivered", "pending", "delivered"]
+            and [d["text"] for d in init["delivery"]] ==
+                ["无人接手", "无人接手", "已投递", "待匹配", "已投递"]
+            and all(d["title"] for d in init["delivery"])
+            and "红点只计" in init["popText"]
+            and "未投递给任何 Agent" in init["popText"]
+            and "初次匹配" in init["popText"]
+            and "服务启动后检测到的未读" in init["popText"]
+            and "红点只计无人接手" in init["popText"]
+            and "整个 GitHub 账号" in init["scope"]
+            and "包括未展示的历史" in init["scope"]
+            and init["markText"] == "全部已读"
+            and not init["markDisabled"]
+            and "整个 GitHub 账号" in init["markTitle"]
+            and "包括未展示的历史" in init["markTitle"], str(init["delivery"]))
+    await c.page.locator(
+        "#githubNotifyList .notify-item[data-notify-thread='d1'] "
+        ".notify-detail-toggle").click()
+    d_detail = await c.ev("""() => {
+      const row = document.querySelector(
+        "#githubNotifyList .notify-item[data-notify-thread='d1']");
+      const d = row.querySelector('.notify-detail');
+      return {visible: !d.hidden, text: d.textContent,
+              delivery: row.querySelector('.notify-delivery').textContent.trim(),
+              hasDeliveryFact: [...d.querySelectorAll('.notify-fact-label')]
+                .some(e => e.textContent === '投递状态')};
+    }""")
+    c.check("已投递条目仍可展开完整详情（不因不计红点而隐藏）",
+            d_detail["visible"] and "已投递原始字段 D" in d_detail["text"]
+            and "2026-01-02T03:04:05Z" in d_detail["text"]
+            and d_detail["delivery"] == "已投递" and d_detail["hasDeliveryFact"],
+            str(d_detail))
+    c.check("展开详情不产生任何网络请求",
+            len(posts) == 1 and len(puts) == 0, f"posts={len(posts)} puts={len(puts)}")
+
+    before = await c.ev(
+        "({nextAt: githubNotify.nextAt, timer: githubNotify.timer !== null})")
+    await c.page.locator("#githubNotifyMarkRead").click()
+    await c.page.wait_for_function("() => githubNotify.readLoading === true")
+    loading = await c.ev("""() => ({
+      disabled: els.githubNotifyMarkRead.disabled,
+      busy: els.githubNotifyMarkRead.getAttribute('aria-busy'),
+      status: els.githubNotifyReadStatus.textContent,
+      statusHidden: els.githubNotifyReadStatus.hidden,
+      rows: document.querySelectorAll('#githubNotifyList .notify-item').length,
+      badge: els.githubNotifyCount.textContent,
+    })""")
+    await c.page.evaluate(
+        "() => { els.githubNotifyMarkRead.click(); void githubNotifyMarkAllRead(); }")
+    await c.page.wait_for_function(
+        "() => !githubNotify.readLoading && githubNotify.readPending === false"
+        " && githubNotify.items.length === 0")
+    after = await c.ev("""() => ({
+      rows: document.querySelectorAll('#githubNotifyList .notify-item').length,
+      empty: els.githubNotifyList.textContent.trim(),
+      badgeHidden: els.githubNotifyCount.hidden,
+      badgeText: els.githubNotifyCount.textContent,
+      markDisabled: els.githubNotifyMarkRead.disabled,
+      statusHidden: els.githubNotifyReadStatus.hidden,
+      statusText: els.githubNotifyReadStatus.textContent,
+      errorHidden: els.githubNotifyError.hidden,
+      readPending: githubNotify.readPending,
+      readError: githubNotify.readError,
+      nextAt: githubNotify.nextAt,
+      timer: githubNotify.timer !== null,
+    })""")
+    c.check("真实点击只发一次 PUT：无 body、既有鉴权/URL，双击不重复，期间禁用/提示",
+            len(puts) == 1 and len(posts) == 1
+            and puts[0]["method"] == "PUT"
+            and puts[0]["url"].split("?", 1)[0].endswith("/api/github/notifications")
+            and puts[0]["auth"] == "Bearer test-token-123"
+            and puts[0]["body"] in (None, "")
+            and puts[0]["content_type"] in (None, "")
+            and loading["disabled"] and loading["busy"] == "true"
+            and "正在提交全部已读" in loading["status"]
+            and not loading["statusHidden"]
+            and loading["rows"] == 5 and loading["badge"] == "2+",
+            f"puts={puts} loading={loading}")
+    c.check("PUT 成功 read_pending:false 据实更新为空列表/隐藏红点，按钮可再次手动操作，无自动重发且轮询保留",
+            len(puts) == 1 and len(posts) == 1
+            and after["rows"] == 0 and after["empty"] == "暂无未读通知"
+            and after["badgeHidden"] and after["badgeText"] == ""
+            and not after["markDisabled"] and after["statusHidden"]
+            and after["errorHidden"] and not after["readPending"]
+            and after["readError"] is None
+            and after["timer"] and before["timer"]
+            and after["nextAt"] == before["nextAt"], str(after))
+
+    await manual_refresh()
+    await c.page.wait_for_function(
+        "() => githubNotify.items.length === 2 && !githubNotify.loading")
+    zero_red = await c.ev("""() => ({
+      rows: document.querySelectorAll('#githubNotifyList .notify-item').length,
+      titles: [...document.querySelectorAll('#githubNotifyList .notify-title')]
+        .map(e => e.textContent),
+      delivery: [...document.querySelectorAll('#githubNotifyList .notify-delivery')]
+        .map(e => e.textContent.trim()),
+      badgeHidden: els.githubNotifyCount.hidden,
+      badgeText: els.githubNotifyCount.textContent,
+      red: githubNotifyRedCount(),
+      markDisabled: els.githubNotifyMarkRead.disabled,
+      aria: els.githubNotifyBtn.getAttribute('aria-label'),
+    })""")
+    c.check("全为已投递/待匹配时红点隐藏但全部未读仍可见，且「全部已读」仍可用",
+            len(posts) == 2 and len(puts) == 1 and zero_red["rows"] == 2
+            and sorted(zero_red["titles"]) == sorted(["已投递 D", "待匹配 P"])
+            and zero_red["delivery"] == ["已投递", "待匹配"]
+            and zero_red["badgeHidden"] and zero_red["badgeText"] == ""
+            and zero_red["red"] == 0 and not zero_red["markDisabled"]
+            and "没有无人接手的未读线程" in zero_red["aria"], str(zero_red))
+
+    await c.page.locator("#githubNotifyMarkRead").click()
+    await c.page.wait_for_function(
+        "() => githubNotify.readPending === true && !githubNotify.readLoading")
+    pending = await c.ev("""() => ({
+      rows: document.querySelectorAll('#githubNotifyList .notify-item').length,
+      titles: [...document.querySelectorAll('#githubNotifyList .notify-title')]
+        .map(e => e.textContent),
+      badgeHidden: els.githubNotifyCount.hidden,
+      status: els.githubNotifyReadStatus.textContent,
+      statusHidden: els.githubNotifyReadStatus.hidden,
+      markDisabled: els.githubNotifyMarkRead.disabled,
+      timer: githubNotify.timer !== null,
+      readPending: githubNotify.readPending,
+    })""")
+    await c.page.wait_for_timeout(150)
+    c.check("受理中 read_pending:true 保留未确认项、显示准确等待提示且按钮不再永久禁用，不自动重发",
+            len(puts) == 2 and len(posts) == 2
+            and pending["rows"] == 2
+            and sorted(pending["titles"]) == sorted(["已投递 D", "待匹配 P"])
+            and pending["badgeHidden"] and pending["statusHidden"] is False
+            and "等待 GitHub 确认" in pending["status"]
+            and "已受理" in pending["status"]
+            and "保留未确认" in pending["status"]
+            and "不会自动重发" in pending["status"]
+            and "已确认" not in pending["status"]
+            and not pending["markDisabled"] and pending["readPending"]
+            and pending["timer"], str(pending))
+
+    await manual_refresh()
+    await c.page.wait_for_function(
+        "() => githubNotify.items.length === 0 && githubNotify.readPending === false"
+        " && !githubNotify.loading")
+    confirmed = await c.ev("""() => ({
+      rows: document.querySelectorAll('#githubNotifyList .notify-item').length,
+      empty: els.githubNotifyList.textContent.trim(),
+      badgeHidden: els.githubNotifyCount.hidden,
+      statusHidden: els.githubNotifyReadStatus.hidden,
+      markDisabled: els.githubNotifyMarkRead.disabled,
+    })""")
+    c.check("等待确认后由共享刷新据实确认并清空/隐藏红点，仍不自动发 PUT 且按钮可用",
+            len(puts) == 2 and len(posts) == 3
+            and confirmed["rows"] == 0 and confirmed["empty"] == "暂无未读通知"
+            and confirmed["badgeHidden"] and confirmed["statusHidden"]
+            and not confirmed["markDisabled"], str(confirmed))
+
+    await manual_refresh()
+    await c.page.wait_for_function(
+        "() => githubNotify.items.length === 2 && !githubNotify.loading")
+    await c.page.locator("#githubNotifyMarkRead").click()
+    await c.page.wait_for_function(
+        "() => !githubNotify.readLoading && githubNotify.readError !== null")
+    failed = await c.ev("""() => ({
+      rows: document.querySelectorAll('#githubNotifyList .notify-item').length,
+      titles: [...document.querySelectorAll('#githubNotifyList .notify-title')]
+        .map(e => e.textContent),
+      badgeHidden: els.githubNotifyCount.hidden,
+      badgeText: els.githubNotifyCount.textContent,
+      markDisabled: els.githubNotifyMarkRead.disabled,
+      status: els.githubNotifyReadStatus.textContent,
+      statusHidden: els.githubNotifyReadStatus.hidden,
+      errorClass: els.githubNotifyReadStatus.classList.contains('error'),
+      errorHidden: els.githubNotifyError.hidden,
+      timer: githubNotify.timer !== null,
+    })""")
+    await c.page.wait_for_timeout(150)
+    c.check("PUT HTTP 失败保留列表与红点、显示错误提示且不自动重试",
+            len(puts) == 3 and len(posts) == 4
+            and failed["rows"] == 2
+            and sorted(failed["titles"]) == sorted(["无人接手 U1", "已投递 D"])
+            and not failed["badgeHidden"] and failed["badgeText"] == "1"
+            and not failed["markDisabled"]
+            and not failed["statusHidden"] and failed["errorClass"]
+            and "全部已读失败" in failed["status"]
+            and "HTTP 500" in failed["status"]
+            and "保留未读列表与红点" in failed["status"]
+            and "不会自动重试" in failed["status"]
+            and failed["errorHidden"] and failed["timer"], str(failed))
+
+    await c.page.locator("#githubNotifyMarkRead").click()
+    await c.page.wait_for_function(
+        "() => !githubNotify.readLoading && githubNotify.readError === 'GitHub 拒绝'")
+    payload_failed = await c.ev("""() => ({
+      rows: document.querySelectorAll('#githubNotifyList .notify-item').length,
+      badgeText: els.githubNotifyCount.textContent,
+      status: els.githubNotifyReadStatus.textContent,
+      statusHidden: els.githubNotifyReadStatus.hidden,
+      markDisabled: els.githubNotifyMarkRead.disabled,
+    })""")
+    await c.page.wait_for_timeout(150)
+    c.check("同一响应结构带 error 的 PUT 也保留列表/红点并报错，仍不自动重发",
+            len(puts) == 4 and len(posts) == 4
+            and payload_failed["rows"] == 2
+            and payload_failed["badgeText"] == "1"
+            and not payload_failed["statusHidden"]
+            and "GitHub 拒绝" in payload_failed["status"]
+            and not payload_failed["markDisabled"], str(payload_failed))
+
+    await c.page.locator("#githubNotifyMarkRead").click()
+    await c.page.wait_for_function(
+        "() => !githubNotify.readLoading && githubNotify.readError === null"
+        " && githubNotify.items.length === 1")
+    applied = await c.ev("""() => ({
+      rows: document.querySelectorAll('#githubNotifyList .notify-item').length,
+      titles: [...document.querySelectorAll('#githubNotifyList .notify-title')]
+        .map(e => e.textContent),
+      badgeHidden: els.githubNotifyCount.hidden,
+      moreHidden: els.githubNotifyMore.hidden,
+      statusHidden: els.githubNotifyReadStatus.hidden,
+      markDisabled: els.githubNotifyMarkRead.disabled,
+    })""")
+    c.check("成功响应按服务端实际 items 据实更新（非一律清空）并清空错误/红点",
+            len(puts) == 5 and len(posts) == 4
+            and applied["rows"] == 1 and applied["titles"] == ["已投递 D"]
+            and applied["badgeHidden"] and not applied["moreHidden"]
+            and applied["statusHidden"] and not applied["markDisabled"],
+            str(applied))
+
+
+
+async def run_github_notifications_mark_read_races(c):
+    """慢 POST 不覆盖 PUT（成功/受理中），token/workspace 切换使在途 PUT 失效，
+    全程只有用户点击才发 PUT，共享轮询保持可用。"""
+    c.sessions = [S("root-a", None, "根会话A")]
+    posts = []
+    puts = []
+    state = {"n": 0, "p": 0}
+    a = N("a", reason="mention", title="无人接手 A")
+    b = N("b", reason="comment", title="已投递 B", delivered=True)
+    fresh = N("fresh", reason="mention", title="刷新后的 F")
+    tok_item = N("tok", reason="mention", title="Token 切换前通知")
+    b_item = N("bws", reason="comment", title="Token B 通知")
+    c_item = N("cws", reason="comment", title="Workspace C 通知")
+    slow_post_entered = asyncio.Event()
+    slow_post_release = asyncio.Event()
+    slow_post2_entered = asyncio.Event()
+    slow_post2_release = asyncio.Event()
+    slow_put_entered = asyncio.Event()
+    slow_put_release = asyncio.Event()
+    slow_put2_entered = asyncio.Event()
+    slow_put2_release = asyncio.Event()
+
+    async def manual_refresh():
+        await c.page.evaluate("async () => { await githubNotifyLoad(); }")
+        await c.page.wait_for_function("() => !githubNotify.loading")
+
+    async def on_notify(route, url, method):
+        auth = route.request.headers.get("authorization")
+        if method == "PUT":
+            state["p"] += 1
+            p = state["p"]
+            puts.append({"auth": auth, "method": method,
+                         "body": route.request.post_data, "url": url})
+            try:
+                if p == 1:
+                    body = payload([], retry=3600.0, has_more=False,
+                                   read_pending=False)
+                elif p == 2:
+                    body = payload([], retry=3600.0, has_more=False,
+                                   read_pending=True)
+                elif p == 3:
+                    slow_put_entered.set()
+                    await slow_put_release.wait()
+                    body = payload([], retry=3600.0, has_more=False,
+                                   read_pending=False)
+                else:
+                    slow_put2_entered.set()
+                    await slow_put2_release.wait()
+                    body = payload([], retry=3600.0, has_more=False,
+                                   read_pending=False)
+                await route.fulfill(status=200, content_type="application/json",
+                                    body=json.dumps(body, ensure_ascii=False))
+            except Exception:
+                pass
+            return
+        state["n"] += 1
+        n = state["n"]
+        posts.append({"auth": auth, "method": method, "n": n})
+        if auth == "Bearer token-b":
+            body = payload([b_item], retry=3600.0, has_more=False)
+        elif auth == "Bearer token-c":
+            body = payload([c_item], retry=3600.0, has_more=False)
+        elif n == 1:
+            body = payload([a, b], retry=3600.0, has_more=False)
+        elif n == 2:
+            slow_post_entered.set()
+            await slow_post_release.wait()
+            body = payload([a, b], retry=3600.0, has_more=False)
+        elif n == 3:
+            body = payload([fresh], retry=3600.0, has_more=False)
+        elif n == 4:
+            slow_post2_entered.set()
+            await slow_post2_release.wait()
+            body = payload([a, b], retry=3600.0, has_more=False)
+        elif n == 5:
+            body = payload([], retry=3600.0, has_more=False, read_pending=False)
+        else:
+            body = payload([tok_item], retry=3600.0, has_more=False)
+        await route.fulfill(status=200, content_type="application/json",
+                            body=json.dumps(body, ensure_ascii=False))
+
+    c.extra_handlers.append((notify_pred, on_notify))
+    await start_once(c)
+    await c.page.wait_for_function(
+        "() => githubNotify.enabled === true && githubNotify.items.length === 2")
+    await c.page.click("#githubNotifyBtn")
+    await c.page.wait_for_selector("#githubNotifyPopover:not([hidden])")
+    initial_red = await c.ev("githubNotifyRedCount()")
+    initial_timer = await c.ev("githubNotify.timer !== null && githubNotify.nextAt > 0")
+    c.check("初始红点只计无人接手（1），尚未发生任何 PUT",
+            len(posts) == 1 and len(puts) == 0 and initial_red == 1
+            and initial_timer, f"posts={posts} puts={puts}")
+
+    await c.page.evaluate("() => { void githubNotifyLoad(); }")
+    await asyncio.wait_for(slow_post_entered.wait(), timeout=2)
+    c.check("慢 POST 已在途（loading）时尚未有写入",
+            await c.ev("githubNotify.loading === true") and len(puts) == 0, "")
+    await c.page.locator("#githubNotifyMarkRead").click()
+    await c.page.wait_for_function(
+        "() => !githubNotify.readLoading && githubNotify.items.length === 0")
+    c.check("用户点击 PUT 成功先完成，忽略在途慢 POST 之前的状态",
+            len(puts) == 1 and len(posts) == 2
+            and await c.ev("els.githubNotifyCount.hidden === true"), f"puts={puts}")
+    slow_post_release.set()
+    await c.page.wait_for_timeout(120)
+    after_slow = await c.ev("""() => ({
+      items: githubNotify.items.length,
+      rows: document.querySelectorAll('#githubNotifyList .notify-item').length,
+      badgeHidden: els.githubNotifyCount.hidden,
+      loading: githubNotify.loading,
+      timer: githubNotify.timer !== null,
+    })""")
+    c.check("慢 POST 随后返回旧列表也不覆盖 PUT 成功结果，轮询/loading 恢复",
+            len(puts) == 1 and len(posts) == 2
+            and after_slow["items"] == 0 and after_slow["rows"] == 0
+            and after_slow["badgeHidden"] and not after_slow["loading"]
+            and after_slow["timer"], str(after_slow))
+
+    await manual_refresh()
+    await c.page.wait_for_function(
+        "() => githubNotify.items.length === 1 && !githubNotify.loading")
+    c.check("PUT 后共享 POST 刷新继续可用（无新增 PUT）",
+            len(posts) == 3 and len(puts) == 1
+            and await c.ev("githubNotify.items[0].title === '刷新后的 F'"), "")
+
+    await c.page.evaluate("() => { void githubNotifyLoad(); }")
+    await asyncio.wait_for(slow_post2_entered.wait(), timeout=2)
+    await c.page.locator("#githubNotifyMarkRead").click()
+    await c.page.wait_for_function(
+        "() => githubNotify.readPending === true && !githubNotify.readLoading")
+    slow_post2_release.set()
+    await c.page.wait_for_timeout(120)
+    pending_race = await c.ev("""() => ({
+      items: githubNotify.items.map(i => i.title),
+      rows: document.querySelectorAll('#githubNotifyList .notify-item').length,
+      badgeText: els.githubNotifyCount.textContent,
+      badgeHidden: els.githubNotifyCount.hidden,
+      readPending: githubNotify.readPending,
+      status: els.githubNotifyReadStatus.textContent,
+      statusHidden: els.githubNotifyReadStatus.hidden,
+      loading: githubNotify.loading,
+    })""")
+    c.check("慢 POST 不覆盖 read_pending:true 的保留项/等待确认状态",
+            len(puts) == 2 and len(posts) == 4
+            and pending_race["items"] == ["刷新后的 F"]
+            and pending_race["rows"] == 1
+            and pending_race["badgeText"] == "1"
+            and not pending_race["badgeHidden"]
+            and pending_race["readPending"]
+            and "等待 GitHub 确认" in pending_race["status"]
+            and not pending_race["statusHidden"]
+            and not pending_race["loading"], str(pending_race))
+
+    await manual_refresh()
+    await c.page.wait_for_function(
+        "() => githubNotify.readPending === false && githubNotify.items.length === 0")
+    await manual_refresh()
+    await c.page.wait_for_function(
+        "() => githubNotify.items.length === 1 && !githubNotify.loading")
+    c.check("等待确认后的共享刷新与 token 切换前通知就绪",
+            len(puts) == 2 and len(posts) == 6
+            and await c.ev("githubNotify.items[0].title === 'Token 切换前通知'"), "")
+
+    # token 切换：旧 token 的慢 PUT 响应绝不能更新/清除新 token 的列表。
+    await c.page.locator("#githubNotifyMarkRead").click()
+    await asyncio.wait_for(slow_put_entered.wait(), timeout=2)
+    c.check("慢 PUT 在途时按钮禁用并显示提交中",
+            await c.ev("githubNotify.readLoading === true"
+                       " && els.githubNotifyMarkRead.disabled"
+                       " && !els.githubNotifyReadStatus.hidden"),
+            "")
+    await c.page.click("#tokenToggle")
+    await c.page.fill("#tokenInput", "token-b")
+    await c.page.wait_for_function(
+        "() => githubNotify.enabled === true && githubNotify.items[0]"
+        " && githubNotify.items[0].title === 'Token B 通知' && !githubNotify.loading")
+    slow_put_release.set()
+    await c.page.wait_for_timeout(150)
+    token_race = await c.ev("""() => ({
+      items: githubNotify.items.map(i => i.title),
+      rows: document.querySelectorAll('#githubNotifyList .notify-item').length,
+      badgeText: els.githubNotifyCount.textContent,
+      readPending: githubNotify.readPending,
+      readError: githubNotify.readError,
+      readLoading: githubNotify.readLoading,
+      statusHidden: els.githubNotifyReadStatus.hidden,
+    })""")
+    c.check("token 切换使在途旧 PUT 失效：新 token 列表/红点不被清空",
+            len(puts) == 3 and len(posts) == 7
+            and puts[2]["auth"] == "Bearer test-token-123"
+            and token_race["items"] == ["Token B 通知"]
+            and token_race["rows"] == 1 and token_race["badgeText"] == "1"
+            and not token_race["readPending"]
+            and token_race["readError"] is None
+            and not token_race["readLoading"]
+            and token_race["statusHidden"], str(token_race))
+
+    # workspace 切换：同样使在途 PUT 失效，绝不清空新 workspace 的通知。
+    await c.page.click("#githubNotifyBtn")
+    await c.page.wait_for_selector("#githubNotifyPopover:not([hidden])")
+    await c.page.locator("#githubNotifyMarkRead").click()
+    await asyncio.wait_for(slow_put2_entered.wait(), timeout=2)
+    await c.ev("if (typeof usageDashboardState === 'undefined') globalThis.usageDashboardState = {open: false};")
+    await c.page.evaluate("""async () => {
+      state.workspaces.push({id: 'ws-c', name: 'C', url: '', token: 'token-c'});
+      await switchWorkspace('ws-c');
+    }""")
+    await c.page.wait_for_function(
+        "() => githubNotify.enabled === true && githubNotify.items[0]"
+        " && githubNotify.items[0].title === 'Workspace C 通知' && !githubNotify.loading")
+    slow_put2_release.set()
+    await c.page.wait_for_timeout(150)
+    workspace_race = await c.ev("""() => ({
+      items: githubNotify.items.map(i => i.title),
+      badgeText: els.githubNotifyCount.textContent,
+      badgeHidden: els.githubNotifyCount.hidden,
+      readPending: githubNotify.readPending,
+      readError: githubNotify.readError,
+      readLoading: githubNotify.readLoading,
+      popoverOpen: githubNotify.popoverOpen,
+    })""")
+    c.check("workspace 切换使在途旧 PUT 失效：新 workspace 通知/红点保留",
+            len(puts) == 4 and len(posts) == 8
+            and puts[3]["auth"] == "Bearer token-b"
+            and workspace_race["items"] == ["Workspace C 通知"]
+            and workspace_race["badgeText"] == "1"
+            and not workspace_race["badgeHidden"]
+            and not workspace_race["readPending"]
+            and workspace_race["readError"] is None
+            and not workspace_race["readLoading"]
+            and not workspace_race["popoverOpen"], str(workspace_race))
+
+    await c.page.wait_for_timeout(200)
+    c.check("全程没有自动 PUT（仅四次真实点击各一次）且无自动重试",
+            len(puts) == 4
+            and all(p["method"] == "PUT" and p["body"] in (None, "") for p in puts),
+            f"puts={puts}")
+
+
+
+async def run_github_notifications_read_pending_manual_retry(c):
+    """受理（200 JSON read_pending:true）只表受理不清列表、不自动重发，也不永久
+    禁用；下一轮成功 POST 后用户可再次主动点击，即便仍未确认也显示准确提示；
+    缺失 read_pending 的空列表不清等待，HTTP 202 查询不产生写入状态。"""
+    c.sessions = [S("root-a", None, "根会话A")]
+    posts = []
+    puts = []
+    state = {"n": 0, "p": 0}
+    u1 = N("u1", reason="mention", title="无人接手 U1")
+    d1 = N("d1", reason="comment", title="已投递 D", delivered=True)
+    fresh = N("n4", reason="mention", title="202 查询刷新线程")
+
+    async def manual_refresh():
+        await c.page.evaluate("async () => { await githubNotifyLoad(); }")
+        await c.page.wait_for_function("() => !githubNotify.loading")
+
+    async def on_notify(route, url, method):
+        if method == "PUT":
+            state["p"] += 1
+            puts.append({"method": method, "body": route.request.post_data,
+                         "auth": route.request.headers.get("authorization"),
+                         "url": url})
+            # 后端实际 PUT 均返回 200 JSON read_pending（受理未确认）。
+            body = payload([], retry=3600.0, has_more=False, read_pending=True)
+            await route.fulfill(status=200, content_type="application/json",
+                                body=json.dumps(body, ensure_ascii=False))
+            return
+        state["n"] += 1
+        n = state["n"]
+        posts.append({"n": n, "method": method})
+        if n == 1:
+            body = payload([u1, d1], retry=3600.0, has_more=False,
+                           read_pending=False)
+        elif n == 2:
+            # 下一轮成功 POST：旧线程不再进入增量，且缺 read_pending 字段。
+            body = payload([], retry=3600.0, has_more=False)
+        elif n == 3:
+            body = payload([], retry=3600.0, has_more=False, read_pending=False)
+        else:
+            # HTTP 202 的查询响应仍必须按普通 POST 解析刷新，绝不当成写入受理。
+            body = payload([fresh], retry=3600.0, has_more=False,
+                           read_pending=False)
+            await route.fulfill(status=202, content_type="application/json",
+                                body=json.dumps(body, ensure_ascii=False))
+            return
+        await route.fulfill(status=200, content_type="application/json",
+                            body=json.dumps(body, ensure_ascii=False))
+
+    c.extra_handlers.append((notify_pred, on_notify))
+    await start_once(c)
+    await c.page.wait_for_function(
+        "() => githubNotify.enabled === true && githubNotify.items.length === 2")
+    await c.page.click("#githubNotifyBtn")
+    await c.page.wait_for_selector("#githubNotifyPopover:not([hidden])")
+    c.check("初始两条未读（红点 1）且未发生 PUT",
+            len(posts) == 1 and len(puts) == 0
+            and await c.ev("githubNotifyRedCount() === 1")
+            and not await c.ev("els.githubNotifyMarkRead.disabled"), "")
+
+    await c.page.locator("#githubNotifyMarkRead").click()
+    await c.page.wait_for_function(
+        "() => githubNotify.readPending === true && !githubNotify.readLoading")
+    first_pending = await c.ev("""() => ({
+      items: githubNotify.items.map(i => i.title),
+      rows: document.querySelectorAll('#githubNotifyList .notify-item').length,
+      badgeText: els.githubNotifyCount.textContent,
+      badgeHidden: els.githubNotifyCount.hidden,
+      markDisabled: els.githubNotifyMarkRead.disabled,
+      markTitle: els.githubNotifyMarkRead.title,
+      status: els.githubNotifyReadStatus.textContent,
+      statusHidden: els.githubNotifyReadStatus.hidden,
+      readPending: githubNotify.readPending,
+    })""")
+    c.check("200 JSON read_pending:true 只表受理：不清列表/红点，显示准确等待提示且按钮不再永久禁用",
+            len(puts) == 1 and len(posts) == 1
+            and first_pending["items"] == ["无人接手 U1", "已投递 D"]
+            and first_pending["rows"] == 2
+            and first_pending["badgeText"] == "1"
+            and not first_pending["badgeHidden"]
+            and not first_pending["markDisabled"]
+            and "可稍后再次手动提交" in first_pending["markTitle"]
+            and "不会自动重发" in first_pending["markTitle"]
+            and not first_pending["statusHidden"]
+            and "已受理" in first_pending["status"]
+            and "等待 GitHub 确认" in first_pending["status"]
+            and "保留未确认" in first_pending["status"]
+            and "不会自动重发" in first_pending["status"]
+            and "已确认" not in first_pending["status"]
+            and first_pending["readPending"], str(first_pending))
+
+    await manual_refresh()
+    await c.page.wait_for_function(
+        "() => githubNotify.items.length === 0 && githubNotify.readPending === true"
+        " && !githubNotify.loading")
+    after_post = await c.ev("""() => ({
+      rows: document.querySelectorAll('#githubNotifyList .notify-item').length,
+      badgeHidden: els.githubNotifyCount.hidden,
+      markDisabled: els.githubNotifyMarkRead.disabled,
+      status: els.githubNotifyReadStatus.textContent,
+      statusHidden: els.githubNotifyReadStatus.hidden,
+      readPending: githubNotify.readPending,
+    })""")
+    c.check("受理后下一轮 POST 空列表缺 read_pending 不清等待，按钮仍可手动点击，无自动 PUT",
+            len(puts) == 1 and len(posts) == 2
+            and after_post["rows"] == 0 and after_post["badgeHidden"]
+            and not after_post["markDisabled"]
+            and after_post["readPending"] and not after_post["statusHidden"]
+            and "等待 GitHub 确认" in after_post["status"]
+            and "已确认" not in after_post["status"], str(after_post))
+
+    await c.page.locator("#githubNotifyMarkRead").click()
+    await c.page.wait_for_function(
+        "() => !githubNotify.readLoading && githubNotify.readPending === true"
+        " && els.githubNotifyMarkRead.getAttribute('aria-busy') === 'false'")
+    second_pending = await c.ev("""() => ({
+      rows: document.querySelectorAll('#githubNotifyList .notify-item').length,
+      badgeText: els.githubNotifyCount.textContent,
+      markDisabled: els.githubNotifyMarkRead.disabled,
+      status: els.githubNotifyReadStatus.textContent,
+      statusHidden: els.githubNotifyReadStatus.hidden,
+      readPending: githubNotify.readPending,
+      readError: githubNotify.readError,
+    })""")
+    c.check("仍未确认时用户主动再次点击发第二次 PUT（不伪报确认/不清列表），仍无自动重发",
+            len(puts) == 2 and len(posts) == 2
+            and puts[1]["method"] == "PUT"
+            and puts[1]["body"] in (None, "")
+            and puts[1]["auth"] == "Bearer test-token-123"
+            and second_pending["rows"] == 0
+            and second_pending["badgeText"] == ""
+            and not second_pending["markDisabled"]
+            and second_pending["readPending"]
+            and second_pending["readError"] is None
+            and not second_pending["statusHidden"]
+            and "等待 GitHub 确认" in second_pending["status"]
+            and "已受理" in second_pending["status"]
+            and "已确认" not in second_pending["status"], str(second_pending))
+
+    await manual_refresh()
+    await c.page.wait_for_function(
+        "() => githubNotify.readPending === false && !githubNotify.loading")
+    confirmed = await c.ev("""() => ({
+      statusHidden: els.githubNotifyReadStatus.hidden,
+      readPending: githubNotify.readPending,
+      markDisabled: els.githubNotifyMarkRead.disabled,
+    })""")
+    c.check("明确 read_pending:false 后才显示确认完成；之后无自动写入（仅两次用户点击）",
+            len(puts) == 2 and len(posts) == 3
+            and confirmed["statusHidden"] and not confirmed["readPending"]
+            and not confirmed["markDisabled"], f"puts={puts} confirmed={confirmed}")
+
+    await manual_refresh()
+    await c.page.wait_for_function(
+        "() => githubNotify.items.length === 1"
+        " && githubNotify.items[0].title === '202 查询刷新线程'"
+        " && !githubNotify.loading")
+    after_202 = await c.ev("""() => ({
+      rows: document.querySelectorAll('#githubNotifyList .notify-item').length,
+      titles: [...document.querySelectorAll('#githubNotifyList .notify-title')]
+        .map(e => e.textContent),
+      readPending: githubNotify.readPending,
+      readError: githubNotify.readError,
+      statusHidden: els.githubNotifyReadStatus.hidden,
+      statusText: els.githubNotifyReadStatus.textContent,
+      errorHidden: els.githubNotifyError.hidden,
+      markDisabled: els.githubNotifyMarkRead.disabled,
+      busy: els.githubNotifyMarkRead.getAttribute('aria-busy'),
+    })""")
+    c.check("POST 查询 HTTP 202 仍按普通刷新解析（不改写 readPending/等待状态，不提前返回）",
+            len(puts) == 2 and len(posts) == 4
+            and after_202["rows"] == 1
+            and after_202["titles"] == ["202 查询刷新线程"]
+            and after_202["readPending"] is False
+            and after_202["readError"] is None
+            and after_202["statusHidden"]
+            and "已受理" not in after_202["statusText"]
+            and "等待 GitHub 确认" not in after_202["statusText"]
+            and after_202["errorHidden"] and not after_202["markDisabled"]
+            and after_202["busy"] == "false", str(after_202))
+
+
+async def run_github_notifications_timer_resume_after_put(c):
+    """真实定时器到期清 timer/nextAt 后发慢 POST；用户 PUT 先成功/受理并使慢
+    POST 失效时，必须恢复排程且不重置既有节奏、不自动重发 PUT。"""
+    c.sessions = [S("root-a", None, "根会话A")]
+    posts = []
+    puts = []
+    state = {"n": 0, "p": 0}
+    u1 = N("u1", reason="mention", title="无人接手 U1")
+    u2 = N("u2", reason="comment", title="定时器恢复 U2")
+    stale = N("old", reason="comment", title="慢 POST 旧快照")
+    slow_entered = asyncio.Event()
+    slow_release = asyncio.Event()
+    slow_done = asyncio.Event()
+
+    async def on_notify(route, url, method):
+        if method == "PUT":
+            state["p"] += 1
+            p = state["p"]
+            puts.append({"method": method, "body": route.request.post_data,
+                         "auth": route.request.headers.get("authorization"),
+                         "url": url})
+            pending = p >= 2
+            body = payload([] if pending else [u1], retry=5.0,
+                           has_more=False, read_pending=pending)
+            await route.fulfill(status=200, content_type="application/json",
+                                body=json.dumps(body, ensure_ascii=False))
+            return
+        state["n"] += 1
+        n = state["n"]
+        posts.append(n)
+        if n == 2:
+            slow_entered.set()
+            await slow_release.wait()
+            body = payload([stale], retry=5.0, has_more=False,
+                           read_pending=False)
+            await route.fulfill(status=200, content_type="application/json",
+                                body=json.dumps(body, ensure_ascii=False))
+            slow_done.set()
+            return
+        body = payload([u1] if n == 1 else [u2], retry=5.0,
+                       has_more=False, read_pending=False)
+        await route.fulfill(status=200, content_type="application/json",
+                            body=json.dumps(body, ensure_ascii=False))
+
+    await c.page.clock.install()
+    c.extra_handlers.append((notify_pred, on_notify))
+    await start_once(c)
+    await c.page.wait_for_function(
+        "() => githubNotify.enabled === true && githubNotify.items.length === 1"
+        " && githubNotify.timer !== null")
+    await c.ev("stopPolling(); stopTaskPolling();")
+    await c.page.click("#githubNotifyBtn")
+    await c.page.wait_for_selector("#githubNotifyPopover:not([hidden])")
+    initial = await c.ev(
+        "({now: Date.now(), nextAt: githubNotify.nextAt,"
+        " timer: githubNotify.timer !== null})")
+    c.check("初始已排定下一次刷新且无写入",
+            len(posts) == 1 and len(puts) == 0
+            and initial["timer"] and initial["nextAt"] > initial["now"], str(initial))
+
+    await c.page.locator("#githubNotifyMarkRead").click()
+    await c.page.wait_for_function(
+        "() => !githubNotify.readLoading && githubNotify.readPending === false"
+        " && els.githubNotifyReadStatus.hidden === true")
+    after_p1 = await c.ev(
+        "({nextAt: githubNotify.nextAt, timer: githubNotify.timer !== null})")
+    c.check("PUT 成功时已有定时器/nextAt 节奏不被重置",
+            len(puts) == 1 and len(posts) == 1
+            and after_p1["timer"] and after_p1["nextAt"] == initial["nextAt"],
+            f"initial={initial} after={after_p1}")
+
+    await c.ev("""() => {
+      window.__notifyFetchDone = 0;
+      const orig = window.fetch;
+      window.fetch = (...args) => Promise.resolve(orig(...args)).then((res) => {
+        if (String(args[0]).split('?')[0].endsWith('/api/github/notifications')) {
+          window.__notifyFetchDone += 1;
+        }
+        return res;
+      });
+    }""")
+    await c.page.clock.run_for(5000)
+    await asyncio.wait_for(slow_entered.wait(), timeout=2)
+    expired = await c.ev(
+        "({timer: githubNotify.timer === null, nextAt: githubNotify.nextAt,"
+        " loading: githubNotify.loading})")
+    c.check("虚拟定时器到期清 timer/nextAt 并触发慢 POST",
+            len(posts) == 2 and len(puts) == 1
+            and expired["timer"] and expired["nextAt"] == 0
+            and expired["loading"], str(expired))
+
+    await c.page.locator("#githubNotifyMarkRead").click()
+    await c.page.wait_for_function(
+        "() => !githubNotify.readLoading && githubNotify.readPending === true"
+        " && githubNotify.timer !== null")
+    after_p2 = await c.ev("""() => ({
+      now: Date.now(), nextAt: githubNotify.nextAt,
+      timer: githubNotify.timer !== null,
+      items: githubNotify.items.map(i => i.title),
+      readPending: githubNotify.readPending,
+    })""")
+    c.check("PUT 受理使到期慢 POST 失效后恢复排程（新 timer/nextAt 在未来），未自动 PUT",
+            len(puts) == 2 and len(posts) == 2
+            and after_p2["readPending"] and after_p2["items"] == ["无人接手 U1"]
+            and after_p2["timer"]
+            and after_p2["now"] < after_p2["nextAt"] <= after_p2["now"] + 6000,
+            str(after_p2))
+
+    slow_release.set()
+    await asyncio.wait_for(slow_done.wait(), timeout=2)
+    await c.page.wait_for_function("() => window.__notifyFetchDone >= 2")
+    after_slow = await c.ev("""() => ({
+      timer: githubNotify.timer !== null,
+      nextAt: githubNotify.nextAt,
+      items: githubNotify.items.map(i => i.title),
+      readPending: githubNotify.readPending,
+    })""")
+    c.check("慢 POST 旧响应返回后不覆盖 PUT/不清除恢复后的排程",
+            len(posts) == 2 and len(puts) == 2
+            and after_slow["timer"]
+            and after_slow["nextAt"] == after_p2["nextAt"]
+            and after_slow["items"] == ["无人接手 U1"]
+            and after_slow["readPending"], str(after_slow))
+
+    await c.page.clock.run_for(5000)
+    await c.page.wait_for_function(
+        "() => githubNotify.items.length === 1"
+        " && githubNotify.items[0].title === '定时器恢复 U2'"
+        " && !githubNotify.loading")
+    after_next = await c.ev("""() => ({
+      timer: githubNotify.timer !== null,
+      readPending: githubNotify.readPending,
+      items: githubNotify.items.map(i => i.title),
+    })""")
+    c.check("恢复排程后下一轮定时刷新正常到达并更新，全程无自动 PUT",
+            len(posts) == 3 and len(puts) == 2
+            and after_next["timer"] and not after_next["readPending"]
+            and after_next["items"] == ["定时器恢复 U2"], str(after_next))
+
+
+async def run_github_notifications_initial_failure_retry(c):
+    """首次 POST 超时/网络/HTTP 错误不永久停查：至少 60s 后页面可见时重探；
+    隐藏暂停、切换/鉴权失效安全；重探成功启用入口并恢复节奏。"""
+    c.sessions = [S("root-a", None, "根会话A")]
+    posts = []
+    state = {"n": 0}
+    item1 = N("u1", reason="mention", title="重探成功 U1")
+    item2 = N("u2", reason="comment", title="网络重探成功 U2")
+    item3 = N("u3", reason="comment", title="超时重探成功 U3")
+    timeout_entered = asyncio.Event()
+    timeout_release = asyncio.Event()
+
+    async def on_notify(route, url, method):
+        state["n"] += 1
+        n = state["n"]
+        posts.append(n)
+        if n == 1:
+            await route.fulfill(status=500, content_type="application/json", body="{}")
+            return
+        if n == 2:
+            body = payload([item1], retry=3600.0, has_more=False, read_pending=False)
+            await route.fulfill(status=200, content_type="application/json",
+                                body=json.dumps(body, ensure_ascii=False))
+            return
+        if n == 3:
+            await route.abort()
+            return
+        if n == 4:
+            body = payload([item2], retry=3600.0, has_more=False, read_pending=False)
+            await route.fulfill(status=200, content_type="application/json",
+                                body=json.dumps(body, ensure_ascii=False))
+            return
+        if n == 5:
+            timeout_entered.set()
+            await timeout_release.wait()
+            try:
+                body = payload([item3], retry=3600.0, has_more=False, read_pending=False)
+                await route.fulfill(status=200, content_type="application/json",
+                                    body=json.dumps(body, ensure_ascii=False))
+            except Exception:
+                pass
+            return
+        body = payload([item3], retry=3600.0, has_more=False, read_pending=False)
+        await route.fulfill(status=200, content_type="application/json",
+                            body=json.dumps(body, ensure_ascii=False))
+
+    await c.page.clock.install()
+    c.extra_handlers.append((notify_pred, on_notify))
+    await start_once(c)
+    await c.page.wait_for_function(
+        "() => githubNotify.initialRetry === true && !githubNotify.loading")
+    await c.ev("stopPolling(); stopTaskPolling();")
+    failed = await c.ev("""() => ({
+      now: Date.now(), nextAt: githubNotify.nextAt,
+      timer: githubNotify.timer !== null,
+      enabled: githubNotify.enabled,
+      btnHidden: els.githubNotifyBtn.hidden,
+    })""")
+    c.check("首次 HTTP 错误不永久停查：保持无入口但至少 60s 后重探的 timer 已排定",
+            len(posts) == 1 and not failed["enabled"] and failed["btnHidden"]
+            and failed["timer"] and failed["nextAt"] - failed["now"] >= 59000,
+            str(failed))
+
+    await c.page.clock.run_for(59000)
+    c.check("未满 60s 不提前重探",
+            len(posts) == 1
+            and await c.ev("githubNotify.initialRetry === true"
+                           " && githubNotify.timer !== null"), str(posts))
+
+    await c.ev("""() => {
+      window.__notifyHidden = true;
+      Object.defineProperty(document, 'hidden', {
+        configurable: true, get: () => window.__notifyHidden,
+      });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    c.check("页面隐藏清除重探 timer", await c.ev("githubNotify.timer === null"), "")
+    await c.page.clock.run_for(10000)
+    c.check("隐藏期间不发起重探", len(posts) == 1, str(posts))
+    await c.ev("""() => {
+      window.__notifyHidden = false;
+      document.dispatchEvent(new Event('visibilitychange'));
+    }""")
+    await c.page.wait_for_function(
+        "() => githubNotify.enabled === true && githubNotify.items.length === 1"
+        " && !githubNotify.loading")
+    await c.ev("stopPolling(); stopTaskPolling();")
+    visible_retry = await c.ev("""() => ({
+      initialRetry: githubNotify.initialRetry,
+      items: githubNotify.items.map(i => i.title),
+      btnHidden: els.githubNotifyBtn.hidden,
+      timer: githubNotify.timer !== null,
+    })""")
+    c.check("页面恢复可见后重探成功：启用入口/清除 initialRetry/恢复正常排程",
+            len(posts) == 2 and not visible_retry["initialRetry"]
+            and visible_retry["items"] == ["重探成功 U1"]
+            and not visible_retry["btnHidden"]
+            and visible_retry["timer"], str(visible_retry))
+
+    # 网络失败：reset(true) 后首次查询被 abort，同样 60s 后重探成功。
+    await c.ev("githubNotifyReset(true);")
+    await c.page.wait_for_function(
+        "() => githubNotify.initialRetry === true && !githubNotify.loading")
+    await c.ev("stopPolling(); stopTaskPolling();")
+    net_failed = await c.ev("""() => ({
+      now: Date.now(), nextAt: githubNotify.nextAt,
+      timer: githubNotify.timer !== null,
+      enabled: githubNotify.enabled,
+      btnHidden: els.githubNotifyBtn.hidden,
+    })""")
+    c.check("首次网络失败同样保持无入口并排定 >=60s 重探",
+            len(posts) == 3 and not net_failed["enabled"] and net_failed["btnHidden"]
+            and net_failed["timer"]
+            and net_failed["nextAt"] - net_failed["now"] >= 59000,
+            str(net_failed))
+    await c.page.clock.run_for(60000)
+    await c.page.wait_for_function(
+        "() => githubNotify.enabled === true && githubNotify.items.length === 1"
+        " && githubNotify.items[0].title === '网络重探成功 U2'"
+        " && !githubNotify.loading")
+    await c.ev("stopPolling(); stopTaskPolling();")
+    c.check("网络失败满 60s 后重探成功并恢复（无额外请求）",
+            len(posts) == 4 and await c.ev("githubNotify.initialRetry === false"
+                                           " && !els.githubNotifyBtn.hidden"), str(posts))
+
+    # 超时失败（30s AbortController 超时）同样进入 60s 重探。
+    await c.ev("githubNotifyReset(true);")
+    await asyncio.wait_for(timeout_entered.wait(), timeout=2)
+    await c.page.clock.run_for(30000)
+    await c.page.wait_for_function(
+        "() => githubNotify.initialRetry === true && !githubNotify.loading")
+    await c.ev("stopPolling(); stopTaskPolling();")
+    timeout_failed = await c.ev("""() => ({
+      now: Date.now(), nextAt: githubNotify.nextAt,
+      timer: githubNotify.timer !== null,
+      enabled: githubNotify.enabled,
+      btnHidden: els.githubNotifyBtn.hidden,
+    })""")
+    c.check("首次请求超时同样不永久停查：无入口并排定 >=60s 重探",
+            len(posts) == 5 and not timeout_failed["enabled"]
+            and timeout_failed["btnHidden"] and timeout_failed["timer"]
+            and timeout_failed["nextAt"] - timeout_failed["now"] >= 59000,
+            str(timeout_failed))
+    timeout_release.set()
+    await c.page.clock.run_for(60000)
+    await c.page.wait_for_function(
+        "() => githubNotify.enabled === true && githubNotify.items.length === 1"
+        " && githubNotify.items[0].title === '超时重探成功 U3'"
+        " && !githubNotify.loading")
+    c.check("超时失败满 60s 后重探成功（无自动 PUT）",
+            len(posts) == 6 and len([p for p in posts if p == 5]) == 1
+            and await c.ev("githubNotify.initialRetry === false"
+                           " && !els.githubNotifyBtn.hidden"), str(posts))
+
+
+async def run_github_notifications_initial_failure_stop(c):
+    """明确禁用/404/405/缺 enabled 不兼容仍永久停查：虚拟时钟推进 60s 不重试。"""
+    c.sessions = [S("root-a", None, "根会话A")]
+    posts = []
+    mode = {"v": "disabled"}
+
+    async def on_notify(route, url, method):
+        posts.append(mode["v"])
+        if mode["v"] == "disabled":
+            body = payload([], enabled=False)
+            await route.fulfill(status=200, content_type="application/json",
+                                body=json.dumps(body, ensure_ascii=False))
+        elif mode["v"] == "404":
+            await route.fulfill(status=404, content_type="application/json", body="{}")
+        elif mode["v"] == "405":
+            await route.fulfill(status=405, content_type="application/json", body="{}")
+        else:
+            await route.fulfill(status=200, content_type="application/json",
+                                body=json.dumps({"items": [], "enabled": "yes"},
+                                                ensure_ascii=False))
+
+    await c.page.clock.install()
+    c.extra_handlers.append((notify_pred, on_notify))
+    await start_once(c)
+    await c.page.wait_for_function(
+        "() => typeof githubNotify !== 'undefined'"
+        " && githubNotify.enabled === false && !githubNotify.loading")
+    await c.ev("stopPolling(); stopTaskPolling();")
+    stopped = await c.ev("""() => ({
+      initialRetry: githubNotify.initialRetry,
+      timer: githubNotify.timer === null,
+      nextAt: githubNotify.nextAt,
+      btnHidden: els.githubNotifyBtn.hidden,
+    })""")
+    c.check("enabled:false 不排程且无入口",
+            posts == ["disabled"] and not stopped["initialRetry"]
+            and stopped["timer"] and stopped["nextAt"] == 0
+            and stopped["btnHidden"], str(stopped))
+    await c.page.clock.run_for(60000)
+    c.check("enabled:false 推进 60s 仍不重试", posts == ["disabled"], str(posts))
+
+    expected = 1
+    for m in ("404", "405", "missing"):
+        mode["v"] = m
+        await c.ev("githubNotifyReset(true);")
+        await c.page.wait_for_function("() => !githubNotify.loading")
+        await c.ev("stopPolling(); stopTaskPolling();")
+        expected += 1
+        cur = await c.ev("""() => ({
+          initialRetry: githubNotify.initialRetry,
+          timer: githubNotify.timer === null,
+          nextAt: githubNotify.nextAt,
+          btnHidden: els.githubNotifyBtn.hidden,
+          enabled: githubNotify.enabled,
+        })""")
+        c.check("%s 明确不兼容/旧版：停查且无入口、无重探 timer" % m,
+                len(posts) == expected and posts[-1] == m
+                and not cur["enabled"] and not cur["initialRetry"]
+                and cur["timer"] and cur["nextAt"] == 0
+                and cur["btnHidden"], str(cur))
+        await c.page.clock.run_for(60000)
+        c.check("%s 推进 60s 不重试" % m, len(posts) == expected, str(posts))
+
+
 async def run_github_notifications_mobile(c):
     """390px 移动端不横向溢出；键盘可开合。"""
     c.mobile = True
@@ -1291,12 +2431,22 @@ async def run_github_notifications_mobile(c):
     body = payload([
         N("thread-9001", reason="mention", repo=long_repo, title=long_title,
           kind="PullRequest", url="https://github.com/" + long_repo + "/pull/42",
-          raw=mobile_raw),
-        N("2", reason="team_mention", title="团队通知", kind="Issue"),
+          raw=mobile_raw, delivered=True),
+        N("2", reason="team_mention", title="团队通知", kind="Issue",
+          delivery_pending=True),
         N("3", reason="future_reason", title="未知原因通知", kind="Discussion"),
     ], retry=3600.0, has_more=True)
+    puts = []
 
     async def on_notify(route, url, method):
+        if method == "PUT":
+            puts.append({"method": method, "url": url,
+                         "body": route.request.post_data,
+                         "auth": route.request.headers.get("authorization")})
+            put_body = payload([], retry=3600.0, has_more=False, read_pending=False)
+            await route.fulfill(status=200, content_type="application/json",
+                                body=json.dumps(put_body, ensure_ascii=False))
+            return
         calls.append(1)
         await route.fulfill(status=200, content_type="application/json",
                             body=json.dumps(body, ensure_ascii=False))
@@ -1388,6 +2538,57 @@ async def run_github_notifications_mobile(c):
                 && document.documentElement.scrollWidth <= window.innerWidth;
             }"""), "")
 
+    mark_mobile = await c.ev("""() => {
+      const b = els.githubNotifyMarkRead;
+      const r = b.getBoundingClientRect();
+      return {text: b.textContent.trim(), disabled: b.disabled,
+              inHead: !!b.closest('.notify-popover-head'),
+              left: r.left, right: r.right, top: r.top, bottom: r.bottom,
+              delivery: [...document.querySelectorAll('#githubNotifyList .notify-delivery')]
+                .map(e => e.textContent.trim()),
+              badge: els.githubNotifyCount.textContent,
+              popOverflow: els.githubNotifyPopover.scrollWidth
+                > els.githubNotifyPopover.clientWidth + 1};
+    }""")
+    c.check("320px 头部「全部已读」可见/可用/不溢出，投递标签与红点正确",
+            mark_mobile["text"] == "全部已读" and not mark_mobile["disabled"]
+            and mark_mobile["inHead"]
+            and mark_mobile["left"] >= 0 and mark_mobile["right"] <= 320.5
+            and mark_mobile["top"] >= 0 and mark_mobile["bottom"] <= 568.5
+            and mark_mobile["delivery"] == ["已投递", "待匹配", "无人接手"]
+            and mark_mobile["badge"] == "1+"
+            and not mark_mobile["popOverflow"], str(mark_mobile))
+    await c.page.locator("#githubNotifyMarkRead").click()
+    await c.page.wait_for_function(
+        "() => !githubNotify.readLoading && githubNotify.items.length === 0")
+    mobile_read = await c.ev("""() => ({
+      rows: document.querySelectorAll('#githubNotifyList .notify-item').length,
+      text: els.githubNotifyList.textContent.trim(),
+      badgeHidden: els.githubNotifyCount.hidden,
+      badgeText: els.githubNotifyCount.textContent,
+      markDisabled: els.githubNotifyMarkRead.disabled,
+      statusHidden: els.githubNotifyReadStatus.hidden,
+      popOverflow: els.githubNotifyPopover.scrollWidth
+        > els.githubNotifyPopover.clientWidth + 1,
+      pageOverflow: document.documentElement.scrollWidth > window.innerWidth,
+      moreHidden: els.githubNotifyMore.hidden,
+      inbox: els.githubNotifyInbox.getAttribute('href'),
+      open: githubNotify.popoverOpen,
+    })""")
+    c.check("320px 点击「全部已读」单次 PUT（无 body）成功清空列表/徽标并保留 GitHub 入口",
+            len(calls) == 1 and len(puts) == 1
+            and puts[0]["method"] == "PUT" and puts[0]["body"] in (None, "")
+            and puts[0]["auth"] == "Bearer test-token-123"
+            and puts[0]["url"].split("?", 1)[0].endswith("/api/github/notifications")
+            and mobile_read["rows"] == 0
+            and mobile_read["text"] == "暂无未读通知"
+            and mobile_read["badgeHidden"] and mobile_read["badgeText"] == ""
+            and not mobile_read["markDisabled"] and mobile_read["statusHidden"]
+            and not mobile_read["popOverflow"]
+            and not mobile_read["pageOverflow"] and mobile_read["open"]
+            and mobile_read["inbox"] == "https://github.com/notifications",
+            f"puts={puts} state={mobile_read}")
+
 
 CASES = [
     {"name": "github_notifications_unread",
@@ -1426,6 +2627,24 @@ CASES = [
     {"name": "github_notifications_refresh_state",
      "desc": "GitHub 通知：刷新乱序/内容更新/移除/错误保留 DOM 展开状态，无全局表与额外请求",
      "run": run_github_notifications_refresh_state},
+    {"name": "github_notifications_delivery_and_mark_read",
+     "desc": "GitHub 通知：红点只计无人接手、全部未读可见含详情、单次 PUT 全部已读/受理中/错误",
+     "run": run_github_notifications_delivery_and_mark_read},
+    {"name": "github_notifications_read_pending_manual_retry",
+     "desc": "GitHub 通知：read_pending 受理不永久禁用，下一轮 POST 后可手动再次提交、无自动重发",
+     "run": run_github_notifications_read_pending_manual_retry},
+    {"name": "github_notifications_timer_resume_after_put",
+     "desc": "GitHub 通知：定时器到期慢 POST 遇 PUT 失效后恢复排程、不重置节奏、无自动 PUT（虚拟时钟）",
+     "run": run_github_notifications_timer_resume_after_put},
+    {"name": "github_notifications_initial_failure_retry",
+     "desc": "GitHub 通知：首次 POST HTTP/网络/超时失败不永久停查，>=60s 可见重探（虚拟时钟）",
+     "run": run_github_notifications_initial_failure_retry},
+    {"name": "github_notifications_initial_failure_stop",
+     "desc": "GitHub 通知：明确禁用/404/405/缺 enabled 仍停查，60s 虚拟时钟不重试",
+     "run": run_github_notifications_initial_failure_stop},
+    {"name": "github_notifications_mark_read_races",
+     "desc": "GitHub 通知：慢 POST 不覆盖 PUT、token/workspace 切换使在途 PUT 失效、无自动 PUT",
+     "run": run_github_notifications_mark_read_races},
     {"name": "github_notifications_mobile",
      "desc": "GitHub 通知：390px 移动端不溢出 + 键盘开合",
      "mobile": True, "viewport": {"width": 390, "height": 844},

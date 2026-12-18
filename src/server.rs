@@ -32,7 +32,8 @@
 //! | GET    | `/api/sessions/{id}/refs/status`  | chip states + detail lines, cache-only unless explicit `?refresh=1`; `cache_only=1` wins |
 //! | POST   | `/api/sessions/{id}/refs/watch`   | "check now": wake the PR watcher for one ordinary poll |
 //! | GET    | `/api/refs/search`                | sessions of this workspace linking PR/issue `number` (sidebar filter) |
-//! | POST   | `/api/github/notifications`       | GitHub unread notifications (on by default; global `[github] notifications = false` or startup `E_AGENT_GITHUB_NOTIFICATIONS=0` disables it; one cached, coalesced read-only `gh` fetch shared with the automatic linked-session notice watcher) |
+//! | GET/POST | `/api/github/notifications`     | GitHub notifications (on by default; global `[github] notifications = false` or startup `E_AGENT_GITHUB_NOTIFICATIONS=0` disables it; one cached, coalesced `gh` window walk shared with the automatic linked-session notice watcher) |
+//! | PUT    | `/api/github/notifications`       | Explicit manual mark-all-read (no body; server-chosen UTC cutoff; `205` clears the cache, `202` stays `read_pending: true` until a later normal walk confirms) |
 //! | GET    | `/api/tasks`                        | running background tasks, all sessions |
 //! | DELETE | `/api/sessions/{id}/tasks/{task_id}` | cancel one background task          |
 //! | GET    | `/api/sessions/{id}/tasks/{task_id}/output` | full output of a running bash task |
@@ -439,7 +440,12 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/sessions/{id}/refs/status", get(session_link_statuses))
         .route("/api/sessions/{id}/refs/watch", post(wake_session_refs))
         .route("/api/refs/search", get(refs_search))
-        .route("/api/github/notifications", post(github_notifications_post))
+        .route(
+            "/api/github/notifications",
+            get(github_notifications_query)
+                .post(github_notifications_query)
+                .put(github_notifications_mark_read),
+        )
         .route("/api/sessions/{id}/pin", put(session_pin))
         .route("/api/sessions/{id}/archive", put(session_archive))
         .route("/api/tasks", get(list_tasks))
@@ -2608,17 +2614,31 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<Vec<String>> {
     Json(state.factory.model_profiles())
 }
 
-/// `POST /api/github/notifications` — GitHub personal unread notifications.
+/// `GET`/`POST /api/github/notifications` — GitHub account notifications.
 /// Always 200 JSON; enabled by default, `enabled:false` (and zero `gh`
 /// invocations) when the server started with global
 /// `[github] notifications = false` or `E_AGENT_GITHUB_NOTIFICATIONS=0`. The
-/// shared in-memory cache coalesces concurrent requests, honours GitHub's
-/// poll/rate-limit headers, keeps the last successful items on failure, and
-/// reports a fixed Chinese error summary — never raw `gh` output.
-async fn github_notifications_post(
+/// shared in-memory cache coalesces concurrent requests, walks the whole
+/// `all=true&since=...` window page by page, honours GitHub's poll/rate-limit
+/// headers, keeps accumulated unread items on failure, and reports a fixed
+/// Chinese error summary — never raw `gh` output.
+async fn github_notifications_query(
     State(state): State<Arc<AppState>>,
 ) -> Json<github_notifications::NotificationsResponse> {
     Json(state.github_notifications.query().await)
+}
+
+/// `PUT /api/github/notifications` — the explicit manual mark-all-read path
+/// (no request body; authentication is required by the router layer). The
+/// server chooses the UTC cutoff at click time. A concurrent mark-read
+/// coalesces instead of writing twice; a normal walk in flight is waited out
+/// first. `205` updates the cache immediately; `202` is reported as
+/// `read_pending: true` until a later normal incremental walk observes the
+/// same version as read. Automatic paths never call this.
+async fn github_notifications_mark_read(
+    State(state): State<Arc<AppState>>,
+) -> Json<github_notifications::NotificationsResponse> {
+    Json(state.github_notifications.mark_read().await)
 }
 
 /// `GET /api/provider-quotas` — one balance/quota/error card per configured
@@ -16552,6 +16572,7 @@ model = "deepseek-chat"
                 "retry_after_secs": 0,
                 "has_more": false,
                 "error": null,
+                "read_pending": false,
             })
         );
     }
@@ -16572,7 +16593,6 @@ model = "deepseek-chat"
                 github_notifications::GhReply {
                     status: 200,
                     headers: github_notifications::GhHeaders {
-                        last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".to_owned()),
                         poll_interval: Some(60),
                         ..github_notifications::GhHeaders::default()
                     },
@@ -16585,7 +16605,7 @@ model = "deepseek-chat"
                             "type": "PullRequest",
                         },
                         "reason": "review_requested",
-                        "updated_at": "2024-05-01T00:00:00Z",
+                        "updated_at": "2099-05-01T00:00:00Z",
                     }]))
                     .unwrap(),
                     failure: None,
@@ -16641,7 +16661,9 @@ model = "deepseek-chat"
                     "reason": "review_requested",
                     "kind": "PullRequest",
                     "url": "https://github.com/acme/widget/pull/5",
-                    "updated_at": "2024-05-01T00:00:00Z",
+                    "updated_at": "2099-05-01T00:00:00Z",
+                    "delivered": false,
+                    "delivery_pending": false,
                     "raw": {
                         "id": "n1",
                         "repository": {"full_name": "acme/widget"},
@@ -16651,12 +16673,13 @@ model = "deepseek-chat"
                             "type": "PullRequest",
                         },
                         "reason": "review_requested",
-                        "updated_at": "2024-05-01T00:00:00Z",
+                        "updated_at": "2099-05-01T00:00:00Z",
                     },
                 }],
                 "retry_after_secs": 60,
                 "has_more": false,
                 "error": null,
+                "read_pending": false,
             })
         );
         let second = post().await;
@@ -16669,9 +16692,9 @@ model = "deepseek-chat"
     }
 
     /// A UI-triggered refresh shares the SAME cache/single-flight as the
-    /// automatic watcher: the first successful snapshot is a silent baseline,
-    /// a fresh updated snapshot produces exactly ONE delivery batch, and a
-    /// cache-served repeat produces none.
+    /// automatic watcher: every new (id, updated_at) pair produces exactly
+    /// ONE delivery batch (including events after startup in the first walk),
+    /// and a cache-served repeat produces none.
     #[tokio::test(start_paused = true)]
     async fn github_notifications_refresh_shares_delivery_and_never_duplicates() {
         use axum::body::Body;
@@ -16703,8 +16726,8 @@ model = "deepseek-chat"
         }
         let calls = Arc::new(AtomicUsize::new(0));
         let replies = Arc::new(Mutex::new(VecDeque::from(vec![
-            gh_ok(item("2024-05-01T00:00:00Z")),
-            gh_ok(item("2024-05-02T00:00:00Z")),
+            gh_ok(item("2099-05-01T00:00:00Z")),
+            gh_ok(item("2099-05-02T00:00:00Z")),
         ])));
         let fetcher: github_notifications::Fetcher = {
             let calls = calls.clone();
@@ -16758,10 +16781,12 @@ model = "deepseek-chat"
 
         post().await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(
-            rx.try_recv().is_err(),
-            "the first successful snapshot is a silent baseline"
-        );
+        let batch = rx
+            .try_recv()
+            .expect("the first walk already delivers events after startup");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].link, "https://github.com/acme/widget/pull/5");
+        assert_eq!(batch[0].updated_at, "2099-05-01T00:00:00Z");
 
         tokio::time::advance(std::time::Duration::from_secs(60)).await;
         post().await;
@@ -16771,10 +16796,10 @@ model = "deepseek-chat"
             .expect("a fresh updated snapshot is delivered once");
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].link, "https://github.com/acme/widget/pull/5");
-        assert_eq!(batch[0].updated_at, "2024-05-02T00:00:00Z");
+        assert_eq!(batch[0].updated_at, "2099-05-02T00:00:00Z");
 
         let cached = post().await;
-        assert_eq!(cached["items"][0]["updated_at"], "2024-05-02T00:00:00Z");
+        assert_eq!(cached["items"][0]["updated_at"], "2099-05-02T00:00:00Z");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert!(
             rx.try_recv().is_err(),
@@ -16953,6 +16978,8 @@ model = "deepseek-chat"
         updated_at: &str,
     ) -> github_notifications::AutomaticEvent {
         github_notifications::AutomaticEvent {
+            id: subject.to_owned(),
+            version: updated_at.to_owned(),
             link: link.to_owned(),
             subject: subject.to_owned(),
             reason,
@@ -18252,5 +18279,495 @@ model = "deepseek-chat"
             .unwrap();
         assert_eq!(response.error, None);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn app_state_with_notifications(
+        notifications: Arc<github_notifications::GithubNotifications>,
+    ) -> Arc<AppState> {
+        Arc::new(AppState {
+            factory: crate::session_factory::SessionFactory::test_factory(std::env::temp_dir()),
+            registry: Arc::new(SessionRegistry::default()),
+            token: "sekrit".to_owned(),
+            meta_store: SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: notifications,
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
+            shutdown: watch::channel(()).0,
+        })
+    }
+
+    #[tokio::test]
+    async fn github_notifications_manual_mark_read_requires_auth_and_disabled_never_writes() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::util::ServiceExt;
+
+        let mark_calls = Arc::new(AtomicUsize::new(0));
+        let mark_for_fetcher = mark_calls.clone();
+        let mark_fetcher: github_notifications::Fetcher = Arc::new(move |_| {
+            let mark_for_fetcher = mark_for_fetcher.clone();
+            Box::pin(async move {
+                mark_for_fetcher.fetch_add(1, Ordering::SeqCst);
+                github_notifications::GhReply::default()
+            })
+        });
+        let get_fetcher: github_notifications::Fetcher =
+            Arc::new(|_| Box::pin(async { github_notifications::GhReply::default() }));
+        let notifications = github_notifications::GithubNotifications::with_fetchers(
+            false,
+            get_fetcher,
+            mark_fetcher,
+        );
+        let app = router(app_state_with_notifications(notifications));
+
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/github/notifications")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/github/notifications")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "enabled": false,
+                "items": [],
+                "retry_after_secs": 0,
+                "has_more": false,
+                "error": null,
+                "read_pending": false,
+            })
+        );
+        assert_eq!(
+            mark_calls.load(Ordering::SeqCst),
+            0,
+            "disabled never writes to GitHub"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_notifications_put_205_and_202_route_contract() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tower::util::ServiceExt;
+
+        fn gh_reply(status: u16, body: serde_json::Value) -> github_notifications::GhReply {
+            github_notifications::GhReply {
+                status,
+                headers: github_notifications::GhHeaders::default(),
+                body: serde_json::to_vec(&body).unwrap(),
+                failure: None,
+            }
+        }
+        fn item(updated_at: &str, unread: bool) -> serde_json::Value {
+            serde_json::json!([{
+                "id": "n1",
+                "repository": {"full_name": "acme/widget"},
+                "subject": {
+                    "title": "Review",
+                    "url": "https://api.github.com/repos/acme/widget/pulls/5",
+                    "type": "PullRequest",
+                },
+                "reason": "review_requested",
+                "updated_at": updated_at,
+                "unread": unread,
+            }])
+        }
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let mark_calls = Arc::new(AtomicUsize::new(0));
+        let mark_seen = Arc::new(Mutex::new(Vec::new()));
+        let get = |calls: Arc<AtomicUsize>| -> github_notifications::Fetcher {
+            Arc::new(move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                    gh_reply(200, item(&at, true))
+                })
+            })
+        };
+        let get_fetcher = get(get_calls.clone());
+        let mark_replies = Arc::new(Mutex::new(VecDeque::from(vec![
+            github_notifications::GhReply {
+                status: 205,
+                headers: github_notifications::GhHeaders::default(),
+                body: Vec::new(),
+                failure: None,
+            },
+            github_notifications::GhReply {
+                status: 202,
+                headers: github_notifications::GhHeaders::default(),
+                body: Vec::new(),
+                failure: None,
+            },
+        ])));
+        let mark_fetcher: github_notifications::Fetcher = {
+            let mark_calls = mark_calls.clone();
+            let mark_seen = mark_seen.clone();
+            let mark_replies = mark_replies.clone();
+            Arc::new(move |last_read_at| {
+                let mark_calls = mark_calls.clone();
+                let mark_seen = mark_seen.clone();
+                let mark_replies = mark_replies.clone();
+                Box::pin(async move {
+                    mark_calls.fetch_add(1, Ordering::SeqCst);
+                    mark_seen.lock().unwrap().push(last_read_at);
+                    mark_replies.lock().unwrap().pop_front().unwrap_or_default()
+                })
+            })
+        };
+        let notifications = github_notifications::GithubNotifications::with_fetchers(
+            true,
+            get_fetcher,
+            mark_fetcher,
+        );
+        let app = router(app_state_with_notifications(notifications));
+        let query = |method: &str, app: axum::Router| {
+            let method = method.to_owned();
+            async move {
+                let response = app
+                    .oneshot(
+                        Request::builder()
+                            .method(method.as_str())
+                            .uri("/api/github/notifications")
+                            .header(header::AUTHORIZATION, "Bearer sekrit")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+
+        let first = query("GET", app.clone()).await;
+        assert_eq!(first["items"].as_array().unwrap().len(), 1);
+        assert_eq!(first["read_pending"], false);
+        assert_eq!(get_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            mark_calls.load(Ordering::SeqCst),
+            0,
+            "GET/POST never mark anything read"
+        );
+
+        // 205 Reset Content with an empty body: cache updated synchronously.
+        let cleared = query("PUT", app.clone()).await;
+        assert_eq!(mark_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cleared["read_pending"], false);
+        assert_eq!(cleared["error"], serde_json::Value::Null);
+        assert!(cleared["items"].as_array().unwrap().is_empty());
+        let first_cutoff = mark_seen.lock().unwrap()[0].clone();
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&first_cutoff).is_ok(),
+            "server-chosen UTC cutoff must be RFC3339: {first_cutoff}"
+        );
+        assert!(first_cutoff.ends_with('Z'));
+
+        // A 202 on a later PUT is accepted-but-unconfirmed: items stay and
+        // read_pending is true until a normal incremental walk confirms.
+        let get_calls2 = Arc::new(AtomicUsize::new(0));
+        let mark_calls2 = Arc::new(AtomicUsize::new(0));
+        let get_fetcher2 = get(get_calls2.clone());
+        let mark_fetcher2: github_notifications::Fetcher = {
+            let mark_calls2 = mark_calls2.clone();
+            Arc::new(move |_| {
+                let mark_calls2 = mark_calls2.clone();
+                Box::pin(async move {
+                    mark_calls2.fetch_add(1, Ordering::SeqCst);
+                    github_notifications::GhReply {
+                        status: 202,
+                        headers: github_notifications::GhHeaders::default(),
+                        body: Vec::new(),
+                        failure: None,
+                    }
+                })
+            })
+        };
+        let notifications2 = github_notifications::GithubNotifications::with_fetchers(
+            true,
+            get_fetcher2,
+            mark_fetcher2,
+        );
+        let app2 = router(app_state_with_notifications(notifications2));
+        let fresh = query("POST", app2.clone()).await;
+        assert_eq!(fresh["items"].as_array().unwrap().len(), 1);
+        let accepted = query("PUT", app2.clone()).await;
+        assert_eq!(mark_calls2.load(Ordering::SeqCst), 1);
+        assert_eq!(accepted["read_pending"], true);
+        assert_eq!(
+            accepted["items"].as_array().unwrap().len(),
+            1,
+            "202 keeps the cached items"
+        );
+        assert_eq!(
+            get_calls2.load(Ordering::SeqCst),
+            1,
+            "the PUT itself makes no extra history query"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn github_notifications_delivery_updates_delivered_and_pending_in_the_api() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let link = "https://github.com/acme/widget/pull/5";
+        let (session, calls, _inputs) = recording_live_session(root, "linked", &[link], None).await;
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let get_fetcher: github_notifications::Fetcher = {
+            let get_calls = get_calls.clone();
+            Arc::new(move |_| {
+                let get_calls = get_calls.clone();
+                Box::pin(async move {
+                    get_calls.fetch_add(1, Ordering::SeqCst);
+                    github_notifications::GhReply {
+                        status: 200,
+                        headers: github_notifications::GhHeaders::default(),
+                        body: serde_json::to_vec(&serde_json::json!([
+                            {
+                                "id": "matched",
+                                "repository": {"full_name": "acme/widget"},
+                                "subject": {
+                                    "title": "Match",
+                                    "url": "https://api.github.com/repos/acme/widget/pulls/5",
+                                    "type": "PullRequest",
+                                },
+                                "reason": "review_requested",
+                                "updated_at": "2099-05-01T00:00:00Z",
+                                "unread": true,
+                            },
+                            {
+                                "id": "unlinked",
+                                "repository": {"full_name": "acme/widget"},
+                                "subject": {
+                                    "title": "No session",
+                                    "url": "https://api.github.com/repos/acme/widget/pulls/8",
+                                    "type": "PullRequest",
+                                },
+                                "reason": "mention",
+                                "updated_at": "2099-05-02T00:00:00Z",
+                                "unread": true,
+                            },
+                        ]))
+                        .unwrap(),
+                        failure: None,
+                    }
+                })
+            })
+        };
+        let notifications =
+            github_notifications::GithubNotifications::with_fetcher(true, get_fetcher);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        notifications.set_delivery_sink(tx);
+        let state = notification_state_with(root, notifications).await;
+        state.registry.insert("linked".into(), session);
+        let delivery = github_notifications::spawn_delivery(state.clone(), rx);
+
+        state.github_notifications.query().await;
+        wait_for_model_calls(&calls, 1).await;
+        for _ in 0..400 {
+            let response = state.github_notifications.query().await;
+            let matched = response
+                .items
+                .iter()
+                .find(|item| item.id == "matched")
+                .unwrap();
+            let unlinked = response
+                .items
+                .iter()
+                .find(|item| item.id == "unlinked")
+                .unwrap();
+            if matched.delivered && !unlinked.delivery_pending {
+                assert!(!matched.delivery_pending);
+                assert!(!unlinked.delivered, "no matching session is not delivered");
+                assert_eq!(get_calls.load(Ordering::SeqCst), 1);
+                let _ = state.shutdown.send(());
+                tokio::time::timeout(std::time::Duration::from_secs(2), delivery)
+                    .await
+                    .expect("delivery task exits with shutdown")
+                    .unwrap();
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("delivered/delivery_pending flags did not settle in the API response");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn retry_delivery_success_marks_the_same_version_delivered() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let link = "https://github.com/acme/widget/pull/5";
+        let flaky_db = root.join("flaky.db");
+        let flaky_store = sqlite_session_store_at(root, &flaky_db, "flaky").await;
+        let (session, calls, _inputs) =
+            recording_live_session_with_store(root, "flaky", flaky_store, &[link], None).await;
+        let get_fetcher: github_notifications::Fetcher = {
+            let calls = Arc::new(AtomicUsize::new(0));
+            Arc::new(move |_| {
+                let calls = calls.clone();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    github_notifications::GhReply {
+                        status: 200,
+                        headers: github_notifications::GhHeaders::default(),
+                        body: serde_json::to_vec(&serde_json::json!([{
+                            "id": "retry",
+                            "repository": {"full_name": "acme/widget"},
+                            "subject": {
+                                "title": "Retry",
+                                "url": "https://api.github.com/repos/acme/widget/pulls/5",
+                                "type": "PullRequest",
+                            },
+                            "reason": "mention",
+                            "updated_at": "2099-05-01T00:00:00Z",
+                            "unread": true,
+                        }]))
+                        .unwrap(),
+                        failure: None,
+                    }
+                })
+            })
+        };
+        let notifications =
+            github_notifications::GithubNotifications::with_fetcher(true, get_fetcher);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        notifications.set_delivery_sink(tx);
+        let state = notification_state_with(root, notifications).await;
+        state.registry.insert("flaky".into(), session);
+        drop_session_refs_table(&flaky_db).await;
+        let delivery = github_notifications::spawn_delivery(state.clone(), rx);
+        state.github_notifications.query().await;
+        // Let the initial delivery attempt fail (refs table missing).
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let failed = state.github_notifications.query().await;
+        let item = &failed.items[0];
+        assert!(!item.delivered, "discovery/matching is not delivery");
+        assert!(
+            !item.delivery_pending,
+            "a failed initial attempt is not pending"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        restore_session_refs_with_link(root, &flaky_db, "flaky", link).await;
+        wait_for_model_calls(&calls, 1).await;
+        for _ in 0..400 {
+            let response = state.github_notifications.query().await;
+            if response.items[0].delivered {
+                assert!(!response.items[0].delivery_pending);
+                let _ = state.shutdown.send(());
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), delivery)
+                    .await
+                    .unwrap();
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("retry success did not mark the delivered version");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn watcher_and_queries_never_mark_notifications_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let get_calls = Arc::new(AtomicUsize::new(0));
+        let mark_calls = Arc::new(AtomicUsize::new(0));
+        let get_fetcher: github_notifications::Fetcher = {
+            let get_calls = get_calls.clone();
+            Arc::new(move |_| {
+                let get_calls = get_calls.clone();
+                Box::pin(async move {
+                    get_calls.fetch_add(1, Ordering::SeqCst);
+                    github_notifications::GhReply {
+                        status: 200,
+                        headers: github_notifications::GhHeaders::default(),
+                        body: b"[]".to_vec(),
+                        failure: None,
+                    }
+                })
+            })
+        };
+        let mark_fetcher: github_notifications::Fetcher = {
+            let mark_calls = mark_calls.clone();
+            Arc::new(move |_| {
+                let mark_calls = mark_calls.clone();
+                Box::pin(async move {
+                    mark_calls.fetch_add(1, Ordering::SeqCst);
+                    github_notifications::GhReply::default()
+                })
+            })
+        };
+        let notifications = github_notifications::GithubNotifications::with_fetchers(
+            true,
+            get_fetcher,
+            mark_fetcher,
+        );
+        let state = notification_state_with(root, notifications).await;
+        let (session, _, _) = recording_live_session(
+            root,
+            "watched",
+            &["https://github.com/acme/widget/pull/5"],
+            None,
+        )
+        .await;
+        state.registry.insert("watched".into(), session);
+        let watcher = github_notifications::spawn_watcher(state.clone());
+        for _ in 0..400 {
+            if get_calls.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(get_calls.load(Ordering::SeqCst) >= 1);
+        state.github_notifications.query().await;
+        assert_eq!(
+            mark_calls.load(Ordering::SeqCst),
+            0,
+            "no automatic path may ever call PUT notifications"
+        );
+        let _ = state.shutdown.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), watcher)
+            .await
+            .expect("watcher exits with shutdown")
+            .unwrap();
+        assert_eq!(mark_calls.load(Ordering::SeqCst), 0);
     }
 }
