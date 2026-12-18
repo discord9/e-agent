@@ -399,6 +399,7 @@ async fn run_inner(
     // Seed the fixed GoalBar from the runner's fold (snapshot replay covers
     // GoalUpdated events; this also covers the never-set/cleared case).
     state.goal = handle.goal();
+    state.goal_continuation = handle.goal_continuation();
     state.session_id = labels.session.clone();
     state.model_name = labels.model.clone();
     state.cwd = labels.cwd.clone();
@@ -702,7 +703,7 @@ const HELP_TEXT: &str = "\
 /btw <问题> - fork 旁路 subagent
 /fork - 从历史消息 fork
 /undo - 撤销文件操作
-/goal - 查看/设置当前 goal（/goal set <目标>，/goal pause|resume|clear，/goal continue [N]：启动实时继续（可选累计 token 上限）；符合条件时立即继续，仅实时不持久化）";
+/goal - 查看/设置当前 goal 与续跑状态（/goal set <目标>；/goal pause|resume|clear；/goal continue [N|Nt|Nr]：启动实时继续；数字/t=净新增 token 预算（估算），k/m/b=千/百万/十亿 token（大小写兼容），r=自动回合，留空=不限，重设替换；仅实时运行，重启只显示 stopped 原因）";
 
 /// Detailed per-command help, shown by `/help <命令>` (kept in sync with
 /// the web UI's `/help <命令>` in `src/ui/sessions.js`). Each entry is
@@ -734,7 +735,7 @@ const HELP_DETAILS: &[(&str, &str)] = &[
     ),
     (
         "goal",
-        "/goal - 查看/设置当前 goal。\n用法：/goal（查看）；/goal set <目标>（创建，需无当前 goal 或旧 goal 已完成）；/goal pause|resume|clear（暂停/恢复/清除）；/goal continue [N]（启动实时继续，可选累计 token 上限）。\n注意：continue 仅在当前符合条件时请求立即继续，实时有效且不持久化；其他 goal 状态会跨压缩/恢复/重开保留。模型可通过 get_goal/update_goal 工具读取和更新，但只有人能创建。",
+        "/goal - 查看/设置当前 goal 与续跑状态。\n用法：/goal（查看 goal + 续跑状态/余额/停止原因）；/goal set <目标>（创建，需无当前 goal 或旧 goal 已完成）；/goal pause|resume|clear（暂停/恢复/清除）；/goal continue [N|Nt|Nr]（N/t=净新增 token 上限（估算），k/m/b=十进制千/百万/十亿 token（大小写兼容，无需 t），r=自动回合上限，省略=不限，重设替换）。\n预算口径：token 上限按 net-new 估算（已有历史免费、重复上下文与已扣输出不重复计、压缩不退款不重扣），不是 API 账单；自动回合只按新 Goal 回合首个实际请求计数，最后一回合自然完成。\n注意：continue 仅实时生效，不随重启恢复（重启后显示 stopped: interrupted by restart）；模型可通过 get_goal/update_goal 工具读取和更新，但只有人能创建。",
     ),
 ];
 
@@ -1160,8 +1161,10 @@ enum GoalCommand {
     Set(String),
     /// `/goal pause|resume|clear` — act on the current goal.
     Action(crate::agent::GoalAction),
-    /// `/goal continue [N]` — arm the runner-local continuation driver.
-    Continue(Option<u64>),
+    /// `/goal continue [N|Nt|Nr|Nk|Nm|Nb]` — arm the runner-local
+    /// continuation driver (bare number/t = net-new token budget, r =
+    /// automatic turns, omitted = unlimited).
+    Continue(crate::agent::GoalContinuationBudget),
     /// Unrecognized argument — show usage.
     Usage,
 }
@@ -1180,17 +1183,14 @@ fn parse_goal(prompt: &str) -> Option<GoalCommand> {
         "pause" => Some(GoalCommand::Action(crate::agent::GoalAction::Pause)),
         "resume" => Some(GoalCommand::Action(crate::agent::GoalAction::Resume)),
         "clear" => Some(GoalCommand::Action(crate::agent::GoalAction::Clear)),
-        "continue" => Some(GoalCommand::Continue(None)),
+        "continue" => Some(GoalCommand::Continue(
+            crate::agent::GoalContinuationBudget::Unlimited,
+        )),
         _ if rest.strip_prefix("continue ").is_some() => {
-            let value = rest
-                .strip_prefix("continue ")
-                .unwrap()
-                .trim()
-                .parse::<u64>()
-                .ok();
-            match value {
-                Some(n) if n > 0 => Some(GoalCommand::Continue(Some(n))),
-                _ => Some(GoalCommand::Usage),
+            let raw = rest.strip_prefix("continue ").unwrap();
+            match crate::agent::GoalContinuationBudget::parse(raw) {
+                Ok(budget) => Some(GoalCommand::Continue(budget)),
+                Err(_) => Some(GoalCommand::Usage),
             }
         }
         _ => rest
@@ -1209,18 +1209,24 @@ fn parse_goal(prompt: &str) -> Option<GoalCommand> {
 fn handle_goal(command: GoalCommand, state: &mut TuiState, handle: &RunnerHandle) {
     let mut queued = true;
     match command {
-        GoalCommand::Show => match handle.goal() {
-            Some(goal) => push_display(state, format!(
-                "goal [{}] {} ({}, rev {})",
-                goal.status.label(),
-                goal.objective,
-                goal.id,
-                goal.revision
-            )),
-            None => push_display(state,
-                "no goal set（创建：/goal set <目标>）".to_owned(),
-            ),
-        },
+        GoalCommand::Show => {
+            match handle.goal() {
+                Some(goal) => push_display(state, format!(
+                    "goal [{}] {} ({}, rev {})",
+                    goal.status.label(),
+                    goal.objective,
+                    goal.id,
+                    goal.revision
+                )),
+                None => push_display(state,
+                    "no goal set（创建：/goal set <目标>）".to_owned(),
+                ),
+            }
+            push_display(
+                state,
+                format!("goal continuation: {}", handle.goal_continuation().describe()),
+            );
+        }
         GoalCommand::Set(objective) => {
             queued = handle.goal_command(crate::runner::GoalCommand::Create {
                 objective,
@@ -1234,7 +1240,7 @@ fn handle_goal(command: GoalCommand, state: &mut TuiState, handle: &RunnerHandle
             queued = handle.continue_goal(budget);
         }
         GoalCommand::Usage => push_display(state,
-            "用法：/goal（查看）；/goal set <目标>（创建）；/goal pause|resume|clear（状态操作）；/goal continue [N]（启动实时继续，可选累计 token 上限）"
+            "用法：/goal（查看 goal 与续跑状态）；/goal set <目标>（创建）；/goal pause|resume|clear（状态操作）；/goal continue [N|Nt|Nr]（启动实时继续：数字/t=净新增 token 上限（估算），k/m/b=千/百万/十亿 token（大小写兼容），r=自动回合上限，留空=不限，重设替换）"
                 .to_owned(),
         ),
     }

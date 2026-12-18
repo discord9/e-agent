@@ -918,7 +918,7 @@ function fetchSessionUsage(id, wsId, epoch) {
     .catch(() => {});   // 静默：旧后端无此端点 / 网络失败 → 回退 live 显示
 }
 
-function openWith(id, withHistory, onReady, wsId, epoch, timeoutMs) {
+function openWith(id, withHistory, onReady, wsId, epoch, timeoutMs, fetchGoalOnOpen) {
   // 排队条是会话级 UI：任何打开/重连路径（openSession 两分支、
   // restartTransport、scheduleReconnect）都经 openWith，一律从空队列开始，
   // 防止 A 的排队项显示在 B（state.queue 是全局单数组，切会话不重置就串）。
@@ -961,6 +961,9 @@ function openWith(id, withHistory, onReady, wsId, epoch, timeoutMs) {
       return;
     }
     connectSSE(id, wsId, epoch, r === "web");
+    // 会话首次打开：连接代次已递增后再发起初始化 GET /goal，使请求身份
+    // 属于本次连接（不会被新连接换代误作废，也不会把旧请求标成新代次）。
+    if (fetchGoalOnOpen) fetchGoal(id, wsId, epoch);
     if (onReady) onReady();
   });
 }
@@ -2654,7 +2657,7 @@ function openSession(id, onReady, epoch, timeoutMs) {
     const atBottom = m.scrollHeight - m.scrollTop - m.clientHeight <= 4;
     userScrolled = !atBottom;      // 恢复到非底部位置：不自动跟随滚动
     els.jumpBottomBtn.hidden = atBottom;
-    openWith(id, true, onReady, wsId, claimed, timeoutMs);   // 拉最新尾部替换过期缓存；onReady 在替换渲染完成后触发
+    openWith(id, true, onReady, wsId, claimed, timeoutMs, true);   // 拉最新尾部替换过期缓存；onReady 在替换渲染完成后触发
   } else {
     // 首次打开：走既有流程（加载历史 + SSE）
     state.initSource = null;
@@ -2676,11 +2679,10 @@ function openSession(id, onReady, epoch, timeoutMs) {
     renderComposerImages();
     autosizeInput();
     userScrolled = false;          // 打开新会话：恢复自动跟随
-    openWith(id, true, onReady, wsId, claimed, timeoutMs);   // onReady 在 loadHistory 渲染完成后触发
+    openWith(id, true, onReady, wsId, claimed, timeoutMs, true);   // onReady 在 loadHistory 渲染完成后触发
   }
   syncComposerDraftLock();   // 切回仍在提交图片的会话时恢复原稿锁/提示
   if (!els.sidebar.hidden) renderSidebarTree();   // 更新 .current 高亮（侧边栏可见时）
-  fetchGoal();   // 会话切换/恢复：从 GET /goal 初始化 GoalBar（只读；SSE 也会刷新）
 }
 
 /* 发送 / 取消 / 压缩 */
@@ -2696,7 +2698,7 @@ const SLASH_COMMANDS = [
   { name: "/model", desc: "切换当前会话模型", args: "<profile>" },
   { name: "/rename", desc: "重命名当前会话", args: "<标题>" },
   { name: "/btw", desc: "fork 旁路 subagent 继续探讨", args: "<问题>" },
-  { name: "/goal", desc: "查看/设置当前 goal（人类创建）", args: "[set <目标>|pause|resume|clear|continue [N]]" },
+  { name: "/goal", desc: "查看/设置当前 goal（continue：r/R=回合，t/T 或数字=token（净新增 Token 预算（估算）），k/m/b=千/百万/十亿 token，空=不限）", args: "[set <目标>|pause|resume|clear|continue [10R|10r|100T|100000t|100000|10k|500m|2b]]" },
   { name: "/fork", desc: "从历史消息 fork 出新会话", args: "" },
   { name: "/undo", desc: "撤销最近的文件操作", args: "" },
   { name: "/help", desc: "显示所有命令及用法", args: "[命令]" },
@@ -3148,7 +3150,7 @@ async function sendPrompt() {
       compact: "/compact - 压缩上下文（触发上下文压缩），释放 token 继续长对话。\n用法：/compact（无参数）。",
       rename: "/rename <标题> - 重命名当前会话。\n用法：/rename 新标题；/rename（无参数）显示用法；/rename 后只跟空白则清除标题。",
       btw: "/btw <问题> - fork 旁路 subagent 继续探讨。\n用法：/btw 为什么……？\n注意：主会话不受影响，新 subagent 可在侧边栏切换。",
-      goal: "/goal [set <目标>|pause|resume|clear|continue [N]] - 查看/设置当前 goal。\n用法：/goal（查看）；/goal set <目标>（创建，需无当前 goal 或旧 goal 已完成）；/goal pause|resume|clear（状态操作）；/goal continue [N]（arm live continuation; optional cumulative token cap）。\n注意：goal 每次变化以完整快照追加进会话历史；continue 仅为 live runner 操作，不持久化；模型只能通过 get_goal/update_goal 更新，只有人能创建。",
+      goal: "/goal [set <目标>|pause|resume|clear|continue [10R|10r|100T|100000t|100000|10k|500m|2b]] - 查看/设置当前 goal。\n用法：/goal（查看）；/goal set <目标>（创建，需无当前 goal 或旧 goal 已完成）；/goal pause|resume|clear（状态操作）；/goal continue [10R|10r|100T|100000t|100000|10k|500m|2b]（arm live continuation: r=自动回合上限（R 同义）；t=token 上限（T 同义，裸数字同义）；k/m/b=十进制千/百万/十亿 token，大小写兼容，无需 t；留空=不限；数量须为正安全整数）。\n预算口径：token 上限是净新增 Token 预算（估算），不重复扣历史上下文，不是 API 账单；余额由后端维护，前端不自行计算。\n注意：goal 每次变化以完整快照追加进会话历史；continue 仅为 live runner 操作，只保存启停记录、重启不恢复授权；模型只能通过 get_goal/update_goal 更新，只有人能创建。",
       fork: "/fork [N] - 从历史消息 fork 出新会话。\n用法：/fork（默认最近完成的回合边界）或 /fork N（从最新往上第 N 个完成的回合边界）。\n注意：网页端 /fork 会弹出面板选择 fork 边界。",
       undo: "/undo - 撤销最近一次文件操作（edit_file / write_file）。\n用法：/undo（无参数）。\n注意：撤销后该操作不可重做；连续 /undo 可逐条向前撤销。",
       help: "/help [命令] - 显示帮助。\n用法：/help（命令列表）或 /help <命令>（如 /help fork）。",
@@ -3159,7 +3161,7 @@ async function sendPrompt() {
         "/compact - 压缩上下文",
         "/rename <标题> - 重命名会话",
         "/btw <问题> - fork 旁路 subagent",
-        "/goal [set <目标>|pause|resume|clear|continue [N]] - 当前 goal",
+        "/goal [set <目标>|pause|resume|clear|continue [10R|10r|100T|100000t|100000|10k|500m|2b]] - 当前 goal（r=回合，t/裸数字=token 净新增 Token 预算（估算），大小写兼容，不重复扣历史上下文、不是 API 账单；k/m/b=千/百万/十亿 token；空=不限）",
         "/fork - 从历史消息 fork",
         "/undo - 撤销文件操作",
       ].join("\n"));
@@ -3260,68 +3262,150 @@ async function sendPrompt() {
     return;
   }
   if (raw === "/goal") {
-    // 查看：GET 只读拉取并显示（不 POST /prompt、不本地猜状态）；带
-    // stale guard —— 期间切换会话/workspace 则丢弃结果，banner 不报旧状态
+    // 查看：GET 只读拉取并显示（不 POST /prompt、不本地猜状态）。带 stale
+    // guard：期间切换会话/workspace 或被新连接/较新 GET 淘汰的旧请求回调
+    // 完全 no-op（不改 banner、不误报无 goal）。当前请求真实失败只提示查询
+    // 失败；成功后只读此刻已校验的 state.goalSnapshot（慢 GET 被同连接更新
+    // SSE 超越时不能使用过期响应体，必须显示最新状态）。
     const sid = state.sessionId, wid = state.workspace.id, ep = sessionOpenEpoch;
-    fetchGoal(sid, wid, ep).then((rendered) => {
+    fetchGoal(sid, wid, ep).then((r) => {
       if (state.sessionId !== sid || state.workspace.id !== wid || sessionOpenEpoch !== ep) return;
+      if (!r || r.status === "stale" || r.reqSeq !== state.goalGetSeq) return;
+      if (r.status !== "ok") {
+        setBanner("⚠ 查询 goal 失败：" + (r.error || "请求失败"), true);
+        return;
+      }
       const bar = els.goalBar;
-      if (rendered && bar && !bar.hidden) setBanner("当前 goal：" + bar.textContent);
-      else setBanner("当前无 goal（创建：/goal set <目标>）");
+      const goal = state.goalSnapshot;
+      if (goal && typeof goal === "object") {
+        const text = (bar && !bar.hidden) ? ("当前 goal：" + bar.textContent)
+          : ("当前 goal：[" + (goal.status || "?") + "] " + (goal.objective || ""));
+        setBanner(text);
+      } else if (bar && !bar.hidden) {
+        // 当前无 goal（goal:null 已被本次响应或更新 SSE 确认）；续跑仍非
+        // off 时 bar 可见，附带显示其当前状态。
+        setBanner("当前无 goal；" + bar.textContent);
+      } else {
+        setBanner("当前无 goal（创建：/goal set <目标>）");
+      }
     });
     return;
   }
   if (raw.startsWith("/goal ")) {
     const rest = raw.slice("/goal ".length).trim();
-    const continueMatch = /^continue(?:\s+(\S+))?$/.exec(rest);
+    const continueMatch = /^continue(?:\s+(.+))?$/.exec(rest);
     const isAction = rest === "pause" || rest === "resume" || rest === "clear" || !!continueMatch;
+    const goalUsage = "用法：/goal set <目标>（创建）；/goal pause|resume|clear|continue [10R|10r|100T|100000t|100000|10k|500m|2b]（状态操作；r=自动回合，t/裸数字=token，k/m/b=千/百万/十亿 token（大小写兼容），token 为净新增 Token 预算（估算），不重复扣历史上下文、不是 API 账单，留空=不限）；/goal（查看）";
     if (rest === "set" || (!isAction && !rest.startsWith("set "))) {
-      setBanner("用法：/goal set <目标>（创建）；/goal pause|resume|clear|continue（状态操作）；/goal（查看）");
+      setBanner(goalUsage);
       return;   // 保留输入框
     }
     const action = continueMatch ? "continue" : (isAction ? rest : "set");
     const objective = action === "set" ? rest.slice(4).trim() : "";
-    const budgetText = continueMatch && continueMatch[1];
-    const budget = budgetText === undefined ? undefined : Number(budgetText);
-    if (action === "continue" && (!Number.isSafeInteger(budget) || budget <= 0) && budgetText !== undefined) {
-      setBanner("用法：/goal continue [N]（N 必须为正整数）");
-      return;
+    let postBody = null;
+    let continueLimitText = "";
+    let continueExpect = null;   // 本次命令请求的预算形状（仅用于真实 live 归因）
+    if (action === "continue") {
+      const arg = continueMatch[1] === undefined ? "" : continueMatch[1].trim();
+      if (!arg) {
+        postBody = { action: "continue" };               // 留空 = 不限
+        continueLimitText = "不限";
+        continueExpect = { unit: null, total: null };
+      } else {
+        // 与后端 GoalContinuationBudget::parse 同口径：后缀大小写兼容
+        //（r=回合；t/裸数字=token；k/m/b=十进制千/百万/十亿 token）。
+        // JS 数值精度边界仍拒绝不安全整数（> Number.MAX_SAFE_INTEGER）。
+        const m = /^([0-9]+)([rRtTkKmMbB]?)$/.exec(arg);
+        const suffix = m ? m[2].toLowerCase() : "";
+        const multiplier = suffix === "k" ? 1000
+          : suffix === "m" ? 1000000
+          : suffix === "b" ? 1000000000 : 1;
+        const base = m ? Number(m[1]) : NaN;
+        const n = base * multiplier;
+        if (!m || !Number.isSafeInteger(n) || n <= 0) {
+          setBanner("用法：/goal continue [10R|10r|100T|100000t|100000|10k|500m|2b]（r=自动回合，t/裸数字=token，k/m/b=十进制千/百万/十亿 token（大小写兼容），token 预算为净新增 Token 预算（估算），不重复扣历史上下文、不是 API 账单，留空=不限）：参数 `"
+            + arg + "` 无效，数量须为正安全整数（后缀不可混用）");
+          return;   // 保留输入框，方便直接改参数
+        }
+        if (suffix === "r") {
+          postBody = { action: "continue", turns: n };   // 新字段：自动回合上限
+          continueLimitText = "回合上限 " + n;
+          continueExpect = { unit: "turns", total: n };
+        } else {
+          postBody = { action: "continue", budget: n };  // 旧字段：token 上限（t/裸数字/k/m/b 同义）
+          continueLimitText = "token 上限 " + n;
+          continueExpect = { unit: "tokens", total: n };
+        }
+      }
     }
     if (action === "set" && !objective) {
-      setBanner("用法：/goal set <目标>（创建）；/goal pause|resume|clear|continue（状态操作）；/goal（查看）");
+      setBanner(goalUsage);
       return;   // 保留输入框
     }
-    // POST 前同步捕获三元组；URL 只用捕获的 sid。迟到响应（await 后用户
-    // 已切换会话/workspace）必须对当前会话完全 no-op：不清输入、不 banner、
-    // 不刷新 GoalBar、不额外 GET 当前会话。
+    // POST 前同步捕获三元组与命令身份；URL 只用捕获的 sid。
+    // 迟到响应（跨会话/workspace，或同会话已被更新命令取代）必须完全 no-op：
+    // 不清输入、不 banner、不刷新 GoalBar、不额外 GET。输入若已被用户改成
+    // 新草稿，成功 202 也不得清空它。
     const sid = state.sessionId, wid = state.workspace.id, ep = sessionOpenEpoch;
+    const submittedInput = raw;
     const stillCurrent = () =>
       state.sessionId === sid && state.workspace.id === wid && sessionOpenEpoch === ep;
+    const cmdSeq = ++state.goalCommandSeq;
+    const receipt = action === "continue"
+      ? { sid, wid, ep, expect: continueExpect, accepted: false, applied: false }
+      : null;
+    // 命令开始即挂回执：POST 在途期间真实 live（预算匹配）可先记为 applied，
+    // 202 到达后再报告「已接受+已开启」。旧回执/旧命令身份随之作废。
+    state.goalContinueReceipt = receipt;
+    const isCurrent = () => stillCurrent() && state.goalCommandSeq === cmdSeq;
     try {
       const body = action === "set" ? { action: "set", objective } :
-        (action === "continue" && budgetText !== undefined ? { action, budget } : { action });
+        (action === "continue" ? postBody : { action });
       const res = await api("/api/sessions/" + encodeURIComponent(sid) + "/goal",
         { method: "POST", body: JSON.stringify(body) });
       if (res.status === 401 || res.status === 403) {
-        if (!stillCurrent()) return;   // 迟到认证错误：完全 no-op
+        if (!isCurrent()) return;   // 迟到认证错误：完全 no-op
+        if (state.goalContinueReceipt === receipt) state.goalContinueReceipt = null;
         setBanner("⚠ 认证失败：请检查 Token。");
         return;
       }
       if (!res.ok) {
-        const text = await res.text().catch(() => "");
-        if (!stillCurrent()) return;   // 迟到 409：完全 no-op（保留当前会话输入/banner/bar）
+        let text = await res.text().catch(() => "");
+        if (text) {
+          try {
+            const parsed = JSON.parse(text);
+            if (parsed && typeof parsed === "object") text = parsed.error || parsed.message || text;
+          } catch (e) { /* plain text */ }
+        }
+        if (!isCurrent()) return;   // 迟到 409：完全 no-op（保留当前会话输入/banner/bar）
+        if (state.goalContinueReceipt === receipt) state.goalContinueReceipt = null;
         setBanner("⚠ " + (text || ("HTTP " + res.status)), true);
         return;   // 保留输入框
       }
-      if (!stillCurrent()) return;     // 迟到 202：完全 no-op
-      els.promptInput.value = "";
-      autosizeInput();
-      // 202 = 已接受（异步持久化）；不宣称「已完成」，GoalBar 在 durable
-      // GoalUpdated（SSE）或随后的 GET 刷新后展示真实状态。
-      setBanner("goal 请求已接受（" + action + "）");
+      if (!isCurrent()) return;     // 迟到 202：完全 no-op（不覆盖较新输入/回执/banner）
+      if (els.promptInput.value === submittedInput) {
+        els.promptInput.value = "";
+        autosizeInput();
+      }
+      // 202 = 已接受（异步应用）；GET/快照/replay 不是命令应用凭证，只有
+      // 预算匹配的真实 live 事件才把回执升级为「已开启」；无法归因时只报
+      // 请求已接受，GoalBar 独立展示当前状态。
+      if (action === "continue") {
+        receipt.accepted = true;
+        if (receipt.applied && goalContinueReceiptMatches(receipt, state.goalContinuation)) {
+          state.goalContinueReceipt = null;
+          setBanner("goal continue 已开启：" + goalContinuationSummary(state.goalContinuation));
+        } else {
+          setBanner("goal continue 请求已接受（已排队，等待会话应用；" + continueLimitText + "）");
+        }
+      } else {
+        state.goalContinueReceipt = null;
+        setBanner("goal 请求已接受（" + action + "）");
+      }
       fetchGoal(sid, wid, ep);   // 捕获三元组刷新 GoalBar（内部 stale guard；绝不刷新当前会话）
     } catch (e) {
-      if (!stillCurrent()) return;     // 迟到异常：完全 no-op
+      if (!isCurrent()) return;     // 迟到异常：完全 no-op
+      if (state.goalContinueReceipt === receipt) state.goalContinueReceipt = null;
       setBanner("⚠ goal 操作失败：" + e.message, true);
     }
     return;
@@ -3448,6 +3532,127 @@ async function compactSession() {
  * 每次重绘只换内容、不关面板；换会话或 goal 被清空（renderGoalBar(null)）
  * 才收起。所有文本都走 textContent：goal 内容是 agent 写的，不当 HTML。
  * ===================================================================*/
+function normalizeGoalContinuation(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const st = raw.state;
+  if (st !== "off" && st !== "armed" && st !== "waiting" && st !== "stopped") return null;
+  const unit = (raw.unit === "tokens" || raw.unit === "turns") ? raw.unit : null;
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0) ? v : null;
+  const reason = (typeof raw.reason === "string" && raw.reason.trim()) ? raw.reason.trim() : null;
+  return { state: st, unit, total: num(raw.total), remaining: num(raw.remaining), reason };
+}
+
+function goalContinuationStateLabel(st) {
+  if (st === "off") return "关（off）";
+  if (st === "armed") return "已开启（armed）";
+  if (st === "waiting") return "等待后台（waiting）";
+  if (st === "stopped") return "已停止（stopped）";
+  return st || "?";
+}
+
+function goalContinuationBudgetText(c) {
+  const unitLabel = c.unit === "turns" ? "回合"
+    : (c.unit === "tokens" ? "tokens（净新增 Token 预算（估算））" : "");
+  const suffix = unitLabel ? " " + unitLabel : "";
+  const total = c.total, remaining = c.remaining;
+  if (total == null && remaining == null) return "不限";
+  if (remaining != null && total != null) return "余额 " + remaining + " / 总量 " + total + suffix;
+  if (total != null) return "总量 " + total + suffix;
+  return "余额 " + remaining + suffix;
+}
+
+/* 与后端 GoalContinuation::describe() 同口径的一行英文描述（历史
+   goal_continuation 条目按审计行显示，绝不回退成未知 JSON）。 */
+function goalContinuationDescribe(c) {
+  if (!c) return "unknown";
+  const budget = (c.unit != null && c.total != null && c.remaining != null)
+    ? c.unit + " " + c.remaining + "/" + c.total
+    : (c.unit != null && c.total != null) ? c.unit + " " + c.total : "unlimited";
+  if (c.state === "off") return "off";
+  if (c.state === "armed") return "armed (" + budget + ")";
+  if (c.state === "waiting") return "waiting for background work (" + budget + ")";
+  if (c.state === "stopped") {
+    return "stopped: " + (c.reason || "stopped") + " (" + budget + ")";
+  }
+  return c.state;
+}
+
+/* 目标栏与展开面板、/goal 回执共用同一份续跑文本（面板和 /goal 一致）：
+   关 / 已开启 / 等待后台 / 已停止 + 预算余额/总量及单位或不限 + 停止原因。 */
+function goalContinuationSummary(c) {
+  if (!c) return "";
+  let s = "续跑：" + goalContinuationStateLabel(c.state);
+  if (c.state !== "off") {
+    s += " · 预算 " + goalContinuationBudgetText(c);
+    if (c.state === "stopped" && c.reason) s += " · 原因：" + c.reason;
+  }
+  return s;
+}
+
+/* 只有真实 live GoalContinuation 才可能作为本次 /goal continue 的
+   「已应用」凭证，且预算形状必须与命令请求一致（无法归因就不宣称）。
+   有限额度还必须是完整新额度（remaining === total）：旧授权扣减后的
+   live（如 3/10→2/10）与命令形状相同，无协议 nonce 无法逐事件区分，
+   不完整时只报已接受，绝不误报新授权已开启；GoalBar 仍独立刷新。
+   无限额行为不变。GET / 快照 / replay 只能独立刷新 GoalBar 的当前状态，
+   绝不当凭证。 */
+function goalContinueReceiptMatches(r, c) {
+  if (!r || !r.expect) return false;
+  if (c.state !== "armed" && c.state !== "waiting") return false;
+  if (r.expect.unit === null) return c.unit === null && c.total === null;
+  return c.unit === r.expect.unit && c.total === r.expect.total
+    && c.remaining === c.total;
+}
+
+function noteGoalContinuationReceipt(c, source) {
+  const r = state.goalContinueReceipt;
+  if (!r) return;
+  if (r.sid !== state.sessionId || r.wid !== state.workspace.id || r.ep !== sessionOpenEpoch) {
+    state.goalContinueReceipt = null;
+    return;
+  }
+  if (source !== "live") return;   // 仅真实 live 事件可归因；get/快照/replay 不宣称
+  if (!goalContinueReceiptMatches(r, c)) return;
+  r.applied = true;
+  if (!r.accepted) return;         // 等 202 回执再报告已接受+已开启
+  state.goalContinueReceipt = null;
+  setBanner("goal continue 已开启：" + goalContinuationSummary(c));
+}
+
+/* 应用一份续跑状态（GET /goal.continuation 或 SSE GoalContinuation 直传对象）。
+   invalid 对象直接丢弃：旧服务/坏数据绝不误报成 off/stopped。
+
+   时序只认连接/请求代次，不比较状态内容猜新旧：
+   - live/resync 写入记在当前连接代次（goalContLiveConn）；
+   - 同一连接上的「早期快照」/ replay 基线，若 live 已在本连接写过，
+     直接丢弃（不能覆盖更新的 live）；
+   - 新连接代次（state.sse.gen 递增）上的 snapshot/replay 可以覆盖旧连接
+     缓存（例如旧 armed → 新 stopped）；
+   - get 由 fetchGoal 的最新请求身份 + 字段版本守卫单独裁决。 */
+function applyGoalContinuation(raw, source) {
+  const c = normalizeGoalContinuation(raw);
+  if (!c) return false;
+  const src = source || "live";
+  const baseline = src === "snapshot" || src === "replay";
+  const gen = state.sse.gen;
+  if (baseline && state.goalContLiveConn === gen) return false;
+  if (!baseline && src !== "get") state.goalContLiveConn = gen;
+  state.goalContinuation = c;
+  state.goalContVersion++;
+  renderGoalBarView();
+  noteGoalContinuationReceipt(c, src);
+  return true;
+}
+
+/* 新连接基线（bootstrap / 早期 snapshot）缺少可用 continuation 基线时：
+   该连接必须有自己的当前 GET /goal——不因缓存为 null 或旧 GET 在途而跳过。
+   goalConn 只在 fetchGoal 发起时写入（连接代次归属），旧请求的响应由
+   goalGetSeq（最新请求身份）+ 字段版本守卫丢弃，绝不被标成新代次。 */
+function ensureGoalGet(id, wsId, epoch) {
+  if (state.goalConn === state.sse.gen) return;
+  void fetchGoal(id, wsId, epoch);
+}
+
 function goalPanelRow(label, text) {
   const row = document.createElement("div");
   row.className = "goal-panel-row";
@@ -3493,48 +3698,111 @@ function toggleGoalPanel() {
 function renderGoalPanel(goal) {
   const panel = els.goalPanel;
   if (!panel) return;
+  const g = (goal && typeof goal === "object") ? goal : null;
   const text = (v) => (typeof v === "string" ? v.trim() : "");
   const items = (a) => (Array.isArray(a) ? a.map((x) => text(x)).filter(Boolean) : []);
   const rows = [];
-  const objective = text(goal.objective);
-  if (objective) rows.push(goalPanelRow("目标", objective));
-  const progress = text(goal.progress);
-  if (progress) rows.push(goalPanelRow("进度", progress));   // agent 最近一次 progress 全文
-  const blocked = text(goal.blocked_reason);
-  if (blocked) {
-    const row = goalPanelRow("受阻", blocked);
-    row.classList.add("goal-panel-blocked");   // 复用 --status-red，不新增颜色
+  if (g) {
+    const objective = text(g.objective);
+    if (objective) rows.push(goalPanelRow("目标", objective));
+    const progress = text(g.progress);
+    if (progress) rows.push(goalPanelRow("进度", progress));   // agent 最近一次 progress 全文
+    const blocked = text(g.blocked_reason);
+    if (blocked) {
+      const row = goalPanelRow("受阻", blocked);
+      row.classList.add("goal-panel-blocked");   // 复用 --status-red，不新增颜色
+      rows.push(row);
+    }
+  }
+  const cont = state.goalContinuation;
+  if (cont) {
+    const row = goalPanelRow("续跑", goalContinuationSummary(cont));
+    row.classList.add("goal-panel-cont");
+    row.setAttribute("data-cont-state", cont.state);
     rows.push(row);
   }
-  const criteria = items(goal.success_criteria);
-  if (criteria.length) rows.push(goalPanelList("验收标准", criteria));
-  const evidence = items(goal.evidence);      // 完成时才有
-  if (evidence.length) rows.push(goalPanelList("证据", evidence));
-  const foot = document.createElement("div");
-  foot.className = "goal-panel-foot";
-  foot.textContent = (goal.id || "?") + " · rev " + (goal.revision == null ? "?" : goal.revision)
-    + " · " + (goal.status || "?");
-  panel.replaceChildren(...rows, foot);
+  if (g) {
+    const criteria = items(g.success_criteria);
+    if (criteria.length) rows.push(goalPanelList("验收标准", criteria));
+    const evidence = items(g.evidence);      // 完成时才有
+    if (evidence.length) rows.push(goalPanelList("证据", evidence));
+  }
+  const nodes = rows.slice();
+  if (g) {
+    const foot = document.createElement("div");
+    foot.className = "goal-panel-foot";
+    foot.textContent = (g.id || "?") + " · rev " + (g.revision == null ? "?" : g.revision)
+      + " · " + (g.status || "?");
+    nodes.push(foot);
+  }
+  panel.replaceChildren(...nodes);
 }
 
-function renderGoalBar(goal) {
+function renderGoalBarView() {
   const bar = els.goalBar;
   if (!bar) return;
-  if (!goal || typeof goal !== "object") {
+  const goal = (state.goalSnapshot && typeof state.goalSnapshot === "object")
+    ? state.goalSnapshot : null;
+  const cont = state.goalContinuation;
+  // 无 goal 但续跑仍是 armed/waiting/stopped 时必须可见（停止原因不能丢）；
+  // off/未知且无 goal 才隐藏。目标被清空（goal:null）不再吞掉续跑状态。
+  if (!goal && !(cont && cont.state !== "off")) {
     bar.hidden = true;
     bar.textContent = "";
     bar.title = "";
-    setGoalPanelOpen(false);                  // goal 清空 / 换会话：面板必须收起
+    bar.removeAttribute("data-cont-state");
+    setGoalPanelOpen(false);
     if (els.goalPanel) els.goalPanel.textContent = "";
     return;
   }
-  const criteria = (Array.isArray(goal.success_criteria) && goal.success_criteria.length)
-    ? " · " + goal.success_criteria.slice(0, 2).join("；") : "";
-  bar.textContent = "🎯 [" + (goal.status || "?") + "] " + (goal.objective || "") + criteria
-    + " (rev " + (goal.revision == null ? "?" : goal.revision) + ")";
-  bar.title = "goal " + (goal.id || "");
+  bar.replaceChildren();
+  if (goal) {
+    const criteria = (Array.isArray(goal.success_criteria) && goal.success_criteria.length)
+      ? " · " + goal.success_criteria.slice(0, 2).join("；") : "";
+    const main = document.createElement("span");
+    main.className = "goal-bar-main";
+    main.textContent = "🎯 [" + (goal.status || "?") + "] " + (goal.objective || "") + criteria
+      + " (rev " + (goal.revision == null ? "?" : goal.revision) + ")";
+    bar.appendChild(main);
+  }
+  if (cont) {
+    const contEl = document.createElement("span");
+    contEl.className = "goal-bar-cont";
+    contEl.textContent = (goal ? " · " : "") + goalContinuationSummary(cont);
+    bar.appendChild(contEl);
+    bar.setAttribute("data-cont-state", cont.state);
+  } else {
+    bar.removeAttribute("data-cont-state");
+  }
+  const contText = cont ? goalContinuationSummary(cont) : "";
+  const titleParts = [];
+  if (goal) titleParts.push("goal " + (goal.id || ""));
+  if (contText) titleParts.push(contText);
+  bar.title = titleParts.join(" · ");
   bar.hidden = false;
   renderGoalPanel(goal);                      // 面板内容跟着重绘；开/关状态不在这里改
+}
+
+function renderGoalBar(goal, preserveContinuation) {
+  const bar = els.goalBar;
+  if (!bar) return;
+  if (!goal || typeof goal !== "object") {
+    state.goalSnapshot = null;
+    if (!preserveContinuation) {
+      state.goalContinuation = null;
+      state.goalContVersion++;
+      state.goalContinueReceipt = null;
+      state.goalConn = -1;
+      state.goalLiveConn = -1;
+      state.goalContLiveConn = -1;
+    }
+    state.goalVersion++;
+    renderGoalBarView();                      // 续跑仍非 off 时显示续跑条；否则隐藏并收起面板
+    return;
+  }
+  state.goalSnapshot = goal;
+  state.goalVersion++;
+  renderGoalBarView();
 }
 
 /* bar 的交互（点击 / Enter / Space 切换面板；keydown 只认这两个键，
@@ -3552,25 +3820,58 @@ async function fetchGoal(id, wsId, epoch) {
   // Stale guard: capture the (session, workspace, epoch) triple and verify
   // it AFTER every await — a delayed response from an old session must
   // never paint over the new session's GoalBar.
+  // 时序：最新 GET 请求身份（goalGetSeq）+ 字段版本守卫。请求身份在发起
+  // 时写下（旧响应即使迟到也绝不能顶替更新请求或把自己标成新连接代次）；
+  // goalConn 也在发起时记录，仅用于判断当前连接是否已有自己的 GET。
+  // 返回值：{status:"ok"|"error"|"stale", reqSeq, goal?, hasGoal?, error?}；
+  // 后台刷新忽略返回值（失败不刷 banner），显式 /goal 查询据此区分旧请求
+  // 淘汰（no-op）、当前请求失败（提示查询失败）与成功确认 goal:null。
   const sid = (id !== undefined) ? id : state.sessionId;
-  if (!sid) return false;
+  if (!sid) return { status: "stale", reqSeq: state.goalGetSeq };
   const wid = (wsId !== undefined) ? wsId : state.workspace.id;
   const ep = (epoch !== undefined) ? epoch : sessionOpenEpoch;
+  if (state.sessionId !== sid || state.workspace.id !== wid || ep !== sessionOpenEpoch) {
+    return { status: "stale", reqSeq: state.goalGetSeq };   // 只属于其捕获的上下文
+  }
+  const reqSeq = ++state.goalGetSeq;
+  state.goalConn = state.sse.gen;
+  const startGoalVer = state.goalVersion;
+  const startContVer = state.goalContVersion;
+  const stale = () => state.sessionId !== sid || state.workspace.id !== wid
+    || ep !== sessionOpenEpoch || reqSeq !== state.goalGetSeq;
+  const outcome = (status, extra) => Object.assign({ status, reqSeq }, extra || {});
   try {
     const res = await api("/api/sessions/" + encodeURIComponent(sid) + "/goal");
-    if (!res.ok) return false;
-    if (state.sessionId !== sid || state.workspace.id !== wid || ep !== sessionOpenEpoch) {
-      return false;   // 会话/workspace/代次已变：丢弃陈旧响应
+    if (stale()) return outcome("stale");
+    if (!res.ok) return outcome("error", { error: "HTTP " + res.status });
+    let data;
+    try {
+      data = await res.json();
+    } catch (e) {
+      return stale() ? outcome("stale") : outcome("error", { error: "响应解析失败" });
     }
-    const data = await res.json();
-    if (state.sessionId !== sid || state.workspace.id !== wid || ep !== sessionOpenEpoch) {
-      return false;
+    if (stale()) return outcome("stale");
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return outcome("error", { error: "响应无效" });
     }
-    renderGoalBar(data && data.goal);
-    return true;
+    const hasGoal = Object.prototype.hasOwnProperty.call(data, "goal");
+    if (!hasGoal) return outcome("error", { error: "响应缺少 goal" });
+    const hasCont = Object.prototype.hasOwnProperty.call(data, "continuation");
+    // 两个字段的守卫在应用任何内容前一次性判定：应用 goal（即使 goal:null）
+    // 会推进 goalVersion，但绝不能因此吞掉同一响应里合法的 continuation
+    // （例如 goal:null + continuation.stopped 必须能显示停止原因）。
+    const goalFresh = state.goalVersion === startGoalVer;
+    const contFresh = state.goalContVersion === startContVer;
+    if (hasGoal && goalFresh) renderGoalBar(data.goal, true);
+    // continuation 只在字段存在时应用：旧服务没有该字段 → 保持未知（不误报 off）。
+    // 慢 GET 期间若有任何较新的 continuation 变更（SSE/快照），丢弃 get 值。
+    if (hasCont && contFresh) applyGoalContinuation(data.continuation, "get");
+    return outcome("ok");
   } catch (e) {
-    // GoalBar 非关键路径：失败静默，SSE GoalUpdated 仍会刷新
-    return false;
+    // 后台刷新失败静默；显式查询由调用方按 error 提示。
+    return stale() ? outcome("stale") : outcome("error", {
+      error: (e && e.message) ? e.message : "网络错误",
+    });
   }
 }
 
@@ -5002,6 +5303,7 @@ function clearCurrentSession() {
   closeForkMenu();
   stopSSE();
   state.sessionId = null;
+  renderGoalBar(null);             // 关闭会话：goal/续跑状态立即清空
   state.sessionUsage = null;   // 关闭会话：清累计用量，防下次打开前残留
   state.lastUsage = null;      // 同步清 live Usage 缓存
   state.acc = null;

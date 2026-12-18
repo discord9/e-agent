@@ -1365,29 +1365,46 @@ ORDER BY e.event_time DESC,e.workspace_id DESC,e.session_id DESC,e.seq DESC LIMI
     /// group, later rows for that seq may be skipped by the seq cursor. This
     /// is acceptable because they represent the same logical entry. The
     /// paged path makes no cross-page exhaustive divergent-tie guarantee.
+    /// The newest row of `kind` at or below `seq`, as `(seq, entry)`: ONE
+    /// bounded row selected by the `entry_kind` column, never the transcript.
+    /// It answers fork-cut goals (`goal_updated`) and the continuation fact /
+    /// fork-boundary probes (`goal_continuation`, `forked_from`) without
+    /// loading history.
+    pub async fn latest_kind_before(
+        &self,
+        kind: &str,
+        seq: i64,
+    ) -> Result<Option<(i64, crate::agent::SessionEntry)>> {
+        let row = self
+            .client
+            .query_opt(
+                "SELECT seq, payload FROM session_entries \
+                 WHERE workspace_id = $1 AND session_id = $2 \
+                 AND entry_kind = $3 AND seq <= $4 \
+                 ORDER BY seq DESC, event_time DESC LIMIT 1",
+                &[&self.workspace_id, &self.session_id, &kind, &seq],
+            )
+            .await
+            .with_context(|| format!("cannot query latest {kind} row"))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let row_seq: i64 = row.get("seq");
+        let payload: String = row.get("payload");
+        let entry = serde_json::from_str::<crate::agent::SessionEntry>(&payload)
+            .with_context(|| format!("cannot decode latest {kind} row"))?;
+        Ok(Some((row_seq, entry)))
+    }
+
     /// The newest `goal_updated` row at or below `seq` (the fork cut), as a
     /// decoded [`crate::agent::SessionEntry`]. One bounded row, never the
     /// transcript: a fork must resolve the goal that applies AT ITS CUT, and a
     /// `GoalUpdated` is never embedded in a compaction summary.
     pub async fn latest_goal_before(&self, seq: i64) -> Result<Option<crate::agent::SessionEntry>> {
-        let row = self
-            .client
-            .query_opt(
-                "SELECT payload FROM session_entries \
-                 WHERE workspace_id = $1 AND session_id = $2 \
-                 AND entry_kind = 'goal_updated' AND seq <= $3 \
-                 ORDER BY seq DESC, event_time DESC LIMIT 1",
-                &[&self.workspace_id, &self.session_id, &seq],
-            )
-            .await
-            .context("cannot query the fork cut goal")?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let payload: String = row.get("payload");
-        let entry = serde_json::from_str::<crate::agent::SessionEntry>(&payload)
-            .context("cannot decode the fork cut goal")?;
-        Ok(Some(entry))
+        Ok(self
+            .latest_kind_before("goal_updated", seq)
+            .await?
+            .map(|(_, entry)| entry))
     }
 
     pub async fn load_older_located(

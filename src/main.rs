@@ -613,6 +613,9 @@ async fn consume_stderr_events(mut events: tokio::sync::broadcast::Receiver<Agen
                 ),
                 None => eprintln!("goal cleared"),
             },
+            AgentEvent::GoalContinuation { continuation } => {
+                eprintln!("goal continuation: {}", continuation.describe())
+            }
             AgentEvent::Usage {
                 context_input,
                 context_window: _,
@@ -783,32 +786,33 @@ async fn repl(
                 handle.compact();
                 status.changed().await?;
             }
-            "/goal" => match handle.goal() {
-                Some(goal) => eprintln!(
-                    "goal [{}] {} ({}, rev {})",
-                    goal.status.label(),
-                    goal.objective,
-                    goal.id,
-                    goal.revision
-                ),
-                None => eprintln!("no goal set（创建：/goal set <目标>）"),
-            },
+            "/goal" => {
+                match handle.goal() {
+                    Some(goal) => eprintln!(
+                        "goal [{}] {} ({}, rev {})",
+                        goal.status.label(),
+                        goal.objective,
+                        goal.id,
+                        goal.revision
+                    ),
+                    None => eprintln!("no goal set（创建：/goal set <目标>）"),
+                }
+                eprintln!(
+                    "goal continuation: {}",
+                    handle.goal_continuation().describe()
+                );
+            }
             command if command == "/goal continue" || command.starts_with("/goal continue ") => {
-                let raw = command.strip_prefix("/goal continue").unwrap().trim();
-                let budget = if raw.is_empty() {
-                    Some(None)
-                } else {
-                    match raw.parse::<u64>() {
-                        Ok(0) | Err(_) => None,
-                        Ok(value) => Some(Some(value)),
+                let raw = command.strip_prefix("/goal continue").unwrap();
+                match e_agent::agent::GoalContinuationBudget::parse(raw) {
+                    Ok(budget) => {
+                        if !handle.continue_goal(budget) {
+                            eprintln!("goal command not accepted: session is finished or closed");
+                        }
                     }
-                };
-                if let Some(budget) = budget {
-                    if !handle.continue_goal(budget) {
-                        eprintln!("goal command not accepted: session is finished or closed");
+                    Err(usage) => {
+                        eprintln!("用法：/goal continue [N|Nt|Nr]，{usage}；省略参数=不限")
                     }
-                } else {
-                    eprintln!("用法：/goal continue [N]（N 必须为正整数）");
                 }
             }
             command if command.starts_with("/goal ") => {
@@ -835,7 +839,7 @@ async fn repl(
                         handle.goal_command(e_agent::runner::GoalCommand::Action(action));
                     }
                     _ => eprintln!(
-                        "用法：/goal set <目标>（创建）；/goal pause|resume|clear（状态操作）；/goal continue [N]（启动实时继续；N 为可选累计 token 上限）；/goal（查看）"
+                        "用法：/goal set <目标>（创建）；/goal pause|resume|clear（状态操作）；/goal continue [N|Nt|Nr]（启动实时继续：数字/t 为净新增 token 上限（估算），k/m/b=千/百万/十亿 token，r 为自动回合上限，留空=不限，重设替换）；/goal（查看 goal 与续跑状态）"
                     ),
                 }
             }

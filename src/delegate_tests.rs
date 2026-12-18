@@ -1692,6 +1692,115 @@ async fn resume_of_a_session_with_no_recorded_role_uses_the_default_model() {
     unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
 }
 
+/// Head-only resume of a subagent session keeps the Goal continuation STOP
+/// display from a fact that precedes the newest compaction (it is absent from
+/// the loaded head). The resumed child's `get_goal` reports the persisted
+/// stop reason/balance; the projection is display-only (never re-authorized).
+#[tokio::test]
+async fn resume_restores_pre_compaction_goal_continuation_stop_display() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("sessions");
+    let session_id = "sub-head-only-continuation";
+    let goal = crate::agent::create_goal(None, "resume continuation".into(), vec![]).unwrap();
+    Session::append(
+        &root,
+        session_id,
+        &[
+            crate::agent::SessionEntry::GoalUpdated { goal: Some(goal) },
+            crate::agent::SessionEntry::GoalContinuation {
+                continuation: crate::agent::GoalContinuation {
+                    state: crate::agent::GoalContinuationState::Stopped,
+                    unit: Some(crate::agent::GoalContinuationUnit::Tokens),
+                    total: Some(7),
+                    remaining: Some(3),
+                    reason: Some("token budget exhausted".into()),
+                },
+            },
+            crate::agent::SessionEntry::Compaction {
+                summary: "subagent summary".into(),
+                retained: vec![],
+                current_prompt_at: None,
+                no_current_prompt: false,
+            },
+            crate::agent::SessionEntry::from(crate::agent::Message::User {
+                content: "earlier task".into(),
+                images: vec![],
+            }),
+            crate::agent::SessionEntry::from(crate::agent::Message::Assistant(AssistantMessage {
+                content: Some("earlier answer".into()),
+                tool_calls: vec![],
+                reasoning: None,
+            })),
+        ],
+    )
+    .unwrap();
+    crate::session_store::SessionStore::Jsonl
+        .create_meta(
+            &root,
+            session_id,
+            Some("recorded-model"),
+            None,
+            None,
+            None,
+            Some("recorded title"),
+        )
+        .await
+        .unwrap();
+
+    let url = scripted_chat(vec![
+        (
+            serde_json::json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "index": 0,
+                    "id": "call-goal",
+                    "type": "function",
+                    "function": {"name": "get_goal", "arguments": "{}"}
+                }]
+            }),
+            "tool_calls",
+        ),
+        (serde_json::json!({"content": "done"}), "stop"),
+    ])
+    .await;
+    let live = chat_model(url.clone(), "subagent-default");
+    let mut tool = delegate_with_url(temp.path(), "http://localhost".into())
+        .persist_sessions(root.clone())
+        .with_subagent_model(chat_model(url, "snapshot-model"))
+        .with_subagent_model_source(Arc::new(move || Some((live.clone(), None))));
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    tool.set_event_sender(sender);
+    tool.execute(serde_json::json!({
+        "task": "follow-up",
+        "resume": session_id,
+        "workspace": temp.path().to_str().unwrap()
+    }))
+    .await
+    .unwrap();
+    let (status, output) = await_background_status(&mut receiver).await;
+    assert_eq!(status.as_deref(), Some("completed"), "{output}");
+
+    let content = Session::load(&root, session_id)
+        .unwrap()
+        .entries
+        .into_iter()
+        .rev()
+        .find_map(|entry| match entry {
+            crate::agent::SessionEntry::Message {
+                message: Message::Tool { name, content, .. },
+            } if name == "get_goal" => Some(content),
+            _ => None,
+        })
+        .expect("the resumed child persisted a get_goal result");
+    let snapshot: serde_json::Value = serde_json::from_str(&content).unwrap();
+    assert_eq!(snapshot["continuation"]["state"], "stopped");
+    assert_eq!(snapshot["continuation"]["unit"], "tokens");
+    assert_eq!(snapshot["continuation"]["total"], 7);
+    assert_eq!(snapshot["continuation"]["remaining"], 3);
+    assert_eq!(snapshot["continuation"]["reason"], "token budget exhausted");
+}
+
 /// The JSONL metadata sidecar a session's snapshots are appended to
 /// (mirrors `session_store`'s private sidecar path).
 fn meta_sidecar(root: &std::path::Path, session: &str) -> std::path::PathBuf {

@@ -1891,9 +1891,10 @@
   }
   .queue-bar .queue-toggle:hover { background: #f6e7b8; }
 
-  /* GoalBar：输入区上方紧凑固定一行（与 TUI 固定 GoalBar 对齐）。单行
-     省略号截断，只读展示；更新走 SSE GoalUpdated + GET /goal 幂等刷新。
-     点击 / Enter / Space 切换下方的展开面板（一行形态不变，只加手型）。 */
+  /* GoalBar：输入区上方紧凑固定一行（与 TUI 固定 GoalBar 对齐）。左侧目标
+     单行省略号截断，右侧续跑状态常显（预算/等待后台/停止原因），窄屏换行
+     保证可读；点击 / Enter / Space 切换下方展开面板看完整目标正文。
+     更新走 SSE GoalUpdated/GoalContinuation + GET /goal 幂等刷新。 */
   .goal-bar {
     font-size: 12px;
     color: var(--base1);
@@ -1907,6 +1908,45 @@
     flex: 0 0 auto;
     line-height: 1.5;
     cursor: pointer;
+    display: flex;
+    align-items: baseline;
+    gap: 0;
+    min-width: 0;
+  }
+  .goal-bar-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .goal-bar-cont {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .goal-bar[data-cont-state="waiting"] .goal-bar-cont { color: var(--orange); }
+  .goal-bar[data-cont-state="stopped"] .goal-bar-cont { color: var(--status-red); }
+  @media (max-width: 640px) {
+    .goal-bar {
+      flex-wrap: wrap;
+      white-space: normal;
+      overflow: visible;
+      text-overflow: clip;
+      align-items: flex-start;
+    }
+    .goal-bar-main,
+    .goal-bar-cont {
+      flex: 1 1 100%;
+      min-width: 0;
+      white-space: normal;
+      overflow: visible;
+      text-overflow: clip;
+      overflow-wrap: anywhere;
+    }
   }
   .goal-bar.open { border-color: var(--blue); }   /* 与 tasks-toggle-bar.open 同一套展开提示 */
 
@@ -1930,6 +1970,8 @@
   .goal-panel-row + .goal-panel-row { margin-top: 6px; }
   .goal-panel-label, .goal-panel-foot { font-size: 11px; color: var(--base01); }
   .goal-panel-blocked, .goal-panel-blocked .goal-panel-label { color: var(--status-red); }
+  .goal-panel-cont[data-cont-state="stopped"],
+  .goal-panel-cont[data-cont-state="stopped"] .goal-panel-label { color: var(--status-red); }
 
   /* 斜杠命令补全菜单：输入框上方浮出（absolute 钉在 composer 顶部外侧），
      不占布局、不随消息滚动。Solarized Light：base2 底、base1 边框、

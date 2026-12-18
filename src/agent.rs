@@ -819,6 +819,215 @@ pub fn goal_snapshot_json(goal: &GoalSnapshot) -> String {
     serde_json::to_string_pretty(goal).unwrap_or_else(|_| goal_projection_text(goal))
 }
 
+/// Lifecycle state of the live-only Goal continuation driver. `waiting`
+/// means a new automatic turn is suspended by this session's own
+/// non-detached background work; `stopped` always carries the readable
+/// reason it last stopped for. `off` means it was never armed (or is
+/// explicitly unlimited/never used); it is not an error state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GoalContinuationState {
+    #[default]
+    Off,
+    Armed,
+    Waiting,
+    Stopped,
+}
+
+impl GoalContinuationState {
+    pub fn label(self) -> &'static str {
+        match self {
+            GoalContinuationState::Off => "off",
+            GoalContinuationState::Armed => "armed",
+            GoalContinuationState::Waiting => "waiting",
+            GoalContinuationState::Stopped => "stopped",
+        }
+    }
+}
+
+/// What a continuation limit counts. `tokens` is the net-new token cap
+/// (input growth over the already-covered baseline plus each charged
+/// request's output once); `turns` counts only the FIRST actual provider
+/// request of each new automatic Goal turn (tool loops, user/background
+/// turns and maintenance resumes are free, and the last turn finishes
+/// naturally).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GoalContinuationUnit {
+    Tokens,
+    Turns,
+}
+
+impl GoalContinuationUnit {
+    pub fn label(self) -> &'static str {
+        match self {
+            GoalContinuationUnit::Tokens => "tokens",
+            GoalContinuationUnit::Turns => "turns",
+        }
+    }
+}
+
+/// Queryable/wire projection of the runner-local Goal continuation driver.
+/// Serialized exactly as the web contract expects:
+/// `{state, unit, total, remaining, reason}` with explicit nulls.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalContinuation {
+    pub state: GoalContinuationState,
+    pub unit: Option<GoalContinuationUnit>,
+    pub total: Option<u64>,
+    pub remaining: Option<u64>,
+    pub reason: Option<String>,
+}
+
+impl Default for GoalContinuation {
+    fn default() -> Self {
+        Self::off()
+    }
+}
+
+impl GoalContinuation {
+    pub fn off() -> Self {
+        Self {
+            state: GoalContinuationState::Off,
+            unit: None,
+            total: None,
+            remaining: None,
+            reason: None,
+        }
+    }
+
+    pub fn is_off(&self) -> bool {
+        self.state == GoalContinuationState::Off
+    }
+
+    /// One-line human description shared by the REPL, TUI GoalBar and `/goal`.
+    /// The reason is already a readable short string (never provider error
+    /// details), so it is safe to show verbatim.
+    pub fn describe(&self) -> String {
+        let budget = match (self.unit, self.total, self.remaining) {
+            (Some(unit), Some(total), Some(remaining)) => {
+                format!("{} {remaining}/{total}", unit.label())
+            }
+            (Some(unit), Some(total), None) => format!("{} {total}", unit.label()),
+            _ => "unlimited".to_owned(),
+        };
+        match self.state {
+            GoalContinuationState::Off => "off".to_owned(),
+            GoalContinuationState::Armed => format!("armed ({budget})"),
+            GoalContinuationState::Waiting => {
+                format!("waiting for background work ({budget})")
+            }
+            GoalContinuationState::Stopped => format!(
+                "stopped: {} ({budget})",
+                self.reason.as_deref().unwrap_or("stopped")
+            ),
+        }
+    }
+}
+
+/// A `/goal continue` budget choice. Bare numbers, a `t` suffix and the
+/// `k`/`m`/`b` decimal shorthands count net-new tokens; an `r` suffix counts
+/// automatic turns; omitted means unlimited. Arming again replaces this
+/// budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoalContinuationBudget {
+    Unlimited,
+    Tokens(u64),
+    Turns(u64),
+}
+
+impl From<Option<u64>> for GoalContinuationBudget {
+    fn from(value: Option<u64>) -> Self {
+        match value {
+            Some(tokens) => GoalContinuationBudget::Tokens(tokens),
+            None => GoalContinuationBudget::Unlimited,
+        }
+    }
+}
+
+impl GoalContinuationBudget {
+    /// Parse the text after `/goal continue`: empty = unlimited, a positive
+    /// integer is tokens (legacy), `Nt` is tokens and `Nr` is turns.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Ok(GoalContinuationBudget::Unlimited);
+        }
+        let (digits, suffix) = match raw.as_bytes().last() {
+            Some(byte) if byte.is_ascii_alphabetic() => {
+                (&raw[..raw.len() - 1], Some(byte.to_ascii_lowercase()))
+            }
+            _ => (raw, None),
+        };
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(Self::usage());
+        }
+        let value: u64 = digits.parse().map_err(|_| Self::usage())?;
+        if value == 0 {
+            return Err(Self::usage());
+        }
+        match suffix {
+            Some(b'r') => Ok(GoalContinuationBudget::Turns(value)),
+            Some(b't') | None => Ok(GoalContinuationBudget::Tokens(value)),
+            // Decimal shorthand for token counts: k/m/b (case-insensitive).
+            // checked_mul fails closed on overflow; zero was rejected above.
+            Some(b'k' | b'm' | b'b') => {
+                let multiplier: u64 = match suffix {
+                    Some(b'k') => 1_000,
+                    Some(b'm') => 1_000_000,
+                    Some(b'b') => 1_000_000_000,
+                    _ => unreachable!(),
+                };
+                value
+                    .checked_mul(multiplier)
+                    .map(GoalContinuationBudget::Tokens)
+                    .ok_or_else(Self::usage)
+            }
+            Some(_) => Err(Self::usage()),
+        }
+    }
+
+    pub fn unit(self) -> Option<GoalContinuationUnit> {
+        match self {
+            GoalContinuationBudget::Unlimited => None,
+            GoalContinuationBudget::Tokens(_) => Some(GoalContinuationUnit::Tokens),
+            GoalContinuationBudget::Turns(_) => Some(GoalContinuationUnit::Turns),
+        }
+    }
+
+    pub fn total(self) -> Option<u64> {
+        match self {
+            GoalContinuationBudget::Unlimited => None,
+            GoalContinuationBudget::Tokens(value) | GoalContinuationBudget::Turns(value) => {
+                Some(value)
+            }
+        }
+    }
+
+    fn usage() -> String {
+        "goal continuation budget must be a positive integer (tokens) with optional k/m/b shorthand or t suffix, or `<n>r` (automatic turns), e.g. 100000, 100000t, 500m, 2b, or 10r".to_owned()
+    }
+}
+
+/// `get_goal` output: every existing snapshot field unchanged, plus the
+/// live continuation projection as one extra `continuation` key. CAS and
+/// the no-goal message semantics are untouched.
+pub fn goal_snapshot_with_continuation_json(
+    goal: &GoalSnapshot,
+    continuation: &GoalContinuation,
+) -> String {
+    let mut value = match serde_json::to_value(goal) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => return goal_snapshot_json(goal),
+    };
+    value.insert(
+        "continuation".into(),
+        serde_json::to_value(continuation).unwrap_or(serde_json::Value::Null),
+    );
+    serde_json::to_string_pretty(&serde_json::Value::Object(value))
+        .unwrap_or_else(|_| goal_projection_text(goal))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolSpec {
     pub name: String,
@@ -942,6 +1151,12 @@ pub enum AgentEvent {
     /// user prompt.
     GoalUpdated {
         goal: Option<GoalSnapshot>,
+    },
+    /// The live Goal continuation driver changed state, remaining balance
+    /// or stop reason. Presentation only (in-memory log + live subscribers);
+    /// the web SSE payload is the continuation object itself.
+    GoalContinuation {
+        continuation: GoalContinuation,
     },
 }
 
@@ -1135,6 +1350,16 @@ pub enum SessionEntry {
     /// `goal.revision`, and the latest entry wins on resume/fork.
     GoalUpdated {
         goal: Option<GoalSnapshot>,
+    },
+    /// Minimal persisted fact of the live-only Goal continuation driver.
+    /// Never projected into model context, never bumps the goal revision,
+    /// and a fork only folds its OWN rows (after its `ForkedFrom` marker),
+    /// so a child never inherits a parent's continuation permission. The
+    /// runner appends it only on arming/stopping transitions — never per
+    /// provider request. After a restart an `armed` row is read as
+    /// `stopped` ("interrupted by restart"): a restart never re-executes.
+    GoalContinuation {
+        continuation: GoalContinuation,
     },
 }
 
@@ -1503,6 +1728,13 @@ pub struct Agent {
     /// "never set" from "cleared", so the provider context can override a
     /// stale compaction summary that still mentions the old goal.
     goal_cleared: bool,
+    /// Goal continuation fact restored from the store for a head-only resume
+    /// (it may precede the newest compaction and be absent from the loaded
+    /// head). Stop-display state only: the runner never derives permission
+    /// from it, so a restart can never re-authorize the driver. `Some(off)`
+    /// means "restored, no own persisted fact"; `None` = no projection was
+    /// supplied and the runner folds its own history rows instead.
+    goal_continuation_projection: Option<GoalContinuation>,
     /// Exact physical located keys of the persisted history, aligned 1:1
     /// with `history` (`None` = the entry has no located key: legacy/test
     /// in-memory entries, entries pushed without a location).
@@ -1581,6 +1813,7 @@ impl Agent {
             compaction_reminder: None,
             goal: None,
             goal_cleared: false,
+            goal_continuation_projection: None,
             entry_locations: Vec::new(),
             inherited: 0,
             older_route: None,
@@ -2030,6 +2263,7 @@ impl Agent {
         let (goal, cleared) = Self::fold_goal(&history);
         self.goal = goal;
         self.goal_cleared = cleared;
+        self.goal_continuation_projection = None;
         self.entry_locations = vec![None; history.len()];
         self.inherited = 0;
         self.older_route = None;
@@ -2067,6 +2301,23 @@ impl Agent {
             self.goal_cleared = goal.is_none();
             self.goal = goal;
         }
+    }
+
+    /// Restore the Goal continuation stop display from a persisted store
+    /// fact for a head-only resume (the fact may sit before the newest
+    /// compaction, outside the loaded head). Projection state only: no
+    /// history entry is fabricated and it never re-authorizes the live
+    /// driver. `None` means the store found no own fact, which restores as
+    /// `off` (distinct from never calling this method, which lets the runner
+    /// fold the continuation rows it did load).
+    pub fn restore_goal_continuation_projection(&mut self, fact: Option<GoalContinuation>) {
+        self.goal_continuation_projection = Some(fact.unwrap_or_else(GoalContinuation::off));
+    }
+
+    /// The store-restored continuation fact for a head-only resume, when one
+    /// was supplied (`None` = fold the loaded history rows instead).
+    pub(crate) fn goal_continuation_projection(&self) -> Option<&GoalContinuation> {
+        self.goal_continuation_projection.as_ref()
     }
 
     /// Restore the exact physical located keys aligned with the history
@@ -2165,7 +2416,8 @@ impl Agent {
                 | SessionEntry::BackgroundCompletion { .. }
                 | SessionEntry::ForkedFrom { .. }
                 | SessionEntry::Error { .. }
-                | SessionEntry::GoalUpdated { .. } => {}
+                | SessionEntry::GoalUpdated { .. }
+                | SessionEntry::GoalContinuation { .. } => {}
             }
         }
         history
@@ -2440,6 +2692,9 @@ impl Agent {
                 // Goal updates are projected at the front of context();
                 // replaying them here would duplicate the projection.
                 SessionEntry::GoalUpdated { .. } => {}
+                // Continuation facts are runner audit state, never provider
+                // input (and never part of the model dialogue).
+                SessionEntry::GoalContinuation { .. } => {}
             }
         }
         items

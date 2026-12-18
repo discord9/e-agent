@@ -8,7 +8,7 @@ Use it as a one-shot CLI command, an interactive terminal UI (default with no pr
 a line-based REPL (`--repl`), or a local web UI + HTTP API (`e-agent web`). SQLite is the default session backend;
 JSONL and GreptimeDB are selectable in `[session]` (see [SQLite session backend](#sqlite-session-backend)). Built-in tools cover workspace files, notes,
 shell/background work, and main-session delegation; local stdio MCP servers can add tools.
-Background and subagent completions arrive when they finish. Goal continuation is armed only by `/goal continue [N]`
+Background and subagent completions arrive when they finish. Goal continuation is armed only by `/goal continue`
 — active goals and restarts never arm it (see [Session goals](#session-goals)).
 
 ## Quick start
@@ -281,14 +281,48 @@ profile's context window, the agent also compacts automatically at 80% usage.
 
 ## Session goals
 
-`/goal set <text>` records an objective. `/goal continue [N]` arms continuation for an active goal only:
-N is an optional positive integer cumulative budget of input + output tokens, omitted means unlimited;
-arming again replaces the budget (never adds to it), and `/goal pause` / `/goal clear` stop it. Active
-goals and `/goal resume` never arm continuation, and neither the arming nor the remaining budget
-survives a restart. In the web UI the goal bar stays one compact line; click it
-(or focus it and press Enter / Space) to expand the whole goal — objective, the latest progress, the
-blocked reason, every success criterion, and the evidence collected so far — and click it again to
-collapse.
+`/goal set <text>` records an objective. `/goal` shows the objective/status/revision together with the
+live continuation state (armed / waiting for background work / stopped: reason), its remaining balance
+and unit. The goal itself is durable; continuation is a separate, live-only driver and never changes the
+goal revision.
+
+`/goal continue [BUDGET]` arms continuation for an ACTIVE goal only. An inactive or invalid command is
+never silent: queuing is not applying, so the runner answers at its next safe point with a real error.
+Accepted budgets are:
+
+- a bare positive integer or `<N>t` — a **net-new token** budget (also `<N>k` / `<N>m` / `<N>b` for
+  decimal thousand / million / billion tokens, case-insensitive; overflow, zero and mixed suffixes are
+  rejected), e.g. `100000`, `100000t`, `10k`, `500m`, `2b`;
+- `<N>r` — an **automatic turn** budget, e.g. `10r`;
+- omitted — unlimited.
+
+Arming again **replaces** the budget (never adds to it). `/goal pause`, `/goal clear`, goal completion,
+Cancel, provider failure and limit exhaustion stop it and keep the readable stop reason. An ordinary user
+prompt or successful compaction never cancels it.
+
+Turn budgets count only the FIRST actual provider request of each new automatic Goal turn: a tool loop
+inside that turn, a user/background turn, and a same-turn maintenance resume are free, and the last
+allowed turn finishes naturally. Token budgets are charged as **estimated net-new work**, not as an API
+bill: at arm/reset existing history is a free baseline; each charged request costs its input growth over
+the already-covered baseline plus its output once. Repeated context and previously charged output
+re-entering input cost nothing, compaction neither refunds nor re-charges old history (the next request
+after a successful compaction establishes the new baseline), and non-Goal requests/user interjections
+never move the baseline (their new tokens count when a Goal request first processes them). This is an
+aggregate-usage estimate: providers expose no token-level "already seen" flag, so it ignores cache-hit
+fields, credits reported `reasoning_tokens` as not replayed context (when a provider omits them, full
+output is credited — a documented approximation), and cannot separate tokens inside one aggregate input
+count exactly. Missing usage on a charged (capped) request stops continuation fail-closed. Normal API
+usage statistics are unchanged.
+
+Continuation never survives a restart: the runner persists only a minimal continuation fact on
+arming/stopping (never in model context, never per request, never inherited by a fork); after a restart
+the state reads `stopped: interrupted by restart` and nothing is re-executed. State, remaining balance and
+stop reason are queryable through the shared session handle (REPL, TUI including attached subagents), the
+web `GET /api/sessions/{id}/goal` (`continuation` beside `goal`), SSE `GoalContinuation` frames (payload
+is the same object) and the model's `get_goal` tool (`continuation` beside the unchanged snapshot
+fields). The web UI goal bar stays one compact line; click it (or focus it and press Enter / Space) to
+expand the whole goal — objective, the latest progress, the blocked reason, every success criterion, the
+evidence collected so far — and click it again to collapse.
 
 ## Session output receipts (`eout1`) and `read_output`
 
@@ -349,6 +383,8 @@ The `/api` surface (JSON except SSE):
 | POST | `/api/sessions/{id}/fork` | fork at a turn boundary into a `fork-…` session |
 | POST | `/api/sessions/{id}/cancel` | release: preempt the in-flight turn without ending the session (with no queued messages, a waiting session returns to idle and stays usable) |
 | POST | `/api/sessions/{id}/compact` | request compaction |
+| GET | `/api/sessions/{id}/goal` | committed goal snapshot (or `null`) beside live `continuation` `{state, unit, total, remaining, reason}` |
+| POST | `/api/sessions/{id}/goal` | `set` / `pause` / `resume` / `clear`, or `continue` with positive `budget` (tokens) or `turns` (mutually exclusive; neither = unlimited) |
 | GET | `/api/models` | switchable model profile names |
 | GET | `/api/pet/config` | live desktop pet sprite settings |
 | GET | `/api/pet/sprite` | configured local sprite-sheet bytes |

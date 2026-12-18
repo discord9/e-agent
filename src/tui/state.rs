@@ -212,6 +212,11 @@ pub(crate) struct TuiState {
     /// from GoalUpdated events and seeded at startup; drives the fixed
     /// GoalBar row (`None` = no goal / cleared).
     pub(crate) goal: Option<crate::agent::GoalSnapshot>,
+    /// Live Goal continuation projection mirrored from GoalContinuation
+    /// events and seeded from the handle at startup/attach; always rendered
+    /// in the fixed GoalBar row together with the goal (state, remaining
+    /// balance, stop reason).
+    pub(crate) goal_continuation: crate::agent::GoalContinuation,
     /// Transient projection of prompts accepted while a turn is in flight.
     /// Consumption removes one item from the front; this is never persisted.
     pub(crate) queued: std::collections::VecDeque<String>,
@@ -774,6 +779,7 @@ impl TuiState {
             }
             state.push_agent_event(event);
         }
+        state.goal_continuation = handle.goal_continuation();
         state.follow();
         if !finished {
             state.busy = Some(BusyState::thinking());
@@ -2118,6 +2124,12 @@ impl TuiState {
                     None => self.push_line("goal cleared".to_owned(), LineKind::Dim),
                 }
             }
+            AgentEvent::GoalContinuation { continuation } => {
+                // Fixed GoalBar state only: the runner already emits one
+                // Display line per arm/stop transition; replaying this event
+                // must not duplicate scrollback lines.
+                self.goal_continuation = continuation;
+            }
             AgentEvent::Usage { context_input, .. } => {
                 self.tokens_context = context_input;
             }
@@ -2351,6 +2363,9 @@ pub(crate) fn session_entry_to_lines(entry: &SessionEntry) -> Vec<DisplayLine> {
             kind: LineKind::Dim,
             collapsed_summary: None,
         }],
+        // Continuation facts are runner state, not transcript text; the
+        // effective projection is seeded via GoalContinuation events/query.
+        SessionEntry::GoalContinuation { .. } => Vec::new(),
     }
 }
 

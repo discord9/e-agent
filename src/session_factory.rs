@@ -1289,6 +1289,12 @@ impl SessionFactory {
         // `GoalUpdated` is never inside the summary: restore the newest goal in
         // the ancestry so a resumed goal (or its clear tombstone) survives.
         agent.restore_goal_projection(store.latest_goal(&self.root, &session).await?);
+        // The continuation fact may sit before the newest compaction too. It
+        // restores only the stopped display (never permission), from THIS
+        // session's own physical rows after its newest ForkedFrom boundary.
+        agent.restore_goal_continuation_projection(
+            store.latest_goal_continuation(&self.root, &session).await?,
+        );
         // Capture the request head AFTER the history restore: its goal fields
         // must carry the session's live folded goal (not the pre-restore
         // "never set" state) so a fork's first request projects the exact
@@ -4576,6 +4582,322 @@ mod fork_marker_tests {
             }],
             "an explicit 1-based `at` is resolved, then pinned by row"
         );
+    }
+
+    fn active_goal_entry() -> SessionEntry {
+        SessionEntry::GoalUpdated {
+            goal: Some(
+                crate::agent::create_goal(None, "resumed continuation goal".into(), vec![])
+                    .unwrap(),
+            ),
+        }
+    }
+
+    fn test_backends(root: &std::path::Path) -> Vec<(&'static str, crate::config::SessionBackend)> {
+        let mut backends = vec![("jsonl", crate::config::SessionBackend::Jsonl)];
+        #[cfg(feature = "sqlite")]
+        backends.push((
+            "sqlite",
+            crate::config::SessionBackend::Sqlite {
+                path: Some(root.join("sessions.db").to_string_lossy().into_owned()),
+            },
+        ));
+        backends
+    }
+
+    async fn assert_head_only_restores_continuation(
+        fact: crate::agent::GoalContinuation,
+        expected_reason: &str,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let entries = vec![
+            active_goal_entry(),
+            SessionEntry::GoalContinuation {
+                continuation: fact.clone(),
+            },
+            compaction("head summary"),
+            user("post-compaction q"),
+            assistant("post-compaction a"),
+        ];
+        for (label, backend) in test_backends(&root) {
+            let session = format!("head-only-continuation-{label}");
+            let store = crate::session_store::SessionStore::connect(&backend, &root, &session)
+                .await
+                .unwrap();
+            store.append(&root, &session, &entries).await.unwrap();
+            let factory = SessionFactory::test_factory_with_backend(root.clone(), backend.clone());
+            let build = factory
+                .build(
+                    &session,
+                    None,
+                    None,
+                    IdlePolicy::WaitForInput,
+                    UnfinishedPolicy::Preserve,
+                )
+                .await
+                .expect("the head-only resume builds");
+            let restored = build.handle.goal_continuation();
+            assert_eq!(
+                restored.state,
+                crate::agent::GoalContinuationState::Stopped,
+                "{label}"
+            );
+            assert_eq!(restored.unit, fact.unit, "{label}");
+            assert_eq!(restored.total, fact.total, "{label}");
+            assert_eq!(restored.remaining, fact.remaining, "{label}");
+            assert_eq!(restored.reason.as_deref(), Some(expected_reason), "{label}");
+            // The fact really sits below the newest compaction (outside the
+            // loaded head) and the restore fabricated/modified nothing.
+            let head = store.load_head_located(&root, &session).await.unwrap();
+            assert!(
+                !head
+                    .entries
+                    .iter()
+                    .any(|entry| matches!(entry, SessionEntry::GoalContinuation { .. })),
+                "{label}: head={:?}",
+                head.entries
+            );
+            let stored = store.load(&root, &session).await.unwrap().entries;
+            assert_eq!(stored, entries, "{label}: restore must not rewrite rows");
+            drop(build);
+        }
+    }
+
+    #[tokio::test]
+    async fn head_only_resume_restores_pre_compaction_armed_continuation_as_stopped() {
+        assert_head_only_restores_continuation(
+            crate::agent::GoalContinuation {
+                state: crate::agent::GoalContinuationState::Armed,
+                unit: Some(crate::agent::GoalContinuationUnit::Tokens),
+                total: Some(100),
+                remaining: Some(40),
+                reason: None,
+            },
+            "interrupted by restart",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn head_only_resume_restores_pre_compaction_stopped_continuation_reason() {
+        assert_head_only_restores_continuation(
+            crate::agent::GoalContinuation {
+                state: crate::agent::GoalContinuationState::Stopped,
+                unit: Some(crate::agent::GoalContinuationUnit::Turns),
+                total: Some(3),
+                remaining: Some(2),
+                reason: Some("cancelled".into()),
+            },
+            "cancelled",
+        )
+        .await;
+    }
+
+    /// A fork never inherits a continuation fact: zero-copy children store no
+    /// parent rows (and the lookup never walks the ancestor), and a copy-based
+    /// layout's copied parent prefix sits at/below its `ForkedFrom` marker.
+    #[tokio::test]
+    async fn forks_do_not_inherit_a_continuation_fact() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let parent_fact = crate::agent::GoalContinuation {
+            state: crate::agent::GoalContinuationState::Stopped,
+            unit: Some(crate::agent::GoalContinuationUnit::Tokens),
+            total: Some(9),
+            remaining: Some(4),
+            reason: Some("token budget exhausted".into()),
+        };
+        let own_fact = crate::agent::GoalContinuation {
+            state: crate::agent::GoalContinuationState::Stopped,
+            unit: Some(crate::agent::GoalContinuationUnit::Turns),
+            total: Some(1),
+            remaining: Some(1),
+            reason: Some("turn limit reached".into()),
+        };
+        for (label, backend) in test_backends(&root) {
+            // Zero-copy fork: the child stores only its frozen goal + marker
+            // (never the parent's fact), and the lookup never traverses the
+            // ancestor.
+            let parent = format!("fork-cont-parent-{label}");
+            let child = format!("fork-cont-child-{label}");
+            let parent_entries = vec![
+                active_goal_entry(),
+                SessionEntry::GoalContinuation {
+                    continuation: parent_fact.clone(),
+                },
+                user("parent q"),
+                assistant("parent a"),
+            ];
+            let store = crate::session_store::SessionStore::connect(&backend, &root, &parent)
+                .await
+                .unwrap();
+            store.append(&root, &parent, &parent_entries).await.unwrap();
+            let factory = SessionFactory::test_factory_with_backend(root.clone(), backend.clone());
+            let fork = factory
+                .build_fork(
+                    &child,
+                    parent.clone(),
+                    None,
+                    IdlePolicy::WaitForInput,
+                    UnfinishedPolicy::Preserve,
+                )
+                .await
+                .expect("the fork builds");
+            drop(fork);
+            let child_store = crate::session_store::SessionStore::connect(&backend, &root, &child)
+                .await
+                .unwrap();
+            assert_eq!(
+                child_store
+                    .latest_goal_continuation(&root, &child)
+                    .await
+                    .unwrap(),
+                None,
+                "{label}: a zero-copy fork must not inherit the parent fact"
+            );
+            let child_rows = child_store.load(&root, &child).await.unwrap().entries;
+            assert!(
+                !child_rows
+                    .iter()
+                    .any(|entry| matches!(entry, SessionEntry::GoalContinuation { .. })),
+                "{label}: the child stores no continuation row: {child_rows:?}"
+            );
+            let child_build = factory
+                .build(
+                    &child,
+                    None,
+                    None,
+                    IdlePolicy::WaitForInput,
+                    UnfinishedPolicy::Preserve,
+                )
+                .await
+                .expect("the zero-copy child head-only resume builds");
+            assert!(
+                child_build.handle.goal_continuation().is_off(),
+                "{label}: {:?}",
+                child_build.handle.goal_continuation()
+            );
+            drop(child_build);
+
+            // Copy-based fork layout: the copied parent prefix (with the
+            // parent's fact) sits below the ForkedFrom marker; only the
+            // child's own fact after the marker counts, even when head-only
+            // resume hides both behind its own compaction.
+            let copy = format!("copy-cont-child-{label}");
+            let copy_rows = vec![
+                user("copied parent q"),
+                active_goal_entry(),
+                SessionEntry::GoalContinuation {
+                    continuation: parent_fact.clone(),
+                },
+                SessionEntry::ForkedFrom {
+                    source: "old-parent".into(),
+                    at: None,
+                    event_time: None,
+                    seq: Some(2),
+                },
+                user("child q"),
+                assistant("child a"),
+                SessionEntry::GoalContinuation {
+                    continuation: own_fact.clone(),
+                },
+                compaction("child head summary"),
+                user("post compact q"),
+                assistant("post compact a"),
+            ];
+            let copy_store = crate::session_store::SessionStore::connect(&backend, &root, &copy)
+                .await
+                .unwrap();
+            copy_store.append(&root, &copy, &copy_rows).await.unwrap();
+            assert_eq!(
+                copy_store
+                    .latest_goal_continuation(&root, &copy)
+                    .await
+                    .unwrap(),
+                Some(own_fact.clone()),
+                "{label}: only the child's own post-marker fact counts"
+            );
+            let copy_build = factory
+                .build(
+                    &copy,
+                    None,
+                    None,
+                    IdlePolicy::WaitForInput,
+                    UnfinishedPolicy::Preserve,
+                )
+                .await
+                .expect("the copy-fork head-only resume builds");
+            let restored = copy_build.handle.goal_continuation();
+            assert_eq!(
+                restored.state,
+                crate::agent::GoalContinuationState::Stopped,
+                "{label}"
+            );
+            assert_eq!(restored.unit, own_fact.unit, "{label}");
+            assert_eq!(restored.total, Some(1), "{label}");
+            assert_eq!(restored.remaining, Some(1), "{label}");
+            assert_eq!(
+                restored.reason.as_deref(),
+                Some("turn limit reached"),
+                "{label}"
+            );
+            drop(copy_build);
+
+            // A copy-based fork with ONLY the copied parent fact must read
+            // `off`, never the parent's stop display.
+            let inherited_only = format!("copy-cont-parent-only-{label}");
+            let inherited_rows = vec![
+                user("copied parent q"),
+                active_goal_entry(),
+                SessionEntry::GoalContinuation {
+                    continuation: parent_fact.clone(),
+                },
+                SessionEntry::ForkedFrom {
+                    source: "old-parent".into(),
+                    at: None,
+                    event_time: None,
+                    seq: Some(1),
+                },
+                user("child q"),
+                assistant("child a"),
+                compaction("child head summary 2"),
+                user("post q"),
+                assistant("post a"),
+            ];
+            let inherited_store =
+                crate::session_store::SessionStore::connect(&backend, &root, &inherited_only)
+                    .await
+                    .unwrap();
+            inherited_store
+                .append(&root, &inherited_only, &inherited_rows)
+                .await
+                .unwrap();
+            assert_eq!(
+                inherited_store
+                    .latest_goal_continuation(&root, &inherited_only)
+                    .await
+                    .unwrap(),
+                None,
+                "{label}: a fact below the ForkedFrom boundary is inherited, not own"
+            );
+            let inherited_build = factory
+                .build(
+                    &inherited_only,
+                    None,
+                    None,
+                    IdlePolicy::WaitForInput,
+                    UnfinishedPolicy::Preserve,
+                )
+                .await
+                .expect("the inherited-only copy-fork resume builds");
+            assert!(
+                inherited_build.handle.goal_continuation().is_off(),
+                "{label}: {:?}",
+                inherited_build.handle.goal_continuation()
+            );
+            drop(inherited_build);
+        }
     }
 }
 

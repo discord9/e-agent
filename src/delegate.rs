@@ -1271,6 +1271,14 @@ impl Delegate {
                     .await
                     .map_err(|e| format!("subagent failed: {e:#}"))?,
             );
+            // Same for the continuation stop display: only this session's own
+            // persisted fact, never an ancestor's, and it never re-arms.
+            agent.restore_goal_continuation_projection(
+                store
+                    .latest_goal_continuation(&persist.root, &persist.session_id)
+                    .await
+                    .map_err(|e| format!("subagent failed: {e:#}"))?,
+            );
         }
         let own_recovery = if resumed {
             store

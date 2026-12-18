@@ -350,6 +350,7 @@ pub(crate) fn entry_kind(entry: &SessionEntry) -> &'static str {
         SessionEntry::ForkedFrom { .. } => "forked_from",
         SessionEntry::Error { .. } => "error",
         SessionEntry::GoalUpdated { .. } => "goal_updated",
+        SessionEntry::GoalContinuation { .. } => "goal_continuation",
     }
 }
 
@@ -3308,6 +3309,67 @@ impl SessionStore {
         name: &str,
     ) -> Result<Option<Option<crate::agent::GoalSnapshot>>> {
         self.fork_goal_before(root, name, i64::MAX).await
+    }
+
+    /// The newest Goal continuation fact stored in THIS physical session's
+    /// OWN rows — never an ancestor's and never an inherited prefix.
+    ///
+    /// A copy-based fork copied the parent prefix into its own rows BELOW its
+    /// `ForkedFrom` marker, so a fact at or below the session's newest marker
+    /// is not its own; a zero-copy child stores no parent rows at all (its
+    /// inherited prefix lives in the ancestor and is never traversed here).
+    /// Each backend answers with the bounded kind-query path (`entry_kind`),
+    /// a single streaming JSONL pass, one `LIMIT 1` row per kind — never a
+    /// full transcript and never a fabricated history entry. The result is
+    /// display-only: a restart restores the stop reason/balance, never the
+    /// armed permission.
+    pub async fn latest_goal_continuation(
+        &self,
+        root: &Path,
+        name: &str,
+    ) -> Result<Option<crate::agent::GoalContinuation>> {
+        match self {
+            SessionStore::Jsonl => Session::latest_goal_continuation(root, name),
+            #[cfg(feature = "greptime")]
+            SessionStore::Greptime { session, .. } => {
+                let marker = session.latest_kind_before("forked_from", i64::MAX).await?;
+                let Some((seq, entry)) = session
+                    .latest_kind_before("goal_continuation", i64::MAX)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                if marker.is_some_and(|(marker_seq, _)| seq <= marker_seq) {
+                    return Ok(None);
+                }
+                Ok(match entry {
+                    SessionEntry::GoalContinuation { continuation } => Some(continuation),
+                    _ => None,
+                })
+            }
+            #[cfg(feature = "sqlite")]
+            SessionStore::Sqlite { session, .. } => {
+                let session = session.lock().await;
+                let marker = session
+                    .latest_kind_before("forked_from", i64::MAX)
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                let Some((seq, entry)) = session
+                    .latest_kind_before("goal_continuation", i64::MAX)
+                    .await
+                    .map_err(anyhow::Error::msg)?
+                else {
+                    return Ok(None);
+                };
+                if marker.is_some_and(|(marker_seq, _)| seq <= marker_seq) {
+                    return Ok(None);
+                }
+                Ok(match entry {
+                    SessionEntry::GoalContinuation { continuation } => Some(continuation),
+                    _ => None,
+                })
+            }
+        }
     }
 
     async fn fork_goal_before(

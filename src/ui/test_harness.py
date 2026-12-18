@@ -626,6 +626,18 @@ let promptPostDeferred = false;
 let promptPostResolve = null;
 let promptPostStatus = 202;
 let promptPostNetFail = false;
+// Goal 端点桩：GET /goal 返回可配置的 {goal, continuation}；POST /goal 记录 body
+let goalGetBody = { goal: null };
+let goalGetStatus = 200;
+let goalGetDeferred = false;
+let goalGetResolveDeferred = null;
+let goalGetPlan = [];
+let goalGetPlanResolvers = [];
+let goalPostStatus = 202;
+let goalPostBody = {};
+let goalPostDeferred = false;
+let goalPostResolveDeferred = null;
+let GOAL_POSTS = [];
 let usageDashboardDelayed = false;
 let usageDashboardResolve = null;
 const usageDashboardBody = {
@@ -817,6 +829,30 @@ globalThis.fetch=(url,opts={})=>{
   }
   if(url==="/api/models") return resp(200, ["chatgpt/sol","chatgpt/terra","deepseek/flash","deepseek/high","deepseek/fast","kimi/k3"], signal);
   if(url.startsWith("/api/sessions/")&&url.endsWith("/model")&&m==="POST") return resp(200,{ok:true,model:"sol"},signal);
+  if(url.startsWith("/api/sessions/")&&url.endsWith("/goal")) {
+    if (m === "GET") {
+      if (goalGetPlan.length) {
+        const plan = goalGetPlan.shift();
+        return new Promise((resolve) => {
+          const done = () => resolve(resp(plan.status || 200, plan.body, signal));
+          goalGetPlanResolvers.push(done);
+          goalGetResolveDeferred = done;
+        });
+      }
+      if (goalGetDeferred) return new Promise((resolve) => {
+        const deferredStatus = goalGetStatus, deferredBody = goalGetBody;
+        goalGetResolveDeferred = () => resolve(resp(deferredStatus, deferredBody, signal));
+      });
+      return resp(goalGetStatus, goalGetBody, signal);
+    }
+    if (m === "POST") {
+      GOAL_POSTS.push({ url, body: opts.body });
+      if (goalPostDeferred) return new Promise((resolve) => {
+        goalPostResolveDeferred = () => resolve(resp(goalPostStatus, goalPostBody, signal));
+      });
+      return resp(goalPostStatus, goalPostBody, signal);
+    }
+  }
   if(url.startsWith("/api/sessions/")&&url.endsWith("/prompt")) {
     if (promptPostNetFail) return Promise.reject(new TypeError("network error"));
     if (promptPostDeferred) return abortable(new Promise((resolve) => { promptPostResolve = resolve; }), signal);
@@ -13230,6 +13266,783 @@ async function main(){
         && !goalPanelText.includes("进度") && !goalPanelText.includes("受阻")
         && !goalPanelText.includes("证据"), goalPanelText);
     renderGoalBar(null);                          // 收尾：把 bar/panel 归位
+
+    /* ---- Goal continuation：常显续跑状态（窄屏换行可读）、预算余额/总量/
+       单位或不限、等待后台、停止原因；面板与 /goal 共用同一文本；SSE 直传
+       payload、快照/慢 GET 不覆盖较新状态、旧服务无误报；命令解析/回执 ---- */
+    const goalRunSave = {
+      sid: state.sessionId, status: state.status, waitingInput: state.waitingInput,
+      token: state.token, epoch: sessionOpenEpoch, initSource: state.initSource,
+      prompt: elsById["promptInput"].value,
+    };
+    state.sessionId = "goal-run";
+    state.status = "Idle";
+    state.waitingInput = null;
+    state.token = "test-token";
+    state.initSource = "history";
+    const goalBarText = () => elsById["goalBar"].textContent;
+    const goalPanelDomText = () => elsById["goalPanel"].textContent;
+    const runGoalCommand = async (textCommand) => {
+      elsById["promptInput"].value = textCommand;
+      await sendPrompt();
+      await flush();
+    };
+    const lastGoalPost = () => GOAL_POSTS.length ? JSON.parse(GOAL_POSTS[GOAL_POSTS.length - 1].body) : null;
+    const resetGoalRun = (body) => {
+      renderGoalBar(null);
+      GOAL_POSTS = [];
+      goalGetDeferred = false;
+      goalGetStatus = 200;
+      goalGetBody = body || { goal: goalFull, continuation: { state: "off", unit: null, total: null, remaining: null, reason: null } };
+      goalPostStatus = 202;
+      goalPostBody = {};
+      goalPostDeferred = false;
+      goalPostResolveDeferred = null;
+      goalGetPlan = [];
+      goalGetPlanResolvers = [];
+      setBanner("");
+    };
+
+    renderGoalBar(goalFull);
+    applyGoalContinuation({ state: "off", unit: null, total: null, remaining: null, reason: null }, "live");
+    chk("goal continuation off is always shown beside the goal",
+        goalBarText().includes("续跑：关") && goalBarEl.getAttribute("data-cont-state") === "off",
+        goalBarText());
+    applyGoalContinuation({ state: "armed", unit: "tokens", total: 100000, remaining: 90000, reason: null }, "live");
+    chk("armed continuation shows remaining/total/unit",
+        goalBarText().includes("续跑：已开启")
+        && goalBarText().includes("余额 90000 / 总量 100000 tokens")
+        && goalBarText().includes("净新增 Token 预算（估算）"), goalBarText());
+    goalClick();
+    chk("expanded panel carries the same continuation summary as GoalBar",
+        goalPanelEl.hidden === false
+        && goalPanelDomText().includes("续跑：已开启（armed） · 预算 余额 90000 / 总量 100000 tokens")
+        && goalPanelEl.querySelector(".goal-panel-cont") !== null, goalPanelDomText());
+    applyGoalContinuation({ state: "waiting", unit: "turns", total: 10, remaining: 3, reason: null }, "live");
+    chk("waiting-background turns state is obvious and panel stays open",
+        goalPanelEl.hidden === false
+        && goalBarText().includes("续跑：等待后台")
+        && goalBarText().includes("余额 3 / 总量 10 回合")
+        && goalPanelDomText().includes("等待后台"), goalBarText());
+    applyGoalContinuation({ state: "stopped", unit: "tokens", total: 100000, remaining: 0,
+      reason: "token cap exhausted" }, "live");
+    chk("stopped state shows remaining/total/unit and close reason in bar+panel",
+        goalBarText().includes("续跑：已停止")
+        && goalBarText().includes("余额 0 / 总量 100000 tokens")
+        && goalBarText().includes("原因：token cap exhausted")
+        && goalPanelDomText().includes("原因：token cap exhausted"), goalBarText());
+    applyGoalContinuation({ state: "armed", unit: null, total: null, remaining: null, reason: null }, "live");
+    chk("unlimited continuation renders 不限", goalBarText().includes("预算 不限"), goalBarText());
+    const beforeInvalidCont = goalBarText();
+    chk("invalid continuation payload is ignored (never false-reported)",
+        applyGoalContinuation({ state: "bogus", unit: "tokens" }, "live") === false
+        && goalBarText() === beforeInvalidCont, goalBarText());
+    handleSSEBlock("event: GoalContinuation\ndata: "
+      + JSON.stringify({ state: "waiting", unit: "turns", total: 10, remaining: 2, reason: null }) + "\n\n",
+      state.sessionId, state.workspace.id, sessionOpenEpoch);
+    chk("SSE GoalContinuation direct payload updates bar and panel",
+        goalBarText().includes("等待后台") && goalBarText().includes("余额 2 / 总量 10 回合")
+        && goalPanelDomText().includes("等待后台"), goalBarText());
+    const newerContText = goalBarText();
+    handleSSEBlock("event: snapshot\ndata: " + JSON.stringify([
+      { type: "goal_continuation", data: { state: "armed", unit: "tokens", total: 5, remaining: 4, reason: null } },
+    ]) + "\n\n", state.sessionId, state.workspace.id, sessionOpenEpoch);
+    chk("snapshot replay does not overwrite a newer continuation state",
+        goalBarText() === newerContText, goalBarText());
+    handleSSEBlock("event: snapshot\ndata: " + JSON.stringify([
+      { type: "notice", text: "snapshot without continuation" },
+    ]) + "\n\n", state.sessionId, state.workspace.id, sessionOpenEpoch);
+    chk("snapshot without continuation does not clear known continuation",
+        goalBarText() === newerContText, goalBarText());
+    handleSSEBlock("event: resync\ndata: " + JSON.stringify([
+      { type: "goal_continuation", data: { state: "stopped", unit: "turns", total: 7, remaining: 0, reason: "cancelled" } },
+    ]) + "\n\n", state.sessionId, state.workspace.id, sessionOpenEpoch);
+    chk("resync goal_continuation maps to GoalContinuation",
+        goalBarText().includes("已停止") && goalBarText().includes("原因：cancelled"), goalBarText());
+    renderGoalBar(null);
+    chk("session switch resets continuation state and hides bar",
+        state.goalContinuation === null && goalBarEl.hidden === true
+        && goalPanelEl.textContent === "", goalBarText());
+
+    // ---- /goal continue 命令：10r=回合, 100000t/100000=token, 空=不限 ----
+    resetGoalRun();
+    renderGoalBar(goalFull);
+    await runGoalCommand("/goal continue");
+    chk("/goal continue empty posts {action:continue} and receipt says queued only",
+        JSON.stringify(lastGoalPost()) === JSON.stringify({ action: "continue" })
+        && elsById["bannerText"].textContent.includes("排队")
+        && !elsById["bannerText"].textContent.includes("已开启"),
+        JSON.stringify(lastGoalPost()) + " | " + elsById["bannerText"].textContent);
+    GOAL_POSTS = []; setBanner("");
+    await runGoalCommand("/goal continue 10r");
+    chk("/goal continue 10r posts turns:10 with queued receipt",
+        JSON.stringify(lastGoalPost()) === JSON.stringify({ action: "continue", turns: 10 })
+        && elsById["bannerText"].textContent.includes("排队")
+        && elsById["bannerText"].textContent.includes("回合上限 10"),
+        JSON.stringify(lastGoalPost()) + " | " + elsById["bannerText"].textContent);
+    GOAL_POSTS = []; setBanner("");
+    await runGoalCommand("/goal continue 100000t");
+    chk("/goal continue 100000t posts legacy token budget:100000",
+        JSON.stringify(lastGoalPost()) === JSON.stringify({ action: "continue", budget: 100000 }),
+        JSON.stringify(lastGoalPost()));
+    GOAL_POSTS = []; setBanner("");
+    await runGoalCommand("/goal continue 100000");
+    chk("/goal continue bare number posts token budget:100000",
+        JSON.stringify(lastGoalPost()) === JSON.stringify({ action: "continue", budget: 100000 }),
+        JSON.stringify(lastGoalPost()));
+    const budgetShorthand = [
+      ["10k", 10000], ["10K", 10000],
+      ["500m", 500000000], ["500M", 500000000],
+      ["2b", 2000000000], ["2B", 2000000000],
+    ];
+    for (const [arg, expectedBudget] of budgetShorthand) {
+      GOAL_POSTS = []; setBanner("");
+      await runGoalCommand("/goal continue " + arg);
+      chk("/goal continue '" + arg + "' posts numeric budget " + expectedBudget,
+          JSON.stringify(lastGoalPost()) === JSON.stringify({ action: "continue", budget: expectedBudget })
+          && elsById["bannerText"].textContent.includes("token 上限 " + expectedBudget),
+          JSON.stringify(lastGoalPost()) + " | " + elsById["bannerText"].textContent);
+    }
+    for (const badArg of ["0", "-5", "1.5", "9007199254740992", "10x", "10r 2",
+      "0k", "0m", "0b", "9007199254741k", "9007199255m", "9007199255b",
+      "10kt", "10km", "10mb", "10kb", "10rk", "10 k", "1.5m"]) {
+      GOAL_POSTS = []; setBanner("");
+      await runGoalCommand("/goal continue " + badArg);
+      chk("invalid /goal continue '" + badArg + "' gives a reason and no POST",
+          GOAL_POSTS.length === 0
+          && elsById["bannerText"].textContent.includes("正安全整数")
+          && elsById["promptInput"].value === "/goal continue " + badArg,
+          elsById["bannerText"].textContent);
+    }
+    elsById["messages"].textContent = "";
+    await runGoalCommand("/help goal");
+    chk("/help goal spells out r=回合 / t=token / k/m/b / empty=不限 and net-new budget scope",
+        allText().includes("自动回合上限") && allText().includes("token 上限")
+        && allText().includes("留空=不限")
+        && allText().includes("500m") && allText().includes("2b")
+        && allText().includes("净新增 Token 预算（估算）")
+        && allText().includes("不重复扣历史上下文")
+        && allText().includes("不是 API 账单"),
+        allText());
+
+    // ---- 排队回执 → 实际开启（观察 SSE 后升级）；旧服务不误报 ----
+    resetGoalRun({ goal: goalFull, continuation: { state: "off", unit: null, total: null, remaining: null, reason: null } });
+    renderGoalBar(goalFull);
+    await runGoalCommand("/goal continue 10r");
+    await flush();
+    const queuedReceipt = elsById["bannerText"].textContent;
+    handleSSEBlock("event: GoalContinuation\ndata: "
+      + JSON.stringify({ state: "armed", unit: "turns", total: 10, remaining: 10, reason: null }) + "\n\n",
+      state.sessionId, state.workspace.id, sessionOpenEpoch);
+    chk("continue receipt upgrades from queued to actually armed once observed",
+        queuedReceipt.includes("排队") && !queuedReceipt.includes("已开启")
+        && elsById["bannerText"].textContent.includes("已开启")
+        && elsById["bannerText"].textContent.includes("回合"),
+        queuedReceipt + " -> " + elsById["bannerText"].textContent);
+    resetGoalRun({ goal: goalFull });   // 旧服务：GET /goal 无 continuation 字段
+    renderGoalBar(goalFull);
+    await runGoalCommand("/goal continue 100000t");
+    await flush();
+    chk("old server without continuation never false-reports off/started",
+        elsById["bannerText"].textContent.includes("排队")
+        && !elsById["bannerText"].textContent.includes("已开启")
+        && state.goalContinuation === null
+        && !goalBarText().includes("续跑："),
+        elsById["bannerText"].textContent + " | " + goalBarText());
+
+    // ---- 慢 GET /goal 不覆盖较新的 SSE 续跑状态 ----
+    resetGoalRun();
+    renderGoalBar(goalFull);
+    goalGetBody = { goal: goalFull,
+      continuation: { state: "armed", unit: "tokens", total: 100, remaining: 100, reason: null } };
+    goalGetDeferred = true;
+    const slowGoalGet = fetchGoal("goal-run", state.workspace.id, sessionOpenEpoch);
+    await flush();
+    applyGoalContinuation({ state: "stopped", unit: "tokens", total: 100, remaining: 0,
+      reason: "cap gone" }, "live");
+    goalGetDeferred = false;
+    if (goalGetResolveDeferred) goalGetResolveDeferred();
+    await slowGoalGet;
+    await flush();
+    chk("slow GET /goal does not overwrite newer continuation state",
+        state.goalContinuation && state.goalContinuation.state === "stopped"
+        && goalBarText().includes("已停止") && goalBarText().includes("cap gone")
+        && !goalBarText().includes("已开启"), goalBarText());
+
+    // ---- GET goal:null + continuation.stopped 同一响应：不得被 goal 更新
+    //      代次吞掉，且 bar 即使没有 goal 也必须显示停止原因 ----
+    resetGoalRun({ goal: null,
+      continuation: { state: "stopped", unit: "tokens", total: 100, remaining: 0,
+        reason: "goal cleared" } });
+    renderGoalBar(goalFull);          // 先有旧 goal，模拟同一响应清空 goal + 停止续跑
+    await fetchGoal("goal-run", state.workspace.id, sessionOpenEpoch);
+    await flush();
+    chk("GET goal:null + continuation.stopped applies both and shows stop reason",
+        state.goalSnapshot === null
+        && state.goalContinuation && state.goalContinuation.state === "stopped"
+        && goalBarEl.hidden === false
+        && goalBarText().includes("续跑：已停止")
+        && goalBarText().includes("原因：goal cleared"),
+        goalBarText());
+    goalClick();
+    chk("continuation-only bar expands to show stop reason in panel",
+        goalPanelEl.hidden === false
+        && goalPanelDomText().includes("原因：goal cleared"),
+        goalPanelDomText());
+    goalClick();
+
+    // 旧 GET（goal:null + 旧 stopped）迟到不得覆盖更新的 live 停止原因，
+    // 也不得把续跑条隐藏掉。
+    resetGoalRun({ goal: goalFull,
+      continuation: { state: "armed", unit: "tokens", total: 100, remaining: 100, reason: null } });
+    renderGoalBar(goalFull);
+    applyGoalContinuation({ state: "armed", unit: "tokens", total: 100, remaining: 100, reason: null }, "live");
+    goalGetBody = { goal: null,
+      continuation: { state: "stopped", unit: "tokens", total: 100, remaining: 0, reason: "old stop" } };
+    goalGetDeferred = true;
+    const staleNullGet = fetchGoal("goal-run", state.workspace.id, sessionOpenEpoch);
+    await flush();
+    applyGoalContinuation({ state: "stopped", unit: "tokens", total: 100, remaining: 0,
+      reason: "newer stop" }, "live");
+    goalGetDeferred = false;
+    if (goalGetResolveDeferred) goalGetResolveDeferred();
+    await staleNullGet;
+    await flush();
+    chk("slow GET goal:null + stale stopped cannot overwrite newer live stop",
+        state.goalContinuation && state.goalContinuation.state === "stopped"
+        && goalBarEl.hidden === false
+        && goalBarText().includes("原因：newer stop")
+        && !goalBarText().includes("old stop"),
+        goalBarText());
+
+    // 旧 GET 的旧 goal 快照也不得覆盖更新 live GoalUpdated。
+    resetGoalRun();
+    renderGoalBar(goalFull);
+    goalGetBody = { goal: Object.assign({}, goalFull, { revision: 7, objective: "旧 GET 目标" }),
+      continuation: { state: "off", unit: null, total: null, remaining: null, reason: null } };
+    goalGetDeferred = true;
+    const staleGoalGet = fetchGoal("goal-run", state.workspace.id, sessionOpenEpoch);
+    await flush();
+    handleSSEBlock("event: GoalUpdated\ndata: "
+      + JSON.stringify({ goal: Object.assign({}, goalFull, { revision: 9, objective: "live 新目标" }) })
+      + "\n\n", state.sessionId, state.workspace.id, sessionOpenEpoch);
+    goalGetDeferred = false;
+    if (goalGetResolveDeferred) goalGetResolveDeferred();
+    await staleGoalGet;
+    await flush();
+    chk("slow GET goal snapshot cannot overwrite newer live GoalUpdated",
+        state.goalSnapshot && state.goalSnapshot.revision === 9
+        && goalBarText().includes("live 新目标")
+        && !goalBarText().includes("旧 GET 目标"), goalBarText());
+
+    // 早期 snapshot（同连接）的旧 goal/continuation 不得覆盖已应用的 live。
+    applyGoalContinuation({ state: "stopped", unit: "tokens", total: 100, remaining: 0,
+      reason: "newer stop" }, "live");
+    handleSSEBlock("event: snapshot\ndata: "
+      + JSON.stringify([
+        { type: "goal_updated", data: { goal: Object.assign({}, goalFull, { revision: 7, objective: "旧快照目标" }) } },
+        { type: "goal_continuation", data: { state: "armed", unit: "tokens", total: 100, remaining: 100, reason: null } },
+      ]) + "\n\n", state.sessionId, state.workspace.id, sessionOpenEpoch);
+    chk("early same-connection snapshot keeps newer live goal/continuation",
+        state.goalSnapshot && state.goalSnapshot.revision === 9
+        && goalBarText().includes("live 新目标")
+        && state.goalContinuation && state.goalContinuation.state === "stopped"
+        && goalBarText().includes("newer stop"),
+        goalBarText());
+
+    // ---- 历史 goal_continuation 条目：可读 notice，绝不落入「未知条目」JSON ----
+    renderEntry({ type: "goal_continuation",
+      continuation: { state: "stopped", unit: "tokens", total: 100, remaining: 0, reason: "cap gone" } },
+      state.acc, new Map());
+    let gcNode = elsById["messages"].children[elsById["messages"].children.length - 1];
+    const gcText = gcNode ? gcNode.textContent : "";
+    chk("history goal_continuation renders readable notice (SessionEntry shape)",
+        gcText.includes("continuation") && gcText.includes("cap gone")
+        && !gcText.includes("未知条目") && !gcText.includes('"continuation"'),
+        gcText);
+    if (gcNode) gcNode.remove();
+    renderEntry({ type: "goal_continuation",
+      data: { state: "stopped", unit: "turns", total: 5, remaining: 0, reason: "cancelled" } },
+      state.acc, new Map());
+    gcNode = elsById["messages"].children[elsById["messages"].children.length - 1];
+    const gcText2 = gcNode ? gcNode.textContent : "";
+    chk("history goal_continuation renders readable notice (AgentEvent shape)",
+        gcText2.includes("continuation") && gcText2.includes("cancelled")
+        && !gcText2.includes("未知条目"), gcText2);
+    if (gcNode) gcNode.remove();
+
+    // ---- 后端大小写口径：10R/100T 与后端一致；JS 仍拒绝不安全整数 ----
+    resetGoalRun();
+    renderGoalBar(goalFull);
+    GOAL_POSTS = []; setBanner("");
+    await runGoalCommand("/goal continue 10R");
+    chk("/goal continue 10R posts turns:10 (uppercase R matches backend)",
+        JSON.stringify(lastGoalPost()) === JSON.stringify({ action: "continue", turns: 10 })
+        && elsById["bannerText"].textContent.includes("回合上限 10"),
+        JSON.stringify(lastGoalPost()) + " | " + elsById["bannerText"].textContent);
+    GOAL_POSTS = []; setBanner("");
+    await runGoalCommand("/goal continue 100T");
+    chk("/goal continue 100T posts token budget:100 (uppercase T matches backend)",
+        JSON.stringify(lastGoalPost()) === JSON.stringify({ action: "continue", budget: 100 })
+        && elsById["bannerText"].textContent.includes("token 上限 100"),
+        JSON.stringify(lastGoalPost()) + " | " + elsById["bannerText"].textContent);
+    for (const badArg of ["9007199254740992R", "100000000000000000000T", "10RR", "10TT"]) {
+      GOAL_POSTS = []; setBanner("");
+      await runGoalCommand("/goal continue " + badArg);
+      chk("unsafe/invalid uppercase /goal continue '" + badArg + "' rejected without POST",
+          GOAL_POSTS.length === 0
+          && elsById["bannerText"].textContent.includes("正安全整数"),
+          elsById["bannerText"].textContent);
+    }
+
+    // ---- 新连接 replay（bootstrap）以新 stopped 覆盖旧缓存 armed ----
+    resetGoalRun();
+    renderGoalBar(goalFull);
+    applyGoalContinuation({ state: "armed", unit: "tokens", total: 100, remaining: 100, reason: null }, "live");
+    attachById.set("goal-run", { entries: [], replay: [
+      { event: { type: "goal_continuation",
+        data: { state: "stopped", unit: "tokens", total: 100, remaining: 0,
+          reason: "missed while disconnected" } },
+        after_head: true, transient: true },
+    ] });
+    stopSSE();
+    connectSSE("goal-run", state.workspace.id, sessionOpenEpoch, true);
+    await flush(); await flush();
+    chk("new connection bootstrap replay overrides old cached armed with new stopped",
+        state.goalContinuation && state.goalContinuation.state === "stopped"
+        && goalBarText().includes("已停止")
+        && goalBarText().includes("missed while disconnected")
+        && !goalBarText().includes("已开启"),
+        goalBarText());
+    stopSSE();
+    attachById.delete("goal-run");
+
+    // ---- 新连接没有给 continuation 基线：用当前 GET /goal 对账 ----
+    resetGoalRun();
+    renderGoalBar(goalFull);
+    applyGoalContinuation({ state: "armed", unit: "tokens", total: 100, remaining: 50, reason: null }, "live");
+    goalGetBody = { goal: goalFull,
+      continuation: { state: "stopped", unit: "tokens", total: 100, remaining: 0,
+        reason: "reconciled by get" } };
+    attachById.set("goal-run", { entries: [], replay: [] });
+    const goalGetsBeforeReconcile = FETCHES.filter((u) => String(u).endsWith("/goal")).length;
+    stopSSE();
+    connectSSE("goal-run", state.workspace.id, sessionOpenEpoch, true);
+    await flush();
+    chk("new connection without continuation baseline reconciles via current GET /goal",
+        state.goalContinuation && state.goalContinuation.state === "stopped"
+        && goalBarText().includes("reconciled by get")
+        && FETCHES.filter((u) => String(u).endsWith("/goal")).length === goalGetsBeforeReconcile + 1,
+        goalBarText() + " gets=" + (FETCHES.filter((u) => String(u).endsWith("/goal")).length - goalGetsBeforeReconcile));
+    stopSSE();
+    attachById.delete("goal-run");
+
+    // ---- SSE GoalContinuation 比 POST 202 回执更早到达：回执不得卡在排队 ----
+    resetGoalRun({ goal: goalFull,
+      continuation: { state: "off", unit: null, total: null, remaining: null, reason: null } });
+    renderGoalBar(goalFull);
+    applyGoalContinuation({ state: "off", unit: null, total: null, remaining: null, reason: null }, "live");
+    goalGetBody = { goal: goalFull,
+      continuation: { state: "armed", unit: "turns", total: 10, remaining: 10, reason: null } };
+    goalPostDeferred = true;
+    elsById["promptInput"].value = "/goal continue 10R";
+    const earlySseSend = sendPrompt();
+    await flush();
+    handleSSEBlock("event: GoalContinuation\ndata: "
+      + JSON.stringify({ state: "armed", unit: "turns", total: 10, remaining: 10, reason: null })
+      + "\n\n", state.sessionId, state.workspace.id, sessionOpenEpoch);
+    goalPostDeferred = false;
+    if (goalPostResolveDeferred) goalPostResolveDeferred();
+    await earlySseSend;
+    await flush();
+    chk("SSE continuation before POST 202 still upgrades receipt to armed",
+        elsById["bannerText"].textContent.includes("已开启")
+        && elsById["bannerText"].textContent.includes("回合")
+        && !elsById["bannerText"].textContent.includes("排队"),
+        elsById["bannerText"].textContent);
+
+    // ---- 跨会话：迟到的 POST 202 与旧会话 SSE 不得影响新会话回执/GoalBar ----
+    resetGoalRun({ goal: goalFull,
+      continuation: { state: "armed", unit: "tokens", total: 100, remaining: 100, reason: null } });
+    renderGoalBar(goalFull);
+    applyGoalContinuation({ state: "armed", unit: "tokens", total: 100, remaining: 100, reason: null }, "live");
+    goalPostDeferred = true;
+    elsById["promptInput"].value = "/goal continue 10r";
+    const crossSessionSend = sendPrompt();
+    await flush();
+    const oldSid = state.sessionId, oldEp = sessionOpenEpoch;
+    state.sessionId = "goal-other";
+    ++sessionOpenEpoch;
+    renderGoalBar(null);
+    setBanner("B 专属 banner", true);
+    handleSSEBlock("event: GoalContinuation\ndata: "
+      + JSON.stringify({ state: "stopped", unit: "tokens", total: 100, remaining: 0, reason: "old session stop" })
+      + "\n\n", oldSid, state.workspace.id, oldEp);
+    goalPostDeferred = false;
+    if (goalPostResolveDeferred) goalPostResolveDeferred();
+    await crossSessionSend;
+    await flush();
+    chk("cross-session late continue 202 and old-session SSE leave B untouched",
+        state.sessionId === "goal-other"
+        && elsById["bannerText"].textContent === "B 专属 banner"
+        && goalBarEl.hidden === true && goalBarEl.textContent === ""
+        && state.goalContinuation === null && state.goalContinueReceipt === null,
+        elsById["bannerText"].textContent + " | " + goalBarText());
+
+    // 前置跨会话测试把当前会话切到了 goal-other；先复位回 goal-run 再继续
+    state.sessionId = "goal-run";
+    state.initSource = "history";
+    renderGoalBar(null);
+
+    // ---- 跨代旧 GET A 在途 + 实际 bootstrap 无 continuation：新连接必须发当前 GET ----
+    resetGoalRun();
+    renderGoalBar(goalFull);
+    applyGoalContinuation({ state: "stopped", unit: "tokens", total: 100, remaining: 0,
+      reason: "stopped cached" }, "live");
+    goalGetBody = { goal: goalFull,
+      continuation: { state: "armed", unit: "tokens", total: 100, remaining: 100, reason: null } };
+    goalGetDeferred = true;
+    const oldGetAcross = fetchGoal("goal-run", state.workspace.id, sessionOpenEpoch);
+    await flush();
+    goalGetDeferred = false;
+    goalGetBody = { goal: goalFull,
+      continuation: { state: "stopped", unit: "tokens", total: 100, remaining: 0,
+        reason: "current stopped" } };
+    attachById.set("goal-run", { entries: [], replay: [] });
+    const getsBeforeCross = FETCHES.filter((u) => String(u).endsWith("/goal")).length;
+    stopSSE();
+    connectSSE("goal-run", state.workspace.id, sessionOpenEpoch, true);
+    await flush(); await flush();
+    chk("跨代旧 GET 在途 + 实际 bootstrap 无 continuation：新连接发当前 GET 并拿到 stopped",
+        state.goalContinuation && state.goalContinuation.state === "stopped"
+        && goalBarText().includes("current stopped")
+        && FETCHES.filter((u) => String(u).endsWith("/goal")).length === getsBeforeCross + 1,
+        goalBarText() + " gets=" + (FETCHES.filter((u) => String(u).endsWith("/goal")).length - getsBeforeCross));
+    if (goalGetResolveDeferred) goalGetResolveDeferred();
+    await oldGetAcross; await flush();
+    chk("跨代旧 GET A 迟到被最新请求身份丢弃（旧 armed 不覆盖 stopped）",
+        state.goalContinuation && state.goalContinuation.state === "stopped"
+        && goalBarText().includes("current stopped")
+        && !goalBarText().includes("已开启"), goalBarText());
+    stopSSE();
+    attachById.delete("goal-run");
+
+    // 无缓存变体：缓存 continuation 为 null、旧 GET 在途，bootstrap 无基线仍必须 GET
+    resetGoalRun();
+    renderGoalBar(goalFull);
+    goalGetBody = { goal: goalFull,
+      continuation: { state: "armed", unit: "tokens", total: 100, remaining: 100, reason: null } };
+    goalGetDeferred = true;
+    const oldGetNoCache = fetchGoal("goal-run", state.workspace.id, sessionOpenEpoch);
+    await flush();
+    goalGetDeferred = false;
+    goalGetBody = { goal: goalFull,
+      continuation: { state: "stopped", unit: "tokens", total: 100, remaining: 0,
+        reason: "no-cache current" } };
+    attachById.set("goal-run", { entries: [], replay: [] });
+    const getsBeforeNoCache = FETCHES.filter((u) => String(u).endsWith("/goal")).length;
+    stopSSE();
+    connectSSE("goal-run", state.workspace.id, sessionOpenEpoch, true);
+    await flush(); await flush();
+    chk("bootstrap 无 continuation + 无缓存：仍发当前 GET 初始化（不被旧 GET 在途/null 跳过）",
+        state.goalContinuation && state.goalContinuation.state === "stopped"
+        && goalBarText().includes("no-cache current")
+        && FETCHES.filter((u) => String(u).endsWith("/goal")).length === getsBeforeNoCache + 1,
+        goalBarText() + " gets=" + (FETCHES.filter((u) => String(u).endsWith("/goal")).length - getsBeforeNoCache));
+    if (goalGetResolveDeferred) goalGetResolveDeferred();
+    await oldGetNoCache; await flush();
+    chk("无缓存变体：旧 GET armed 迟到不覆盖新 stopped",
+        state.goalContinuation && state.goalContinuation.state === "stopped"
+        && goalBarText().includes("no-cache current"), goalBarText());
+    stopSSE();
+    attachById.delete("goal-run");
+
+    // ---- 并发 GET：旧请求先返回、新请求后返回 → 最新请求身份获胜 ----
+    resetGoalRun();
+    renderGoalBar(goalFull);
+    goalGetPlan = [
+      { body: { goal: goalFull,
+        continuation: { state: "armed", unit: "tokens", total: 100, remaining: 100, reason: null } } },
+      { body: { goal: goalFull,
+        continuation: { state: "stopped", unit: "tokens", total: 100, remaining: 0,
+          reason: "new request wins" } } },
+    ];
+    const concurrentOld = fetchGoal("goal-run", state.workspace.id, sessionOpenEpoch);
+    const concurrentNew = fetchGoal("goal-run", state.workspace.id, sessionOpenEpoch);
+    await flush();
+    goalGetPlanResolvers[0]();
+    await concurrentOld; await flush();
+    chk("并发 GET：旧请求先返回也被最新请求身份丢弃（不落入旧 armed）",
+        state.goalContinuation === null && !goalBarText().includes("已开启")
+        && !goalBarText().includes("续跑："),
+        goalBarText());
+    goalGetPlanResolvers[1]();
+    await concurrentNew; await flush();
+    chk("并发 GET：先旧后新，最新 GET 生效（stopped）",
+        state.goalContinuation && state.goalContinuation.state === "stopped"
+        && goalBarText().includes("new request wins")
+        && !goalBarText().includes("已开启"), goalBarText());
+
+    // ---- 重复预算（10r）：旧 GET 不是本次命令应用凭证；真实 live 才是 ----
+    resetGoalRun({ goal: goalFull,
+      continuation: { state: "armed", unit: "turns", total: 10, remaining: 10, reason: null } });
+    renderGoalBar(goalFull);
+    applyGoalContinuation({ state: "armed", unit: "turns", total: 10, remaining: 10, reason: null }, "live");
+    goalGetBody = { goal: goalFull,
+      continuation: { state: "armed", unit: "turns", total: 10, remaining: 10, reason: null } };
+    goalPostDeferred = true;
+    elsById["promptInput"].value = "/goal continue 10r";
+    const dupSend = sendPrompt();
+    await flush();
+    await fetchGoal("goal-run", state.workspace.id, sessionOpenEpoch);
+    await flush();
+    goalPostDeferred = false;
+    if (goalPostResolveDeferred) goalPostResolveDeferred();
+    await dupSend; await flush();
+    chk("重复预算：旧 GET 10r 不是命令凭证（只报已接受，GoalBar 独立显示当前状态）",
+        elsById["bannerText"].textContent.includes("请求已接受")
+        && elsById["bannerText"].textContent.includes("排队")
+        && !elsById["bannerText"].textContent.includes("已开启")
+        && goalBarText().includes("余额 10 / 总量 10 回合"),
+        elsById["bannerText"].textContent + " | " + goalBarText());
+    handleSSEBlock("event: GoalContinuation\ndata: "
+      + JSON.stringify({ state: "armed", unit: "turns", total: 10, remaining: 10, reason: null })
+      + "\n\n", state.sessionId, state.workspace.id, sessionOpenEpoch);
+    chk("重复预算：真实 live 10r 才升级为已开启",
+        elsById["bannerText"].textContent.includes("已开启")
+        && elsById["bannerText"].textContent.includes("10 回合"),
+        elsById["bannerText"].textContent);
+
+    // ---- 慢 202 遇旧 replay（10r→20r）：不得误报已开启 10r ----
+    resetGoalRun({ goal: goalFull,
+      continuation: { state: "armed", unit: "turns", total: 10, remaining: 10, reason: null } });
+    renderGoalBar(goalFull);
+    applyGoalContinuation({ state: "armed", unit: "turns", total: 10, remaining: 10, reason: null }, "live");
+    goalPostDeferred = true;
+    elsById["promptInput"].value = "/goal continue 20r";
+    const slow202Send = sendPrompt();
+    await flush();
+    attachById.set("goal-run", { entries: [], replay: [
+      { event: { type: "goal_continuation",
+        data: { state: "armed", unit: "turns", total: 10, remaining: 10, reason: null } },
+        after_head: true, transient: true },
+    ] });
+    stopSSE();
+    connectSSE("goal-run", state.workspace.id, sessionOpenEpoch, true);
+    await flush(); await flush();
+    goalPostDeferred = false;
+    if (goalPostResolveDeferred) goalPostResolveDeferred();
+    await slow202Send; await flush();
+    chk("慢 202 遇旧 replay 10r：只报已接受+独立显示当前 10r，不误称已开启 10r",
+        elsById["bannerText"].textContent.includes("请求已接受")
+        && elsById["bannerText"].textContent.includes("排队")
+        && !elsById["bannerText"].textContent.includes("已开启")
+        && !elsById["bannerText"].textContent.includes("10 回合")
+        && goalBarText().includes("余额 10 / 总量 10 回合"),
+        elsById["bannerText"].textContent + " | " + goalBarText());
+    handleSSEBlock("event: GoalContinuation\ndata: "
+      + JSON.stringify({ state: "armed", unit: "turns", total: 20, remaining: 20, reason: null })
+      + "\n\n", state.sessionId, state.workspace.id, sessionOpenEpoch);
+    chk("慢 202 之后真实 live 20r 才升级已开启 20r",
+        elsById["bannerText"].textContent.includes("已开启")
+        && elsById["bannerText"].textContent.includes("20 回合"),
+        elsById["bannerText"].textContent);
+    stopSSE();
+    attachById.delete("goal-run");
+
+    // ---- 同会话迟到 POST：不覆盖较新输入；不覆盖/破坏较新回执 ----
+    resetGoalRun({ goal: goalFull,
+      continuation: { state: "off", unit: null, total: null, remaining: null, reason: null } });
+    renderGoalBar(goalFull);
+    applyGoalContinuation({ state: "off", unit: null, total: null, remaining: null, reason: null }, "live");
+    goalPostDeferred = true;
+    elsById["promptInput"].value = "/goal continue 10r";
+    const draftSend = sendPrompt();
+    await flush();
+    elsById["promptInput"].value = "较新的草稿";
+    goalPostDeferred = false;
+    if (goalPostResolveDeferred) goalPostResolveDeferred();
+    await draftSend; await flush();
+    chk("同会话迟到 POST 202 不清空较新输入",
+        elsById["promptInput"].value === "较新的草稿"
+        && elsById["bannerText"].textContent.includes("请求已接受"),
+        elsById["promptInput"].value + " | " + elsById["bannerText"].textContent);
+
+    resetGoalRun({ goal: goalFull,
+      continuation: { state: "off", unit: null, total: null, remaining: null, reason: null } });
+    renderGoalBar(goalFull);
+    applyGoalContinuation({ state: "off", unit: null, total: null, remaining: null, reason: null }, "live");
+    goalPostDeferred = true;
+    elsById["promptInput"].value = "/goal continue 10r";
+    const oldContinueSend = sendPrompt();
+    await flush();
+    goalPostDeferred = false;
+    elsById["promptInput"].value = "/goal continue 20r";
+    const newContinueSend = sendPrompt();
+    await flush();
+    const newReceipt = state.goalContinueReceipt;
+    if (goalPostResolveDeferred) goalPostResolveDeferred();
+    await oldContinueSend; await flush();
+    chk("同会话迟到 POST 202 不覆盖较新回执/输入",
+        state.goalContinueReceipt === newReceipt
+        && !!newReceipt && newReceipt.expect && newReceipt.expect.total === 20
+        && elsById["promptInput"].value === ""
+        && elsById["bannerText"].textContent.includes("回合上限 20")
+        && !elsById["bannerText"].textContent.includes("回合上限 10"),
+        elsById["bannerText"].textContent + " | receipt=" + JSON.stringify(state.goalContinueReceipt));
+    handleSSEBlock("event: GoalContinuation\ndata: "
+      + JSON.stringify({ state: "armed", unit: "turns", total: 20, remaining: 20, reason: null })
+      + "\n\n", state.sessionId, state.workspace.id, sessionOpenEpoch);
+    chk("同会话迟到 POST 后较新回执仍可被真实 live 升级",
+        elsById["bannerText"].textContent.includes("已开启")
+        && elsById["bannerText"].textContent.includes("20 回合"),
+        elsById["bannerText"].textContent);
+    await newContinueSend;
+
+    // ---- 裸 /goal 查询：旧请求淘汰 no-op；当前失败显式提示；确认 goal:null 才报无目标 ----
+    resetGoalRun();
+    renderGoalBar(goalFull);
+    applyGoalContinuation({ state: "stopped", unit: "tokens", total: 100, remaining: 0,
+      reason: "existing stopped" }, "live");
+    setBanner("已有 banner 保持不变", true);
+    goalGetBody = { goal: goalFull,
+      continuation: { state: "armed", unit: "tokens", total: 100, remaining: 100, reason: null } };
+    goalGetDeferred = true;
+    elsById["promptInput"].value = "/goal";
+    await sendPrompt();
+    await flush();
+    goalGetDeferred = false;
+    goalGetBody = { goal: goalFull,
+      continuation: { state: "stopped", unit: "tokens", total: 100, remaining: 0,
+        reason: "existing stopped" } };
+    await fetchGoal("goal-run", state.workspace.id, sessionOpenEpoch);
+    await flush();
+    const bannerBeforeOldCallback = elsById["bannerText"].textContent;
+    if (goalGetResolveDeferred) goalGetResolveDeferred();
+    await flush();
+    chk("裸 /goal 旧请求被较新 GET 淘汰后回调完全 no-op",
+        elsById["bannerText"].textContent === bannerBeforeOldCallback
+        && !elsById["bannerText"].textContent.includes("当前无 goal")
+        && goalBarText().includes("existing stopped"),
+        elsById["bannerText"].textContent + " | " + goalBarText());
+
+    resetGoalRun();
+    renderGoalBar(goalFull);
+    applyGoalContinuation({ state: "stopped", unit: "tokens", total: 100, remaining: 0,
+      reason: "existing stopped" }, "live");
+    goalGetStatus = 500;
+    elsById["promptInput"].value = "/goal";
+    await sendPrompt(); await flush();
+    chk("裸 /goal 当前 HTTP 失败：显式提示查询失败，不报无目标",
+        elsById["bannerText"].textContent.includes("查询 goal 失败")
+        && elsById["bannerText"].textContent.includes("HTTP 500")
+        && !elsById["bannerText"].textContent.includes("当前无 goal")
+        && goalBarText().includes("existing stopped"),
+        elsById["bannerText"].textContent + " | " + goalBarText());
+
+    resetGoalRun();
+    renderGoalBar(goalFull);
+    applyGoalContinuation({ state: "stopped", unit: "tokens", total: 100, remaining: 0,
+      reason: "existing stopped" }, "live");
+    goalGetStatus = 200;
+    goalGetBody = "{bad json";
+    elsById["promptInput"].value = "/goal";
+    await sendPrompt(); await flush();
+    chk("裸 /goal 响应解析失败：显式提示查询失败，不报无目标",
+        elsById["bannerText"].textContent.includes("查询 goal 失败")
+        && elsById["bannerText"].textContent.includes("响应解析失败")
+        && !elsById["bannerText"].textContent.includes("当前无 goal"),
+        elsById["bannerText"].textContent);
+
+    resetGoalRun();
+    renderGoalBar(goalFull);
+    applyGoalContinuation({ state: "stopped", unit: "tokens", total: 100, remaining: 0,
+      reason: "existing stopped" }, "live");
+    setBanner("后台刷新前 banner", true);
+    goalGetStatus = 500;
+    await fetchGoal("goal-run", state.workspace.id, sessionOpenEpoch);
+    await flush();
+    chk("后台刷新失败不刷 banner",
+        elsById["bannerText"].textContent === "后台刷新前 banner"
+        && goalBarText().includes("existing stopped"),
+        elsById["bannerText"].textContent + " | " + goalBarText());
+
+    resetGoalRun();
+    renderGoalBar(goalFull);
+    applyGoalContinuation({ state: "armed", unit: "tokens", total: 100, remaining: 50, reason: null }, "live");
+    goalGetStatus = 200;
+    goalGetBody = { goal: null,
+      continuation: { state: "stopped", unit: "tokens", total: 100, remaining: 0,
+        reason: "no goal stop" } };
+    elsById["promptInput"].value = "/goal";
+    await sendPrompt(); await flush();
+    chk("裸 /goal 成功且确认 goal:null 才报无目标（bar 保留续跑原因）",
+        elsById["bannerText"].textContent.includes("当前无 goal")
+        && !elsById["bannerText"].textContent.includes("查询 goal 失败")
+        && goalBarText().includes("no goal stop"),
+        elsById["bannerText"].textContent + " | " + goalBarText());
+
+    // ---- 同连接慢 GET 被更新 SSE 超越：裸 /goal 提示必须与最新状态一致 ----
+    resetGoalRun();
+    renderGoalBar(null);
+    goalGetBody = { goal: null,
+      continuation: { state: "off", unit: null, total: null, remaining: null, reason: null } };
+    goalGetDeferred = true;
+    elsById["promptInput"].value = "/goal";
+    await sendPrompt(); await flush();
+    const sseNewGoal = Object.assign({}, goalFull, { revision: 11, objective: "SSE 新目标" });
+    handleSSEBlock("event: GoalUpdated\ndata: " + JSON.stringify({ goal: sseNewGoal })
+      + "\n\n", state.sessionId, state.workspace.id, sessionOpenEpoch);
+    goalGetDeferred = false;
+    if (goalGetResolveDeferred) goalGetResolveDeferred();
+    await flush();
+    chk("同连接慢 GET 旧 goal:null 被 SSE set 超越：裸 /goal 提示最新 goal 而非无目标",
+        elsById["bannerText"].textContent.includes("当前 goal：")
+        && elsById["bannerText"].textContent.includes("SSE 新目标")
+        && !elsById["bannerText"].textContent.includes("当前无 goal")
+        && goalBarText().includes("SSE 新目标"),
+        elsById["bannerText"].textContent + " | " + goalBarText());
+
+    resetGoalRun();
+    renderGoalBar(goalFull);
+    goalGetBody = { goal: goalFull,
+      continuation: { state: "off", unit: null, total: null, remaining: null, reason: null } };
+    goalGetDeferred = true;
+    elsById["promptInput"].value = "/goal";
+    await sendPrompt(); await flush();
+    handleSSEBlock("event: GoalUpdated\ndata: " + JSON.stringify({ goal: null })
+      + "\n\n", state.sessionId, state.workspace.id, sessionOpenEpoch);
+    goalGetDeferred = false;
+    if (goalGetResolveDeferred) goalGetResolveDeferred();
+    await flush();
+    chk("同连接慢 GET 旧目标被 SSE clear 超越：裸 /goal 提示无目标而非旧目标",
+        elsById["bannerText"].textContent.includes("当前无 goal")
+        && !elsById["bannerText"].textContent.includes(goalFull.objective)
+        && goalBarEl.hidden === true,
+        elsById["bannerText"].textContent + " | " + goalBarText());
+
+    // 还原 harness 状态（不影响后续检查）
+    stopSSE();
+    attachById.delete("goal-run");
+    renderGoalBar(null);
+    GOAL_POSTS = [];
+    goalGetDeferred = false;
+    goalGetStatus = 200;
+    goalGetBody = { goal: null };
+    goalPostStatus = 202;
+    goalPostBody = {};
+    goalPostDeferred = false;
+    goalPostResolveDeferred = null;
+    goalGetPlan = [];
+    goalGetPlanResolvers = [];
+    state.sessionId = goalRunSave.sid;
+    state.status = goalRunSave.status;
+    state.waitingInput = goalRunSave.waitingInput;
+    state.token = goalRunSave.token;
+    sessionOpenEpoch = goalRunSave.epoch;
+    state.initSource = goalRunSave.initSource;
+    elsById["promptInput"].value = goalRunSave.prompt;
+    setBanner("");
   } catch(e){ console.log("MAIN ERROR:", String(e), "STACK:", e && e.stack); fail++; }
 
   console.log(fail===0 ? "ALL PASS" : fail+" FAILURES");
@@ -13778,8 +14591,24 @@ print(("PASS" if _refs_diff_ok else "FAIL")
 _refs_strip_css_ok = _refs_strip_css_ok and _refs_diff_ok
 print(("PASS" if _refs_strip_css_ok else "FAIL")
       + " refs strip: full-width scroller row + pinned action row, fixed floats")
+# GoalBar 窄屏可读：桌面单行省略目标正文，续跑状态常显；<=640px 换行且不裁切。
+_goal_bar_rule = re.search(r'\.goal-bar\s*\{([^}]*)\}', _css)
+_goal_bar_narrow = re.search(
+    r'@media\s*\(max-width:\s*640px\)\s*\{\s*\.goal-bar\s*\{([^}]*)\}', _css)
+_goal_bar_cont_media = re.search(
+    r'@media\s*\(max-width:\s*640px\)\s*\{\s*\.goal-bar\s*\{[^}]*\}[\s\S]*?'
+    r'\.goal-bar-main,\s*\.goal-bar-cont\s*\{([^}]*)\}', _css)
+_goal_cont_css_ok = bool(
+    _goal_bar_rule and _goal_bar_narrow and _goal_bar_cont_media
+    and 'display: flex' in _goal_bar_rule.group(1)
+    and 'flex-wrap: wrap' in _goal_bar_narrow.group(1)
+    and 'white-space: normal' in _goal_bar_narrow.group(1)
+    and 'overflow: visible' in _goal_bar_narrow.group(1)
+    and 'overflow-wrap: anywhere' in _goal_bar_cont_media.group(1))
+print(("PASS" if _goal_cont_css_ok else "FAIL")
+      + " goal bar keeps continuation readable on narrow screens (wrap, no clipping)")
 if not (_usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok
-        and _refs_strip_css_ok):
+        and _refs_strip_css_ok and _goal_cont_css_ok):
     sys.exit(1)
 
 
@@ -13787,4 +14616,4 @@ if MODE == 'connector':
     sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _task_card_indent_ok and _task_connector_ok else 1)
 if MODE == 'header':
     sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _header_busy_ok else 1)
-sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _refs_watch_ok and _refs_strip_css_ok and _css_ok and _spin_ok and _status_rules_ok and _status_contrast_ok and _status_scope_ok and _header_busy_ok and _marker_ok and _empty_ok and _diagram_font_ok and _usage_mobile_ok and _chip_ok and _diff_rules_ok and _args_expand_css_ok and _txt_ok and _contrast_ok and _viewport_ok and _zoom_guard_ok and _icon_ok and _usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok else 1)
+sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _refs_watch_ok and _refs_strip_css_ok and _css_ok and _spin_ok and _status_rules_ok and _status_contrast_ok and _status_scope_ok and _header_busy_ok and _marker_ok and _empty_ok and _diagram_font_ok and _usage_mobile_ok and _chip_ok and _diff_rules_ok and _args_expand_css_ok and _txt_ok and _contrast_ok and _viewport_ok and _zoom_guard_ok and _icon_ok and _usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok and _goal_cont_css_ok else 1)
