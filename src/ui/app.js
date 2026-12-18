@@ -810,8 +810,6 @@ function githubNotifyCanonicalRef(url, repo) {
   }
   const kind = match[3];
   return {
-    owner,
-    repo: name,
     fullName: owner + "/" + name,
     kind,
     number: match[4],
@@ -1066,14 +1064,29 @@ function githubNotifyRawScalar(value) {
   if (typeof value === "boolean") {
     return el("span", "notify-raw-value", value ? "true" : "false");
   }
-  if (typeof value === "number") {
-    return el("span", "notify-raw-value", String(value));
-  }
   return el("span", "notify-raw-value", String(value));
 }
 
-function githubNotifyRenderItem(item) {
+/* 只从当前 DOM 已展开的条目读取真实线程 ID（不是编号/下标）：用于
+   刷新/失败重绘前快照，重绘后只恢复仍存在的线程；不维护全局展开表。 */
+function githubNotifyExpandedThreadIds() {
+  const ids = new Set();
+  const list = els.githubNotifyList;
+  if (!list) return ids;
+  for (const row of list.querySelectorAll(".notify-item")) {
+    const toggle = row.querySelector(".notify-detail-toggle");
+    if (!toggle || toggle.getAttribute("aria-expanded") !== "true") continue;
+    const id = row.getAttribute("data-notify-thread") || "";
+    if (id) ids.add(id);
+  }
+  return ids;
+}
+
+function githubNotifyRenderItem(item, expandedThreads) {
   const li = el("li", "notify-item");
+  if (item.threadId) li.setAttribute("data-notify-thread", item.threadId);
+  const expanded = !!item.threadId && !!expandedThreads
+    && expandedThreads.has(item.threadId);
   const head = el("div", "notify-item-head");
   head.append(el("span", "notify-repo", item.repo || "未知仓库"));
   if (item.ref) {
@@ -1112,15 +1125,20 @@ function githubNotifyRenderItem(item) {
   const detailId = "githubNotifyDetail" + (++githubNotifyDetailSeq);
   const detail = el("div", "notify-detail");
   detail.id = detailId;
-  detail.hidden = true;
-  const toggle = el("button", "notify-detail-toggle", "详情");
+  detail.hidden = !expanded;
+  if (expanded) githubNotifyRenderDetail(detail, item);
+  const detailTitle = item.title || item.repo || item.id;
+  const toggle = el("button", "notify-detail-toggle", expanded ? "收起" : "详情");
   toggle.type = "button";
-  toggle.setAttribute("aria-expanded", "false");
+  toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
   toggle.setAttribute("aria-controls", detailId);
-  toggle.setAttribute("aria-label", "展开通知详情：" + (item.title || item.repo || item.id));
+  toggle.setAttribute("aria-label",
+    (expanded ? "收起通知详情：" : "展开通知详情：") + detailTitle);
   toggle.addEventListener("click", () => {
     const open = toggle.getAttribute("aria-expanded") !== "true";
     toggle.setAttribute("aria-expanded", open ? "true" : "false");
+    toggle.setAttribute("aria-label",
+      (open ? "收起通知详情：" : "展开通知详情：") + detailTitle);
     toggle.textContent = open ? "收起" : "详情";
     if (open) {
       if (!detail.firstChild) githubNotifyRenderDetail(detail, item);
@@ -1171,7 +1189,7 @@ function githubNotifyRenderButton() {
   if (!githubNotify.enabled && githubNotify.popoverOpen) githubNotifyClosePopover(false);
 }
 
-function githubNotifyRender() {
+function githubNotifyRender(keepExpanded) {
   if (!els.githubNotifyBtn) return;
   githubNotifyRenderButton();
   if (!els.githubNotifyPopover) return;
@@ -1192,13 +1210,17 @@ function githubNotifyRender() {
   if (els.githubNotifyMore) els.githubNotifyMore.hidden = !githubNotify.hasMore;
   const list = els.githubNotifyList;
   if (!list) return;
+  const expandedThreads = keepExpanded
+    ? githubNotifyExpandedThreadIds() : new Set();
   list.replaceChildren();
   if (!githubNotify.enabled) return;
   if (!githubNotify.items.length) {
     list.append(el("li", "notify-empty", "暂无未读通知"));
     return;
   }
-  for (const item of githubNotify.items) list.append(githubNotifyRenderItem(item));
+  for (const item of githubNotify.items) {
+    list.append(githubNotifyRenderItem(item, expandedThreads));
+  }
 }
 
 function githubNotifyOpenPopover() {
@@ -1281,7 +1303,7 @@ async function githubNotifyLoad() {
     githubNotify.error = serverError || (usableItems ? null : "响应缺少通知列表");
     githubNotify.retryAfter = githubNotifyNormalizeRetry(
       data.retry_after_secs, githubNotify.retryAfter);
-    githubNotifyRender();
+    githubNotifyRender(true);
     githubNotifyScheduleNext();
   } catch (error) {
     if (stale()) return;
@@ -1298,7 +1320,7 @@ async function githubNotifyLoad() {
     // 下一次重试至少间隔 60 秒（上次剩余值更长则保留）。
     githubNotify.retryAfter = Math.max(
       githubNotify.retryAfter, GITHUB_NOTIFY_DEFAULT_RETRY);
-    githubNotifyRender();
+    githubNotifyRender(true);
     githubNotifyScheduleNext();
   } finally {
     clearTimeout(timeout);

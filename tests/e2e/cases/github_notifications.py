@@ -14,7 +14,9 @@
   * 首屏 PR/Issue 编号只从验证过的规范 github.com 链接派生（非线程 ID），
     旧 DTO 也支持；完整长标题；按需展开详情（完整时间/原因/线程 ID/上次阅读/
     latest_comment_url/完整嵌套原始字段，不截断）、恶意内容纯文本无注入、
-    仅安全 github.com 外链、旧服务缺 raw 与未知类型降级、全程无额外请求。
+    仅安全 github.com 外链、旧服务缺 raw 与未知类型降级、全程无额外请求；
+  * 自动刷新/失败重绘按当前 DOM 展开线程的真实 ID 保留展开状态（乱序/内容更新/
+    移除不残留，不按编号或下标恢复、无全局表），aria-label 与展开/收起匹配。
 """
 import asyncio
 import json
@@ -950,6 +952,318 @@ async def run_github_notifications_details(c):
             f"calls={len(calls)} extra={extra_requests[:3]}")
 
 
+async def run_github_notifications_refresh_state(c):
+    """自动刷新/失败重绘保留当前 DOM 已展开线程的真实 ID 状态：乱序/内容更新/
+    移除/错误、不按编号或下标恢复、无全局表、aria-label 匹配、无额外请求。"""
+    c.sessions = [S("root-a", None, "根会话A")]
+    calls = []
+    state = {"n": 0}
+
+    def raw_for(thread, title, note, updated, last_read, latest,
+                reason="mention", kind="PullRequest"):
+        subject_url = ("https://api.github.com/repos/acme/widget/pulls/42"
+                       if kind == "PullRequest"
+                       else "https://api.github.com/repos/acme/widget/issues/7")
+        return {
+            "id": thread,
+            "unread": True,
+            "reason": reason,
+            "updated_at": updated,
+            "last_read_at": last_read,
+            "latest_comment_url": latest,
+            "subject": {"title": title, "type": kind, "url": subject_url},
+            "note": note,
+        }
+
+    a1 = N("thread-9001", reason="mention", title="通知 A 初始标题",
+           kind="PullRequest", url="https://github.com/acme/widget/pull/42",
+           updated_at="2026-01-02T03:04:05Z",
+           raw=raw_for("thread-9001", "通知 A 初始标题", "A-第一版原始字段",
+                       "2026-01-02T03:04:05Z", "2026-01-01T22:00:00Z",
+                       "https://api.github.com/repos/acme/widget/issues/comments/1001"))
+    b1 = N("thread-888", reason="comment", title="通知 B 初始标题",
+           kind="Issue", url="https://github.com/acme/widget/issues/7",
+           updated_at="2026-02-02T03:04:05Z",
+           raw=raw_for("thread-888", "通知 B 初始标题", "B-第一版原始字段",
+                       "2026-02-02T03:04:05Z", "2026-02-01T22:00:00Z",
+                       "https://api.github.com/repos/acme/widget/issues/comments/2001",
+                       reason="comment", kind="Issue"))
+    c1 = N("thread-555", reason="comment", title="通知 C 初始标题",
+           kind="Issue", url="https://github.com/acme/widget/issues/8",
+           updated_at="2026-02-05T03:04:05Z",
+           raw=raw_for("thread-555", "通知 C 初始标题", "C-第一版原始字段",
+                       "2026-02-05T03:04:05Z", "2026-02-04T22:00:00Z",
+                       "https://api.github.com/repos/acme/widget/issues/comments/3001",
+                       reason="comment", kind="Issue"))
+    a2 = N("thread-9001", reason="mention", title="通知 A 更新标题",
+           kind="PullRequest", url="https://github.com/acme/widget/pull/42",
+           updated_at="2026-01-03T03:04:05Z",
+           raw=raw_for("thread-9001", "通知 A 更新标题", "A-第二版原始字段",
+                       "2026-01-03T03:04:05Z", "2026-01-02T22:00:00Z",
+                       "https://api.github.com/repos/acme/widget/issues/comments/1002"))
+    b2 = N("thread-888", reason="comment", title="通知 B 更新标题",
+           kind="Issue", url="https://github.com/acme/widget/issues/7",
+           updated_at="2026-02-03T03:04:05Z",
+           raw=raw_for("thread-888", "通知 B 更新标题", "B-第二版原始字段",
+                       "2026-02-03T03:04:05Z", "2026-02-02T22:00:00Z",
+                       "https://api.github.com/repos/acme/widget/issues/comments/2002",
+                       reason="comment", kind="Issue"))
+    b3 = N("thread-888", reason="comment", title="通知 B 更新标题 3",
+           kind="Issue", url="https://github.com/acme/widget/issues/7",
+           updated_at="2026-02-04T03:04:05Z",
+           raw=raw_for("thread-888", "通知 B 更新标题 3", "B-第三版原始字段",
+                       "2026-02-04T03:04:05Z", "2026-02-03T22:00:00Z",
+                       "https://api.github.com/repos/acme/widget/issues/comments/2003",
+                       reason="comment", kind="Issue"))
+    x = N("thread-9999", reason="mention", title="替换线程通知 X",
+          kind="PullRequest", url="https://github.com/acme/widget/pull/42",
+          updated_at="2026-05-01T00:00:00Z",
+          raw=raw_for("thread-9999", "替换线程通知 X", "X-原始字段",
+                      "2026-05-01T00:00:00Z", "2026-04-30T22:00:00Z",
+                      "https://api.github.com/repos/acme/widget/issues/comments/9001"))
+    a_ret = N("thread-9001", reason="mention", title="A 回归通知",
+              kind="PullRequest", url="https://github.com/acme/widget/pull/42",
+              updated_at="2026-06-01T00:00:00Z",
+              raw=raw_for("thread-9001", "A 回归通知", "A-回归原始字段",
+                          "2026-06-01T00:00:00Z", "2026-05-31T22:00:00Z",
+                          "https://api.github.com/repos/acme/widget/issues/comments/1003"))
+
+    async def on_notify(route, url, method):
+        state["n"] += 1
+        n = state["n"]
+        calls.append(n)
+        if n == 3:
+            await route.fulfill(status=500, content_type="application/json", body="{}")
+            return
+        if n == 1:
+            body = payload([a1, b1, c1], retry=2.0)
+        elif n == 2:
+            body = payload([c1, b2, a2], retry=3600.0)
+        elif n == 4:
+            body = payload([b3], retry=3600.0, error="部分失败")
+        elif n == 5:
+            body = payload([x], retry=3600.0)
+        else:
+            body = payload([a_ret, x], retry=3600.0)
+        await route.fulfill(status=200, content_type="application/json",
+                            body=json.dumps(body, ensure_ascii=False))
+
+    async def manual_refresh():
+        await c.page.evaluate("async () => { await githubNotifyLoad(); }")
+        await c.page.wait_for_function("() => !githubNotify.loading")
+
+    c.extra_handlers.append((notify_pred, on_notify))
+    await start_once(c)
+    await c.page.wait_for_function("() => typeof githubNotify !== 'undefined' && githubNotify.enabled === true")
+    await c.page.wait_for_selector("#githubNotifyBtn:not([hidden])")
+    await c.page.click("#githubNotifyBtn")
+    await c.page.wait_for_selector("#githubNotifyPopover:not([hidden])")
+    after_requests = []
+    after_notify = []
+
+    def on_request(request):
+        after_requests.append(request.url)
+        if request.url.split("?", 1)[0].endswith("/api/github/notifications"):
+            after_notify.append(request.url)
+
+    c.page.on("request", on_request)
+
+    c.check("初始条目折叠，aria-label 与展开文本匹配",
+            await c.ev("""() => [...document.querySelectorAll('#githubNotifyList .notify-detail-toggle')]
+              .every(t => t.getAttribute('aria-expanded') === 'false'
+                && t.getAttribute('aria-label').startsWith('展开通知详情：')
+                && t.textContent === '详情')"""), "")
+    await c.page.locator("#githubNotifyList .notify-item").nth(0).locator(".notify-detail-toggle").click()
+    await c.page.locator("#githubNotifyList .notify-item").nth(1).locator(".notify-detail-toggle").click()
+    c.check("手动展开 A/B：aria-label/文本匹配且点击不产生请求",
+            await c.ev("""() => {
+              const rows = [...document.querySelectorAll('#githubNotifyList .notify-item')];
+              return rows[0].getAttribute('data-notify-thread') === 'thread-9001'
+                && rows[1].getAttribute('data-notify-thread') === 'thread-888'
+                && rows[2].getAttribute('data-notify-thread') === 'thread-555'
+                && rows[0].querySelector('.notify-detail-toggle').getAttribute('aria-expanded') === 'true'
+                && rows[0].querySelector('.notify-detail-toggle').getAttribute('aria-label') === '收起通知详情：通知 A 初始标题'
+                && rows[0].querySelector('.notify-detail-toggle').textContent === '收起'
+                && rows[0].querySelector('.notify-detail').textContent.includes('A-第一版原始字段')
+                && rows[1].querySelector('.notify-detail-toggle').getAttribute('aria-expanded') === 'true'
+                && rows[1].querySelector('.notify-detail-toggle').getAttribute('aria-label') === '收起通知详情：通知 B 初始标题'
+                && rows[1].querySelector('.notify-detail').textContent.includes('B-第一版原始字段')
+                && rows[2].querySelector('.notify-detail-toggle').getAttribute('aria-expanded') === 'false'
+                && rows[2].querySelector('.notify-detail').hidden;
+            }""") and calls == [1] and after_notify == [],
+            f"calls={calls} notify_after={after_notify}")
+
+    # 初始 retry=2.0s：等待自动定时刷新（n=2，列表乱序 + 内容更新）。
+    await c.page.wait_for_function(
+        "() => githubNotify.items.length === 3"
+        " && githubNotify.items[0].title === '通知 C 初始标题'"
+        " && githubNotify.items[2].title === '通知 A 更新标题'",
+        timeout=6000)
+    reordered = await c.ev("""() => [...document.querySelectorAll('#githubNotifyList .notify-item')].map(item => {
+      const toggle = item.querySelector('.notify-detail-toggle');
+      const detail = item.querySelector('.notify-detail');
+      return {thread: item.getAttribute('data-notify-thread'),
+              title: item.querySelector('.notify-title').textContent,
+              expanded: toggle.getAttribute('aria-expanded'),
+              label: toggle.getAttribute('aria-label'),
+              toggleText: toggle.textContent,
+              hidden: detail.hidden,
+              children: detail.childElementCount,
+              text: detail.textContent};
+    })""")
+    c.check("自动刷新乱序：展开状态按真实线程 ID 跟随、标题/详情内容更新",
+            [r["thread"] for r in reordered] == ["thread-555", "thread-888", "thread-9001"]
+            and reordered[0]["expanded"] == "false" and reordered[0]["hidden"]
+            and reordered[0]["children"] == 0
+            and reordered[0]["label"] == "展开通知详情：通知 C 初始标题"
+            and reordered[0]["toggleText"] == "详情"
+            and reordered[1]["expanded"] == "true" and not reordered[1]["hidden"]
+            and reordered[1]["label"] == "收起通知详情：通知 B 更新标题"
+            and reordered[1]["toggleText"] == "收起"
+            and "B-第二版原始字段" in reordered[1]["text"]
+            and "2026-02-03T03:04:05Z" in reordered[1]["text"]
+            and "comments/2002" in reordered[1]["text"]
+            and "B-第一版原始字段" not in reordered[1]["text"]
+            and reordered[2]["expanded"] == "true" and not reordered[2]["hidden"]
+            and reordered[2]["label"] == "收起通知详情：通知 A 更新标题"
+            and reordered[2]["toggleText"] == "收起"
+            and "A-第二版原始字段" in reordered[2]["text"]
+            and "2026-01-03T03:04:05Z" in reordered[2]["text"]
+            and "comments/1002" in reordered[2]["text"]
+            and "A-第一版原始字段" not in reordered[2]["text"]
+            and calls == [1, 2] and len(after_notify) == 1,
+            str(reordered))
+
+    await c.page.locator("#githubNotifyList .notify-item").nth(2).locator(".notify-detail-toggle").click()
+    c.check("重绘后收起 A：aria-label/文本切回展开，已渲染内容保留",
+            await c.ev("""() => {
+              const row = document.querySelectorAll('#githubNotifyList .notify-item')[2];
+              const toggle = row.querySelector('.notify-detail-toggle');
+              const detail = row.querySelector('.notify-detail');
+              return toggle.getAttribute('aria-expanded') === 'false'
+                && toggle.getAttribute('aria-label') === '展开通知详情：通知 A 更新标题'
+                && toggle.textContent === '详情'
+                && detail.hidden && detail.childElementCount > 0
+                && detail.textContent.includes('A-第二版原始字段');
+            }"""), "")
+    await c.page.locator("#githubNotifyList .notify-item").nth(2).locator(".notify-detail-toggle").click()
+    c.check("重绘后重新展开 A：aria-label/文本切回收起且不再请求",
+            await c.ev("""() => {
+              const row = document.querySelectorAll('#githubNotifyList .notify-item')[2];
+              const toggle = row.querySelector('.notify-detail-toggle');
+              const detail = row.querySelector('.notify-detail');
+              return toggle.getAttribute('aria-expanded') === 'true'
+                && toggle.getAttribute('aria-label') === '收起通知详情：通知 A 更新标题'
+                && toggle.textContent === '收起' && !detail.hidden
+                && detail.textContent.includes('A-第二版原始字段');
+            }""") and len(after_notify) == 1, "")
+
+    # HTTP 500 失败重绘：保留上次列表与展开状态。
+    await manual_refresh()
+    failure = await c.ev("""() => [...document.querySelectorAll('#githubNotifyList .notify-item')].map(item => {
+      const toggle = item.querySelector('.notify-detail-toggle');
+      const detail = item.querySelector('.notify-detail');
+      return {thread: item.getAttribute('data-notify-thread'),
+              expanded: toggle.getAttribute('aria-expanded'),
+              label: toggle.getAttribute('aria-label'),
+              hidden: detail.hidden,
+              text: detail.textContent};
+    })""")
+    c.check("HTTP 失败重绘保留 A/B 展开与更新内容并显示错误",
+            calls == [1, 2, 3] and len(after_notify) == 2
+            and await c.ev("githubNotify.error === 'HTTP 500' && githubNotify.retained === true")
+            and await c.ev("els.githubNotifyError.textContent.includes('HTTP 500')")
+            and await c.ev("els.githubNotifyError.textContent.includes('保留上次结果')")
+            and [r["thread"] for r in failure] == ["thread-555", "thread-888", "thread-9001"]
+            and failure[0]["expanded"] == "false" and failure[0]["hidden"]
+            and failure[1]["expanded"] == "true" and not failure[1]["hidden"]
+            and failure[1]["label"] == "收起通知详情：通知 B 更新标题"
+            and "B-第二版原始字段" in failure[1]["text"]
+            and failure[2]["expanded"] == "true" and not failure[2]["hidden"]
+            and failure[2]["label"] == "收起通知详情：通知 A 更新标题"
+            and "A-第二版原始字段" in failure[2]["text"],
+            str(failure))
+
+    # 合法错误响应（enabled:true + error + items）：移除 A/C，B 内容更新。
+    await manual_refresh()
+    after_remove = await c.ev("""() => [...document.querySelectorAll('#githubNotifyList .notify-item')].map(item => {
+      const toggle = item.querySelector('.notify-detail-toggle');
+      const detail = item.querySelector('.notify-detail');
+      return {thread: item.getAttribute('data-notify-thread'),
+              expanded: toggle.getAttribute('aria-expanded'),
+              label: toggle.getAttribute('aria-label'),
+              hidden: detail.hidden,
+              text: detail.textContent};
+    })""")
+    c.check("错误响应重绘：仍在的 B 保持展开且内容更新，移除的 A/C 不残留",
+            calls == [1, 2, 3, 4] and len(after_notify) == 3
+            and await c.ev("githubNotify.error === '部分失败' && githubNotify.retained === false")
+            and await c.ev("els.githubNotifyError.textContent.includes('部分失败')")
+            and len(after_remove) == 1
+            and after_remove[0]["thread"] == "thread-888"
+            and after_remove[0]["expanded"] == "true" and not after_remove[0]["hidden"]
+            and after_remove[0]["label"] == "收起通知详情：通知 B 更新标题 3"
+            and "B-第三版原始字段" in after_remove[0]["text"]
+            and "B-第二版原始字段" not in after_remove[0]["text"]
+            and await c.ev("document.querySelectorAll('#githubNotifyList .notify-detail').length") == 1
+            and "通知 A 更新标题" not in await c.ev("els.githubNotifyList.textContent")
+            and "通知 C 初始标题" not in await c.ev("els.githubNotifyList.textContent")
+            and "A-第二版" not in await c.ev("els.githubNotifyList.textContent")
+            and "C-第一版" not in await c.ev("els.githubNotifyList.textContent"),
+            str(after_remove))
+
+    # 新线程复用同一 PR #42 与旧下标：不得恢复展开。
+    await manual_refresh()
+    replacement = await c.ev("""() => {
+      const rows = [...document.querySelectorAll('#githubNotifyList .notify-item')];
+      const item = rows[0];
+      const toggle = item.querySelector('.notify-detail-toggle');
+      const detail = item.querySelector('.notify-detail');
+      return {rows: rows.length, thread: item.getAttribute('data-notify-thread'),
+              ref: item.querySelector('.notify-ref').textContent,
+              title: item.querySelector('.notify-title').textContent,
+              expanded: toggle.getAttribute('aria-expanded'),
+              label: toggle.getAttribute('aria-label'),
+              toggleText: toggle.textContent,
+              hidden: detail.hidden, children: detail.childElementCount};
+    }""")
+    c.check("移除后同编号 PR #42 的新线程不按下标/编号恢复展开",
+            calls == [1, 2, 3, 4, 5] and len(after_notify) == 4
+            and replacement["rows"] == 1
+            and replacement["thread"] == "thread-9999"
+            and replacement["ref"] == "PR #42"
+            and replacement["title"] == "替换线程通知 X"
+            and replacement["expanded"] == "false"
+            and replacement["label"] == "展开通知详情：替换线程通知 X"
+            and replacement["toggleText"] == "详情"
+            and replacement["hidden"] and replacement["children"] == 0,
+            str(replacement))
+
+    # 曾被展开的旧线程重新出现：不应从任何全局表恢复。
+    await manual_refresh()
+    reappear = await c.ev("""() => [...document.querySelectorAll('#githubNotifyList .notify-item')].map(item => {
+      const toggle = item.querySelector('.notify-detail-toggle');
+      const detail = item.querySelector('.notify-detail');
+      return {thread: item.getAttribute('data-notify-thread'),
+              title: item.querySelector('.notify-title').textContent,
+              expanded: toggle.getAttribute('aria-expanded'),
+              label: toggle.getAttribute('aria-label'),
+              hidden: detail.hidden, children: detail.childElementCount};
+    })""")
+    c.check("被移除线程重新出现仍为折叠（无全局展开表，不残留）",
+            calls == [1, 2, 3, 4, 5, 6] and len(after_notify) == 5
+            and [r["thread"] for r in reappear] == ["thread-9001", "thread-9999"]
+            and reappear[0]["title"] == "A 回归通知"
+            and all(r["expanded"] == "false" and r["hidden"] and r["children"] == 0
+                    and r["label"].startswith("展开通知详情：") for r in reappear),
+            str(reappear))
+    c.check("全程刷新/重绘/点击无额外请求（仅初次 + 自动/显式刷新各一次）",
+            calls == [1, 2, 3, 4, 5, 6] and len(after_notify) == 5
+            and all(u.split("?", 1)[0].endswith("/api/github/notifications")
+                    for u in after_notify),
+            f"calls={calls} notify_after={after_notify}")
+
+
 async def run_github_notifications_mobile(c):
     """390px 移动端不横向溢出；键盘可开合。"""
     c.mobile = True
@@ -1109,6 +1423,9 @@ CASES = [
     {"name": "github_notifications_details",
      "desc": "GitHub 通知：规范链接编号/完整长标题/展开原始字段/恶意纯文本/旧DTO降级/无额外请求",
      "run": run_github_notifications_details},
+    {"name": "github_notifications_refresh_state",
+     "desc": "GitHub 通知：刷新乱序/内容更新/移除/错误保留 DOM 展开状态，无全局表与额外请求",
+     "run": run_github_notifications_refresh_state},
     {"name": "github_notifications_mobile",
      "desc": "GitHub 通知：390px 移动端不溢出 + 键盘开合",
      "mobile": True, "viewport": {"width": 390, "height": 844},
