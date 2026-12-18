@@ -532,6 +532,233 @@ async fn sse_requires_completed_before_done_or_eof() {
     }
 }
 
+/// Multi-connection mock Responses server for retry tests: serves `bodies` in
+/// order (one SSE response per accepted connection), then watches briefly for
+/// a stray extra connection so an unexpected retry is counted instead of
+/// vanishing on a closed port. The returned handle yields the number of
+/// requests the server accepted.
+async fn sse_script(bodies: Vec<String>) -> (String, tokio::task::JoinHandle<usize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut requests = 0usize;
+        for body in bodies {
+            let Ok(Ok((mut stream, _))) =
+                tokio::time::timeout(Duration::from_millis(200), listener.accept()).await
+            else {
+                break;
+            };
+            requests += 1;
+            let _ = read_request_head(&mut stream).await;
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+        if let Ok(Ok((mut stream, _))) =
+            tokio::time::timeout(Duration::from_millis(200), listener.accept()).await
+        {
+            requests += 1;
+            let _ = stream.shutdown().await;
+        }
+        requests
+    });
+    (base_url, server)
+}
+
+/// The provider's observed overload terminal event (`error` carrying the exact
+/// message the ChatGPT Responses backend sends under overload).
+fn overloaded_error_sse() -> String {
+    "data: {\"type\":\"error\",\"message\":\"Our servers are currently overloaded. Please try again later.\"}\n\n"
+        .into()
+}
+
+#[tokio::test]
+async fn provider_overload_sse_error_is_retried_then_succeeds() {
+    // The provider's overload terminal event fails the first attempt before
+    // any visible delta; the whole request is retried and recovers on the
+    // second attempt within the existing HTTP_RETRY_ATTEMPTS backoff budget.
+    let success = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n".to_string();
+    let (base_url, server) = sse_script(vec![overloaded_error_sse(), success]).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+        format!("{base_url}/responses"),
+    );
+    let started = std::time::Instant::now();
+    let (message, usage) = model
+        .complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+            }],
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+    // Tests run with a 10ms HTTP retry base, so the retry sleep is 10ms.
+    let expected_sleep = retry_backoff_ms(HTTP_RETRY_BASE_BACKOFF_MS, 1);
+    assert!(
+        started.elapsed() >= Duration::from_millis(expected_sleep),
+        "expected at least {expected_sleep}ms of backoff"
+    );
+    assert_eq!(server.await.unwrap(), 2);
+    assert_eq!(message.content.as_deref(), Some("hi"));
+    assert_eq!(
+        usage,
+        Some(Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+            ..Default::default()
+        })
+    );
+}
+
+#[tokio::test]
+async fn provider_overload_sse_error_exhausts_http_retry_budget() {
+    // Persistent overload: the loop must run exactly HTTP_RETRY_ATTEMPTS
+    // whole-request attempts, then surface the readable provider error text.
+    let (base_url, server) =
+        sse_script(vec![overloaded_error_sse(); HTTP_RETRY_ATTEMPTS as usize]).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+        format!("{base_url}/responses"),
+    );
+    let started = std::time::Instant::now();
+    let error = model
+        .complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+            }],
+            &[],
+            None,
+        )
+        .await
+        .unwrap_err();
+    // 3 attempts => the sum of the retry backoffs (10ms base: 10+20ms).
+    let expected_sleep: u64 = (1..HTTP_RETRY_ATTEMPTS)
+        .map(|attempt| retry_backoff_ms(HTTP_RETRY_BASE_BACKOFF_MS, attempt))
+        .sum();
+    assert!(
+        started.elapsed() >= Duration::from_millis(expected_sleep),
+        "expected at least {expected_sleep}ms of backoff"
+    );
+    assert_eq!(server.await.unwrap(), HTTP_RETRY_ATTEMPTS as usize);
+    assert_eq!(
+        format!("{error:#}"),
+        "ChatGPT Responses error: Our servers are currently overloaded. Please try again later."
+    );
+}
+
+#[tokio::test]
+async fn provider_overload_after_visible_delta_is_not_retried() {
+    // A visible delta already reached on_delta: retrying would duplicate the
+    // fragment in the UI/log, so the overload error returns immediately.
+    let body = format!(
+        "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}}\n\n{}",
+        overloaded_error_sse()
+    );
+    let (base_url, server) = sse_script(vec![body]).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+        format!("{base_url}/responses"),
+    );
+    let mut deltas = Vec::new();
+    let error = model
+        .complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+            }],
+            &[],
+            Some(&mut |kind, text| deltas.push((kind, text.to_owned()))),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(server.await.unwrap(), 1);
+    assert_eq!(deltas, [(ModelDeltaKind::Content, "partial".to_string())]);
+    assert_eq!(
+        format!("{error:#}"),
+        "ChatGPT Responses error: Our servers are currently overloaded. Please try again later."
+    );
+}
+
+#[tokio::test]
+async fn non_overloaded_provider_errors_are_not_retried() {
+    // Terminal provider errors that are not the exact overloaded message must
+    // stay single-attempt, preserving their original readable text — even one
+    // that happens to contain the word "overloaded".
+    for (body, expected) in [
+        (
+            "data: {\"type\":\"error\",\"message\":\"model not found\"}\n\n".to_string(),
+            "ChatGPT Responses error: model not found",
+        ),
+        (
+            "data: {\"type\":\"error\",\"message\":\"service overloaded, try later\"}\n\n"
+                .to_string(),
+            "ChatGPT Responses error: service overloaded, try later",
+        ),
+    ] {
+        let (base_url, server) = sse_script(vec![body]).await;
+        let temp = tempfile::tempdir().unwrap();
+        let mut model = CodexModel::with_endpoint(
+            crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+            format!("{base_url}/responses"),
+        );
+        let error = model
+            .complete(
+                &[Message::User {
+                    content: "hello".into(),
+                    images: vec![],
+                }],
+                &[],
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(server.await.unwrap(), 1, "{expected}");
+        assert_eq!(format!("{error:#}"), expected);
+    }
+}
+
+#[tokio::test]
+async fn api_key_responses_provider_overload_retries_with_api_key_label() {
+    // The API-key Responses wire shares the same retry loop and keeps its
+    // "Responses API" diagnostics label (never "ChatGPT").
+    let (base_url, server) =
+        sse_script(vec![overloaded_error_sse(); HTTP_RETRY_ATTEMPTS as usize]).await;
+    let mut model = CodexModel::with_api_key_endpoint(&base_url, "sk-test");
+    let error = model
+        .complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+            }],
+            &[],
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(server.await.unwrap(), HTTP_RETRY_ATTEMPTS as usize);
+    let text = format!("{error:#}");
+    assert_eq!(
+        text,
+        "Responses API error: Our servers are currently overloaded. Please try again later."
+    );
+    assert!(!text.contains("ChatGPT"), "{text}");
+}
+
 #[tokio::test]
 async fn backend_401_refreshes_once_persists_rotation_and_retries_once() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

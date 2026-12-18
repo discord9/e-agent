@@ -31,14 +31,20 @@ const RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 ///    generation request (no side effects), so re-sending is safe. Other 4xx
 ///    client errors and 401 auth errors are never retried — retrying a
 ///    rejected request cannot fix a client bug.
-/// 3. **SSE stream decode failures** (same `HTTP_RETRY_ATTEMPTS` budget, see
-///    `is_stream_decode_error`): a stream cut short mid-flight — an
+/// 3. **SSE stream decode failures + provider overload terminal error** (same
+///    `HTTP_RETRY_ATTEMPTS` budget, see `is_stream_decode_error` and
+///    `is_retryable_stream_failure`): a stream cut short mid-flight — an
 ///    eventsource parse/transport error (e.g. reqwest's "error decoding
 ///    response body" when the body stream dies) or a data frame that is not
 ///    valid JSON ("cannot decode ... event") — restarts the whole idempotent
-///    request. Well-formed provider-level terminal events (response.failed /
-///    response.incomplete / response.error, chat stream error chunks) are NOT
-///    retried.
+///    request. The Responses wire adds exactly one provider-level terminal
+///    error to this budget: the overloaded message "Our servers are currently
+///    overloaded." is retried only while the attempt has emitted no visible
+///    delta (content/reasoning via `on_delta`); once anything streamed, the
+///    error returns instead so the UI/log never shows duplicate fragments.
+///    Every other well-formed provider-level terminal event (response.failed /
+///    response.incomplete / response.error, chat stream error chunks, any
+///    other provider message) is NOT retried.
 pub(crate) const CONNECT_RETRY_ATTEMPTS: u32 = 8;
 #[cfg(not(test))]
 pub(crate) const CONNECT_RETRY_BASE_BACKOFF_MS: u64 = 500;
@@ -80,16 +86,56 @@ pub(crate) fn is_retryable_http_status(status: reqwest::StatusCode) -> bool {
 /// request never completed, so re-running the whole idempotent request is
 /// safe. Well-formed provider-level errors (response.failed /
 /// response.incomplete / response.error and chat stream error chunks) are NOT
-/// classified as decode errors and are not retried. The chat wire's typed
-/// IncompleteToolCall is included because it is a truncated tool call, not a
-/// well-formed provider error; Codex's own incomplete-function-call path stays
-/// non-retryable.
+/// classified as decode errors; the Responses overloaded terminal error is a
+/// separate retry case handled by [`is_retryable_stream_failure`]. The chat
+/// wire's typed IncompleteToolCall is included because it is a truncated tool
+/// call, not a well-formed provider error; Codex's own
+/// incomplete-function-call path stays non-retryable.
 pub(crate) fn is_stream_decode_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.is::<eventsource_stream::EventStreamError<reqwest::Error>>()
             || cause.is::<serde_json::Error>()
             || cause.is::<crate::model::IncompleteToolCall>()
     })
+}
+
+/// Exact provider message (ChatGPT Responses backend, observed on the `error`
+/// SSE event) that marks a transient overload worth retrying. Kept
+/// deliberately narrow — never a broad "overloaded" match — so other provider
+/// errors stay terminal.
+const PROVIDER_OVERLOADED_MESSAGE: &str = "Our servers are currently overloaded";
+
+/// The Responses stream ended with the provider's narrow overloaded terminal
+/// error. Carries the full readable error text plus whether this attempt
+/// already emitted a visible delta: re-running the request after streamed
+/// content would duplicate fragments in the UI/log, so only a delta-free
+/// attempt is retryable.
+#[derive(Debug)]
+struct ProviderOverloaded {
+    message: String,
+    emitted_delta: bool,
+}
+
+impl std::fmt::Display for ProviderOverloaded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProviderOverloaded {}
+
+/// Whether a `consume_stream` failure restarts the whole request within the
+/// `HTTP_RETRY_ATTEMPTS` budget: a mid-flight decode failure (unchanged
+/// semantics) or the provider overloaded terminal error only when this
+/// attempt has not streamed any visible delta to `on_delta`.
+fn is_retryable_stream_failure(error: &anyhow::Error) -> bool {
+    if is_stream_decode_error(error) {
+        return true;
+    }
+    matches!(
+        error.downcast_ref::<ProviderOverloaded>(),
+        Some(overloaded) if !overloaded.emitted_delta
+    )
 }
 
 /// Which Responses dialect a [`CodexModel`] speaks. Exactly two concrete
@@ -419,14 +465,17 @@ impl CodexModel {
         crate::agent::ensure_vision_supported(&self.model, self.vision, messages)?;
         let wire = self.wire();
         let request = self.responses_request(messages, tools, has_static_prefix);
-        // Whole-request retry loop: HTTP 403/5xx responses and SSE streams cut
-        // short mid-flight both restart the idempotent request (see
-        // is_retryable_http_status / is_stream_decode_error). Connect/timeout
-        // errors never reach this loop — send() already exhausted
-        // CONNECT_RETRY_ATTEMPTS and returned. Deltas streamed to on_delta
-        // before a decode failure are discarded: only the last successful
-        // attempt's accumulation is returned, and re-running an idempotent
-        // generation request is safe.
+        // Whole-request retry loop: HTTP 403/5xx responses, SSE streams cut
+        // short mid-flight, and the Responses provider's overloaded terminal
+        // error on a delta-free attempt all restart the idempotent request
+        // (see is_retryable_http_status / is_retryable_stream_failure).
+        // Connect/timeout errors never reach this loop — send() already
+        // exhausted CONNECT_RETRY_ATTEMPTS and returned. Deltas streamed to
+        // on_delta before a decode failure are discarded: only the last
+        // successful attempt's accumulation is returned, and re-running an
+        // idempotent generation request is safe. An overloaded error after a
+        // visible delta is not retried (consume_stream records it), so the
+        // streamed fragment is never duplicated.
         let mut attempt = 0u32;
         loop {
             attempt += 1;
@@ -498,7 +547,9 @@ impl CodexModel {
                     self.last_request_images = request.encoded_images.clone();
                     return Ok(result);
                 }
-                Err(error) if attempt < HTTP_RETRY_ATTEMPTS && is_stream_decode_error(&error) => {
+                Err(error)
+                    if attempt < HTTP_RETRY_ATTEMPTS && is_retryable_stream_failure(&error) =>
+                {
                     tokio::time::sleep(Duration::from_millis(retry_backoff_ms(
                         HTTP_RETRY_BASE_BACKOFF_MS,
                         attempt,
@@ -513,8 +564,7 @@ impl CodexModel {
 
 /// Consume an SSE response stream, accumulating content / reasoning / tool
 /// calls / usage into an assistant message. Returns Err for any stream
-/// failure; the caller decides whether a decode failure is retryable
-/// (`is_stream_decode_error`).
+/// failure; the caller decides retryability (`is_retryable_stream_failure`).
 async fn consume_stream(
     response: reqwest::Response,
     on_delta: &mut DeltaSink<'_>,
@@ -525,6 +575,7 @@ async fn consume_stream(
     let mut calls = Vec::new();
     let mut usage = None;
     let mut completed = false;
+    let mut emitted_delta = false;
     let mut events = response.bytes_stream().eventsource();
     while let Some(event) = events.next().await {
         let event = event.with_context(|| format!("cannot parse {} event", wire.label()))?;
@@ -543,6 +594,7 @@ async fn consume_stream(
                     content.push_str(delta);
                     if let Some(callback) = on_delta {
                         callback(ModelDeltaKind::Content, delta);
+                        emitted_delta = true;
                     }
                 }
             }
@@ -551,6 +603,7 @@ async fn consume_stream(
                     reasoning.push_str(delta);
                     if let Some(callback) = on_delta {
                         callback(ModelDeltaKind::Reasoning, delta);
+                        emitted_delta = true;
                     }
                 }
             }
@@ -558,6 +611,7 @@ async fn consume_stream(
                 reasoning.push_str("\n\n");
                 if let Some(callback) = on_delta {
                     callback(ModelDeltaKind::Reasoning, "\n\n");
+                    emitted_delta = true;
                 }
             }
             "response.output_item.done" => {
@@ -582,7 +636,14 @@ async fn consume_stream(
                 completed = true;
             }
             "response.failed" | "response.incomplete" | "error" | "response.error" => {
-                bail!("{} {kind}: {}", wire.label(), provider_error(&value))
+                let message = provider_error(&value);
+                if message.contains(PROVIDER_OVERLOADED_MESSAGE) {
+                    return Err(anyhow::Error::new(ProviderOverloaded {
+                        message: format!("{} {kind}: {message}", wire.label()),
+                        emitted_delta,
+                    }));
+                }
+                bail!("{} {kind}: {message}", wire.label())
             }
             _ => {}
         }
