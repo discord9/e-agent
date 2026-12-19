@@ -377,7 +377,7 @@ The `/api` surface (JSON except SSE):
 | GET | `/api/sessions/{id}/events` | SSE: snapshot, then live events |
 | GET | `/api/sessions/{id}/history` | segmented history (head or older) |
 | GET | `/api/sessions/{id}/summary` | per-turn summary cache (desktop pet) |
-| POST | `/api/sessions/{id}/prompt` | queue a prompt (`{"text","images"?}`; `images` = up to 4 `{mime,data}` pure base64 png/jpeg/webp/gif, ≤10 MiB each and total, validated and stored as content-hash references — empty `text` allowed with images); with `call_id`/`answers`, answer the waiting question (images refused) |
+| POST | `/api/sessions/{id}/prompt` | queue a prompt (`{"text","images"?,"audios"?}`; `images` = up to 4 `{mime,data}` pure base64 png/jpeg/webp/gif, ≤10 MiB each and total; `audios` = up to 4 `{mime,data}` pure base64 `audio/wav`/`audio/mpeg`, ≤10 MiB per file and ≤25 MiB total; both validated and stored as content-hash references — empty `text` allowed with media); with `call_id`/`answers`, answer the waiting question (media refused) |
 | POST | `/api/sessions/{id}/btw` | fork into a persistent subagent |
 | GET | `/api/sessions/{id}/fork-candidates` | turn boundaries to fork at |
 | POST | `/api/sessions/{id}/fork` | fork at a turn boundary into a `fork-…` session |
@@ -680,6 +680,55 @@ including text-only ones — starts sending images (new and already in history).
 Keep old behavior with `vision = false` per profile, e.g.
 `[models."deepseek/deepseek-chat"] vision = false`.
 
+## Audio input (user-selected files)
+
+Users can attach an audio file to a prompt three ways: the web composer's `＋音频` picker (WAV/MP3,
+multiple selection) sending `POST /api/sessions/{id}/prompt` with
+`{"text", "audios": [{"mime", "data"}]}`, the REPL `/audio <path>` command (attaches to the next
+prompt), or any caller of that prompt route. Only `.wav` (`audio/wav`) and `.mp3` (`audio/mpeg`) are
+accepted; the bytes live once in a content-addressed cache at `$XDG_STATE_HOME/e-agent/audio/`.
+Sessions persist only the reference (`{hash, mime, format}`, never bytes or base64); live
+`UserPrompt` events and history carry the same `audios` list, and no audio read-back endpoint is
+provided (the UI shows a plain count, never a player).
+
+Limits are local conservative guards concentrated in `agent` constants (official Responses audio
+limits are a 20-minute clip, a 50 MiB inline data URL, and 64 MiB of decoded audio per request):
+10 MiB per file and 20 minutes per clip, 25 MiB raw audio and 64 MiB **decoded PCM** per provider
+request, and at most 4 audio attachments per prompt (an ordinary prompt may also carry up to 4
+images). The decoded budget is computed from the parsed container metadata, never a fixed
+24 kHz mono estimate: WAV counts the greater of its stored PCM/float bytes and 16-bit PCM at the
+real sample rate/channels, and MP3 counts decoded 16-bit PCM (`samples × channels × 2`) at the frame
+sample rate and highest channel count. The 64 MiB figure mirrors the provider's documented decoded
+limit as a local pre-flight guard. The server re-validates everything: pure-base64 transport only,
+the declared MIME must match the real container header (RIFF/WAVE plain PCM or IEEE float; MPEG
+Layer I/II/III frame chain with optional ID3v1/ID3v2 tags), duration, and size; any client-supplied
+hash is ignored and only server-computed references are queued. Non-empty `audios` allow an empty
+`text`; `call_id`/`answers` submissions never accept audio.
+
+Only the Responses/Codex wire encodes audio: each user message's `audios` become official
+Responses `input_audio` parts — `{"type":"input_audio","audio_url":"data:<mime>;base64,...","format":{"type":"audio/wav"}}`
+(the container media type, no `sample_rate`). The wire reads the cached bytes itself and re-verifies
+the reference's hash, MIME, container, duration, and the raw/decoded request budgets; a missing,
+corrupt, unsupported, over-20-minute, or over-budget user audio reference makes that model call
+**fail** with a readable error naming the reference hash (never audio bytes) — the reference stays
+in session history, and the runner records the failure as a visible/persisted `Error`. A
+user-submitted clip is never silently degraded to placeholder text or dropped.
+
+The Chat Completions wire has no audio support, and audio is never stripped from a request to fake
+success: a prompt with audio on such a model is refused before anything is queued (Web `400` keeps
+the composer attachment; the REPL/runner path records a durable `Error` naming the retained
+attachment hashes and keeps the prompt held, not consumed), and any later request copy that still
+carries an audio reference (e.g. a resumed session under a Chat model) fails before a provider
+request is sent. Audio support is a wire property, never inferred from a model or profile name, and
+there is no `audio = true` profile switch. Whether the ChatGPT subscription backend accepts
+`input_audio` is not verified here.
+
+A queued audio prompt whose model is switched to a wire without audio support before consumption is
+not treated as accepted: the runner records one durable `Error` naming the retained attachment
+hashes and holds the prompt out of history; switching back to an audio-capable model re-queues it
+in FIFO order and commits the original references. Only if the session ends while it is still held
+does the prompt go away — the durable error with its hashes remains in the session log.
+
 ## SQLite session backend
 
 The default backend stores sessions in `<workspace>/.e-agent/sessions.db` (override with `[session] path`, or select `backend = "jsonl"`).
@@ -759,4 +808,10 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
   per-workspace storage — the global image cache is only read and written for a processed result.
 - Web image input has no separate upload endpoint, no base64/bytes in session persistence, no
   client-supplied hash trust, and no image-bearing answers (`call_id`/`answers`).
+- Audio input is user-selected attachment only: no video, no Realtime/microphone/camera capture, no
+  model-initiated recording or upload tool, no Files API/`file_id` path, no audio on the Chat
+  Completions wire, no audio echo/playback endpoint or `<audio>` rendering in the web UI, no
+  transcription/decoding/conversion, no per-profile `audio` switch or model-name inference, and no
+  verified claim that the ChatGPT subscription backend accepts `input_audio`. Old sessions keep
+  loading (a missing `audios` field is empty).
 - Windows support is narrower than Linux (see [Safety boundaries](#safety-boundaries)).

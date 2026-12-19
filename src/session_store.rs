@@ -5857,6 +5857,7 @@ mod shared_helpers {
             Message::User {
                 content: "hi".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::Assistant(AssistantMessage {
@@ -6057,6 +6058,7 @@ mod shared_helpers {
         serde_json::to_string(&SessionEntry::from(Message::User {
             content: content.to_owned(),
             images: vec![],
+            audios: Vec::new(),
         }))
         .unwrap()
     }
@@ -6464,6 +6466,7 @@ mod tests {
                 message: Message::User {
                     content: format!("m{i}"),
                     images: vec![],
+                    audios: Vec::new(),
                 },
             })
             .collect();
@@ -6531,6 +6534,7 @@ mod tests {
             Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::Assistant(AssistantMessage {
@@ -6591,6 +6595,7 @@ mod tests {
                 message: Message::User {
                     content: format!("m{i}"),
                     images: vec![],
+                    audios: Vec::new(),
                 },
             })
             .collect();
@@ -6654,6 +6659,7 @@ mod tests {
                 message: Message::User {
                     content: format!("m{i}"),
                     images: vec![],
+                    audios: Vec::new(),
                 },
             })
             .collect();
@@ -6674,6 +6680,7 @@ mod tests {
                 message: Message::User {
                     content: format!("m{i}"),
                     images: vec![],
+                    audios: Vec::new(),
                 },
             })
             .collect();
@@ -6731,6 +6738,7 @@ mod tests {
                 message: Message::User {
                     content: format!("m{i}"),
                     images: vec![],
+                    audios: Vec::new(),
                 },
             })
             .collect();
@@ -6800,6 +6808,7 @@ mod tests {
                 Message::User {
                     content: "hello world".into(),
                     images: vec![],
+                    audios: Vec::new(),
                 }
                 .into(),
                 Message::Assistant(AssistantMessage {
@@ -7238,6 +7247,7 @@ mod tests {
                 message: Message::User {
                     content: format!("m{i}"),
                     images: vec![],
+                    audios: Vec::new(),
                 },
             })
             .collect();
@@ -7280,14 +7290,17 @@ mod tests {
             Message::User {
                 content: "one".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
             Message::User {
                 content: "two".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
             Message::User {
                 content: "three".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
         ];
         let dir = root.path().join(".e-agent/sessions");
@@ -7321,6 +7334,7 @@ mod tests {
             message: crate::agent::Message::User {
                 content: text.to_owned(),
                 images: vec![],
+                audios: Vec::new(),
             },
         }
     }

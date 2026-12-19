@@ -38,6 +38,7 @@ fn test_entries() -> Vec<SessionEntry> {
         Message::User {
             content: "hello world".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -70,6 +71,7 @@ fn test_entries() -> Vec<SessionEntry> {
                 Message::User {
                     content: "retained user".into(),
                     images: vec![],
+                    audios: Vec::new(),
                 },
                 Message::Assistant(AssistantMessage {
                     content: Some("retained assistant".into()),
@@ -113,11 +115,13 @@ fn test_entries() -> Vec<SessionEntry> {
         Message::User {
             content: "你好世界👋\n多行".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "'); DROP TABLE session_entries; --".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ]
@@ -137,6 +141,7 @@ async fn has_fork_marker_finds_the_marker_at_any_position() {
         .append(&[Message::User {
             content: "hi".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into()])
         .await
@@ -204,6 +209,7 @@ async fn has_fork_marker_ignores_a_superseded_marker_version() {
         .append(&[Message::User {
             content: "hi".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into()])
         .await
@@ -218,6 +224,7 @@ async fn has_fork_marker_ignores_a_superseded_marker_version() {
     let replacement = serde_json::to_string(&SessionEntry::from(Message::User {
         content: "replacement".into(),
         images: vec![],
+        audios: Vec::new(),
     }))
     .unwrap();
     // Two physical versions of ONE seq: the marker first, then the newer
@@ -266,6 +273,7 @@ async fn has_fork_marker_finds_a_live_marker_behind_a_superseded_one() {
         .append(&[Message::User {
             content: "hi".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into()])
         .await
@@ -283,6 +291,7 @@ async fn has_fork_marker_finds_a_live_marker_behind_a_superseded_one() {
         serde_json::to_string(&SessionEntry::from(Message::User {
             content: "replacement".into(),
             images: vec![],
+            audios: Vec::new(),
         }))
         .unwrap()
     };
@@ -386,6 +395,7 @@ async fn connect_memory_creates_tables_idempotently() {
     let entry = Message::User {
         content: "mem".into(),
         images: vec![],
+        audios: Vec::new(),
     }
     .into();
     s1.append(&[entry]).await.unwrap();
@@ -424,6 +434,7 @@ async fn connect_creates_missing_parent_dir() {
     let entry = Message::User {
         content: "mkdir".into(),
         images: vec![],
+        audios: Vec::new(),
     }
     .into();
     session.append(&[entry]).await.unwrap();
@@ -446,6 +457,7 @@ async fn connect_memory_ignores_missing_parent_dir() {
     let entry = Message::User {
         content: "mem-mkdir".into(),
         images: vec![],
+        audios: Vec::new(),
     }
     .into();
     session.append(&[entry]).await.unwrap();
@@ -816,6 +828,7 @@ async fn same_session_name_different_workspaces_are_isolated() {
     let user_msg = Message::User {
         content: "only in workspace A".into(),
         images: vec![],
+        audios: Vec::new(),
     };
     sa.append(&[user_msg.clone().into()]).await.unwrap();
 
@@ -851,6 +864,7 @@ async fn retry_latest_event_time_wins_per_seq() {
             Message::User {
                 content: format!("retried content {i}"),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into()
         })
@@ -913,6 +927,7 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
         .append(&[Message::User {
             content: needle.into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into()])
         .await
@@ -1483,11 +1498,13 @@ async fn retry_different_payload_rejected_as_conflict() {
     let old_entry: SessionEntry = Message::User {
         content: "old_content".into(),
         images: vec![],
+        audios: Vec::new(),
     }
     .into();
     let new_entry: SessionEntry = Message::User {
         content: "new_content".into(),
         images: vec![],
+        audios: Vec::new(),
     }
     .into();
 
@@ -1535,22 +1552,26 @@ async fn append_failed_mid_statement_commits_nothing() {
         Message::User {
             content: "first ok".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "second ok".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "third ok".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         // Same payload as the third row → UNIQUE violation on the last row.
         Message::User {
             content: "third ok".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -1653,11 +1674,13 @@ async fn append_detects_concurrent_writer() {
         Message::User {
             content: "b-writer divergent 2".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "b-writer divergent 3".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -1766,11 +1789,13 @@ async fn append_full_overlap_returns_actual_committed_locations() {
         Message::User {
             content: "first".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "second".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -1817,21 +1842,25 @@ async fn append_partial_overlap_returns_actual_locations() {
         Message::User {
             content: "a".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "b".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "c".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "d".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -1851,6 +1880,7 @@ async fn append_partial_overlap_returns_actual_locations() {
         Message::User {
             content: "e".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     );
@@ -1905,6 +1935,7 @@ async fn schema_rejects_overlong_session_id() {
     let entry = Message::User {
         content: "hi".into(),
         images: vec![],
+        audios: Vec::new(),
     }
     .into();
     let err = session
@@ -1935,11 +1966,13 @@ async fn racing_writers_one_wins_one_conflicts() {
     let entry_a = Message::User {
         content: "writer A".into(),
         images: vec![],
+        audios: Vec::new(),
     }
     .into();
     let entry_b = Message::User {
         content: "writer B".into(),
         images: vec![],
+        audios: Vec::new(),
     }
     .into();
 
@@ -2101,11 +2134,13 @@ async fn load_head_and_load_older_segmented() {
         Message::User {
             content: "early 1".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "early 2".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -2114,6 +2149,7 @@ async fn load_head_and_load_older_segmented() {
         retained: vec![Message::User {
             content: "retained 1".into(),
             images: vec![],
+            audios: Vec::new(),
         }],
         current_prompt_at: None,
         no_current_prompt: false,
@@ -2122,11 +2158,13 @@ async fn load_head_and_load_older_segmented() {
         Message::User {
             content: "middle 1".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "middle 2".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -2135,6 +2173,7 @@ async fn load_head_and_load_older_segmented() {
         retained: vec![Message::User {
             content: "retained 2".into(),
             images: vec![],
+            audios: Vec::new(),
         }],
         current_prompt_at: None,
         no_current_prompt: false,
@@ -2143,11 +2182,13 @@ async fn load_head_and_load_older_segmented() {
         Message::User {
             content: "latest 1".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "latest 2".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -2214,6 +2255,7 @@ async fn load_older_head_open_sentinel_pages_without_losing_segments() {
         message: Message::User {
             content: format!("m{i}"),
             images: vec![],
+            audios: Vec::new(),
         },
     };
     let comp = |summary: &str| SessionEntry::Compaction {
@@ -2329,6 +2371,7 @@ async fn load_older_limited_pages_dedup_before_limit() {
         message: Message::User {
             content: format!("m{i}"),
             images: vec![],
+            audios: Vec::new(),
         },
     };
     let comp = |summary: &str| SessionEntry::Compaction {
@@ -2462,11 +2505,13 @@ async fn load_older_pages_within_segment() {
         Message::User {
             content: "early 1".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "early 2".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -2482,6 +2527,7 @@ async fn load_older_pages_within_segment() {
             Message::User {
                 content: format!("middle {i}"),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into()
         })
@@ -2496,11 +2542,13 @@ async fn load_older_pages_within_segment() {
         Message::User {
             content: "latest 1".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "latest 2".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -2563,11 +2611,13 @@ async fn load_oldest_and_load_newer_segmented() {
         Message::User {
             content: "early 1".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "early 2".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -2576,6 +2626,7 @@ async fn load_oldest_and_load_newer_segmented() {
         retained: vec![Message::User {
             content: "retained 1".into(),
             images: vec![],
+            audios: Vec::new(),
         }],
         current_prompt_at: None,
         no_current_prompt: false,
@@ -2584,11 +2635,13 @@ async fn load_oldest_and_load_newer_segmented() {
         Message::User {
             content: "middle 1".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "middle 2".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -2597,6 +2650,7 @@ async fn load_oldest_and_load_newer_segmented() {
         retained: vec![Message::User {
             content: "retained 2".into(),
             images: vec![],
+            audios: Vec::new(),
         }],
         current_prompt_at: None,
         no_current_prompt: false,
@@ -2605,11 +2659,13 @@ async fn load_oldest_and_load_newer_segmented() {
         Message::User {
             content: "latest 1".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "latest 2".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -2691,6 +2747,7 @@ async fn load_head_and_older_on_empty_and_tiny_sessions() {
     let entry: SessionEntry = Message::User {
         content: "tiny".into(),
         images: vec![],
+        audios: Vec::new(),
     }
     .into();
     session.append(std::slice::from_ref(&entry)).await.unwrap();
@@ -2721,6 +2778,7 @@ fn msg_entry(content: &str) -> String {
     serde_json::to_string(&SessionEntry::from(Message::User {
         content: content.to_owned(),
         images: vec![],
+        audios: Vec::new(),
     }))
     .unwrap()
 }
@@ -5526,6 +5584,7 @@ async fn rewrite_is_a_noop() {
         .rewrite(&[Message::User {
             content: "replacement".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into()])
         .await
@@ -5549,6 +5608,7 @@ async fn located_pages_match_segment_pages_and_keep_winning_physical_keys() {
         Message::User {
             content: text.into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into()
     };
@@ -5628,6 +5688,7 @@ async fn located_pages_keep_sparse_seq_contents_and_cursors() {
         Message::User {
             content: text.into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into()
     };
@@ -5691,6 +5752,7 @@ async fn winner_key_loaders_fold_retries_across_sparse_seqs_and_page_continuousl
         Message::User {
             content: text.into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into()
     };
@@ -5930,6 +5992,7 @@ async fn zero_copy_fork_child_stores_one_marker_row_and_loads_the_prefix() {
         Message::User {
             content: "q0".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -5941,6 +6004,7 @@ async fn zero_copy_fork_child_stores_one_marker_row_and_loads_the_prefix() {
         Message::User {
             content: "q1".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -5993,6 +6057,7 @@ async fn zero_copy_fork_child_stores_one_marker_row_and_loads_the_prefix() {
             &[Message::User {
                 content: "late q".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into()],
         )
@@ -6075,6 +6140,7 @@ async fn default_fork_cut_and_head_creation_read_only_the_physical_head() {
         Message::User {
             content: "q1".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -6163,6 +6229,7 @@ async fn sqlite_pinned_fork_marker_pages_to_the_segment_holding_the_cut() {
         Message::User {
             content: "q0".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -6180,6 +6247,7 @@ async fn sqlite_pinned_fork_marker_pages_to_the_segment_holding_the_cut() {
         Message::User {
             content: "q1".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -6197,6 +6265,7 @@ async fn sqlite_pinned_fork_marker_pages_to_the_segment_holding_the_cut() {
         Message::User {
             content: "q2".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -6261,6 +6330,7 @@ async fn sqlite_pinned_fork_marker_rejects_a_timestamp_mismatch_and_tolerates_ga
                 Message::User {
                     content: "q0".into(),
                     images: vec![],
+                    audios: Vec::new(),
                 }
                 .into(),
                 Message::Assistant(AssistantMessage {
@@ -6372,6 +6442,7 @@ async fn head_page_probe_keeps_ordinary_sql_pages_bounded_and_resolves_forks() {
             Message::User {
                 content: format!("m{i}"),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into()
         })
@@ -6437,6 +6508,7 @@ async fn head_page_probe_folds_duplicate_versions_before_the_physical_limit() {
         Message::User {
             content: "q0".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -6456,6 +6528,7 @@ async fn head_page_probe_folds_duplicate_versions_before_the_physical_limit() {
     let own: SessionEntry = Message::User {
         content: "own".into(),
         images: vec![],
+        audios: Vec::new(),
     }
     .into();
     let child = SessionStore::connect(&backend, root, "dup-fork")
@@ -6530,6 +6603,7 @@ async fn head_page_probe_finds_a_marker_beyond_a_sparse_seq() {
         Message::User {
             content: "q0".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -6622,6 +6696,7 @@ fn tail_user(content: &str) -> SessionEntry {
     Message::User {
         content: content.into(),
         images: vec![],
+        audios: Vec::new(),
     }
     .into()
 }
@@ -6680,6 +6755,7 @@ fn synthetic_retained(count: usize) -> Vec<Message> {
         .map(|i| Message::User {
             content: format!("synthetic retained {i}"),
             images: vec![],
+            audios: Vec::new(),
         })
         .collect()
 }
@@ -6885,6 +6961,7 @@ async fn head_page_widening_keeps_orphan_tool_results_visible() {
             vec![Message::User {
                 content: "q0".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
         ),
         tail_user("q1"),

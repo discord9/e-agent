@@ -162,6 +162,7 @@ vision = false
         &[crate::agent::Message::User {
             content: "hi".into(),
             images: vec![image],
+            audios: Vec::new(),
         }],
     )
     .unwrap_err();

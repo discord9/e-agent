@@ -1920,6 +1920,7 @@ fn background_completion_notice_renders_as_dim_line() {
     state.push_agent_event(AgentEvent::UserPrompt {
         text: "hello".into(),
         images: vec![],
+        audios: Vec::new(),
     });
     assert_eq!(state.lines.last().unwrap().text, "you> hello");
 }
@@ -1933,6 +1934,7 @@ fn image_only_user_prompt_renders_a_nonblank_line() {
             hash: "img".into(),
             mime: "image/png".into(),
         }],
+        audios: Vec::new(),
     });
     assert_eq!(state.lines.last().unwrap().text, "you> [1 image]");
 }
@@ -3073,6 +3075,7 @@ fn attached_title_shows_idle_status_before_subagent_label() {
     sink.emit(AgentEvent::UserPrompt {
         text: "do work".into(),
         images: vec![],
+        audios: Vec::new(),
     });
     sink.emit(AgentEvent::AssistantText("working...".into()));
     let (handle2, _sink2, _source2) = crate::runner::session_test_channel();
@@ -3710,6 +3713,7 @@ fn prompt_consumption_drains_duplicate_prompts_fifo() {
     state.push_agent_event(AgentEvent::UserPrompt {
         text: "same".into(),
         images: vec![],
+        audios: Vec::new(),
     });
     assert_eq!(state.lines.last().unwrap().text, "you> same");
 }
@@ -3721,6 +3725,7 @@ fn user_prompt_resets_active_stream_lane() {
     state.push_agent_event(AgentEvent::UserPrompt {
         text: "next".into(),
         images: vec![],
+        audios: Vec::new(),
     });
     state.push_agent_event(AgentEvent::AssistantDelta("new answer".into()));
 
@@ -4828,6 +4833,7 @@ fn session_entry_to_lines_maps_persisted_entry_kinds() {
         message: Message::User {
             content: "hello".into(),
             images: vec![],
+            audios: Vec::new(),
         },
     });
     assert_eq!(out.len(), 1);
@@ -5349,6 +5355,7 @@ fn fork_session_entries() -> Vec<SessionEntry> {
         Message::User {
             content: "q1".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -5360,6 +5367,7 @@ fn fork_session_entries() -> Vec<SessionEntry> {
         Message::User {
             content: "q2".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {

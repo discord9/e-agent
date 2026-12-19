@@ -2,9 +2,9 @@
 
 use crate::{
     agent::{
-        Agent, AgentEvent, BACKGROUND_REMINDER, CancellationSource, CompactionOutput, GoalStatus,
-        ImagePart, Message, Model, POLL_GUARD_TERMINATION_NOTICE, RoundOutput, SessionEntry,
-        ToolCall, ToolOutput, ToolSpec, is_poll_guard_terminate, poll_guard_fired,
+        Agent, AgentEvent, AudioPart, BACKGROUND_REMINDER, CancellationSource, CompactionOutput,
+        GoalStatus, ImagePart, Message, Model, POLL_GUARD_TERMINATION_NOTICE, RoundOutput,
+        SessionEntry, ToolCall, ToolOutput, ToolSpec, is_poll_guard_terminate, poll_guard_fired,
         tool_error_content,
     },
     model::{ImageRejection, image_rejection},
@@ -431,17 +431,73 @@ async fn await_compaction(
 /// model (kept verbatim: existing UIs/tests match this notice).
 const IMAGE_INPUT_UNSUPPORTED: &str = "当前模型不支持图片输入";
 
-/// Display label for a queued prompt: an image-only prompt has no text, so
-/// the queue projection names its images instead of rendering a blank row.
-fn queued_prompt_text(text: &str, images: &[ImagePart]) -> String {
-    if !text.trim().is_empty() || images.is_empty() {
+/// Explicit rejection text for an audio-bearing prompt on a wire that
+/// cannot carry audio (the Chat Completions wire).
+const AUDIO_INPUT_UNSUPPORTED: &str = "当前模型不支持音频输入";
+
+/// Durable notice for a QUEUED audio prompt that cannot be consumed because
+/// the currently installed model's wire cannot carry audio: the prompt is
+/// kept out of history but retained in the runner's deferred queue (its
+/// attachment hashes are named here) and is consumed automatically after a
+/// switch to an audio-capable model — never silently consumed and dropped.
+fn audio_deferred_text(audios: &[AudioPart]) -> String {
+    let hashes = audios
+        .iter()
+        .map(|audio| audio.hash.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{AUDIO_INPUT_UNSUPPORTED}：含音频的排队消息未发送（附件 {hashes} 已保留；切换到支持音频的模型后会自动重试）"
+    )
+}
+
+/// Durable notice for a HELD (deferred) audio prompt that is discarded at a
+/// terminal boundary (session finished/closed/cancelled): it was never sent
+/// and the session can no longer retry it. Names the attachment hashes only
+/// — never audio bytes — so a deferred prompt can never disappear silently.
+fn audio_terminated_text(audios: &[AudioPart], result: &SessionResult) -> String {
+    let hashes = audios
+        .iter()
+        .map(|audio| audio.hash.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let outcome = match result {
+        SessionResult::Completed(_) => "会话已结束",
+        SessionResult::Failed(_) => "会话已失败结束",
+        SessionResult::Cancelled => "会话已取消",
+        SessionResult::Closed => "会话连接已关闭",
+    };
+    format!(
+        "{AUDIO_INPUT_UNSUPPORTED}：含音频的排队消息未发送（附件 {hashes} 未发送，{outcome}，无法重试）"
+    )
+}
+
+/// Display label for a queued prompt: a media-only prompt has no text, so
+/// the queue projection names its attachments instead of rendering a blank
+/// row.
+fn queued_prompt_text(text: &str, images: &[ImagePart], audios: &[AudioPart]) -> String {
+    if !text.trim().is_empty() || (images.is_empty() && audios.is_empty()) {
         return text.to_owned();
     }
-    format!(
-        "[{} image{}]",
-        images.len(),
-        if images.len() == 1 { "" } else { "s" }
-    )
+    let mut label = String::new();
+    if !images.is_empty() {
+        label.push_str(&format!(
+            "[{} image{}]",
+            images.len(),
+            if images.len() == 1 { "" } else { "s" }
+        ));
+    }
+    if !audios.is_empty() {
+        if !label.is_empty() {
+            label.push(' ');
+        }
+        label.push_str(&format!(
+            "[{} audio clip{}]",
+            audios.len(),
+            if audios.len() == 1 { "" } else { "s" }
+        ));
+    }
+    label
 }
 
 /// The typed image rejection of a completed-and-failed operation, if any.
@@ -692,6 +748,14 @@ pub enum SessionCommand {
         text: String,
         images: Vec<ImagePart>,
     },
+    /// A prompt with image and/or audio references attached (the Web prompt
+    /// body with `images[]` / `audios[]`). Existing image-only callers keep
+    /// `PromptWithImages`; this variant carries audio.
+    PromptWithMedia {
+        text: String,
+        images: Vec<ImagePart>,
+        audios: Vec<AudioPart>,
+    },
     Cancel,
     Compact,
     /// Runtime model switch (web/TUI `/model <profile>`): the caller
@@ -892,6 +956,11 @@ struct Shared {
     /// reject an image prompt explicitly instead of queueing something the
     /// model would drop.
     supports_vision: bool,
+    /// Whether the session's current model's wire can carry user audio.
+    /// Mirrors `supports_vision`: kept in sync at construction and runtime
+    /// model switches so Web audio admission rejects audio explicitly when
+    /// the wire cannot send it.
+    supports_audio: bool,
 }
 impl Shared {
     /// Publish a status transition and maintain [`Self::idle_since`].
@@ -1210,7 +1279,7 @@ impl SessionHandle {
     }
 
     pub fn prompt(&self, prompt: impl Into<String>) {
-        self.prompt_inner(prompt.into(), Vec::new());
+        self.prompt_inner(prompt.into(), Vec::new(), Vec::new());
     }
 
     /// Submit a web prompt atomically. While waiting for root user input the
@@ -1228,7 +1297,21 @@ impl SessionHandle {
         prompt: String,
         images: Vec<ImagePart>,
     ) -> PromptSubmission {
-        if images.is_empty() {
+        self.submit_prompt_with_media(prompt, images, Vec::new())
+    }
+
+    /// Submit a plain prompt carrying image and/or audio references. Media
+    /// is only valid on an ordinary prompt: it never answers a waiting
+    /// question, never rides a `call_id`, and a model whose wire cannot
+    /// carry that medium refuses it explicitly instead of silently dropping
+    /// it.
+    pub fn submit_prompt_with_media(
+        &self,
+        prompt: String,
+        images: Vec<ImagePart>,
+        audios: Vec<AudioPart>,
+    ) -> PromptSubmission {
+        if images.is_empty() && audios.is_empty() {
             return self.submit_prompt_with_call_id(None, prompt);
         }
         let mut shared = self.shared.lock().unwrap();
@@ -1236,22 +1319,39 @@ impl SessionHandle {
             return PromptSubmission::Closed;
         }
         if shared.waiting_input.is_some() {
-            return PromptSubmission::Invalid("images cannot answer a waiting question".to_owned());
+            return PromptSubmission::Invalid(
+                if audios.is_empty() {
+                    "images cannot answer a waiting question"
+                } else {
+                    "attachments cannot answer a waiting question"
+                }
+                .to_owned(),
+            );
         }
-        if !shared.supports_vision {
+        if !images.is_empty() && !shared.supports_vision {
             return PromptSubmission::Invalid(
                 "当前模型不支持图片输入 (model does not support image input)".to_owned(),
             );
         }
-        let label = queued_prompt_text(&prompt, &images);
-        if self
-            .commands
-            .send(SessionCommand::PromptWithImages {
+        if !audios.is_empty() && !shared.supports_audio {
+            return PromptSubmission::Invalid(
+                "当前模型不支持音频输入 (model does not support audio input)".to_owned(),
+            );
+        }
+        let label = queued_prompt_text(&prompt, &images, &audios);
+        let command = if audios.is_empty() {
+            SessionCommand::PromptWithImages {
                 text: prompt,
                 images,
-            })
-            .is_err()
-        {
+            }
+        } else {
+            SessionCommand::PromptWithMedia {
+                text: prompt,
+                images,
+                audios,
+            }
+        };
+        if self.commands.send(command).is_err() {
             shared.commands_open = false;
             return PromptSubmission::Closed;
         }
@@ -1503,10 +1603,20 @@ impl SessionHandle {
     /// Queue a prompt with an image attached; the image rides along as a
     /// reference on the resulting `Message::User`.
     pub fn prompt_with_image(&self, prompt: impl Into<String>, image: ImagePart) {
-        self.prompt_inner(prompt.into(), vec![image]);
+        self.prompt_inner(prompt.into(), vec![image], Vec::new());
     }
 
-    fn prompt_inner(&self, prompt: String, images: Vec<ImagePart>) {
+    /// Queue a prompt with audio and/or image references attached.
+    pub fn prompt_with_media(
+        &self,
+        prompt: impl Into<String>,
+        images: Vec<ImagePart>,
+        audios: Vec<AudioPart>,
+    ) {
+        self.prompt_inner(prompt.into(), images, audios);
+    }
+
+    fn prompt_inner(&self, prompt: String, images: Vec<ImagePart>, audios: Vec<AudioPart>) {
         let mut shared = self.shared.lock().unwrap();
         // A waiting request is answerable only through the structured Web
         // entrance; never let another frontend turn it into a normal prompt.
@@ -1516,13 +1626,19 @@ impl SessionHandle {
         if !shared.commands_open || self.commands.is_closed() {
             return;
         }
-        let label = queued_prompt_text(&prompt, &images);
-        let command = if images.is_empty() {
+        let label = queued_prompt_text(&prompt, &images, &audios);
+        let command = if images.is_empty() && audios.is_empty() {
             SessionCommand::Prompt(prompt)
-        } else {
+        } else if audios.is_empty() {
             SessionCommand::PromptWithImages {
                 text: prompt,
                 images,
+            }
+        } else {
+            SessionCommand::PromptWithMedia {
+                text: prompt,
+                images,
+                audios,
             }
         };
         if self.commands.send(command).is_ok() {
@@ -1575,6 +1691,7 @@ impl SessionHandle {
     /// its next call on.
     pub fn switch_model(&self, profile: &str, model: Box<dyn Model>, context_window: Option<u64>) {
         let supports_vision = model.supports_vision();
+        let supports_audio = model.supports_audio();
         let mut shared = self.shared.lock().unwrap();
         if shared.commands_open
             && !self.commands.is_closed()
@@ -1587,10 +1704,11 @@ impl SessionHandle {
                 })
                 .is_ok()
         {
-            // Admission sees the new model's vision capability before the
-            // runner processes the switch (same FIFO channel ordering keeps
-            // a following image prompt behind it).
+            // Admission sees the new model's vision/audio capability before
+            // the runner processes the switch (same FIFO channel ordering
+            // keeps a following media prompt behind it).
             shared.supports_vision = supports_vision;
+            shared.supports_audio = supports_audio;
         } else if shared.commands_open {
             shared.commands_open = false;
         }
@@ -1800,9 +1918,10 @@ pub(crate) fn session_test_channel() -> (
         goal_continuation: crate::agent::GoalContinuation::off(),
         live_model: None,
         goal_children: std::collections::HashSet::new(),
-        // Test channel has no model; admit image prompts so HTTP/queue tests
-        // exercise their transport without a real runner.
+        // Test channel has no model; admit image and audio prompts so
+        // HTTP/queue tests exercise their transport without a real runner.
         supports_vision: true,
+        supports_audio: true,
     }));
     let (commands, receiver) = mpsc::unbounded_channel();
     let (background, background_receiver) = mpsc::unbounded_channel();
@@ -1919,6 +2038,10 @@ enum PendingCommand {
         /// `Message::User.images` on the committed prompt. Only references
         /// (hash + MIME) are queued, never bytes.
         images: Vec<ImagePart>,
+        /// Audio references attached to this prompt; become
+        /// `Message::User.audios`. Only references (hash + MIME + format)
+        /// are queued, never bytes.
+        audios: Vec<AudioPart>,
     },
     Compact,
     Goal(GoalCommand),
@@ -1976,6 +2099,16 @@ pub struct SessionRunner {
     bootstrap_projection_pending: bool,
     commands: mpsc::UnboundedReceiver<SessionCommand>,
     pending: VecDeque<PendingCommand>,
+    /// Queued prompts carrying audio that the CURRENTLY installed model's
+    /// wire cannot send. They are not consumed (a durable error was already
+    /// recorded) and stay out of `pending` so no turn spins on them; they
+    /// move back to the front of `pending` as soon as an audio-capable model
+    /// is installed (see [`Self::release_deferred_audio_prompts`]). If the
+    /// session terminates while any are still held, the shared terminal
+    /// path ([`Self::finalize_when_idle`]) records one durable + live error
+    /// per held prompt naming its attachment hashes before publishing
+    /// Finished (see [`Self::fail_deferred_audio_prompts`]).
+    deferred_audio_prompts: VecDeque<PendingCommand>,
     pending_web_attaches: Vec<oneshot::Sender<WebAttach>>,
     policy: IdlePolicy,
     last_answer: Option<String>,
@@ -2341,6 +2474,7 @@ impl SessionRunner {
             live_model: None,
             goal_children: std::collections::HashSet::new(),
             supports_vision: agent.supports_vision(),
+            supports_audio: agent.supports_audio(),
         }));
         let handler_shared = shared.clone();
         agent.set_event_handler(Box::new(move |event| {
@@ -2371,6 +2505,7 @@ impl SessionRunner {
                 bootstrap_projection_pending: true,
                 commands,
                 pending: VecDeque::new(),
+                deferred_audio_prompts: VecDeque::new(),
                 pending_web_attaches: Vec::new(),
                 policy,
                 last_answer: None,
@@ -2800,6 +2935,7 @@ impl SessionRunner {
                 text: prompt,
                 queued: false,
                 images: Vec::new(),
+                audios: Vec::new(),
             });
         }
         SessionTask {
@@ -2828,10 +2964,16 @@ impl SessionRunner {
         });
         let event = match &entry {
             SessionEntry::Message {
-                message: Message::User { content, images },
+                message:
+                    Message::User {
+                        content,
+                        images,
+                        audios,
+                    },
             } => Some(AgentEvent::UserPrompt {
                 text: content.clone(),
                 images: images.clone(),
+                audios: audios.clone(),
             }),
             SessionEntry::BackgroundCompletion {
                 id,
@@ -2893,19 +3035,34 @@ impl SessionRunner {
     /// durable append succeeds.
     async fn commit_user_batch(&mut self, batch: Vec<PendingCommand>) -> anyhow::Result<bool> {
         let vision = self.agent.supports_vision();
-        let image_batch = batch.iter().any(|command| {
-            matches!(command, PendingCommand::Prompt { images, .. } if !images.is_empty())
+        let audio = self.agent.supports_audio();
+        let media_batch = batch.iter().any(|command| {
+            matches!(command, PendingCommand::Prompt { images, audios, .. }
+                if !images.is_empty() || !audios.is_empty())
         });
         let mut entries = Vec::with_capacity(batch.len());
         let mut accepted_any = false;
-        if image_batch {
+        if media_batch {
             for command in &batch {
-                let PendingCommand::Prompt { text, images, .. } = command else {
+                let PendingCommand::Prompt {
+                    text,
+                    images,
+                    audios,
+                    ..
+                } = command
+                else {
                     unreachable!("take_prompt_batch yields only Prompt commands")
                 };
                 if !images.is_empty() && !vision {
                     entries.push(SessionEntry::Error {
                         text: IMAGE_INPUT_UNSUPPORTED.to_owned(),
+                    });
+                } else if !audios.is_empty() && !audio {
+                    // Not consumed: the durable error names the retained
+                    // attachment hashes, and the prompt itself is held in
+                    // `deferred_audio_prompts` for a compatible model switch.
+                    entries.push(SessionEntry::Error {
+                        text: audio_deferred_text(audios),
                     });
                 } else {
                     accepted_any = true;
@@ -2913,6 +3070,7 @@ impl SessionRunner {
                         Message::User {
                             content: text.clone(),
                             images: images.clone(),
+                            audios: audios.clone(),
                         }
                         .into(),
                     );
@@ -2931,6 +3089,7 @@ impl SessionRunner {
                 Message::User {
                     content: prompts.join("\n\n"),
                     images: Vec::new(),
+                    audios: Vec::new(),
                 }
                 .into(),
             );
@@ -2950,6 +3109,7 @@ impl SessionRunner {
                 text,
                 queued,
                 images,
+                audios,
             } = command
             else {
                 unreachable!("take_prompt_batch yields only Prompt commands")
@@ -2960,13 +3120,59 @@ impl SessionRunner {
                 // clears the placeholder of a rejected image-only prompt.
                 shared.emit_presentation(AgentEvent::PromptConsumed);
             }
-            if image_batch && !vision && !images.is_empty() {
+            if media_batch && !images.is_empty() && !vision {
                 shared.emit_durable(AgentEvent::Error(IMAGE_INPUT_UNSUPPORTED.to_owned()));
+            } else if media_batch && !audios.is_empty() && !audio {
+                shared.emit_durable(AgentEvent::Error(audio_deferred_text(&audios)));
+                // Held, not consumed: requeued after a compatible switch.
+                self.deferred_audio_prompts
+                    .push_back(PendingCommand::Prompt {
+                        text,
+                        queued: false,
+                        images,
+                        audios,
+                    });
             } else {
-                shared.emit_durable(AgentEvent::UserPrompt { text, images });
+                shared.emit_durable(AgentEvent::UserPrompt {
+                    text,
+                    images,
+                    audios,
+                });
             }
         }
         Ok(accepted_any)
+    }
+
+    /// Move deferred audio prompts back to the front of the pending queue
+    /// once the installed model's wire can carry audio again. Their durable
+    /// error (naming the retained attachment hashes) was already recorded
+    /// when they were deferred; consuming them now commits the normal
+    /// `Message::User` with the original references.
+    fn release_deferred_audio_prompts(&mut self) {
+        if self.deferred_audio_prompts.is_empty() || !self.agent.supports_audio() {
+            return;
+        }
+        while let Some(command) = self.deferred_audio_prompts.pop_back() {
+            self.pending.push_front(command);
+        }
+    }
+
+    /// Terminal boundary for still-held deferred audio prompts (session
+    /// finished / closed / cancelled): drain the deferred queue and record
+    /// one durable + live `Error` per held prompt naming its attachment
+    /// hashes and stating it was never sent and cannot be retried. This is
+    /// the single shared terminal point (`finalize_when_idle`), so every
+    /// termination variant flushes before publishing `Finished`; nothing is
+    /// faked as a committed prompt or a successful model turn, and draining
+    /// makes a second finalize attempt a no-op (no duplicate errors).
+    async fn fail_deferred_audio_prompts(&mut self, result: &SessionResult) {
+        while let Some(command) = self.deferred_audio_prompts.pop_front() {
+            let PendingCommand::Prompt { audios, .. } = command else {
+                unreachable!("only Prompt commands are ever deferred")
+            };
+            self.commit_error(audio_terminated_text(&audios, result))
+                .await;
+        }
     }
 
     /// Commit an accepted live agent message. It becomes visible and model
@@ -3779,6 +3985,11 @@ impl SessionRunner {
         self.armed_trigger = None;
         self.maintenance_resume = false;
         self.turn_just_ended = false;
+        // Any audio prompt still held out of history can never be sent once
+        // the session finishes: surface a durable + live Error naming the
+        // attachment hashes BEFORE publishing Finished (never a silent drop,
+        // never a fake UserPrompt/model success).
+        self.fail_deferred_audio_prompts(&result).await;
         let mut shared = self.shared.lock().unwrap();
         Self::publish_finished(&mut shared, result);
         true
@@ -3869,6 +4080,7 @@ impl SessionRunner {
                     text: prompt,
                     queued: true,
                     images: Vec::new(),
+                    audios: Vec::new(),
                 });
                 Steering::None
             }
@@ -3878,6 +4090,21 @@ impl SessionRunner {
                     text,
                     queued: true,
                     images,
+                    audios: Vec::new(),
+                });
+                Steering::None
+            }
+            SessionCommand::PromptWithMedia {
+                text,
+                images,
+                audios,
+            } => {
+                self.armed_trigger = None;
+                self.pending.push_back(PendingCommand::Prompt {
+                    text,
+                    queued: true,
+                    images,
+                    audios,
                 });
                 Steering::None
             }
@@ -4516,6 +4743,7 @@ impl SessionRunner {
 
     async fn run(&mut self) {
         loop {
+            self.release_deferred_audio_prompts();
             self.flush_goal_continuation_fact().await;
             // An armed Goal has a single precedence boundary: commands that
             // are already ready get first refusal. Compact/Goal commands are
@@ -6129,10 +6357,16 @@ fn entry_event(entry: &SessionEntry) -> Option<AgentEvent> {
             message: Message::System { .. },
         } => None,
         SessionEntry::Message {
-            message: Message::User { content, images },
+            message:
+                Message::User {
+                    content,
+                    images,
+                    audios,
+                },
         } => Some(AgentEvent::UserPrompt {
             text: content.clone(),
             images: images.clone(),
+            audios: audios.clone(),
         }),
         SessionEntry::Message {
             message: Message::Assistant(message),

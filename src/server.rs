@@ -2188,11 +2188,18 @@ const PROMPT_TEXT_BODY_LIMIT: usize = 2 * 1024 * 1024;
 const PROMPT_IMAGE_MAX_COUNT: usize = 4;
 /// Max raw bytes per image AND in total (decoded from base64).
 const PROMPT_IMAGE_TOTAL_BYTES: usize = crate::agent::IMAGE_MAX_BYTES;
-/// The prompt route's extractor limit: base64 of the total image budget,
-/// plus the text-only body allowance and JSON framing. Applied ONLY to
-/// `/api/sessions/{id}/prompt`; every other route keeps axum's 2 MiB default.
-const PROMPT_BODY_LIMIT: usize =
-    PROMPT_TEXT_BODY_LIMIT + 4 * PROMPT_IMAGE_TOTAL_BYTES.div_ceil(3) + 16 * 1024;
+/// Max audio attachments per prompt (shared with the agent-side cap).
+const PROMPT_AUDIO_MAX_COUNT: usize = crate::agent::AUDIO_PROMPT_MAX_COUNT;
+/// Max raw audio bytes in ONE prompt AND in one provider request.
+const PROMPT_AUDIO_TOTAL_BYTES: usize = crate::agent::AUDIO_MAX_REQUEST_BYTES;
+/// The prompt route's extractor limit: base64 of the total image + audio
+/// budgets, plus the text-only body allowance and JSON framing. Applied ONLY
+/// to `/api/sessions/{id}/prompt`; every other route keeps axum's 2 MiB
+/// default.
+const PROMPT_BODY_LIMIT: usize = PROMPT_TEXT_BODY_LIMIT
+    + 4 * PROMPT_IMAGE_TOTAL_BYTES.div_ceil(3)
+    + 4 * PROMPT_AUDIO_TOTAL_BYTES.div_ceil(3)
+    + 16 * 1024;
 /// Decode limits mirrored from `tools/images.rs` (header check before decode,
 /// plus an allocation budget).
 const PROMPT_IMAGE_MAX_SIDE: u32 = 12_000;
@@ -2202,6 +2209,16 @@ const PROMPT_IMAGE_MAX_ALLOC: u64 = 256 * 1024 * 1024;
 #[derive(Deserialize)]
 struct PromptImageBody {
     /// Declared MIME; validated against the actual image bytes.
+    mime: String,
+    /// Pure standard base64; transport-only, never persisted or logged. A
+    /// client-supplied `hash` (or any extra field) is ignored: the content
+    /// address is computed from the decoded bytes.
+    data: String,
+}
+
+#[derive(Deserialize)]
+struct PromptAudioBody {
+    /// Declared MIME; validated against the real container header.
     mime: String,
     /// Pure standard base64; transport-only, never persisted or logged. A
     /// client-supplied `hash` (or any extra field) is ignored: the content
@@ -2229,6 +2246,11 @@ struct PromptBody {
     /// original text-only path; non-empty allows an empty `text`.
     #[serde(default)]
     images: Vec<PromptImageBody>,
+    /// Audio attachments for an ordinary prompt (`audio/wav` or
+    /// `audio/mpeg`). Same rules as `images`: transport-only pure base64,
+    /// validated and stored server-side, never accepted for answers.
+    #[serde(default)]
+    audios: Vec<PromptAudioBody>,
 }
 
 #[derive(Deserialize)]
@@ -2399,6 +2421,101 @@ fn prepare_prompt_images(
     Ok(parts)
 }
 
+/// Validate one uploaded audio attachment against its declared MIME, the
+/// 10 MiB raw cap, and the real container header (`inspect_audio` parses
+/// WAV/MP3 structure and duration; the declared MIME must match the bytes).
+/// Returns the original bytes plus the verified MIME; error text never
+/// includes the audio bytes.
+fn validate_prompt_audio(
+    declared_mime: &str,
+    data: &str,
+) -> Result<(Vec<u8>, &'static str), String> {
+    let mime = match declared_mime {
+        "audio/wav" => "audio/wav",
+        "audio/mpeg" => "audio/mpeg",
+        other => {
+            return Err(format!(
+                "unsupported audio mime {other:?}: expected audio/wav or audio/mpeg"
+            ));
+        }
+    };
+    if data.is_empty() {
+        return Err("audio data must not be empty".to_owned());
+    }
+    if data.len() > 4 * crate::agent::AUDIO_MAX_BYTES.div_ceil(3) {
+        return Err(format!(
+            "audio base64 payload exceeds the {} MiB limit",
+            crate::agent::AUDIO_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
+        .map_err(|error| format!("invalid base64 audio data: {error}"))?;
+    if bytes.is_empty() {
+        return Err("audio data must not be empty".to_owned());
+    }
+    if bytes.len() > crate::agent::AUDIO_MAX_BYTES {
+        return Err(format!(
+            "audio is {} bytes, exceeding the {} MiB limit",
+            bytes.len(),
+            crate::agent::AUDIO_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    let info = crate::agent::inspect_audio(&bytes, mime)
+        .map_err(|error| format!("invalid or malformed audio data: {error}"))?;
+    if info.duration_secs > crate::agent::AUDIO_MAX_DURATION_SECS {
+        return Err(format!(
+            "audio is {:.2}s, exceeding the {}-minute limit",
+            info.duration_secs,
+            crate::agent::AUDIO_MAX_DURATION_SECS / 60.0
+        ));
+    }
+    Ok((bytes, info.mime))
+}
+
+/// Validate every audio attachment, enforce the per-file and total raw-byte
+/// caps, then store the validated bytes in the content-addressed audio
+/// store. Only `AudioPart` references leave this function.
+fn prepare_prompt_audios(
+    audios: Vec<PromptAudioBody>,
+) -> Result<Vec<crate::agent::AudioPart>, (StatusCode, String)> {
+    let mut total = 0usize;
+    let mut validated = Vec::with_capacity(audios.len());
+    for audio in audios {
+        let (bytes, mime) = validate_prompt_audio(&audio.mime, &audio.data)
+            .map_err(|message| error(StatusCode::BAD_REQUEST, message))?;
+        total = total
+            .checked_add(bytes.len())
+            .ok_or_else(|| error(StatusCode::BAD_REQUEST, "total audio bytes overflow"))?;
+        if total > PROMPT_AUDIO_TOTAL_BYTES {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "total audio payload exceeds the {} MiB limit",
+                    PROMPT_AUDIO_TOTAL_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+        validated.push((bytes, mime));
+    }
+    let store = crate::agent::audio_store_dir().ok_or_else(|| {
+        error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "no audio store: XDG_STATE_HOME or HOME is not set",
+        )
+    })?;
+    let mut parts = Vec::with_capacity(validated.len());
+    for (bytes, mime) in validated {
+        let hash = crate::agent::store_audio_bytes(&store, &bytes)
+            .map_err(|error_text| error(StatusCode::INTERNAL_SERVER_ERROR, error_text))?;
+        parts.push(crate::agent::AudioPart {
+            hash,
+            mime: mime.to_owned(),
+            format: crate::agent::audio_wire_format(mime).map(str::to_owned),
+        });
+    }
+    Ok(parts)
+}
+
 async fn session_prompt(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -2417,9 +2534,11 @@ async fn session_prompt(
         Err(rejection) => return Err(error(rejection.status(), rejection.body_text())),
     };
     let has_images = !body.images.is_empty();
+    let has_audios = !body.audios.is_empty();
+    let has_media = has_images || has_audios;
     // Keep the original text-only/answers body cap on this route even though
-    // the extractor limit is raised for image payloads.
-    if !has_images && bytes.len() > PROMPT_TEXT_BODY_LIMIT {
+    // the extractor limit is raised for media payloads.
+    if !has_media && bytes.len() > PROMPT_TEXT_BODY_LIMIT {
         return Err(error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "prompt body exceeds the 2 MiB text limit",
@@ -2454,8 +2573,20 @@ async fn session_prompt(
             "images cannot be attached when `call_id` is set",
         ));
     }
+    if has_audios && body.answers.is_some() {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "audio cannot be attached to an `answers` submission",
+        ));
+    }
+    if has_audios && body.call_id.is_some() {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "audio cannot be attached when `call_id` is set",
+        ));
+    }
     if body.answers.is_none()
-        && !has_images
+        && !has_media
         && body
             .prompt
             .as_deref()
@@ -2467,6 +2598,12 @@ async fn session_prompt(
         return Err(error(
             StatusCode::BAD_REQUEST,
             format!("at most {PROMPT_IMAGE_MAX_COUNT} images are allowed"),
+        ));
+    }
+    if body.audios.len() > PROMPT_AUDIO_MAX_COUNT {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            format!("at most {PROMPT_AUDIO_MAX_COUNT} audio attachments are allowed"),
         ));
     }
     let session = live(&state, &id)?;
@@ -2488,15 +2625,22 @@ async fn session_prompt(
                 .map(|answer| (answer.id, answer.text))
                 .collect(),
         ),
-        None if has_images => {
+        None if has_media => {
             if matches!(*status.borrow(), SessionStatus::WaitingInput(_)) {
                 return Err(error(
                     StatusCode::BAD_REQUEST,
-                    "images cannot answer a waiting question",
+                    if has_audios && !has_images {
+                        "audio cannot answer a waiting question"
+                    } else if has_audios {
+                        "attachments cannot answer a waiting question"
+                    } else {
+                        "images cannot answer a waiting question"
+                    },
                 ));
             }
             let images = prepare_prompt_images(body.images)?;
-            handle.submit_prompt_with_images(body.prompt.unwrap_or_default(), images)
+            let audios = prepare_prompt_audios(body.audios)?;
+            handle.submit_prompt_with_media(body.prompt.unwrap_or_default(), images, audios)
         }
         None => handle.submit_prompt_with_call_id(body.call_id, body.prompt.unwrap_or_default()),
     };
@@ -4379,12 +4523,25 @@ fn digest_recent(events: &[AgentEvent], max: usize) -> String {
     let mut lines: Vec<String> = Vec::new();
     for event in events.iter().rev() {
         let line = match event {
-            AgentEvent::UserPrompt { text, images } => {
-                let label = if text.trim().is_empty() && !images.is_empty() {
-                    format!("[{} image(s)]", images.len())
+            AgentEvent::UserPrompt {
+                text,
+                images,
+                audios,
+            } => {
+                let mut label = if text.trim().is_empty() {
+                    String::new()
                 } else {
                     text.clone()
                 };
+                if text.trim().is_empty() && !images.is_empty() {
+                    label.push_str(&format!("[{} image(s)]", images.len()));
+                }
+                if text.trim().is_empty() && !audios.is_empty() {
+                    if !label.is_empty() {
+                        label.push(' ');
+                    }
+                    label.push_str(&format!("[{} audio clip(s)]", audios.len()));
+                }
                 Some(format!("用户: {}", preview(&label, 80)))
             }
             AgentEvent::AssistantText(text) => Some(format!("助手: {}", preview(text, 80))),
@@ -4443,6 +4600,7 @@ async fn generate_summary(state: &AppState, id: &str, digest: &str) {
         Message::User {
             content: format!("最近的会话记录：\n{digest}"),
             images: Vec::new(),
+            audios: Vec::new(),
         },
     ];
     let model_name = model.name().to_owned();
@@ -5252,12 +5410,20 @@ fn event_name(event: &AgentEvent) -> &'static str {
 fn event_payload(event: &AgentEvent) -> serde_json::Value {
     use serde_json::json;
     match event {
-        AgentEvent::UserPrompt { text, images } => {
-            if images.is_empty() {
-                json!({ "text": text })
-            } else {
-                json!({ "text": text, "images": images })
+        AgentEvent::UserPrompt {
+            text,
+            images,
+            audios,
+        } => {
+            let mut payload = serde_json::Map::new();
+            payload.insert("text".into(), json!(text));
+            if !images.is_empty() {
+                payload.insert("images".into(), json!(images));
             }
+            if !audios.is_empty() {
+                payload.insert("audios".into(), json!(audios));
+            }
+            serde_json::Value::Object(payload)
         }
         AgentEvent::PromptQueued(text)
         | AgentEvent::AssistantText(text)
@@ -7093,7 +7259,8 @@ mod tests {
         assert_eq!(
             name(&AgentEvent::UserPrompt {
                 text: "x".into(),
-                images: vec![]
+                images: vec![],
+                audios: Vec::new(),
             }),
             "UserPrompt"
         );
@@ -7185,7 +7352,8 @@ mod tests {
         assert_eq!(
             event_payload(&AgentEvent::UserPrompt {
                 text: "hello".into(),
-                images: vec![]
+                images: vec![],
+                audios: Vec::new(),
             }),
             json!({"text": "hello"})
         );
@@ -7304,6 +7472,7 @@ mod tests {
             AgentEvent::UserPrompt {
                 text: "帮我修 bug".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
             AgentEvent::AssistantDelta("增量".into()),
             AgentEvent::AssistantText("我先看看".into()),
@@ -13721,6 +13890,7 @@ model = "deepseek-chat"
                 message: Message::User {
                     content: "hello".into(),
                     images: vec![],
+                    audios: Vec::new(),
                 },
             },
             SessionEntry::Compaction {
@@ -13890,6 +14060,7 @@ model = "deepseek-chat"
                 message: Message::User {
                     content: "hello from the past".into(),
                     images: vec![],
+                    audios: Vec::new(),
                 },
             }],
         )
@@ -13940,6 +14111,7 @@ model = "deepseek-chat"
             message: Message::User {
                 content: content.to_owned(),
                 images: vec![],
+                audios: Vec::new(),
             },
         }
     }
@@ -14117,6 +14289,7 @@ model = "deepseek-chat"
                 message: Message::User {
                     content: "q0".into(),
                     images: vec![],
+                    audios: Vec::new(),
                 },
             },
             SessionEntry::Message {
@@ -14136,6 +14309,7 @@ model = "deepseek-chat"
                 message: Message::User {
                     content: "q1".into(),
                     images: vec![],
+                    audios: Vec::new(),
                 },
             },
             SessionEntry::Message {
@@ -14243,6 +14417,7 @@ model = "deepseek-chat"
             message: Message::User {
                 content: text.into(),
                 images: vec![],
+                audios: Vec::new(),
             },
         };
         let assistant = |text: &str| SessionEntry::Message {
@@ -14863,6 +15038,7 @@ model = "deepseek-chat"
                 AgentEvent::UserPrompt {
                     text: "hi".into(),
                     images: vec![],
+                    audios: Vec::new(),
                 },
                 "UserPrompt",
                 json!({"text": "hi"}),
@@ -19049,5 +19225,384 @@ model = "deepseek-chat"
             .expect("watcher exits with shutdown")
             .unwrap();
         assert_eq!(mark_calls.load(Ordering::SeqCst), 0);
+    }
+
+    // ---- Audio input (POST /api/sessions/{id}/prompt `audios[]`) ----
+
+    /// Minimal mono PCM16 WAV header + zero samples.
+    fn test_wav(rate: u32, samples: usize) -> Vec<u8> {
+        let data_len = (samples * 2) as u32;
+        let byte_rate = rate * 2;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.resize(44 + data_len as usize, 0);
+        out
+    }
+
+    /// `frames` copies of a valid MPEG-1 Layer III 128 kbps / 44.1 kHz frame.
+    fn test_mp3(frames: usize) -> Vec<u8> {
+        let mut frame = vec![0u8; 417];
+        frame[0] = 0xFF;
+        frame[1] = 0xFB;
+        frame[2] = 0x90;
+        frame[3] = 0x00;
+        let mut out = Vec::with_capacity(417 * frames);
+        for _ in 0..frames {
+            out.extend_from_slice(&frame);
+        }
+        out
+    }
+
+    /// `POST /api/sessions/{id}/prompt` accepts `audios: [{mime, data}]`
+    /// (pure base64, transport-only): validates the real container header,
+    /// stores the bytes in the content-addressed audio store, forwards ONLY
+    /// `AudioPart` references through the session queue (ignoring any
+    /// client-supplied hash), allows an empty text with audio, and provides
+    /// no audio read-back endpoint.
+    #[tokio::test]
+    async fn prompt_endpoint_accepts_audio_stores_bytes_and_forwards_references() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let _env_lock = IMAGE_STORE_ENV_LOCK.lock().await;
+        let _env_guard = set_image_store_env();
+        let state = test_app_state("sekrit");
+        let (handle, emitter, mut receiver) = crate::runner::session_test_channel();
+        emitter.set_status(SessionStatus::Idle);
+        state.registry.insert(
+            "web-audios".into(),
+            live_session_with_handle(handle.clone()),
+        );
+        let app = router(state);
+        let wav = test_wav(8000, 80);
+        let mp3 = test_mp3(2);
+        let b64 = |bytes: &[u8]| {
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+        };
+        let hash_wav = crate::agent::audio_sha256(&wav);
+        let hash_mp3 = crate::agent::audio_sha256(&mp3);
+
+        // Unauthenticated audio prompts are rejected before any parsing.
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/web-audios/prompt")
+                    .method("POST")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "text": "listen",
+                            "audios": [{"mime": "audio/wav", "data": b64(&wav)}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Text + WAV: a client-supplied hash is ignored; the server computes
+        // the content address from the decoded bytes.
+        let (status, body) = post_prompt(
+            &app,
+            "web-audios",
+            serde_json::json!({
+                "text": "listen",
+                "audios": [{"mime": "audio/wav", "data": b64(&wav), "hash": "deadbeef"}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        match receiver.try_recv().expect("queued audio prompt") {
+            crate::runner::SessionCommand::PromptWithMedia {
+                text,
+                images,
+                audios,
+            } => {
+                assert_eq!(text, "listen");
+                assert!(images.is_empty());
+                assert_eq!(
+                    audios,
+                    vec![crate::agent::AudioPart {
+                        hash: hash_wav.clone(),
+                        mime: "audio/wav".into(),
+                        format: Some("audio/wav".into()),
+                    }]
+                );
+            }
+            _ => panic!("expected a PromptWithMedia command"),
+        }
+        let stored = std::fs::read(
+            crate::agent::audio_store_dir()
+                .expect("test store")
+                .join(&hash_wav),
+        )
+        .unwrap();
+        assert_eq!(stored, wav);
+
+        // Non-empty audios allow an empty text (audio-only prompt).
+        let (status, body) = post_prompt(
+            &app,
+            "web-audios",
+            serde_json::json!({"audios": [{"mime": "audio/mpeg", "data": b64(&mp3)}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        match receiver.try_recv().expect("queued audio-only prompt") {
+            crate::runner::SessionCommand::PromptWithMedia { text, audios, .. } => {
+                assert_eq!(text, "");
+                assert_eq!(
+                    audios,
+                    vec![crate::agent::AudioPart {
+                        hash: hash_mp3.clone(),
+                        mime: "audio/mpeg".into(),
+                        format: Some("audio/mpeg".into()),
+                    }]
+                );
+            }
+            _ => panic!("expected a PromptWithMedia command"),
+        }
+
+        // Audio + image in one prompt keeps both reference lists.
+        let png = test_png(2, 2);
+        let (status, body) = post_prompt(
+            &app,
+            "web-audios",
+            serde_json::json!({
+                "text": "both",
+                "images": [{"mime": "image/png", "data": b64(&png)}],
+                "audios": [{"mime": "audio/wav", "data": b64(&wav)}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        match receiver.try_recv().expect("queued mixed prompt") {
+            crate::runner::SessionCommand::PromptWithMedia { images, audios, .. } => {
+                assert_eq!(images.len(), 1);
+                assert_eq!(audios.len(), 1);
+                assert_eq!(audios[0].hash, hash_wav);
+            }
+            _ => panic!("expected a PromptWithMedia command"),
+        }
+
+        // No audio read-back endpoint is provided (the UI never echoes audio).
+        let echo = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/audio/{hash_wav}?token=sekrit"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(echo.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn prompt_endpoint_rejects_invalid_audio_and_answer_shapes() {
+        let _env_lock = IMAGE_STORE_ENV_LOCK.lock().await;
+        let _env_guard = set_image_store_env();
+        let state = test_app_state("sekrit");
+        let (handle, emitter, mut receiver) = crate::runner::session_test_channel();
+        emitter.set_status(SessionStatus::Idle);
+        state
+            .registry
+            .insert("web-bad-audio".into(), live_session_with_handle(handle));
+        let app = router(state);
+
+        let waiting_state = test_app_state("sekrit");
+        let (waiting, waiting_emitter, _waiting_receiver) = crate::runner::session_test_channel();
+        waiting_emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+            call_id: "call-wait".into(),
+            questions: vec![crate::runner::UserQuestion {
+                id: "q".into(),
+                prompt: "?".into(),
+                options: Vec::new(),
+                free_text: true,
+            }],
+        }));
+        waiting_state
+            .registry
+            .insert("web-wait-audio".into(), live_session_with_handle(waiting));
+        let waiting_app = router(waiting_state);
+
+        let wav = test_wav(8000, 80);
+        let mp3 = test_mp3(2);
+        let b64 = |bytes: &[u8]| {
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+        };
+        let audio = |mime: &str, data: &str| serde_json::json!({"mime": mime, "data": data});
+        let b64_wav = b64(&wav);
+        let b64_mp3 = b64(&mp3);
+
+        let cases: Vec<(serde_json::Value, &str)> = vec![
+            (serde_json::json!({}), "must not be empty"),
+            (
+                serde_json::json!({"audios": [audio("audio/wav", "@@@")]}),
+                "base64",
+            ),
+            (
+                serde_json::json!({"audios": [audio("audio/wav", "")]}),
+                "empty",
+            ),
+            (
+                serde_json::json!({"audios": [audio("audio/ogg", &b64_wav)]}),
+                "unsupported audio mime",
+            ),
+            (
+                serde_json::json!({"audios": [audio("audio/mpeg", &b64_wav)]}),
+                "invalid or malformed audio data",
+            ),
+            (
+                serde_json::json!({"audios": [audio("audio/wav", &b64_mp3)]}),
+                "invalid or malformed audio data",
+            ),
+            (
+                serde_json::json!({"audios": [audio("audio/wav", &b64(b"not audio"))]}),
+                "invalid or malformed audio data",
+            ),
+            (
+                serde_json::json!({"audios": vec![audio("audio/wav", &b64_wav); 5]}),
+                "at most 4 audio attachments",
+            ),
+            (
+                serde_json::json!({
+                    "text": "x",
+                    "call_id": "call-wait",
+                    "audios": [audio("audio/wav", &b64_wav)]
+                }),
+                "call_id",
+            ),
+            (
+                serde_json::json!({
+                    "call_id": "call-wait",
+                    "answers": [{"id": "q", "text": "a"}],
+                    "audios": [audio("audio/wav", &b64_wav)]
+                }),
+                "answers",
+            ),
+        ];
+        for (body, expected) in cases {
+            let (status, detail) = post_prompt(&app, "web-bad-audio", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{expected}: {detail}");
+            assert!(
+                detail.contains(expected),
+                "{expected} missing from {detail:?}"
+            );
+        }
+        // WaitingInput never accepts audio as the answer.
+        let (status, detail) = post_prompt(
+            &waiting_app,
+            "web-wait-audio",
+            serde_json::json!({"audios": [audio("audio/wav", &b64_wav)]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{detail}");
+        assert!(detail.contains("waiting"), "{detail}");
+        assert!(
+            receiver.try_recv().is_err(),
+            "no rejected audio request may reach the session queue"
+        );
+    }
+
+    #[test]
+    fn validate_prompt_audio_enforces_container_size_and_duration() {
+        let wav = test_wav(8000, 80);
+        let b64 = |bytes: &[u8]| {
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+        };
+        assert!(validate_prompt_audio("audio/wav", &b64(&wav)).is_ok());
+        assert!(validate_prompt_audio("audio/mpeg", &b64(&test_mp3(2))).is_ok());
+        assert!(
+            validate_prompt_audio("audio/mpeg", &b64(&wav))
+                .unwrap_err()
+                .contains("invalid or malformed")
+        );
+        let huge_b64 = "A".repeat(4 * crate::agent::AUDIO_MAX_BYTES.div_ceil(3) + 1);
+        assert!(
+            validate_prompt_audio("audio/wav", &huge_b64)
+                .unwrap_err()
+                .contains("base64 payload exceeds")
+        );
+        // 8-bit mono 8 kHz WAV just past 20 minutes: under the 10 MiB file
+        // cap but over the official 20-minute clip limit.
+        let samples = 9_600_001usize;
+        let data_len = samples as u32;
+        let mut long = Vec::with_capacity(44 + samples);
+        long.extend_from_slice(b"RIFF");
+        long.extend_from_slice(&(36 + data_len).to_le_bytes());
+        long.extend_from_slice(b"WAVE");
+        long.extend_from_slice(b"fmt ");
+        long.extend_from_slice(&16u32.to_le_bytes());
+        long.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        long.extend_from_slice(&1u16.to_le_bytes()); // mono
+        long.extend_from_slice(&8000u32.to_le_bytes()); // sample rate
+        long.extend_from_slice(&8000u32.to_le_bytes()); // byte rate
+        long.extend_from_slice(&1u16.to_le_bytes()); // block align
+        long.extend_from_slice(&8u16.to_le_bytes()); // bits
+        long.extend_from_slice(b"data");
+        long.extend_from_slice(&data_len.to_le_bytes());
+        long.resize(44 + samples, 0);
+        let error = validate_prompt_audio("audio/wav", &b64(&long)).unwrap_err();
+        assert!(error.contains("20-minute limit"), "{error}");
+    }
+
+    #[test]
+    fn event_payload_carries_audio_references_for_user_prompt() {
+        use serde_json::json;
+        let part = crate::agent::AudioPart {
+            hash: "a".repeat(64),
+            mime: "audio/wav".into(),
+            format: Some("audio/wav".into()),
+        };
+        assert_eq!(
+            event_payload(&AgentEvent::UserPrompt {
+                text: "listen".into(),
+                images: vec![],
+                audios: vec![part.clone()],
+            }),
+            json!({"text": "listen", "audios": [{
+                "hash": "a".repeat(64), "mime": "audio/wav", "format": "audio/wav"
+            }]})
+        );
+        // Text-only keeps the historical shape (no `audios` key).
+        assert_eq!(
+            event_payload(&AgentEvent::UserPrompt {
+                text: "hi".into(),
+                images: vec![],
+                audios: vec![],
+            }),
+            json!({"text": "hi"})
+        );
+        // Images without audio keep their key and gain none.
+        assert_eq!(
+            event_payload(&AgentEvent::UserPrompt {
+                text: "look".into(),
+                images: vec![crate::agent::ImagePart {
+                    hash: "b".repeat(64),
+                    mime: "image/png".into(),
+                }],
+                audios: vec![],
+            }),
+            json!({"text": "look", "images": [{
+                "hash": "b".repeat(64), "mime": "image/png"
+            }]})
+        );
     }
 }

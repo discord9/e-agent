@@ -1166,6 +1166,7 @@ mod tests {
             Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::Assistant(crate::agent::AssistantMessage {
@@ -1719,6 +1720,7 @@ mod tests {
             Message::User {
                 content: "first".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             SessionEntry::BackgroundCompletion {
@@ -2007,6 +2009,7 @@ mod tests {
                     Message::User {
                         content: format!("writer {i}"),
                         images: vec![],
+                        audios: Vec::new(),
                     }
                     .into()
                 })

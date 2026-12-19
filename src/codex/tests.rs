@@ -17,6 +17,7 @@ fn responses_wire_flattens_system_tools_and_tool_results() {
             Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
             Message::Assistant(AssistantMessage {
                 content: Some("working".into()),
@@ -48,8 +49,10 @@ fn responses_wire_flattens_system_tools_and_tool_results() {
             }),
         }],
         None,
+        None,
         false,
-    );
+    )
+    .unwrap();
     let value = serde_json::to_value(request).unwrap();
     assert_eq!(value["instructions"], "first\n\nsecond");
     assert_eq!(value["input"][0]["content"][0]["type"], "input_text");
@@ -90,11 +93,14 @@ fn responses_wire_emits_input_image_parts_for_attached_images() {
                 hash: hash.clone(),
                 mime: "image/png".into(),
             }],
+            audios: Vec::new(),
         }],
         &[],
         Some(temp.path()),
+        None,
         false,
-    );
+    )
+    .unwrap();
     let value = serde_json::to_value(request).unwrap();
     let parts = value["input"][0]["content"].as_array().unwrap();
     assert_eq!(parts[0]["type"], "input_text");
@@ -123,11 +129,14 @@ fn responses_wire_degrades_missing_image_to_text_placeholder() {
                 hash: "missing-hash".into(),
                 mime: "image/png".into(),
             }],
+            audios: Vec::new(),
         }],
         &[],
         None,
+        None,
         false,
-    );
+    )
+    .unwrap();
     let value = serde_json::to_value(request).unwrap();
     let parts = value["input"][0]["content"].as_array().unwrap();
     assert_eq!(parts[1]["type"], "input_text");
@@ -171,8 +180,10 @@ fn responses_wire_encodes_image_bearing_tool_output_as_output_array() {
         ],
         &[],
         Some(temp.path()),
+        None,
         false,
-    );
+    )
+    .unwrap();
     let value = serde_json::to_value(request).unwrap();
     // content: None => the assistant contributes only the function_call
     // item, so the function_call_output lands at input[1].
@@ -226,8 +237,10 @@ fn responses_wire_degrades_missing_tool_image_to_text_part() {
         ],
         &[],
         None,
+        None,
         false,
-    );
+    )
+    .unwrap();
     let value = serde_json::to_value(request).unwrap();
     let output = &value["input"][1]["output"];
     assert!(output.is_array());
@@ -259,11 +272,14 @@ fn responses_wire_image_snapshot_skips_missing_store_files_in_wire_order() {
         &[Message::User {
             content: "look".into(),
             images: vec![a.clone(), b.clone(), c.clone()],
+            audios: Vec::new(),
         }],
         &[],
         Some(temp.path()),
+        None,
         false,
-    );
+    )
+    .unwrap();
     assert_eq!(request.encoded_images, vec![a.clone(), c.clone()]);
     // 1 is the LAST image actually sent, so 2 is A.
     assert_eq!(request.encoded_images[request.encoded_images.len() - 2], a);
@@ -300,8 +316,10 @@ fn responses_wire_image_snapshot_skips_missing_store_files_in_wire_order() {
         ],
         &[],
         Some(temp.path()),
+        None,
         false,
-    );
+    )
+    .unwrap();
     assert_eq!(request.encoded_images, vec![a.clone(), c.clone()]);
     let value = serde_json::to_value(&request).unwrap();
     // Each tool result is its own function_call_output; B's output degrades
@@ -343,6 +361,7 @@ async fn responses_complete_image_snapshot_records_wire_images_and_configured_mo
     let messages = [Message::User {
         content: "look".into(),
         images: vec![a.clone(), b, c.clone()],
+        audios: Vec::new(),
     }];
     let model = CodexModel::with_endpoint(
         crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
@@ -443,6 +462,7 @@ async fn local_sse_emits_text_reasoning_function_call_and_usage() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             Some(&mut |kind, text| deltas.push((kind, text.to_owned()))),
@@ -493,6 +513,7 @@ async fn sse_failure(body: String) -> anyhow::Error {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -598,6 +619,7 @@ async fn provider_overload_sse_error_is_retried_then_succeeds() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -639,6 +661,7 @@ async fn provider_overload_sse_error_exhausts_http_retry_budget() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -680,6 +703,7 @@ async fn provider_overload_after_visible_delta_is_not_retried() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             Some(&mut |kind, text| deltas.push((kind, text.to_owned()))),
@@ -721,6 +745,7 @@ async fn non_overloaded_provider_errors_are_not_retried() {
                 &[Message::User {
                     content: "hello".into(),
                     images: vec![],
+                    audios: Vec::new(),
                 }],
                 &[],
                 None,
@@ -744,6 +769,7 @@ async fn api_key_responses_provider_overload_retries_with_api_key_label() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -804,6 +830,7 @@ async fn backend_401_refreshes_once_persists_rotation_and_retries_once() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -873,6 +900,7 @@ async fn transient_connect_errors_are_retried_then_fail_with_context() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -935,6 +963,7 @@ async fn transient_connect_error_retries_and_recovers() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -1000,6 +1029,7 @@ async fn image_rejection_is_typed_and_bypasses_the_retryable_403_path() {
                     hash: "hash-a".into(),
                     mime: "image/png".into(),
                 }],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -1059,6 +1089,7 @@ async fn http_5xx_is_retried_then_succeeds() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -1107,6 +1138,7 @@ async fn http_5xx_is_retried_then_fails_with_status() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -1176,6 +1208,7 @@ async fn stream_decode_error_is_retried_then_succeeds() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -1219,6 +1252,7 @@ async fn responses_request_hot_reloads_disk_login_headers() {
     let messages = [Message::User {
         content: "hello".into(),
         images: vec![],
+        audios: Vec::new(),
     }];
     model.complete(&messages, &[], None).await.unwrap();
     std::fs::write(
@@ -1307,8 +1341,10 @@ fn api_key_responses_replays_assistant_text_as_a_plain_string() {
         })],
         &[],
         None,
+        None,
         false,
-    );
+    )
+    .unwrap();
     let value = serde_json::to_value(request).unwrap();
     assert_eq!(value["input"][0]["type"], "message");
     assert_eq!(value["input"][0]["role"], "assistant");
@@ -1358,6 +1394,7 @@ async fn api_key_responses_posts_to_base_url_responses_with_plain_bearer() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -1405,6 +1442,7 @@ async fn api_key_responses_omits_authorization_for_an_empty_key() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -1446,6 +1484,7 @@ async fn api_key_responses_401_names_the_key_without_refresh_or_subscription() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -1490,6 +1529,7 @@ async fn api_key_responses_stream_errors_do_not_blame_the_subscription() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -1524,7 +1564,7 @@ fn chatgpt_request_body(
     let crate::model::ConfiguredModelKind::Codex(inner) = &configured.kind else {
         panic!("expected codex model");
     };
-    serde_json::to_value(inner.responses_request(messages, tools, false)).unwrap()
+    serde_json::to_value(inner.responses_request(messages, tools, false).unwrap()).unwrap()
 }
 
 #[test]
@@ -1542,6 +1582,7 @@ fn chatgpt_responses_prompt_cache_key_is_stable_across_tool_result_turns() {
     let user = Message::User {
         content: "hello".into(),
         images: vec![],
+        audios: Vec::new(),
     };
     let session = "/home/secret-workspace/my-session";
     let first = chatgpt_request_body(
@@ -1683,6 +1724,7 @@ async fn chatgpt_responses_sends_the_prompt_cache_key_as_session_headers_on_ever
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -1696,14 +1738,17 @@ async fn chatgpt_responses_sends_the_prompt_cache_key_as_session_headers_on_ever
 fn api_key_responses_body_has_no_prompt_cache_key() {
     let mut model = CodexModel::with_api_key_endpoint("http://127.0.0.1:1/v1", "sk-test");
     Model::set_request_session_id(&mut model, "session-identity");
-    let request = model.responses_request(
-        &[Message::User {
-            content: "hello".into(),
-            images: vec![],
-        }],
-        &[],
-        false,
-    );
+    let request = model
+        .responses_request(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+                audios: Vec::new(),
+            }],
+            &[],
+            false,
+        )
+        .unwrap();
     let body = serde_json::to_string(&request).unwrap();
     assert!(!body.contains("prompt_cache_key"), "{body}");
     assert!(
@@ -1731,6 +1776,7 @@ fn chatgpt_marked_static_prefix_is_first_developer_and_goal_stays_instructions()
             Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
         ],
         &[ToolSpec {
@@ -1739,8 +1785,10 @@ fn chatgpt_marked_static_prefix_is_first_developer_and_goal_stays_instructions()
             parameters: json!({"type": "object"}),
         }],
         None,
+        None,
         true,
-    );
+    )
+    .unwrap();
     let value = serde_json::to_value(request).unwrap();
     assert_eq!(value["instructions"], "[session goal]\ngoal text");
     assert_eq!(value["input"][0]["type"], "message");
@@ -1755,26 +1803,31 @@ fn chatgpt_marked_static_prefix_is_first_developer_and_goal_stays_instructions()
 #[test]
 fn chatgpt_dynamic_goal_and_cleared_change_instructions_but_prefix_stays_identical() {
     let build = |goal: &str| {
-        serde_json::to_value(ResponsesRequest::from_internal(
-            "codex",
-            None,
-            ResponsesWire::ChatGpt,
-            &[
-                Message::System {
-                    content: "STATIC PREFIX".into(),
-                },
-                Message::System {
-                    content: goal.into(),
-                },
-                Message::User {
-                    content: "hello".into(),
-                    images: vec![],
-                },
-            ],
-            &[],
-            None,
-            true,
-        ))
+        serde_json::to_value(
+            ResponsesRequest::from_internal(
+                "codex",
+                None,
+                ResponsesWire::ChatGpt,
+                &[
+                    Message::System {
+                        content: "STATIC PREFIX".into(),
+                    },
+                    Message::System {
+                        content: goal.into(),
+                    },
+                    Message::User {
+                        content: "hello".into(),
+                        images: vec![],
+                        audios: Vec::new(),
+                    },
+                ],
+                &[],
+                None,
+                None,
+                true,
+            )
+            .unwrap(),
+        )
         .unwrap()
     };
     let first = build("[session goal]\nfirst");
@@ -1794,23 +1847,28 @@ fn chatgpt_dynamic_goal_and_cleared_change_instructions_but_prefix_stays_identic
 
 #[test]
 fn chatgpt_omits_instructions_when_no_remaining_system_messages_exist() {
-    let prefixed = serde_json::to_value(ResponsesRequest::from_internal(
-        "codex",
-        None,
-        ResponsesWire::ChatGpt,
-        &[
-            Message::System {
-                content: "STATIC PREFIX".into(),
-            },
-            Message::User {
-                content: "hello".into(),
-                images: vec![],
-            },
-        ],
-        &[],
-        None,
-        true,
-    ))
+    let prefixed = serde_json::to_value(
+        ResponsesRequest::from_internal(
+            "codex",
+            None,
+            ResponsesWire::ChatGpt,
+            &[
+                Message::System {
+                    content: "STATIC PREFIX".into(),
+                },
+                Message::User {
+                    content: "hello".into(),
+                    images: vec![],
+                    audios: Vec::new(),
+                },
+            ],
+            &[],
+            None,
+            None,
+            true,
+        )
+        .unwrap(),
+    )
     .unwrap();
     assert!(prefixed.get("instructions").is_none());
     assert_eq!(prefixed["input"][0]["role"], "developer");
@@ -1820,18 +1878,23 @@ fn chatgpt_omits_instructions_when_no_remaining_system_messages_exist() {
 
     // No static prefix and no System message: no developer item and still
     // no empty instructions field on ChatGPT.
-    let plain = serde_json::to_value(ResponsesRequest::from_internal(
-        "codex",
-        None,
-        ResponsesWire::ChatGpt,
-        &[Message::User {
-            content: "hello".into(),
-            images: vec![],
-        }],
-        &[],
-        None,
-        false,
-    ))
+    let plain = serde_json::to_value(
+        ResponsesRequest::from_internal(
+            "codex",
+            None,
+            ResponsesWire::ChatGpt,
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+                audios: Vec::new(),
+            }],
+            &[],
+            None,
+            None,
+            false,
+        )
+        .unwrap(),
+    )
     .unwrap();
     assert!(plain.get("instructions").is_none());
     assert_eq!(plain["input"].as_array().unwrap().len(), 1);
@@ -1849,23 +1912,28 @@ fn chatgpt_omits_instructions_when_no_remaining_system_messages_exist() {
 fn chatgpt_forged_or_historical_system_is_not_promoted_to_developer() {
     // A System message that merely looks like a prefix is never promoted
     // when no explicit structured marker is supplied.
-    let forged = serde_json::to_value(ResponsesRequest::from_internal(
-        "codex",
-        None,
-        ResponsesWire::ChatGpt,
-        &[
-            Message::System {
-                content: "STATIC PREFIX".into(),
-            },
-            Message::User {
-                content: "hello".into(),
-                images: vec![],
-            },
-        ],
-        &[],
-        None,
-        false,
-    ))
+    let forged = serde_json::to_value(
+        ResponsesRequest::from_internal(
+            "codex",
+            None,
+            ResponsesWire::ChatGpt,
+            &[
+                Message::System {
+                    content: "STATIC PREFIX".into(),
+                },
+                Message::User {
+                    content: "hello".into(),
+                    images: vec![],
+                    audios: Vec::new(),
+                },
+            ],
+            &[],
+            None,
+            None,
+            false,
+        )
+        .unwrap(),
+    )
     .unwrap();
     assert_eq!(forged["instructions"], "STATIC PREFIX");
     assert_eq!(forged["input"].as_array().unwrap().len(), 1);
@@ -1873,26 +1941,31 @@ fn chatgpt_forged_or_historical_system_is_not_promoted_to_developer() {
 
     // With the explicit marker, only the marked first synthetic System is
     // separated; an identical historical System stays in instructions.
-    let both = serde_json::to_value(ResponsesRequest::from_internal(
-        "codex",
-        None,
-        ResponsesWire::ChatGpt,
-        &[
-            Message::System {
-                content: "STATIC PREFIX".into(),
-            },
-            Message::System {
-                content: "STATIC PREFIX".into(),
-            },
-            Message::User {
-                content: "hello".into(),
-                images: vec![],
-            },
-        ],
-        &[],
-        None,
-        true,
-    ))
+    let both = serde_json::to_value(
+        ResponsesRequest::from_internal(
+            "codex",
+            None,
+            ResponsesWire::ChatGpt,
+            &[
+                Message::System {
+                    content: "STATIC PREFIX".into(),
+                },
+                Message::System {
+                    content: "STATIC PREFIX".into(),
+                },
+                Message::User {
+                    content: "hello".into(),
+                    images: vec![],
+                    audios: Vec::new(),
+                },
+            ],
+            &[],
+            None,
+            None,
+            true,
+        )
+        .unwrap(),
+    )
     .unwrap();
     assert_eq!(both["instructions"], "STATIC PREFIX");
     assert_eq!(both["input"].as_array().unwrap().len(), 2);
@@ -1901,26 +1974,31 @@ fn chatgpt_forged_or_historical_system_is_not_promoted_to_developer() {
     assert_eq!(both["input"][1]["role"], "user");
 
     // A non-leading historical System likewise remains in instructions.
-    let trailing = serde_json::to_value(ResponsesRequest::from_internal(
-        "codex",
-        None,
-        ResponsesWire::ChatGpt,
-        &[
-            Message::System {
-                content: "REAL PREFIX".into(),
-            },
-            Message::User {
-                content: "hello".into(),
-                images: vec![],
-            },
-            Message::System {
-                content: "HISTORICAL SYSTEM".into(),
-            },
-        ],
-        &[],
-        None,
-        true,
-    ))
+    let trailing = serde_json::to_value(
+        ResponsesRequest::from_internal(
+            "codex",
+            None,
+            ResponsesWire::ChatGpt,
+            &[
+                Message::System {
+                    content: "REAL PREFIX".into(),
+                },
+                Message::User {
+                    content: "hello".into(),
+                    images: vec![],
+                    audios: Vec::new(),
+                },
+                Message::System {
+                    content: "HISTORICAL SYSTEM".into(),
+                },
+            ],
+            &[],
+            None,
+            None,
+            true,
+        )
+        .unwrap(),
+    )
     .unwrap();
     assert_eq!(trailing["instructions"], "HISTORICAL SYSTEM");
     assert_eq!(trailing["input"][0]["role"], "developer");
@@ -1928,23 +2006,28 @@ fn chatgpt_forged_or_historical_system_is_not_promoted_to_developer() {
     assert_eq!(trailing["input"][1]["role"], "user");
 
     // Even a marked request never promotes a non-System first item.
-    let malformed = serde_json::to_value(ResponsesRequest::from_internal(
-        "codex",
-        None,
-        ResponsesWire::ChatGpt,
-        &[
-            Message::User {
-                content: "hello".into(),
-                images: vec![],
-            },
-            Message::System {
-                content: "HISTORICAL SYSTEM".into(),
-            },
-        ],
-        &[],
-        None,
-        true,
-    ))
+    let malformed = serde_json::to_value(
+        ResponsesRequest::from_internal(
+            "codex",
+            None,
+            ResponsesWire::ChatGpt,
+            &[
+                Message::User {
+                    content: "hello".into(),
+                    images: vec![],
+                    audios: Vec::new(),
+                },
+                Message::System {
+                    content: "HISTORICAL SYSTEM".into(),
+                },
+            ],
+            &[],
+            None,
+            None,
+            true,
+        )
+        .unwrap(),
+    )
     .unwrap();
     assert_eq!(malformed["instructions"], "HISTORICAL SYSTEM");
     assert_eq!(malformed["input"].as_array().unwrap().len(), 1);
@@ -1963,6 +2046,7 @@ fn api_key_responses_serialization_keeps_static_prefix_in_instructions_unchanged
         Message::User {
             content: "hello".into(),
             images: vec![],
+            audios: Vec::new(),
         },
     ];
     let marked = ResponsesRequest::from_internal(
@@ -1972,8 +2056,10 @@ fn api_key_responses_serialization_keeps_static_prefix_in_instructions_unchanged
         &messages,
         &[],
         None,
+        None,
         true,
-    );
+    )
+    .unwrap();
     let unmarked = ResponsesRequest::from_internal(
         "codex",
         Some("high"),
@@ -1981,8 +2067,10 @@ fn api_key_responses_serialization_keeps_static_prefix_in_instructions_unchanged
         &messages,
         &[],
         None,
+        None,
         false,
-    );
+    )
+    .unwrap();
     assert_eq!(
         serde_json::to_value(&marked).unwrap(),
         serde_json::to_value(&unmarked).unwrap()
@@ -2003,18 +2091,23 @@ fn api_key_responses_serialization_keeps_static_prefix_in_instructions_unchanged
 
     // The public API-key wire keeps its original empty-string instructions
     // field when a request carries no System messages at all.
-    let empty = serde_json::to_value(ResponsesRequest::from_internal(
-        "codex",
-        None,
-        ResponsesWire::ApiKey,
-        &[Message::User {
-            content: "hello".into(),
-            images: vec![],
-        }],
-        &[],
-        None,
-        false,
-    ))
+    let empty = serde_json::to_value(
+        ResponsesRequest::from_internal(
+            "codex",
+            None,
+            ResponsesWire::ApiKey,
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+                audios: Vec::new(),
+            }],
+            &[],
+            None,
+            None,
+            false,
+        )
+        .unwrap(),
+    )
     .unwrap();
     assert_eq!(empty["instructions"], "");
 }
@@ -2070,10 +2163,361 @@ async fn configured_codex_forwards_static_prefix_on_chatgpt_wire_and_retry() {
         Message::User {
             content: "hello".into(),
             images: vec![],
+            audios: Vec::new(),
         },
     ];
     Model::complete_with_prefix(&mut configured, &messages, &[], true, None)
         .await
         .unwrap();
     server.await.unwrap();
+}
+
+// ---- Audio input (`input_audio` on the Responses wire) ----
+
+/// Minimal mono PCM16 WAV (44-byte header + zero samples).
+fn audio_test_wav(sample_rate: u32, samples: usize) -> Vec<u8> {
+    let data_len = (samples * 2) as u32;
+    let byte_rate = sample_rate * 2;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.resize(44 + data_len as usize, 0);
+    out
+}
+
+/// `frames` copies of a valid MPEG-1 Layer III 128 kbps / 44.1 kHz frame.
+fn audio_test_mp3(frames: usize) -> Vec<u8> {
+    let mut frame = vec![0u8; 417];
+    frame[0] = 0xFF;
+    frame[1] = 0xFB;
+    frame[2] = 0x90;
+    frame[3] = 0x00;
+    let mut out = Vec::with_capacity(417 * frames);
+    for _ in 0..frames {
+        out.extend_from_slice(&frame);
+    }
+    out
+}
+
+fn stored_test_audio(store: &Path, bytes: &[u8], mime: &str) -> crate::agent::AudioPart {
+    let hash = crate::agent::store_audio_bytes(store, bytes).unwrap();
+    crate::agent::AudioPart {
+        hash,
+        mime: mime.into(),
+        format: crate::agent::audio_wire_format(mime).map(str::to_owned),
+    }
+}
+
+#[test]
+fn responses_wire_encodes_user_audio_as_input_audio_data_url_and_format() {
+    let temp = tempfile::tempdir().unwrap();
+    let wav = audio_test_wav(8000, 80);
+    let mp3 = audio_test_mp3(2);
+    let wav_part = stored_test_audio(temp.path(), &wav, "audio/wav");
+    let mp3_part = stored_test_audio(temp.path(), &mp3, "audio/mpeg");
+    let messages = [Message::User {
+        content: "listen".into(),
+        images: vec![],
+        audios: vec![wav_part.clone(), mp3_part.clone()],
+    }];
+    let request = ResponsesRequest::from_internal(
+        "gpt-6.3-astra",
+        None,
+        ResponsesWire::ChatGpt,
+        &messages,
+        &[],
+        None,
+        Some(temp.path()),
+        false,
+    )
+    .unwrap();
+    let value = serde_json::to_value(request).unwrap();
+    let content = value["input"][0]["content"].as_array().unwrap();
+    assert_eq!(content[0], json!({"type": "input_text", "text": "listen"}));
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
+    assert_eq!(
+        content[1],
+        json!({
+            "type": "input_audio",
+            "audio_url": format!("data:audio/wav;base64,{b64}"),
+            "format": {"type": "audio/wav"}
+        })
+    );
+    let mp3_b64 = base64::engine::general_purpose::STANDARD.encode(&mp3);
+    assert_eq!(
+        content[2],
+        json!({
+            "type": "input_audio",
+            "audio_url": format!("data:audio/mpeg;base64,{mp3_b64}"),
+            "format": {"type": "audio/mpeg"}
+        })
+    );
+    // Nothing else leaks into the wire (no raw bytes, no base64 in text).
+    assert_eq!(content.len(), 3);
+}
+
+#[test]
+fn responses_wire_rejects_missing_and_unsupported_audio_instead_of_placeholder() {
+    let temp = tempfile::tempdir().unwrap();
+    let wav = audio_test_wav(8000, 80);
+    // Missing store entry (valid 64-hex hash, never stored).
+    let missing = crate::agent::AudioPart {
+        hash: "a".repeat(64),
+        mime: "audio/wav".into(),
+        format: Some("audio/wav".into()),
+    };
+    let messages = [Message::User {
+        content: "listen".into(),
+        images: vec![],
+        audios: vec![missing],
+    }];
+    let error = ResponsesRequest::from_internal(
+        "gpt-6.3-astra",
+        None,
+        ResponsesWire::ApiKey,
+        &messages,
+        &[],
+        None,
+        Some(temp.path()),
+        false,
+    )
+    .err()
+    .expect("a missing audio attachment must fail the request");
+    let text = format!("{error:#}");
+    assert!(text.contains("missing or corrupt"), "{text}");
+    assert!(text.contains(&"a".repeat(64)), "{text}");
+    // The error names the reference hash only — never audio bytes/base64.
+    assert!(!text.contains(&base64::engine::general_purpose::STANDARD.encode(&wav)));
+    assert!(
+        text.len() < 512,
+        "error must stay small and readable: {text}"
+    );
+
+    // Stored bytes whose real container disagrees with the claimed MIME.
+    let forged = stored_test_audio(temp.path(), &wav, "audio/mpeg");
+    let messages = [Message::User {
+        content: "listen".into(),
+        images: vec![],
+        audios: vec![forged],
+    }];
+    let error = ResponsesRequest::from_internal(
+        "gpt-6.3-astra",
+        None,
+        ResponsesWire::ApiKey,
+        &messages,
+        &[],
+        None,
+        Some(temp.path()),
+        false,
+    )
+    .err()
+    .expect("a MIME/container mismatch must fail the request");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("not a valid whitelisted WAV/MP3 clip"),
+        "{text}"
+    );
+
+    // A non-whitelisted MIME/format is refused too.
+    let unsupported = stored_test_audio(temp.path(), &wav, "audio/ogg");
+    let messages = [Message::User {
+        content: "listen".into(),
+        images: vec![],
+        audios: vec![unsupported],
+    }];
+    let error = ResponsesRequest::from_internal(
+        "gpt-6.3-astra",
+        None,
+        ResponsesWire::ChatGpt,
+        &messages,
+        &[],
+        None,
+        Some(temp.path()),
+        false,
+    )
+    .err()
+    .expect("an unsupported MIME must fail the request");
+    assert!(format!("{error:#}").contains("not a valid whitelisted WAV/MP3 clip"));
+}
+
+#[test]
+fn responses_wire_rejects_over_twenty_minute_audio_instead_of_placeholder() {
+    let temp = tempfile::tempdir().unwrap();
+    // 8-bit mono WAV at 8 kHz: 8000 bytes/s, so just past 20 minutes stays
+    // under the 10 MiB per-file cap but exceeds the 20-minute clip limit.
+    let too_long = audio_test_wav8(8000, 9_600_001);
+    let part = stored_test_audio(temp.path(), &too_long, "audio/wav");
+    let messages = [Message::User {
+        content: "listen".into(),
+        images: vec![],
+        audios: vec![part],
+    }];
+    let error = ResponsesRequest::from_internal(
+        "gpt-6.3-astra",
+        None,
+        ResponsesWire::ChatGpt,
+        &messages,
+        &[],
+        None,
+        Some(temp.path()),
+        false,
+    )
+    .err()
+    .expect("an over-20-minute clip must fail the request");
+    assert!(format!("{error:#}").contains("20-minute clip limit"));
+}
+
+#[test]
+fn responses_wire_rejects_audio_over_decoded_budget_using_real_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    // MPEG-2 Layer III 8 kbps 22.05 kHz STEREO: 26 raw bytes per frame but
+    // 2304 decoded PCM16 bytes (576 samples x 2 channels x 2 bytes). 29129
+    // frames stay under the raw/25 MiB and 20-minute limits (~0.76 MiB,
+    // ~761s) while metadata-derived decoded PCM is ~64.0 MiB > the 64 MiB
+    // guard (the old fixed 24 kHz mono estimate reported ~36.5 MiB and
+    // would have let this through).
+    let mp3 = audio_test_mp3_mpeg2_stereo(29_129);
+    let part = stored_test_audio(temp.path(), &mp3, "audio/mpeg");
+    let messages = [Message::User {
+        content: "listen".into(),
+        images: vec![],
+        audios: vec![part],
+    }];
+    let error = ResponsesRequest::from_internal(
+        "gpt-6.3-astra",
+        None,
+        ResponsesWire::ApiKey,
+        &messages,
+        &[],
+        None,
+        Some(temp.path()),
+        false,
+    )
+    .err()
+    .expect("a metadata-decoded over-budget clip must fail the request");
+    let text = format!("{error:#}");
+    assert!(text.contains("decoded PCM guard"), "{text}");
+    assert!(text.contains("64 MiB"), "{text}");
+}
+
+#[test]
+fn responses_wire_rejects_audio_over_raw_budget_including_48k_stereo_wav() {
+    let temp = tempfile::tempdir().unwrap();
+    // 48 kHz stereo 16-bit WAV filling the 10 MiB per-file cap (~54.6s).
+    // The same stored hash referenced from three user turns totals >25 MiB
+    // raw (each reference counts), so the local raw guard rejects it even
+    // though every clip is individually under the per-file cap and under
+    // the 20-minute duration limit.
+    let bytes = audio_test_wav_stereo_48k_16bit_filling_cap();
+    assert_eq!(bytes.len(), crate::agent::AUDIO_MAX_BYTES);
+    let part = stored_test_audio(temp.path(), &bytes, "audio/wav");
+    let messages: Vec<Message> = (0..3)
+        .map(|_| Message::User {
+            content: "listen".into(),
+            images: vec![],
+            audios: vec![part.clone()],
+        })
+        .collect();
+    let error = ResponsesRequest::from_internal(
+        "gpt-6.3-astra",
+        None,
+        ResponsesWire::ChatGpt,
+        &messages,
+        &[],
+        None,
+        Some(temp.path()),
+        false,
+    )
+    .err()
+    .expect("raw audio over the local 25 MiB guard must fail the request");
+    let text = format!("{error:#}");
+    assert!(text.contains("raw audio guard"), "{text}");
+    assert!(text.contains("25 MiB"), "{text}");
+}
+
+fn audio_test_wav8(sample_rate: u32, samples: usize) -> Vec<u8> {
+    let data_len = samples as u32;
+    let byte_rate = sample_rate;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.resize(44 + data_len as usize, 0);
+    out
+}
+
+/// 48 kHz stereo 16-bit mono-sample WAV whose total size is exactly
+/// `AUDIO_MAX_BYTES` (header included).
+fn audio_test_wav_stereo_48k_16bit_filling_cap() -> Vec<u8> {
+    let total = crate::agent::AUDIO_MAX_BYTES;
+    let data_len = total - 44;
+    assert_eq!(data_len % 4, 0, "stereo 16-bit block align is 4 bytes");
+    let block_align = 4u16;
+    let byte_rate = 48_000u32 * 4;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((total - 8) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&48_000u32.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data_len as u32).to_le_bytes());
+    out.resize(total, 0);
+    out
+}
+
+/// `frames` copies of an MPEG-2 Layer III 8 kbps / 22.05 kHz STEREO frame.
+fn audio_test_mp3_mpeg2_stereo(frames: usize) -> Vec<u8> {
+    let mut frame = vec![0u8; 26];
+    frame[0] = 0xFF;
+    frame[1] = 0xF3; // MPEG-2, Layer III, protection bit set
+    frame[2] = 0x10; // bitrate index 1 = 8 kbps, sample-rate index 0 (22.05 kHz)
+    frame[3] = 0x00; // stereo
+    let mut out = Vec::with_capacity(26 * frames);
+    for _ in 0..frames {
+        out.extend_from_slice(&frame);
+    }
+    out
+}
+
+#[tokio::test]
+async fn codex_model_supports_audio_and_configured_model_delegates_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+        "http://127.0.0.1:1".into(),
+    )
+    .with_audio_store(temp.path().to_path_buf());
+    assert!(model.supports_audio());
+    let configured = crate::model::ConfiguredModel::codex(model);
+    assert!(configured.supports_audio());
+    // The ChatGPT Responses wire carries the audio store through assembly.
+    assert!(temp.path().exists());
 }

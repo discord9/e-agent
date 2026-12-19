@@ -389,6 +389,7 @@ async fn background_reminder_notice_is_never_the_compaction_current_prompt() {
         Message::User {
             content: "do work".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -551,6 +552,7 @@ fn repair_tool_pairs_drops_orphan_results_after_a_synthetic_answer() {
         Message::User {
             content: "u".into(),
             images: vec![],
+            audios: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: None,
@@ -598,6 +600,7 @@ fn repair_tool_pairs_synthesizes_missing_results_in_order() {
         Message::User {
             content: "u".into(),
             images: vec![],
+            audios: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: None,
@@ -607,6 +610,7 @@ fn repair_tool_pairs_synthesizes_missing_results_in_order() {
         Message::User {
             content: "next".into(),
             images: vec![],
+            audios: Vec::new(),
         },
     ];
     let repaired = repair_tool_pairs(messages);
@@ -632,6 +636,7 @@ fn repair_tool_pairs_keeps_real_result_matching_placeholder_text() {
         Message::User {
             content: "u".into(),
             images: vec![],
+            audios: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: None,
@@ -689,6 +694,7 @@ fn repair_tool_pairs_keeps_image_bearing_tool_results() {
         Message::User {
             content: "u".into(),
             images: vec![],
+            audios: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: None,
@@ -706,6 +712,7 @@ fn repair_tool_pairs_keeps_image_bearing_tool_results() {
         Message::User {
             content: "next".into(),
             images: vec![],
+            audios: Vec::new(),
         },
     ];
     let repaired = repair_tool_pairs(messages);
@@ -920,6 +927,7 @@ fn context_pairs_real_result_across_a_compaction_snapshot() {
                 Message::User {
                     content: "current question".into(),
                     images: vec![],
+                    audios: Vec::new(),
                 },
                 Message::Assistant(AssistantMessage {
                     content: None,
@@ -1002,6 +1010,7 @@ async fn main_pending_batch_boundary_keeps_late_result_after_repair() {
         Message::User {
             content: "earlier".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -1013,6 +1022,7 @@ async fn main_pending_batch_boundary_keeps_late_result_after_repair() {
         Message::User {
             content: "current".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -1712,6 +1722,7 @@ fn filler_turns(n: usize) -> Vec<Message> {
                 Message::User {
                     content: format!("filler task {i}"),
                     images: vec![],
+                    audios: Vec::new(),
                 },
                 Message::Assistant(AssistantMessage {
                     content: Some(format!("filler answer {i}")),
@@ -1765,6 +1776,7 @@ async fn compacts_everything_before_the_bounded_tail() {
         Message::User {
             content: "recent request".into(),
             images: vec![],
+            audios: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: None,
@@ -1801,6 +1813,7 @@ async fn compacts_everything_before_the_bounded_tail() {
         Message::User {
             content: "original goal".into(),
             images: vec![],
+            audios: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: None,
@@ -1818,6 +1831,7 @@ async fn compacts_everything_before_the_bounded_tail() {
         Message::User {
             content: "follow up".into(),
             images: vec![],
+            audios: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("noted".into()),
@@ -1946,6 +1960,7 @@ async fn context_repairs_unanswered_tool_calls_from_interrupted_turns() {
         Message::User {
             content: "do things".into(),
             images: vec![],
+            audios: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: None,
@@ -1995,6 +2010,7 @@ async fn refuses_to_compact_a_too_short_transcript() {
         Message::User {
             content: "short".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ]);
@@ -3078,6 +3094,7 @@ fn context_request_bounds_notice_and_historical_user_content() {
         message: Message::User {
             content: huge.clone(),
             images: vec![],
+            audios: Vec::new(),
         },
     };
     let notice = SessionEntry::Notice { text: huge.clone() };
@@ -3101,6 +3118,7 @@ fn context_request_bounds_notice_and_historical_user_content() {
         message: Message::User {
             content: "current prompt".into(),
             images: vec![],
+            audios: Vec::new(),
         },
     };
     agent.restore_located(
@@ -3141,6 +3159,7 @@ fn context_request_bounds_oversized_current_prompt_with_receipt() {
         message: Message::User {
             content: huge.clone(),
             images: vec![],
+            audios: Vec::new(),
         },
     };
     let mut agent = Agent::new(
@@ -3214,6 +3233,7 @@ fn context_request_keeps_goal_tool_calls_and_reasoning_exact() {
         message: Message::User {
             content: "now what?".into(),
             images: vec![],
+            audios: Vec::new(),
         },
     };
     agent.restore_located(
@@ -3336,6 +3356,7 @@ async fn compaction_retained_stays_full_and_request_is_bounded() {
         Message::User {
             content: "first task".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -3357,6 +3378,7 @@ async fn compaction_retained_stays_full_and_request_is_bounded() {
         Message::User {
             content: "original goal".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -3493,6 +3515,7 @@ async fn main_compaction_provenance_ignores_background_completion() {
         Message::User {
             content: "the actual prompt".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -3602,10 +3625,12 @@ fn resumed_projection_keeps_actual_user_provenance() {
         Message::User {
             content: format!("[background task 3 completed]\n{huge}"),
             images: vec![],
+            audios: Vec::new(),
         },
         Message::User {
             content: "the actual prompt".into(),
             images: vec![],
+            audios: Vec::new(),
         },
     ];
     let compaction = SessionEntry::Compaction {
@@ -3665,10 +3690,12 @@ fn context_request_bounds_second_retained_projection() {
         Message::User {
             content: "current prompt".into(),
             images: vec![],
+            audios: Vec::new(),
         },
         Message::User {
             content: format!("[background task 3 completed]\n{huge}"),
             images: vec![],
+            audios: Vec::new(),
         },
     ];
     let compaction = SessionEntry::Compaction {
@@ -3738,6 +3765,7 @@ async fn compaction_request_bounds_oversized_old_prompt() {
         message: Message::User {
             content: huge.clone(),
             images: vec![],
+            audios: Vec::new(),
         },
     };
     loc.entry_hash =
@@ -3869,6 +3897,7 @@ fn completed_turn(question: &str, answer: &str) -> Vec<SessionEntry> {
         Message::User {
             content: question.into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -3989,11 +4018,13 @@ fn fork_prefix_rejects_empty_and_no_completed_turn() {
         Message::User {
             content: "q1".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "q2".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -4039,6 +4070,7 @@ fn fork_prefix_complete_accepts_a_clean_compaction_boundary() {
             Message::User {
                 content: "q2".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
             Message::Assistant(AssistantMessage {
                 content: Some("a2".into()),
@@ -4073,6 +4105,7 @@ fn fork_prefix_complete_rejects_a_mid_turn_compaction_with_an_unanswered_tool_ca
         Message::User {
             content: "q1".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         pending.clone().into(),
@@ -4132,6 +4165,7 @@ fn fork_prefix_complete_accepts_a_superseded_synthetic_placeholder() {
         Message::User {
             content: "q1".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -4161,6 +4195,7 @@ fn fork_prefix_complete_accepts_a_superseded_synthetic_placeholder() {
         Message::User {
             content: "q2".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -4182,6 +4217,7 @@ fn fork_prefix_complete_rejects_a_dangling_call_before_a_later_answer() {
         Message::User {
             content: "q1".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -4299,6 +4335,7 @@ fn forked_from_marker_serde_roundtrip_and_context_skip() {
         Message::User {
             content: "q1".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -4326,6 +4363,7 @@ fn user_images_serde_round_trips_and_old_sessions_load_without_images() {
             hash: "abc123".into(),
             mime: "image/png".into(),
         }],
+        audios: Vec::new(),
     };
     let json = serde_json::to_string(&message).unwrap();
     let back: Message = serde_json::from_str(&json).unwrap();
@@ -4338,6 +4376,7 @@ fn user_images_serde_round_trips_and_old_sessions_load_without_images() {
         Message::User {
             content: "old".into(),
             images: vec![],
+            audios: Vec::new(),
         }
     );
     // And serialize back without the images key when empty.
@@ -4734,6 +4773,7 @@ async fn image_snapshot_is_fixed_for_siblings_then_refreshes_next_round() {
         Message::User {
             content: "look".into(),
             images: vec![current.clone()],
+            audios: Vec::new(),
         }
         .into(),
     ]);
@@ -4793,6 +4833,7 @@ async fn image_snapshot_is_empty_for_non_vision_requests() {
         Message::User {
             content: "look".into(),
             images: vec![current.clone()],
+            audios: Vec::new(),
         }
         .into(),
     ]);
@@ -4859,11 +4900,13 @@ async fn image_snapshot_excludes_rejected_images() {
         Message::User {
             content: "keep this".into(),
             images: vec![keep.clone()],
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "drop this".into(),
             images: vec![rejected.clone()],
+            audios: Vec::new(),
         }
         .into(),
     ]);
@@ -4928,6 +4971,7 @@ async fn image_snapshot_uses_wire_encoded_images_not_request_copy() {
         Message::User {
             content: "look".into(),
             images: vec![a.clone(), b.clone(), c.clone()],
+            audios: Vec::new(),
         }
         .into(),
     ]);
@@ -5040,6 +5084,7 @@ async fn non_vision_round_recovers_legacy_image_history() {
                 hash: "deadbeef".into(),
                 mime: "image/png".into(),
             }],
+            audios: Vec::new(),
         }
         .into(),
     ]);
@@ -5095,6 +5140,7 @@ async fn non_vision_compaction_strips_request_but_keeps_retained_images() {
                 hash: "beef".into(),
                 mime: "image/png".into(),
             }],
+            audios: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("early answer".into()),
@@ -5109,6 +5155,7 @@ async fn non_vision_compaction_strips_request_but_keeps_retained_images() {
             hash: "cafe".into(),
             mime: "image/jpeg".into(),
         }],
+        audios: Vec::new(),
     });
     agent.restore_history(history.into_iter().map(Into::into).collect());
     assert_eq!(
@@ -5132,7 +5179,7 @@ async fn non_vision_compaction_strips_request_but_keeps_retained_images() {
         .expect("compaction entry");
     assert!(compaction.iter().any(|message| matches!(
         message,
-        Message::User { content, images } if content == "current with image" && !images.is_empty()
+        Message::User { content, images , ..} if content == "current with image" && !images.is_empty()
     )));
 }
 
@@ -5160,6 +5207,7 @@ async fn vision_compaction_keeps_images_in_request_and_retained_tail() {
                 hash: "beef".into(),
                 mime: "image/png".into(),
             }],
+            audios: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("early answer".into()),
@@ -5174,6 +5222,7 @@ async fn vision_compaction_keeps_images_in_request_and_retained_tail() {
             hash: "cafe".into(),
             mime: "image/jpeg".into(),
         }],
+        audios: Vec::new(),
     });
     agent.restore_history(history.into_iter().map(Into::into).collect());
     assert_eq!(
@@ -5184,7 +5233,7 @@ async fn vision_compaction_keeps_images_in_request_and_retained_tail() {
     let calls = requests.lock().unwrap();
     assert!(calls[0].iter().any(|message| matches!(
         message,
-        Message::User { content, images } if content == "old with image" && !images.is_empty()
+        Message::User { content, images , ..} if content == "old with image" && !images.is_empty()
     )));
     // The retained tail kept the latest User's image reference.
     let compaction = agent
@@ -5197,7 +5246,7 @@ async fn vision_compaction_keeps_images_in_request_and_retained_tail() {
         .expect("compaction entry");
     assert!(compaction.iter().any(|message| matches!(
         message,
-        Message::User { content, images } if content == "current with image" && !images.is_empty()
+        Message::User { content, images , ..} if content == "current with image" && !images.is_empty()
     )));
 }
 
@@ -5224,6 +5273,7 @@ async fn compaction_rejects_summary_with_tool_calls() {
         Message::User {
             content: "old question".into(),
             images: vec![],
+            audios: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("old answer".into()),
@@ -5233,6 +5283,7 @@ async fn compaction_rejects_summary_with_tool_calls() {
         Message::User {
             content: "current question".into(),
             images: vec![],
+            audios: Vec::new(),
         },
     ]);
     agent.restore_history(history.into_iter().map(Into::into).collect());
@@ -5266,6 +5317,7 @@ async fn compaction_rejects_empty_summary() {
         Message::User {
             content: "old question".into(),
             images: vec![],
+            audios: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("old answer".into()),
@@ -5275,6 +5327,7 @@ async fn compaction_rejects_empty_summary() {
         Message::User {
             content: "current question".into(),
             images: vec![],
+            audios: Vec::new(),
         },
     ]);
     agent.restore_history(history.into_iter().map(Into::into).collect());
@@ -5425,6 +5478,7 @@ async fn compaction_clamp_counts_the_non_history_prefix_messages() {
         Message::User {
             content: "own q".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     );
@@ -5462,6 +5516,7 @@ async fn compaction_clamp_counts_the_non_history_prefix_messages() {
             Message::User {
                 content: "own q".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
             Message::Assistant(AssistantMessage {
                 content: Some("own a1".into()),
@@ -5541,6 +5596,7 @@ async fn compaction_clamp_is_not_shifted_by_a_dropped_own_tool_result() {
             Message::User {
                 content: content.into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         );
@@ -5625,6 +5681,7 @@ async fn compaction_of_a_fresh_fork_keeps_an_empty_retained_tail() {
         Message::User {
             content: "own q".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     );
@@ -5677,6 +5734,7 @@ async fn compaction_of_a_fork_without_any_assistant_still_fails_closed() {
         Message::User {
             content: "inherited q0".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -5690,6 +5748,7 @@ async fn compaction_of_a_fork_without_any_assistant_still_fails_closed() {
         Message::User {
             content: "own q".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     );
@@ -5719,6 +5778,7 @@ fn web_head_of_a_zero_copy_fork_is_the_whole_resolved_history() {
             SessionEntry::from(Message::User {
                 content: format!("inherited {i}"),
                 images: vec![],
+                audios: Vec::new(),
             })
         })
         .collect();
@@ -5802,6 +5862,7 @@ fn web_head_of_a_head_only_session_uses_its_recorded_older_route() {
             SessionEntry::from(Message::User {
                 content: "own q".into(),
                 images: vec![],
+                audios: Vec::new(),
             }),
         ],
         vec![None, None],
@@ -5839,6 +5900,7 @@ fn web_head_bootstrap_widens_to_the_previous_compaction() {
         retained: vec![Message::User {
             content: "retained".into(),
             images: vec![],
+            audios: Vec::new(),
         }],
         current_prompt_at: None,
         no_current_prompt: true,
@@ -5847,6 +5909,7 @@ fn web_head_bootstrap_widens_to_the_previous_compaction() {
         SessionEntry::from(Message::User {
             content: text.into(),
             images: vec![],
+            audios: Vec::new(),
         })
     };
     let new_agent = || {
@@ -5970,6 +6033,7 @@ fn web_head_page_selects_the_bounded_interval_by_seq_not_by_display_position() {
         SessionEntry::from(Message::User {
             content: text.into(),
             images: vec![],
+            audios: Vec::new(),
         })
     };
     let located_agent = |history: Vec<SessionEntry>, keys: &[(i64, i64)]| {
@@ -6163,6 +6227,7 @@ async fn compaction_of_a_zero_copy_fork_compacts_the_childs_own_messages() {
         Message::User {
             content: "inherited q0".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -6221,6 +6286,7 @@ async fn compaction_accepts_a_normal_summary() {
         Message::User {
             content: "old question".into(),
             images: vec![],
+            audios: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("old answer".into()),
@@ -6230,6 +6296,7 @@ async fn compaction_accepts_a_normal_summary() {
         Message::User {
             content: "current question".into(),
             images: vec![],
+            audios: Vec::new(),
         },
     ]);
     agent.restore_history(history.into_iter().map(Into::into).collect());
@@ -6276,6 +6343,7 @@ async fn compaction_accepts_old_gate_marker_content() {
         Message::User {
             content: "old question".into(),
             images: vec![],
+            audios: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("old answer".into()),
@@ -6285,6 +6353,7 @@ async fn compaction_accepts_old_gate_marker_content() {
         Message::User {
             content: "current question".into(),
             images: vec![],
+            audios: Vec::new(),
         },
     ]);
     agent.restore_history(history.into_iter().map(Into::into).collect());
@@ -6326,6 +6395,7 @@ async fn compaction_records_usage() {
         Message::User {
             content: "old question".into(),
             images: vec![],
+            audios: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("old answer".into()),
@@ -6335,6 +6405,7 @@ async fn compaction_records_usage() {
         Message::User {
             content: "current question".into(),
             images: vec![],
+            audios: Vec::new(),
         },
     ]);
     agent.restore_history(history.into_iter().map(Into::into).collect());
@@ -6415,6 +6486,7 @@ async fn single_user_session_compacts_tool_history() {
         Message::User {
             content: "initial subagent task".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -6502,6 +6574,7 @@ async fn single_user_retained_tail_adjusts_onto_an_assistant_boundary() {
         Message::User {
             content: "task".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -6574,6 +6647,7 @@ async fn single_user_session_too_short_still_refuses() {
         Message::User {
             content: "short task".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -6620,6 +6694,7 @@ async fn main_long_tool_loop_retains_bounded_tail_without_prompt() {
     let mut history = vec![Message::User {
         content: "original goal".into(),
         images: vec![],
+        audios: Vec::new(),
     }];
     history.extend(tool_loop("call", 30));
     agent.restore_history(history.into_iter().map(Into::into).collect());
@@ -6697,6 +6772,7 @@ async fn retained_tail_extends_back_to_the_opening_assistant_across_notices() {
         Message::User {
             content: "goal".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -6773,6 +6849,7 @@ async fn main_compacts_twice_after_resume_without_actual_user() {
     let mut history = vec![Message::User {
         content: "initial task".into(),
         images: vec![],
+        audios: Vec::new(),
     }];
     history.extend(tool_loop("call", 30));
     agent.restore_history(history.into_iter().map(Into::into).collect());
@@ -6882,6 +6959,7 @@ async fn single_task_compacts_twice_consecutively() {
         Message::User {
             content: "initial subagent task".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -7027,6 +7105,7 @@ fn single_task_retained_background_completion_is_not_the_current_prompt() {
         Message::User {
             content: format!("[background task 3 completed]\n{huge}"),
             images: vec![],
+            audios: Vec::new(),
         },
     ];
     let compaction = SessionEntry::Compaction {
@@ -7068,6 +7147,7 @@ fn single_task_retained_background_completion_is_not_the_current_prompt() {
         Message::User {
             content: "continue the task".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     );
@@ -7104,6 +7184,7 @@ async fn switching_back_to_vision_restores_images_in_requests() {
                 hash: "cafe".into(),
                 mime: "image/webp".into(),
             }],
+            audios: Vec::new(),
         }
         .into(),
     ]);
@@ -7177,6 +7258,7 @@ async fn image_rejection_omissions_are_request_only_and_cleared_by_set_model() {
                 hash: "cafe".into(),
                 mime: "image/webp".into(),
             }],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -7233,6 +7315,7 @@ async fn image_rejection_omissions_are_request_only_and_cleared_by_set_model() {
             Some(&Message::User {
                 content: expected_notice.into(),
                 images: vec![],
+                audios: Vec::new(),
             }),
             "exactly one synthetic omission notice, in the documented text"
         );
@@ -7283,13 +7366,16 @@ fn context_includes_user_images() {
                 hash: "cafe".into(),
                 mime: "image/webp".into(),
             }],
+            audios: Vec::new(),
         }
         .into(),
     ]);
     let context = agent.context();
     assert_eq!(context.len(), 1);
     match &context[0] {
-        Message::User { content, images } => {
+        Message::User {
+            content, images, ..
+        } => {
             assert_eq!(content, "look at this");
             assert_eq!(images.len(), 1);
             assert_eq!(images[0].hash, "cafe");
@@ -7341,6 +7427,7 @@ fn strip_images_clears_user_and_tool_images_with_text_degradation() {
                 hash: "deadbeef".into(),
                 mime: "image/png".into(),
             }],
+            audios: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("ok".into()),
@@ -7361,6 +7448,7 @@ fn strip_images_clears_user_and_tool_images_with_text_degradation() {
         Message::User {
             content: "plain".into(),
             images: vec![],
+            audios: Vec::new(),
         },
     ];
     strip_images(&mut messages);
@@ -7373,6 +7461,7 @@ fn strip_images_clears_user_and_tool_images_with_text_degradation() {
             Message::User {
                 content: "with image（当前模型不支持图片，已跳过附加）".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
             Message::Assistant(AssistantMessage {
                 content: Some("ok".into()),
@@ -7390,6 +7479,7 @@ fn strip_images_clears_user_and_tool_images_with_text_degradation() {
             Message::User {
                 content: "plain".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
         ]
     );
@@ -7607,6 +7697,7 @@ async fn goal_context_projection_survives_compaction() {
         Message::User {
             content: "first".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     );
@@ -7622,6 +7713,7 @@ async fn goal_context_projection_survives_compaction() {
         Message::User {
             content: "second".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     );
@@ -7669,6 +7761,7 @@ fn resume_folds_newest_goal_snapshot() {
         Message::User {
             content: "x".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         SessionEntry::GoalUpdated { goal: Some(g2) },
@@ -7694,6 +7787,7 @@ fn fork_prefix_keeps_goal_updates_before_boundary() {
         Message::User {
             content: "do it".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -7708,6 +7802,7 @@ fn fork_prefix_keeps_goal_updates_before_boundary() {
         Message::User {
             content: "more".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -7895,6 +7990,7 @@ fn clear_tombstone_beats_older_snapshots_and_never_set_is_distinct() {
         Message::User {
             content: "x".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ]);
@@ -7915,6 +8011,7 @@ fn clear_tombstone_beats_older_snapshots_and_never_set_is_distinct() {
         Message::User {
             content: "x".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         SessionEntry::GoalUpdated { goal: None },
@@ -7960,6 +8057,7 @@ async fn clear_after_compaction_overrides_summary_in_context_after_resume() {
         Message::User {
             content: "work on it".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     );
@@ -7975,6 +8073,7 @@ async fn clear_after_compaction_overrides_summary_in_context_after_resume() {
         Message::User {
             content: "continue".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     );
@@ -8031,6 +8130,7 @@ fn fork_tombstone_inheritance_follows_boundary() {
         Message::User {
             content: "do it".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -8052,6 +8152,7 @@ fn fork_tombstone_inheritance_follows_boundary() {
         Message::User {
             content: "more".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -8581,6 +8682,7 @@ async fn compaction_request_keeps_full_prefix_list_and_marker_without_goal() {
         Message::User {
             content: "initial task".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -8645,6 +8747,7 @@ async fn forged_or_historical_system_messages_are_not_promoted_to_context_prefix
             message: Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
         },
     ]);
@@ -8705,6 +8808,7 @@ async fn image_rejection_notice_keeps_static_prefix_first_and_marked() {
                 hash: "rejected".into(),
                 mime: "image/png".into(),
             }],
+            audios: Vec::new(),
         }
         .into(),
     ]);
@@ -8729,4 +8833,266 @@ async fn image_rejection_notice_keeps_static_prefix_first_and_marked() {
             .count(),
         1
     );
+}
+
+// ---- Audio attachments (user-selected files) ----
+
+/// Minimal mono PCM16 WAV header + `samples` zero samples at `sample_rate`.
+fn test_wav_pcm16(sample_rate: u32, samples: usize) -> Vec<u8> {
+    test_wav_with_bits(sample_rate, samples, 16)
+}
+
+fn test_wav_with_bits(sample_rate: u32, samples: usize, bits: u16) -> Vec<u8> {
+    test_wav_meta(sample_rate, 1, bits, samples)
+}
+
+/// WAV with explicit channel count / bit depth / frames-per-channel.
+fn test_wav_meta(sample_rate: u32, channels: u16, bits: u16, frames: usize) -> Vec<u8> {
+    let block_align = channels * bits / 8;
+    let data_len = (frames * block_align as usize) as u32;
+    let byte_rate = sample_rate * u32::from(block_align);
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bits.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.resize(44 + data_len as usize, 0);
+    out
+}
+
+/// `frames` copies of an MPEG-2 Layer III 8 kbps / 22.05 kHz STEREO frame:
+/// 26 bytes, 576 samples/frame, decoded PCM16 = 2304 bytes/frame.
+fn test_mp3_mpeg2_stereo_frames(frames: usize) -> Vec<u8> {
+    let mut frame = vec![0u8; 26];
+    frame[0] = 0xFF;
+    frame[1] = 0xF3; // MPEG-2, Layer III, protection bit set
+    frame[2] = 0x10; // bitrate index 1 = 8 kbps, sample-rate index 0 (22.05 kHz)
+    frame[3] = 0x00; // stereo
+    let mut out = Vec::with_capacity(26 * frames);
+    for _ in 0..frames {
+        out.extend_from_slice(&frame);
+    }
+    out
+}
+
+/// `frames` copies of a valid MPEG-1 Layer III 128 kbps / 44.1 kHz frame.
+fn test_mp3_frames(frames: usize) -> Vec<u8> {
+    let mut frame = vec![0u8; 417];
+    frame[0] = 0xFF;
+    frame[1] = 0xFB;
+    frame[2] = 0x90;
+    frame[3] = 0x00;
+    let mut out = Vec::with_capacity(417 * frames);
+    for _ in 0..frames {
+        out.extend_from_slice(&frame);
+    }
+    out
+}
+
+#[test]
+fn inspect_audio_parses_wav_and_mp3_and_rejects_bad_containers() {
+    let wav = test_wav_pcm16(8000, 800); // 0.1s mono 16-bit = 1600 bytes
+    let info = inspect_audio(&wav, "audio/wav").unwrap();
+    assert_eq!(info.mime, "audio/wav");
+    assert!((info.duration_secs - 0.1).abs() < 1e-6);
+    assert_eq!(info.decoded_bytes(), 1600);
+
+    // 2 MPEG-1 Layer III frames: 2 * 1152 samples at 44.1 kHz, stereo
+    // decoded PCM16 = 2304 samples * 2 channels * 2 bytes.
+    let mp3 = test_mp3_frames(2);
+    let info = inspect_audio(&mp3, "audio/mpeg").unwrap();
+    assert_eq!(info.mime, "audio/mpeg");
+    assert!((info.duration_secs - 2304.0 / 44100.0).abs() < 1e-6);
+    assert_eq!(info.decoded_bytes(), 2304 * 2 * 2);
+
+    // Claimed MIME must match the real container.
+    assert!(inspect_audio(&wav, "audio/mpeg").is_err());
+    assert!(inspect_audio(&mp3, "audio/wav").is_err());
+    assert!(inspect_audio(&wav, "audio/ogg").is_err());
+    // Truncated / malformed headers are rejected.
+    assert!(inspect_audio(&wav[..10], "audio/wav").is_err());
+    let mut bad_riff = wav.clone();
+    bad_riff[0] = b'X';
+    assert!(inspect_audio(&bad_riff, "audio/wav").is_err());
+    let mut truncated = test_mp3_frames(1);
+    truncated.truncate(200);
+    assert!(inspect_audio(&truncated, "audio/mpeg").is_err());
+    assert!(inspect_audio(b"not audio", "audio/mpeg").is_err());
+}
+
+#[test]
+fn audio_decoded_pcm_bytes_uses_real_wav_and_mp3_metadata() {
+    // 48 kHz stereo 16-bit 1s WAV: 192000 stored bytes, decoded PCM16 =
+    // 48000 frames * 2 channels * 2 bytes = 192000 (a 24 kHz mono estimate
+    // would report only 48000 — 4x under).
+    let wav48 = test_wav_meta(48_000, 2, 16, 48_000);
+    let info = inspect_audio(&wav48, "audio/wav").unwrap();
+    assert!((info.duration_secs - 1.0).abs() < 1e-6);
+    assert_eq!(info.decoded_bytes(), 192_000);
+
+    // 48 kHz stereo 8-bit 1s WAV: 96000 stored bytes but 16-bit decoded PCM
+    // is 192000, so an 8-bit clip is never undercounted below its PCM16
+    // expansion.
+    let wav48_8 = test_wav_meta(48_000, 2, 8, 48_000);
+    let info = inspect_audio(&wav48_8, "audio/wav").unwrap();
+    assert_eq!(info.decoded_bytes(), 192_000);
+
+    // 8 kHz mono 8-bit 1s WAV: decoded PCM16 = 8000 * 1 * 2 = 16000.
+    let wav8_8 = test_wav_meta(8_000, 1, 8, 8_000);
+    let info = inspect_audio(&wav8_8, "audio/wav").unwrap();
+    assert_eq!(info.decoded_bytes(), 16_000);
+
+    // 24-bit stereo 48 kHz 1s WAV keeps the larger stored byte count
+    // (288000) rather than undercounting it.
+    let wav24 = test_wav_meta(48_000, 2, 24, 48_000);
+    let info = inspect_audio(&wav24, "audio/wav").unwrap();
+    assert_eq!(info.decoded_bytes(), 288_000);
+
+    // MPEG-2 Layer III 22.05 kHz stereo 8 kbps frame: 576 samples * 2 ch *
+    // 2 bytes = 2304 decoded PCM16 bytes per frame (a 24 kHz mono estimate
+    // would report ~1254).
+    let mp3 = test_mp3_mpeg2_stereo_frames(1);
+    let info = inspect_audio(&mp3, "audio/mpeg").unwrap();
+    assert_eq!(info.decoded_bytes(), 2304);
+    assert!((info.duration_secs - 576.0 / 22_050.0).abs() < 1e-6);
+}
+
+#[test]
+fn audio_store_roundtrips_verifies_hash_and_rejects_tampering() {
+    let temp = tempfile::tempdir().unwrap();
+    let wav = test_wav_pcm16(8000, 80);
+    let hash = store_audio_bytes(temp.path(), &wav).unwrap();
+    assert_eq!(hash, audio_sha256(&wav));
+    assert_eq!(load_audio_bytes(Some(temp.path()), &hash).unwrap(), wav);
+    // Idempotent re-store of identical bytes keeps the same entry.
+    assert_eq!(store_audio_bytes(temp.path(), &wav).unwrap(), hash);
+
+    // Uppercase / non-hex / wrong-length hashes never resolve.
+    assert!(load_audio_bytes(Some(temp.path()), &hash.to_uppercase()).is_none());
+    assert!(load_audio_bytes(Some(temp.path()), "../etc/passwd").is_none());
+    assert!(load_audio_bytes(Some(temp.path()), &hash[..63]).is_none());
+    // A tampered entry fails its content-address check.
+    std::fs::write(temp.path().join(&hash), b"tampered").unwrap();
+    assert!(load_audio_bytes(Some(temp.path()), &hash).is_none());
+    // No store at all degrades to None instead of panicking.
+    assert!(load_audio_bytes(None, &hash).is_none());
+}
+
+#[test]
+fn attach_audio_from_path_rejects_unsupported_extension_and_bad_container() {
+    let temp = tempfile::tempdir().unwrap();
+    let txt = temp.path().join("note.txt");
+    std::fs::write(&txt, b"hello").unwrap();
+    let error = attach_audio_from_path(txt.to_str().unwrap()).unwrap_err();
+    assert!(error.contains("unsupported audio type"), "{error}");
+
+    let bad = temp.path().join("bad.wav");
+    std::fs::write(&bad, b"not a wav").unwrap();
+    let error = attach_audio_from_path(bad.to_str().unwrap()).unwrap_err();
+    assert!(error.contains("invalid audio"), "{error}");
+
+    // An over-20-minute clip is rejected before any store write.
+    let long = temp.path().join("long.wav");
+    std::fs::write(&long, test_wav_with_bits(8000, 9_600_001, 8)).unwrap();
+    let error = attach_audio_from_path(long.to_str().unwrap()).unwrap_err();
+    assert!(error.contains("20-minute limit"), "{error}");
+}
+
+#[test]
+fn audio_part_wire_format_maps_only_whitelisted_mimes() {
+    let wav = AudioPart {
+        hash: "a".repeat(64),
+        mime: "audio/wav".into(),
+        format: Some("audio/wav".into()),
+    };
+    assert_eq!(wav.wire_format(), Some("audio/wav"));
+    // Missing format falls back to the MIME mapping.
+    let mp3 = AudioPart {
+        hash: "b".repeat(64),
+        mime: "audio/mpeg".into(),
+        format: None,
+    };
+    assert_eq!(mp3.wire_format(), Some("audio/mpeg"));
+    // A forged format outside the whitelist is ignored, then the MIME is
+    // checked; both invalid => None.
+    let forged = AudioPart {
+        hash: "c".repeat(64),
+        mime: "audio/ogg".into(),
+        format: Some("audio/pcm".into()),
+    };
+    assert_eq!(forged.wire_format(), None);
+}
+
+#[test]
+fn legacy_user_message_json_without_audios_still_loads() {
+    let old: Message =
+        serde_json::from_value(json!({"User": {"content": "legacy", "images": []}})).unwrap();
+    match old {
+        Message::User {
+            content,
+            images,
+            audios,
+        } => {
+            assert_eq!(content, "legacy");
+            assert!(images.is_empty());
+            assert!(audios.is_empty());
+        }
+        _ => panic!("expected a user message"),
+    }
+    // New references serialize as hash + MIME + format only (never bytes).
+    let value = serde_json::to_value(Message::User {
+        content: "listen".into(),
+        images: vec![],
+        audios: vec![AudioPart {
+            hash: "d".repeat(64),
+            mime: "audio/wav".into(),
+            format: Some("audio/wav".into()),
+        }],
+    })
+    .unwrap();
+    assert_eq!(
+        value,
+        json!({"User": {"content": "listen", "audios": [{
+            "hash": "d".repeat(64), "mime": "audio/wav", "format": "audio/wav"
+        }]}})
+    );
+    // A text-only message keeps the historical shape (no `audios` key).
+    let plain = serde_json::to_value(Message::User {
+        content: "plain".into(),
+        images: vec![],
+        audios: vec![],
+    })
+    .unwrap();
+    assert_eq!(plain, json!({"User": {"content": "plain"}}));
+}
+
+#[test]
+fn audio_gate_requires_an_audio_capable_wire() {
+    let messages = [Message::User {
+        content: "listen".into(),
+        images: vec![],
+        audios: vec![AudioPart {
+            hash: "e".repeat(64),
+            mime: "audio/wav".into(),
+            format: Some("audio/wav".into()),
+        }],
+    }];
+    let error = ensure_audio_supported("chat-model", false, &messages).unwrap_err();
+    assert!(format!("{error:#}").contains("chat-model does not support audio input"));
+    ensure_audio_supported("chat-model", true, &messages).unwrap();
+    let text_only = [Message::User {
+        content: "hi".into(),
+        images: vec![],
+        audios: vec![],
+    }];
+    ensure_audio_supported("chat-model", false, &text_only).unwrap();
 }

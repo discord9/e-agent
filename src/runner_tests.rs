@@ -28,11 +28,12 @@ fn entry_event_projects_user_images_for_durable_replay() {
         message: Message::User {
             content: "look at these".into(),
             images: images.clone(),
+            audios: Vec::new(),
         },
     };
     assert!(matches!(
         entry_event(&entry),
-        Some(AgentEvent::UserPrompt { text, images: projected })
+        Some(AgentEvent::UserPrompt { text, images: projected , ..})
             if text == "look at these" && projected == images
     ));
 }
@@ -2618,6 +2619,7 @@ async fn async_answer_while_idle_opens_a_turn_with_the_notice() {
         Some(&Message::User {
             content: notice.clone(),
             images: vec![],
+            audios: Vec::new(),
         }),
         "the new turn's user-shaped message is the Notice"
     );
@@ -3135,6 +3137,7 @@ fn error_entry_is_excluded_from_context_but_projected_to_error_event() {
         Message::User {
             content: "hello".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         SessionEntry::Error {
@@ -3148,6 +3151,7 @@ fn error_entry_is_excluded_from_context_but_projected_to_error_event() {
         Message::User {
             content: "hello".into(),
             images: vec![],
+            audios: Vec::new(),
         }
     );
     assert!(
@@ -3342,7 +3346,9 @@ fn persisted_user_prompts(entries: &[SessionEntry]) -> Vec<(String, Vec<ImagePar
         .iter()
         .filter_map(|entry| match entry {
             SessionEntry::Message {
-                message: Message::User { content, images },
+                message: Message::User {
+                    content, images, ..
+                },
             } => Some((content.clone(), images.clone())),
             _ => None,
         })
@@ -3353,7 +3359,7 @@ fn live_user_prompts(events: &[AgentEvent]) -> Vec<(String, Vec<ImagePart>)> {
     events
         .iter()
         .filter_map(|event| match event {
-            AgentEvent::UserPrompt { text, images } => Some((text.clone(), images.clone())),
+            AgentEvent::UserPrompt { text, images, .. } => Some((text.clone(), images.clone())),
             _ => None,
         })
         .collect()
@@ -3363,7 +3369,9 @@ fn model_user_prompts(messages: &[Message]) -> Vec<(String, Vec<ImagePart>)> {
     messages
         .iter()
         .filter_map(|message| match message {
-            Message::User { content, images } => Some((content.clone(), images.clone())),
+            Message::User {
+                content, images, ..
+            } => Some((content.clone(), images.clone())),
             _ => None,
         })
         .collect()
@@ -3548,6 +3556,7 @@ fn history_for_compaction(agent: &mut Agent) {
                 SessionEntry::from(Message::User {
                     content: format!("filler task {i}"),
                     images: vec![],
+                    audios: Vec::new(),
                 }),
                 SessionEntry::from(Message::Assistant(AssistantMessage {
                     content: Some(format!("filler answer {i}")),
@@ -3561,6 +3570,7 @@ fn history_for_compaction(agent: &mut Agent) {
         Message::User {
             content: "old question".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -3572,6 +3582,7 @@ fn history_for_compaction(agent: &mut Agent) {
         Message::User {
             content: "current question".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ]);
@@ -4390,7 +4401,7 @@ async fn image_rejection_recovers_with_one_image_free_retry() {
         assert_eq!(calls.len(), 2, "one rejected request + exactly one retry");
         assert!(calls[0].iter().any(|message| matches!(
             message,
-            Message::User { content, images }
+            Message::User { content, images , ..}
                 if content == "what is in this image?"
                     && images.iter().any(|image| image.hash == "hash-a")
         )));
@@ -4407,6 +4418,7 @@ async fn image_rejection_recovers_with_one_image_free_retry() {
             Some(&Message::User {
                 content: immediate_recovery_notice(),
                 images: vec![],
+                audios: Vec::new(),
             }),
             "exactly one immediate-recovery notice in the approved text"
         );
@@ -4447,7 +4459,7 @@ async fn image_rejection_recovers_with_one_image_free_retry() {
     assert!(loaded.entries.iter().any(|entry| matches!(
         entry,
         SessionEntry::Message {
-            message: Message::User { content, images }
+            message: Message::User { content, images , ..}
         } if content == "what is in this image?" && images.len() == 1
     )));
     assert!(
@@ -4529,6 +4541,7 @@ async fn image_rejection_omissions_stay_cached_for_the_tool_loop_and_later_turns
             Some(&Message::User {
                 content: immediate_recovery_notice(),
                 images: vec![],
+                audios: Vec::new(),
             }),
             "the immediate retry carries the rejection diagnostic"
         );
@@ -4539,6 +4552,7 @@ async fn image_rejection_omissions_stay_cached_for_the_tool_loop_and_later_turns
                 Some(&Message::User {
                     content: CACHED_RECOVERY_NOTICE.into(),
                     images: vec![],
+                    audios: Vec::new(),
                 }),
                 "later requests carry the cached-omission text"
             );
@@ -4669,6 +4683,7 @@ async fn resumed_session_retries_its_images_once_before_omitting_them() {
             Some(&Message::User {
                 content: immediate_recovery_notice(),
                 images: vec![],
+                audios: Vec::new(),
             })
         );
     }
@@ -4691,7 +4706,7 @@ async fn resumed_session_retries_its_images_once_before_omitting_them() {
     assert!(loaded.entries.iter().any(|entry| matches!(
         entry,
         SessionEntry::Message {
-            message: Message::User { content, images }
+            message: Message::User { content, images , ..}
         } if content == "resume me" && images.len() == 1
     )));
     drop(handle);
@@ -4717,6 +4732,7 @@ async fn image_rejection_retry_is_bounded_and_labels_a_second_failure() {
         Message::User {
             content: "look".into(),
             images: vec![image_part("hash-bounded")],
+            audios: Vec::new(),
         }
         .into(),
     ]);
@@ -4817,6 +4833,7 @@ async fn non_image_errors_do_not_degrade_the_request() {
                 } else {
                     vec![]
                 },
+                audios: Vec::new(),
             }
             .into(),
         ]);
@@ -4861,6 +4878,7 @@ async fn subagent_image_rejection_recovery_does_not_finish_failed() {
         Message::User {
             content: "single task with an image".into(),
             images: vec![image_part("hash-subagent")],
+            audios: Vec::new(),
         }
         .into(),
     ]);
@@ -4923,6 +4941,7 @@ async fn compaction_image_rejection_recovers_with_retained_provenance_intact() {
                     } else {
                         vec![]
                     },
+                    audios: Vec::new(),
                 }),
                 SessionEntry::from(Message::Assistant(AssistantMessage {
                     content: Some(format!("filler answer {i}")),
@@ -4936,6 +4955,7 @@ async fn compaction_image_rejection_recovers_with_retained_provenance_intact() {
         Message::User {
             content: "old question".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -4947,6 +4967,7 @@ async fn compaction_image_rejection_recovers_with_retained_provenance_intact() {
         Message::User {
             content: "current question".into(),
             images: vec![image_part("hash-retained")],
+            audios: Vec::new(),
         }
         .into(),
     ]);
@@ -4993,6 +5014,7 @@ async fn compaction_image_rejection_recovers_with_retained_provenance_intact() {
             Some(&Message::User {
                 content: immediate_recovery_notice(),
                 images: vec![],
+                audios: Vec::new(),
             }),
             "the recovery notice precedes the summarization instruction"
         );
@@ -5064,6 +5086,7 @@ async fn compaction_image_rejection_recovers_with_retained_provenance_intact() {
         Some(&Message::User {
             content: CACHED_RECOVERY_NOTICE.into(),
             images: vec![],
+            audios: Vec::new(),
         })
     );
     drop(calls);
@@ -5135,6 +5158,7 @@ async fn cancel_during_the_image_free_retry_preserves_queued_work() {
             Some(&Message::User {
                 content: immediate_recovery_notice(),
                 images: vec![],
+                audios: Vec::new(),
             })
         );
         assert!(calls[2].iter().any(|message| matches!(
@@ -5167,6 +5191,7 @@ async fn web_attach_maps_unlocated_error_boundary_to_returned_entry_offset() {
         Message::User {
             content: "user".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         None,
@@ -5216,6 +5241,7 @@ async fn web_head_keeps_logical_boundary_when_unlocated_error_is_in_tail() {
             Message::User {
                 content: format!("u{i}"),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         );
@@ -5273,6 +5299,7 @@ async fn web_attach_normalizes_a_self_owned_older_cursor_and_keeps_an_ancestor()
             Message::User {
                 content: "own".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         ],
@@ -5344,6 +5371,7 @@ async fn web_attach_bootstrap_widens_the_head_to_the_previous_compaction() {
         retained: vec![Message::User {
             content: "retained".into(),
             images: vec![],
+            audios: Vec::new(),
         }],
         current_prompt_at: None,
         no_current_prompt: true,
@@ -5352,6 +5380,7 @@ async fn web_attach_bootstrap_widens_the_head_to_the_previous_compaction() {
         SessionEntry::from(Message::User {
             content: text.into(),
             images: vec![],
+            audios: Vec::new(),
         })
     };
     // seqs: q0=0, c1=1, q1=2, c2=3, q2=4.
@@ -5440,6 +5469,7 @@ async fn web_attach_replays_a_trailing_display_after_the_selected_rows() {
             SessionEntry::from(Message::User {
                 content: format!("row{index}"),
                 images: vec![],
+                audios: Vec::new(),
             }),
             Some(crate::session_store::EntryLocation {
                 backend: "sqlite",
@@ -5498,6 +5528,7 @@ async fn web_attach_replays_only_transients_in_the_head_history_range() {
         Message::User {
             content: "old".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     );
@@ -5516,6 +5547,7 @@ async fn web_attach_replays_only_transients_in_the_head_history_range() {
             Message::User {
                 content: format!("u{i}"),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         );
@@ -6600,6 +6632,7 @@ async fn requested_compaction_singletask_resume_keeps_pair_and_summary_constrain
         Message::User {
             content: "Early constraint: preserve the required safety invariant.".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ];
@@ -6973,6 +7006,7 @@ async fn mid_turn_auto_compact_before_tool_result_pairs_real_result() {
         Message::User {
             content: "old question".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -6992,6 +7026,7 @@ async fn mid_turn_auto_compact_before_tool_result_pairs_real_result() {
             Message::User {
                 content: format!("prior question {index}"),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         );
@@ -7253,6 +7288,7 @@ async fn successful_auto_compact_resets_latch_and_fires_again_on_next_big_round(
                 SessionEntry::from(Message::User {
                     content: format!("prior question {index}"),
                     images: vec![],
+                    audios: Vec::new(),
                 }),
                 SessionEntry::from(Message::Assistant(AssistantMessage {
                     content: Some(format!("prior answer {index}")),
@@ -7266,6 +7302,7 @@ async fn successful_auto_compact_resets_latch_and_fires_again_on_next_big_round(
         Message::User {
             content: "old question".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -8211,7 +8248,9 @@ async fn prompt_with_image_rides_on_the_committed_user_message() {
     let user = calls[0]
         .iter()
         .find_map(|message| match message {
-            Message::User { content, images } => Some((content.clone(), images.clone())),
+            Message::User {
+                content, images, ..
+            } => Some((content.clone(), images.clone())),
             _ => None,
         })
         .unwrap();
@@ -8284,7 +8323,7 @@ async fn prompt_with_image_rejected_on_non_vision_model() {
         loaded.entries.iter().all(|entry| !matches!(
             entry,
             SessionEntry::Message {
-                message: Message::User { content, images }
+                message: Message::User { content, images , ..}
             } if content == "what is this?" || !images.is_empty()
         )),
         "rejected prompt with image must not be persisted"
@@ -8413,7 +8452,7 @@ async fn web_image_prompt_reaches_model_live_and_replayed_history() {
     let mut live_prompt = None;
     loop {
         match live.recv().await.unwrap() {
-            AgentEvent::UserPrompt { text, images } => live_prompt = Some((text, images)),
+            AgentEvent::UserPrompt { text, images, .. } => live_prompt = Some((text, images)),
             AgentEvent::AssistantText(text) if text == "saw it" => break,
             _ => {}
         }
@@ -8435,7 +8474,9 @@ async fn web_image_prompt_reaches_model_live_and_replayed_history() {
         let user = calls[0]
             .iter()
             .find_map(|message| match message {
-                Message::User { content, images } if content == "look" => Some(images.clone()),
+                Message::User {
+                    content, images, ..
+                } if content == "look" => Some(images.clone()),
                 _ => None,
             })
             .expect("model request should carry the user message");
@@ -8451,7 +8492,9 @@ async fn web_image_prompt_reaches_model_live_and_replayed_history() {
         .iter()
         .find_map(|entry| match entry {
             SessionEntry::Message {
-                message: Message::User { content, images },
+                message: Message::User {
+                    content, images, ..
+                },
             } if content == "look" => Some(images.clone()),
             _ => None,
         })
@@ -8477,7 +8520,7 @@ async fn web_image_prompt_reaches_model_live_and_replayed_history() {
     );
     assert!(
         replay_handle.snapshot().iter().any(
-            |event| matches!(event, AgentEvent::UserPrompt { text, images: projected }
+            |event| matches!(event, AgentEvent::UserPrompt { text, images: projected , ..}
                 if text == "look" && *projected == images)
         ),
         "history replay must project the same UserPrompt image references"
@@ -8589,7 +8632,7 @@ async fn queued_image_prompt_commits_only_when_consumed_and_labels_the_queue() {
     let prompt_at = snapshot
         .iter()
         .position(|event| {
-            matches!(event, AgentEvent::UserPrompt { text, images }
+            matches!(event, AgentEvent::UserPrompt { text, images , ..}
                 if text.is_empty() && *images == vec![image.clone()])
         })
         .expect("consumed image UserPrompt");
@@ -8612,7 +8655,9 @@ async fn queued_image_prompt_commits_only_when_consumed_and_labels_the_queue() {
         .iter()
         .filter_map(|entry| match entry {
             SessionEntry::Message {
-                message: Message::User { content, images },
+                message: Message::User {
+                    content, images, ..
+                },
             } if !images.is_empty() => Some((content.clone(), images.clone())),
             _ => None,
         })
@@ -8622,7 +8667,7 @@ async fn queued_image_prompt_commits_only_when_consumed_and_labels_the_queue() {
     assert_eq!(calls.len(), 2, "tool turn + queued image turn");
     assert!(calls[1].iter().any(|message| matches!(
         message,
-        Message::User { content, images }
+        Message::User { content, images , ..}
             if content.is_empty() && *images == vec![image.clone()]
     )));
 }
@@ -10750,6 +10795,7 @@ async fn background_reminder_reaches_the_next_request_once_without_waking_the_tu
         Message::User {
             content: crate::agent::BACKGROUND_REMINDER.to_owned(),
             images: vec![],
+            audios: Vec::new(),
         },
         "the reminder is the entry immediately after the real tool result"
     );
@@ -25578,4 +25624,550 @@ async fn oracle127_ordinary_requested_compaction_continue_answers_then_runs_goal
     );
     drop(handle);
     task.join().await.unwrap();
+}
+
+// ---- Audio attachments (user-selected files on a Responses-wire model) ----
+
+/// `ScriptedContextCaptureModel` that reports audio support, so tests can
+/// exercise the audio-attachment path (the runner strips/rejects audio on a
+/// model whose wire cannot carry `input_audio`).
+struct AudioScriptedContextCaptureModel(ScriptedContextCaptureModel);
+
+#[async_trait]
+impl Model for AudioScriptedContextCaptureModel {
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        self.0.complete(messages, tools, on_delta).await
+    }
+
+    fn supports_audio(&self) -> bool {
+        true
+    }
+}
+
+fn audio_part(hash: &str) -> crate::agent::AudioPart {
+    crate::agent::AudioPart {
+        hash: hash.into(),
+        mime: "audio/wav".into(),
+        format: Some("audio/wav".into()),
+    }
+}
+
+/// Next durable `Error` event from a live subscription, with a bounded wait.
+async fn next_error_event(live: &mut tokio::sync::broadcast::Receiver<AgentEvent>) -> String {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match live.recv().await {
+                Ok(AgentEvent::Error(text)) => return text,
+                Ok(_) => {}
+                Err(error) => panic!("event stream ended before the expected error: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("a durable error must surface")
+}
+
+#[tokio::test]
+async fn prompt_with_audio_rides_on_the_committed_user_message() {
+    let temp = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(AudioScriptedContextCaptureModel(
+            ScriptedContextCaptureModel {
+                replies: vec![(assistant_reply("heard"), None)].into(),
+                calls: calls.clone(),
+            },
+        )),
+        vec![],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "attach-audio".into(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    let (_, mut live, mut status) = handle.attach();
+    let task = runner.start(None);
+    handle.prompt_with_media("listen", Vec::new(), vec![audio_part("hash-a")]);
+    let mut prompts = Vec::new();
+    loop {
+        if let AgentEvent::UserPrompt { text, audios, .. } = live.recv().await.unwrap() {
+            prompts.push((text, audios));
+            break;
+        }
+    }
+    assert_eq!(
+        prompts,
+        vec![("listen".to_owned(), vec![audio_part("hash-a")])]
+    );
+    let result = wait_for_status(&mut status, |s| matches!(s, SessionStatus::Finished(_))).await;
+    assert_eq!(
+        result,
+        SessionStatus::Finished(SessionResult::Completed(Some("heard".into())))
+    );
+    task.join().await.unwrap();
+    // The persisted row carries only the reference (hash + MIME + format).
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "attach-audio")
+        .await
+        .unwrap();
+    assert!(loaded.entries.iter().any(|entry| matches!(
+        entry,
+        SessionEntry::Message {
+            message: Message::User { audios, .. }
+        } if *audios == vec![audio_part("hash-a")]
+    )));
+    let calls = calls.lock().unwrap();
+    let user = calls[0]
+        .iter()
+        .find_map(|message| match message {
+            Message::User {
+                content, audios, ..
+            } => Some((content.clone(), audios.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(user.0, "listen");
+    assert_eq!(user.1, vec![audio_part("hash-a")]);
+}
+
+#[tokio::test]
+async fn audio_prompt_deferred_on_wire_without_audio_support_keeps_attachment_and_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: vec![(assistant_reply("answered"), None)].into(),
+            calls: calls.clone(),
+        }),
+        vec![],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "reject-audio".into(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    let (_, mut live, mut status) = handle.attach();
+    let task = runner.start(None);
+    // Admission refuses explicitly (Web/REPL submit path): not accepted,
+    // the user keeps their attachment.
+    match handle.submit_prompt_with_media("listen".into(), Vec::new(), vec![audio_part("hash-x")]) {
+        PromptSubmission::Invalid(detail) => {
+            assert!(detail.contains("不支持音频"), "{detail}")
+        }
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+    // The fire-and-forget path is filtered at commit: a durable Error names
+    // the retained attachment hash, no model call is made, the prompt is not
+    // committed as a message, and the session survives.
+    handle.prompt_with_media("listen", Vec::new(), vec![audio_part("hash-y")]);
+    let deferral = next_error_event(&mut live).await;
+    assert!(deferral.contains("不支持音频"), "{deferral}");
+    assert!(deferral.contains("hash-y"), "{deferral}");
+    assert!(deferral.contains("已保留"), "{deferral}");
+    // FinishWhenIdle ends the session while the prompt is still held: the
+    // shared terminal boundary (finalize_when_idle) must emit a SECOND,
+    // clearly-terminal durable+live error naming the hash — never a silent
+    // drop and never a fake UserPrompt/model run.
+    let terminal = next_error_event(&mut live).await;
+    assert!(terminal.contains("未发送"), "{terminal}");
+    assert!(terminal.contains("hash-y"), "{terminal}");
+    assert!(terminal.contains("无法重试"), "{terminal}");
+    assert!(terminal.contains("会话已结束"), "{terminal}");
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_status(&mut status, |s| matches!(s, SessionStatus::Finished(_))),
+    )
+    .await
+    .expect("the turn must finish");
+    assert_eq!(
+        result,
+        SessionStatus::Finished(SessionResult::Completed(None))
+    );
+    task.join().await.unwrap();
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "reject-audio")
+        .await
+        .unwrap();
+    assert!(loaded.entries.iter().all(|entry| !matches!(
+        entry,
+        SessionEntry::Message {
+            message: Message::User { content, audios, .. }
+        } if content == "listen" || !audios.is_empty()
+    )));
+    // Exactly two durable Error rows: the deferral (retained, retry hint)
+    // and the terminal one (never sent, cannot retry) — no duplicates.
+    let errors: Vec<_> = loaded
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            SessionEntry::Error { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors[0].contains("不支持音频")
+            && errors[0].contains("hash-y")
+            && errors[0].contains("已保留")
+    );
+    assert!(
+        errors[1].contains("未发送")
+            && errors[1].contains("hash-y")
+            && errors[1].contains("无法重试")
+            && errors[1].contains("会话已结束")
+    );
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "no provider request may run"
+    );
+}
+
+#[tokio::test]
+async fn deferred_audio_prompt_reports_terminal_error_when_session_closes() {
+    // WaitForInput variant: a held audio prompt survives at Idle, and when
+    // the last handle closes (Closed termination) the terminal boundary
+    // still records a durable + live Error naming the attachment hash; no
+    // provider call and no committed User message may appear.
+    let temp = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: Vec::new().into(),
+            calls: calls.clone(),
+        }),
+        vec![],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "close-audio".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let (_, mut live, mut status) = handle.attach();
+    let task = runner.start(None);
+    handle.prompt_with_media("listen", Vec::new(), vec![audio_part("close-hash")]);
+    let deferral = next_error_event(&mut live).await;
+    assert!(
+        deferral.contains("已保留") && deferral.contains("close-hash"),
+        "{deferral}"
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)),
+    )
+    .await
+    .expect("held prompt returns the session to Idle");
+    assert!(calls.lock().unwrap().is_empty());
+
+    // Closing the last command handle terminates the idle WaitForInput
+    // runner as Closed; the held prompt must be flushed with a terminal
+    // Error BEFORE Finished.
+    drop(handle);
+    let terminal = next_error_event(&mut live).await;
+    assert!(terminal.contains("未发送"), "{terminal}");
+    assert!(terminal.contains("close-hash"), "{terminal}");
+    assert!(terminal.contains("无法重试"), "{terminal}");
+    assert!(terminal.contains("连接已关闭"), "{terminal}");
+    let finished = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_status(&mut status, |s| matches!(s, SessionStatus::Finished(_))),
+    )
+    .await
+    .expect("session must finish Closed");
+    assert_eq!(finished, SessionStatus::Finished(SessionResult::Closed));
+    tokio::time::timeout(std::time::Duration::from_secs(10), task.join())
+        .await
+        .expect("runner task should finish")
+        .unwrap();
+
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "close-audio")
+        .await
+        .unwrap();
+    let errors: Vec<_> = loaded
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            SessionEntry::Error { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].contains("已保留") && errors[0].contains("close-hash"));
+    assert!(
+        errors[1].contains("未发送")
+            && errors[1].contains("close-hash")
+            && errors[1].contains("无法重试")
+            && errors[1].contains("连接已关闭")
+    );
+    assert!(loaded.entries.iter().all(|entry| !matches!(
+        entry,
+        SessionEntry::Message {
+            message: Message::User { audios, .. }
+        } if !audios.is_empty()
+    )));
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "no provider request may run for a deferred prompt"
+    );
+}
+
+#[tokio::test]
+async fn queued_audio_prompt_survives_model_switch_and_commits_after_audio_model_returns() {
+    let temp = tempfile::tempdir().unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let audio_calls = Arc::new(Mutex::new(Vec::new()));
+    let chat_calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(AudioScriptedContextCaptureModel(
+            ScriptedContextCaptureModel {
+                replies: vec![
+                    (blocking_tool_call("call-block", "blocker"), None),
+                    (assistant_reply("audio answer"), None),
+                ]
+                .into(),
+                calls: audio_calls.clone(),
+            },
+        )),
+        vec![Box::new(BlockingNoopTool {
+            entered: entered.clone(),
+            release: release.clone(),
+        })],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "switch-audio".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let (_, mut live, mut status) = handle.attach();
+    let _task = runner.start(Some("start".into()));
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the blocking tool must run");
+
+    // Enqueue audio while the installed model supports it...
+    let audio = audio_part("switch-audio-hash");
+    assert_eq!(
+        handle.submit_prompt_with_media("listen".into(), Vec::new(), vec![audio.clone()]),
+        PromptSubmission::Queued
+    );
+    // ...then switch to a model whose wire cannot carry audio before the
+    // queued prompt is consumed.
+    handle.switch_model(
+        "chat-model",
+        Box::new(ScriptedContextCaptureModel {
+            replies: Vec::new().into(),
+            calls: chat_calls.clone(),
+        }),
+        None,
+    );
+    release.notify_one();
+
+    // The queued prompt is NOT consumed silently: a durable Error names the
+    // retained attachment, the chat model is never called, and the session
+    // returns to Idle with the prompt still held.
+    let error_text = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let AgentEvent::Error(text) = live.recv().await.unwrap() {
+                return text;
+            }
+        }
+    })
+    .await
+    .expect("the deferred audio prompt must surface a durable error");
+    assert!(error_text.contains("不支持音频"), "{error_text}");
+    assert!(error_text.contains("switch-audio-hash"), "{error_text}");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)),
+    )
+    .await
+    .expect("session must return to Idle with the prompt held");
+    assert!(
+        chat_calls.lock().unwrap().is_empty(),
+        "the non-audio model must not receive a provider request"
+    );
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "switch-audio")
+        .await
+        .unwrap();
+    assert!(loaded.entries.iter().all(|entry| !matches!(
+        entry,
+        SessionEntry::Message {
+            message: Message::User { audios, .. }
+        } if !audios.is_empty()
+    )));
+    // Admission for a NEW audio prompt is explicitly refused under the chat
+    // model, so nothing else can be accepted while unsupported.
+    match handle.submit_prompt_with_media("again".into(), Vec::new(), vec![audio.clone()]) {
+        PromptSubmission::Invalid(detail) => assert!(detail.contains("不支持音频"), "{detail}"),
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+
+    // Switching back to an audio-capable wire safely re-queues the held
+    // prompt; it is consumed with the ORIGINAL references and the model sees
+    // them.
+    handle.switch_model(
+        "audio-model",
+        Box::new(AudioScriptedContextCaptureModel(
+            ScriptedContextCaptureModel {
+                replies: vec![(assistant_reply("audio answer"), None)].into(),
+                calls: audio_calls.clone(),
+            },
+        )),
+        None,
+    );
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let AgentEvent::AssistantText(text) = live.recv().await.unwrap() {
+                return text;
+            }
+        }
+    })
+    .await
+    .expect("the requeued audio prompt must run after the switch");
+    assert_eq!(answer, "audio answer");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)),
+    )
+    .await
+    .expect("second turn must return to Idle");
+
+    // History keeps the reference, and the earlier deferral error stays
+    // durable (nothing silently dropped).
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "switch-audio")
+        .await
+        .unwrap();
+    assert!(loaded.entries.iter().any(|entry| matches!(
+        entry,
+        SessionEntry::Message {
+            message: Message::User { content, audios, .. }
+        } if content == "listen" && *audios == vec![audio.clone()]
+    )));
+    assert!(loaded.entries.iter().any(|entry| matches!(
+        entry,
+        SessionEntry::Error { text } if text.contains("switch-audio-hash")
+    )));
+    // The audio model's request carried the original reference.
+    let calls = audio_calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "tool round + audio turn");
+    assert!(calls[1].iter().any(|message| matches!(
+        message,
+        Message::User { content, audios, .. }
+            if content == "listen" && *audios == vec![audio.clone()]
+    )));
+}
+
+#[tokio::test]
+async fn queued_audio_prompt_commits_only_when_consumed_and_labels_the_queue() {
+    let temp = tempfile::tempdir().unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(AudioScriptedContextCaptureModel(
+            ScriptedContextCaptureModel {
+                replies: vec![
+                    (blocking_tool_call("call-block", "blocker"), None),
+                    (assistant_reply("audio answer"), None),
+                ]
+                .into(),
+                calls: calls.clone(),
+            },
+        )),
+        vec![Box::new(BlockingNoopTool {
+            entered: entered.clone(),
+            release: release.clone(),
+        })],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "web-audio-queue".into(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    let (_, _live, mut status) = handle.attach();
+    let task = runner.start(Some("start".into()));
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the blocking tool must run");
+
+    let audio = audio_part("queued-audio");
+    assert_eq!(
+        handle.submit_prompt_with_media(String::new(), Vec::new(), vec![audio.clone()]),
+        PromptSubmission::Queued
+    );
+    let snapshot = handle.snapshot();
+    assert!(
+        snapshot.iter().any(
+            |event| matches!(event, AgentEvent::PromptQueued(label) if label.contains("audio"))
+        ),
+        "audio-only queue row must not be blank: {snapshot:?}"
+    );
+    assert!(
+        snapshot.iter().all(|event| !matches!(
+            event,
+            AgentEvent::UserPrompt { audios, .. } if !audios.is_empty()
+        )),
+        "a queued audio prompt must not be projected before consumption"
+    );
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "web-audio-queue")
+        .await
+        .unwrap();
+    assert!(
+        loaded.entries.iter().all(|entry| !matches!(
+            entry,
+            SessionEntry::Message {
+                message: Message::User { audios, .. }
+            } if !audios.is_empty()
+        )),
+        "a queued audio prompt must not be persisted before consumption"
+    );
+
+    release.notify_one();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_status(&mut status, |s| matches!(s, SessionStatus::Finished(_))),
+    )
+    .await
+    .expect("the queued audio prompt turn must finish");
+    assert_eq!(
+        result,
+        SessionStatus::Finished(SessionResult::Completed(Some("audio answer".into())))
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), task.join())
+        .await
+        .expect("runner task should finish")
+        .unwrap();
+
+    let snapshot = handle.snapshot();
+    let consumed_at = snapshot
+        .iter()
+        .position(|event| matches!(event, AgentEvent::PromptConsumed))
+        .expect("queued prompt consumed");
+    let prompt_at = snapshot
+        .iter()
+        .position(|event| {
+            matches!(event, AgentEvent::UserPrompt { text, audios , ..}
+                if text.is_empty() && *audios == vec![audio.clone()])
+        })
+        .expect("consumed audio UserPrompt");
+    assert!(consumed_at < prompt_at);
 }

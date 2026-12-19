@@ -180,6 +180,8 @@ pub struct CodexModel {
     vision: bool,
     /// Global content-addressed image store (see `agent::image_store_dir`).
     image_store: Option<PathBuf>,
+    /// Global content-addressed audio store (see `agent::audio_store_dir`).
+    audio_store: Option<PathBuf>,
     /// Session-scoped prompt cache key for the ChatGPT Responses wire only:
     /// a short opaque hash of the bound session request identity (never the
     /// raw path or session name). `None` until an identity is bound and
@@ -208,6 +210,7 @@ impl CodexModel {
             endpoint: RESPONSES_URL.into(),
             vision: false,
             image_store: crate::agent::image_store_dir(),
+            audio_store: crate::agent::audio_store_dir(),
             prompt_cache_key: None,
             last_request_images: Vec::new(),
         })
@@ -234,6 +237,7 @@ impl CodexModel {
             endpoint: format!("{}/responses", base_url.trim_end_matches('/')),
             vision: false,
             image_store: crate::agent::image_store_dir(),
+            audio_store: crate::agent::audio_store_dir(),
             prompt_cache_key: None,
             last_request_images: Vec::new(),
         })
@@ -256,7 +260,7 @@ impl CodexModel {
         messages: &[Message],
         tools: &[ToolSpec],
         has_static_prefix: bool,
-    ) -> ResponsesRequest<'a> {
+    ) -> anyhow::Result<ResponsesRequest<'a>> {
         let mut request = ResponsesRequest::from_internal(
             &self.model,
             self.reasoning_effort.as_deref(),
@@ -264,12 +268,13 @@ impl CodexModel {
             messages,
             tools,
             self.image_store.as_deref(),
+            self.audio_store.as_deref(),
             has_static_prefix,
-        );
+        )?;
         if self.wire() == ResponsesWire::ChatGpt {
             request.prompt_cache_key = self.prompt_cache_key.clone();
         }
-        request
+        Ok(request)
     }
 
     /// Mark the model as vision-capable so user messages with attached
@@ -286,6 +291,12 @@ impl CodexModel {
     }
 
     #[cfg(test)]
+    fn with_audio_store(mut self, store: PathBuf) -> Self {
+        self.audio_store = Some(store);
+        self
+    }
+
+    #[cfg(test)]
     fn with_endpoint(auth: CodexAuth, endpoint: String) -> Self {
         Self {
             client: reqwest::Client::builder()
@@ -298,6 +309,7 @@ impl CodexModel {
             endpoint,
             vision: false,
             image_store: crate::agent::image_store_dir(),
+            audio_store: crate::agent::audio_store_dir(),
             prompt_cache_key: None,
             last_request_images: Vec::new(),
         }
@@ -428,6 +440,10 @@ impl Model for CodexModel {
         self.vision
     }
 
+    fn supports_audio(&self) -> bool {
+        true
+    }
+
     fn wire_request_images(&self, _messages: &[Message]) -> Vec<ImagePart> {
         self.last_request_images.clone()
     }
@@ -463,8 +479,14 @@ impl CodexModel {
         mut on_delta: DeltaSink<'_>,
     ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
         crate::agent::ensure_vision_supported(&self.model, self.vision, messages)?;
+        // Both Responses wires encode user audio references; the subscription
+        // backend's acceptance of `input_audio` is not verified here.
+        crate::agent::ensure_audio_supported(&self.model, true, messages)?;
         let wire = self.wire();
-        let request = self.responses_request(messages, tools, has_static_prefix);
+        // A user audio reference that cannot be sent reliably fails this
+        // model call BEFORE any request is attempted (see
+        // [`plan_request_audio`]): never silently degraded or dropped.
+        let request = self.responses_request(messages, tools, has_static_prefix)?;
         // Whole-request retry loop: HTTP 403/5xx responses, SSE streams cut
         // short mid-flight, and the Responses provider's overloaded terminal
         // error on a delta-free attempt all restart the idempotent request
@@ -738,6 +760,9 @@ struct ResponsesRequest<'a> {
 }
 
 impl<'a> ResponsesRequest<'a> {
+    // One positional argument per wire input keeps the constructor explicit;
+    // the image and audio stores are two independent content-addressed caches.
+    #[allow(clippy::too_many_arguments)]
     fn from_internal(
         model: &'a str,
         reasoning_effort: Option<&str>,
@@ -745,8 +770,9 @@ impl<'a> ResponsesRequest<'a> {
         messages: &[Message],
         tools: &[ToolSpec],
         image_store: Option<&Path>,
+        audio_store: Option<&Path>,
         has_static_prefix: bool,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         // `has_static_prefix` is the Agent's structured marker
         // (`Agent::context_prefix.is_some()`); the full message list always
         // begins with that synthetic System item when the marker is set.
@@ -772,18 +798,29 @@ impl<'a> ResponsesRequest<'a> {
             (ResponsesWire::ChatGpt, true) => None,
             _ => Some(systems.join("\n\n")),
         };
+        let audio_slots = plan_request_audio(messages, audio_store)?;
+        // `body_messages` may drop the leading static-prefix System item;
+        // keep the audio-slot index aligned with the full message list.
+        let body_start = messages.len() - body_messages.len();
         let mut encoded_images = Vec::new();
         let mut input = Vec::new();
         if let Some(prefix) = static_prefix {
             input.push(json!({"type":"message","role":"developer","content":[{"type":"input_text","text":prefix}]}));
         }
-        input.extend(body_messages.iter().filter_map(|message| match message {
+        input.extend(body_messages.iter().enumerate().filter_map(|(index, message)| match message {
             Message::System { .. } => None,
-            // A user message with attached images appends `input_image` parts
-            // (image_url is a BARE STRING here, unlike the chat wire's object
-            // form). A missing store file degrades to a text placeholder part
-            // and is not recorded as an encoded image.
-            Message::User { content, images } => {
+            // A user message with attached media appends native parts:
+            // - images: `input_image` whose image_url is a BARE STRING here
+            //   (unlike the chat wire's object form). A missing store file
+            //   degrades to a text placeholder and is not recorded as encoded.
+            // - audio: the official Responses `input_audio` part
+            //   `{"type":"input_audio","audio_url":"data:<mime>;base64,...","format":{"type":"audio/wav"}}`
+            //   (container formats carry no sample_rate). Every audio
+            //   reference was verified by `plan_request_audio`; one that
+            //   cannot be sent reliably already failed this call.
+            Message::User {
+                content, images, ..
+            } => {
                 let mut parts = vec![json!({"type":"input_text","text":content})];
                 for image in images {
                     match crate::agent::load_image_bytes(image_store, &image.hash) {
@@ -793,6 +830,13 @@ impl<'a> ResponsesRequest<'a> {
                         }
                         None => parts.push(json!({"type":"input_text","text":format!("[image missing: {}]", image.hash)})),
                     }
+                }
+                for audio in &audio_slots[body_start + index] {
+                    parts.push(json!({
+                        "type":"input_audio",
+                        "audio_url":format!("data:{};base64,{}", audio.mime, base64::engine::general_purpose::STANDARD.encode(&audio.bytes)),
+                        "format":{"type":audio.format},
+                    }));
                 }
                 Some(json!({"type":"message","role":"user","content":parts}))
             }
@@ -846,7 +890,7 @@ impl<'a> ResponsesRequest<'a> {
             }
         }).flat_map(|value| match value { Value::Array(values) => values, value => vec![value] }));
         let tools = tools.iter().map(|tool| json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters,"strict":false})).collect();
-        Self {
+        Ok(Self {
             model,
             prompt_cache_key: None,
             instructions,
@@ -865,8 +909,90 @@ impl<'a> ResponsesRequest<'a> {
                 ResponsesWire::ApiKey => json!({"effort": effort}),
             }),
             encoded_images,
+        })
+    }
+}
+
+/// One user audio reference verified and ready to inline into a Responses
+/// request (`input_audio`).
+struct RequestAudio {
+    bytes: Vec<u8>,
+    mime: &'static str,
+    format: &'static str,
+}
+
+/// Load, verify, and budget EVERY user audio reference in the request copy.
+///
+/// A user-submitted audio reference that cannot be sent reliably fails the
+/// whole model call (the error names the reference hash and reason — never
+/// audio bytes): missing or corrupt cache entry, non-whitelisted container,
+/// clip over the 20-minute limit, or a request whose raw bytes exceed
+/// [`crate::agent::AUDIO_MAX_REQUEST_BYTES`] or whose metadata-derived
+/// decoded PCM (see [`crate::agent::AudioInfo::decoded_bytes`]) exceeds
+/// [`crate::agent::AUDIO_MAX_REQUEST_DECODED_BYTES`]. The references stay in
+/// session history; nothing is silently degraded to placeholder text.
+fn plan_request_audio(
+    messages: &[Message],
+    audio_store: Option<&Path>,
+) -> anyhow::Result<Vec<Vec<RequestAudio>>> {
+    let mut slots: Vec<Vec<RequestAudio>> = messages.iter().map(|_| Vec::new()).collect();
+    let mut raw_used = 0usize;
+    let mut decoded_used = 0u64;
+    for (index, message) in messages.iter().enumerate() {
+        let Message::User { audios, .. } = message else {
+            continue;
+        };
+        for audio in audios {
+            let hash = &audio.hash;
+            let bytes = crate::agent::load_audio_bytes(audio_store, hash).ok_or_else(|| {
+                anyhow!(
+                    "audio attachment {hash} is missing or corrupt in the audio store; refusing to send the request without it"
+                )
+            })?;
+            let info = crate::agent::inspect_audio(&bytes, &audio.mime).map_err(|_| {
+                anyhow!(
+                    "audio attachment {hash} is not a valid whitelisted WAV/MP3 clip (expected audio/wav or audio/mpeg); refusing to send the request"
+                )
+            })?;
+            let format = audio
+                .wire_format()
+                .filter(|format| *format == info.mime)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "audio attachment {hash} has an unsupported audio MIME/format; refusing to send the request"
+                    )
+                })?;
+            if info.duration_secs > crate::agent::AUDIO_MAX_DURATION_SECS {
+                bail!(
+                    "audio attachment {hash} is {:.2}s, exceeding the {}-minute clip limit; refusing to send the request",
+                    info.duration_secs,
+                    crate::agent::AUDIO_MAX_DURATION_SECS / 60.0
+                );
+            }
+            let raw = bytes.len();
+            let decoded = info.decoded_bytes();
+            raw_used = raw_used.saturating_add(raw);
+            decoded_used = decoded_used.saturating_add(decoded);
+            if raw_used > crate::agent::AUDIO_MAX_REQUEST_BYTES {
+                bail!(
+                    "audio attachments exceed the local request raw audio guard of {} MiB (at attachment {hash}); refusing to send the request",
+                    crate::agent::AUDIO_MAX_REQUEST_BYTES / (1024 * 1024)
+                );
+            }
+            if decoded_used > crate::agent::AUDIO_MAX_REQUEST_DECODED_BYTES {
+                bail!(
+                    "audio attachments exceed the local request decoded PCM guard of {} MiB (at attachment {hash}); refusing to send the request",
+                    crate::agent::AUDIO_MAX_REQUEST_DECODED_BYTES / (1024 * 1024)
+                );
+            }
+            slots[index].push(RequestAudio {
+                bytes,
+                mime: info.mime,
+                format,
+            });
         }
     }
+    Ok(slots)
 }
 
 #[cfg(test)]

@@ -736,6 +736,7 @@ mod extraction_tests {
             message: Message::User {
                 content: text.to_owned(),
                 images: Vec::new(),
+                audios: Vec::new(),
             },
         }
     }

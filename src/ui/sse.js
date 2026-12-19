@@ -741,11 +741,14 @@ function applyLiveEvent(name, payload, source) {
       const text = pickText(payload, ["text", "prompt", "content"]);
       const images = (payload && typeof payload === "object" && Array.isArray(payload.images))
         ? payload.images : [];
+      const audios = (payload && typeof payload === "object" && Array.isArray(payload.audios))
+        ? payload.audios : [];
       // Durable UserPrompt is the only event that consumes a pending prompt;
       // queued/consumed display events deliberately do not touch this ledger.
       removeMatchingPendingPrompt(state.workspace.id, state.sessionId, text);
       appendUserMsg(text);
       appendUserImages(images);
+      appendUserAudios(audios);
       break;
     }
     case "AssistantText":
@@ -928,6 +931,12 @@ if (els.imageBtn && els.imageInput) {
   els.imageInput.addEventListener("click", bindComposerImagePicker);
   els.imageInput.addEventListener("change", handleComposerImageInput);
   els.imageInput.addEventListener("cancel", cancelComposerImagePicker);
+}
+if (els.audioBtn && els.audioInput) {
+  els.audioBtn.addEventListener("click", openComposerAudioPicker);
+  els.audioInput.addEventListener("click", bindComposerAudioPicker);
+  els.audioInput.addEventListener("change", handleComposerAudioInput);
+  els.audioInput.addEventListener("cancel", cancelComposerAudioPicker);
 }
 els.cancelBtn.addEventListener("click", cancelTurn);
 els.compactBtn.addEventListener("click", compactSession);

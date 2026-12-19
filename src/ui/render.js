@@ -1006,6 +1006,21 @@ function appendUserImages(images) {
   pruneMessages();
 }
 
+/* 用户消息附带的音频引用（AudioPart {hash, mime, format}）：不提供回显
+   endpoint，也不按图片渲染；只显示一条纯文字提示，确认该消息带音频附件。 */
+function appendUserAudios(audios) {
+  if (!audios || !audios.length) return;
+  const count = audios.filter((a) => a && a.hash).length;
+  if (!count) return;
+  const msg = el("div", "msg msg-audio-note");
+  const who = el("span", "who", "audio>");
+  const body = el("div", "msg-body", "已附带 " + count + " 个音频文件（不提供回显）");
+  msg.append(who, body);
+  els.messages.appendChild(msg);
+  scrollBottom(false);
+  pruneMessages();
+}
+
 function appendSystemMsg(text) {
   freezeAssistant(state.acc);
   const msg = el("div", "msg msg-system");
@@ -1634,6 +1649,7 @@ function renderMessage(m, acc, pendingCards) {
   if (m.User) {
     appendUserMsg(m.User.content || "");
     appendUserImages(m.User.images || []);
+    appendUserAudios(m.User.audios || []);
     return;
   }
   if (m.System) { appendSystemMsg(m.System.content || ""); return; }

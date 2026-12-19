@@ -1022,6 +1022,7 @@ async fn resume_rejects_a_still_running_subagent_session() {
             crate::agent::Message::User {
                 content: "earlier task".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
         )],
     )
@@ -1104,6 +1105,7 @@ async fn resume_recovers_own_rows_and_ignores_inbound_parent_rows() {
             crate::agent::Message::User {
                 content: "earlier task".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
         )],
     )
@@ -1172,6 +1174,7 @@ fn resume_loads_the_previous_transcript_as_starting_context() {
         crate::agent::SessionEntry::from(crate::agent::Message::User {
             content: "earlier task".into(),
             images: vec![],
+            audios: Vec::new(),
         }),
         crate::agent::SessionEntry::from(crate::agent::Message::Assistant(
             crate::agent::AssistantMessage {
@@ -1405,6 +1408,7 @@ async fn seed_subagent_session(root: &std::path::Path, id: &str, role: Option<&s
             crate::agent::Message::User {
                 content: "earlier task".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
         )],
     )
@@ -1725,6 +1729,7 @@ async fn resume_restores_pre_compaction_goal_continuation_stop_display() {
             crate::agent::SessionEntry::from(crate::agent::Message::User {
                 content: "earlier task".into(),
                 images: vec![],
+                audios: Vec::new(),
             }),
             crate::agent::SessionEntry::from(crate::agent::Message::Assistant(AssistantMessage {
                 content: Some("earlier answer".into()),
@@ -1960,6 +1965,7 @@ async fn resume_without_role_uses_hot_reloaded_subagent_model() {
             crate::agent::Message::User {
                 content: "earlier task".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
         )],
     )
@@ -2917,6 +2923,7 @@ async fn btw_unwritable_record_root_does_not_abort_live_child() {
             message: Message::User {
                 content: "main question".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
         },
         AgentEntry::Message {
@@ -3074,6 +3081,7 @@ async fn resume_replays_scrollback_into_session_sink() {
         crate::agent::SessionEntry::from(crate::agent::Message::User {
             content: "earlier task".into(),
             images: vec![],
+            audios: Vec::new(),
         }),
         crate::agent::SessionEntry::from(crate::agent::Message::Assistant(
             crate::agent::AssistantMessage {
@@ -3182,6 +3190,7 @@ fn btw_fork_own_entries_are_marker_and_notice_only() {
         message: Message::User {
             content: text.into(),
             images: vec![],
+            audios: Vec::new(),
         },
     };
     assert!(crate::agent::fork_prefix(&[user("only a question")], None).is_err());
@@ -3207,6 +3216,7 @@ async fn spawn_btw_subagent_forks_history_and_registers_persistent_subagent() {
             message: Message::User {
                 content: "main question".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
         },
         AgentEntry::Message {
@@ -3322,6 +3332,7 @@ async fn spawn_btw_subagent_forks_history_and_registers_persistent_subagent() {
             message: Message::User {
                 content: "side question".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
         }
     );
@@ -4008,6 +4019,7 @@ async fn sibling_delegates_share_resume_admission_and_release_on_entry_drop() {
             crate::agent::Message::User {
                 content: "previous".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
         )],
     )
@@ -4266,6 +4278,7 @@ async fn btw_child_suspends_fresh_automatic_goal_until_completion_commits() {
         crate::agent::SessionEntry::from(Message::User {
             content: "hello".into(),
             images: vec![],
+            audios: Vec::new(),
         }),
         crate::agent::SessionEntry::from(Message::Assistant(AssistantMessage {
             content: Some("hi".into()),
@@ -4481,6 +4494,7 @@ fn seed_fork_parent(root: &std::path::Path, session: &str) {
             message: Message::User {
                 content: "parent question".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
         },
         AgentEntry::Message {
@@ -4510,6 +4524,7 @@ fn seed_copy_based_fork(root: &std::path::Path, session: &str) {
                 message: Message::User {
                     content: "parent question".into(),
                     images: vec![],
+                    audios: Vec::new(),
                 },
             },
             AgentEntry::Message {
@@ -4777,6 +4792,7 @@ async fn fork_spawn_writes_only_the_marker_and_loads_the_parent_prefix() {
             message: Message::User {
                 content: format!("parent q{i}"),
                 images: vec![],
+                audios: Vec::new(),
             },
         });
         parent_entries.push(AgentEntry::Message {
@@ -4867,6 +4883,7 @@ async fn fork_spawn_writes_only_the_marker_and_loads_the_parent_prefix() {
             message: Message::User {
                 content: "parent late".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
         }],
     )
@@ -5252,6 +5269,7 @@ fn parent_user() -> crate::agent::SessionEntry {
         message: Message::User {
             content: "parent question".into(),
             images: vec![],
+            audios: Vec::new(),
         },
     }
 }
@@ -5990,6 +6008,7 @@ fn fork_session_keeps_the_git_guard_over_an_opting_out_role() {
             message: Message::User {
                 content: "hi".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
         }],
         locations: vec![None],
@@ -6114,6 +6133,7 @@ async fn fork_origin_probe_covers_both_layouts_and_any_compaction() {
                 message: Message::User {
                     content: "hi".into(),
                     images: vec![],
+                    audios: Vec::new(),
                 },
             },
             crate::agent::SessionEntry::Message {
@@ -6363,6 +6383,7 @@ async fn fork_of_an_uncompacted_fork_keeps_the_ancestor_turn() {
                 message: Message::User {
                     content: "mid question".into(),
                     images: vec![],
+                    audios: Vec::new(),
                 },
             },
             crate::agent::SessionEntry::Message {
@@ -8076,6 +8097,7 @@ async fn btw_fork_never_notifies_the_parent() {
                 message: Message::User {
                     content: "main question".into(),
                     images: vec![],
+                    audios: Vec::new(),
                 },
             },
             AgentEntry::Message {
