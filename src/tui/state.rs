@@ -2013,13 +2013,31 @@ impl TuiState {
                 self.active_lane = None;
                 self.push_line(format!("error: {text}"), LineKind::Dim);
             }
-            AgentEvent::UserPrompt { text, images } => {
-                let text = if text.trim().is_empty() && !images.is_empty() {
-                    format!(
-                        "you> [{} image{}]",
-                        images.len(),
-                        if images.len() == 1 { "" } else { "s" }
-                    )
+            AgentEvent::UserPrompt {
+                text,
+                images,
+                audios,
+            } => {
+                let text = if text.trim().is_empty() && (!images.is_empty() || !audios.is_empty()) {
+                    let mut label = String::new();
+                    if !images.is_empty() {
+                        label.push_str(&format!(
+                            "[{} image{}]",
+                            images.len(),
+                            if images.len() == 1 { "" } else { "s" }
+                        ));
+                    }
+                    if !audios.is_empty() {
+                        if !label.is_empty() {
+                            label.push(' ');
+                        }
+                        label.push_str(&format!(
+                            "[{} audio clip{}]",
+                            audios.len(),
+                            if audios.len() == 1 { "" } else { "s" }
+                        ));
+                    }
+                    format!("you> {label}")
                 } else {
                     format!("you> {text}")
                 };

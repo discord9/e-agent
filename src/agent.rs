@@ -322,8 +322,61 @@ pub struct ImagePart {
     pub mime: String,
 }
 
+/// One user-selected audio attachment: a content-hash reference into the
+/// global audio store plus its whitelisted MIME type and the Responses
+/// wire `input_audio.format.type` mapped from it. Only this reference is
+/// persisted (never bytes or base64); the Responses wire re-reads the cached
+/// file and encodes an official `input_audio` part.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioPart {
+    /// Content SHA-256 hex digest; the file lives at
+    /// `<audio store>/<hash>` (see [`audio_store_dir`]) — an independent
+    /// namespace from the image store.
+    pub hash: String,
+    /// Whitelisted MIME type: `audio/wav` or `audio/mpeg`.
+    pub mime: String,
+    /// Responses `input_audio.format` media type (`audio/wav` |
+    /// `audio/mpeg`), mapped from the whitelisted MIME — never guessed
+    /// from a file name. Optional so a legacy/hand-written reference falls
+    /// back to the MIME mapping on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+}
+
+impl AudioPart {
+    /// The `input_audio.format.type` value for this reference: the stored
+    /// `format` when it is a whitelisted container media type, otherwise
+    /// the mapping from `mime`. `None` for anything unsupported (the wire
+    /// then fails the model call instead of sending or dropping the clip).
+    pub fn wire_format(&self) -> Option<&'static str> {
+        self.format
+            .as_deref()
+            .and_then(audio_wire_format)
+            .or_else(|| audio_wire_format(&self.mime))
+    }
+}
+
 /// Single-image size cap for `read_image` and the REPL `/image` command.
 pub const IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
+
+/// Single-audio cap for user audio attachments and the REPL `/audio`
+/// command. Conservative against the official Responses limits (a 50 MiB
+/// inline data URL, 20 minutes per clip, 64 MiB decoded audio per request):
+/// these are local guards, not provider limits.
+pub const AUDIO_MAX_BYTES: usize = 10 * 1024 * 1024;
+/// Max audio attachments per prompt (same count cap as images).
+pub const AUDIO_PROMPT_MAX_COUNT: usize = 4;
+/// Official single-clip duration limit (20 minutes); a longer clip would be
+/// rejected by the provider, so it is refused locally.
+pub const AUDIO_MAX_DURATION_SECS: f64 = 20.0 * 60.0;
+/// Max raw audio bytes inlined into ONE provider request (local guard).
+pub const AUDIO_MAX_REQUEST_BYTES: usize = 25 * 1024 * 1024;
+/// Max decoded PCM bytes inlined into ONE provider request. The official
+/// Responses audio limit is 64 MiB of decoded audio per request; this local
+/// pre-flight guard mirrors that provider limit using metadata-derived
+/// decoded sizes (see [`AudioInfo::decoded_bytes`]) and fails the call when
+/// exceeded instead of silently dropping a user-submitted clip.
+pub const AUDIO_MAX_REQUEST_DECODED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// A structured tool result: display/content text plus optional image
 /// attachments. `read_image` fills `images`; the runner persists them on the
@@ -373,7 +426,9 @@ pub(crate) const BACKGROUND_REMINDER: &str = "Continue independent work if avail
 pub fn strip_images(messages: &mut [Message]) {
     for message in messages {
         let (content, images) = match message {
-            Message::User { content, images } => (content, images),
+            Message::User {
+                content, images, ..
+            } => (content, images),
             Message::Tool {
                 content, images, ..
             } => (content, images),
@@ -497,6 +552,488 @@ pub fn attach_image_from_path(path: &str) -> Result<ImagePart, String> {
     })
 }
 
+/// Global content-addressed audio store: `$XDG_STATE_HOME/e-agent/audio`,
+/// falling back to `~/.config/e-agent/audio`. An independent namespace from
+/// the image store. None when neither variable is set.
+pub fn audio_store_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|x| !x.is_empty()) {
+        Some(PathBuf::from(xdg).join("e-agent/audio"))
+    } else {
+        crate::home_dir().map(|home| home.join(".config/e-agent/audio"))
+    }
+}
+
+/// SHA-256 hex digest of audio bytes (the content address used as its file
+/// name in the audio store).
+pub fn audio_sha256(bytes: &[u8]) -> String {
+    image_sha256(bytes)
+}
+
+/// MIME sniffing from a lowercase extension whitelist: wav, mp3. None for
+/// anything else. The Responses wire media types are `audio/wav` and
+/// `audio/mpeg`.
+pub fn audio_mime_from_extension(path: &str) -> Option<&'static str> {
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
+        Some("wav") => Some("audio/wav"),
+        Some("mp3") => Some("audio/mpeg"),
+        _ => None,
+    }
+}
+
+/// Responses `input_audio.format.type` for a whitelisted container media
+/// type (`audio/wav` | `audio/mpeg`); container formats omit `sample_rate`.
+/// None for anything else.
+pub fn audio_wire_format(mime: &str) -> Option<&'static str> {
+    match mime {
+        "audio/wav" => Some("audio/wav"),
+        "audio/mpeg" => Some("audio/mpeg"),
+        _ => None,
+    }
+}
+
+/// Store audio bytes under their SHA-256 hex hash in the independent audio
+/// store, creating the directory as needed. Already-present files are
+/// skipped (cross-session dedup). Returns the hash.
+pub fn store_audio_bytes(store: &Path, bytes: &[u8]) -> Result<String, String> {
+    let hash = audio_sha256(bytes);
+    std::fs::create_dir_all(store)
+        .map_err(|error| format!("create audio store {}: {error}", store.display()))?;
+    let target = store.join(&hash);
+    match std::fs::write(&target, bytes) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(format!("write audio {}: {error}", target.display())),
+    }
+    Ok(hash)
+}
+
+/// Load and verify stored audio bytes for `hash` (wire side). The hash must
+/// be a 64-character lowercase hex digest (the store's only legal file
+/// name), the file is read with a `AUDIO_MAX_BYTES + 1` bound, and the
+/// bytes must still hash to `hash`. None otherwise — the Responses wire
+/// then fails the model call instead of sending or silently dropping the
+/// reference.
+pub fn load_audio_bytes(store: Option<&Path>, hash: &str) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    if hash.len() != 64
+        || !hash
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let store = store?;
+    let file = std::fs::File::open(store.join(hash)).ok()?;
+    let mut bytes = Vec::new();
+    std::io::Read::take(file, AUDIO_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > AUDIO_MAX_BYTES || audio_sha256(&bytes) != hash {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Parsed WAV/MP3 metadata used by both the prompt validator and the
+/// Responses wire (duration + decoded-size request budgets). Computed from
+/// the bytes themselves, never from persisted metadata.
+#[derive(Clone, Debug)]
+pub(crate) struct AudioInfo {
+    pub(crate) mime: &'static str,
+    pub(crate) duration_secs: f64,
+    /// Metadata-derived decoded PCM bytes (see [`Self::decoded_bytes`]).
+    decoded_pcm_bytes: u64,
+}
+
+impl AudioInfo {
+    /// Decoded PCM bytes computed from the parsed container metadata — never
+    /// a fixed 24 kHz mono estimate:
+    /// - WAV: the greater of the stored PCM/float sample bytes and 16-bit
+    ///   PCM at the real sample rate and channel count, so an 8-bit clip is
+    ///   not undercounted and 48 kHz stereo counts 4x a 24 kHz mono guess;
+    /// - MP3: decoded 16-bit PCM (`samples x channels x 2`) at the frame
+    ///   sample rate and the highest channel count seen in the frame chain.
+    pub(crate) fn decoded_bytes(&self) -> u64 {
+        self.decoded_pcm_bytes
+    }
+}
+
+/// Validate `bytes` as the claimed MIME (`audio/wav` or `audio/mpeg`) and
+/// return its duration. The bytes are parsed by format, so bytes that
+/// disagree with the claimed container fail.
+pub(crate) fn inspect_audio(bytes: &[u8], mime: &str) -> Result<AudioInfo, String> {
+    match mime {
+        "audio/wav" => inspect_wav(bytes),
+        "audio/mpeg" => inspect_mp3(bytes),
+        other => Err(format!("unsupported audio MIME `{other}`")),
+    }
+}
+
+/// Parse a RIFF/WAVE file: `RIFF` form, `fmt ` chunk (plain PCM or IEEE
+/// float only) and a non-empty `data` chunk whose length is block-aligned.
+fn inspect_wav(bytes: &[u8]) -> Result<AudioInfo, String> {
+    if bytes.len() < 12 {
+        return Err("file is too short for a RIFF/WAVE header".into());
+    }
+    if &bytes[0..4] != b"RIFF" {
+        return Err("missing RIFF signature".into());
+    }
+    if &bytes[8..12] != b"WAVE" {
+        return Err("RIFF form is not WAVE".into());
+    }
+    let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    if riff_size == 0xFFFF_FFFF {
+        return Err("streaming/unknown-size RIFF headers are not supported".into());
+    }
+    let end = riff_size.checked_add(8).ok_or("RIFF size overflow")?;
+    if end > bytes.len() {
+        return Err(format!(
+            "RIFF size declares {end} bytes but the file is only {} bytes",
+            bytes.len()
+        ));
+    }
+    let mut offset = 12usize;
+    let mut format: Option<(u16, u16, u16, u32)> = None;
+    let mut data: Option<(usize, usize)> = None;
+    while offset + 8 <= end {
+        let id = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        let start = offset + 8;
+        let data_end = start.checked_add(size).ok_or("RIFF chunk size overflow")?;
+        if data_end > end {
+            return Err(format!(
+                "chunk {:?} is truncated (declares {size} bytes at offset {offset})",
+                String::from_utf8_lossy(id)
+            ));
+        }
+        match id {
+            b"fmt " => {
+                if format.is_some() {
+                    return Err("duplicate `fmt ` chunk".into());
+                }
+                if size < 16 {
+                    return Err("`fmt ` chunk is shorter than 16 bytes".into());
+                }
+                let fmt = &bytes[start..data_end];
+                let audio_format = u16::from_le_bytes(fmt[0..2].try_into().unwrap());
+                let channels = u16::from_le_bytes(fmt[2..4].try_into().unwrap());
+                let sample_rate = u32::from_le_bytes(fmt[4..8].try_into().unwrap());
+                let byte_rate = u32::from_le_bytes(fmt[8..12].try_into().unwrap());
+                let block_align = u16::from_le_bytes(fmt[12..14].try_into().unwrap());
+                let bits = u16::from_le_bytes(fmt[14..16].try_into().unwrap());
+                match (audio_format, bits) {
+                    (1, 8 | 16 | 24 | 32) | (3, 32 | 64) => {}
+                    (1 | 3, _) => {
+                        return Err(format!(
+                            "unsupported WAV bit depth {bits} for format {audio_format}"
+                        ));
+                    }
+                    (0xFFFE, _) => {
+                        return Err("WAVE_FORMAT_EXTENSIBLE is not supported; convert to plain PCM/float WAV".into());
+                    }
+                    (other, _) => {
+                        return Err(format!(
+                            "unsupported WAV encoding format {other}; only PCM (1) and IEEE float (3) are accepted"
+                        ));
+                    }
+                }
+                if channels == 0 || sample_rate == 0 || block_align == 0 {
+                    return Err(
+                        "WAV declares a zero channel count, sample rate, or block align".into(),
+                    );
+                }
+                let expected_align = u32::from(channels) * u32::from(bits) / 8;
+                if u32::from(block_align) != expected_align {
+                    return Err(format!(
+                        "WAV block align {block_align} does not match {channels} channel(s) x {bits} bits"
+                    ));
+                }
+                if u64::from(byte_rate) != u64::from(sample_rate) * u64::from(block_align) {
+                    return Err(format!(
+                        "WAV byte rate {byte_rate} does not match {sample_rate} Hz x {block_align} bytes"
+                    ));
+                }
+                format = Some((channels, block_align, bits, byte_rate));
+            }
+            b"data" => {
+                if data.is_some() {
+                    return Err("duplicate `data` chunk".into());
+                }
+                data = Some((start, size));
+            }
+            _ => {}
+        }
+        offset = data_end + (size & 1);
+        if offset > end {
+            // A missing final pad byte at the end of the file is harmless.
+            break;
+        }
+    }
+    let (channels, block_align, _, byte_rate) = format.ok_or("missing `fmt ` chunk")?;
+    let (data_start, data_len) = data.ok_or("missing `data` chunk")?;
+    if data_start + data_len > end {
+        return Err("`data` chunk extends past the RIFF end".into());
+    }
+    if data_len == 0 {
+        return Err("`data` chunk is empty".into());
+    }
+    let block_align = block_align as usize;
+    if data_len % block_align != 0 {
+        return Err(format!(
+            "`data` chunk length {data_len} is not a multiple of the block align {block_align}"
+        ));
+    }
+    // Metadata-derived decoded PCM size: never below the stored sample
+    // bytes, and 16-bit PCM at the real sample rate/channel count (the
+    // 24 kHz mono constant this replaced undercounted 48 kHz stereo 4x).
+    let sample_frames = data_len as u64 / block_align as u64;
+    let pcm16_bytes = sample_frames
+        .saturating_mul(u64::from(channels))
+        .saturating_mul(2);
+    Ok(AudioInfo {
+        mime: "audio/wav",
+        duration_secs: data_len as f64 / f64::from(byte_rate),
+        decoded_pcm_bytes: (data_len as u64).max(pcm16_bytes),
+    })
+}
+
+/// Parse an MP3 file's MPEG frame chain (optional leading ID3v2 tag,
+/// optional trailing ID3v1 tag, zero padding): every frame must be a valid
+/// MPEG Layer I/II/III header of the same version/layer/sample rate and
+/// fully contained in the file. Returns the summed duration.
+fn inspect_mp3(bytes: &[u8]) -> Result<AudioInfo, String> {
+    if bytes.len() < 4 {
+        return Err("file is too short for MPEG audio".into());
+    }
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    if bytes.starts_with(b"ID3") {
+        if bytes.len() < 10 {
+            return Err("truncated ID3v2 header".into());
+        }
+        if bytes[3] == 0xFF || bytes[4] == 0xFF {
+            return Err("invalid ID3v2 version".into());
+        }
+        if bytes[6..10].iter().any(|&byte| byte & 0x80 != 0) {
+            return Err("invalid ID3v2 size (non-syncsafe byte)".into());
+        }
+        let size = ((bytes[6] as usize) << 21)
+            | ((bytes[7] as usize) << 14)
+            | ((bytes[8] as usize) << 7)
+            | (bytes[9] as usize);
+        let footer = if bytes[5] & 0x10 != 0 { 10 } else { 0 };
+        let tag_end = 10 + size + footer;
+        if tag_end > bytes.len() {
+            return Err(format!(
+                "ID3v2 tag declares {tag_end} bytes but the file is only {} bytes",
+                bytes.len()
+            ));
+        }
+        start = tag_end;
+    }
+    if end >= start + 128 && &bytes[end - 128..end - 125] == b"TAG" {
+        end -= 128;
+    }
+    while start < end && bytes[start] == 0 {
+        start += 1;
+    }
+    if start >= end {
+        return Err("contains no MPEG audio frames".into());
+    }
+    let first = parse_mp3_frame(&bytes[start..end])
+        .map_err(|error| format!("no valid MPEG frame at byte {start}: {error}"))?;
+    let mut offset = start;
+    let mut total_samples = 0u64;
+    // 16-bit PCM output: the highest channel count in the chain is the
+    // conservative decoded bound.
+    let mut max_channels = u64::from(first.channels);
+    while offset < end {
+        if bytes[offset] == 0 && bytes[offset..end].iter().all(|&byte| byte == 0) {
+            break;
+        }
+        let header = parse_mp3_frame(&bytes[offset..end])
+            .map_err(|error| format!("invalid MPEG frame header at byte {offset}: {error}"))?;
+        if header.version_bits != first.version_bits
+            || header.layer_bits != first.layer_bits
+            || header.sample_rate != first.sample_rate
+        {
+            return Err(format!(
+                "MPEG frame at byte {offset} changes version, layer, or sample rate"
+            ));
+        }
+        let frame_len = header.frame_len()?;
+        if offset + frame_len > end {
+            return Err(format!(
+                "MPEG frame at byte {offset} is truncated (needs {frame_len} bytes, {} remain)",
+                end - offset
+            ));
+        }
+        total_samples += u64::from(header.samples_per_frame);
+        max_channels = max_channels.max(u64::from(header.channels));
+        offset += frame_len;
+    }
+    Ok(AudioInfo {
+        mime: "audio/mpeg",
+        duration_secs: total_samples as f64 / f64::from(first.sample_rate),
+        decoded_pcm_bytes: total_samples.saturating_mul(max_channels).saturating_mul(2),
+    })
+}
+
+/// One parsed MPEG audio frame header (version/layer/bitrate/rate/padding).
+#[derive(Clone, Copy)]
+struct Mp3Frame {
+    version_bits: u8,
+    layer_bits: u8,
+    bitrate_kbps: u32,
+    sample_rate: u32,
+    padding: usize,
+    samples_per_frame: u32,
+    channels: u8,
+}
+
+impl Mp3Frame {
+    fn frame_len(self) -> Result<usize, String> {
+        let bitrate = self.bitrate_kbps as usize * 1000;
+        let rate = self.sample_rate as usize;
+        let len = match (self.layer_bits, self.version_bits) {
+            (3, _) => (12 * bitrate / rate + self.padding) * 4,
+            (2, _) => 144 * bitrate / rate + self.padding,
+            (1, 3) => 144 * bitrate / rate + self.padding,
+            (1, _) => 72 * bitrate / rate + self.padding,
+            _ => return Err("reserved MPEG layer".into()),
+        };
+        if len < 4 {
+            return Err(format!("computed MPEG frame length {len} is too small"));
+        }
+        Ok(len)
+    }
+}
+
+fn parse_mp3_frame(bytes: &[u8]) -> Result<Mp3Frame, String> {
+    if bytes.len() < 4 {
+        return Err("fewer than 4 bytes remain".into());
+    }
+    if bytes[0] != 0xFF || (bytes[1] & 0xE0) != 0xE0 {
+        return Err("missing MPEG frame sync".into());
+    }
+    let version_bits = (bytes[1] >> 3) & 0x03;
+    if version_bits == 1 {
+        return Err("reserved MPEG version bits".into());
+    }
+    let layer_bits = (bytes[1] >> 1) & 0x03;
+    if layer_bits == 0 {
+        return Err("reserved MPEG layer bits".into());
+    }
+    let bitrate_index = (bytes[2] >> 4) & 0x0F;
+    if bitrate_index == 0 {
+        return Err("free-format MP3 bitrate is not supported".into());
+    }
+    if bitrate_index == 15 {
+        return Err("invalid MP3 bitrate index".into());
+    }
+    let bitrate_table: &[u32; 14] = match (version_bits, layer_bits) {
+        (3, 3) => &[
+            32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
+        ],
+        (3, 2) => &[
+            32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384,
+        ],
+        (3, 1) => &[
+            32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+        ],
+        (_, 3) => &[
+            32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256,
+        ],
+        (_, _) => &[8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+    };
+    let bitrate_kbps = bitrate_table[(bitrate_index - 1) as usize];
+    let sample_rate_index = (bytes[2] >> 2) & 0x03;
+    if sample_rate_index == 3 {
+        return Err("invalid MP3 sample rate index".into());
+    }
+    let base_rate = [44_100u32, 48_000, 32_000][sample_rate_index as usize];
+    let sample_rate = match version_bits {
+        3 => base_rate,
+        2 => base_rate / 2,
+        0 => base_rate / 4,
+        _ => unreachable!("reserved version rejected above"),
+    };
+    let padding = ((bytes[2] >> 1) & 1) as usize;
+    let channel_mode = (bytes[3] >> 6) & 0x03;
+    let channels = if channel_mode == 3 { 1 } else { 2 };
+    let samples_per_frame = match (layer_bits, version_bits) {
+        (3, _) => 384,
+        (2, _) => 1152,
+        (1, 3) => 1152,
+        _ => 576,
+    };
+    Ok(Mp3Frame {
+        version_bits,
+        layer_bits,
+        bitrate_kbps,
+        sample_rate,
+        padding,
+        samples_per_frame,
+        channels,
+    })
+}
+
+/// Validate (extension whitelist + real container header + size/duration
+/// caps) and store an audio file read from the ambient filesystem. Used by
+/// the REPL `/audio` command: a human explicitly attaching a file.
+pub fn attach_audio_from_path(path: &str) -> Result<AudioPart, String> {
+    let mime = audio_mime_from_extension(path)
+        .ok_or_else(|| format!("unsupported audio type for {path}: expected .wav or .mp3"))?;
+    let bytes =
+        std::fs::read(path).map_err(|error| format!("cannot read audio {path}: {error}"))?;
+    if bytes.len() > AUDIO_MAX_BYTES {
+        return Err(format!(
+            "audio {path} is {} bytes, exceeding the {} MiB limit",
+            bytes.len(),
+            AUDIO_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    let info =
+        inspect_audio(&bytes, mime).map_err(|error| format!("invalid audio {path}: {error}"))?;
+    if info.duration_secs > AUDIO_MAX_DURATION_SECS {
+        return Err(format!(
+            "audio {path} is {:.2}s, exceeding the {}-minute limit",
+            info.duration_secs,
+            AUDIO_MAX_DURATION_SECS / 60.0
+        ));
+    }
+    let store = audio_store_dir().ok_or("no audio store: XDG_STATE_HOME or HOME is not set")?;
+    let hash = store_audio_bytes(&store, &bytes)?;
+    Ok(AudioPart {
+        hash,
+        mime: mime.into(),
+        format: audio_wire_format(mime).map(str::to_owned),
+    })
+}
+
+/// Audio gate shared by both wires: messages carrying audio references
+/// require a wire that can encode `input_audio` (the Responses/Codex wire).
+/// A wire without audio support gets a clear error instead of a malformed
+/// or silently degraded request.
+pub fn ensure_audio_supported(
+    model: &str,
+    audio: bool,
+    messages: &[Message],
+) -> anyhow::Result<()> {
+    let has_audio = messages.iter().any(|message| match message {
+        Message::User { audios, .. } => !audios.is_empty(),
+        _ => false,
+    });
+    if has_audio && !audio {
+        anyhow::bail!("model {model} does not support audio input");
+    }
+    Ok(())
+}
+
 /// Vision gate shared by both wires: messages with images (user attachments
 /// or image-bearing tool results) require a vision-capable model. Non-vision
 /// models get a clear error instead of a malformed or silently degraded
@@ -533,6 +1070,14 @@ pub enum Message {
         /// loadable.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImagePart>,
+        /// Attached audio as content-hash references into the global audio
+        /// store (never inline base64 in the session). Only the reference
+        /// (hash + MIME + format) is persisted; the Responses wire layer
+        /// re-reads the file and encodes an `input_audio` part.
+        /// `#[serde(default)]` keeps old session files (no `audios` field)
+        /// loadable.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        audios: Vec<AudioPart>,
     },
     Assistant(AssistantMessage),
     Tool {
@@ -1051,6 +1596,10 @@ pub enum AgentEvent {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImagePart>,
+        /// Audio attachments as content-hash references (`AudioPart`), never
+        /// bytes; omitted when empty like `images`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        audios: Vec<AudioPart>,
     },
     AssistantText(String),
     AssistantDelta(String),
@@ -1552,6 +2101,14 @@ pub trait Model: Send {
         false
     }
 
+    /// Whether this model's wire can carry user `input_audio` parts. True
+    /// only for the Responses/Codex wire; the Chat Completions wire has no
+    /// audio support here. This is a protocol property, never inferred from
+    /// a model or profile name.
+    fn supports_audio(&self) -> bool {
+        false
+    }
+
     /// Ordered image references the provider wire ACTUALLY carried for the
     /// last successful [`Self::complete`] made with `messages`: only images
     /// whose store file loaded and were encoded as image parts, in wire
@@ -2027,6 +2584,7 @@ impl Agent {
         messages.push(Message::User {
             content,
             images: vec![],
+            audios: Vec::new(),
         });
         true
     }
@@ -2052,6 +2610,13 @@ impl Agent {
     /// models.
     pub(crate) fn supports_vision(&self) -> bool {
         self.model.supports_vision()
+    }
+
+    /// Whether the session's current model's wire can carry user audio.
+    /// Models without audio support get audio stripped from request copies
+    /// (history keeps the references) and refuse explicit audio prompts.
+    pub(crate) fn supports_audio(&self) -> bool {
+        self.model.supports_audio()
     }
 
     /// Bind tools to the runner endpoint after that endpoint exists.
@@ -2561,6 +3126,7 @@ impl Agent {
                 message: Message::User {
                     content: format!("{prefix}{summary}"),
                     images: vec![],
+                    audios: Vec::new(),
                 },
                 prefix,
                 location: location.clone(),
@@ -2633,6 +3199,7 @@ impl Agent {
                     message: Message::User {
                         content: text.clone(),
                         images: vec![],
+                        audios: Vec::new(),
                     },
                     prefix: String::new(),
                     location,
@@ -2665,6 +3232,7 @@ impl Agent {
                         message: Message::User {
                             content: format!("{header}\n{output}"),
                             images: vec![],
+                            audios: Vec::new(),
                         },
                         prefix: format!("{header}\n"),
                         location,
@@ -2722,12 +3290,17 @@ impl Agent {
         };
         let field_total = |text_len: usize| item.field_total.unwrap_or(text_len);
         match &item.message {
-            Message::User { content, images } => {
+            Message::User {
+                content,
+                images,
+                audios,
+            } => {
                 let rest = &content[item.prefix.len()..];
                 let bounded = bound_field(rest, location, field, field_total(rest.len()));
                 Message::User {
                     content: format!("{}{}", item.prefix, bounded),
                     images: images.clone(),
+                    audios: audios.clone(),
                 }
             }
             Message::Assistant(assistant) => {
@@ -2844,6 +3417,7 @@ impl Agent {
                 Message::User {
                     content: prompt,
                     images: vec![],
+                    audios: Vec::new(),
                 }
                 .into(),
                 None,
@@ -3050,6 +3624,7 @@ impl Agent {
         request.push(Message::User {
             content: COMPACTION_SUMMARY_PROMPT.into(),
             images: vec![],
+            audios: Vec::new(),
         });
         let retained = context[split..].to_vec();
         // Provenance: the LAST actual-user item inside the retained tail — if

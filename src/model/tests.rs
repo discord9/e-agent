@@ -513,6 +513,7 @@ async fn empty_api_key_omits_authorization_header() {
                 &[Message::User {
                     content: "hello".into(),
                     images: vec![],
+                    audios: Vec::new(),
                 }],
                 &[],
                 None,
@@ -564,6 +565,7 @@ async fn sse_accumulates_text_and_tool_call_fragments() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             Some(&mut |kind, delta| deltas.push((kind, delta.to_owned()))),
@@ -634,6 +636,7 @@ async fn sse_usage_carries_cache_reasoning_and_finish_reason() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -689,6 +692,7 @@ async fn sse_usage_without_enrichment_stays_null() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -748,6 +752,7 @@ async fn first_empty_reasoning_delta_creates_no_thinking_block() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             Some(&mut |kind, delta| deltas.push((kind, delta.to_owned()))),
@@ -807,6 +812,7 @@ async fn empty_only_reasoning_delta_preserves_empty_reasoning_field() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             Some(&mut |kind, delta| deltas.push((kind, delta.to_owned()))),
@@ -1052,6 +1058,7 @@ fn deepseek_compat_with_tools_replays_reasoning_on_completed_plain_assistant() {
             Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
             Message::Assistant(AssistantMessage {
                 content: Some("done".into()),
@@ -1166,6 +1173,7 @@ fn deepseek_compat_with_tools_replays_parallel_tool_calls_and_final_reply() {
             Message::User {
                 content: "look".into(),
                 images: vec![],
+                audios: Vec::new(),
             },
             parallel,
             Message::Tool {
@@ -1474,6 +1482,7 @@ fn is_poisoned_assistant_detects_only_empty_content_and_tool_calls() {
     assert!(!is_poisoned_assistant(&Message::User {
         content: "hello".into(),
         images: vec![],
+        audios: Vec::new(),
     }));
 }
 
@@ -1536,6 +1545,7 @@ async fn request_times_out_when_server_stalls() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -1577,6 +1587,7 @@ async fn retries_once_after_a_send_failure() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -1610,6 +1621,7 @@ async fn transient_connect_errors_are_retried_then_fail_with_context() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -1672,6 +1684,7 @@ async fn http_5xx_is_retried_then_succeeds() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -1714,6 +1727,7 @@ async fn http_5xx_is_retried_then_fails_with_status() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -1775,6 +1789,7 @@ async fn http_403_is_retried_then_succeeds() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -1825,6 +1840,7 @@ async fn incomplete_tool_call_stream_is_retried_then_succeeds() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -1874,6 +1890,7 @@ fn image_request() -> Vec<Message> {
             hash: "hash-a".into(),
             mime: "image/png".into(),
         }],
+        audios: Vec::new(),
     }]
 }
 
@@ -1960,6 +1977,7 @@ async fn image_wording_without_submitted_images_is_not_a_rejection() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -2041,6 +2059,7 @@ async fn stream_decode_error_is_retried_then_succeeds() {
             &[Message::User {
                 content: "hello".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -2179,6 +2198,7 @@ fn chat_wire_emits_image_url_object_parts_for_attached_images() {
                 hash: hash.clone(),
                 mime: "image/png".into(),
             }],
+            audios: Vec::new(),
         }],
         &[],
         Some(temp.path()),
@@ -2228,6 +2248,7 @@ fn chat_wire_degrades_missing_image_file_to_text_placeholder() {
                 hash: "deadbeef".into(),
                 mime: "image/png".into(),
             }],
+            audios: Vec::new(),
         }],
         &[],
         None,
@@ -2434,6 +2455,7 @@ fn chat_wire_image_snapshot_skips_missing_store_files_in_wire_order() {
         &[Message::User {
             content: "look".into(),
             images: vec![a.clone(), b.clone(), c.clone()],
+            audios: Vec::new(),
         }],
         &[],
         Some(temp.path()),
@@ -2515,6 +2537,7 @@ async fn chat_complete_image_snapshot_records_wire_images_and_configured_model_f
     let messages = [Message::User {
         content: "look".into(),
         images: vec![a.clone(), b, c.clone()],
+        audios: Vec::new(),
     }];
     let model = OpenAiModel::with_timeout(
         format!("http://{address}/v1"),
@@ -2543,6 +2566,7 @@ fn vision_gate_rejects_images_on_non_vision_models() {
                 hash: "x".into(),
                 mime: "image/png".into(),
             }],
+            audios: Vec::new(),
         }],
     )
     .unwrap_err();
@@ -2555,6 +2579,7 @@ fn vision_gate_rejects_images_on_non_vision_models() {
         &[Message::User {
             content: "hi".into(),
             images: vec![],
+            audios: Vec::new(),
         }],
     )
     .unwrap();
@@ -2567,6 +2592,7 @@ fn vision_gate_rejects_images_on_non_vision_models() {
                 hash: "x".into(),
                 mime: "image/png".into(),
             }],
+            audios: Vec::new(),
         }],
     )
     .unwrap();
@@ -2592,6 +2618,7 @@ async fn complete_rejects_images_before_any_request_on_non_vision_models() {
                     hash: "x".into(),
                     mime: "image/png".into(),
                 }],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -2647,6 +2674,7 @@ async fn chat_wire_sends_image_url_parts_over_http() {
                     hash,
                     mime: "image/png".into(),
                 }],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -2706,6 +2734,7 @@ model = "m"
                     hash,
                     mime: "image/png".into(),
                 }],
+                audios: Vec::new(),
             }],
             &[],
             None,
@@ -2752,6 +2781,7 @@ async fn chat_complete_with_prefix_keeps_original_system_message_stream() {
         Message::User {
             content: "hello".into(),
             images: vec![],
+            audios: Vec::new(),
         },
     ];
     let (message, _) = Model::complete_with_prefix(&mut configured, &messages, &[], true, None)
@@ -2781,4 +2811,71 @@ async fn chat_complete_with_prefix_keeps_original_system_message_stream() {
             .all(|message| message["role"] != "developer")
     );
     assert_eq!(message.content.as_deref(), Some("ok"));
+}
+
+// ---- Audio input on the Chat Completions wire (never supported) ----
+
+fn audio_part_for_gate() -> crate::agent::AudioPart {
+    crate::agent::AudioPart {
+        hash: "a".repeat(64),
+        mime: "audio/wav".into(),
+        format: Some("audio/wav".into()),
+    }
+}
+
+#[test]
+fn audio_gate_rejects_audio_on_wire_without_audio_support() {
+    let with_audio = [Message::User {
+        content: "listen".into(),
+        images: vec![],
+        audios: vec![audio_part_for_gate()],
+    }];
+    let error =
+        crate::agent::ensure_audio_supported("deepseek-v3", false, &with_audio).unwrap_err();
+    assert!(format!("{error:#}").contains("deepseek-v3 does not support audio input"));
+    crate::agent::ensure_audio_supported("responses-model", true, &with_audio).unwrap();
+    let text_only = [Message::User {
+        content: "hi".into(),
+        images: vec![],
+        audios: vec![],
+    }];
+    crate::agent::ensure_audio_supported("deepseek-v3", false, &text_only).unwrap();
+}
+
+#[tokio::test]
+async fn complete_rejects_user_audio_before_any_request_on_the_chat_wire() {
+    // A bound listener proves the audio gate fires BEFORE any provider
+    // request: exactly one error, zero connections.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut model = OpenAiModel::with_timeout(
+        format!("http://{address}/v1"),
+        "test-key".into(),
+        "test-model".into(),
+        None,
+        false,
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    assert!(!model.supports_audio());
+    let error = model
+        .complete(
+            &[Message::User {
+                content: "listen".into(),
+                images: vec![],
+                audios: vec![audio_part_for_gate()],
+            }],
+            &[],
+            None,
+        )
+        .await
+        .unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("does not support audio input"), "{text}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), listener.accept())
+            .await
+            .is_err(),
+        "the chat wire must not send a provider request carrying user audio"
+    );
 }

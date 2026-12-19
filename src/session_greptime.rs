@@ -4409,6 +4409,7 @@ mod tests {
             Message::User {
                 content: "hello world".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::Assistant(AssistantMessage {
@@ -4441,6 +4442,7 @@ mod tests {
                     Message::User {
                         content: "retained user".into(),
                         images: vec![],
+                        audios: Vec::new(),
                     },
                     Message::Assistant(AssistantMessage {
                         content: Some("retained assistant".into()),
@@ -4484,11 +4486,13 @@ mod tests {
             Message::User {
                 content: "你好世界👋\n多行".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::User {
                 content: "'); DROP TABLE session_entries; --".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         ]
@@ -4968,11 +4972,13 @@ mod tests {
         let old_entry: SessionEntry = Message::User {
             content: "old_content".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into();
         let new_entry: SessionEntry = Message::User {
             content: "new_content".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into();
 
@@ -5039,11 +5045,13 @@ mod tests {
             Message::User {
                 content: "b-writer divergent 2".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::User {
                 content: "b-writer divergent 3".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         ];
@@ -5276,6 +5284,7 @@ mod tests {
         let user_msg = Message::User {
             content: "only in workspace A".into(),
             images: vec![],
+            audios: Vec::new(),
         };
         sa.append(&[user_msg.clone().into()]).await.unwrap();
 
@@ -5312,6 +5321,7 @@ mod tests {
         let entry_a = Message::User {
             content: "version-A".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into();
         let locations = session
@@ -5332,6 +5342,7 @@ mod tests {
         let entry_b: SessionEntry = Message::User {
             content: "version-B".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into();
         let payload_b = serde_json::to_string(&entry_b).unwrap();
@@ -5413,11 +5424,13 @@ mod tests {
             Message::User {
                 content: "first".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::User {
                 content: "second".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         ];
@@ -5461,21 +5474,25 @@ mod tests {
             Message::User {
                 content: "a".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::User {
                 content: "b".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::User {
                 content: "c".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::User {
                 content: "d".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         ];
@@ -5492,6 +5509,7 @@ mod tests {
             Message::User {
                 content: "e".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         );
@@ -5535,6 +5553,7 @@ mod tests {
         let entry: SessionEntry = Message::User {
             content: "mine".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into();
         // Normal append: the post-insert check runs and passes.
@@ -5553,6 +5572,7 @@ mod tests {
         let foreign: SessionEntry = Message::User {
             content: "foreign".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into();
         let payload_foreign = serde_json::to_string(&foreign).unwrap();
@@ -5617,6 +5637,7 @@ mod tests {
         let entry: SessionEntry = Message::User {
             content: "dup".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into();
         let locs = session
@@ -5653,6 +5674,7 @@ mod tests {
         let foreign: SessionEntry = Message::User {
             content: "divergent".into(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into();
         session
@@ -5754,6 +5776,7 @@ mod tests {
             .append(&[Message::User {
                 content: needle.into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into()])
             .await
@@ -7016,6 +7039,7 @@ mod tests {
                 message: Message::User {
                     content: marker.clone(),
                     images: vec![],
+                    audios: Vec::new(),
                 },
             },
             SessionEntry::Notice {
@@ -7189,6 +7213,7 @@ mod tests {
             message: Message::User {
                 content: page_marker.clone(),
                 images: vec![],
+                audios: Vec::new(),
             },
         }];
         for _ in 0..70 {
@@ -7233,6 +7258,7 @@ mod tests {
             message: Message::User {
                 content: format!("{marker} {seq}"),
                 images: vec![],
+                audios: Vec::new(),
             },
         };
         let fake = SessionEntry::Message {
@@ -7367,11 +7393,13 @@ mod tests {
             Message::User {
                 content: "early 1".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::User {
                 content: "early 2".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         ];
@@ -7380,6 +7408,7 @@ mod tests {
             retained: vec![Message::User {
                 content: "retained 1".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             current_prompt_at: None,
             no_current_prompt: false,
@@ -7388,11 +7417,13 @@ mod tests {
             Message::User {
                 content: "middle 1".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::User {
                 content: "middle 2".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         ];
@@ -7401,6 +7432,7 @@ mod tests {
             retained: vec![Message::User {
                 content: "retained 2".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             current_prompt_at: None,
             no_current_prompt: false,
@@ -7409,11 +7441,13 @@ mod tests {
             Message::User {
                 content: "latest 1".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::User {
                 content: "latest 2".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         ];
@@ -7501,11 +7535,13 @@ mod tests {
             Message::User {
                 content: "early 1".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::User {
                 content: "early 2".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         ];
@@ -7522,6 +7558,7 @@ mod tests {
                 Message::User {
                     content: format!("middle {i}"),
                     images: vec![],
+                    audios: Vec::new(),
                 }
                 .into()
             })
@@ -7536,11 +7573,13 @@ mod tests {
             Message::User {
                 content: "latest 1".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::User {
                 content: "latest 2".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         ];
@@ -7641,6 +7680,7 @@ mod tests {
             message: Message::User {
                 content: format!("m{i}"),
                 images: vec![],
+                audios: Vec::new(),
             },
         };
         let plain: Vec<SessionEntry> = (0..6).map(user).collect();
@@ -7700,6 +7740,7 @@ mod tests {
             message: Message::User {
                 content: format!("m{i}"),
                 images: vec![],
+                audios: Vec::new(),
             },
         };
         let comp = |summary: &str| SessionEntry::Compaction {
@@ -7855,11 +7896,13 @@ mod tests {
             Message::User {
                 content: "early 1".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::User {
                 content: "early 2".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         ];
@@ -7868,6 +7911,7 @@ mod tests {
             retained: vec![Message::User {
                 content: "retained 1".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             current_prompt_at: None,
             no_current_prompt: false,
@@ -7876,11 +7920,13 @@ mod tests {
             Message::User {
                 content: "middle 1".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::User {
                 content: "middle 2".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         ];
@@ -7889,6 +7935,7 @@ mod tests {
             retained: vec![Message::User {
                 content: "retained 2".into(),
                 images: vec![],
+                audios: Vec::new(),
             }],
             current_prompt_at: None,
             no_current_prompt: false,
@@ -7897,11 +7944,13 @@ mod tests {
             Message::User {
                 content: "latest 1".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::User {
                 content: "latest 2".into(),
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         ];
@@ -7998,6 +8047,7 @@ mod tests {
         serde_json::to_string(&SessionEntry::from(Message::User {
             content: content.to_owned(),
             images: vec![],
+            audios: Vec::new(),
         }))
         .unwrap()
     }

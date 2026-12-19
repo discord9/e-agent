@@ -3923,6 +3923,7 @@ mod fork_marker_tests {
         crate::agent::Message::User {
             content: text.to_owned(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into()
     }
