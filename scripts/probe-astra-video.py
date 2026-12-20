@@ -50,6 +50,8 @@ MAX_IMAGE_SIDE = 1024
 MAX_FPS = 240.0
 MAX_SSE_LINE_BYTES, MAX_SSE_BYTES, MAX_EVENTS = 512 * 1024, 8 * 1024 * 1024, 4096
 LIVE_TIMEOUT = 120.0
+CODEX_ERROR_FIELDS = ("instructions", "input_video_reference", "video_read", "parallel_tool_calls", "model", "include", "unknown")
+CODEX_ERROR_KINDS = ("missing", "invalid", "unsupported", "unknown")
 
 _SOURCE_RATE = Fraction(str(SOURCE_FPS))
 _SOURCE_FRAME_COUNT = int(DURATION_SECONDS * SOURCE_FPS)
@@ -62,9 +64,11 @@ class ProbeError(Exception):
 
 
 class RequestRejected(ProbeError):
-    def __init__(self, status: int, reason: str = "http"):
+    def __init__(self, status: int, reason: str = "http", *, field: str = "", kind: str = ""):
         super().__init__(reason)
         self.status, self.reason = int(status), reason
+        self.field = field if field in CODEX_ERROR_FIELDS else ""
+        self.kind = kind if kind in CODEX_ERROR_KINDS else ""
 
 
 class TransportError(ProbeError):
@@ -88,6 +92,9 @@ class ProbeResult:
     covered_after: bool = False
     answer_verified: bool = False
     detail: str = ""
+    http_status: int | None = None
+    http_field: str = ""
+    http_kind: str = ""
 
 
 class MediaBudget:
@@ -464,7 +471,7 @@ def run_probe(
             stream = transport(build_request(model, history))
         except RequestRejected as error:
             outcome, detail = _classify_rejection(error.status, error.reason)
-            return result(outcome, detail=detail)
+            return result(outcome, detail=detail, http_status=error.status, http_field=error.field, http_kind=error.kind)
         except TransportError:
             return result("inconclusive", detail="transport")
         except ProtocolError:
@@ -684,25 +691,39 @@ def _drain_helper_stderr(stream: Any, tail: bytearray) -> None:
 
 def _helper_failure(stderr: bytes, returncode: int) -> ProbeError | None:
     """Map only the helper's fixed classifications; never echo raw stderr."""
+    status: int | None = None
+    field = http_kind = ""
+    error_kind: str | None = None
     for raw_line in reversed(stderr.decode("utf-8", "replace").splitlines()):
         line = raw_line.strip()
         if line.startswith("codex_probe_http_status="):
             value = line.split("=", 1)[1]
-            if value.isdigit() and 100 <= int(value) <= 599:
+            if value.isdigit() and 100 <= int(value) <= 599 and status is None:
                 status = int(value)
-                return RequestRejected(status, "redirect_refused" if 300 <= status < 400 else "http")
+        elif line.startswith("codex_probe_http_field="):
+            value = line.split("=", 1)[1]
+            if value in CODEX_ERROR_FIELDS and not field:
+                field = value
+        elif line.startswith("codex_probe_http_kind="):
+            value = line.split("=", 1)[1]
+            if value in CODEX_ERROR_KINDS and not http_kind:
+                http_kind = value
         elif line.startswith("codex_probe_error="):
-            kind = line.split("=", 1)[1]
-            if kind in ("login_unavailable", "login_unusable"):
-                return LiveConfigError("cannot read the existing e-agent ChatGPT login in this environment (read-only reuse; no refresh)")
-            if kind == "transport":
-                return TransportError("request failed")
-            if kind == "timeout":
-                return TransportError("request timed out")
-            if kind == "protocol":
-                return ProtocolError("unexpected Codex probe helper response")
-            if kind in ("response_limit", "sse_limit"):
-                return ProtocolError("Codex probe response exceeded the probe byte limit.")
+            value = line.split("=", 1)[1]
+            if error_kind is None:
+                error_kind = value
+    if status is not None:
+        return RequestRejected(status, "redirect_refused" if 300 <= status < 400 else "http", field=field, kind=http_kind)
+    if error_kind in ("login_unavailable", "login_unusable"):
+        return LiveConfigError("cannot read the existing e-agent ChatGPT login in this environment (read-only reuse; no refresh)")
+    if error_kind == "transport":
+        return TransportError("request failed")
+    if error_kind == "timeout":
+        return TransportError("request timed out")
+    if error_kind == "protocol":
+        return ProtocolError("unexpected Codex probe helper response")
+    if error_kind in ("response_limit", "sse_limit"):
+        return ProtocolError("Codex probe response exceeded the probe byte limit.")
     return TransportError("request failed") if returncode != 0 else None
 
 
@@ -815,6 +836,12 @@ def format_result(mode: str, result: ProbeResult, *, endpoint: str | None = None
         f"covered_before={str(result.covered_before).lower()}", f"covered_after={str(result.covered_after).lower()}",
         f"answer_verified={str(result.answer_verified).lower()}",
     ]
+    if result.http_status is not None:
+        fields.append(f"http_status={result.http_status}")
+    if result.http_field:
+        fields.append(f"http_field={result.http_field}")
+    if result.http_kind:
+        fields.append(f"http_kind={result.http_kind}")
     if result.detail:
         fields.append(f"detail={result.detail}")
     return " ".join(fields)

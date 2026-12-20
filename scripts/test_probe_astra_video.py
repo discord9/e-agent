@@ -396,7 +396,7 @@ class LiveTests(unittest.TestCase):
         for status, expected in ((400, ("rejected", "request_rejected")), (401, ("inconclusive", "auth_or_permission")), (403, ("inconclusive", "auth_or_permission")), (429, ("inconclusive", "rate_limited")), (500, ("inconclusive", "server_error"))):
             command = helper_stub(stderr=f"codex_probe_http_status={status}\n", code=4)
             result = probe.run_probe(lambda body: probe.open_codex_stream(body, command=command))
-            self.assertEqual((result.outcome, result.detail), expected, status)
+            self.assertEqual((result.outcome, result.detail, result.http_status), (*expected, status))
             if expected == ("inconclusive", "auth_or_permission"):
                 text = probe.format_result("live:codex", result, endpoint=probe.CODEX_ENDPOINT, model=probe.DEFAULT_MODEL)
                 self.assertIn("result=inconclusive", text)
@@ -419,6 +419,56 @@ class LiveTests(unittest.TestCase):
         self.assertEqual((result.outcome, result.detail), ("inconclusive", "transport"))
         result = probe.run_probe(lambda body: probe.open_codex_stream(body, command=helper_stub(stderr="codex_probe_error=timeout\n", code=3)))
         self.assertEqual((result.outcome, result.detail), ("inconclusive", "transport"))
+
+    def test_codex_http_error_diagnostics_and_sentinels(self):
+        recognized = helper_stub(
+            stderr=(
+                "MOCK_RAW_SECRET\n"
+                "codex_probe_http_status=400\n"
+                "codex_probe_http_field=parallel_tool_calls\n"
+                "codex_probe_http_kind=unsupported\n"
+            ),
+            code=4,
+        )
+        result = probe.run_probe(lambda body: probe.open_codex_stream(body, command=recognized))
+        text = probe.format_result("live:codex", result, endpoint=probe.CODEX_ENDPOINT, model=probe.DEFAULT_MODEL)
+        self.assertEqual(
+            (result.outcome, result.detail, result.http_status, result.http_field, result.http_kind),
+            ("rejected", "request_rejected", 400, "parallel_tool_calls", "unsupported"),
+        )
+        for expected in ("http_status=400", "http_field=parallel_tool_calls", "http_kind=unsupported", "detail=request_rejected"):
+            self.assertIn(expected, text)
+        self.assertNotIn("MOCK_RAW_SECRET", text)
+
+        unknown = helper_stub(stderr="codex_probe_http_status=400\ncodex_probe_http_field=unknown\ncodex_probe_http_kind=unknown\n", code=4)
+        result = probe.run_probe(lambda body: probe.open_codex_stream(body, command=unknown))
+        text = probe.format_result("live:codex", result, endpoint=probe.CODEX_ENDPOINT, model=probe.DEFAULT_MODEL)
+        self.assertEqual(
+            (result.outcome, result.detail, result.http_status, result.http_field, result.http_kind),
+            ("rejected", "request_rejected", 400, "unknown", "unknown"),
+        )
+        self.assertIn("http_status=400", text)
+        self.assertIn("detail=request_rejected", text)
+
+        bad = helper_stub(
+            stderr=(
+                "MOCK_RAW_SECRET\n"
+                "codex_probe_http_status=400\n"
+                "codex_probe_http_field=MOCK_FIELD_SENTINEL\n"
+                "codex_probe_http_kind=MOCK_KIND_SENTINEL\n"
+            ),
+            code=4,
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", "")}, clear=True), \
+             mock.patch.object(probe, "_codex_probe_command", lambda: bad), \
+             contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(probe.main(["--live", "codex"]), 1)
+        printed = out.getvalue() + err.getvalue()
+        self.assertIn("http_status=400", printed)
+        self.assertIn("detail=request_rejected", printed)
+        for leak in ("MOCK_RAW_SECRET", "MOCK_FIELD_SENTINEL", "MOCK_KIND_SENTINEL", "http_field=", "http_kind="):
+            self.assertNotIn(leak, printed)
 
     def test_codex_build_uses_offline_locked_and_distinguishes_failure(self):
         artifact = {"reason": "compiler-artifact", "target": {"name": "codex_probe", "kind": ["example"]}, "executable": "/fake/codex_probe"}
@@ -566,7 +616,9 @@ class LiveTests(unittest.TestCase):
             self.assertEqual((ctx.exception.status, ctx.exception.reason, hits["target"], hasattr(ctx.exception, "request_id")), (302, "redirect_refused", 0, False))
             result = probe.run_probe(lambda body: probe.open_stream(base + "/reject", headers, body, timeout=5))
             text = probe.format_result("live:api", result, endpoint=probe.API_ENDPOINT, model=probe.DEFAULT_MODEL)
-            self.assertEqual((result.outcome, result.detail), ("rejected", "request_rejected"))
+            self.assertEqual((result.outcome, result.detail, result.http_status), ("rejected", "request_rejected", 400))
+            self.assertIn("http_status=400", text)
+            self.assertEqual((result.http_field, result.http_kind), ("", ""))
             for leak in ("SECRET_BODY", "SECRET_HEADER", "req-secret-123"):
                 self.assertNotIn(leak, text)
             outcome = probe.consume_sse(probe.open_stream(base + "/sse", headers, {"x": 1}, timeout=5))

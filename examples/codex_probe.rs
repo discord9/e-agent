@@ -5,7 +5,8 @@
 //! `current_access_token_and_account`, never refreshed), and POSTs the body to
 //! the fixed official Codex Responses endpoint with redirects disabled. stdout
 //! carries only the SSE response bytes; stderr carries only fixed, body-free
-//! classifications.
+//! classifications. A bounded 4xx error JSON prefix is reduced to fixed static
+//! field/kind enums (never raw response text).
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
@@ -20,6 +21,16 @@ const ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
 const TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+const ERROR_READ_TIMEOUT: Duration = Duration::from_secs(2);
+const KNOWN_ERROR_FIELDS: [&str; 6] = [
+    "instructions",
+    "input_video_reference",
+    "video_read",
+    "parallel_tool_calls",
+    "model",
+    "include",
+];
 
 const EXIT_CONFIG: u8 = 2;
 const EXIT_TRANSPORT: u8 = 3;
@@ -163,6 +174,127 @@ where
     .map_err(|_| Failure::Timeout)?
 }
 
+fn text_has_field(text: &str, field: &str) -> bool {
+    text.match_indices(field).any(|(index, _)| {
+        let end = index + field.len();
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        !text[..index].chars().next_back().is_some_and(word)
+            && !text[end..].chars().next().is_some_and(word)
+    })
+}
+
+fn field_from_text(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    KNOWN_ERROR_FIELDS
+        .iter()
+        .copied()
+        .find(|field| text_has_field(&lower, field))
+}
+
+fn kind_from_text(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase().replace('_', " ");
+    if [
+        "unsupported",
+        "not supported",
+        "does not support",
+        "doesn't support",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        Some("unsupported")
+    } else if ["missing", "required"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        Some("missing")
+    } else if [
+        "invalid",
+        "unrecognized",
+        "unknown parameter",
+        "unexpected",
+        "not permitted",
+        "not allowed",
+        "extra inputs",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        Some("invalid")
+    } else {
+        None
+    }
+}
+
+/// Reduce a bounded Codex error JSON prefix to static field/kind tokens.
+fn classify_error_body(body: &[u8]) -> (&'static str, &'static str) {
+    let value: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return ("unknown", "unknown"),
+    };
+    let Some(object) = value.as_object() else {
+        return ("unknown", "unknown");
+    };
+    let detail = object.get("detail").and_then(|value| value.as_str());
+    let error = object.get("error").and_then(|value| value.as_object());
+    let message = error
+        .and_then(|error| error.get("message"))
+        .and_then(|value| value.as_str());
+    let param = error
+        .and_then(|error| error.get("param"))
+        .and_then(|value| value.as_str());
+    let code = error
+        .and_then(|error| error.get("code"))
+        .and_then(|value| value.as_str());
+    let field = [param, detail, message, code]
+        .into_iter()
+        .flatten()
+        .find_map(field_from_text)
+        .unwrap_or("unknown");
+    let kind = [detail, message, code]
+        .into_iter()
+        .flatten()
+        .find_map(kind_from_text)
+        .unwrap_or("unknown");
+    (field, kind)
+}
+
+fn error_read_deadline(deadline: tokio::time::Instant) -> tokio::time::Instant {
+    deadline.min(tokio::time::Instant::now() + ERROR_READ_TIMEOUT)
+}
+
+/// Read a small bounded 4xx error body; incomplete/over-limit/error reads are None.
+async fn read_error_prefix<S, T, E>(stream: S, deadline: tokio::time::Instant) -> Option<Vec<u8>>
+where
+    S: Stream<Item = Result<T, E>> + Unpin,
+    T: AsRef<[u8]>,
+{
+    let mut prefix = Vec::new();
+    forward_stream(
+        stream,
+        |chunk| {
+            prefix.extend_from_slice(chunk);
+            Ok(())
+        },
+        MAX_ERROR_BODY_BYTES,
+        deadline,
+    )
+    .await
+    .ok()?;
+    Some(prefix)
+}
+
+fn http_rejection_report(status: u16, field: &str, kind: &str) -> String {
+    format!(
+        "codex_probe_http_status={status}\ncodex_probe_http_field={field}\ncodex_probe_http_kind={kind}\n"
+    )
+}
+
+fn report_http_rejection(status: u16, field: &'static str, kind: &'static str) -> ExitCode {
+    eprint!("{}", http_rejection_report(status, field, kind));
+    ExitCode::from(EXIT_HTTP)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let auth = match load_login() {
@@ -193,10 +325,21 @@ async fn main() -> ExitCode {
         Err(_) => return report(Failure::Timeout),
     };
     let status = response.status();
+    let code = status.as_u16();
     // 401/403 are ordinary non-2xx responses here: no refresh and no retry.
     // Python classifies both as inconclusive/auth_or_permission.
     if !status.is_success() {
-        return report(Failure::Http(status.as_u16()));
+        if (400..500).contains(&code) {
+            let (field, kind) =
+                match read_error_prefix(response.bytes_stream(), error_read_deadline(deadline))
+                    .await
+                {
+                    Some(prefix) => classify_error_body(&prefix),
+                    None => ("unknown", "unknown"),
+                };
+            return report_http_rejection(code, field, kind);
+        }
+        return report(Failure::Http(code));
     }
     let content_type = response
         .headers()
@@ -336,5 +479,145 @@ mod tests {
         )
         .await;
         assert_eq!(result, Err(Failure::Timeout));
+    }
+
+    #[test]
+    fn error_samples_map_to_static_enums_without_echoing() {
+        let samples = [
+            (
+                r#"{"detail":"Unsupported parameter: 'parallel_tool_calls' is not supported with this model."}"#,
+                "parallel_tool_calls",
+                "unsupported",
+            ),
+            (
+                r#"{"detail":"Missing required parameter: 'instructions'."}"#,
+                "instructions",
+                "missing",
+            ),
+            (
+                r#"{"detail":"Invalid value for 'input_video_reference'."}"#,
+                "input_video_reference",
+                "invalid",
+            ),
+            (
+                r#"{"detail":"Unknown parameter: 'video_read' SECRET_SENTINEL"}"#,
+                "video_read",
+                "invalid",
+            ),
+            (
+                r#"{"error":{"message":"Invalid value for 'include'.","param":"include","code":"invalid_value"}}"#,
+                "include",
+                "invalid",
+            ),
+            (
+                r#"{"error":{"message":"SECRET_SENTINEL","param":"model","code":"unsupported_parameter"}}"#,
+                "model",
+                "unsupported",
+            ),
+            (
+                r#"{"error":{"message":"SECRET_SENTINEL","param":"tools[0]","code":"missing_required_parameter"}}"#,
+                "unknown",
+                "missing",
+            ),
+            (r#"{"detail":"SECRET_TRUNCATED"#, "unknown", "unknown"),
+            ("SECRET_RAW_BODY", "unknown", "unknown"),
+        ];
+        for (body, expected_field, expected_kind) in samples {
+            let (field, kind) = classify_error_body(body.as_bytes());
+            assert_eq!((field, kind), (expected_field, expected_kind), "{body}");
+            let report = http_rejection_report(400, field, kind);
+            assert!(report.contains("codex_probe_http_status=400"));
+            assert!(!report.contains("SECRET"), "{report}");
+        }
+    }
+
+    #[test]
+    fn error_deadline_caps_at_two_seconds_or_existing_deadline() {
+        let now = tokio::time::Instant::now();
+        let near = now + Duration::from_millis(20);
+        assert_eq!(error_read_deadline(near), near);
+        let capped = error_read_deadline(now + Duration::from_secs(120));
+        assert!(capped <= now + ERROR_READ_TIMEOUT + Duration::from_millis(50));
+        assert!(capped >= now + Duration::from_millis(1500));
+    }
+
+    #[tokio::test]
+    async fn error_prefix_read_pending_and_over_limit_fall_back_to_unknown() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let valid = br#"{"detail":"Unsupported parameter: 'model'"}"#.to_vec();
+
+        let started = tokio::time::Instant::now();
+        let pending = stream::pending::<Result<Vec<u8>, ()>>();
+        assert!(
+            read_error_prefix(pending, started + Duration::from_millis(20))
+                .await
+                .is_none()
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        let partial_then_pending = stream::iter(vec![Ok::<Vec<u8>, ()>(valid.clone())])
+            .chain(stream::pending::<Result<Vec<u8>, ()>>());
+        assert!(
+            read_error_prefix(
+                partial_then_pending,
+                tokio::time::Instant::now() + Duration::from_millis(20)
+            )
+            .await
+            .is_none()
+        );
+
+        let failed = stream::iter(vec![
+            Ok::<Vec<u8>, ()>(valid.clone()),
+            Err::<Vec<u8>, ()>(()),
+        ]);
+        assert!(read_error_prefix(failed, deadline).await.is_none());
+
+        let mut over_limit = valid.clone();
+        over_limit.resize(MAX_ERROR_BODY_BYTES + 1, b' ');
+        assert!(
+            read_error_prefix(stream::iter(vec![Ok::<Vec<u8>, ()>(over_limit)]), deadline)
+                .await
+                .is_none()
+        );
+
+        let prefix = read_error_prefix(stream::iter(vec![Ok::<Vec<u8>, ()>(valid)]), deadline)
+            .await
+            .unwrap();
+        assert_eq!(classify_error_body(&prefix), ("model", "unsupported"));
+    }
+
+    #[tokio::test]
+    async fn local_error_response_is_classified_without_echoing_sentinels() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request).await;
+            let body = r#"{"detail":"Unsupported parameter: 'parallel_tool_calls'","secret":"SECRET_SENTINEL"}"#;
+            let response = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let client = new_client().unwrap();
+        let endpoint = format!("http://{address}/error");
+        let response = send_to(&client, &endpoint, b"{}", "test-token", "test-account")
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 400);
+        let prefix = read_error_prefix(
+            response.bytes_stream(),
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let (field, kind) = classify_error_body(&prefix);
+        assert_eq!((field, kind), ("parallel_tool_calls", "unsupported"));
+        let report = http_rejection_report(400, field, kind);
+        assert!(!report.contains("SECRET_SENTINEL"));
+        server.await.unwrap();
     }
 }
