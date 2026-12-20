@@ -737,6 +737,7 @@ mod extraction_tests {
                 content: text.to_owned(),
                 images: Vec::new(),
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         }
     }
@@ -770,6 +771,7 @@ mod extraction_tests {
                 images: Vec::new(),
                 is_error,
                 synthetic: false,
+                audios: Vec::new(),
             },
         }
     }
@@ -903,6 +905,7 @@ mod extraction_tests {
                 images: Vec::new(),
                 is_error: true,
                 synthetic: true,
+                audios: Vec::new(),
             },
         });
         entries.push(result(

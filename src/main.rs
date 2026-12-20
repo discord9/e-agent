@@ -323,7 +323,13 @@ async fn run(raw_arguments: Vec<String>) -> anyhow::Result<()> {
     let local_permit = built.local_permit;
     let task = built.runner.start((!repl_mode).then_some(prompt));
     if repl_mode {
-        repl(built.handle, task, local_permit).await
+        repl(
+            built.handle,
+            task,
+            local_permit,
+            factory.workspace().clone(),
+        )
+        .await
     } else {
         let (_, events, status) = built.handle.attach();
         let render = tokio::spawn(consume_stderr_events(events));
@@ -632,6 +638,7 @@ async fn repl(
     handle: SessionHandle,
     task: SessionTask,
     _local_permit: e_agent::session_factory::LocalSessionPermit,
+    workspace: e_agent::workspace::Workspace,
 ) -> anyhow::Result<()> {
     let (_, events, mut status) = handle.attach();
     let render = tokio::spawn(consume_stderr_events(events));
@@ -640,6 +647,8 @@ async fn repl(
     let mut pending_image: Option<(String, ImagePart)> = None;
     // Audio attached via `/audio <path>`; rides along with the next prompt.
     let mut pending_audio: Option<(String, AudioPart)> = None;
+    // Video attached via `/video <path>`; rides along with the next prompt.
+    let mut pending_video: Option<(String, e_agent::video::VideoPart)> = None;
     // Answers already given for the OPEN blocking request, in asking order. A
     // request asking several questions is answered one line at a time and
     // submitted whole once the last one is given (see `repl_collect_answer`).
@@ -782,6 +791,13 @@ async fn repl(
         if is_repl_exit(trimmed) {
             break;
         }
+        // A bare attachment command (no path, including trailing whitespace)
+        // prints usage and is never forwarded as a prompt — it also leaves
+        // any pending attachment bound to the next message.
+        if let Some(usage) = repl_attachment_usage(trimmed) {
+            eprintln!("{usage}");
+            continue;
+        }
         match trimmed {
             "" => {}
             "/compact" => {
@@ -873,31 +889,44 @@ async fn repl(
                     Err(error) => eprintln!("e-agent: {error}"),
                 }
             }
+            command if command.starts_with("/video ") => {
+                // Human attaches one video clip: read through the workspace
+                // capability (bounded), validate/probe it through the shared
+                // video store, and attach the reference to the next prompt.
+                // The placeholder line also reaches the model text.
+                let path = command.trim_start_matches("/video").trim();
+                match attach_video_from_workspace(&workspace, path).await {
+                    Ok(part) => {
+                        pending_video = Some((path.to_owned(), part));
+                        eprintln!("[video attached: {path}]");
+                    }
+                    Err(error) => eprintln!("e-agent: {error}"),
+                }
+            }
             prompt => {
                 let image = pending_image.take();
                 let audio = pending_audio.take();
-                match (image, audio) {
-                    (Some((image_path, part)), Some((audio_path, clip))) => {
-                        handle.prompt_with_media(
-                            format!(
-                                "{prompt}\n[image attached: {image_path}]\n[audio attached: {audio_path}]"
-                            ),
-                            vec![part],
-                            vec![clip],
-                        );
+                let video = pending_video.take();
+                if image.is_none() && audio.is_none() && video.is_none() {
+                    handle.prompt(prompt);
+                } else {
+                    let mut text = prompt.to_owned();
+                    let mut images = Vec::new();
+                    let mut audios = Vec::new();
+                    let mut videos = Vec::new();
+                    if let Some((path, part)) = image {
+                        text.push_str(&format!("\n[image attached: {path}]"));
+                        images.push(part);
                     }
-                    (Some((path, part)), None) => {
-                        handle
-                            .prompt_with_image(format!("{prompt}\n[image attached: {path}]"), part);
+                    if let Some((path, clip)) = audio {
+                        text.push_str(&format!("\n[audio attached: {path}]"));
+                        audios.push(clip);
                     }
-                    (None, Some((path, clip))) => {
-                        handle.prompt_with_media(
-                            format!("{prompt}\n[audio attached: {path}]"),
-                            Vec::new(),
-                            vec![clip],
-                        );
+                    if let Some((path, part)) = video {
+                        text.push_str(&format!("\n[video attached: {path}]"));
+                        videos.push(part);
                     }
-                    (None, None) => handle.prompt(prompt),
+                    handle.prompt_with_attachments(text, images, audios, videos);
                 }
                 status.changed().await?;
             }
@@ -907,6 +936,30 @@ async fn repl(
     drop(task);
     render.abort();
     Ok(())
+}
+
+/// Usage line for a bare attachment command (`/image`, `/audio`, `/video`
+/// without a path — trailing whitespace included). None for every other line,
+/// so the REPL never forwards a bare command as a prompt.
+fn repl_attachment_usage(command: &str) -> Option<String> {
+    match command.trim() {
+        "/image" | "/audio" | "/video" => Some(format!("用法：{} <path>", command.trim())),
+        _ => None,
+    }
+}
+
+/// Attach one manual video from the workspace: bounded capability-relative
+/// read, MIME sniffed from the extension whitelist, then validated, probed,
+/// and stored by the shared video store.
+async fn attach_video_from_workspace(
+    workspace: &e_agent::workspace::Workspace,
+    path: &str,
+) -> Result<e_agent::video::VideoPart, String> {
+    let mime = e_agent::video::video_mime_from_extension(path).ok_or_else(|| {
+        format!("unsupported video type for {path}: expected .mp4, .m4v, .mov, .webm, or .mkv")
+    })?;
+    let bytes = workspace.read_media(path)?;
+    e_agent::video::store_video(&bytes, mime).await
 }
 
 fn is_repl_exit(line: &str) -> bool {

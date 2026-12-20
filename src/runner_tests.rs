@@ -29,6 +29,7 @@ fn entry_event_projects_user_images_for_durable_replay() {
             content: "look at these".into(),
             images: images.clone(),
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     };
     assert!(matches!(
@@ -58,11 +59,12 @@ fn entry_event_projects_tool_images_for_durable_replay() {
             images: images.clone(),
             is_error: false,
             synthetic: false,
+            audios: Vec::new(),
         },
     };
     assert!(matches!(
         entry_event(&entry),
-        Some(AgentEvent::ToolResult { is_error: false, content, images: projected, call_id: Some(call_id) })
+        Some(AgentEvent::ToolResult { is_error: false, content, images: projected, call_id: Some(call_id) , ..})
             if content == "persisted image result" && call_id == "call-image-replay" && projected == images
     ));
 }
@@ -2620,6 +2622,7 @@ async fn async_answer_while_idle_opens_a_turn_with_the_notice() {
             content: notice.clone(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }),
         "the new turn's user-shaped message is the Notice"
     );
@@ -3138,6 +3141,7 @@ fn error_entry_is_excluded_from_context_but_projected_to_error_event() {
             content: "hello".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         SessionEntry::Error {
@@ -3152,6 +3156,7 @@ fn error_entry_is_excluded_from_context_but_projected_to_error_event() {
             content: "hello".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
     );
     assert!(
@@ -3418,6 +3423,7 @@ impl Tool for MarkerTool {
                 mime: "image/png".into(),
             }],
             background_started: false,
+            audios: Vec::new(),
         })
     }
 }
@@ -3485,6 +3491,7 @@ impl Tool for BlockingMarkerTool {
                 mime: "image/png".into(),
             }],
             background_started: false,
+            audios: Vec::new(),
         })
     }
 }
@@ -3557,6 +3564,7 @@ fn history_for_compaction(agent: &mut Agent) {
                     content: format!("filler task {i}"),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 }),
                 SessionEntry::from(Message::Assistant(AssistantMessage {
                     content: Some(format!("filler answer {i}")),
@@ -3571,6 +3579,7 @@ fn history_for_compaction(agent: &mut Agent) {
             content: "old question".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -3583,6 +3592,7 @@ fn history_for_compaction(agent: &mut Agent) {
             content: "current question".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ]);
@@ -4419,6 +4429,7 @@ async fn image_rejection_recovers_with_one_image_free_retry() {
                 content: immediate_recovery_notice(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }),
             "exactly one immediate-recovery notice in the approved text"
         );
@@ -4542,6 +4553,7 @@ async fn image_rejection_omissions_stay_cached_for_the_tool_loop_and_later_turns
                 content: immediate_recovery_notice(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }),
             "the immediate retry carries the rejection diagnostic"
         );
@@ -4553,6 +4565,7 @@ async fn image_rejection_omissions_stay_cached_for_the_tool_loop_and_later_turns
                     content: CACHED_RECOVERY_NOTICE.into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 }),
                 "later requests carry the cached-omission text"
             );
@@ -4684,6 +4697,7 @@ async fn resumed_session_retries_its_images_once_before_omitting_them() {
                 content: immediate_recovery_notice(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             })
         );
     }
@@ -4733,6 +4747,7 @@ async fn image_rejection_retry_is_bounded_and_labels_a_second_failure() {
             content: "look".into(),
             images: vec![image_part("hash-bounded")],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ]);
@@ -4834,6 +4849,7 @@ async fn non_image_errors_do_not_degrade_the_request() {
                     vec![]
                 },
                 audios: Vec::new(),
+                videos: Vec::new(),
             }
             .into(),
         ]);
@@ -4879,6 +4895,7 @@ async fn subagent_image_rejection_recovery_does_not_finish_failed() {
             content: "single task with an image".into(),
             images: vec![image_part("hash-subagent")],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ]);
@@ -4942,6 +4959,7 @@ async fn compaction_image_rejection_recovers_with_retained_provenance_intact() {
                         vec![]
                     },
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 }),
                 SessionEntry::from(Message::Assistant(AssistantMessage {
                     content: Some(format!("filler answer {i}")),
@@ -4956,6 +4974,7 @@ async fn compaction_image_rejection_recovers_with_retained_provenance_intact() {
             content: "old question".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -4968,6 +4987,7 @@ async fn compaction_image_rejection_recovers_with_retained_provenance_intact() {
             content: "current question".into(),
             images: vec![image_part("hash-retained")],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ]);
@@ -5015,6 +5035,7 @@ async fn compaction_image_rejection_recovers_with_retained_provenance_intact() {
                 content: immediate_recovery_notice(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }),
             "the recovery notice precedes the summarization instruction"
         );
@@ -5087,6 +5108,7 @@ async fn compaction_image_rejection_recovers_with_retained_provenance_intact() {
             content: CACHED_RECOVERY_NOTICE.into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         })
     );
     drop(calls);
@@ -5159,6 +5181,7 @@ async fn cancel_during_the_image_free_retry_preserves_queued_work() {
                 content: immediate_recovery_notice(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             })
         );
         assert!(calls[2].iter().any(|message| matches!(
@@ -5192,6 +5215,7 @@ async fn web_attach_maps_unlocated_error_boundary_to_returned_entry_offset() {
             content: "user".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         None,
@@ -5242,6 +5266,7 @@ async fn web_head_keeps_logical_boundary_when_unlocated_error_is_in_tail() {
                 content: format!("u{i}"),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }
             .into(),
         );
@@ -5300,6 +5325,7 @@ async fn web_attach_normalizes_a_self_owned_older_cursor_and_keeps_an_ancestor()
                 content: "own".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }
             .into(),
         ],
@@ -5372,6 +5398,7 @@ async fn web_attach_bootstrap_widens_the_head_to_the_previous_compaction() {
             content: "retained".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }],
         current_prompt_at: None,
         no_current_prompt: true,
@@ -5381,6 +5408,7 @@ async fn web_attach_bootstrap_widens_the_head_to_the_previous_compaction() {
             content: text.into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         })
     };
     // seqs: q0=0, c1=1, q1=2, c2=3, q2=4.
@@ -5470,6 +5498,7 @@ async fn web_attach_replays_a_trailing_display_after_the_selected_rows() {
                 content: format!("row{index}"),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }),
             Some(crate::session_store::EntryLocation {
                 backend: "sqlite",
@@ -5529,6 +5558,7 @@ async fn web_attach_replays_only_transients_in_the_head_history_range() {
             content: "old".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     );
@@ -5548,6 +5578,7 @@ async fn web_attach_replays_only_transients_in_the_head_history_range() {
                 content: format!("u{i}"),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }
             .into(),
         );
@@ -6633,6 +6664,7 @@ async fn requested_compaction_singletask_resume_keeps_pair_and_summary_constrain
             content: "Early constraint: preserve the required safety invariant.".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ];
@@ -6657,6 +6689,7 @@ async fn requested_compaction_singletask_resume_keeps_pair_and_summary_constrain
                 images: vec![],
                 is_error: false,
                 synthetic: false,
+                audios: Vec::new(),
             }
             .into(),
         );
@@ -7007,6 +7040,7 @@ async fn mid_turn_auto_compact_before_tool_result_pairs_real_result() {
             content: "old question".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -7027,6 +7061,7 @@ async fn mid_turn_auto_compact_before_tool_result_pairs_real_result() {
                 content: format!("prior question {index}"),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }
             .into(),
         );
@@ -7289,6 +7324,7 @@ async fn successful_auto_compact_resets_latch_and_fires_again_on_next_big_round(
                     content: format!("prior question {index}"),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 }),
                 SessionEntry::from(Message::Assistant(AssistantMessage {
                     content: Some(format!("prior answer {index}")),
@@ -7303,6 +7339,7 @@ async fn successful_auto_compact_resets_latch_and_fires_again_on_next_big_round(
             content: "old question".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -9527,6 +9564,7 @@ impl Tool for BatchCompletionBash {
             content: "started background task 31: build".into(),
             images: Vec::new(),
             background_started: true,
+            audios: Vec::new(),
         })
     }
     fn set_event_sender(&mut self, sender: mpsc::UnboundedSender<AgentEvent>) {
@@ -9840,6 +9878,7 @@ impl Tool for CaptureSenderBash {
             },
             images: Vec::new(),
             background_started: false,
+            audios: Vec::new(),
         })
     }
     fn set_event_sender(&mut self, sender: mpsc::UnboundedSender<AgentEvent>) {
@@ -10141,6 +10180,7 @@ async fn cancel_does_not_wake_an_empty_request_for_a_late_completion() {
                 content: "captured".into(),
                 images: Vec::new(),
                 background_started: false,
+                audios: Vec::new(),
             })
         }
         fn set_event_sender(&mut self, sender: mpsc::UnboundedSender<AgentEvent>) {
@@ -10440,6 +10480,7 @@ impl Tool for StartingBashMock {
             content: format!("started background task {id}: build {id}"),
             images: Vec::new(),
             background_started: true,
+            audios: Vec::new(),
         })
     }
 }
@@ -10796,6 +10837,7 @@ async fn background_reminder_reaches_the_next_request_once_without_waking_the_tu
             content: crate::agent::BACKGROUND_REMINDER.to_owned(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         "the reminder is the entry immediately after the real tool result"
     );
@@ -26170,4 +26212,1204 @@ async fn queued_audio_prompt_commits_only_when_consumed_and_labels_the_queue() {
         })
         .expect("consumed audio UserPrompt");
     assert!(consumed_at < prompt_at);
+}
+
+// ── tool audio / video attachments and model filtering ───────────────
+
+fn runner_video_part(hash: &str) -> crate::video::VideoPart {
+    crate::video::VideoPart {
+        hash: hash.into(),
+        mime: "video/mp4".into(),
+    }
+}
+
+struct MediaScriptedContextCaptureModel {
+    inner: ScriptedContextCaptureModel,
+    vision: bool,
+    audio: bool,
+}
+
+#[async_trait]
+impl Model for MediaScriptedContextCaptureModel {
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        self.inner.complete(messages, tools, on_delta).await
+    }
+
+    fn supports_vision(&self) -> bool {
+        self.vision
+    }
+
+    fn supports_audio(&self) -> bool {
+        self.audio
+    }
+}
+
+struct MediaToolSpecModel {
+    replies: VecDeque<(AssistantMessage, Option<Usage>)>,
+    calls: Arc<Mutex<Vec<Vec<Message>>>>,
+    tools: Arc<Mutex<Vec<Vec<String>>>>,
+    vision: bool,
+    audio: bool,
+}
+
+#[async_trait]
+impl Model for MediaToolSpecModel {
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        _: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        self.calls.lock().unwrap().push(messages.to_vec());
+        self.tools
+            .lock()
+            .unwrap()
+            .push(tools.iter().map(|tool| tool.name.clone()).collect());
+        Ok(self.replies.pop_front().expect("unexpected model call"))
+    }
+
+    fn supports_vision(&self) -> bool {
+        self.vision
+    }
+
+    fn supports_audio(&self) -> bool {
+        self.audio
+    }
+}
+
+struct RunnerAudioTool {
+    audios: Vec<crate::agent::AudioPart>,
+}
+
+#[async_trait]
+impl Tool for RunnerAudioTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "read_audio".into(),
+            description: "audio marker".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }
+    }
+
+    fn requires_audio(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, _: Value) -> Result<ToolOutput, String> {
+        Ok(ToolOutput {
+            content: "[audio read: clip.wav]".into(),
+            images: Vec::new(),
+            audios: self.audios.clone(),
+            background_started: false,
+        })
+    }
+}
+
+#[test]
+fn entry_event_projects_user_videos_and_tool_audios_for_durable_replay() {
+    let videos = vec![runner_video_part("vid-1")];
+    let video_entry = SessionEntry::Message {
+        message: Message::User {
+            content: "watch".into(),
+            images: vec![],
+            audios: vec![],
+            videos: videos.clone(),
+        },
+    };
+    assert!(matches!(
+        entry_event(&video_entry),
+        Some(AgentEvent::UserPrompt { text, videos: projected, .. })
+            if text == "watch" && projected == videos
+    ));
+    let audios = vec![audio_part("aud-1")];
+    let audio_entry = SessionEntry::Message {
+        message: Message::Tool {
+            call_id: "call-audio-replay".into(),
+            name: "read_audio".into(),
+            content: "persisted audio result".into(),
+            images: vec![],
+            audios: audios.clone(),
+            is_error: false,
+            synthetic: false,
+        },
+    };
+    assert!(matches!(
+        entry_event(&audio_entry),
+        Some(AgentEvent::ToolResult {
+            is_error: false,
+            content,
+            audios: projected,
+            call_id: Some(call_id),
+            ..
+        }) if content == "persisted audio result"
+            && call_id == "call-audio-replay"
+            && projected == audios
+    ));
+}
+
+#[tokio::test]
+async fn prompt_with_attachments_commits_video_only_prompt_and_replays() {
+    let temp = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(MediaScriptedContextCaptureModel {
+            inner: ScriptedContextCaptureModel {
+                replies: vec![(assistant_reply("seen"), None)].into(),
+                calls: calls.clone(),
+            },
+            vision: true,
+            audio: false,
+        }),
+        vec![],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "video-only".into(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    let (_, mut live, mut status) = handle.attach();
+    let task = runner.start(None);
+    let video = runner_video_part("video-only-hash");
+    assert_eq!(
+        handle.submit_prompt_with_attachments(
+            String::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![video.clone()]
+        ),
+        PromptSubmission::Queued
+    );
+    let mut prompts = Vec::new();
+    loop {
+        if let AgentEvent::UserPrompt { text, videos, .. } = live.recv().await.unwrap() {
+            prompts.push((text, videos));
+            break;
+        }
+    }
+    assert_eq!(prompts, vec![(String::new(), vec![video.clone()])]);
+    let result = wait_for_status(&mut status, |s| matches!(s, SessionStatus::Finished(_))).await;
+    assert_eq!(
+        result,
+        SessionStatus::Finished(SessionResult::Completed(Some("seen".into())))
+    );
+    task.join().await.unwrap();
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "video-only")
+        .await
+        .unwrap();
+    assert!(loaded.entries.iter().any(|entry| matches!(
+        entry,
+        SessionEntry::Message {
+            message: Message::User { content, videos, .. }
+        } if content.is_empty() && *videos == vec![video.clone()]
+    )));
+    let model_calls = calls.lock().unwrap();
+    assert!(model_calls[0].iter().any(|message| matches!(
+        message,
+        Message::User { videos, .. } if *videos == vec![video.clone()]
+    )));
+    drop(model_calls);
+
+    let mut replay_agent = Agent::new(
+        Box::new(MediaScriptedContextCaptureModel {
+            inner: ScriptedContextCaptureModel {
+                replies: VecDeque::new(),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            },
+            vision: true,
+            audio: false,
+        }),
+        vec![],
+    );
+    replay_agent.restore_history(loaded.entries);
+    let (_replay_runner, replay_handle) = SessionRunner::new(
+        replay_agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "video-only".into(),
+        IdlePolicy::WaitForInput,
+    );
+    assert!(replay_handle.snapshot().iter().any(|event| matches!(
+        event,
+        AgentEvent::UserPrompt { videos, .. } if *videos == vec![video.clone()]
+    )));
+}
+
+#[tokio::test]
+async fn submit_prompt_with_attachments_requires_vision() {
+    let temp = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: VecDeque::new(),
+            calls: calls.clone(),
+        }),
+        vec![],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "video-gate".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let task = runner.start(None);
+    match handle.submit_prompt_with_attachments(
+        "watch".into(),
+        Vec::new(),
+        Vec::new(),
+        vec![runner_video_part("gate-hash")],
+    ) {
+        PromptSubmission::Invalid(detail) => {
+            assert!(detail.contains("video input"), "{detail}");
+            assert!(detail.contains("vision"), "{detail}");
+        }
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+    assert!(calls.lock().unwrap().is_empty());
+    drop(handle);
+    let _ = task.join().await;
+}
+
+#[tokio::test]
+async fn queued_video_prompt_survives_model_switch_and_commits_after_vision_returns() {
+    let temp = tempfile::tempdir().unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let vision_calls = Arc::new(Mutex::new(Vec::new()));
+    let non_vision_calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(MediaScriptedContextCaptureModel {
+            inner: ScriptedContextCaptureModel {
+                replies: vec![(blocking_tool_call("call-block", "blocker"), None)].into(),
+                calls: vision_calls.clone(),
+            },
+            vision: true,
+            audio: false,
+        }),
+        vec![Box::new(BlockingNoopTool {
+            entered: entered.clone(),
+            release: release.clone(),
+        })],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "switch-video".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let (_, mut live, mut status) = handle.attach();
+    let _task = runner.start(Some("start".into()));
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the blocking tool must run");
+
+    let video = runner_video_part("switch-video-hash");
+    assert_eq!(
+        handle.submit_prompt_with_attachments(
+            "watch".into(),
+            Vec::new(),
+            Vec::new(),
+            vec![video.clone()]
+        ),
+        PromptSubmission::Queued
+    );
+    handle.switch_model(
+        "non-vision",
+        Box::new(ScriptedContextCaptureModel {
+            replies: VecDeque::new(),
+            calls: non_vision_calls.clone(),
+        }),
+        None,
+    );
+    release.notify_one();
+
+    let error_text = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let AgentEvent::Error(text) = live.recv().await.unwrap() {
+                return text;
+            }
+        }
+    })
+    .await
+    .expect("the deferred video prompt must surface a durable error");
+    assert!(error_text.contains("不支持视频"), "{error_text}");
+    assert!(error_text.contains("switch-video-hash"), "{error_text}");
+    assert!(error_text.contains("已保留"), "{error_text}");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)),
+    )
+    .await
+    .expect("session must return to Idle with the video prompt held");
+    assert!(non_vision_calls.lock().unwrap().is_empty());
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "switch-video")
+        .await
+        .unwrap();
+    assert!(loaded.entries.iter().all(|entry| !matches!(
+        entry,
+        SessionEntry::Message {
+            message: Message::User { videos, .. }
+        } if !videos.is_empty()
+    )));
+    match handle.submit_prompt_with_attachments(
+        "again".into(),
+        Vec::new(),
+        Vec::new(),
+        vec![video.clone()],
+    ) {
+        PromptSubmission::Invalid(detail) => assert!(detail.contains("不支持视频"), "{detail}"),
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+
+    handle.switch_model(
+        "vision-again",
+        Box::new(MediaScriptedContextCaptureModel {
+            inner: ScriptedContextCaptureModel {
+                replies: vec![(assistant_reply("video answer"), None)].into(),
+                calls: vision_calls.clone(),
+            },
+            vision: true,
+            audio: false,
+        }),
+        None,
+    );
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let AgentEvent::AssistantText(text) = live.recv().await.unwrap() {
+                return text;
+            }
+        }
+    })
+    .await
+    .expect("the requeued video prompt must run after the switch");
+    assert_eq!(answer, "video answer");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)),
+    )
+    .await
+    .expect("second turn must return to Idle");
+
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "switch-video")
+        .await
+        .unwrap();
+    assert!(loaded.entries.iter().any(|entry| matches!(
+        entry,
+        SessionEntry::Message {
+            message: Message::User { content, videos, .. }
+        } if content == "watch" && *videos == vec![video.clone()]
+    )));
+    assert!(loaded.entries.iter().any(|entry| matches!(
+        entry,
+        SessionEntry::Error { text } if text.contains("switch-video-hash")
+    )));
+    let calls = vision_calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "blocking tool round + video turn");
+    assert!(calls[1].iter().any(|message| matches!(
+        message,
+        Message::User { content, videos, .. }
+            if content.starts_with("watch") && *videos == vec![video.clone()]
+    )));
+}
+
+#[tokio::test]
+async fn runner_commits_tool_audio_and_strips_non_audio_requests() {
+    let temp = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let audio = audio_part("runner-tool-audio");
+    let agent = Agent::new(
+        Box::new(MediaScriptedContextCaptureModel {
+            inner: ScriptedContextCaptureModel {
+                replies: vec![
+                    (
+                        AssistantMessage {
+                            content: None,
+                            tool_calls: vec![ToolCall {
+                                id: "call-audio".into(),
+                                name: "read_audio".into(),
+                                arguments: "{}".into(),
+                            }],
+                            reasoning: None,
+                        },
+                        None,
+                    ),
+                    (assistant_reply("done"), None),
+                ]
+                .into(),
+                calls: calls.clone(),
+            },
+            vision: false,
+            audio: true,
+        }),
+        vec![Box::new(RunnerAudioTool {
+            audios: vec![audio.clone()],
+        })],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "runner-audio".into(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    let (_, mut live, mut status) = handle.attach();
+    let task = runner.start(Some("listen".into()));
+    let mut results = Vec::new();
+    loop {
+        if let AgentEvent::ToolResult {
+            audios, content, ..
+        } = live.recv().await.unwrap()
+        {
+            results.push((content, audios));
+            break;
+        }
+    }
+    assert_eq!(
+        results,
+        vec![("[audio read: clip.wav]".into(), vec![audio.clone()])]
+    );
+    let result = wait_for_status(&mut status, |s| matches!(s, SessionStatus::Finished(_))).await;
+    assert_eq!(
+        result,
+        SessionStatus::Finished(SessionResult::Completed(Some("done".into())))
+    );
+    task.join().await.unwrap();
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "runner-audio")
+        .await
+        .unwrap();
+    assert!(loaded.entries.iter().any(|entry| matches!(
+        entry,
+        SessionEntry::Message {
+            message: Message::Tool { audios, .. }
+        } if *audios == vec![audio.clone()]
+    )));
+    let model_calls = calls.lock().unwrap();
+    assert_eq!(model_calls.len(), 2);
+    assert!(model_calls[1].iter().any(|message| matches!(
+        message,
+        Message::Tool { audios, .. } if *audios == vec![audio.clone()]
+    )));
+}
+
+#[tokio::test]
+async fn runner_refreshes_tool_specs_after_mid_turn_model_switch() {
+    let temp = tempfile::tempdir().unwrap();
+    let first_calls = Arc::new(Mutex::new(Vec::new()));
+    let first_tools = Arc::new(Mutex::new(Vec::new()));
+    let second_calls = Arc::new(Mutex::new(Vec::new()));
+    let second_tools = Arc::new(Mutex::new(Vec::new()));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let agent = Agent::new(
+        Box::new(MediaToolSpecModel {
+            replies: vec![(blocking_tool_call("call-block", "blocker"), None)].into(),
+            calls: first_calls.clone(),
+            tools: first_tools.clone(),
+            vision: false,
+            audio: false,
+        }),
+        vec![
+            Box::new(BlockingNoopTool {
+                entered: entered.clone(),
+                release: release.clone(),
+            }),
+            Box::new(RunnerAudioTool {
+                audios: vec![audio_part("unused")],
+            }),
+        ],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "spec-switch".into(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    let (_, _live, mut status) = handle.attach();
+    let task = runner.start(Some("start".into()));
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+        .await
+        .expect("the blocking tool must run");
+    handle.switch_model(
+        "audio-model",
+        Box::new(MediaToolSpecModel {
+            replies: vec![(assistant_reply("done"), None)].into(),
+            calls: second_calls.clone(),
+            tools: second_tools.clone(),
+            vision: false,
+            audio: true,
+        }),
+        None,
+    );
+    release.notify_one();
+    let result = wait_for_status(&mut status, |s| matches!(s, SessionStatus::Finished(_))).await;
+    assert_eq!(
+        result,
+        SessionStatus::Finished(SessionResult::Completed(Some("done".into())))
+    );
+    task.join().await.unwrap();
+    assert!(
+        !first_tools.lock().unwrap()[0]
+            .iter()
+            .any(|name| name == "read_audio"),
+        "a non-audio model must not see read_audio"
+    );
+    assert!(
+        second_tools.lock().unwrap()[0]
+            .iter()
+            .any(|name| name == "read_audio"),
+        "the mid-turn switched audio model must see read_audio on the next round"
+    );
+    assert_eq!(second_calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn mixed_image_audio_prompt_defers_whole_until_capabilities_return() {
+    let temp = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(MediaScriptedContextCaptureModel {
+            inner: ScriptedContextCaptureModel {
+                replies: VecDeque::new(),
+                calls: calls.clone(),
+            },
+            vision: false,
+            audio: true,
+        }),
+        vec![],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "mixed-defer".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let (_, mut live, mut status) = handle.attach();
+    let _task = runner.start(None);
+    let image = image_part("mix-image-hash");
+    let audio = audio_part("mix-audio-hash");
+    handle.prompt_with_attachments("both", vec![image.clone()], vec![audio.clone()], Vec::new());
+    let error = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let AgentEvent::Error(text) = live.recv().await.unwrap() {
+                return text;
+            }
+        }
+    })
+    .await
+    .expect("the mixed prompt must surface a durable deferral error");
+    assert!(error.contains("不支持图片"), "{error}");
+    assert!(error.contains("mix-image-hash"), "{error}");
+    assert!(error.contains("已保留"), "{error}");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)),
+    )
+    .await
+    .expect("session must return to Idle with the whole prompt held");
+    assert!(calls.lock().unwrap().is_empty());
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "mixed-defer")
+        .await
+        .unwrap();
+    assert!(loaded.entries.iter().all(|entry| !matches!(
+        entry,
+        SessionEntry::Message {
+            message: Message::User { images, audios, .. }
+        } if !images.is_empty() || !audios.is_empty()
+    )));
+
+    // Switching to a model with both capabilities releases the WHOLE prompt
+    // (image and audio refs intact).
+    handle.switch_model(
+        "both-capabilities",
+        Box::new(MediaScriptedContextCaptureModel {
+            inner: ScriptedContextCaptureModel {
+                replies: vec![(assistant_reply("done"), None)].into(),
+                calls: calls.clone(),
+            },
+            vision: true,
+            audio: true,
+        }),
+        None,
+    );
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let AgentEvent::AssistantText(text) = live.recv().await.unwrap() {
+                return text;
+            }
+        }
+    })
+    .await
+    .expect("the deferred mixed prompt must run after the switch");
+    assert_eq!(answer, "done");
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "mixed-defer")
+        .await
+        .unwrap();
+    assert!(loaded.entries.iter().any(|entry| matches!(
+        entry,
+        SessionEntry::Message {
+            message: Message::User { content, images, audios, .. }
+        } if content == "both"
+            && *images == vec![image.clone()]
+            && *audios == vec![audio.clone()]
+    )));
+    let calls = calls.lock().unwrap();
+    assert!(calls[0].iter().any(|message| matches!(
+        message,
+        Message::User { images, audios, .. }
+            if *images == vec![image.clone()] && *audios == vec![audio.clone()]
+    )));
+}
+
+#[tokio::test]
+async fn switch_back_releases_deferred_prompt_before_simultaneously_queued_prompt_fifo() {
+    let temp = tempfile::tempdir().unwrap();
+    let first_calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(MediaScriptedContextCaptureModel {
+            inner: ScriptedContextCaptureModel {
+                replies: VecDeque::new(),
+                calls: first_calls.clone(),
+            },
+            vision: true,
+            audio: false,
+        }),
+        vec![],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "switch-fifo".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let (_, mut live, mut status) = handle.attach();
+    let _task = runner.start(None);
+    let audio = audio_part("fifo-audio-hash");
+    handle.prompt_with_media("old-audio", Vec::new(), vec![audio.clone()]);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let AgentEvent::Error(_) = live.recv().await.unwrap() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("audio prompt must defer");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)),
+    )
+    .await
+    .expect("deferred audio prompt returns to Idle");
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    // Both commands are queued BEFORE the idle runner gets to run again: the
+    // switch restores audio capability and the new prompt arrives together.
+    handle.switch_model(
+        "audio-on",
+        Box::new(MediaScriptedContextCaptureModel {
+            inner: ScriptedContextCaptureModel {
+                replies: vec![(assistant_reply("done"), None)].into(),
+                calls: calls.clone(),
+            },
+            vision: true,
+            audio: true,
+        }),
+        None,
+    );
+    handle.prompt("fresh");
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let AgentEvent::AssistantText(text) = live.recv().await.unwrap() {
+                return text;
+            }
+        }
+    })
+    .await
+    .expect("the relayed prompt batch must run");
+    assert_eq!(answer, "done");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)),
+    )
+    .await
+    .expect("session returns to Idle");
+    let snapshot = handle.snapshot();
+    let prompts: Vec<(String, Vec<crate::agent::AudioPart>)> = snapshot
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::UserPrompt { text, audios, .. } => Some((text.clone(), audios.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        prompts,
+        vec![
+            ("old-audio".to_owned(), vec![audio.clone()]),
+            ("fresh".to_owned(), Vec::new()),
+        ],
+        "deferred prompt must be released before the simultaneously queued prompt, FIFO"
+    );
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "switch-fifo")
+        .await
+        .unwrap();
+    let committed: Vec<(String, Vec<crate::agent::AudioPart>)> = loaded
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            SessionEntry::Message {
+                message: Message::User {
+                    content, audios, ..
+                },
+            } => Some((content.clone(), audios.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        committed,
+        vec![
+            ("old-audio".to_owned(), vec![audio]),
+            ("fresh".to_owned(), Vec::new()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn double_switch_releases_deferred_prompts_in_original_fifo_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let initial_calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(MediaScriptedContextCaptureModel {
+            inner: ScriptedContextCaptureModel {
+                replies: VecDeque::new(),
+                calls: initial_calls.clone(),
+            },
+            vision: false,
+            audio: false,
+        }),
+        vec![],
+    );
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "double-switch-fifo".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let (_, mut live, mut status) = handle.attach();
+    let _task = runner.start(None);
+    let audio_a = audio_part("fifo-a");
+    let audio_b = audio_part("fifo-b");
+    let image_b = image_part("fifo-b-image");
+    handle.prompt_with_media("A-audio", Vec::new(), vec![audio_a.clone()]);
+    handle.prompt_with_attachments(
+        "B-mixed",
+        vec![image_b.clone()],
+        vec![audio_b.clone()],
+        Vec::new(),
+    );
+    let mut deferrals = 0;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while deferrals < 2 {
+            if let AgentEvent::Error(_) = live.recv().await.unwrap() {
+                deferrals += 1;
+            }
+        }
+    })
+    .await
+    .expect("both deferred prompts must surface durable errors");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)),
+    )
+    .await
+    .expect("session returns to Idle holding both deferred prompts");
+    assert!(initial_calls.lock().unwrap().is_empty());
+
+    let final_calls = Arc::new(Mutex::new(Vec::new()));
+    // Both switches are queued BEFORE the idle runner runs them in one drain:
+    // first audio-only (releases A), then audio+vision (releases both B and
+    // already-released A in the deferred queue's original order A then B).
+    handle.switch_model(
+        "audio-only",
+        Box::new(MediaScriptedContextCaptureModel {
+            inner: ScriptedContextCaptureModel {
+                replies: VecDeque::new(),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            },
+            vision: false,
+            audio: true,
+        }),
+        None,
+    );
+    handle.switch_model(
+        "audio-vision",
+        Box::new(MediaScriptedContextCaptureModel {
+            inner: ScriptedContextCaptureModel {
+                replies: vec![(assistant_reply("done"), None)].into(),
+                calls: final_calls.clone(),
+            },
+            vision: true,
+            audio: true,
+        }),
+        None,
+    );
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let AgentEvent::AssistantText(text) = live.recv().await.unwrap() {
+                return text;
+            }
+        }
+    })
+    .await
+    .expect("the deferred prompt batch must run after the final switch");
+    assert_eq!(answer, "done");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_status(&mut status, |s| matches!(s, SessionStatus::Idle)),
+    )
+    .await
+    .expect("session returns to Idle");
+
+    let snapshot = handle.snapshot();
+    let prompt_texts: Vec<String> = snapshot
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::UserPrompt { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        prompt_texts,
+        vec!["A-audio".to_owned(), "B-mixed".to_owned()],
+        "double switch must preserve deferred prompt FIFO order A then B"
+    );
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "double-switch-fifo")
+        .await
+        .unwrap();
+    let committed: Vec<(String, Vec<ImagePart>, Vec<crate::agent::AudioPart>)> = loaded
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            SessionEntry::Message {
+                message:
+                    Message::User {
+                        content,
+                        images,
+                        audios,
+                        ..
+                    },
+            } => Some((content.clone(), images.clone(), audios.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        committed,
+        vec![
+            ("A-audio".to_owned(), Vec::new(), vec![audio_a]),
+            ("B-mixed".to_owned(), vec![image_b], vec![audio_b],),
+        ]
+    );
+    assert_eq!(final_calls.lock().unwrap().len(), 1);
+}
+
+// ── deferred prompt release ordering across buffered + channel switches ──
+
+fn runner_media_model(vision: bool, audio: bool) -> MediaScriptedContextCaptureModel {
+    MediaScriptedContextCaptureModel {
+        inner: ScriptedContextCaptureModel {
+            replies: VecDeque::new(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        },
+        vision,
+        audio,
+    }
+}
+
+fn runner_deferred_prompt(
+    order: u64,
+    text: &str,
+    images: Vec<ImagePart>,
+    audios: Vec<crate::agent::AudioPart>,
+) -> PendingCommand {
+    PendingCommand::Prompt {
+        text: text.to_owned(),
+        queued: false,
+        images,
+        audios,
+        videos: Vec::new(),
+        deferred_order: Some(order),
+    }
+}
+
+fn pending_prompt_texts(runner: &SessionRunner) -> Vec<String> {
+    runner
+        .pending
+        .iter()
+        .filter_map(|command| match command {
+            PendingCommand::Prompt { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn predeferred_runner(
+    temp: &tempfile::TempDir,
+    session: &str,
+    mixed_first: bool,
+) -> (SessionRunner, SessionHandle) {
+    let agent = Agent::new(Box::new(runner_media_model(false, false)), vec![]);
+    let (mut runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        session.into(),
+        IdlePolicy::WaitForInput,
+    );
+    let (first_text, first_images, second_text, second_images) = if mixed_first {
+        (
+            "A-mixed",
+            vec![image_part("fifo-a-image")],
+            "B-audio",
+            Vec::new(),
+        )
+    } else {
+        (
+            "A-audio",
+            Vec::new(),
+            "B-mixed",
+            vec![image_part("fifo-b-image")],
+        )
+    };
+    runner
+        .deferred_media_prompts
+        .push_back(runner_deferred_prompt(
+            10,
+            first_text,
+            first_images,
+            vec![audio_part("fifo-a-audio")],
+        ));
+    runner
+        .deferred_media_prompts
+        .push_back(runner_deferred_prompt(
+            11,
+            second_text,
+            second_images,
+            vec![audio_part("fifo-b-audio")],
+        ));
+    (runner, handle)
+}
+
+#[tokio::test]
+async fn drain_releases_deferred_after_buffered_and_channel_switches_in_original_fifo() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut runner, handle) = predeferred_runner(&temp, "drain-fifo", false);
+    // Channel switch: audio+vision.
+    handle.switch_model(
+        "channel-dual",
+        Box::new(runner_media_model(true, true)),
+        None,
+    );
+    // Buffered switch from the model-call wait: audio-only, applied in the
+    // same `intake_after_operation` before the channel drain.
+    let buffered = SessionCommand::SwitchModel {
+        profile: "buffered-audio".into(),
+        model: Box::new(runner_media_model(false, true)),
+        context_window: None,
+    };
+    assert!(matches!(
+        runner.intake_after_operation(vec![buffered]),
+        Steering::None
+    ));
+    assert_eq!(
+        pending_prompt_texts(&runner),
+        vec!["A-audio".to_owned(), "B-mixed".to_owned()],
+        "final capabilities release both deferred prompts in original FIFO A,B"
+    );
+    assert!(runner.deferred_media_prompts.is_empty());
+}
+
+#[tokio::test]
+async fn apply_pending_model_switches_does_not_release_early_before_channel_switch() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut runner, handle) = predeferred_runner(&temp, "tool-prefifo", false);
+    // Tool path: a buffered audio-only switch is applied BEFORE the tool
+    // result commits. It must NOT release A yet; the later channel
+    // audio+vision switch still arrives in the same tool early-apply flow.
+    let buffered = SessionCommand::SwitchModel {
+        profile: "buffered-audio".into(),
+        model: Box::new(runner_media_model(false, true)),
+        context_window: None,
+    };
+    let remaining = runner.apply_pending_model_switches(vec![buffered]);
+    assert!(remaining.is_empty());
+    assert!(
+        runner.pending.is_empty(),
+        "buffered-only capability must not release A before the channel switch"
+    );
+    assert_eq!(runner.deferred_media_prompts.len(), 2);
+    handle.switch_model(
+        "channel-dual",
+        Box::new(runner_media_model(true, true)),
+        None,
+    );
+    assert!(matches!(
+        runner.intake_after_operation(remaining),
+        Steering::None
+    ));
+    assert_eq!(
+        pending_prompt_texts(&runner),
+        vec!["A-audio".to_owned(), "B-mixed".to_owned()],
+        "buffered+channel switches release once against final capabilities, FIFO A,B"
+    );
+    assert!(runner.deferred_media_prompts.is_empty());
+}
+
+#[tokio::test]
+async fn two_drains_before_consumption_keep_released_deferred_prefix_in_original_fifo() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut runner, _handle) = predeferred_runner(&temp, "two-drains", false);
+    // First capability change releases only A (pure audio) into pending.
+    runner.queue(SessionCommand::SwitchModel {
+        profile: "audio-only".into(),
+        model: Box::new(runner_media_model(false, true)),
+        context_window: None,
+    });
+    runner.drain_ready_commands();
+    assert_eq!(pending_prompt_texts(&runner), vec!["A-audio".to_owned()]);
+    // A second capability change (vision added) releases B BEFORE A is
+    // consumed: B must go AFTER A by original FIFO order, not push_front.
+    runner.queue(SessionCommand::SwitchModel {
+        profile: "dual".into(),
+        model: Box::new(runner_media_model(true, true)),
+        context_window: None,
+    });
+    runner.drain_ready_commands();
+    assert_eq!(
+        pending_prompt_texts(&runner),
+        vec!["A-audio".to_owned(), "B-mixed".to_owned()],
+        "a later release must insert after the already-released deferred prefix"
+    );
+    assert!(runner.deferred_media_prompts.is_empty());
+}
+
+#[tokio::test]
+async fn later_pure_audio_restored_first_then_earlier_mixed_keeps_original_fifo() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut runner, _handle) = predeferred_runner(&temp, "reverse-fifo", true);
+    // Restore audio only: the LATER pure-audio B becomes available while the
+    // EARLIER image+audio A still lacks vision.
+    runner.queue(SessionCommand::SwitchModel {
+        profile: "audio-only".into(),
+        model: Box::new(runner_media_model(false, true)),
+        context_window: None,
+    });
+    runner.drain_ready_commands();
+    assert_eq!(pending_prompt_texts(&runner), vec!["B-audio".to_owned()]);
+    assert_eq!(runner.deferred_media_prompts.len(), 1);
+    // Restore vision: earlier A must be inserted BEFORE already released B.
+    runner.queue(SessionCommand::SwitchModel {
+        profile: "dual".into(),
+        model: Box::new(runner_media_model(true, true)),
+        context_window: None,
+    });
+    runner.drain_ready_commands();
+    assert_eq!(
+        pending_prompt_texts(&runner),
+        vec!["A-mixed".to_owned(), "B-audio".to_owned()]
+    );
+    assert!(runner.deferred_media_prompts.is_empty());
+}
+
+#[tokio::test]
+async fn withdrawn_capability_re_defers_released_prompt_preserving_order_without_duplicates() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut runner, _handle) = predeferred_runner(&temp, "redefer-fifo", true);
+    // Audio-only releases the later pure-audio B while earlier mixed A stays
+    // deferred.
+    runner.queue(SessionCommand::SwitchModel {
+        profile: "audio-only".into(),
+        model: Box::new(runner_media_model(false, true)),
+        context_window: None,
+    });
+    runner.drain_ready_commands();
+    assert_eq!(pending_prompt_texts(&runner), vec!["B-audio".to_owned()]);
+    // Withdraw audio before B is consumed: committing the pending batch
+    // re-defers B, which must keep its original deferred order.
+    runner.queue(SessionCommand::SwitchModel {
+        profile: "none".into(),
+        model: Box::new(runner_media_model(false, false)),
+        context_window: None,
+    });
+    runner.drain_ready_commands();
+    let batch = runner.take_prompt_batch();
+    assert_eq!(batch.len(), 1);
+    assert!(!runner.commit_user_batch(batch).await.unwrap());
+    assert!(runner.pending.is_empty());
+    assert_eq!(runner.deferred_media_prompts.len(), 2);
+    // Restore both capabilities: original order A then B is preserved.
+    runner.queue(SessionCommand::SwitchModel {
+        profile: "dual".into(),
+        model: Box::new(runner_media_model(true, true)),
+        context_window: None,
+    });
+    runner.drain_ready_commands();
+    assert_eq!(
+        pending_prompt_texts(&runner),
+        vec!["A-mixed".to_owned(), "B-audio".to_owned()]
+    );
+    let batch = runner.take_prompt_batch();
+    assert!(runner.commit_user_batch(batch).await.unwrap());
+    let committed: Vec<(String, Vec<ImagePart>, Vec<crate::agent::AudioPart>)> = runner
+        .agent
+        .history()
+        .iter()
+        .filter_map(|entry| match entry {
+            SessionEntry::Message {
+                message:
+                    Message::User {
+                        content,
+                        images,
+                        audios,
+                        ..
+                    },
+            } => Some((content.clone(), images.clone(), audios.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        committed,
+        vec![
+            (
+                "A-mixed".to_owned(),
+                vec![image_part("fifo-a-image")],
+                vec![audio_part("fifo-a-audio")],
+            ),
+            (
+                "B-audio".to_owned(),
+                Vec::new(),
+                vec![audio_part("fifo-b-audio")],
+            ),
+        ],
+        "committed attachment order must stay A then B with no duplicates"
+    );
+    assert_eq!(committed.len(), 2);
 }

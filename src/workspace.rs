@@ -709,6 +709,43 @@ impl Workspace {
         String::from_utf8(self.read(input)?).map_err(|error| format!("read failed: {error}"))
     }
 
+    /// Read a media candidate through the same capability resolution as a
+    /// normal read, but only as a bounded regular-file snapshot: the file is
+    /// opened non-blocking (a forged FIFO must never block), non-regular
+    /// entries are refused, and at most `MAX_SOURCE_BYTES + 1` bytes are
+    /// read so an oversized file fails without being copied. No symlink or
+    /// capability escape is permitted; the resolve_path winner and its mode
+    /// are exactly the read policy's.
+    pub fn read_media(&self, input: &str) -> Result<Vec<u8>, String> {
+        if !cfg!(target_os = "linux") {
+            return Err("media decoding is only supported on Linux".into());
+        }
+        match self.resolve_path(input, false)? {
+            Resolved::Workspace { remainder } => {
+                let file = open_media_file(&self.dir, &remainder)?;
+                read_limited_media(file)
+            }
+            Resolved::External { root, remainder } => match &root.capability {
+                ExternalCapability::Dir(dir) => {
+                    let file = open_media_file(dir, &remainder)?;
+                    read_limited_media(file)
+                }
+                ExternalCapability::File(file) if remainder.as_os_str().is_empty() => {
+                    let mut file = file.lock().map_err(|_| {
+                        "read failed: external file capability lock is poisoned".to_owned()
+                    })?;
+                    check_media_file(&file)?;
+                    file.seek(SeekFrom::Start(0))
+                        .map_err(|error| format!("read failed: {error}"))?;
+                    read_limited_media(&mut *file)
+                }
+                ExternalCapability::File(_) => {
+                    Err("external file capability does not authorize sibling paths".into())
+                }
+            },
+        }
+    }
+
     /// Whether `input` names an existing file or directory, resolved with
     /// the same logical-winner rules as a read. Used by `generate_image` as
     /// an early occupied-path check before any provider request; the final
@@ -1036,6 +1073,57 @@ impl Workspace {
         }
         Ok(path)
     }
+}
+
+/// Open a media candidate relative to `dir` with O_NONBLOCK before the
+/// regular-file check: a FIFO without a writer would otherwise block open().
+fn open_media_file(dir: &Dir, path: &Path) -> Result<File, String> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = dir
+        .open_with(path, &options)
+        .map_err(|error| format!("read failed: {error}"))?;
+    check_media_file(&file)?;
+    Ok(file)
+}
+
+fn check_media_file(file: &File) -> Result<(), String> {
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("read failed: {error}"))?;
+    if !metadata.file_type().is_file() {
+        return Err("read failed: media input is not a regular file".into());
+    }
+    if metadata.len() > crate::media::MAX_SOURCE_BYTES as u64 {
+        return Err(format!(
+            "media input is {} bytes, exceeding the {} MiB limit",
+            metadata.len(),
+            crate::media::MAX_SOURCE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
+fn read_limited_media<R: Read>(mut reader: R) -> Result<Vec<u8>, String> {
+    let limit = crate::media::MAX_SOURCE_BYTES;
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("read failed: {error}"))?;
+    if bytes.len() > limit {
+        return Err(format!(
+            "media input exceeds the {} MiB limit",
+            limit / (1024 * 1024)
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Open one logical external entry from its canonical source and append it

@@ -224,7 +224,8 @@ async def run_audio_upload(c):
     await wait_until(lambda: len(c.records["prompt"]) == before + 2)
     body = json.loads(c.records["prompt"][-1][1])
     c.check("重试成功：同一附件再次提交并清空",
-            body.get("text") == "慢音频" and body["audios"][0]["data"] == WAV_B64, "")
+            body.get("text") == "慢音频" and body["audios"][0]["data"] == WAV_B64
+            and "videos" not in body, "")
     await c.page.wait_for_function(
         "() => state.composerAudios.length === 0 && els.promptInput.value === ''")
     await c.ev("setBanner('')")
@@ -256,7 +257,8 @@ async def run_audio_upload(c):
             len(body.get("images", [])) == 1
             and body["images"][0]["data"] == base64.b64encode(PNG_BYTES).decode()
             and len(body.get("audios", [])) == 1
-            and body["audios"][0]["data"] == WAV_B64,
+            and body["audios"][0]["data"] == WAV_B64
+            and "videos" not in body,
             c.records["prompt"][-1][1][:160])
     await c.page.wait_for_function(
         "() => state.composerImages.length === 0 && state.composerAudios.length === 0")

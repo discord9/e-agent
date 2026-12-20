@@ -302,6 +302,7 @@ impl Tool for BackgroundStartingTool {
             content: "started background task 1: build".into(),
             images: vec![],
             background_started: true,
+            audios: Vec::new(),
         })
     }
 }
@@ -390,6 +391,7 @@ async fn background_reminder_notice_is_never_the_compaction_current_prompt() {
             content: "do work".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -405,6 +407,7 @@ async fn background_reminder_notice_is_never_the_compaction_current_prompt() {
             images: vec![],
             is_error: false,
             synthetic: false,
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -553,6 +556,7 @@ fn repair_tool_pairs_drops_orphan_results_after_a_synthetic_answer() {
             content: "u".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: None,
@@ -566,6 +570,7 @@ fn repair_tool_pairs_drops_orphan_results_after_a_synthetic_answer() {
             is_error: true,
             synthetic: true,
             images: vec![],
+            audios: Vec::new(),
         },
         Message::Tool {
             call_id: "call-1".into(),
@@ -574,6 +579,7 @@ fn repair_tool_pairs_drops_orphan_results_after_a_synthetic_answer() {
             is_error: false,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         },
     ];
     let repaired = repair_tool_pairs(messages);
@@ -601,6 +607,7 @@ fn repair_tool_pairs_synthesizes_missing_results_in_order() {
             content: "u".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: None,
@@ -611,6 +618,7 @@ fn repair_tool_pairs_synthesizes_missing_results_in_order() {
             content: "next".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     ];
     let repaired = repair_tool_pairs(messages);
@@ -637,6 +645,7 @@ fn repair_tool_pairs_keeps_real_result_matching_placeholder_text() {
             content: "u".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: None,
@@ -650,6 +659,7 @@ fn repair_tool_pairs_keeps_real_result_matching_placeholder_text() {
             is_error: false,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         },
     ];
     let repaired = repair_tool_pairs(messages);
@@ -695,6 +705,7 @@ fn repair_tool_pairs_keeps_image_bearing_tool_results() {
             content: "u".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: None,
@@ -708,11 +719,13 @@ fn repair_tool_pairs_keeps_image_bearing_tool_results() {
             is_error: false,
             synthetic: false,
             images: vec![image.clone()],
+            audios: Vec::new(),
         },
         Message::User {
             content: "next".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     ];
     let repaired = repair_tool_pairs(messages);
@@ -871,6 +884,7 @@ fn restore_history_migrates_legacy_placeholders_end_to_end() {
             is_error: false,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ]);
@@ -928,6 +942,7 @@ fn context_pairs_real_result_across_a_compaction_snapshot() {
                     content: "current question".into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
                 Message::Assistant(AssistantMessage {
                     content: None,
@@ -941,6 +956,7 @@ fn context_pairs_real_result_across_a_compaction_snapshot() {
                     is_error: true,
                     synthetic: true,
                     images: vec![],
+                    audios: Vec::new(),
                 },
             ],
             current_prompt_at: None,
@@ -953,6 +969,7 @@ fn context_pairs_real_result_across_a_compaction_snapshot() {
             is_error: false,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     ]);
@@ -1011,6 +1028,7 @@ async fn main_pending_batch_boundary_keeps_late_result_after_repair() {
             content: "earlier".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -1023,6 +1041,7 @@ async fn main_pending_batch_boundary_keeps_late_result_after_repair() {
             content: "current".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -1054,6 +1073,7 @@ async fn main_pending_batch_boundary_keeps_late_result_after_repair() {
                 images: vec![],
                 is_error: false,
                 synthetic: false,
+                audios: Vec::new(),
             }
             .into(),
         );
@@ -1557,6 +1577,7 @@ async fn emits_assistant_tool_and_result_events_in_order() {
                 content: "\"ok\"".into(),
                 images: vec![],
                 call_id: Some("call-1".into()),
+                audios: Vec::new(),
             },
         ]
     );
@@ -1584,6 +1605,7 @@ async fn emits_deltas_without_duplicate_assistant_text() {
                 content: "\"ok\"".into(),
                 images: vec![],
                 call_id: Some("call-1".into()),
+                audios: Vec::new(),
             },
         ]
     );
@@ -1723,6 +1745,7 @@ fn filler_turns(n: usize) -> Vec<Message> {
                     content: format!("filler task {i}"),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
                 Message::Assistant(AssistantMessage {
                     content: Some(format!("filler answer {i}")),
@@ -1753,6 +1776,7 @@ fn tool_loop(prefix: &str, n: usize) -> Vec<Message> {
                     is_error: false,
                     synthetic: false,
                     images: vec![],
+                    audios: Vec::new(),
                 },
             ]
         })
@@ -1777,6 +1801,7 @@ async fn compacts_everything_before_the_bounded_tail() {
             content: "recent request".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: None,
@@ -1793,6 +1818,7 @@ async fn compacts_everything_before_the_bounded_tail() {
             is_error: false,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         },
         Message::Tool {
             call_id: "call-3".into(),
@@ -1801,6 +1827,7 @@ async fn compacts_everything_before_the_bounded_tail() {
             is_error: false,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("recent answer".into()),
@@ -1814,6 +1841,7 @@ async fn compacts_everything_before_the_bounded_tail() {
             content: "original goal".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: None,
@@ -1827,11 +1855,13 @@ async fn compacts_everything_before_the_bounded_tail() {
             is_error: false,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         },
         Message::User {
             content: "follow up".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("noted".into()),
@@ -1961,6 +1991,7 @@ async fn context_repairs_unanswered_tool_calls_from_interrupted_turns() {
             content: "do things".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: None,
@@ -1977,6 +2008,7 @@ async fn context_repairs_unanswered_tool_calls_from_interrupted_turns() {
             is_error: false,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         },
     ];
     let mut agent = Agent::new(
@@ -2011,6 +2043,7 @@ async fn refuses_to_compact_a_too_short_transcript() {
             content: "short".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ]);
@@ -3033,6 +3066,7 @@ fn context_request_bounds_oversized_tool_content_with_receipt() {
             is_error: false,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         },
     };
     let mut agent = Agent::new(
@@ -3095,6 +3129,7 @@ fn context_request_bounds_notice_and_historical_user_content() {
             content: huge.clone(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     };
     let notice = SessionEntry::Notice { text: huge.clone() };
@@ -3119,6 +3154,7 @@ fn context_request_bounds_notice_and_historical_user_content() {
             content: "current prompt".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     };
     agent.restore_located(
@@ -3160,6 +3196,7 @@ fn context_request_bounds_oversized_current_prompt_with_receipt() {
             content: huge.clone(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     };
     let mut agent = Agent::new(
@@ -3224,6 +3261,7 @@ fn context_request_keeps_goal_tool_calls_and_reasoning_exact() {
             is_error: false,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         },
     };
     // A user message after the assistant makes the assistant "historical"
@@ -3234,6 +3272,7 @@ fn context_request_keeps_goal_tool_calls_and_reasoning_exact() {
             content: "now what?".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     };
     agent.restore_located(
@@ -3357,6 +3396,7 @@ async fn compaction_retained_stays_full_and_request_is_bounded() {
             content: "first task".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -3372,6 +3412,7 @@ async fn compaction_retained_stays_full_and_request_is_bounded() {
             is_error: false,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         // The CURRENT actual user prompt.
@@ -3379,6 +3420,7 @@ async fn compaction_retained_stays_full_and_request_is_bounded() {
             content: "original goal".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -3394,6 +3436,7 @@ async fn compaction_retained_stays_full_and_request_is_bounded() {
             is_error: false,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         // A background completion AFTER the turn: user-shaped but NOT
@@ -3516,6 +3559,7 @@ async fn main_compaction_provenance_ignores_background_completion() {
             content: "the actual prompt".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -3626,11 +3670,13 @@ fn resumed_projection_keeps_actual_user_provenance() {
             content: format!("[background task 3 completed]\n{huge}"),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::User {
             content: "the actual prompt".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     ];
     let compaction = SessionEntry::Compaction {
@@ -3691,11 +3737,13 @@ fn context_request_bounds_second_retained_projection() {
             content: "current prompt".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::User {
             content: format!("[background task 3 completed]\n{huge}"),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     ];
     let compaction = SessionEntry::Compaction {
@@ -3766,6 +3814,7 @@ async fn compaction_request_bounds_oversized_old_prompt() {
             content: huge.clone(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     };
     loc.entry_hash =
@@ -3842,6 +3891,7 @@ async fn context_request_retained_receipt_binds_the_full_retained_array() {
             is_error: false,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         },
     ];
     let compaction = SessionEntry::Compaction {
@@ -3898,6 +3948,7 @@ fn completed_turn(question: &str, answer: &str) -> Vec<SessionEntry> {
             content: question.into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -4019,12 +4070,14 @@ fn fork_prefix_rejects_empty_and_no_completed_turn() {
             content: "q1".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::User {
             content: "q2".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ];
@@ -4071,6 +4124,7 @@ fn fork_prefix_complete_accepts_a_clean_compaction_boundary() {
                 content: "q2".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
             Message::Assistant(AssistantMessage {
                 content: Some("a2".into()),
@@ -4106,6 +4160,7 @@ fn fork_prefix_complete_rejects_a_mid_turn_compaction_with_an_unanswered_tool_ca
             content: "q1".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         pending.clone().into(),
@@ -4166,6 +4221,7 @@ fn fork_prefix_complete_accepts_a_superseded_synthetic_placeholder() {
             content: "q1".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -4181,6 +4237,7 @@ fn fork_prefix_complete_accepts_a_superseded_synthetic_placeholder() {
             images: vec![],
             is_error: true,
             synthetic: true,
+            audios: Vec::new(),
         }
         .into(),
         Message::Tool {
@@ -4190,12 +4247,14 @@ fn fork_prefix_complete_accepts_a_superseded_synthetic_placeholder() {
             images: vec![],
             is_error: false,
             synthetic: false,
+            audios: Vec::new(),
         }
         .into(),
         Message::User {
             content: "q2".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -4218,6 +4277,7 @@ fn fork_prefix_complete_rejects_a_dangling_call_before_a_later_answer() {
             content: "q1".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -4336,6 +4396,7 @@ fn forked_from_marker_serde_roundtrip_and_context_skip() {
             content: "q1".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -4364,6 +4425,7 @@ fn user_images_serde_round_trips_and_old_sessions_load_without_images() {
             mime: "image/png".into(),
         }],
         audios: Vec::new(),
+        videos: Vec::new(),
     };
     let json = serde_json::to_string(&message).unwrap();
     let back: Message = serde_json::from_str(&json).unwrap();
@@ -4377,6 +4439,7 @@ fn user_images_serde_round_trips_and_old_sessions_load_without_images() {
             content: "old".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
     );
     // And serialize back without the images key when empty.
@@ -4397,6 +4460,7 @@ fn tool_images_serde_round_trips_and_old_sessions_load_without_images() {
         }],
         is_error: false,
         synthetic: false,
+        audios: Vec::new(),
     };
     let json = serde_json::to_string(&message).unwrap();
     let back: Message = serde_json::from_str(&json).unwrap();
@@ -4417,6 +4481,7 @@ fn tool_images_serde_round_trips_and_old_sessions_load_without_images() {
             images: vec![],
             is_error: false,
             synthetic: false,
+            audios: Vec::new(),
         }
     );
     // And serialize back without the images key when empty.
@@ -4436,6 +4501,7 @@ fn tool_marker_like_text_is_plain_content_no_parsing() {
         images: vec![],
         is_error: false,
         synthetic: false,
+        audios: Vec::new(),
     };
     let json = serde_json::to_string(&message).unwrap();
     let back: Message = serde_json::from_str(&json).unwrap();
@@ -4476,6 +4542,7 @@ impl Tool for ImageTool {
                 mime: "image/png".into(),
             }],
             background_started: false,
+            audios: Vec::new(),
         })
     }
 }
@@ -4727,6 +4794,7 @@ impl Tool for ImageSliceTool {
                 vec![]
             },
             background_started: false,
+            audios: Vec::new(),
         })
     }
 }
@@ -4774,6 +4842,7 @@ async fn image_snapshot_is_fixed_for_siblings_then_refreshes_next_round() {
             content: "look".into(),
             images: vec![current.clone()],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ]);
@@ -4834,6 +4903,7 @@ async fn image_snapshot_is_empty_for_non_vision_requests() {
             content: "look".into(),
             images: vec![current.clone()],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ]);
@@ -4901,12 +4971,14 @@ async fn image_snapshot_excludes_rejected_images() {
             content: "keep this".into(),
             images: vec![keep.clone()],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::User {
             content: "drop this".into(),
             images: vec![rejected.clone()],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ]);
@@ -4972,6 +5044,7 @@ async fn image_snapshot_uses_wire_encoded_images_not_request_copy() {
             content: "look".into(),
             images: vec![a.clone(), b.clone(), c.clone()],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ]);
@@ -5085,6 +5158,7 @@ async fn non_vision_round_recovers_legacy_image_history() {
                 mime: "image/png".into(),
             }],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ]);
@@ -5141,6 +5215,7 @@ async fn non_vision_compaction_strips_request_but_keeps_retained_images() {
                 mime: "image/png".into(),
             }],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("early answer".into()),
@@ -5156,6 +5231,7 @@ async fn non_vision_compaction_strips_request_but_keeps_retained_images() {
             mime: "image/jpeg".into(),
         }],
         audios: Vec::new(),
+        videos: Vec::new(),
     });
     agent.restore_history(history.into_iter().map(Into::into).collect());
     assert_eq!(
@@ -5208,6 +5284,7 @@ async fn vision_compaction_keeps_images_in_request_and_retained_tail() {
                 mime: "image/png".into(),
             }],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("early answer".into()),
@@ -5223,6 +5300,7 @@ async fn vision_compaction_keeps_images_in_request_and_retained_tail() {
             mime: "image/jpeg".into(),
         }],
         audios: Vec::new(),
+        videos: Vec::new(),
     });
     agent.restore_history(history.into_iter().map(Into::into).collect());
     assert_eq!(
@@ -5274,6 +5352,7 @@ async fn compaction_rejects_summary_with_tool_calls() {
             content: "old question".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("old answer".into()),
@@ -5284,6 +5363,7 @@ async fn compaction_rejects_summary_with_tool_calls() {
             content: "current question".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     ]);
     agent.restore_history(history.into_iter().map(Into::into).collect());
@@ -5318,6 +5398,7 @@ async fn compaction_rejects_empty_summary() {
             content: "old question".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("old answer".into()),
@@ -5328,6 +5409,7 @@ async fn compaction_rejects_empty_summary() {
             content: "current question".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     ]);
     agent.restore_history(history.into_iter().map(Into::into).collect());
@@ -5479,6 +5561,7 @@ async fn compaction_clamp_counts_the_non_history_prefix_messages() {
             content: "own q".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     );
@@ -5517,6 +5600,7 @@ async fn compaction_clamp_counts_the_non_history_prefix_messages() {
                 content: "own q".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
             Message::Assistant(AssistantMessage {
                 content: Some("own a1".into()),
@@ -5588,6 +5672,7 @@ async fn compaction_clamp_is_not_shifted_by_a_dropped_own_tool_result() {
             is_error: false,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
     );
@@ -5597,6 +5682,7 @@ async fn compaction_clamp_is_not_shifted_by_a_dropped_own_tool_result() {
                 content: content.into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }
             .into(),
         );
@@ -5682,6 +5768,7 @@ async fn compaction_of_a_fresh_fork_keeps_an_empty_retained_tail() {
             content: "own q".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     );
@@ -5735,6 +5822,7 @@ async fn compaction_of_a_fork_without_any_assistant_still_fails_closed() {
             content: "inherited q0".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ];
@@ -5749,6 +5837,7 @@ async fn compaction_of_a_fork_without_any_assistant_still_fails_closed() {
             content: "own q".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     );
@@ -5779,6 +5868,7 @@ fn web_head_of_a_zero_copy_fork_is_the_whole_resolved_history() {
                 content: format!("inherited {i}"),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             })
         })
         .collect();
@@ -5863,6 +5953,7 @@ fn web_head_of_a_head_only_session_uses_its_recorded_older_route() {
                 content: "own q".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }),
         ],
         vec![None, None],
@@ -5901,6 +5992,7 @@ fn web_head_bootstrap_widens_to_the_previous_compaction() {
             content: "retained".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }],
         current_prompt_at: None,
         no_current_prompt: true,
@@ -5910,6 +6002,7 @@ fn web_head_bootstrap_widens_to_the_previous_compaction() {
             content: text.into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         })
     };
     let new_agent = || {
@@ -6034,6 +6127,7 @@ fn web_head_page_selects_the_bounded_interval_by_seq_not_by_display_position() {
             content: text.into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         })
     };
     let located_agent = |history: Vec<SessionEntry>, keys: &[(i64, i64)]| {
@@ -6228,6 +6322,7 @@ async fn compaction_of_a_zero_copy_fork_compacts_the_childs_own_messages() {
             content: "inherited q0".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -6287,6 +6382,7 @@ async fn compaction_accepts_a_normal_summary() {
             content: "old question".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("old answer".into()),
@@ -6297,6 +6393,7 @@ async fn compaction_accepts_a_normal_summary() {
             content: "current question".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     ]);
     agent.restore_history(history.into_iter().map(Into::into).collect());
@@ -6344,6 +6441,7 @@ async fn compaction_accepts_old_gate_marker_content() {
             content: "old question".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("old answer".into()),
@@ -6354,6 +6452,7 @@ async fn compaction_accepts_old_gate_marker_content() {
             content: "current question".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     ]);
     agent.restore_history(history.into_iter().map(Into::into).collect());
@@ -6396,6 +6495,7 @@ async fn compaction_records_usage() {
             content: "old question".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("old answer".into()),
@@ -6406,6 +6506,7 @@ async fn compaction_records_usage() {
             content: "current question".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     ]);
     agent.restore_history(history.into_iter().map(Into::into).collect());
@@ -6487,6 +6588,7 @@ async fn single_user_session_compacts_tool_history() {
             content: "initial subagent task".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ];
@@ -6507,6 +6609,7 @@ async fn single_user_session_compacts_tool_history() {
                 is_error: false,
                 synthetic: false,
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         );
@@ -6575,6 +6678,7 @@ async fn single_user_retained_tail_adjusts_onto_an_assistant_boundary() {
             content: "task".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ];
@@ -6595,6 +6699,7 @@ async fn single_user_retained_tail_adjusts_onto_an_assistant_boundary() {
                 is_error: false,
                 synthetic: false,
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         );
@@ -6648,6 +6753,7 @@ async fn single_user_session_too_short_still_refuses() {
             content: "short task".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -6695,6 +6801,7 @@ async fn main_long_tool_loop_retains_bounded_tail_without_prompt() {
         content: "original goal".into(),
         images: vec![],
         audios: Vec::new(),
+        videos: Vec::new(),
     }];
     history.extend(tool_loop("call", 30));
     agent.restore_history(history.into_iter().map(Into::into).collect());
@@ -6773,6 +6880,7 @@ async fn retained_tail_extends_back_to_the_opening_assistant_across_notices() {
             content: "goal".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -6850,6 +6958,7 @@ async fn main_compacts_twice_after_resume_without_actual_user() {
         content: "initial task".into(),
         images: vec![],
         audios: Vec::new(),
+        videos: Vec::new(),
     }];
     history.extend(tool_loop("call", 30));
     agent.restore_history(history.into_iter().map(Into::into).collect());
@@ -6960,6 +7069,7 @@ async fn single_task_compacts_twice_consecutively() {
             content: "initial subagent task".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ];
@@ -6980,6 +7090,7 @@ async fn single_task_compacts_twice_consecutively() {
                 is_error: false,
                 synthetic: false,
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         );
@@ -7025,6 +7136,7 @@ async fn single_task_compacts_twice_consecutively() {
                 is_error: false,
                 synthetic: false,
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
         );
@@ -7099,6 +7211,7 @@ fn single_task_retained_background_completion_is_not_the_current_prompt() {
             is_error: false,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         },
         // A background completion projected as a user message INSIDE the
         // retained tail: user-shaped, but provably NOT the current prompt.
@@ -7106,6 +7219,7 @@ fn single_task_retained_background_completion_is_not_the_current_prompt() {
             content: format!("[background task 3 completed]\n{huge}"),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     ];
     let compaction = SessionEntry::Compaction {
@@ -7148,6 +7262,7 @@ fn single_task_retained_background_completion_is_not_the_current_prompt() {
             content: "continue the task".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     );
@@ -7185,6 +7300,7 @@ async fn switching_back_to_vision_restores_images_in_requests() {
                 mime: "image/webp".into(),
             }],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ]);
@@ -7259,6 +7375,7 @@ async fn image_rejection_omissions_are_request_only_and_cleared_by_set_model() {
                 mime: "image/webp".into(),
             }],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -7281,6 +7398,7 @@ async fn image_rejection_omissions_are_request_only_and_cleared_by_set_model() {
             }],
             is_error: false,
             synthetic: false,
+            audios: Vec::new(),
         }
         .into(),
     ]);
@@ -7316,6 +7434,7 @@ async fn image_rejection_omissions_are_request_only_and_cleared_by_set_model() {
                 content: expected_notice.into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }),
             "exactly one synthetic omission notice, in the documented text"
         );
@@ -7367,6 +7486,7 @@ fn context_includes_user_images() {
                 mime: "image/webp".into(),
             }],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ]);
@@ -7428,6 +7548,7 @@ fn strip_images_clears_user_and_tool_images_with_text_degradation() {
                 mime: "image/png".into(),
             }],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
         Message::Assistant(AssistantMessage {
             content: Some("ok".into()),
@@ -7444,11 +7565,13 @@ fn strip_images_clears_user_and_tool_images_with_text_degradation() {
                 hash: "beef".into(),
                 mime: "image/png".into(),
             }],
+            audios: Vec::new(),
         },
         Message::User {
             content: "plain".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     ];
     strip_images(&mut messages);
@@ -7462,6 +7585,7 @@ fn strip_images_clears_user_and_tool_images_with_text_degradation() {
                 content: "with image（当前模型不支持图片，已跳过附加）".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
             Message::Assistant(AssistantMessage {
                 content: Some("ok".into()),
@@ -7475,11 +7599,13 @@ fn strip_images_clears_user_and_tool_images_with_text_degradation() {
                 is_error: false,
                 synthetic: false,
                 images: vec![],
+                audios: Vec::new(),
             },
             Message::User {
                 content: "plain".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         ]
     );
@@ -7698,6 +7824,7 @@ async fn goal_context_projection_survives_compaction() {
             content: "first".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     );
@@ -7714,6 +7841,7 @@ async fn goal_context_projection_survives_compaction() {
             content: "second".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     );
@@ -7762,6 +7890,7 @@ fn resume_folds_newest_goal_snapshot() {
             content: "x".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         SessionEntry::GoalUpdated { goal: Some(g2) },
@@ -7788,6 +7917,7 @@ fn fork_prefix_keeps_goal_updates_before_boundary() {
             content: "do it".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -7803,6 +7933,7 @@ fn fork_prefix_keeps_goal_updates_before_boundary() {
             content: "more".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -7991,6 +8122,7 @@ fn clear_tombstone_beats_older_snapshots_and_never_set_is_distinct() {
             content: "x".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ]);
@@ -8012,6 +8144,7 @@ fn clear_tombstone_beats_older_snapshots_and_never_set_is_distinct() {
             content: "x".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         SessionEntry::GoalUpdated { goal: None },
@@ -8058,6 +8191,7 @@ async fn clear_after_compaction_overrides_summary_in_context_after_resume() {
             content: "work on it".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     );
@@ -8074,6 +8208,7 @@ async fn clear_after_compaction_overrides_summary_in_context_after_resume() {
             content: "continue".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     );
@@ -8131,6 +8266,7 @@ fn fork_tombstone_inheritance_follows_boundary() {
             content: "do it".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -8153,6 +8289,7 @@ fn fork_tombstone_inheritance_follows_boundary() {
             content: "more".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -8459,6 +8596,7 @@ fn latest_read_output_result_stays_full_in_request_context() {
                     images: vec![],
                     is_error: false,
                     synthetic: false,
+                    audios: Vec::new(),
                 },
             },
         ],
@@ -8683,6 +8821,7 @@ async fn compaction_request_keeps_full_prefix_list_and_marker_without_goal() {
             content: "initial task".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ];
@@ -8748,6 +8887,7 @@ async fn forged_or_historical_system_messages_are_not_promoted_to_context_prefix
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         },
     ]);
@@ -8809,6 +8949,7 @@ async fn image_rejection_notice_keeps_static_prefix_first_and_marked() {
                 mime: "image/png".into(),
             }],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
     ]);
@@ -9041,6 +9182,7 @@ fn legacy_user_message_json_without_audios_still_loads() {
             content,
             images,
             audios,
+            ..
         } => {
             assert_eq!(content, "legacy");
             assert!(images.is_empty());
@@ -9057,6 +9199,7 @@ fn legacy_user_message_json_without_audios_still_loads() {
             mime: "audio/wav".into(),
             format: Some("audio/wav".into()),
         }],
+        videos: Vec::new(),
     })
     .unwrap();
     assert_eq!(
@@ -9070,6 +9213,7 @@ fn legacy_user_message_json_without_audios_still_loads() {
         content: "plain".into(),
         images: vec![],
         audios: vec![],
+        videos: Vec::new(),
     })
     .unwrap();
     assert_eq!(plain, json!({"User": {"content": "plain"}}));
@@ -9085,6 +9229,7 @@ fn audio_gate_requires_an_audio_capable_wire() {
             mime: "audio/wav".into(),
             format: Some("audio/wav".into()),
         }],
+        videos: Vec::new(),
     }];
     let error = ensure_audio_supported("chat-model", false, &messages).unwrap_err();
     assert!(format!("{error:#}").contains("chat-model does not support audio input"));
@@ -9093,6 +9238,987 @@ fn audio_gate_requires_an_audio_capable_wire() {
         content: "hi".into(),
         images: vec![],
         audios: vec![],
+        videos: Vec::new(),
     }];
     ensure_audio_supported("chat-model", false, &text_only).unwrap();
+}
+
+// ── tool audio / video capability gating ─────────────────────────────
+
+fn media_audio_part(hash: &str) -> AudioPart {
+    AudioPart {
+        hash: hash.into(),
+        mime: "audio/wav".into(),
+        format: Some("audio/wav".into()),
+    }
+}
+
+fn media_video_part(hash: &str) -> crate::video::VideoPart {
+    crate::video::VideoPart {
+        hash: hash.into(),
+        mime: "video/mp4".into(),
+    }
+}
+
+struct MediaScriptedModel {
+    replies: Vec<AssistantMessage>,
+    requests: Arc<Mutex<Vec<Vec<Message>>>>,
+    tool_names: Arc<Mutex<Vec<Vec<String>>>>,
+    audio: bool,
+    vision: bool,
+}
+
+#[async_trait]
+impl Model for MediaScriptedModel {
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        _: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        self.requests.lock().unwrap().push(messages.to_vec());
+        self.tool_names
+            .lock()
+            .unwrap()
+            .push(tools.iter().map(|tool| tool.name.clone()).collect());
+        Ok((self.replies.remove(0), None))
+    }
+
+    fn supports_audio(&self) -> bool {
+        self.audio
+    }
+
+    fn supports_vision(&self) -> bool {
+        self.vision
+    }
+}
+
+struct AudioProducerTool {
+    reads: Arc<Mutex<usize>>,
+    videos_seen: Option<Arc<Mutex<Vec<Vec<crate::video::VideoPart>>>>>,
+}
+
+#[async_trait]
+impl Tool for AudioProducerTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "read_audio".into(),
+            description: "audio marker".into(),
+            parameters: json!({"type": "object"}),
+        }
+    }
+
+    fn requires_audio(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, _: Value) -> Result<ToolOutput, String> {
+        *self.reads.lock().unwrap() += 1;
+        Ok(ToolOutput {
+            content: "[audio read: clip.wav]".into(),
+            images: Vec::new(),
+            audios: vec![media_audio_part("audhash")],
+            background_started: false,
+        })
+    }
+
+    async fn execute_with_media(
+        &self,
+        arguments: Value,
+        _images: &[ImagePart],
+        videos: &[crate::video::VideoPart],
+    ) -> Result<ToolOutput, String> {
+        if let Some(seen) = &self.videos_seen {
+            seen.lock().unwrap().push(videos.to_vec());
+        }
+        self.execute(arguments).await
+    }
+}
+
+struct VideoProducerTool {
+    reads: Arc<Mutex<usize>>,
+    videos_seen: Arc<Mutex<Vec<Vec<crate::video::VideoPart>>>>,
+}
+
+#[async_trait]
+impl Tool for VideoProducerTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "read_video".into(),
+            description: "video marker".into(),
+            parameters: json!({"type": "object"}),
+        }
+    }
+
+    fn requires_vision(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, _: Value) -> Result<ToolOutput, String> {
+        *self.reads.lock().unwrap() += 1;
+        Ok(ToolOutput::text("[video read]"))
+    }
+
+    async fn execute_with_media(
+        &self,
+        arguments: Value,
+        _images: &[ImagePart],
+        videos: &[crate::video::VideoPart],
+    ) -> Result<ToolOutput, String> {
+        self.videos_seen.lock().unwrap().push(videos.to_vec());
+        self.execute(arguments).await
+    }
+}
+
+#[tokio::test]
+async fn audio_and_vision_tools_follow_current_model_capabilities() {
+    let audio_reads = Arc::new(Mutex::new(0usize));
+    let video_reads = Arc::new(Mutex::new(0usize));
+    let make = |audio: bool, vision: bool| {
+        Agent::new(
+            Box::new(MediaScriptedModel {
+                replies: Vec::new(),
+                requests: Arc::new(Mutex::new(Vec::new())),
+                tool_names: Arc::new(Mutex::new(Vec::new())),
+                audio,
+                vision,
+            }),
+            vec![
+                Box::new(AudioProducerTool {
+                    reads: audio_reads.clone(),
+                    videos_seen: None,
+                }),
+                Box::new(VideoProducerTool {
+                    reads: video_reads.clone(),
+                    videos_seen: Arc::new(Mutex::new(Vec::new())),
+                }),
+            ],
+        )
+    };
+
+    let mut none = make(false, false);
+    let specs = none.tool_specs();
+    assert!(specs.iter().all(|spec| spec.name != "read_audio"));
+    assert!(specs.iter().all(|spec| spec.name != "read_video"));
+    let audio_error = none
+        .execute_tool(&call("c-a", "read_audio", "{}"))
+        .await
+        .unwrap_err();
+    assert!(audio_error.contains("audio input"), "{audio_error}");
+    let vision_error = none
+        .execute_tool(&call("c-v", "read_video", "{}"))
+        .await
+        .unwrap_err();
+    assert!(vision_error.contains("image input"), "{vision_error}");
+    assert_eq!(*audio_reads.lock().unwrap(), 0);
+    assert_eq!(*video_reads.lock().unwrap(), 0);
+
+    let mut audio_only = make(true, false);
+    let names: Vec<String> = audio_only
+        .tool_specs()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    assert_eq!(names, vec!["read_audio".to_owned()]);
+    let output = audio_only
+        .execute_tool(&call("c-a2", "read_audio", "{}"))
+        .await
+        .unwrap();
+    assert_eq!(output.audios, vec![media_audio_part("audhash")]);
+
+    let mut vision_only = make(false, true);
+    let names: Vec<String> = vision_only
+        .tool_specs()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    assert_eq!(names, vec!["read_video".to_owned()]);
+    vision_only
+        .execute_tool(&call("c-v2", "read_video", "{}"))
+        .await
+        .unwrap();
+    assert_eq!(*audio_reads.lock().unwrap(), 1);
+    assert_eq!(*video_reads.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn direct_run_tool_schema_follows_current_model() {
+    for (audio, vision, expect_audio, expect_video) in [
+        (false, false, false, false),
+        (true, false, true, false),
+        (false, true, false, true),
+        (true, true, true, true),
+    ] {
+        let names = Arc::new(Mutex::new(Vec::new()));
+        let mut agent = Agent::new(
+            Box::new(MediaScriptedModel {
+                replies: vec![AssistantMessage {
+                    content: Some("ok".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                }],
+                requests: Arc::new(Mutex::new(Vec::new())),
+                tool_names: names.clone(),
+                audio,
+                vision,
+            }),
+            vec![
+                Box::new(AudioProducerTool {
+                    reads: Arc::new(Mutex::new(0)),
+                    videos_seen: None,
+                }),
+                Box::new(VideoProducerTool {
+                    reads: Arc::new(Mutex::new(0)),
+                    videos_seen: Arc::new(Mutex::new(Vec::new())),
+                }),
+            ],
+        );
+        assert_eq!(agent.run("hi".into()).await.unwrap(), "ok");
+        let calls = names.lock().unwrap();
+        assert_eq!(
+            calls[0].iter().any(|name| name == "read_audio"),
+            expect_audio,
+            "audio={audio} vision={vision}: {:?}",
+            calls[0]
+        );
+        assert_eq!(
+            calls[0].iter().any(|name| name == "read_video"),
+            expect_video,
+            "audio={audio} vision={vision}: {:?}",
+            calls[0]
+        );
+    }
+}
+
+#[test]
+fn strip_audio_degrades_tool_clips_with_hash_and_keeps_user_audio() {
+    let mut messages = vec![
+        Message::User {
+            content: "listen".into(),
+            images: vec![],
+            audios: vec![media_audio_part("userhash")],
+            videos: vec![],
+        },
+        Message::Tool {
+            call_id: "c".into(),
+            name: "read_audio".into(),
+            content: "[audio read: clip.wav]".into(),
+            images: vec![],
+            audios: vec![media_audio_part("toolhash1"), media_audio_part("toolhash2")],
+            is_error: false,
+            synthetic: false,
+        },
+    ];
+    strip_audio(&mut messages);
+    match &messages[0] {
+        Message::User { audios, .. } => {
+            assert_eq!(audios.as_slice(), [media_audio_part("userhash")])
+        }
+        _ => panic!("expected user message"),
+    }
+    match &messages[1] {
+        Message::Tool {
+            content, audios, ..
+        } => {
+            assert!(audios.is_empty());
+            assert!(content.contains("toolhash1"), "{content}");
+            assert!(content.contains("toolhash2"), "{content}");
+            assert!(
+                content.contains("does not support audio input"),
+                "{content}"
+            );
+            assert!(content.contains("已跳过附加"), "{content}");
+        }
+        _ => panic!("expected tool message"),
+    }
+    // User audio keeps #136 strict rejection semantics.
+    let error = ensure_audio_supported("chat-model", false, &messages).unwrap_err();
+    assert!(format!("{error:#}").contains("does not support audio input"));
+    // The stripped tool copy alone passes the same gate.
+    let tool_only = [messages.pop().unwrap()];
+    ensure_audio_supported("chat-model", false, &tool_only).unwrap();
+}
+
+#[test]
+fn ensure_audio_supported_checks_tool_audio_and_keeps_user_audio_strict() {
+    let audio_message = Message::Tool {
+        call_id: "c".into(),
+        name: "read_audio".into(),
+        content: "[audio read]".into(),
+        images: vec![],
+        audios: vec![media_audio_part("toolhash")],
+        is_error: false,
+        synthetic: false,
+    };
+    let error = ensure_audio_supported("chat-model", false, std::slice::from_ref(&audio_message))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("chat-model does not support audio input"));
+    ensure_audio_supported("audio-model", true, &[audio_message]).unwrap();
+    let user = [Message::User {
+        content: "listen".into(),
+        images: vec![],
+        audios: vec![media_audio_part("userhash")],
+        videos: vec![],
+    }];
+    let error = ensure_audio_supported("chat-model", false, &user).unwrap_err();
+    assert!(format!("{error:#}").contains("chat-model does not support audio input"));
+}
+
+#[test]
+fn tool_audios_and_user_videos_serde_are_backward_compatible() {
+    let hash = "e".repeat(64);
+    let audio = media_audio_part(&hash);
+    let video = media_video_part("video-hash");
+    let tool = Message::Tool {
+        call_id: "c".into(),
+        name: "read_audio".into(),
+        content: "[audio read]".into(),
+        images: vec![],
+        audios: vec![audio.clone()],
+        is_error: false,
+        synthetic: false,
+    };
+    let value = serde_json::to_value(&tool).unwrap();
+    assert_eq!(value["Tool"]["audios"][0]["hash"], hash);
+    let round: Message = serde_json::from_value(value).unwrap();
+    assert_eq!(round, tool);
+    let legacy: Message = serde_json::from_value(json!({"Tool": {
+        "call_id": "c",
+        "name": "read_audio",
+        "content": "x",
+        "images": [],
+        "is_error": false,
+        "synthetic": false
+    }}))
+    .unwrap();
+    assert!(matches!(legacy, Message::Tool { audios, .. } if audios.is_empty()));
+    let plain = serde_json::to_value(Message::Tool {
+        call_id: "c".into(),
+        name: "echo".into(),
+        content: "x".into(),
+        images: vec![],
+        audios: vec![],
+        is_error: false,
+        synthetic: false,
+    })
+    .unwrap();
+    assert!(plain["Tool"].get("audios").is_none());
+
+    let user = Message::User {
+        content: "watch".into(),
+        images: vec![],
+        audios: vec![],
+        videos: vec![video.clone()],
+    };
+    let value = serde_json::to_value(&user).unwrap();
+    assert_eq!(value["User"]["videos"][0]["hash"], "video-hash");
+    assert_eq!(value["User"]["videos"][0]["mime"], "video/mp4");
+    let round: Message = serde_json::from_value(value).unwrap();
+    assert_eq!(round, user);
+    let legacy: Message = serde_json::from_value(json!({"User": {"content": "legacy"}})).unwrap();
+    assert!(matches!(legacy, Message::User { videos, .. } if videos.is_empty()));
+    let plain = serde_json::to_value(Message::User {
+        content: "plain".into(),
+        images: vec![],
+        audios: vec![],
+        videos: vec![],
+    })
+    .unwrap();
+    assert!(plain["User"].get("videos").is_none());
+
+    let event_plain = serde_json::to_value(AgentEvent::ToolResult {
+        is_error: false,
+        content: "ok".into(),
+        images: vec![],
+        audios: vec![],
+        call_id: None,
+    })
+    .unwrap();
+    assert!(event_plain["data"].get("audios").is_none());
+    let event_audio = serde_json::to_value(AgentEvent::ToolResult {
+        is_error: false,
+        content: "ok".into(),
+        images: vec![],
+        audios: vec![audio],
+        call_id: None,
+    })
+    .unwrap();
+    assert_eq!(event_audio["data"]["audios"][0]["hash"], hash);
+    let prompt_plain = serde_json::to_value(AgentEvent::UserPrompt {
+        text: "hi".into(),
+        images: vec![],
+        audios: vec![],
+        videos: vec![],
+    })
+    .unwrap();
+    assert!(prompt_plain["data"].get("videos").is_none());
+    let prompt_video = serde_json::to_value(AgentEvent::UserPrompt {
+        text: "watch".into(),
+        images: vec![],
+        audios: vec![],
+        videos: vec![video],
+    })
+    .unwrap();
+    assert_eq!(prompt_video["data"]["videos"][0]["hash"], "video-hash");
+}
+
+#[tokio::test]
+async fn direct_run_commits_tool_audio_and_strips_non_audio_request_copies() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::new(
+        Box::new(MediaScriptedModel {
+            replies: vec![
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![call("c-audio", "read_audio", "{}")],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("final".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+            ],
+            requests: requests.clone(),
+            tool_names: Arc::new(Mutex::new(Vec::new())),
+            audio: true,
+            vision: false,
+        }),
+        vec![Box::new(AudioProducerTool {
+            reads: Arc::new(Mutex::new(0)),
+            videos_seen: None,
+        })],
+    );
+    let captured = events.clone();
+    agent.set_event_handler(Box::new(move |event| captured.lock().unwrap().push(event)));
+    assert_eq!(agent.run("listen".into()).await.unwrap(), "final");
+    assert!(agent.history().iter().any(|entry| matches!(
+        entry,
+        SessionEntry::Message {
+            message: Message::Tool { audios, .. }
+        } if *audios == vec![media_audio_part("audhash")]
+    )));
+    assert!(events.lock().unwrap().iter().any(|event| matches!(
+        event,
+        AgentEvent::ToolResult { audios, is_error: false, .. }
+            if *audios == vec![media_audio_part("audhash")]
+    )));
+    {
+        let calls = requests.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1].iter().any(|message| matches!(
+            message,
+            Message::Tool { audios, .. } if *audios == vec![media_audio_part("audhash")]
+        )));
+    }
+
+    // The same history on a non-audio model: history keeps the reference,
+    // while the request copy replaces it with hash-bearing text.
+    let non_audio_requests = Arc::new(Mutex::new(Vec::new()));
+    let restored: Vec<SessionEntry> = agent
+        .history()
+        .iter()
+        .filter(|entry| matches!(entry, SessionEntry::Message { .. }))
+        .cloned()
+        .collect();
+    let mut non_audio = Agent::new(
+        Box::new(MediaScriptedModel {
+            replies: vec![AssistantMessage {
+                content: Some("ok".into()),
+                tool_calls: vec![],
+                reasoning: None,
+            }],
+            requests: non_audio_requests.clone(),
+            tool_names: Arc::new(Mutex::new(Vec::new())),
+            audio: false,
+            vision: false,
+        }),
+        vec![],
+    );
+    non_audio.restore_history(restored);
+    assert_eq!(non_audio.run("next".into()).await.unwrap(), "ok");
+    {
+        let calls = non_audio_requests.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].iter().all(|message| !matches!(
+            message,
+            Message::Tool { audios, .. } if !audios.is_empty()
+        )));
+        assert!(calls[0].iter().any(|message| matches!(
+            message,
+            Message::Tool { content, .. }
+                if content.contains("audhash") && content.contains("not support audio input")
+        )));
+    }
+    assert!(non_audio.history().iter().any(|entry| matches!(
+        entry,
+        SessionEntry::Message {
+            message: Message::Tool { audios, .. }
+        } if *audios == vec![media_audio_part("audhash")]
+    )));
+}
+
+#[tokio::test]
+async fn non_audio_compaction_strips_request_audio_but_keeps_retained_audio() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::new(
+        Box::new(MediaScriptedModel {
+            replies: vec![AssistantMessage {
+                content: Some(
+                    "Summary of an earlier audio-bearing tool result in the retained tail.".into(),
+                ),
+                tool_calls: vec![],
+                reasoning: None,
+            }],
+            requests: requests.clone(),
+            tool_names: Arc::new(Mutex::new(Vec::new())),
+            audio: false,
+            vision: false,
+        }),
+        vec![],
+    );
+    let mut history = vec![
+        Message::Assistant(AssistantMessage {
+            content: None,
+            tool_calls: vec![call("old", "read_audio", "{}")],
+            reasoning: None,
+        }),
+        Message::Tool {
+            call_id: "old".into(),
+            name: "read_audio".into(),
+            content: "[audio read: old.wav]".into(),
+            images: vec![],
+            audios: vec![media_audio_part("beef")],
+            is_error: false,
+            synthetic: false,
+        },
+        Message::Assistant(AssistantMessage {
+            content: Some("early answer".into()),
+            tool_calls: vec![],
+            reasoning: None,
+        }),
+    ];
+    history.extend(filler_turns(10));
+    history.push(Message::Assistant(AssistantMessage {
+        content: None,
+        tool_calls: vec![call("new", "read_audio", "{}")],
+        reasoning: None,
+    }));
+    history.push(Message::Tool {
+        call_id: "new".into(),
+        name: "read_audio".into(),
+        content: "[audio read: new.wav]".into(),
+        images: vec![],
+        audios: vec![media_audio_part("cafe")],
+        is_error: false,
+        synthetic: false,
+    });
+    agent.restore_history(history.into_iter().map(Into::into).collect());
+    agent.compact().await.unwrap();
+    {
+        let calls = requests.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].iter().all(|message| !matches!(
+            message,
+            Message::Tool { audios, .. } if !audios.is_empty()
+        )));
+    }
+    let compaction = agent
+        .history()
+        .iter()
+        .find_map(|entry| match entry {
+            SessionEntry::Compaction { retained, .. } => Some(retained),
+            _ => None,
+        })
+        .expect("compaction entry");
+    assert!(compaction.iter().any(|message| matches!(
+        message,
+        Message::Tool { audios, .. } if audios.contains(&media_audio_part("cafe"))
+    )));
+}
+
+#[tokio::test]
+async fn request_copy_video_hints_use_shared_numbering_and_tool_snapshot() {
+    let a = media_video_part("va");
+    let b = media_video_part("vb");
+    let c = media_video_part("vc");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let video_seen = Arc::new(Mutex::new(Vec::new()));
+    let audio_seen = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::new(
+        Box::new(MediaScriptedModel {
+            replies: vec![
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![
+                        call("v1", "read_video", "{}"),
+                        call("a1", "read_audio", "{}"),
+                    ],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("done".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+            ],
+            requests: requests.clone(),
+            tool_names: Arc::new(Mutex::new(Vec::new())),
+            audio: true,
+            vision: true,
+        }),
+        vec![
+            Box::new(VideoProducerTool {
+                reads: Arc::new(Mutex::new(0)),
+                videos_seen: video_seen.clone(),
+            }),
+            Box::new(AudioProducerTool {
+                reads: Arc::new(Mutex::new(0)),
+                videos_seen: Some(audio_seen.clone()),
+            }),
+        ],
+    );
+    agent.restore_history(vec![
+        Message::User {
+            content: "clip one".into(),
+            images: vec![],
+            audios: vec![],
+            videos: vec![a.clone(), b.clone()],
+        }
+        .into(),
+        Message::User {
+            content: "clip two".into(),
+            images: vec![],
+            audios: vec![],
+            videos: vec![c.clone()],
+        }
+        .into(),
+    ]);
+    assert_eq!(agent.run("look".into()).await.unwrap(), "done");
+    {
+        let calls = requests.lock().unwrap();
+        assert!(!calls.is_empty());
+        let users: Vec<&str> = calls[0]
+            .iter()
+            .filter_map(|message| match message {
+                Message::User { content, .. } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect();
+        let clip_one = users
+            .iter()
+            .find(|content| content.starts_with("clip one"))
+            .expect("clip one request copy");
+        assert!(clip_one.contains("read_video(video:1)"), "{clip_one}");
+        assert!(clip_one.contains("read_audio(video:1)"), "{clip_one}");
+        assert!(clip_one.contains("read_video(video:2)"), "{clip_one}");
+        assert!(clip_one.contains("read_audio(video:2)"), "{clip_one}");
+        assert!(
+            clip_one.contains("va") && clip_one.contains("vb"),
+            "{clip_one}"
+        );
+        assert!(
+            clip_one.contains("not automatically understood"),
+            "{clip_one}"
+        );
+        let clip_two = users
+            .iter()
+            .find(|content| content.starts_with("clip two"))
+            .expect("clip two request copy");
+        assert!(clip_two.contains("read_video(video:3)"), "{clip_two}");
+        assert!(clip_two.contains("vc"), "{clip_two}");
+    }
+    let expected = vec![a, b, c];
+    assert_eq!(*video_seen.lock().unwrap(), vec![expected.clone()]);
+    assert_eq!(*audio_seen.lock().unwrap(), vec![expected]);
+    // Persisted history text is never polluted by the request-copy hint.
+    let persisted: Vec<&str> = agent
+        .history()
+        .iter()
+        .filter_map(|entry| match entry {
+            SessionEntry::Message {
+                message: Message::User { content, .. },
+            } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(persisted, vec!["clip one", "clip two", "look"]);
+    assert!(
+        persisted
+            .iter()
+            .all(|content| !content.contains("[video attachments")),
+        "persisted prompt text must stay free of the request-copy hint"
+    );
+}
+
+#[tokio::test]
+async fn video_hints_state_audio_only_and_unavailable_capabilities() {
+    let video = media_video_part("video-hash");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut audio_only = Agent::new(
+        Box::new(MediaScriptedModel {
+            replies: vec![AssistantMessage {
+                content: Some("ok".into()),
+                tool_calls: vec![],
+                reasoning: None,
+            }],
+            requests: requests.clone(),
+            tool_names: Arc::new(Mutex::new(Vec::new())),
+            audio: true,
+            vision: false,
+        }),
+        vec![Box::new(AudioProducerTool {
+            reads: Arc::new(Mutex::new(0)),
+            videos_seen: None,
+        })],
+    );
+    audio_only.restore_history(vec![
+        Message::User {
+            content: "watch".into(),
+            images: vec![],
+            audios: vec![],
+            videos: vec![video.clone()],
+        }
+        .into(),
+    ]);
+    audio_only.run("go".into()).await.unwrap();
+    {
+        let calls = requests.lock().unwrap();
+        let content = calls[0]
+            .iter()
+            .find_map(|message| match message {
+                Message::User { content, .. } if content.starts_with("watch") => Some(content),
+                _ => None,
+            })
+            .expect("annotated video user message");
+        assert!(content.contains("read_audio(video:1)"), "{content}");
+        assert!(
+            content.contains("Frame inspection is unavailable"),
+            "{content}"
+        );
+        assert!(
+            content.contains("not automatically understood"),
+            "{content}"
+        );
+        assert!(!content.contains("call read_video"), "{content}");
+    }
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut unavailable = Agent::new(
+        Box::new(MediaScriptedModel {
+            replies: vec![AssistantMessage {
+                content: Some("ok".into()),
+                tool_calls: vec![],
+                reasoning: None,
+            }],
+            requests: requests.clone(),
+            tool_names: Arc::new(Mutex::new(Vec::new())),
+            audio: false,
+            vision: false,
+        }),
+        vec![],
+    );
+    unavailable.restore_history(vec![
+        Message::User {
+            content: "watch".into(),
+            images: vec![],
+            audios: vec![],
+            videos: vec![video],
+        }
+        .into(),
+    ]);
+    unavailable.run("go".into()).await.unwrap();
+    {
+        let calls = requests.lock().unwrap();
+        let content = calls[0]
+            .iter()
+            .find_map(|message| match message {
+                Message::User { content, .. } if content.starts_with("watch") => Some(content),
+                _ => None,
+            })
+            .expect("annotated unavailable video message");
+        assert!(
+            content.contains("unavailable for this request"),
+            "{content}"
+        );
+        assert!(
+            content.contains("not automatically understood"),
+            "{content}"
+        );
+        assert!(!content.contains("read_video(video:1)"), "{content}");
+        assert!(!content.contains("read_audio(video:1)"), "{content}");
+    }
+}
+
+#[test]
+fn video_hint_without_tools_never_instructs_tool_calls() {
+    let mut messages = vec![Message::User {
+        content: "watch".into(),
+        images: vec![],
+        audios: vec![],
+        videos: vec![media_video_part("video-hash")],
+    }];
+    annotate_video_references(&mut messages, true, true, false, false);
+    match &messages[0] {
+        Message::User { content, .. } => {
+            assert!(
+                content.contains("unavailable for this request"),
+                "{content}"
+            );
+            assert!(
+                content.contains("not automatically understood"),
+                "{content}"
+            );
+            assert!(!content.contains("read_video("), "{content}");
+            assert!(!content.contains("read_audio("), "{content}");
+        }
+        _ => panic!("expected user message"),
+    }
+}
+
+#[tokio::test]
+async fn compaction_video_hint_never_instructs_tool_calls() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::new(
+        Box::new(MediaScriptedModel {
+            replies: vec![
+                AssistantMessage {
+                    content: Some("normal answer".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some(
+                        "Summary of an earlier video request in the conversation.".into(),
+                    ),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+            ],
+            requests: requests.clone(),
+            tool_names: Arc::new(Mutex::new(Vec::new())),
+            audio: true,
+            vision: true,
+        }),
+        vec![
+            Box::new(VideoProducerTool {
+                reads: Arc::new(Mutex::new(0)),
+                videos_seen: Arc::new(Mutex::new(Vec::new())),
+            }),
+            Box::new(AudioProducerTool {
+                reads: Arc::new(Mutex::new(0)),
+                videos_seen: None,
+            }),
+        ],
+    );
+    let mut history = vec![
+        Message::User {
+            content: "old video".into(),
+            images: vec![],
+            audios: vec![],
+            videos: vec![media_video_part("vold")],
+        },
+        Message::Assistant(AssistantMessage {
+            content: Some("early answer".into()),
+            tool_calls: vec![],
+            reasoning: None,
+        }),
+    ];
+    history.extend(filler_turns(10));
+    history.push(Message::User {
+        content: "current video".into(),
+        images: vec![],
+        audios: vec![],
+        videos: vec![media_video_part("vnew")],
+    });
+    agent.restore_history(history.into_iter().map(Into::into).collect());
+
+    // A normal request with the media readers registered DOES instruct the
+    // model to read each numbered video reference.
+    assert_eq!(agent.run("look".into()).await.unwrap(), "normal answer");
+    {
+        let calls = requests.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let content = calls[0]
+            .iter()
+            .find_map(|message| match message {
+                Message::User { content, .. } if content.starts_with("old video") => Some(content),
+                _ => None,
+            })
+            .expect("normal request carries the annotated video message");
+        assert!(content.contains("[video attachments"), "{content}");
+        assert!(content.contains("read_video(video:1)"), "{content}");
+        assert!(content.contains("read_audio(video:1)"), "{content}");
+        assert!(content.contains("vold"), "{content}");
+    }
+
+    // Compaction sends an EMPTY tool list: the same video hint must say the
+    // reference is unavailable instead of pointing at read_video/read_audio.
+    agent.compact().await.unwrap();
+    let calls = requests.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    let compact_request = &calls[1];
+    assert!(compact_request.iter().any(|message| matches!(
+        message,
+        Message::User { content, .. }
+            if content.starts_with("old video")
+                && content.contains("[video attachments")
+                && content.contains("unavailable for this request")
+                && content.contains("vold")
+    )));
+    assert!(compact_request.iter().all(|message| match message {
+        Message::User { content, .. } => {
+            !content.contains("read_video(") && !content.contains("read_audio(")
+        }
+        _ => true,
+    }));
+}
+
+#[cfg(unix)]
+#[test]
+fn media_cache_writes_never_follow_symlinks_and_reads_refuse_them() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let outside = temp.path().join("outside");
+    std::fs::write(&outside, b"outside-content").unwrap();
+
+    // Image write: a planted symlink at the content address is replaced as a
+    // directory entry and the outside target is never touched.
+    let image_bytes = b"image-cache-bytes";
+    let image_hash = image_sha256(image_bytes);
+    symlink(&outside, store.join(&image_hash)).unwrap();
+    store_image_bytes(&store, image_bytes).unwrap();
+    assert_eq!(std::fs::read(&outside).unwrap(), b"outside-content");
+    assert_eq!(
+        load_image_bytes(Some(&store), &image_hash),
+        Some(image_bytes.to_vec())
+    );
+
+    // Image read refuses a symlink even when its target has valid bytes.
+    std::fs::remove_file(store.join(&image_hash)).unwrap();
+    let same_image = temp.path().join("same-image");
+    std::fs::write(&same_image, image_bytes).unwrap();
+    symlink(&same_image, store.join(&image_hash)).unwrap();
+    assert!(load_image_bytes(Some(&store), &image_hash).is_none());
+
+    // Audio write/read use the same no-follow path.
+    let audio_bytes = b"audio-cache-bytes";
+    let audio_hash = audio_sha256(audio_bytes);
+    std::fs::remove_file(store.join(&image_hash)).unwrap();
+    symlink(&outside, store.join(&audio_hash)).unwrap();
+    store_audio_bytes(&store, audio_bytes).unwrap();
+    assert_eq!(std::fs::read(&outside).unwrap(), b"outside-content");
+    assert_eq!(
+        load_audio_bytes(Some(&store), &audio_hash).unwrap(),
+        audio_bytes
+    );
+    std::fs::remove_file(store.join(&audio_hash)).unwrap();
+    let same_audio = temp.path().join("same-audio");
+    std::fs::write(&same_audio, audio_bytes).unwrap();
+    symlink(&same_audio, store.join(&audio_hash)).unwrap();
+    assert!(load_audio_bytes(Some(&store), &audio_hash).is_none());
 }

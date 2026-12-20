@@ -6,6 +6,7 @@ pub mod delegate;
 pub mod link_status;
 pub mod markdown;
 pub mod mcp;
+pub mod media;
 pub mod model;
 pub mod output_receipt;
 mod poll_score;
@@ -23,6 +24,7 @@ pub mod session_sqlite;
 pub mod session_store;
 pub mod tools;
 pub mod tui;
+pub mod video;
 pub mod workspace;
 
 use std::path::{Path, PathBuf};

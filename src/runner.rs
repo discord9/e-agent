@@ -435,6 +435,9 @@ const IMAGE_INPUT_UNSUPPORTED: &str = "当前模型不支持图片输入";
 /// cannot carry audio (the Chat Completions wire).
 const AUDIO_INPUT_UNSUPPORTED: &str = "当前模型不支持音频输入";
 
+/// Explicit rejection text for a video-bearing prompt on a non-vision model.
+const VIDEO_INPUT_UNSUPPORTED: &str = "当前模型不支持视频输入";
+
 /// Durable notice for a QUEUED audio prompt that cannot be consumed because
 /// the currently installed model's wire cannot carry audio: the prompt is
 /// kept out of history but retained in the runner's deferred queue (its
@@ -472,11 +475,115 @@ fn audio_terminated_text(audios: &[AudioPart], result: &SessionResult) -> String
     )
 }
 
+/// Durable notice for a QUEUED video prompt that cannot be consumed because
+/// the currently installed model has no vision capability: the prompt is
+/// kept out of history but retained in the runner's deferred media queue
+/// (its attachment hashes are named here) and consumed automatically after
+/// a switch back to a vision-capable model.
+fn video_deferred_text(videos: &[crate::video::VideoPart]) -> String {
+    let hashes = videos
+        .iter()
+        .map(|video| video.hash.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{VIDEO_INPUT_UNSUPPORTED}：含视频的排队消息未发送（附件 {hashes} 已保留；切换到支持视觉的模型后会自动重试）"
+    )
+}
+
+/// Durable notice for a HELD (deferred) video prompt discarded at a terminal
+/// boundary: it was never sent and cannot be retried. Names hashes only.
+fn video_terminated_text(videos: &[crate::video::VideoPart], result: &SessionResult) -> String {
+    let hashes = videos
+        .iter()
+        .map(|video| video.hash.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let outcome = match result {
+        SessionResult::Completed(_) => "会话已结束",
+        SessionResult::Failed(_) => "会话已失败结束",
+        SessionResult::Cancelled => "会话已取消",
+        SessionResult::Closed => "会话连接已关闭",
+    };
+    format!(
+        "{VIDEO_INPUT_UNSUPPORTED}：含视频的排队消息未发送（附件 {hashes} 未发送，{outcome}，无法重试）"
+    )
+}
+
+/// Durable notice for a QUEUED image prompt held together with audio/video
+/// that cannot be consumed because the current model lacks a required
+/// capability. The whole prompt is deferred (never just an image error).
+fn image_deferred_text(images: &[ImagePart]) -> String {
+    let hashes = images
+        .iter()
+        .map(|image| image.hash.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{IMAGE_INPUT_UNSUPPORTED}：含图片的排队消息未发送（附件 {hashes} 已保留；切换到支持视觉的模型后会自动重试）"
+    )
+}
+
+enum MediaPromptDecision {
+    Commit,
+    /// Pure-image prompt on a non-vision model: preserve the historical
+    /// rejection behavior (durable error, consumed, not deferred).
+    RejectImage,
+    /// A mixed/audio/video prompt missing at least one required capability:
+    /// hold the WHOLE prompt so a model switch can consume it intact.
+    Defer(String),
+}
+
+/// Decide what to do with one queued prompt in a media batch. Pure-image
+/// prompts keep the legacy non-vision rejection; any prompt that needs a
+/// missing capability and is not purely an image prompt (audio, video, or
+/// image combined with another medium) is deferred whole with a durable
+/// notice naming its retained attachment hashes.
+fn classify_media_prompt(
+    images: &[ImagePart],
+    audios: &[AudioPart],
+    videos: &[crate::video::VideoPart],
+    vision: bool,
+    audio: bool,
+) -> MediaPromptDecision {
+    let has_images = !images.is_empty();
+    let has_audios = !audios.is_empty();
+    let has_videos = !videos.is_empty();
+    let needs_vision = has_images || has_videos;
+    let needs_audio = has_audios;
+    let vision_ok = vision || !needs_vision;
+    let audio_ok = audio || !needs_audio;
+    if vision_ok && audio_ok {
+        return MediaPromptDecision::Commit;
+    }
+    if has_images && !has_audios && !has_videos && !vision {
+        return MediaPromptDecision::RejectImage;
+    }
+    let mut notices = Vec::new();
+    if !vision_ok {
+        if has_images {
+            notices.push(image_deferred_text(images));
+        }
+        if has_videos {
+            notices.push(video_deferred_text(videos));
+        }
+    }
+    if !audio_ok {
+        notices.push(audio_deferred_text(audios));
+    }
+    MediaPromptDecision::Defer(notices.join("\n"))
+}
+
 /// Display label for a queued prompt: a media-only prompt has no text, so
 /// the queue projection names its attachments instead of rendering a blank
 /// row.
-fn queued_prompt_text(text: &str, images: &[ImagePart], audios: &[AudioPart]) -> String {
-    if !text.trim().is_empty() || (images.is_empty() && audios.is_empty()) {
+fn queued_prompt_text(
+    text: &str,
+    images: &[ImagePart],
+    audios: &[AudioPart],
+    videos: &[crate::video::VideoPart],
+) -> String {
+    if !text.trim().is_empty() || (images.is_empty() && audios.is_empty() && videos.is_empty()) {
         return text.to_owned();
     }
     let mut label = String::new();
@@ -495,6 +602,16 @@ fn queued_prompt_text(text: &str, images: &[ImagePart], audios: &[AudioPart]) ->
             "[{} audio clip{}]",
             audios.len(),
             if audios.len() == 1 { "" } else { "s" }
+        ));
+    }
+    if !videos.is_empty() {
+        if !label.is_empty() {
+            label.push(' ');
+        }
+        label.push_str(&format!(
+            "[{} video{}]",
+            videos.len(),
+            if videos.len() == 1 { "" } else { "s" }
         ));
     }
     label
@@ -755,6 +872,16 @@ pub enum SessionCommand {
         text: String,
         images: Vec<ImagePart>,
         audios: Vec<AudioPart>,
+    },
+    /// A prompt with a video reference attached (alone or together with
+    /// image/audio references). Existing media-only callers keep
+    /// `PromptWithMedia`; this variant carries videos. The runner preserves
+    /// videos across queued model switches.
+    PromptWithAttachments {
+        text: String,
+        images: Vec<ImagePart>,
+        audios: Vec<AudioPart>,
+        videos: Vec<crate::video::VideoPart>,
     },
     Cancel,
     Compact,
@@ -1279,7 +1406,7 @@ impl SessionHandle {
     }
 
     pub fn prompt(&self, prompt: impl Into<String>) {
-        self.prompt_inner(prompt.into(), Vec::new(), Vec::new());
+        self.prompt_inner(prompt.into(), Vec::new(), Vec::new(), Vec::new());
     }
 
     /// Submit a web prompt atomically. While waiting for root user input the
@@ -1311,7 +1438,22 @@ impl SessionHandle {
         images: Vec<ImagePart>,
         audios: Vec<AudioPart>,
     ) -> PromptSubmission {
-        if images.is_empty() && audios.is_empty() {
+        self.submit_prompt_with_attachments(prompt, images, audios, Vec::new())
+    }
+
+    /// Submit a plain prompt carrying image, audio, and/or video references.
+    /// Video references require a vision-capable model. Attachments are only
+    /// valid on an ordinary prompt: they never answer a waiting question,
+    /// never ride a `call_id`, and a model that cannot consume the medium
+    /// refuses them explicitly instead of silently dropping them.
+    pub fn submit_prompt_with_attachments(
+        &self,
+        prompt: String,
+        images: Vec<ImagePart>,
+        audios: Vec<AudioPart>,
+        videos: Vec<crate::video::VideoPart>,
+    ) -> PromptSubmission {
+        if images.is_empty() && audios.is_empty() && videos.is_empty() {
             return self.submit_prompt_with_call_id(None, prompt);
         }
         let mut shared = self.shared.lock().unwrap();
@@ -1320,7 +1462,7 @@ impl SessionHandle {
         }
         if shared.waiting_input.is_some() {
             return PromptSubmission::Invalid(
-                if audios.is_empty() {
+                if audios.is_empty() && videos.is_empty() {
                     "images cannot answer a waiting question"
                 } else {
                     "attachments cannot answer a waiting question"
@@ -1333,13 +1475,25 @@ impl SessionHandle {
                 "当前模型不支持图片输入 (model does not support image input)".to_owned(),
             );
         }
+        if !videos.is_empty() && !shared.supports_vision {
+            return PromptSubmission::Invalid(
+                "当前模型不支持视频输入 (model does not support video input; video references require a vision-capable model)".to_owned(),
+            );
+        }
         if !audios.is_empty() && !shared.supports_audio {
             return PromptSubmission::Invalid(
                 "当前模型不支持音频输入 (model does not support audio input)".to_owned(),
             );
         }
-        let label = queued_prompt_text(&prompt, &images, &audios);
-        let command = if audios.is_empty() {
+        let label = queued_prompt_text(&prompt, &images, &audios, &videos);
+        let command = if !videos.is_empty() {
+            SessionCommand::PromptWithAttachments {
+                text: prompt,
+                images,
+                audios,
+                videos,
+            }
+        } else if audios.is_empty() {
             SessionCommand::PromptWithImages {
                 text: prompt,
                 images,
@@ -1603,7 +1757,7 @@ impl SessionHandle {
     /// Queue a prompt with an image attached; the image rides along as a
     /// reference on the resulting `Message::User`.
     pub fn prompt_with_image(&self, prompt: impl Into<String>, image: ImagePart) {
-        self.prompt_inner(prompt.into(), vec![image], Vec::new());
+        self.prompt_inner(prompt.into(), vec![image], Vec::new(), Vec::new());
     }
 
     /// Queue a prompt with audio and/or image references attached.
@@ -1613,10 +1767,29 @@ impl SessionHandle {
         images: Vec<ImagePart>,
         audios: Vec<AudioPart>,
     ) {
-        self.prompt_inner(prompt.into(), images, audios);
+        self.prompt_inner(prompt.into(), images, audios, Vec::new());
     }
 
-    fn prompt_inner(&self, prompt: String, images: Vec<ImagePart>, audios: Vec<AudioPart>) {
+    /// Queue a prompt with image, audio, and/or video references attached.
+    /// Video-only prompts are allowed; videos ride on `Message::User.videos`
+    /// and survive a queued model switch.
+    pub fn prompt_with_attachments(
+        &self,
+        prompt: impl Into<String>,
+        images: Vec<ImagePart>,
+        audios: Vec<AudioPart>,
+        videos: Vec<crate::video::VideoPart>,
+    ) {
+        self.prompt_inner(prompt.into(), images, audios, videos);
+    }
+
+    fn prompt_inner(
+        &self,
+        prompt: String,
+        images: Vec<ImagePart>,
+        audios: Vec<AudioPart>,
+        videos: Vec<crate::video::VideoPart>,
+    ) {
         let mut shared = self.shared.lock().unwrap();
         // A waiting request is answerable only through the structured Web
         // entrance; never let another frontend turn it into a normal prompt.
@@ -1626,9 +1799,16 @@ impl SessionHandle {
         if !shared.commands_open || self.commands.is_closed() {
             return;
         }
-        let label = queued_prompt_text(&prompt, &images, &audios);
-        let command = if images.is_empty() && audios.is_empty() {
+        let label = queued_prompt_text(&prompt, &images, &audios, &videos);
+        let command = if images.is_empty() && audios.is_empty() && videos.is_empty() {
             SessionCommand::Prompt(prompt)
+        } else if !videos.is_empty() {
+            SessionCommand::PromptWithAttachments {
+                text: prompt,
+                images,
+                audios,
+                videos,
+            }
         } else if audios.is_empty() {
             SessionCommand::PromptWithImages {
                 text: prompt,
@@ -2042,6 +2222,15 @@ enum PendingCommand {
         /// `Message::User.audios`. Only references (hash + MIME + format)
         /// are queued, never bytes.
         audios: Vec<AudioPart>,
+        /// Video references attached to this prompt; become
+        /// `Message::User.videos`. Only references (hash + MIME) are queued,
+        /// never bytes; preserved across queued model switches.
+        videos: Vec<crate::video::VideoPart>,
+        /// `None` for a normal queued prompt. On the FIRST actual deferral
+        /// this gets the next FIFO sequence number; a released prompt that is
+        /// deferred again keeps its original value, so releases across
+        /// multiple capability changes cannot reorder deferred prompts.
+        deferred_order: Option<u64>,
     },
     Compact,
     Goal(GoalCommand),
@@ -2103,12 +2292,14 @@ pub struct SessionRunner {
     /// wire cannot send. They are not consumed (a durable error was already
     /// recorded) and stay out of `pending` so no turn spins on them; they
     /// move back to the front of `pending` as soon as an audio-capable model
-    /// is installed (see [`Self::release_deferred_audio_prompts`]). If the
+    /// is installed (see [`Self::release_deferred_media_prompts`]). If the
     /// session terminates while any are still held, the shared terminal
     /// path ([`Self::finalize_when_idle`]) records one durable + live error
     /// per held prompt naming its attachment hashes before publishing
-    /// Finished (see [`Self::fail_deferred_audio_prompts`]).
-    deferred_audio_prompts: VecDeque<PendingCommand>,
+    /// Finished (see [`Self::fail_deferred_media_prompts`]).
+    deferred_media_prompts: VecDeque<PendingCommand>,
+    /// Next FIFO order assigned on a prompt's FIRST actual deferral.
+    next_deferred_order: u64,
     pending_web_attaches: Vec<oneshot::Sender<WebAttach>>,
     policy: IdlePolicy,
     last_answer: Option<String>,
@@ -2505,7 +2696,8 @@ impl SessionRunner {
                 bootstrap_projection_pending: true,
                 commands,
                 pending: VecDeque::new(),
-                deferred_audio_prompts: VecDeque::new(),
+                deferred_media_prompts: VecDeque::new(),
+                next_deferred_order: 0,
                 pending_web_attaches: Vec::new(),
                 policy,
                 last_answer: None,
@@ -2936,6 +3128,8 @@ impl SessionRunner {
                 queued: false,
                 images: Vec::new(),
                 audios: Vec::new(),
+                videos: Vec::new(),
+                deferred_order: None,
             });
         }
         SessionTask {
@@ -2969,11 +3163,13 @@ impl SessionRunner {
                         content,
                         images,
                         audios,
+                        videos,
                     },
             } => Some(AgentEvent::UserPrompt {
                 text: content.clone(),
                 images: images.clone(),
                 audios: audios.clone(),
+                videos: videos.clone(),
             }),
             SessionEntry::BackgroundCompletion {
                 id,
@@ -3037,8 +3233,8 @@ impl SessionRunner {
         let vision = self.agent.supports_vision();
         let audio = self.agent.supports_audio();
         let media_batch = batch.iter().any(|command| {
-            matches!(command, PendingCommand::Prompt { images, audios, .. }
-                if !images.is_empty() || !audios.is_empty())
+            matches!(command, PendingCommand::Prompt { images, audios, videos, .. }
+                if !images.is_empty() || !audios.is_empty() || !videos.is_empty())
         });
         let mut entries = Vec::with_capacity(batch.len());
         let mut accepted_any = false;
@@ -3048,32 +3244,33 @@ impl SessionRunner {
                     text,
                     images,
                     audios,
+                    videos,
                     ..
                 } = command
                 else {
                     unreachable!("take_prompt_batch yields only Prompt commands")
                 };
-                if !images.is_empty() && !vision {
-                    entries.push(SessionEntry::Error {
-                        text: IMAGE_INPUT_UNSUPPORTED.to_owned(),
-                    });
-                } else if !audios.is_empty() && !audio {
-                    // Not consumed: the durable error names the retained
-                    // attachment hashes, and the prompt itself is held in
-                    // `deferred_audio_prompts` for a compatible model switch.
-                    entries.push(SessionEntry::Error {
-                        text: audio_deferred_text(audios),
-                    });
-                } else {
-                    accepted_any = true;
-                    entries.push(
-                        Message::User {
-                            content: text.clone(),
-                            images: images.clone(),
-                            audios: audios.clone(),
-                        }
-                        .into(),
-                    );
+                match classify_media_prompt(images, audios, videos, vision, audio) {
+                    MediaPromptDecision::Commit => {
+                        accepted_any = true;
+                        entries.push(
+                            Message::User {
+                                content: text.clone(),
+                                images: images.clone(),
+                                audios: audios.clone(),
+                                videos: videos.clone(),
+                            }
+                            .into(),
+                        );
+                    }
+                    MediaPromptDecision::RejectImage => {
+                        entries.push(SessionEntry::Error {
+                            text: IMAGE_INPUT_UNSUPPORTED.to_owned(),
+                        });
+                    }
+                    MediaPromptDecision::Defer(text) => {
+                        entries.push(SessionEntry::Error { text });
+                    }
                 }
             }
         } else {
@@ -3090,6 +3287,7 @@ impl SessionRunner {
                     content: prompts.join("\n\n"),
                     images: Vec::new(),
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 }
                 .into(),
             );
@@ -3110,6 +3308,8 @@ impl SessionRunner {
                 queued,
                 images,
                 audios,
+                videos,
+                deferred_order,
             } = command
             else {
                 unreachable!("take_prompt_batch yields only Prompt commands")
@@ -3120,44 +3320,112 @@ impl SessionRunner {
                 // clears the placeholder of a rejected image-only prompt.
                 shared.emit_presentation(AgentEvent::PromptConsumed);
             }
-            if media_batch && !images.is_empty() && !vision {
-                shared.emit_durable(AgentEvent::Error(IMAGE_INPUT_UNSUPPORTED.to_owned()));
-            } else if media_batch && !audios.is_empty() && !audio {
-                shared.emit_durable(AgentEvent::Error(audio_deferred_text(&audios)));
-                // Held, not consumed: requeued after a compatible switch.
-                self.deferred_audio_prompts
-                    .push_back(PendingCommand::Prompt {
+            if media_batch {
+                match classify_media_prompt(&images, &audios, &videos, vision, audio) {
+                    MediaPromptDecision::Commit => shared.emit_durable(AgentEvent::UserPrompt {
                         text,
-                        queued: false,
                         images,
                         audios,
-                    });
+                        videos,
+                    }),
+                    MediaPromptDecision::RejectImage => {
+                        shared.emit_durable(AgentEvent::Error(IMAGE_INPUT_UNSUPPORTED.to_owned()))
+                    }
+                    MediaPromptDecision::Defer(error) => {
+                        shared.emit_durable(AgentEvent::Error(error));
+                        // Held whole, not consumed: requeued once a model
+                        // with every required capability is installed. A
+                        // first deferral takes the next FIFO order; a
+                        // re-deferred released prompt keeps its original one.
+                        let deferred_order = deferred_order.unwrap_or_else(|| {
+                            let order = self.next_deferred_order;
+                            self.next_deferred_order = self.next_deferred_order.wrapping_add(1);
+                            order
+                        });
+                        self.deferred_media_prompts
+                            .push_back(PendingCommand::Prompt {
+                                text,
+                                queued: false,
+                                images,
+                                audios,
+                                videos,
+                                deferred_order: Some(deferred_order),
+                            });
+                    }
+                }
             } else {
                 shared.emit_durable(AgentEvent::UserPrompt {
                     text,
                     images,
                     audios,
+                    videos,
                 });
             }
         }
         Ok(accepted_any)
     }
 
-    /// Move deferred audio prompts back to the front of the pending queue
-    /// once the installed model's wire can carry audio again. Their durable
-    /// error (naming the retained attachment hashes) was already recorded
-    /// when they were deferred; consuming them now commits the normal
-    /// `Message::User` with the original references.
-    fn release_deferred_audio_prompts(&mut self) {
-        if self.deferred_audio_prompts.is_empty() || !self.agent.supports_audio() {
+    /// Move deferred media prompts back to the front of the pending queue
+    /// once the installed model can consume every medium the prompt carries
+    /// (audio requires `supports_audio`, videos require `supports_vision`).
+    /// Their durable error (naming the retained attachment hashes) was
+    /// already recorded when they were deferred; consuming them now commits
+    /// the normal `Message::User` with the original references.
+    fn release_deferred_media_prompts(&mut self) {
+        if self.deferred_media_prompts.is_empty() {
             return;
         }
-        while let Some(command) = self.deferred_audio_prompts.pop_back() {
+        let vision = self.agent.supports_vision();
+        let audio = self.agent.supports_audio();
+        let mut remaining = VecDeque::new();
+        let mut ready = Vec::new();
+        while let Some(command) = self.deferred_media_prompts.pop_front() {
+            let PendingCommand::Prompt {
+                images,
+                audios,
+                videos,
+                ..
+            } = &command
+            else {
+                unreachable!("only Prompt commands are ever deferred")
+            };
+            let needs_audio = !audios.is_empty();
+            let needs_vision = !videos.is_empty() || !images.is_empty();
+            if (audio || !needs_audio) && (vision || !needs_vision) {
+                ready.push(command);
+            } else {
+                remaining.push_back(command);
+            }
+        }
+        self.deferred_media_prompts = remaining;
+        if ready.is_empty() {
+            return;
+        }
+        // Only the contiguous released-deferred prefix at the front of
+        // `pending` participates; unrelated normal commands are never moved.
+        let mut released = Vec::new();
+        while matches!(
+            self.pending.front(),
+            Some(PendingCommand::Prompt {
+                deferred_order: Some(_),
+                ..
+            })
+        ) {
+            if let Some(command) = self.pending.pop_front() {
+                released.push(command);
+            }
+        }
+        released.extend(ready);
+        released.sort_by_key(|command| match command {
+            PendingCommand::Prompt { deferred_order, .. } => deferred_order.unwrap_or(u64::MAX),
+            _ => u64::MAX,
+        });
+        for command in released.into_iter().rev() {
             self.pending.push_front(command);
         }
     }
 
-    /// Terminal boundary for still-held deferred audio prompts (session
+    /// Terminal boundary for still-held deferred media prompts (session
     /// finished / closed / cancelled): drain the deferred queue and record
     /// one durable + live `Error` per held prompt naming its attachment
     /// hashes and stating it was never sent and cannot be retried. This is
@@ -3165,13 +3433,22 @@ impl SessionRunner {
     /// termination variant flushes before publishing `Finished`; nothing is
     /// faked as a committed prompt or a successful model turn, and draining
     /// makes a second finalize attempt a no-op (no duplicate errors).
-    async fn fail_deferred_audio_prompts(&mut self, result: &SessionResult) {
-        while let Some(command) = self.deferred_audio_prompts.pop_front() {
-            let PendingCommand::Prompt { audios, .. } = command else {
+    async fn fail_deferred_media_prompts(&mut self, result: &SessionResult) {
+        while let Some(command) = self.deferred_media_prompts.pop_front() {
+            let PendingCommand::Prompt { audios, videos, .. } = command else {
                 unreachable!("only Prompt commands are ever deferred")
             };
-            self.commit_error(audio_terminated_text(&audios, result))
-                .await;
+            let text = match (audios.is_empty(), videos.is_empty()) {
+                (false, true) => audio_terminated_text(&audios, result),
+                (true, false) => video_terminated_text(&videos, result),
+                (false, false) => format!(
+                    "{}\n{}",
+                    audio_terminated_text(&audios, result),
+                    video_terminated_text(&videos, result)
+                ),
+                (true, true) => continue,
+            };
+            self.commit_error(text).await;
         }
     }
 
@@ -3676,18 +3953,24 @@ impl SessionRunner {
         notice: &mut Option<Notice>,
         cite: &mut Option<(String, String)>,
     ) -> anyhow::Result<Steering> {
-        let (tool_text, images) = match &result {
-            Ok(output) => (output.content.clone(), output.images.clone()),
-            Err(error) => (error.clone(), Vec::new()),
+        let (tool_text, images, audios) = match &result {
+            Ok(output) => (
+                output.content.clone(),
+                output.images.clone(),
+                output.audios.clone(),
+            ),
+            Err(error) => (error.clone(), Vec::new(), Vec::new()),
         };
         let is_error = result.is_err();
         let score_text = tool_text.clone();
         let event_images = images.clone();
+        let event_audios = audios.clone();
         let entry = Message::Tool {
             call_id: call.id.clone(),
             name: call.name.clone(),
             content: tool_text.clone(),
             images,
+            audios,
             is_error,
             synthetic: false,
         }
@@ -3701,6 +3984,7 @@ impl SessionRunner {
                 is_error,
                 content: tool_text,
                 images: event_images,
+                audios: event_audios,
                 call_id: Some(call.id.clone()),
             });
         let steering = self.intake_after_operation(Vec::new());
@@ -3989,7 +4273,7 @@ impl SessionRunner {
         // the session finishes: surface a durable + live Error naming the
         // attachment hashes BEFORE publishing Finished (never a silent drop,
         // never a fake UserPrompt/model success).
-        self.fail_deferred_audio_prompts(&result).await;
+        self.fail_deferred_media_prompts(&result).await;
         let mut shared = self.shared.lock().unwrap();
         Self::publish_finished(&mut shared, result);
         true
@@ -4081,6 +4365,8 @@ impl SessionRunner {
                     queued: true,
                     images: Vec::new(),
                     audios: Vec::new(),
+                    videos: Vec::new(),
+                    deferred_order: None,
                 });
                 Steering::None
             }
@@ -4091,6 +4377,8 @@ impl SessionRunner {
                     queued: true,
                     images,
                     audios: Vec::new(),
+                    videos: Vec::new(),
+                    deferred_order: None,
                 });
                 Steering::None
             }
@@ -4105,6 +4393,25 @@ impl SessionRunner {
                     queued: true,
                     images,
                     audios,
+                    videos: Vec::new(),
+                    deferred_order: None,
+                });
+                Steering::None
+            }
+            SessionCommand::PromptWithAttachments {
+                text,
+                images,
+                audios,
+                videos,
+            } => {
+                self.armed_trigger = None;
+                self.pending.push_back(PendingCommand::Prompt {
+                    text,
+                    queued: true,
+                    images,
+                    audios,
+                    videos,
+                    deferred_order: None,
                 });
                 Steering::None
             }
@@ -4128,9 +4435,6 @@ impl SessionRunner {
                 // Instant, not queued: the new model applies to the next
                 // model call (a call already in flight keeps its model).
                 self.agent.set_model(model, context_window);
-                // A different model sees a different context: the rounds the
-                // wait detectors were citing no longer exist for it.
-                self.poll_watch.invalidate();
                 // The live routing identity a fork child must inherit; the
                 // request head captured at build time is stale from here on.
                 // `shared.supports_vision` is deliberately NOT written here:
@@ -4140,6 +4444,14 @@ impl SessionRunner {
                 // consumption checks use that latest enqueued value, while
                 // the commit gate checks the actually installed model.
                 self.shared.lock().unwrap().live_model = Some((profile, context_window));
+                // A different model sees a different context: the rounds the
+                // wait detectors were citing no longer exist for it.
+                self.poll_watch.invalidate();
+                // Compatibility release happens ONCE per drain / buffered
+                // switch batch using the FINAL installed capabilities (see
+                // `drain_ready_commands` / `apply_pending_model_switches`):
+                // releasing after each individual install could reorder
+                // deferred prompts when one drain carries several switches.
                 Steering::None
             }
             SessionCommand::Cancel => {
@@ -4386,6 +4698,10 @@ impl SessionRunner {
             released |= matches!(command, SessionCommand::Cancel);
             self.queue(command);
         }
+        // A SwitchModel drained above may have restored a capability: release
+        // compatible deferred media prompts BEFORE any caller checks has_work,
+        // waits for input, or consumes a newly queued prompt in this same turn.
+        self.release_deferred_media_prompts();
         if released {
             self.release_steering()
         } else {
@@ -4414,6 +4730,9 @@ impl SessionRunner {
             released |= matches!(command, SessionCommand::Cancel);
             self.queue(command);
         }
+        // Do NOT release between buffered and channel switches: the drain
+        // below applies every ready channel command first and releases
+        // compatible deferred prompts once with the final capabilities.
         released |= self.drain_ready_commands() != Steering::None;
         if released {
             self.release_steering()
@@ -4467,6 +4786,10 @@ impl SessionRunner {
                 other => deferred.push(other),
             }
         }
+        // Buffered switches all apply together. Deferred prompts are NOT
+        // released here: the caller queues the remaining buffered commands
+        // and drains channel commands, then the drain releases ONCE against
+        // the final installed capabilities (preserving original FIFO).
         deferred
     }
 
@@ -4743,7 +5066,10 @@ impl SessionRunner {
 
     async fn run(&mut self) {
         loop {
-            self.release_deferred_audio_prompts();
+            // Deferred media prompts are released by `drain_ready_commands`
+            // (after all buffered + channel commands are applied) and never
+            // before an await: an intermediate release could later be
+            // reordered by a second capability change before consumption.
             self.flush_goal_continuation_fact().await;
             // An armed Goal has a single precedence boundary: commands that
             // are already ready get first refusal. Compact/Goal commands are
@@ -5238,7 +5564,6 @@ impl SessionRunner {
                 // chains deliberately do not reset here.
                 self.poll_watch.start_turn();
             }
-            let specs = self.agent.tool_specs();
             // A valid answer is human-owned work required to complete the
             // already-committed tool call. It may make one (or more tool-
             // coupled) model rounds even when the Goal driver's cap stopped.
@@ -5331,6 +5656,11 @@ impl SessionRunner {
                     }
                 }
                 self.prepare_web_attach();
+                // Tool schemas follow the CURRENT model for every provider
+                // request, so a runtime SwitchModel (including one applied
+                // mid-turn, while a tool or the previous round was in
+                // flight) changes the exposed tools on the very next round.
+                let specs = self.agent.tool_specs();
                 // One round per provider request: the index a notice cites.
                 let poll_round = self.poll_watch.begin_round();
                 let waited =
@@ -5631,6 +5961,7 @@ impl SessionRunner {
                                     name: call.name.clone(),
                                     content: error.clone(),
                                     images: Vec::new(),
+                                    audios: Vec::new(),
                                     is_error: true,
                                     synthetic: false,
                                 }
@@ -5658,6 +5989,7 @@ impl SessionRunner {
                                         is_error: true,
                                         content: error,
                                         images: Vec::new(),
+                                        audios: Vec::new(),
                                         call_id: Some(call.id.clone()),
                                     });
                                 continue;
@@ -5727,6 +6059,7 @@ impl SessionRunner {
                                     name: call.name.clone(),
                                     content: content.clone(),
                                     images: Vec::new(),
+                                    audios: Vec::new(),
                                     is_error,
                                     synthetic: false,
                                 }
@@ -5757,6 +6090,7 @@ impl SessionRunner {
                                         is_error,
                                         content,
                                         images: Vec::new(),
+                                        audios: Vec::new(),
                                         call_id: Some(call.id.clone()),
                                     });
                                 let steering = self.intake_after_operation(waited.pending);
@@ -6011,9 +6345,15 @@ impl SessionRunner {
                     // vision model regains them. The poll-guard sentinel is
                     // mapped to the model-facing POLL_ERROR text here so it
                     // never enters the durable entry or the UI.
-                    let (tool_text, images) = match &result {
-                        Ok(output) => (output.content.clone(), output.images.clone()),
-                        Err(error) => (tool_error_content(error).to_owned(), Vec::new()),
+                    let (tool_text, images, audios) = match &result {
+                        Ok(output) => (
+                            output.content.clone(),
+                            output.images.clone(),
+                            output.audios.clone(),
+                        ),
+                        Err(error) => {
+                            (tool_error_content(error).to_owned(), Vec::new(), Vec::new())
+                        }
                     };
                     let is_error = result.is_err();
                     let entry = Message::Tool {
@@ -6021,6 +6361,7 @@ impl SessionRunner {
                         name: call.name.clone(),
                         content: tool_text.clone(),
                         images: images.clone(),
+                        audios: audios.clone(),
                         is_error,
                         synthetic: false,
                     }
@@ -6053,6 +6394,7 @@ impl SessionRunner {
                             is_error,
                             content: tool_text,
                             images,
+                            audios,
                             call_id: Some(call.id.clone()),
                         });
                     // A release that raced the tool's own completion: the
@@ -6362,11 +6704,13 @@ fn entry_event(entry: &SessionEntry) -> Option<AgentEvent> {
                     content,
                     images,
                     audios,
+                    videos,
                 },
         } => Some(AgentEvent::UserPrompt {
             text: content.clone(),
             images: images.clone(),
             audios: audios.clone(),
+            videos: videos.clone(),
         }),
         SessionEntry::Message {
             message: Message::Assistant(message),
@@ -6377,6 +6721,7 @@ fn entry_event(entry: &SessionEntry) -> Option<AgentEvent> {
                     call_id,
                     content,
                     images,
+                    audios,
                     is_error,
                     ..
                 },
@@ -6384,6 +6729,7 @@ fn entry_event(entry: &SessionEntry) -> Option<AgentEvent> {
             is_error: *is_error,
             content: content.clone(),
             images: images.clone(),
+            audios: audios.clone(),
             call_id: Some(call_id.clone()),
         }),
         SessionEntry::Compaction { summary, .. } => {

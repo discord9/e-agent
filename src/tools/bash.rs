@@ -311,6 +311,7 @@ impl Tool for Bash {
                     ToolOutput {
                         content: receipt,
                         images: Vec::new(),
+                        audios: Vec::new(),
                         background_started: true,
                     }
                 });
@@ -356,6 +357,7 @@ impl Tool for Bash {
                         "{receipt}\nThe command exceeded the {seconds}s foreground threshold and is now running in the background."
                     ),
                     images: Vec::new(),
+                    audios: Vec::new(),
                     background_started: true,
                 })
             }

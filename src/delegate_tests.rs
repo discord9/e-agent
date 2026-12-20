@@ -1023,6 +1023,7 @@ async fn resume_rejects_a_still_running_subagent_session() {
                 content: "earlier task".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         )],
     )
@@ -1106,6 +1107,7 @@ async fn resume_recovers_own_rows_and_ignores_inbound_parent_rows() {
                 content: "earlier task".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         )],
     )
@@ -1175,6 +1177,7 @@ fn resume_loads_the_previous_transcript_as_starting_context() {
             content: "earlier task".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }),
         crate::agent::SessionEntry::from(crate::agent::Message::Assistant(
             crate::agent::AssistantMessage {
@@ -1409,6 +1412,7 @@ async fn seed_subagent_session(root: &std::path::Path, id: &str, role: Option<&s
                 content: "earlier task".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         )],
     )
@@ -1730,6 +1734,7 @@ async fn resume_restores_pre_compaction_goal_continuation_stop_display() {
                 content: "earlier task".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }),
             crate::agent::SessionEntry::from(crate::agent::Message::Assistant(AssistantMessage {
                 content: Some("earlier answer".into()),
@@ -1966,6 +1971,7 @@ async fn resume_without_role_uses_hot_reloaded_subagent_model() {
                 content: "earlier task".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         )],
     )
@@ -2924,6 +2930,7 @@ async fn btw_unwritable_record_root_does_not_abort_live_child() {
                 content: "main question".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         },
         AgentEntry::Message {
@@ -3082,6 +3089,7 @@ async fn resume_replays_scrollback_into_session_sink() {
             content: "earlier task".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }),
         crate::agent::SessionEntry::from(crate::agent::Message::Assistant(
             crate::agent::AssistantMessage {
@@ -3191,6 +3199,7 @@ fn btw_fork_own_entries_are_marker_and_notice_only() {
             content: text.into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     };
     assert!(crate::agent::fork_prefix(&[user("only a question")], None).is_err());
@@ -3217,6 +3226,7 @@ async fn spawn_btw_subagent_forks_history_and_registers_persistent_subagent() {
                 content: "main question".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         },
         AgentEntry::Message {
@@ -3333,6 +3343,7 @@ async fn spawn_btw_subagent_forks_history_and_registers_persistent_subagent() {
                 content: "side question".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         }
     );
@@ -4020,6 +4031,7 @@ async fn sibling_delegates_share_resume_admission_and_release_on_entry_drop() {
                 content: "previous".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         )],
     )
@@ -4279,6 +4291,7 @@ async fn btw_child_suspends_fresh_automatic_goal_until_completion_commits() {
             content: "hello".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }),
         crate::agent::SessionEntry::from(Message::Assistant(AssistantMessage {
             content: Some("hi".into()),
@@ -4495,6 +4508,7 @@ fn seed_fork_parent(root: &std::path::Path, session: &str) {
                 content: "parent question".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         },
         AgentEntry::Message {
@@ -4525,6 +4539,7 @@ fn seed_copy_based_fork(root: &std::path::Path, session: &str) {
                     content: "parent question".into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
             },
             AgentEntry::Message {
@@ -4793,6 +4808,7 @@ async fn fork_spawn_writes_only_the_marker_and_loads_the_parent_prefix() {
                 content: format!("parent q{i}"),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         });
         parent_entries.push(AgentEntry::Message {
@@ -4884,6 +4900,7 @@ async fn fork_spawn_writes_only_the_marker_and_loads_the_parent_prefix() {
                 content: "parent late".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         }],
     )
@@ -5270,6 +5287,7 @@ fn parent_user() -> crate::agent::SessionEntry {
             content: "parent question".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     }
 }
@@ -6009,6 +6027,7 @@ fn fork_session_keeps_the_git_guard_over_an_opting_out_role() {
                 content: "hi".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         }],
         locations: vec![None],
@@ -6134,6 +6153,7 @@ async fn fork_origin_probe_covers_both_layouts_and_any_compaction() {
                     content: "hi".into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
             },
             crate::agent::SessionEntry::Message {
@@ -6144,6 +6164,7 @@ async fn fork_origin_probe_covers_both_layouts_and_any_compaction() {
                     images: vec![],
                     is_error: false,
                     synthetic: false,
+                    audios: Vec::new(),
                 },
             },
         ],
@@ -6384,6 +6405,7 @@ async fn fork_of_an_uncompacted_fork_keeps_the_ancestor_turn() {
                     content: "mid question".into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
             },
             crate::agent::SessionEntry::Message {
@@ -8098,6 +8120,7 @@ async fn btw_fork_never_notifies_the_parent() {
                     content: "main question".into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
             },
             AgentEntry::Message {

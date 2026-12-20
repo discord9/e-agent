@@ -896,10 +896,13 @@
     background: var(--base2);
   }
 
-  /* 用户消息附带的音频引用只做纯文字提示（不回显、不内嵌播放器）。 */
-  .msg-audio-note { color: var(--base01); }
-  .msg-audio-note .who { color: var(--base01); }
-  .msg-audio-note .msg-body { color: var(--base01); }
+  /* 用户消息附带的音频/视频引用只做纯文字提示（不回显、不内嵌播放器，无下载端点）。 */
+  .msg-audio-note,
+  .msg-video-note { color: var(--base01); }
+  .msg-audio-note .who,
+  .msg-video-note .who { color: var(--base01); }
+  .msg-audio-note .msg-body,
+  .msg-video-note .msg-body { color: var(--base01); }
 
   .msg-assistant .who { color: var(--green); }
 
@@ -1017,6 +1020,12 @@
   }
   .tool-card .tool-result.tool-image { max-height: none; }
   .tool-image-receipt { white-space: inherit; margin: 0; }
+  /* 工具结果里的音频引用提示（ToolResult audios，与用户 audio ref 同款纯文字）。 */
+  .tool-card .tool-result .tool-audio-note {
+    margin-top: 4px;
+    color: var(--base01);
+    white-space: normal;
+  }
   .tool-card .tool-result {
     margin: 0;
     font-size: 12px;
@@ -1604,6 +1613,34 @@
     word-break: break-all;
     color: var(--base02);
   }
+  /* 待发送视频 chip：只显示名字 + 本地抽帧/音轨说明（无预览图/播放器/字节回显）。 */
+  .composer-attachment-video-item {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 1px;
+    width: auto;
+    max-width: 260px;
+    height: 56px;
+    padding: 4px 22px 4px 6px;
+  }
+  .composer-attachment-video {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    line-height: 1.2;
+    color: var(--base02);
+  }
+  .composer-attachment-video-note {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    font-size: 10px;
+    line-height: 1.2;
+    color: var(--base01);
+  }
   .composer-attachment-thumb {
     display: block;
     width: 100%;
@@ -1660,7 +1697,7 @@
        不依赖 .composer-meta 占位（它 hidden 时不占 flex 空间） */
     margin-left: auto;
   }
-  /* 统一附件按钮（＋）：一个紧凑入口 + 图片/音频类型菜单。 */
+  /* 统一附件按钮（＋）：一个紧凑入口 + 图片/音频/视频类型菜单。 */
   .attach-menu-wrap { position: relative; display: inline-flex; }
   #attachmentBtn { padding: 6px 10px; line-height: 1; }
   .attach-menu {

@@ -212,7 +212,7 @@ async def run_upload_composer(c):
     }""")
     c.check("页面只有一个可见附件按钮且文本为 ＋",
             attrs["visible"] and attrs["text"] == "＋" and attrs["label"] == "添加附件"
-            and attrs["title"] == "添加图片或音频"
+            and attrs["title"] == "添加图片、音频或视频"
             and attrs["visibleIds"] == ["attachmentBtn"] and attrs["legacyButtons"] == 0,
             str(attrs))
     c.check("图片隐藏入口保留多选与 accept 白名单",
@@ -231,9 +231,10 @@ async def run_upload_composer(c):
           text: (x.textContent || '').trim() })),
       };
     }""")
-    c.check("附件菜单有可访问 label 与图片/音频两项",
+    c.check("附件菜单有可访问 label 与图片/音频/视频三项",
             menu["role"] == "menu" and menu["label"] == "选择附件类型"
-            and [i["kind"] for i in menu["items"]] == ["image", "audio"]
+            and [i["kind"] for i in menu["items"]] == ["image", "audio", "video"]
+            and [i["text"] for i in menu["items"]] == ["图片", "音频", "视频"]
             and all(i["label"] for i in menu["items"]), str(menu))
     await c.page.keyboard.press("Escape")
     await c.page.wait_for_function(
@@ -323,7 +324,8 @@ async def run_upload_composer(c):
     body = json.loads(c.records["prompt"][-1][1])
     c.check("纯图发送 body {text:'',images:[{mime,data}]}",
             body.get("text") == "" and len(body.get("images", [])) == 1
-            and body["images"][0]["mime"] == "image/png" and body["images"][0]["data"] == PNG_B64,
+            and body["images"][0]["mime"] == "image/png" and body["images"][0]["data"] == PNG_B64
+            and "videos" not in body,
             c.records["prompt"][-1][1][:120])
     await c.page.wait_for_function("() => state.composerImages.length === 0 && els.promptInput.value === ''")
     s = await state_snapshot()

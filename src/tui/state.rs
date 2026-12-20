@@ -2017,6 +2017,7 @@ impl TuiState {
                 text,
                 images,
                 audios,
+                ..
             } => {
                 let text = if text.trim().is_empty() && (!images.is_empty() || !audios.is_empty()) {
                     let mut label = String::new();

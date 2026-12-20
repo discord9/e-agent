@@ -499,6 +499,8 @@ fn web_search_registration_requires_a_nonempty_key() {
         "read_file".to_string(),
         "read_image".to_string(),
         "compare_images".to_string(),
+        "read_video".to_string(),
+        "read_audio".to_string(),
         "write_file".to_string(),
         "edit_file".to_string(),
         "notes".to_string(),
@@ -543,6 +545,8 @@ fn web_search_registration_requires_a_nonempty_key() {
             "read_file",
             "read_image",
             "compare_images",
+            "read_video",
+            "read_audio",
             "write_file",
             "edit_file",
             "notes",
@@ -3318,6 +3322,8 @@ fn read_only_builtins_exclude_write_edit_and_bash_without_sandbox() {
             "read_file",
             "read_image",
             "compare_images",
+            "read_video",
+            "read_audio",
             "notes",
             "get_background_tasks",
             "cancel_background_task",
@@ -3365,6 +3371,8 @@ fn read_only_builtins_keep_bash_with_a_narrowed_sandbox() {
             "read_file",
             "read_image",
             "compare_images",
+            "read_video",
+            "read_audio",
             "notes",
             "get_background_tasks",
             "cancel_background_task",
@@ -10670,7 +10678,13 @@ fn image_tools_declare_flat_object_schemas() {
             .iter()
             .map(|tool| tool.spec().name)
             .collect::<Vec<_>>(),
-        ["read_file", "read_image", "compare_images"]
+        [
+            "read_file",
+            "read_image",
+            "compare_images",
+            "read_video",
+            "read_audio",
+        ]
     );
     let read_image = tools
         .iter()

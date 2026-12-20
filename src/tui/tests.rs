@@ -1762,6 +1762,7 @@ fn attached_view_replays_snapshot_and_marks_finished_on_completion() {
         content: "files".into(),
         images: vec![],
         call_id: None,
+        audios: Vec::new(),
     });
     attach_test(&mut state, 7, "demo task", handle);
     let lines: Vec<_> = state
@@ -1921,6 +1922,7 @@ fn background_completion_notice_renders_as_dim_line() {
         text: "hello".into(),
         images: vec![],
         audios: Vec::new(),
+        videos: Vec::new(),
     });
     assert_eq!(state.lines.last().unwrap().text, "you> hello");
 }
@@ -1935,6 +1937,7 @@ fn image_only_user_prompt_renders_a_nonblank_line() {
             mime: "image/png".into(),
         }],
         audios: Vec::new(),
+        videos: Vec::new(),
     });
     assert_eq!(state.lines.last().unwrap().text, "you> [1 image]");
 }
@@ -3076,6 +3079,7 @@ fn attached_title_shows_idle_status_before_subagent_label() {
         text: "do work".into(),
         images: vec![],
         audios: Vec::new(),
+        videos: Vec::new(),
     });
     sink.emit(AgentEvent::AssistantText("working...".into()));
     let (handle2, _sink2, _source2) = crate::runner::session_test_channel();
@@ -3714,6 +3718,7 @@ fn prompt_consumption_drains_duplicate_prompts_fifo() {
         text: "same".into(),
         images: vec![],
         audios: Vec::new(),
+        videos: Vec::new(),
     });
     assert_eq!(state.lines.last().unwrap().text, "you> same");
 }
@@ -3726,6 +3731,7 @@ fn user_prompt_resets_active_stream_lane() {
         text: "next".into(),
         images: vec![],
         audios: Vec::new(),
+        videos: Vec::new(),
     });
     state.push_agent_event(AgentEvent::AssistantDelta("new answer".into()));
 
@@ -4570,6 +4576,7 @@ fn scrolling_is_bounded_and_events_append_echo_lines() {
         content: "done".into(),
         images: vec![],
         call_id: None,
+        audios: Vec::new(),
     });
     assert_eq!(state.lines.last().unwrap().text, "  ok: done");
     assert_eq!(state.lines.last().unwrap().kind, LineKind::ToolResult);
@@ -4582,6 +4589,7 @@ fn scrolling_is_bounded_and_events_append_echo_lines() {
         content: "failed".into(),
         images: vec![],
         call_id: None,
+        audios: Vec::new(),
     });
     assert_eq!(state.lines.last().unwrap().text, "  error: failed");
     assert_eq!(state.lines.last().unwrap().kind, LineKind::ToolError);
@@ -4634,6 +4642,7 @@ fn edit_file_tool_calls_render_as_a_numbered_diff_on_result() {
         content: "file edited (line 7)".into(),
         images: vec![],
         call_id: None,
+        audios: Vec::new(),
     });
     let lines: Vec<_> = state
         .lines
@@ -4834,6 +4843,7 @@ fn session_entry_to_lines_maps_persisted_entry_kinds() {
             content: "hello".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     });
     assert_eq!(out.len(), 1);
@@ -4877,6 +4887,7 @@ fn session_entry_to_lines_maps_persisted_entry_kinds() {
             is_error: false,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         },
     });
     assert_eq!(out.len(), 1);
@@ -4890,6 +4901,7 @@ fn session_entry_to_lines_maps_persisted_entry_kinds() {
             is_error: true,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         },
     });
     assert_eq!(out[0].text, "  error: boom");
@@ -5356,6 +5368,7 @@ fn fork_session_entries() -> Vec<SessionEntry> {
             content: "q1".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -5368,6 +5381,7 @@ fn fork_session_entries() -> Vec<SessionEntry> {
             content: "q2".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {
@@ -5387,6 +5401,7 @@ fn fork_session_entries() -> Vec<SessionEntry> {
             is_error: false,
             synthetic: false,
             images: vec![],
+            audios: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {

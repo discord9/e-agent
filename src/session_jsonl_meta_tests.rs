@@ -13,6 +13,7 @@ fn entries() -> Vec<SessionEntry> {
             content: "hello".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into(),
         Message::Assistant(AssistantMessage {

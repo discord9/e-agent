@@ -966,6 +966,7 @@ mod tests {
                 content: content.into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         }
     }
@@ -1163,6 +1164,7 @@ mod tests {
                 images: vec![],
                 is_error: false,
                 synthetic: false,
+                audios: Vec::new(),
             },
         });
         entries.push(SessionEntry::Compaction {

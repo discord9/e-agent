@@ -1911,7 +1911,8 @@ fn configured_model(
                         wire_model,
                         resolved.reasoning_effort,
                     )?
-                    .with_vision(resolved.vision),
+                    .with_vision(resolved.vision)
+                    .with_audio(resolved.audio),
                 ),
             };
             cm.display = display;
@@ -1930,7 +1931,8 @@ fn configured_model(
                     model.unwrap_or(resolved.model),
                     resolved.reasoning_effort,
                 )?
-                .with_vision(resolved.vision),
+                .with_vision(resolved.vision)
+                .with_audio(resolved.audio),
             );
             cm.display = display;
             Ok(cm)
@@ -2353,6 +2355,37 @@ deepseek_compat = true
                 _ => panic!("expected Chat profile"),
             }
         }
+    }
+
+    #[test]
+    fn configured_responses_model_forwards_the_explicit_audio_profile_flag() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = |audio: &str| -> Config {
+            let source = format!(
+                r#"default = "p1/m1"
+[providers.p1]
+base_url = "http://one"
+api_key_env = "PATH"
+api_format = "responses"
+[models."p1/m1"]
+model = "m1"
+{audio}
+"#
+            );
+            toml::from_str(&source).expect("test config parses")
+        };
+        let supports_audio = |config: Config| -> bool {
+            let factory =
+                SessionFactory::test_factory_with_config(temp.path().to_path_buf(), Some(config));
+            let (model, _) = factory.resolve_profile("p1/m1", None).unwrap();
+            let crate::model::ConfiguredModelKind::Codex(inner) = &model.kind else {
+                panic!("expected a Codex/Responses model");
+            };
+            use crate::agent::Model as _;
+            inner.supports_audio()
+        };
+        assert!(!supports_audio(config("")));
+        assert!(supports_audio(config("audio = true")));
     }
 
     #[derive(Clone, Default)]
@@ -3924,6 +3957,7 @@ mod fork_marker_tests {
             content: text.to_owned(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into()
     }
