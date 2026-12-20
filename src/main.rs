@@ -5,7 +5,7 @@ use std::io::{ErrorKind, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow};
-use e_agent::agent::{AgentEvent, ImagePart, preview};
+use e_agent::agent::{AgentEvent, AudioPart, ImagePart, preview};
 use e_agent::codex_auth::{login, logout};
 use e_agent::runner::{IdlePolicy, SessionHandle, SessionResult, SessionStatus, SessionTask};
 use e_agent::session_factory::{SessionFactory, UnfinishedPolicy};
@@ -638,6 +638,8 @@ async fn repl(
     let stdin = std::io::stdin();
     // Image attached via `/image <path>`; rides along with the next prompt.
     let mut pending_image: Option<(String, ImagePart)> = None;
+    // Audio attached via `/audio <path>`; rides along with the next prompt.
+    let mut pending_audio: Option<(String, AudioPart)> = None;
     // Answers already given for the OPEN blocking request, in asking order. A
     // request asking several questions is answered one line at a time and
     // submitted whole once the last one is given (see `repl_collect_answer`).
@@ -856,11 +858,46 @@ async fn repl(
                     Err(error) => eprintln!("e-agent: {error}"),
                 }
             }
+            command if command.starts_with("/audio ") => {
+                // Human attaches an audio clip (wav/mp3): validate the real
+                // container header, store the bytes in the global
+                // content-addressed audio store, and attach the reference to
+                // the next prompt. The placeholder line also reaches the
+                // model text.
+                let path = command.trim_start_matches("/audio").trim();
+                match e_agent::agent::attach_audio_from_path(path) {
+                    Ok(part) => {
+                        pending_audio = Some((path.to_owned(), part));
+                        eprintln!("[audio attached: {path}]");
+                    }
+                    Err(error) => eprintln!("e-agent: {error}"),
+                }
+            }
             prompt => {
-                if let Some((path, part)) = pending_image.take() {
-                    handle.prompt_with_image(format!("{prompt}\n[image attached: {path}]"), part);
-                } else {
-                    handle.prompt(prompt);
+                let image = pending_image.take();
+                let audio = pending_audio.take();
+                match (image, audio) {
+                    (Some((image_path, part)), Some((audio_path, clip))) => {
+                        handle.prompt_with_media(
+                            format!(
+                                "{prompt}\n[image attached: {image_path}]\n[audio attached: {audio_path}]"
+                            ),
+                            vec![part],
+                            vec![clip],
+                        );
+                    }
+                    (Some((path, part)), None) => {
+                        handle
+                            .prompt_with_image(format!("{prompt}\n[image attached: {path}]"), part);
+                    }
+                    (None, Some((path, clip))) => {
+                        handle.prompt_with_media(
+                            format!("{prompt}\n[audio attached: {path}]"),
+                            Vec::new(),
+                            vec![clip],
+                        );
+                    }
+                    (None, None) => handle.prompt(prompt),
                 }
                 status.changed().await?;
             }

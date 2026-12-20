@@ -186,10 +186,17 @@
     <label id="promptLabel" class="sr-only" for="promptInput">消息</label>
     <textarea id="promptInput" rows="1" aria-labelledby="promptLabel" placeholder="输入消息：Enter 发送，Shift+Enter 换行…" title="支持斜杠命令：/compact 压缩上下文；/rename &lt;标题&gt; 重命名（留空可清除）；/btw &lt;问题&gt; 旁路子代理；/goal set &lt;目标&gt; 设置 goal；/goal continue [10R|10r|100T|100000t|100000|10k|500m|2b]（r/R 回合，t/T/数字 token，k/m/b 千/百万/十亿 token，大小写兼容，空 不限；token 为净新增 Token 预算（估算），不重复扣历史上下文、不是 API 账单）"></textarea>
     <input id="imageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+    <input id="audioInput" type="file" accept="audio/wav,audio/mpeg,.wav,.mp3" multiple hidden>
     <div class="composer-foot">
       <div id="composerMeta" class="composer-meta" hidden></div>
       <div class="composer-actions">
-        <button id="imageBtn" type="button" title="添加图片（支持多选和粘贴截图）" aria-label="添加图片">＋图片</button>
+        <div class="attach-menu-wrap">
+          <button id="attachmentBtn" type="button" title="添加图片或音频" aria-label="添加附件" aria-haspopup="menu" aria-controls="attachmentMenu" aria-expanded="false">＋</button>
+          <div id="attachmentMenu" class="attach-menu" role="menu" aria-label="选择附件类型" hidden>
+            <button type="button" class="attach-menu-item" role="menuitem" data-kind="image" aria-label="添加图片" title="添加图片（支持多选和粘贴截图）">图片</button>
+            <button type="button" class="attach-menu-item" role="menuitem" data-kind="audio" aria-label="添加音频" title="添加音频（WAV/MP3，≤10 MiB）">音频</button>
+          </div>
+        </div>
         <button id="cancelBtn" disabled title="取消当前回合">取消</button>
         <button id="sendBtn" class="primary">发送</button>
       </div>

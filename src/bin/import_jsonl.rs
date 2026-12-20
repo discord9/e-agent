@@ -447,6 +447,7 @@ mod tests {
         Message::User {
             content: content.to_owned(),
             images: vec![],
+            audios: Vec::new(),
         }
         .into()
     }

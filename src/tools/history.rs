@@ -965,6 +965,7 @@ mod tests {
             message: Message::User {
                 content: content.into(),
                 images: vec![],
+                audios: Vec::new(),
             },
         }
     }

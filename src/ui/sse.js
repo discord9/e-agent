@@ -741,11 +741,14 @@ function applyLiveEvent(name, payload, source) {
       const text = pickText(payload, ["text", "prompt", "content"]);
       const images = (payload && typeof payload === "object" && Array.isArray(payload.images))
         ? payload.images : [];
+      const audios = (payload && typeof payload === "object" && Array.isArray(payload.audios))
+        ? payload.audios : [];
       // Durable UserPrompt is the only event that consumes a pending prompt;
       // queued/consumed display events deliberately do not touch this ledger.
       removeMatchingPendingPrompt(state.workspace.id, state.sessionId, text);
       appendUserMsg(text);
       appendUserImages(images);
+      appendUserAudios(audios);
       break;
     }
     case "AssistantText":
@@ -923,12 +926,6 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && tokenBoxOpen) setTokenBoxOpen(false);   // Esc 收起 token 输入框
 });
 els.sendBtn.addEventListener("click", sendPrompt);
-if (els.imageBtn && els.imageInput) {
-  els.imageBtn.addEventListener("click", openComposerImagePicker);
-  els.imageInput.addEventListener("click", bindComposerImagePicker);
-  els.imageInput.addEventListener("change", handleComposerImageInput);
-  els.imageInput.addEventListener("cancel", cancelComposerImagePicker);
-}
 els.cancelBtn.addEventListener("click", cancelTurn);
 els.compactBtn.addEventListener("click", compactSession);
 els.promptInput.addEventListener("keydown", (e) => {

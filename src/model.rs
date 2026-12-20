@@ -93,6 +93,13 @@ impl Model for ConfiguredModel {
         }
     }
 
+    fn supports_audio(&self) -> bool {
+        match &self.kind {
+            ConfiguredModelKind::Chat(model) => model.supports_audio(),
+            ConfiguredModelKind::Codex(model) => model.supports_audio(),
+        }
+    }
+
     fn wire_request_images(&self, messages: &[Message]) -> Vec<ImagePart> {
         match &self.kind {
             ConfiguredModelKind::Chat(model) => model.wire_request_images(messages),
@@ -405,6 +412,11 @@ impl Model for OpenAiModel {
         mut on_delta: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
     ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
         crate::agent::ensure_vision_supported(&self.model, self.vision, messages)?;
+        // The Chat Completions wire never encodes audio: any request copy
+        // that still carries a user audio reference (e.g. resumed history)
+        // fails with a clear error instead of silently stripping or dropping
+        // it.
+        crate::agent::ensure_audio_supported(&self.model, false, messages)?;
         let request = ChatRequest::from_internal(
             &self.model,
             self.reasoning_effort.as_deref(),
@@ -894,7 +906,12 @@ impl WireMessage {
                 },
                 Vec::new(),
             ),
-            Message::User { content, images } => {
+            // Audio references never ride the Chat Completions wire:
+            // `ensure_audio_supported` already failed any request copy that
+            // carries one, so none can reach this arm.
+            Message::User {
+                content, images, ..
+            } => {
                 let (content, images) = WireContent::from_user(content, images, image_store);
                 (
                     Self {
