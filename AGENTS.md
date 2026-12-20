@@ -103,7 +103,15 @@ result or user correction challenges an assumption.
   crash the agent loop.
 - File tools stay cap-std capability-relative; `bash` is not sandboxed by
   default, but can be wrapped in `bwrap` via `[sandbox] enabled = true`
-  (see README "Safety boundaries").
+  (see README "Safety boundaries"). Global `[sandbox] enabled = true,
+  apply_to_main = false` (global-only; default true keeps old behavior) leaves
+  main-session bash (incl. main forks) unsandboxed while all subagent bash
+  (delegate/fork/resume/btw/other-workspace/background/detached) stays
+  sandboxed; one live policy, effective snapshot chosen by tool-assembly
+  identity (never protect_git/role, never mutate/freeze the shared cell),
+  project `enabled = false` conflicting with that mode is rejected on
+  startup/reload, read-only without an effective sandbox fails closed, and
+  missing bwrap fails closed.
 - Errors: anyhow chains displayed with `{:#}`; model-facing tool errors
   stay plain strings.
 - API key files must never be committed (they are gitignored).
@@ -167,6 +175,7 @@ working `bwrap` (other platforms skip visibly by name); CI probes `bwrap --unsha
 ## Doc invariants moved out of README
 
 - Sandbox same-path grants: `openat2(RESOLVE_NO_SYMLINKS)` + descriptor bind (`--ro-bind-fd`/`--bind-fd`), one bind per destination; aliases fail closed; pinned/alias mounts share one target-depth order.
+- `[sandbox] apply_to_main`: global-only field (project schema rejects it); effective policy per bash dispatch/spec snapshot is derived from the shared live cell and the tool-assembly main/child identity, never mutating or freezing it.
 - Fork `.git` guard lasts the whole session life (resume/own compaction too) for zero-copy and copy-based layouts, from stored session rows, not the compaction-bounded head.
 - Zero-copy fork compaction clamps the retained tail to the inherited boundary.
 - Streaming Markdown: raw accumulation (`acc.assistantText`) is the source of truth; whole-bubble `renderMarkdown` on a bounded throttle, one DOM rewrite per frame, no incremental parser.

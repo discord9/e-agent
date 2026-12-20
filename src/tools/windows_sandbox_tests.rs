@@ -6,6 +6,7 @@ use crate::config::SandboxPolicy;
 
 fn windows_policy(workspace_writable: bool, writable_paths: Vec<String>) -> crate::config::Sandbox {
     crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         network: true,
         workspace_writable,
@@ -19,6 +20,7 @@ fn windows_policy(workspace_writable: bool, writable_paths: Vec<String>) -> crat
 
 fn test_bash(workspace: Workspace, policy: crate::config::Sandbox) -> Bash {
     Bash {
+        is_main: false,
         workspace,
         timeout: Some(Duration::from_secs(15)),
         sender: None,

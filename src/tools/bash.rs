@@ -34,7 +34,11 @@ use super::background::{BackgroundTasks, ExitSlot, OutputSlot, TaskExit, TaskSpo
 /// completion). Callers resolve it from config (`[bash]`), defaulting to 30s.
 /// Sandboxed Windows retains kill-on-timeout instead of adopting.
 /// `sandbox` is the shared policy cell (read per dispatch); `read_only`
-/// narrows it and fails closed without a policy.
+/// narrows it and fails closed without an effective policy. `is_main` is the
+/// TOOL-ASSEMBLY identity (main-session builders pass true, delegate/subagent
+/// builders pass false): it alone selects the effective policy for
+/// `[sandbox] apply_to_main = false`, never `protect_git` or a role name.
+#[allow(clippy::too_many_arguments)]
 pub fn bash_tool(
     workspace: Workspace,
     background: BackgroundTasks,
@@ -43,6 +47,7 @@ pub fn bash_tool(
     read_only: bool,
     timeout: Option<Duration>,
     self_session_id: Option<String>,
+    is_main: bool,
 ) -> Result<Box<dyn Tool>, String> {
     let shell = Shell::detect()?;
     Ok(Box::new(Bash {
@@ -53,6 +58,7 @@ pub fn bash_tool(
         sandbox,
         read_only,
         protect_git,
+        is_main,
         shell,
         // 发起者会话：subagent 传自己的 session id（None = 主会话/未知）。
         // 后台 bash 任务记到共享 registry 时带它，任务面板才能显示真正的
@@ -91,6 +97,13 @@ pub(super) struct Bash {
     /// Resolved from the role's frontmatter `protect_git` (default true).
     /// The Windows write-sandbox MVP rejects this mode before side effects.
     pub(super) protect_git: bool,
+    /// Tool-assembly session identity: `true` only for tools built by the
+    /// main-session builder (including a main session fork/resume and the
+    /// Web/TUI main session), `false` for every delegate/subagent builder
+    /// (ordinary delegate, `fork: true`, resume, `/btw`, another workspace).
+    /// `[sandbox] apply_to_main = false` excludes ONLY the main identity at
+    /// dispatch/spec snapshot time; the shared policy cell is never changed.
+    pub(super) is_main: bool,
     /// Resolved platform shell (pwsh on Windows, bash elsewhere).
     pub(super) shell: Shell,
     /// 发起者会话 id（subagent 为它自己的 session id，主会话为 None）：
@@ -99,11 +112,17 @@ pub(super) struct Bash {
 }
 
 impl Bash {
-    /// The policy THIS dispatch runs under: one snapshot, narrowed for a
-    /// read-only facade. `Err` is read-only fail-closed: there is no policy to
-    /// narrow, and an unsandboxed shell would defeat the role.
-    fn dispatch_policy(&self) -> Result<Option<crate::config::Sandbox>, String> {
-        let live = self.sandbox.snapshot();
+    /// Derive the policy from ONE live snapshot: identity-aware per call
+    /// (`apply_to_main = false` leaves the main-session bash unsandboxed
+    /// while subagent bash stays sandboxed — derived, never mutating or
+    /// freezing the shared cell) and narrowed for a read-only facade. `Err`
+    /// is read-only fail-closed: there is no policy to narrow, and an
+    /// unsandboxed shell would defeat the role.
+    fn policy_from_snapshot(
+        &self,
+        live: Option<crate::config::Sandbox>,
+    ) -> Result<Option<crate::config::Sandbox>, String> {
+        let live = live.filter(|policy| !self.is_main || policy.apply_to_main);
         if !self.read_only {
             return Ok(live);
         }
@@ -111,12 +130,18 @@ impl Bash {
             Some(policy) => Ok(Some(super::read_only_sandbox(&policy))),
             None => Err(
                 "no shell: this read-only session runs commands only inside an enabled \
-                 [sandbox] policy, and the live [sandbox] policy is currently disabled. The \
-                 command was not run; re-enable the sandbox (or use a writable session) \
-                 instead of expecting an unsandboxed shell."
+                 [sandbox] policy that applies to it, and the live [sandbox] policy is \
+                 currently disabled or excludes the main session (apply_to_main = false). \
+                 The command was not run; re-enable the policy for this session (or use a \
+                 writable session) instead of expecting an unsandboxed shell."
                     .into(),
             ),
         }
+    }
+
+    /// The policy THIS dispatch runs under: one fresh snapshot.
+    fn dispatch_policy(&self) -> Result<Option<crate::config::Sandbox>, String> {
+        self.policy_from_snapshot(self.sandbox.snapshot())
     }
 }
 
@@ -157,9 +182,29 @@ impl Tool for Bash {
         // Tell the model which shell syntax to use (pwsh on Windows, bash
         // elsewhere).
         description.push_str(self.shell.syntax_hint);
-        // Rebuilt whenever the tool list is assembled for a turn, from the
-        // policy of that moment (a reload can lag by up to one turn).
-        let policy = self.dispatch_policy();
+        // Rebuilt whenever the tool list is assembled for a turn, from ONE
+        // snapshot of the policy of that moment (a reload can lag by up to
+        // one turn): the dispatch policy and the apply_to_main note below
+        // must never come from two different policy reads.
+        let live = self.sandbox.snapshot();
+        if self.is_main
+            && live.as_ref().is_some_and(|policy| !policy.apply_to_main)
+            && !self.read_only
+        {
+            #[cfg(windows)]
+            description.push_str(
+                " The [sandbox] policy sets apply_to_main = false, so this MAIN session's \
+                 commands run directly on the host without the Windows write sandbox; \
+                 subagent commands remain write-restricted under the same policy.",
+            );
+            #[cfg(not(windows))]
+            description.push_str(
+                " The [sandbox] policy sets apply_to_main = false, so this MAIN session's \
+                 commands run directly on the host without bubblewrap isolation; subagent \
+                 commands remain sandboxed under the same policy.",
+            );
+        }
+        let policy = self.policy_from_snapshot(live);
         if let Ok(Some(sandbox)) = &policy {
             #[cfg(windows)]
             {
@@ -235,9 +280,10 @@ impl Tool for Bash {
         }
         if policy.is_err() {
             description.push_str(
-                " The `[sandbox]` policy is currently disabled, so this read-only session's \
-                 commands fail closed (no unsandboxed shell); no command runs until the sandbox \
-                 is enabled again.",
+                " The `[sandbox]` policy is currently disabled or does not apply to this \
+                 read-only session (apply_to_main = false), so its commands fail closed (no \
+                 unsandboxed shell); no command runs until a policy covering this session is \
+                 enabled.",
             );
         }
         ToolSpec {

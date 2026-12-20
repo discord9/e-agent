@@ -1609,7 +1609,13 @@ fn preflight_sandbox(policy: &Sandbox, announce: bool) -> anyhow::Result<()> {
             ));
         }
         if announce {
-            tracing::info!("e-agent: shell write-restricted with a Windows restricted token");
+            if policy.apply_to_main {
+                tracing::info!("e-agent: shell write-restricted with a Windows restricted token");
+            } else {
+                tracing::info!(
+                    "e-agent: subagent shell write-restricted with a Windows restricted token; main shell unsandboxed ([sandbox] apply_to_main = false)"
+                );
+            }
         }
     }
     #[cfg(not(windows))]
@@ -1622,7 +1628,13 @@ fn preflight_sandbox(policy: &Sandbox, announce: bool) -> anyhow::Result<()> {
             ));
         }
         if announce {
-            tracing::info!("e-agent: bash sandboxed with bwrap");
+            if policy.apply_to_main {
+                tracing::info!("e-agent: bash sandboxed with bwrap");
+            } else {
+                tracing::info!(
+                    "e-agent: subagent bash sandboxed with bwrap; main bash unsandboxed ([sandbox] apply_to_main = false)"
+                );
+            }
         }
     }
     Ok(())
@@ -1637,6 +1649,7 @@ mod windows_tests {
         preflight_sandbox(
             &Sandbox {
                 enabled: true,
+                apply_to_main: true,
                 network: true,
                 workspace_writable: true,
                 gpu: false,
@@ -1655,6 +1668,7 @@ mod windows_tests {
         let error = preflight_sandbox(
             &Sandbox {
                 enabled: true,
+                apply_to_main: true,
                 network: false,
                 workspace_writable: true,
                 gpu: false,
@@ -2119,6 +2133,7 @@ fn sandbox_table(source: Option<&toml::Value>) -> Option<toml::Value> {
     let mut kept = toml::map::Map::new();
     for key in [
         "enabled",
+        "apply_to_main",
         "network",
         "workspace_writable",
         "gpu",
@@ -3902,6 +3917,107 @@ model = "m1"
                     .into_owned()
             ]
         );
+        unsafe {
+            std::env::remove_var("XDG_CONFIG_HOME");
+            if let Some(home) = old_home {
+                std::env::set_var("HOME", home);
+            } else {
+                std::env::remove_var("HOME");
+            }
+        }
+    }
+
+    /// Child-only `[sandbox] apply_to_main = false`: an unrelated reload keeps
+    /// the identity bit, a project `enabled = false` is rejected and keeps the
+    /// last good policy, and an `apply_to_main` edit in the global section is
+    /// itself a sandbox input change that re-resolves.
+    #[test]
+    fn reload_keeps_child_only_policy_on_conflict_and_tracks_apply_to_main() {
+        let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let xdg = temp.path().join("xdg");
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let old_home = std::env::var_os("HOME");
+        let global_dir = xdg.join("e-agent");
+        std::fs::create_dir_all(&global_dir).unwrap();
+        let global = global_dir.join("config.toml");
+        let project_dir = temp.path().join(".e-agent");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let project = project_dir.join("config.toml");
+        let models = r#"default = "p1/m1"
+[providers.p1]
+base_url = "http://one"
+api_key_env = "PATH"
+[models."p1/m1"]
+model = "m1"
+"#;
+        let global_config = |apply_to_main: &str| {
+            format!(
+                "{models}[sandbox]\nenabled = true\napply_to_main = {apply_to_main}\nnetwork = true\n"
+            )
+        };
+        std::fs::write(&global, global_config("false")).unwrap();
+        std::fs::write(&project, "").unwrap();
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &xdg);
+            std::env::set_var("HOME", &home);
+        }
+        let factory = SessionFactory::test_factory(temp.path().to_path_buf());
+        assert!(matches!(factory.reload_config(), ReloadResult::Reloaded));
+        let child_only = factory.sandbox_policy().snapshot().expect("sandbox on");
+        assert!(
+            child_only.enabled && !child_only.apply_to_main,
+            "{child_only:?}"
+        );
+
+        // A project `enabled = false` conflicts with the global child-only
+        // mode: on non-Windows that conflict rejects the edit, while on
+        // Windows every project `[sandbox]` edit is refused even earlier (the
+        // write sandbox has no policy-file carve-out there). Either rejection
+        // keeps BOTH the previous config and the previous policy (including
+        // apply_to_main = false).
+        std::fs::write(&project, "[sandbox]\nenabled = false\n").unwrap();
+        match factory.reload_config() {
+            ReloadResult::Rejected(reason) => {
+                #[cfg(not(windows))]
+                assert!(
+                    reason.contains("conflicts") && reason.contains("apply_to_main = false"),
+                    "{reason}"
+                );
+                #[cfg(windows)]
+                assert!(
+                    reason.contains("cannot be hot-reloaded on Windows"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected the project [sandbox] edit to be rejected, got {other:?}"),
+        }
+        assert_eq!(
+            factory.sandbox_policy().snapshot(),
+            Some(child_only.clone()),
+            "the last good child-only policy is preserved"
+        );
+        assert_eq!(
+            factory
+                .current_config()
+                .map(|config| config.model_profiles()),
+            Some(vec!["p1/m1".to_owned()]),
+            "the last good config is preserved"
+        );
+
+        // Remove the conflict and change ONLY apply_to_main: the reload sees
+        // the new sandbox input (sandbox_table includes apply_to_main), so
+        // the live cell swaps to the main-inclusive policy.
+        std::fs::write(&project, "").unwrap();
+        std::fs::write(&global, global_config("true")).unwrap();
+        assert!(matches!(factory.reload_config(), ReloadResult::Reloaded));
+        let inclusive = factory.sandbox_policy().snapshot().expect("sandbox on");
+        assert!(
+            inclusive.enabled && inclusive.apply_to_main,
+            "an apply_to_main edit must re-resolve the live policy: {inclusive:?}"
+        );
+        assert_ne!(inclusive, child_only);
         unsafe {
             std::env::remove_var("XDG_CONFIG_HOME");
             if let Some(home) = old_home {

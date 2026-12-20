@@ -86,6 +86,7 @@ reasoning_effort = "high"
 | `vision` | allow image input (default true; a text-only model sets false) |
 | `deepseek_compat` | DeepSeek Chat reasoning-replay and `content: ""` wire contract |
 | `[sandbox].enabled` | run bash inside bubblewrap |
+| `[sandbox].apply_to_main` | global-only, default true; false leaves main-session bash unsandboxed while subagent bash stays sandboxed (project cannot set it; conflicts with project `enabled = false`) |
 | `[sandbox].network` / `workspace_writable` | defaults for that sandbox |
 | `[sandbox].writable_paths` / `readable_paths` | extra mounts |
 | `[session].backend` | `sqlite` (default), `jsonl`, or `greptime` |
@@ -93,7 +94,7 @@ reasoning_effort = "high"
 | `[bash].timeout_secs`, `[background].timeout_secs` | command timeouts |
 | `[github].notifications` | GitHub notifications switch: `POST`/`PUT /api/github/notifications` and the automatic linked-session notices (default true; global-only; server restart required) |
 
-A workspace `.e-agent/config.toml` may add or override models, roles, MCP servers, `[bash]`, and `[background]`; it cannot define
+A workspace `.e-agent/config.toml` may add or override models, roles, MCP servers, `[sandbox]` overrides (never `apply_to_main`), `[bash]`, and `[background]`; it cannot define
 providers, the session backend, or `[github]` (a project `[github]` section is ignored). `--model`, `--base-url`, `--profile` override for one run.
 
 ## Safety boundaries
@@ -151,10 +152,15 @@ with protected Git metadata (`protect_git = true`, used by delegated subagents/f
 closed before token/ACL changes with guidance; no `.git` ACL carve-out, and a role can opt out with `protect_git = false`
 in its role template frontmatter.
 
-On Linux/macOS every `bash` call (main and subagents) is wrapped in `bwrap`: system dirs read-only,
+The Bash sandbox is off by default. When enabled on Linux/macOS, `bwrap` covers both main and subagent `bash` calls unless configured otherwise: system dirs read-only,
 workspace read-write (`workspace_writable = false` makes it read-only), `/tmp` is the host's real `/tmp` bound writable, `/home` a
 fresh tmpfs, PID/IPC/UTS unshared, TIOCSTI blocked via `--new-session`. Network is available by default; `network = false`
-unshares it. With systemd-resolved, `/run/systemd/resolve` is mounted read-only so DNS via symlinked `/etc/resolv.conf` works. `gpu = true`
+unshares it. Global `[sandbox] enabled = true, apply_to_main = false` (global config only; project `apply_to_main` is rejected)
+leaves the main session's `bash` (and main session forks) unsandboxed while every subagent shell — ordinary/forked/resumed delegates,
+`/btw`, Web/TUI children, another workspace, background and detached commands — stays sandboxed under the same live reloadable policy.
+In that mode a project `[sandbox] enabled = false` is rejected as a conflict (reload keeps the last good policy); bwrap remains
+required (no bwrap fails closed), and a read-only session without an effective sandbox fails closed. File tools, `run_rust`,
+`.git` protection and preflight/reload semantics are unchanged. With systemd-resolved, `/run/systemd/resolve` is mounted read-only so DNS via symlinked `/etc/resolv.conf` works. `gpu = true`
 (off by default, global-config only) exposes host GPU device nodes and AMD ROCm sysfs subtrees —
 larger kernel/driver attack surface, shared GPUs with no per-command isolation. The restriction
 constrains the spawned command, not the agent; best-effort (bwrap not setuid, host network shared by

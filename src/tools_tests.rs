@@ -2809,6 +2809,7 @@ async fn dropping_foreground_waiter_cancels_registered_command() {
         ),
     );
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: None,
         sender: Some(sender),
@@ -2871,6 +2872,7 @@ async fn foreground_cancel_before_threshold_returns_error_without_event() {
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
     let background = BackgroundTasks::new(None, SandboxPolicy::fixed(None));
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(60)),
         sender: Some(sender),
@@ -2909,6 +2911,7 @@ async fn foreground_without_threshold_waits_for_command_result() {
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
     let background = BackgroundTasks::new(None, SandboxPolicy::fixed(None));
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: None,
         sender: Some(sender),
@@ -2949,6 +2952,7 @@ async fn bash_children_read_eof_instead_of_inheriting_stdin() {
         // one, adoption is refused and the command stays foreground forever.
         let (sender, _events) = tokio::sync::mpsc::unbounded_channel();
         let tool = Bash {
+            is_main: false,
             workspace: Workspace::new(temp.path()).unwrap(),
             // `cat` needs a few milliseconds with /dev/null stdin and can only
             // end by hitting this threshold when it reads an inherited fd.
@@ -3040,6 +3044,7 @@ async fn foreground_adoption_then_cancel_kills_its_process_group() {
     shell.executable = wrapper.to_string_lossy().into_owned();
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(1)),
         sender: Some(sender.clone()),
@@ -3090,6 +3095,7 @@ fn bash_description_explains_the_sandbox_only_when_enabled() {
 
     // No sandbox: plain description, no sandbox caveats.
     let plain = Bash {
+        is_main: false,
         workspace: workspace.clone(),
         timeout: Some(Duration::from_secs(1)),
         sender: None,
@@ -3111,11 +3117,13 @@ fn bash_description_explains_the_sandbox_only_when_enabled() {
 
     // Sandboxed with writable workspace AND protect_git = true (subagent).
     let sandboxed = Bash {
+        is_main: false,
         workspace: workspace.clone(),
         timeout: Some(Duration::from_secs(1)),
         sender: None,
         background: background.clone(),
         sandbox: SandboxPolicy::fixed(Some(crate::config::Sandbox {
+            apply_to_main: true,
             enabled: true,
             network: false,
             workspace_writable: true,
@@ -3164,11 +3172,13 @@ fn bash_description_explains_the_sandbox_only_when_enabled() {
 
     // Sandboxed with read-only workspace, protect_git = false (main).
     let sandboxed_ro = Bash {
+        is_main: false,
         workspace: workspace.clone(),
         timeout: Some(Duration::from_secs(1)),
         sender: None,
         background: background.clone(),
         sandbox: SandboxPolicy::fixed(Some(crate::config::Sandbox {
+            apply_to_main: true,
             enabled: true,
             network: true,
             workspace_writable: false,
@@ -3200,11 +3210,13 @@ fn bash_description_explains_the_sandbox_only_when_enabled() {
     // Sandboxed with writable workspace, protect_git = false (main):
     // must NOT mention .git.
     let sandboxed_main = Bash {
+        is_main: false,
         workspace,
         timeout: Some(Duration::from_secs(1)),
         sender: None,
         background,
         sandbox: SandboxPolicy::fixed(Some(crate::config::Sandbox {
+            apply_to_main: true,
             enabled: true,
             network: true,
             workspace_writable: true,
@@ -3341,6 +3353,7 @@ fn read_only_builtins_keep_bash_with_a_narrowed_sandbox() {
         Some(WebSearchSource::Exa("key".into())),
         Some(WebFetchSource::Local),
         SandboxPolicy::fixed(Some(crate::config::Sandbox {
+            apply_to_main: true,
             enabled: true,
             network: true,
             workspace_writable: true,
@@ -3416,6 +3429,7 @@ fn read_only_builtins_keep_bash_with_a_narrowed_sandbox() {
 #[test]
 fn read_only_sandbox_derivation_narrows_and_keeps_readable_roots() {
     let sandbox = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         network: true,
         workspace_writable: true,
@@ -3453,6 +3467,7 @@ fn read_only_sandbox_derivation_narrows_and_keeps_readable_roots() {
     // The gpu opt-in is a host-resource grant like network: read-only roles
     // keep the main configuration's value.
     let gpu_policy = crate::config::Sandbox {
+        apply_to_main: true,
         gpu: true,
         ..sandbox.clone()
     };
@@ -3462,6 +3477,7 @@ fn read_only_sandbox_derivation_narrows_and_keeps_readable_roots() {
 #[test]
 fn read_only_sandbox_follows_main_network_config() {
     let mut sandbox = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         network: true,
         workspace_writable: true,
@@ -3516,6 +3532,7 @@ async fn background_bash_uses_the_facade_sandbox_not_the_registry_one() {
     let temp = tempfile::tempdir().unwrap();
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut bash = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(30)),
         sender: None,
@@ -3588,6 +3605,7 @@ async fn foreground_zero_threshold_adopts_immediately_and_delivers_output_once()
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
     let background = BackgroundTasks::new(None, SandboxPolicy::fixed(None));
     let task = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::ZERO),
         sender: Some(sender),
@@ -3663,6 +3681,7 @@ async fn foreground_zero_threshold_parking_command_is_adopted_once_with_output()
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
     let background = BackgroundTasks::new(None, SandboxPolicy::fixed(None));
     let task = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::ZERO),
         sender: Some(sender),
@@ -3746,6 +3765,7 @@ fn background_bash(
 ) -> (Bash, tokio::sync::mpsc::UnboundedReceiver<AgentEvent>) {
     let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut bash = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(30)),
         sender: None,
@@ -3827,6 +3847,7 @@ async fn wait_for_background_completion(
 fn sandbox() -> Option<crate::config::Sandbox> {
     // Only run when bwrap is actually installed and user namespaces work.
     bwrap_available().then(|| crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         network: true,
         workspace_writable: true,
@@ -3845,6 +3866,7 @@ fn sandbox() -> Option<crate::config::Sandbox> {
 fn sandbox_a_and_b(extra: &std::path::Path) -> (crate::config::Sandbox, crate::config::Sandbox) {
     let extra = extra.to_string_lossy().into_owned();
     let a = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         network: true,
         workspace_writable: true,
@@ -3855,6 +3877,7 @@ fn sandbox_a_and_b(extra: &std::path::Path) -> (crate::config::Sandbox, crate::c
         writable_mounts: Vec::new(),
     };
     let b = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         network: false,
         workspace_writable: false,
@@ -3872,6 +3895,18 @@ fn sandbox_a_and_b(extra: &std::path::Path) -> (crate::config::Sandbox, crate::c
 /// dispatch.
 #[cfg(unix)]
 fn live_bash(workspace: &std::path::Path, policy: &SandboxPolicy, read_only: bool) -> Bash {
+    live_bash_as(workspace, policy, read_only, false)
+}
+
+/// Like [`live_bash`], with an explicit tool-assembly identity: `is_main`
+/// true mirrors the main-session builder, false a delegate/subagent builder.
+#[cfg(unix)]
+fn live_bash_as(
+    workspace: &std::path::Path,
+    policy: &SandboxPolicy,
+    read_only: bool,
+    is_main: bool,
+) -> Bash {
     Bash {
         workspace: Workspace::new(workspace).unwrap(),
         timeout: Some(Duration::from_secs(10)),
@@ -3880,8 +3915,17 @@ fn live_bash(workspace: &std::path::Path, policy: &SandboxPolicy, read_only: boo
         sandbox: policy.clone(),
         read_only,
         protect_git: false,
+        is_main,
         shell: Shell::detect().unwrap(),
         owner_session: None,
+    }
+}
+
+#[cfg(unix)]
+fn child_only(sandbox: crate::config::Sandbox) -> crate::config::Sandbox {
+    crate::config::Sandbox {
+        apply_to_main: false,
+        ..sandbox
     }
 }
 
@@ -4028,6 +4072,155 @@ fn read_only_bash_narrows_the_live_policy_per_dispatch() {
     );
 }
 
+/// `[sandbox] apply_to_main = false`: the SAME live policy cell leaves the
+/// main-session bash unsandboxed and the subagent bash sandboxed, chosen by
+/// tool-assembly identity at every dispatch/spec snapshot. The shared cell is
+/// never mutated or frozen; a reload flips the effective choice in place.
+#[cfg(unix)]
+#[test]
+fn child_only_policy_selects_effective_sandbox_by_assembly_identity() {
+    let extra = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (a, _b) = sandbox_a_and_b(extra.path());
+    let child_only_policy = child_only(a);
+    let policy = SandboxPolicy::fixed(Some(child_only_policy.clone()));
+    let main = live_bash_as(workspace.path(), &policy, false, true);
+    let child = live_bash_as(workspace.path(), &policy, false, false);
+
+    assert!(
+        main.dispatch_args("true").unwrap().is_none(),
+        "the main session's bash must be unsandboxed under apply_to_main = false"
+    );
+    let main_desc = main.spec().description;
+    assert!(
+        main_desc.contains("apply_to_main = false") && !main_desc.contains("bubblewrap sandbox"),
+        "the main tool description must not claim a sandbox it does not run in: {main_desc}"
+    );
+    let child_args = child
+        .dispatch_args("true")
+        .unwrap()
+        .expect("a subagent's bash stays sandboxed");
+    assert!(
+        child_args.iter().any(|arg| arg == "--unshare-pid"),
+        "a subagent dispatch must carry the bwrap plan args: {child_args:?}"
+    );
+    let child_desc = child.spec().description;
+    assert!(
+        child_desc.contains("bubblewrap sandbox"),
+        "the subagent tool description must keep the sandbox wording: {child_desc}"
+    );
+    assert_eq!(
+        policy.snapshot(),
+        Some(child_only_policy.clone()),
+        "dispatch/spec snapshots must never mutate or freeze the shared cell"
+    );
+
+    // Hot reload: making the policy apply to main too reaches the SAME
+    // already-built main tool on its next dispatch/spec call.
+    let inclusive = crate::config::Sandbox {
+        apply_to_main: true,
+        ..child_only_policy.clone()
+    };
+    policy.replace(Some(inclusive.clone()));
+    let main_args = main
+        .dispatch_args("true")
+        .unwrap()
+        .expect("a reload with apply_to_main = true covers main");
+    assert!(
+        main_args.iter().any(|arg| arg == "--unshare-pid"),
+        "the reloaded main dispatch must carry the bwrap plan args: {main_args:?}"
+    );
+    assert!(
+        main.spec().description.contains("bubblewrap sandbox"),
+        "the main description follows the live reload"
+    );
+    assert_eq!(policy.snapshot(), Some(inclusive));
+
+    // A read-only session with NO effective sandbox fails closed (never a
+    // bare shell); the child read-only role still narrows the live policy.
+    policy.replace(Some(child_only_policy.clone()));
+    let main_ro = live_bash_as(workspace.path(), &policy, true, true);
+    let error = main_ro
+        .dispatch_args("true")
+        .expect_err("read-only main with no effective sandbox must fail closed");
+    assert!(
+        error.contains("apply_to_main") || error.contains("[sandbox]"),
+        "{error}"
+    );
+    assert!(
+        main_ro.spec().description.contains("fail closed"),
+        "{}",
+        main_ro.spec().description
+    );
+    let child_ro = live_bash_as(workspace.path(), &policy, true, false);
+    let narrowed = child_ro
+        .dispatch_args("true")
+        .unwrap()
+        .expect("read-only child still runs in its narrowed sandbox");
+    assert!(
+        narrowed.iter().any(|arg| arg == "--unshare-pid"),
+        "the narrowed child dispatch must carry the bwrap plan args: {narrowed:?}"
+    );
+    assert_eq!(policy.snapshot(), Some(child_only_policy));
+}
+
+/// Tool-assembly identity at the builder level: the main builder (used by
+/// session_factory for main sessions, main forks/resumes and Web/TUI) and
+/// the subagent builder (used by delegate/fork/resume/btw) pick the effective
+/// child-only policy, and a read-only main with no effective sandbox has no
+/// bash tool at all (fail closed).
+#[cfg(not(windows))]
+#[test]
+fn builtins_assembly_identity_selects_child_only_sandbox() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(temp.path()).unwrap();
+    let policy = SandboxPolicy::fixed(Some(child_only(crate::config::Sandbox {
+        enabled: true,
+        apply_to_main: true,
+        network: true,
+        workspace_writable: true,
+        gpu: false,
+        writable_paths: Vec::new(),
+        readable_paths: Vec::new(),
+        readable_mounts: Vec::new(),
+        writable_mounts: Vec::new(),
+    })));
+    let bash_description = |tools: &[Box<dyn Tool>]| {
+        tools
+            .iter()
+            .find(|tool| tool.spec().name == "bash")
+            .map(|tool| tool.spec().description)
+    };
+
+    let (main_tools, _) = crate::tools::builtins(workspace.clone(), policy.clone(), false, None);
+    let main_desc = bash_description(&main_tools).expect("main exposes bash");
+    assert!(
+        main_desc.contains("apply_to_main = false") && !main_desc.contains("bubblewrap sandbox"),
+        "main assembly must be unsandboxed: {main_desc}"
+    );
+
+    let child_tools = crate::tools::builtins_with_background(
+        workspace.clone(),
+        BackgroundTasks::new(None, policy.clone()),
+        policy.clone(),
+        false,
+        false,
+        Some("sub-assembly".into()),
+    );
+    let child_desc = bash_description(&child_tools).expect("subagent exposes bash");
+    assert!(
+        child_desc.contains("bubblewrap sandbox"),
+        "subagent assembly must stay sandboxed: {child_desc}"
+    );
+
+    let (main_ro_tools, _) = crate::tools::builtins(workspace, policy.clone(), true, None);
+    assert!(
+        bash_description(&main_ro_tools).is_none(),
+        "read-only main with no effective sandbox must not register bash"
+    );
+    assert_eq!(policy.snapshot().map(|p| p.apply_to_main), Some(false));
+}
+
 /// Background dispatch: a command already dispatched keeps the policy
 /// snapshot it captured (its running bwrap is unchanged), and a command
 /// dispatched after the reload uses the new one. It reads the live argv back
@@ -4158,6 +4351,7 @@ async fn sandbox_allows_workspace_writes_but_not_outside() {
     };
     let temp = tempfile::tempdir().unwrap();
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -4184,6 +4378,76 @@ async fn sandbox_allows_workspace_writes_but_not_outside() {
         .await;
     assert!(result.is_err(), "write to /usr should fail inside sandbox");
     assert!(!std::path::Path::new("/usr/e_agent_sandbox_escape").exists());
+}
+
+/// Real bwrap acceptance for `apply_to_main = false`: under ONE live policy
+/// the main-session bash runs on the host (can write the workspace's parent)
+/// while the subagent bash is sandboxed (the ancestor guard refuses the same
+/// host write) — and the shared cell stays unchanged.
+#[cfg(unix)]
+#[tokio::test]
+async fn child_only_policy_real_bwrap_main_unsandboxed_child_sandboxed() {
+    if !bwrap_available() {
+        eprintln!("bwrap unavailable; skipping sandbox test");
+        return;
+    }
+    let parent = tempfile::tempdir().unwrap();
+    let workspace_dir = parent.path().join("workspace");
+    std::fs::create_dir(&workspace_dir).unwrap();
+    let policy_value = child_only(sandbox().unwrap());
+    let policy = SandboxPolicy::fixed(Some(policy_value.clone()));
+    let main = live_bash_as(&workspace_dir, &policy, false, true);
+    let child = live_bash_as(&workspace_dir, &policy, false, false);
+    let main_outside = parent.path().join("MAIN_OUTSIDE");
+    let child_outside = parent.path().join("CHILD_OUTSIDE");
+
+    main.execute(json!({
+        "command": format!(
+            "printf main > '{}'; printf main > main-inside.txt",
+            main_outside.display()
+        )
+    }))
+    .await
+    .expect("the main session's bash runs unsandboxed under apply_to_main = false");
+    assert_eq!(
+        std::fs::read_to_string(&main_outside).unwrap(),
+        "main",
+        "the main command must really write the host-side parent"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace_dir.join("main-inside.txt")).unwrap(),
+        "main"
+    );
+
+    let denied = child
+        .execute(json!({
+            "command": format!(
+                "set -e; printf child > '{}'",
+                child_outside.display()
+            )
+        }))
+        .await;
+    assert!(
+        denied.is_err(),
+        "the subagent's bash must stay sandboxed: {denied:?}"
+    );
+    assert!(
+        !child_outside.exists(),
+        "the sandboxed child must not write the host parent"
+    );
+    child
+        .execute(json!({"command": "printf child > child-inside.txt"}))
+        .await
+        .expect("the sandboxed child command itself runs");
+    assert_eq!(
+        std::fs::read_to_string(workspace_dir.join("child-inside.txt")).unwrap(),
+        "child"
+    );
+    assert_eq!(
+        policy.snapshot(),
+        Some(policy_value),
+        "neither dispatch may mutate/freeze the shared policy"
+    );
 }
 
 #[cfg(unix)]
@@ -4213,6 +4477,7 @@ async fn sandbox_mounts_configured_dests_at_their_configured_paths() {
     let readable_dest = temp.path().join(".cargo");
     let writable_dest = temp.path().join(".data");
     let sandbox = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         network: true,
         workspace_writable: true,
@@ -4229,6 +4494,7 @@ async fn sandbox_mounts_configured_dests_at_their_configured_paths() {
         )],
     };
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(&workspace_dir).unwrap(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -4276,6 +4542,7 @@ async fn sandbox_can_disable_network() {
     sandbox.network = false;
     let temp = tempfile::tempdir().unwrap();
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -4341,6 +4608,7 @@ async fn sandbox_read_only_workspace_rejects_bash_and_file_tool_writes() {
         .contains("data")
     );
     let tool = Bash {
+        is_main: false,
         workspace,
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -4489,6 +4757,7 @@ async fn sandbox_workspace_mount_wins_over_external_ancestor() {
     sandbox.workspace_writable = false;
     sandbox.writable_paths = vec![parent.path().to_str().unwrap().to_owned()];
     let read_only = Bash {
+        is_main: false,
         workspace: Workspace::new(&workspace_dir).unwrap(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -4511,6 +4780,7 @@ async fn sandbox_workspace_mount_wins_over_external_ancestor() {
     sandbox.writable_paths.clear();
     sandbox.readable_paths = vec![parent.path().to_str().unwrap().to_owned()];
     let writable = Bash {
+        is_main: false,
         workspace: Workspace::new(&workspace_dir).unwrap(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -4540,6 +4810,7 @@ async fn sandbox_read_only_workspace_allows_explicit_writable_child() {
     sandbox.workspace_writable = false;
     sandbox.writable_paths = vec![child.to_str().unwrap().to_owned()];
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(workspace_dir.path()).unwrap(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -4583,6 +4854,7 @@ async fn sandbox_reroot_keeps_startup_policy_anchor_read_only() {
         .reroot(&child)
         .unwrap();
     let tool = Bash {
+        is_main: false,
         workspace,
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -4613,6 +4885,7 @@ async fn sandbox_missing_policy_cannot_be_created_through_writable_e_agent_child
     sandbox.workspace_writable = false;
     sandbox.writable_paths = vec![policy_dir.to_str().unwrap().to_owned()];
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(workspace.path()).unwrap(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -4636,6 +4909,7 @@ async fn sandbox_missing_policy_cannot_be_created_through_writable_e_agent_child
 #[cfg(unix)]
 fn policy_bash(workspace: Workspace, sandbox: crate::config::Sandbox) -> Bash {
     Bash {
+        is_main: false,
         workspace,
         timeout: Some(Duration::from_secs(20)),
         sender: None,
@@ -4905,6 +5179,7 @@ fn checkout_bash(
     read_only: bool,
 ) -> Bash {
     Bash {
+        is_main: false,
         workspace,
         timeout: Some(Duration::from_secs(20)),
         sender: None,
@@ -5362,6 +5637,7 @@ async fn sandbox_linked_worktree_rejections_do_not_expand_visibility() {
     // dispatch closed without touching the running plan.
     let live = SandboxPolicy::fixed(Some(sandbox().unwrap()));
     let tool = Bash {
+        is_main: false,
         workspace: fixture.child_workspace(),
         timeout: Some(Duration::from_secs(20)),
         sender: None,
@@ -6443,6 +6719,7 @@ async fn sandbox_command_cannot_author_its_own_policy() {
     let temp = tempfile::tempdir().unwrap();
     let policy = SandboxPolicy::fixed(sandbox());
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(20)),
         sender: None,
@@ -6483,6 +6760,7 @@ async fn sandbox_command_cannot_author_its_own_policy() {
     covered.writable_paths = vec![covered_dir.path().to_string_lossy().into_owned()];
     let covered_policy = SandboxPolicy::fixed(Some(covered));
     let covered_tool = Bash {
+        is_main: false,
         workspace: Workspace::new(covered_dir.path()).unwrap(),
         timeout: Some(Duration::from_secs(20)),
         sender: None,
@@ -6506,6 +6784,7 @@ async fn sandbox_command_cannot_author_its_own_policy() {
     assert_eq!(
         covered_policy.snapshot(),
         Some(crate::config::Sandbox {
+            apply_to_main: true,
             writable_paths: vec![covered_dir.path().to_string_lossy().into_owned()],
             ..sandbox().unwrap()
         }),
@@ -6526,6 +6805,7 @@ fn sandbox_writable_dest_at_the_policy_parent_is_projected() {
     // Plan-level only: an enabled policy literal, so the test never depends on
     // a working bwrap (it does not spawn anything).
     let mut policy = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         ..crate::config::Sandbox::default()
     };
@@ -6568,6 +6848,7 @@ fn sandbox_writable_policy_file_and_descendant_aliases_fail_closed() {
     let canonical = canonical.to_string_lossy().into_owned();
     // (1) a writable PATH equal to the policy file.
     let policy = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         writable_paths: vec![canonical.clone()],
         ..crate::config::Sandbox::default()
@@ -6582,6 +6863,7 @@ fn sandbox_writable_policy_file_and_descendant_aliases_fail_closed() {
     //     DESCENDANT of `.e-agent` (destination filtering cannot see it).
     let deep_dest = policy_dir.join("copy/config.toml");
     let policy = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         writable_mounts: vec![(canonical.clone(), deep_dest.to_string_lossy().into_owned())],
         ..crate::config::Sandbox::default()
@@ -6595,6 +6877,7 @@ fn sandbox_writable_policy_file_and_descendant_aliases_fail_closed() {
     //     the documented `worktrees/` workflow).
     std::fs::create_dir_all(policy_dir.join("worktrees")).unwrap();
     let policy = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         writable_paths: vec![
             crate::canonicalize_path(policy_dir.join("worktrees"))
@@ -6620,6 +6903,7 @@ fn sandbox_writable_alias_of_the_policy_dir_fails_closed() {
     std::fs::create_dir(&policy_dir).unwrap();
     std::fs::write(policy_dir.join("config.toml"), "[sandbox]\n").unwrap();
     let policy = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         writable_mounts: vec![(
             workspace_dir.path().to_string_lossy().into_owned(),
@@ -6638,6 +6922,7 @@ fn sandbox_writable_alias_of_the_policy_dir_fails_closed() {
     assert!(error.contains(".e-agent"), "{error}");
     // The same source read-only is fine (a readable view cannot author it).
     let readable = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         readable_mounts: vec![(
             workspace_dir.path().to_string_lossy().into_owned(),
@@ -6660,6 +6945,7 @@ fn rerooted_tool(
     grant: Option<&std::path::Path>,
 ) -> Bash {
     let mut startup = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         ..crate::config::Sandbox::default()
     };
@@ -6674,6 +6960,7 @@ fn rerooted_tool(
         .unwrap();
     let live = SandboxPolicy::fixed(Some(startup));
     Bash {
+        is_main: false,
         workspace,
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -7169,6 +7456,7 @@ async fn sandbox_policy_anchor_rerooted_worktree_git_stays_read_only() {
         .reroot(&feature)
         .unwrap();
     let tool = Bash {
+        is_main: false,
         workspace,
         timeout: Some(Duration::from_secs(20)),
         sender: None,
@@ -7230,6 +7518,7 @@ async fn sandbox_policy_anchor_rerooted_worktree_git_pointer_stays_read_only() {
         .reroot(&feature)
         .unwrap();
     let tool = Bash {
+        is_main: false,
         workspace,
         timeout: Some(Duration::from_secs(20)),
         sender: None,
@@ -7289,6 +7578,7 @@ async fn sandbox_policy_anchor_rerooted_worktree_git_read_only_background_bash()
         .unwrap();
     let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut bash = Bash {
+        is_main: false,
         workspace,
         timeout: Some(Duration::from_secs(20)),
         sender: None,
@@ -7572,6 +7862,7 @@ fn sandbox_implicit_tmp_bind_has_lowest_precedence() {
         .tempdir_in("/tmp")
         .unwrap();
     let policy = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         writable_paths: vec![grant.path().to_string_lossy().into_owned()],
         readable_paths: vec!["/tmp".to_owned()],
@@ -7624,6 +7915,7 @@ fn sandbox_policy_anchor_filtered_top_level_alias_fails_closed() {
     std::fs::create_dir_all(&policy_dir).unwrap();
     std::fs::write(policy_dir.join("config.toml"), "[sandbox]\n").unwrap();
     let policy = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         writable_mounts: vec![(
             source.path().to_string_lossy().into_owned(),
@@ -7654,6 +7946,7 @@ async fn sandbox_ro_parent_allows_rw_child_override() {
     sandbox.writable_paths = vec![child.to_str().unwrap().to_owned()];
     let temp = tempfile::tempdir().unwrap();
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -7692,6 +7985,7 @@ async fn sandbox_extra_writable_and_readable_paths() {
 
     let temp = tempfile::tempdir().unwrap();
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -7737,6 +8031,7 @@ async fn sandbox_protects_workspace_git_directory() {
     std::fs::create_dir(temp.path().join(".git")).unwrap();
     std::fs::write(temp.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -7781,6 +8076,7 @@ async fn sandbox_protects_workspace_git_file_linked_worktree() {
     let gitdir = "/some/external/main/.git/worktrees/feature";
     std::fs::write(temp.path().join(".git"), format!("gitdir: {gitdir}\n")).unwrap();
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -7823,6 +8119,7 @@ async fn sandbox_mounts_systemd_resolve_when_present() {
     };
     let temp = tempfile::tempdir().unwrap();
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -7874,6 +8171,7 @@ async fn sandbox_cat_etc_resolv_conf_works() {
     };
     let temp = tempfile::tempdir().unwrap();
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -7913,6 +8211,7 @@ async fn sandbox_dns_resolution_live_smoke() {
     };
     let temp = tempfile::tempdir().unwrap();
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(15)),
         sender: None,
@@ -8213,6 +8512,7 @@ async fn background_without_timeout_runs_to_completion() {
     let temp = tempfile::tempdir().unwrap();
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut bash = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(30)),
         sender: None,
@@ -8429,6 +8729,7 @@ async fn background_launch_failure_reports_no_started_flag() {
     // started and cannot trigger the runner's reminder.
     let temp = tempfile::tempdir().unwrap();
     let bash = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -9360,6 +9661,7 @@ async fn sandbox_does_not_protect_git_when_protect_git_is_false() {
 
     // Main agent: protect_git = false → .git is NOT ro-bind.
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -9405,6 +9707,7 @@ async fn sandbox_does_not_protect_git_file_when_protect_git_is_false() {
 
     // Main agent: protect_git = false → .git pointer is writable.
     let tool = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -9445,6 +9748,7 @@ async fn background_bash_inherits_protect_git_from_parent_bash() {
     // BackgroundTasks must share the same sandbox so bwrap is used.
     let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut bash = Bash {
+        is_main: false,
         workspace: Workspace::new(temp.path()).unwrap(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
@@ -9487,6 +9791,7 @@ async fn shared_registry_clone_drop_does_not_kill_another_bash_origin() {
     let registry = BackgroundTasks::new(Some(Duration::from_secs(30)), SandboxPolicy::fixed(None));
     let (origin_tx, mut origin_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut bash = Bash {
+        is_main: false,
         workspace: workspace.clone(),
         timeout: Some(Duration::from_secs(30)),
         background: registry.clone(),
@@ -9517,6 +9822,7 @@ async fn shared_bash_facades_keep_completions_at_their_origins() {
     let (first_tx, mut first_rx) = tokio::sync::mpsc::unbounded_channel();
     let (second_tx, mut second_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut first = Bash {
+        is_main: false,
         workspace: workspace.clone(),
         timeout: Some(Duration::from_secs(30)),
         background: registry.clone(),
@@ -9528,6 +9834,7 @@ async fn shared_bash_facades_keep_completions_at_their_origins() {
         owner_session: None,
     };
     let mut second = Bash {
+        is_main: false,
         workspace,
         timeout: Some(Duration::from_secs(30)),
         background: registry,
@@ -10755,6 +11062,7 @@ fn sandbox_bash_does_not_apply_git_command_scope_config() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = Workspace::new(temp.path()).unwrap();
     let sandbox = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         network: true,
         workspace_writable: true,
@@ -11143,6 +11451,7 @@ fn mark_failed_if_empty_fills_only_empty_slots() {
 #[cfg(unix)]
 fn ancestor_bash(workspace_dir: &std::path::Path, sandbox: crate::config::Sandbox) -> Bash {
     Bash {
+        is_main: false,
         workspace: Workspace::new(workspace_dir).unwrap(),
         timeout: Some(Duration::from_secs(20)),
         sender: None,
@@ -11282,6 +11591,73 @@ async fn sandbox_workspace_parent_is_protected_background_and_detached() {
         !parent.path().join("OUTSIDE_DETACHED").exists(),
         "detached bash escaped the ancestor boundary"
     );
+}
+
+/// `apply_to_main = false` + detached background: the main session's detached
+/// task runs on the host while the subagent's detached task stays inside the
+/// sandbox, using the SAME shared policy cell (never mutated/frozen).
+#[cfg(unix)]
+#[tokio::test]
+async fn child_only_policy_background_detached_follows_assembly_identity() {
+    if !bwrap_available() {
+        eprintln!("bwrap unavailable; skipping sandbox test");
+        return;
+    }
+    let parent = tempfile::tempdir().unwrap();
+    let workspace_dir = parent.path().join("workspace");
+    std::fs::create_dir(&workspace_dir).unwrap();
+    let policy_value = child_only(sandbox().unwrap());
+    let policy = SandboxPolicy::fixed(Some(policy_value.clone()));
+    let main = live_bash_as(&workspace_dir, &policy, false, true);
+    let child = live_bash_as(&workspace_dir, &policy, false, false);
+
+    main.execute(json!({
+        "command": format!(
+            "printf main > '{}/MAIN_DETACHED'; printf main > main-detached-ran",
+            parent.path().display()
+        ),
+        "background": true,
+        "detached": true
+    }))
+    .await
+    .expect("the main detached command starts");
+    child
+        .execute(json!({
+            "command": format!(
+                "printf child > '{}/CHILD_DETACHED'; printf child > child-detached-ran",
+                parent.path().display()
+            ),
+            "background": true,
+            "detached": true
+        }))
+        .await
+        .expect("the child detached command starts");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !workspace_dir.join("main-detached-ran").exists()
+        || !workspace_dir.join("child-detached-ran").exists()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "detached commands never ran"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(parent.path().join("MAIN_DETACHED")).unwrap(),
+        "main",
+        "the main detached task runs unsandboxed on the host"
+    );
+    assert!(
+        !parent.path().join("CHILD_DETACHED").exists(),
+        "the subagent detached task must stay sandboxed"
+    );
+    for background in [&main.background, &child.background] {
+        for id in background.all_running_ids() {
+            background.cancel_with_source(id, crate::agent::CancellationSource::User);
+        }
+    }
+    assert_eq!(policy.snapshot(), Some(policy_value));
 }
 
 #[cfg(unix)]
@@ -11453,6 +11829,7 @@ fn run_real_bwrap_in_current_namespace(
 #[cfg(unix)]
 fn nested_host_submount_test_body() {
     let sandbox = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         network: true,
         workspace_writable: true,
@@ -11671,6 +12048,7 @@ fn ancestor_guard_plan_ordering_and_edge_cases() {
     // policy struct directly so these tests also run where bwrap is
     // missing.
     let base = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         network: true,
         workspace_writable: true,
@@ -11805,6 +12183,7 @@ fn gpu_binds_plan_ordering_and_opt_in() {
     let workspace = Workspace::new(workspace_dir.path()).unwrap();
     let root_str = workspace.root().to_string_lossy().into_owned();
     let gpu_policy = crate::config::Sandbox {
+        apply_to_main: true,
         gpu: true,
         ..crate::config::Sandbox::default()
     };
@@ -11855,6 +12234,7 @@ fn gpu_binds_plan_ordering_and_opt_in() {
         let policy = super::bash::build_bwrap_plan(
             &workspace,
             &crate::config::Sandbox {
+                apply_to_main: true,
                 gpu: true,
                 readable_paths: vec![extra.to_owned()],
                 ..crate::config::Sandbox::default()
@@ -12081,6 +12461,7 @@ async fn gpu_acceptance_amd_rocm_sandbox() {
         false,
         Some(Duration::from_secs(600)),
         None,
+        false,
     )
     .unwrap();
 
@@ -12266,6 +12647,7 @@ fn ancestor_guard_symlinked_ancestor_resolves_to_canonical_target() {
     // policy struct directly so these tests also run where bwrap is
     // missing.
     let base = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         network: true,
         workspace_writable: true,
@@ -12343,6 +12725,7 @@ fn ancestor_guard_skips_tmp_scratch_and_policy_paths_untouched() {
     // policy struct directly so these tests also run where bwrap is
     // missing.
     let base = crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         network: true,
         workspace_writable: true,
@@ -12408,6 +12791,7 @@ async fn sandbox_facade_tmp_is_host_tmp_for_main_and_subagent() {
         ok
     };
     let make = || Bash {
+        is_main: false,
         workspace: workspace.clone(),
         timeout: Some(Duration::from_secs(10)),
         sender: None,
