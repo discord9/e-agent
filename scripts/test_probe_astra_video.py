@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import base64, contextlib, http.client, http.server, importlib.util, io, json, os, struct, sys, threading, unittest, zlib
+import base64, contextlib, http.client, http.server, importlib.util, io, json, os, struct, subprocess, sys, tempfile, threading, time, unittest, zlib
 from pathlib import Path
 from unittest import mock
 
@@ -15,6 +15,76 @@ sys.modules[SPEC.name] = probe
 SPEC.loader.exec_module(probe)
 BUDGET = "This read would exceed the probe's frame budget. Try a shorter interval or smaller frames."
 TINY = {"fps": 1, "size": {"width": 16, "height": 16}}
+MOCK_CODEX_STREAM = """\
+import sys
+from pathlib import Path
+log, responses = Path(sys.argv[1]), Path(sys.argv[2])
+body = sys.stdin.buffer.read()
+with open(log, "ab") as handle:
+    handle.write(body + b"\\n")
+index = len(log.read_bytes().splitlines()) - 1
+sys.stdout.buffer.write((responses / f"{index}.sse").read_bytes())
+sys.stdout.buffer.flush()
+"""
+MOCK_CODEX_MISSING_LOGIN = """\
+import os, sys
+from pathlib import Path
+home = os.environ.get("HOME", "")
+xdg = os.environ.get("XDG_CONFIG_HOME")
+config = Path(xdg) if xdg else Path(home) / ".config"
+sys.stdin.buffer.read()
+if (config / "e-agent" / "auth.json").exists():
+    sys.stderr.write("codex_probe_error=unexpected_auth\\n")
+    sys.exit(9)
+sys.stderr.write("codex_probe_error=login_unavailable\\n")
+sys.exit(2)
+"""
+MOCK_CODEX_HOLD = """\
+import os, sys, time
+from pathlib import Path
+log, responses, pids = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+body = sys.stdin.buffer.read()
+with open(log, "ab") as handle:
+    handle.write(body + b"\\n")
+index = len(log.read_bytes().splitlines()) - 1
+with open(pids, "a") as handle:
+    handle.write(f"{os.getpid()}\\n")
+sys.stdout.buffer.write((responses / f"{index}.sse").read_bytes())
+sys.stdout.buffer.flush()
+time.sleep(30)
+"""
+MOCK_CODEX_HANG = """\
+import os, sys, time
+from pathlib import Path
+sys.stdin.buffer.read()
+Path(sys.argv[1]).write_text(str(os.getpid()))
+sys.stdout.buffer.write(b'data: {"type":"x"}\\n')
+sys.stdout.buffer.flush()
+time.sleep(30)
+"""
+
+def wait_process_gone(pid, timeout=2.0):
+    if os.name != "posix":
+        return True
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        time.sleep(0.01)
+    return False
+
+def helper_stub(stdout=b"", stderr="", code=0):
+    source = (
+        "import sys; "
+        f"sys.stdout.buffer.write({stdout!r}); sys.stdout.buffer.flush(); "
+        f"sys.stderr.write({stderr!r}); sys.stderr.flush(); "
+        f"sys.exit({code})"
+    )
+    return [sys.executable, "-B", "-c", source]
 
 def sse(events):
     return [part for event in events for part in (
@@ -273,18 +343,187 @@ class LiveTests(unittest.TestCase):
         endpoint, headers = probe.prepare_live("api", {"OPENAI_API_KEY": "api-token"})
         self.assertEqual((endpoint, headers["Authorization"]), (probe.API_ENDPOINT, "Bearer api-token"))
         endpoint, headers = probe.prepare_live("codex", {"CODEX_ACCESS_TOKEN": "codex-token", "CODEX_ACCOUNT_ID": "acct", "OPENAI_API_KEY": "api-token"})
-        self.assertEqual((endpoint, headers["Authorization"], headers["ChatGPT-Account-ID"]), (probe.CODEX_ENDPOINT, "Bearer codex-token", "acct"))
-        for mode, env, name in (("api", {"CODEX_ACCESS_TOKEN": "codex"}, "OPENAI_API_KEY"), ("codex", {"OPENAI_API_KEY": "api"}, "CODEX_ACCESS_TOKEN")):
-            with self.assertRaises(probe.LiveConfigError) as ctx:
-                probe.prepare_live(mode, env)
-            self.assertIn(name, str(ctx.exception))
+        self.assertEqual(endpoint, probe.CODEX_ENDPOINT)
+        self.assertNotIn("Authorization", headers)
+        self.assertNotIn("ChatGPT-Account-ID", headers)
+        endpoint, headers = probe.prepare_live("codex", {})
+        self.assertEqual((endpoint, headers.get("Authorization")), (probe.CODEX_ENDPOINT, None))
+        with self.assertRaises(probe.LiveConfigError) as ctx:
+            probe.prepare_live("api", {"CODEX_ACCESS_TOKEN": "codex"})
+        self.assertIn("OPENAI_API_KEY", str(ctx.exception))
         with self.assertRaises(probe.LiveConfigError):
             probe.prepare_live("api", {"OPENAI_API_KEY": "a\nb"})
         with self.assertRaises(probe.LiveConfigError):
-            probe.prepare_live("codex", {"CODEX_ACCESS_TOKEN": "ok", "CODEX_ACCOUNT_ID": "bad\nid"})
+            probe.prepare_live("bogus", {})
         with mock.patch("builtins.open", side_effect=AssertionError("file access")):
             probe.prepare_live("codex", {"CODEX_ACCESS_TOKEN": "codex-token"})
             probe.run_offline_self_test()
+
+    def test_codex_helper_mock_stream_and_cli(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            log, responses = root / "bodies.jsonl", root / "responses"
+            responses.mkdir()
+            (responses / "0.sse").write_bytes(b"".join(sse([completed([meta_call(), read_call()])])))
+            (responses / "1.sse").write_bytes(b"".join(sse([completed([message("red then blue")])])))
+            helper = root / "mock_helper.py"
+            helper.write_text(MOCK_CODEX_STREAM)
+            command = [sys.executable, "-B", str(helper), str(log), str(responses)]
+            env = {"HOME": str(root), "XDG_CONFIG_HOME": str(root / "config"), "CODEX_ACCESS_TOKEN": "legacy-secret"}
+            with mock.patch.dict(os.environ, env, clear=True):
+                result = probe.run_probe(lambda body: probe.open_codex_stream(body, command=command))
+            self.assertEqual(result.outcome, "read_verified")
+            bodies = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual(len(bodies), 2)
+            self.assertEqual(bodies[0], probe.build_request(probe.DEFAULT_MODEL, probe.initial_history()))
+            self.assertEqual(len(bodies[1]["input"]), 5)
+            self.assertEqual(bodies[1]["input"][1], meta_call())
+            out, err = io.StringIO(), io.StringIO()
+            log.unlink()
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(probe, "_codex_probe_command", lambda: command), \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(probe.main(["--live", "codex"]), 0)
+            self.assertIn("mode=live:codex", out.getvalue())
+            self.assertIn(f"endpoint={probe.CODEX_ENDPOINT}", out.getvalue())
+            self.assertIn("result=read_verified", out.getvalue())
+            for leak in ("legacy-secret", "red then blue"):
+                self.assertNotIn(leak, out.getvalue() + err.getvalue())
+
+    def test_codex_helper_safe_classifications(self):
+        with self.assertRaises(probe.RequestRejected) as ctx:
+            probe.open_codex_stream({}, command=helper_stub(stderr="codex_probe_http_status=302\n", code=4))
+        self.assertEqual((ctx.exception.status, ctx.exception.reason), (302, "redirect_refused"))
+        for status, expected in ((400, ("rejected", "request_rejected")), (401, ("inconclusive", "auth_or_permission")), (403, ("inconclusive", "auth_or_permission")), (429, ("inconclusive", "rate_limited")), (500, ("inconclusive", "server_error"))):
+            command = helper_stub(stderr=f"codex_probe_http_status={status}\n", code=4)
+            result = probe.run_probe(lambda body: probe.open_codex_stream(body, command=command))
+            self.assertEqual((result.outcome, result.detail), expected, status)
+            if expected == ("inconclusive", "auth_or_permission"):
+                text = probe.format_result("live:codex", result, endpoint=probe.CODEX_ENDPOINT, model=probe.DEFAULT_MODEL)
+                self.assertIn("result=inconclusive", text)
+                self.assertIn("detail=auth_or_permission", text)
+        for kind in ("login_unavailable", "login_unusable"):
+            with self.assertRaises(probe.LiveConfigError) as ctx:
+                probe.open_codex_stream({}, command=helper_stub(stderr=f"MOCK_RAW_SECRET\ncodex_probe_error={kind}\n", code=2))
+            message = str(ctx.exception)
+            self.assertIn("existing e-agent ChatGPT login", message)
+            self.assertIn("read-only reuse", message)
+            self.assertIn("no refresh", message)
+            self.assertNotIn("run `e-agent login`", message)
+            self.assertNotIn("MOCK_RAW_SECRET", message)
+        with self.assertRaises(probe.TransportError) as ctx:
+            probe.open_codex_stream({}, command=helper_stub(stderr="MOCK_PRIVATE_RESPONSE\n", code=9))
+        self.assertNotIn("MOCK_PRIVATE_RESPONSE", str(ctx.exception))
+        result = probe.run_probe(lambda body: probe.open_codex_stream(body, command=helper_stub(stdout=b'data: {"type":"x"}\n', stderr="codex_probe_error=response_limit\n", code=5)))
+        self.assertEqual((result.outcome, result.detail), ("protocol_error", "stream_protocol"))
+        result = probe.run_probe(lambda body: probe.open_codex_stream(body, command=helper_stub(stderr="codex_probe_error=transport\n", code=3)))
+        self.assertEqual((result.outcome, result.detail), ("inconclusive", "transport"))
+        result = probe.run_probe(lambda body: probe.open_codex_stream(body, command=helper_stub(stderr="codex_probe_error=timeout\n", code=3)))
+        self.assertEqual((result.outcome, result.detail), ("inconclusive", "transport"))
+
+    def test_codex_build_uses_offline_locked_and_distinguishes_failure(self):
+        artifact = {"reason": "compiler-artifact", "target": {"name": "codex_probe", "kind": ["example"]}, "executable": "/fake/codex_probe"}
+        stdout = (json.dumps({"reason": "compiler-message", "message": "noise"}) + "\n" + json.dumps(artifact) + "\n").encode()
+        with mock.patch.object(probe, "_CODEX_PROBE_EXECUTABLE", None), \
+             mock.patch.object(probe.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=stdout, stderr=b"")) as run:
+            self.assertEqual(probe._codex_probe_command(), ["/fake/codex_probe"])
+            self.assertEqual(probe._codex_probe_command(), ["/fake/codex_probe"])
+            self.assertEqual(run.call_count, 1)
+        command = run.call_args.args[0]
+        for flag in ("--offline", "--locked", "--example", "codex_probe", "--message-format=json"):
+            self.assertIn(flag, command)
+        failures = [
+            mock.Mock(return_value=subprocess.CompletedProcess([], 101, stdout=b"", stderr=b"SECRET_BUILD_STDERR")),
+            mock.Mock(side_effect=FileNotFoundError("cargo")),
+            mock.Mock(side_effect=subprocess.TimeoutExpired("cargo", 1)),
+        ]
+        for failure in failures:
+            with mock.patch.object(probe, "_CODEX_PROBE_EXECUTABLE", None), mock.patch.object(probe.subprocess, "run", failure):
+                with self.assertRaises(probe.LiveConfigError) as ctx:
+                    probe._codex_probe_command()
+                message = str(ctx.exception)
+                self.assertIn("cargo build", message)
+                self.assertIn("--offline --locked", message)
+                self.assertNotIn("login", message.lower())
+                self.assertNotIn("SECRET_BUILD_STDERR", message)
+        out, err = io.StringIO(), io.StringIO()
+        failure = mock.Mock(return_value=subprocess.CompletedProcess([], 101, stdout=b"", stderr=b"SECRET_BUILD_STDERR"))
+        with mock.patch.object(probe, "_CODEX_PROBE_EXECUTABLE", None), mock.patch.object(probe.subprocess, "run", failure), \
+             mock.patch.dict(os.environ, {}, clear=True), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(probe.main(["--live", "codex"]), 2)
+        self.assertIn("cargo build", err.getvalue())
+        self.assertNotIn("login", err.getvalue().lower())
+        self.assertNotIn("SECRET_BUILD_STDERR", out.getvalue() + err.getvalue())
+
+    def test_codex_missing_login_with_empty_xdg(self):
+        with tempfile.TemporaryDirectory() as temp:
+            empty_xdg = Path(temp) / "empty-xdg"
+            empty_xdg.mkdir()
+            home = Path(temp) / "empty-home"
+            home.mkdir()
+            helper = Path(temp) / "mock_missing_helper.py"
+            helper.write_text(MOCK_CODEX_MISSING_LOGIN)
+            command = [sys.executable, "-B", str(helper)]
+            env = {"XDG_CONFIG_HOME": str(empty_xdg), "HOME": str(home), "PATH": os.environ.get("PATH", ""), "CODEX_ACCESS_TOKEN": "should-be-ignored"}
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(probe, "_codex_probe_command", lambda: command), \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = probe.main(["--live", "codex"])
+            self.assertEqual(code, 2)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("existing e-agent ChatGPT login", err.getvalue())
+            self.assertIn("read-only reuse", err.getvalue())
+            self.assertIn("no refresh", err.getvalue())
+            self.assertNotIn("run `e-agent login`", err.getvalue())
+            self.assertNotIn("Traceback", err.getvalue())
+            self.assertNotIn("should-be-ignored", out.getvalue() + err.getvalue())
+            self.assertFalse((empty_xdg / "e-agent" / "auth.json").exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process liveness check")
+    def test_codex_completed_without_eof_and_trailing_done(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            log, responses, pids = root / "bodies.jsonl", root / "responses", root / "pids.txt"
+            responses.mkdir()
+            (responses / "0.sse").write_bytes(b"".join(sse([completed([meta_call(), read_call()])])) + b"data: [DONE]\n\n")
+            (responses / "1.sse").write_bytes(b"".join(sse([completed([message("red then blue")])])) + b"data: [DONE]\n\n")
+            helper = root / "hold_helper.py"
+            helper.write_text(MOCK_CODEX_HOLD)
+            command = [sys.executable, "-B", str(helper), str(log), str(responses), str(pids)]
+            started = time.monotonic()
+            result = probe.run_probe(lambda body: probe.open_codex_stream(body, command=command, timeout=2.0))
+            elapsed = time.monotonic() - started
+            self.assertEqual(result.outcome, "read_verified")
+            self.assertLess(elapsed, 1.5)
+            pids_seen = [int(item) for item in pids.read_text().split()]
+            self.assertEqual(len(pids_seen), 2)
+            for pid in pids_seen:
+                self.assertTrue(wait_process_gone(pid), f"helper process {pid} still alive")
+        # A trailing [DONE] after response.completed in the same batch is not needed for completion.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            log, responses = root / "bodies.jsonl", root / "responses"
+            responses.mkdir()
+            (responses / "0.sse").write_bytes(b"".join(sse([completed([message("red then blue")])])) + b"data: [DONE]\n\n")
+            helper = root / "stream_helper.py"
+            helper.write_text(MOCK_CODEX_STREAM)
+            command = [sys.executable, "-B", str(helper), str(log), str(responses)]
+            outcome = probe.consume_sse(probe.open_codex_stream({}, command=command))
+            self.assertEqual((outcome["status"], outcome["text"]), ("completed", "red then blue"))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process liveness check")
+    def test_codex_helper_hang_times_out_and_reaps_child(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            helper, pid_file = root / "hang_helper.py", root / "pid.txt"
+            helper.write_text(MOCK_CODEX_HANG)
+            command = [sys.executable, "-B", str(helper), str(pid_file)]
+            started = time.monotonic()
+            result = probe.run_probe(lambda body: probe.open_codex_stream(body, command=command, timeout=1.0))
+            elapsed = time.monotonic() - started
+            self.assertEqual((result.outcome, result.detail), ("inconclusive", "transport"))
+            self.assertLess(elapsed, 3.0)
+            self.assertTrue(pid_file.exists())
+            self.assertTrue(wait_process_gone(int(pid_file.read_text())))
 
     def test_http_redirect_headers_and_sse(self):
         hits = {"redirect": 0, "target": 0, "reject": 0, "json": 0, "sse": 0}

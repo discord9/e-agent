@@ -3,9 +3,11 @@
 
 Sources: docs tools-video-understanding guide + openai-python client-side
 example. Default: offline mock-SSE success demo (no network). Live only via
---live api (OPENAI_API_KEY, api.openai.com) or --live codex (CODEX_ACCESS_TOKEN,
-optional CODEX_ACCOUNT_ID, chatgpt.com). No credential files, redirects,
-response fields/headers/bodies, secrets, or answers are printed. Synthetic
+--live api (OPENAI_API_KEY, api.openai.com) or --live codex (the existing
+e-agent ChatGPT login, read-only and never refreshed; a bundled Rust example
+sends the request so the token stays out of Python, and passes back only SSE
+and safe classifications). No redirects, response fields/headers/bodies,
+secrets, or answers are printed. Synthetic
 video: 4 s, 320x240, 10 fps, silent, red [0,2), blue [2,4); PNG on demand.
 Caps: 8 calls/response, 8 M pixels total, 1024 px/side, 240 fps, 512 KiB/SSE
 line, 8 MiB/SSE stream, 4096 events, 4 requests. read_verified needs actual
@@ -14,13 +16,23 @@ frame timestamps on both sides of 2 s plus the exact answer format.
 
 from __future__ import annotations
 
-import argparse, base64, http.client, json, math, os, re, ssl, struct, sys, urllib.error, urllib.request, zlib
+import argparse, base64, http.client, json, math, os, re, ssl, struct, subprocess, sys, threading, urllib.error, urllib.request, zlib
 from dataclasses import dataclass
 from fractions import Fraction
+from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
 API_ENDPOINT = "https://api.openai.com/v1/responses"
 CODEX_ENDPOINT = "https://chatgpt.com/backend-api/codex/responses"
+CODEX_BUILD_COMMAND = [
+    "cargo", "build", "--offline", "--locked", "--example", "codex_probe",
+    "--manifest-path", str(Path(__file__).resolve().parent.parent / "Cargo.toml"),
+    "--message-format=json",
+]
+CODEX_BUILD_TIMEOUT = 600.0
+CODEX_BUILD_ERROR = "cannot build the codex probe helper: cargo build --offline --locked --example codex_probe is unavailable or failed"
+CODEX_HELPER_STDERR_TAIL = 64 * 1024
+_CODEX_PROBE_EXECUTABLE: list[str] | None = None
 DEFAULT_MODEL = "gpt-6.3-astra"
 VIDEO_ID = "probe"
 
@@ -546,15 +558,8 @@ def prepare_live(mode: str, env: Mapping[str, str]) -> tuple[str, dict[str, str]
         headers["User-Agent"] = "e-agent-astra-video-probe/1"
         return API_ENDPOINT, headers
     if mode == "codex":
-        # Mirrors src/codex.rs: Bearer token, optional ChatGPT-Account-ID, and
-        # Codex CLI originator/user-agent headers. No OAuth/credential files.
-        headers["Authorization"] = "Bearer " + _env_token(env, "CODEX_ACCESS_TOKEN", "codex")
-        headers.update({"originator": "codex_cli_rs", "User-Agent": "codex_cli_rs/0.0.0 (e-agent-astra-video-probe)"})
-        account_id = env.get("CODEX_ACCOUNT_ID")
-        if account_id is not None and account_id != "":
-            if not _valid_header_token(account_id):
-                raise LiveConfigError("CODEX_ACCOUNT_ID must be a single-line header value when set.")
-            headers["ChatGPT-Account-ID"] = account_id
+        # Auth stays inside the bundled Rust example (read-only public
+        # CodexAuth); no token is read from or exported through env/argv.
         return CODEX_ENDPOINT, headers
     raise LiveConfigError("--live must be 'api' or 'codex'.")
 
@@ -626,6 +631,182 @@ def open_stream(
     return _live_lines(response)
 
 
+# ----- Codex login helper (Rust example) -----------------------------------
+
+
+def _parse_cargo_executable(stdout: bytes) -> str | None:
+    for line in stdout.decode("utf-8", "replace").splitlines():
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(message, dict) or message.get("reason") != "compiler-artifact":
+            continue
+        target = message.get("target")
+        if not isinstance(target, dict) or target.get("name") != "codex_probe":
+            continue
+        kinds = target.get("kind")
+        if not isinstance(kinds, list) or "example" not in kinds:
+            continue
+        executable = message.get("executable")
+        if isinstance(executable, str) and executable:
+            return executable
+    return None
+
+
+def _codex_probe_command() -> list[str]:
+    global _CODEX_PROBE_EXECUTABLE
+    if _CODEX_PROBE_EXECUTABLE is not None:
+        return list(_CODEX_PROBE_EXECUTABLE)
+    try:
+        completed = subprocess.run(CODEX_BUILD_COMMAND, capture_output=True, timeout=CODEX_BUILD_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        raise LiveConfigError(CODEX_BUILD_ERROR) from None
+    executable = _parse_cargo_executable(completed.stdout) if completed.returncode == 0 else None
+    if executable is None:
+        raise LiveConfigError(CODEX_BUILD_ERROR)
+    _CODEX_PROBE_EXECUTABLE = [executable]
+    return [executable]
+
+
+def _drain_helper_stderr(stream: Any, tail: bytearray) -> None:
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                return
+            tail.extend(chunk)
+            if len(tail) > CODEX_HELPER_STDERR_TAIL:
+                del tail[: len(tail) - CODEX_HELPER_STDERR_TAIL]
+    except (OSError, ValueError):
+        return
+
+
+def _helper_failure(stderr: bytes, returncode: int) -> ProbeError | None:
+    """Map only the helper's fixed classifications; never echo raw stderr."""
+    for raw_line in reversed(stderr.decode("utf-8", "replace").splitlines()):
+        line = raw_line.strip()
+        if line.startswith("codex_probe_http_status="):
+            value = line.split("=", 1)[1]
+            if value.isdigit() and 100 <= int(value) <= 599:
+                status = int(value)
+                return RequestRejected(status, "redirect_refused" if 300 <= status < 400 else "http")
+        elif line.startswith("codex_probe_error="):
+            kind = line.split("=", 1)[1]
+            if kind in ("login_unavailable", "login_unusable"):
+                return LiveConfigError("cannot read the existing e-agent ChatGPT login in this environment (read-only reuse; no refresh)")
+            if kind == "transport":
+                return TransportError("request failed")
+            if kind == "timeout":
+                return TransportError("request timed out")
+            if kind == "protocol":
+                return ProtocolError("unexpected Codex probe helper response")
+            if kind in ("response_limit", "sse_limit"):
+                return ProtocolError("Codex probe response exceeded the probe byte limit.")
+    return TransportError("request failed") if returncode != 0 else None
+
+
+def _watchdog_kill(proc: Any, timed_out: threading.Event) -> None:
+    timed_out.set()
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _stop_helper(proc: Any, watchdog: threading.Timer, reader: threading.Thread) -> None:
+    watchdog.cancel()
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+    reader.join(timeout=2)
+
+
+def _finish_helper(proc: Any, tail: bytearray, reader: threading.Thread, timed_out: threading.Event) -> ProbeError | None:
+    try:
+        code = proc.wait()
+    except OSError:
+        code = -1
+    reader.join(timeout=2)
+    if timed_out.is_set():
+        return TransportError("request timed out")
+    return _helper_failure(bytes(tail), code)
+
+
+def _codex_lines(proc: Any, tail: bytearray, reader: threading.Thread, watchdog: threading.Timer, timed_out: threading.Event, first: bytes) -> Iterator[bytes]:
+    try:
+        yield first
+        while True:
+            try:
+                line = proc.stdout.readline(MAX_SSE_LINE_BYTES + 1)
+            except (OSError, ValueError):
+                raise TransportError("request timed out" if timed_out.is_set() else "request failed") from None
+            if len(line) > MAX_SSE_LINE_BYTES:
+                raise ProtocolError("SSE line exceeded probe byte limit.")
+            if not line:
+                break
+            yield line
+        error = _finish_helper(proc, tail, reader, timed_out)
+        if error is not None:
+            raise error
+    finally:
+        _stop_helper(proc, watchdog, reader)
+
+
+def open_codex_stream(body: Mapping[str, Any], *, command: list[str] | None = None, timeout: float = LIVE_TIMEOUT) -> Iterator[bytes]:
+    """Run the built Rust helper with one total deadline; EOF is not required after response.completed."""
+    active_command = list(_codex_probe_command() if command is None else command)
+    data = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    try:
+        proc = subprocess.Popen(active_command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError:
+        raise LiveConfigError("cannot run the codex probe helper executable") from None
+    tail = bytearray()
+    reader = threading.Thread(target=_drain_helper_stderr, args=(proc.stderr, tail), daemon=True)
+    reader.start()
+    timed_out = threading.Event()
+    watchdog = threading.Timer(timeout, _watchdog_kill, args=(proc, timed_out))
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        try:
+            proc.stdin.write(data)
+            proc.stdin.close()
+        except (BrokenPipeError, OSError, ValueError):
+            try:
+                proc.stdin.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+        try:
+            first = proc.stdout.readline(MAX_SSE_LINE_BYTES + 1)
+        except (OSError, ValueError):
+            raise TransportError("request timed out" if timed_out.is_set() else "request failed") from None
+        if len(first) > MAX_SSE_LINE_BYTES:
+            raise ProtocolError("SSE line exceeded probe byte limit.")
+        if not first:
+            error = _finish_helper(proc, tail, reader, timed_out)
+            if error is not None:
+                raise error
+            _stop_helper(proc, watchdog, reader)
+            return iter(())
+    except BaseException:
+        _stop_helper(proc, watchdog, reader)
+        raise
+    return _codex_lines(proc, tail, reader, watchdog, timed_out, first)
+
+
 def format_result(mode: str, result: ProbeResult, *, endpoint: str | None = None, model: str | None = None) -> str:
     fields = [f"mode={mode}"] + ([f"endpoint={endpoint}"] if endpoint else []) + ([f"model={model}"] if model else [])
     fields += [
@@ -679,7 +860,7 @@ def main(argv: list[str] | None = None) -> int:
         choices=("api", "codex"),
         default=None,
         help="Explicit live mode: api uses OPENAI_API_KEY with api.openai.com; "
-        "codex uses CODEX_ACCESS_TOKEN (+ optional CODEX_ACCOUNT_ID) with chatgpt.com.",
+        "codex reuses the existing e-agent ChatGPT login read-only (no refresh, no environment token; chatgpt.com).",
     )
     parser.add_argument("--model", default=DEFAULT_MODEL, help="Responses model id")
     args = parser.parse_args(argv)
@@ -699,7 +880,12 @@ def main(argv: list[str] | None = None) -> int:
     except LiveConfigError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    result = run_probe(lambda body: open_stream(endpoint, headers, body), model=args.model)
+    transport = (lambda body: open_stream(endpoint, headers, body)) if args.live == "api" else open_codex_stream
+    try:
+        result = run_probe(transport, model=args.model)
+    except LiveConfigError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     print(format_result(f"live:{args.live}", result, endpoint=endpoint, model=args.model))
     return 0 if result.outcome == "read_verified" else 1
 
