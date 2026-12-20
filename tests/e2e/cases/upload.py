@@ -74,6 +74,14 @@ async def remove_all(c):
     await c.page.wait_for_function("() => state.composerImages.length === 0")
 
 
+async def choose_attachment(c, kind):
+    """通过统一附件按钮（＋）的紧凑菜单选择图片/音频并打开文件选择器。"""
+    async with c.page.expect_file_chooser() as chooser_info:
+        await c.page.click("#attachmentBtn")
+        await c.page.click('#attachmentMenu .attach-menu-item[data-kind="%s"]' % kind)
+    return await chooser_info.value
+
+
 async def dispatch_paste(c, image=False, text=""):
     return await c.page.evaluate("""(arg) => {
       const dt = new DataTransfer();
@@ -171,7 +179,7 @@ async def run_upload_composer(c):
             input: els.promptInput.value,
             inputDisabled: els.promptInput.disabled,
             sendDisabled: els.sendBtn.disabled,
-            imageDisabled: els.imageBtn.disabled,
+            attachmentDisabled: els.attachmentBtn.disabled,
             removeDisabled: rm ? rm.disabled : null,
             banner: els.bannerText.textContent,
             previewImgs: document.querySelectorAll('#composerAttachments img').length,
@@ -180,20 +188,67 @@ async def run_upload_composer(c):
           };
         }""")
 
-    # 可见按钮 + 文件选择器多选 + data URL 预览（实际解码）
+    # 唯一可见附件按钮（＋）+ 紧凑类型菜单 + 文件选择器多选 + data URL 预览（实际解码）
     attrs = await c.ev("""() => {
-      const b = document.getElementById('imageBtn'), i = document.getElementById('imageInput');
+      const b = document.getElementById('attachmentBtn'), i = document.getElementById('imageInput');
       const r = b.getBoundingClientRect();
-      return {visible: r.width > 0 && r.height > 0, text: b.textContent,
-              multiple: i.multiple, accept: i.getAttribute('accept') || ''};
+      const visibleAttachmentLike = [...document.querySelectorAll('#chatView button')].filter(el => {
+        const box = el.getBoundingClientRect();
+        if (!(box.width > 0 && box.height > 0)) return false;
+        const text = (el.textContent || '').trim();
+        return el.id === 'attachmentBtn' || el.id === 'imageBtn' || el.id === 'audioBtn'
+          || text === '＋图片' || text === '＋音频';
+      });
+      return {
+        visible: r.width > 0 && r.height > 0,
+        text: (b.textContent || '').trim(),
+        label: b.getAttribute('aria-label'),
+        title: b.getAttribute('title'),
+        visibleIds: visibleAttachmentLike.map(el => el.id),
+        legacyButtons: document.querySelectorAll('#imageBtn, #audioBtn').length,
+        menuHidden: document.getElementById('attachmentMenu').hidden,
+        multiple: i.multiple, accept: i.getAttribute('accept') || '',
+      };
     }""")
-    c.check("可见图片按钮 + 多选文件入口",
-            attrs["visible"] and "图片" in attrs["text"] and attrs["multiple"]
-            and "image/png" in attrs["accept"] and "image/webp" in attrs["accept"], str(attrs))
-    async with c.page.expect_file_chooser() as chooser_info:
-        await c.page.click("#imageBtn")
-    chooser = await chooser_info.value
-    c.check("点击按钮打开多选文件选择器", chooser.is_multiple(), "")
+    c.check("页面只有一个可见附件按钮且文本为 ＋",
+            attrs["visible"] and attrs["text"] == "＋" and attrs["label"] == "添加附件"
+            and attrs["title"] == "添加图片或音频"
+            and attrs["visibleIds"] == ["attachmentBtn"] and attrs["legacyButtons"] == 0,
+            str(attrs))
+    c.check("图片隐藏入口保留多选与 accept 白名单",
+            attrs["multiple"] and "image/png" in attrs["accept"] and "image/webp" in attrs["accept"],
+            str(attrs))
+    # 菜单可访问 label / 图片+音频两项；Esc 与点击外部可关闭
+    await c.page.click("#attachmentBtn")
+    await c.page.wait_for_function(
+        "() => !els.attachmentMenu.hidden && els.attachmentBtn.getAttribute('aria-expanded') === 'true'")
+    menu = await c.ev("""() => {
+      const m = document.getElementById('attachmentMenu');
+      return {
+        role: m.getAttribute('role'), label: m.getAttribute('aria-label'),
+        items: [...m.querySelectorAll('.attach-menu-item')].map(x => ({
+          kind: x.getAttribute('data-kind'), label: x.getAttribute('aria-label'),
+          text: (x.textContent || '').trim() })),
+      };
+    }""")
+    c.check("附件菜单有可访问 label 与图片/音频两项",
+            menu["role"] == "menu" and menu["label"] == "选择附件类型"
+            and [i["kind"] for i in menu["items"]] == ["image", "audio"]
+            and all(i["label"] for i in menu["items"]), str(menu))
+    await c.page.keyboard.press("Escape")
+    await c.page.wait_for_function(
+        "() => els.attachmentMenu.hidden && els.attachmentBtn.getAttribute('aria-expanded') === 'false'")
+    c.check("Esc 关闭附件菜单", True, "")
+    # 全局 Esc 也会收起侧边栏（既有行为）；后续 open_row 需要它保持打开。
+    if not await c.ev("state.sidebar.open"):
+        await c.open_sidebar()
+    await c.page.click("#attachmentBtn")
+    await c.page.wait_for_function("() => !els.attachmentMenu.hidden")
+    await c.page.click("#promptInput")
+    await c.page.wait_for_function("() => els.attachmentMenu.hidden")
+    c.check("点击外部关闭附件菜单", True, "")
+    chooser = await choose_attachment(c, "image")
+    c.check("统一按钮 + 菜单选择图片打开多选文件选择器", chooser.is_multiple(), "")
     await chooser.set_files([{"name": "a.png", "mimeType": "image/png", "buffer": PNG_BYTES}])
     await c.page.wait_for_function(
         "() => state.composerImages.length === 1 && document.querySelector('#composerAttachments img').naturalWidth === 1")
@@ -308,7 +363,7 @@ async def run_upload_composer(c):
     s = await state_snapshot()
     c.check("慢发送锁定当前会话原稿并明确提示",
             s["input"] == "慢成功" and s["previews"] == 1 and s["inputDisabled"]
-            and s["sendDisabled"] and s["imageDisabled"] and s["removeDisabled"]
+            and s["sendDisabled"] and s["attachmentDisabled"] and s["removeDisabled"]
             and "图片发送中" in s["banner"], str(s))
     await c.ev("sendPrompt()")
     await c.ev("addComposerImageFiles([new File([new Uint8Array(10)], 'x.png', {type:'image/png'})])")
@@ -331,7 +386,7 @@ async def run_upload_composer(c):
     await open_row(c, "sess-b", "会话B")
     s = await state_snapshot()
     c.check("切到会话 B 不被 A 的图片提交锁住",
-            not s["inputDisabled"] and not s["sendDisabled"] and not s["imageDisabled"]
+            not s["inputDisabled"] and not s["sendDisabled"] and not s["attachmentDisabled"]
             and s["previews"] == 0, str(s))
     await c.page.set_input_files("#imageInput", [{"name": "b.gif", "mimeType": "image/gif", "buffer": GIF_BYTES}])
     await c.page.wait_for_function("() => state.composerImages.length === 1")
@@ -370,7 +425,7 @@ async def run_upload_composer(c):
     c.check("失败中途切换再切回：原稿原封不动且可编辑",
             s["input"] == "慢失败" and s["previews"] == 1
             and s["srcs"][0].startswith("data:image/png;base64,")
-            and not s["inputDisabled"] and not s["sendDisabled"] and not s["imageDisabled"]
+            and not s["inputDisabled"] and not s["sendDisabled"] and not s["attachmentDisabled"]
             and not s["removeDisabled"], str(s))
     before_retry = len(c.records["prompt"])
     await c.page.click("#sendBtn")
@@ -416,7 +471,8 @@ async def run_upload_composer(c):
     await c.page.wait_for_function("() => (window.__pendingReads || []).length === 1")
     await c.page.fill("#promptInput", "读取中")
     s = await state_snapshot()
-    c.check("读取中禁用发送并提示", s["sendDisabled"] and "图片读取中" in s["banner"], str(s))
+    c.check("读取中禁用发送并提示", s["sendDisabled"] and s["attachmentDisabled"]
+            and "图片读取中" in s["banner"], str(s))
     before_read = len(c.records["prompt"])
     await c.page.press("#promptInput", "Enter")
     await c.page.wait_for_timeout(150)
@@ -446,9 +502,7 @@ async def run_upload_composer(c):
     c.check("旧会话也不接收迟到读取", await c.ev("state.composerImages.length === 0"), "")
 
     # 迟到选择：文件选择器打开时绑定会话，切换后拒绝
-    async with c.page.expect_file_chooser() as chooser_info:
-        await c.page.click("#imageBtn")
-    late_chooser = await chooser_info.value
+    late_chooser = await choose_attachment(c, "image")
     await open_row(c, "sess-b", "会话B")
     await late_chooser.set_files([{"name": "latechoose.png", "mimeType": "image/png", "buffer": PNG_BYTES}])
     await c.page.wait_for_timeout(180)
@@ -507,10 +561,19 @@ async def run_upload_mobile(c):
           return { page: d.scrollWidth <= window.innerWidth, strip: r.right <= window.innerWidth + 0.5 };
         }""")
 
-    btn = await c.page.locator("#imageBtn").bounding_box()
-    c.check("390px 图片按钮可见且在视口内",
-            await c.page.locator("#imageBtn").is_visible() and btn
+    btn = await c.page.locator("#attachmentBtn").bounding_box()
+    c.check("390px 统一附件按钮（＋）可见且在视口内",
+            await c.page.locator("#attachmentBtn").is_visible() and btn
+            and await c.ev("document.getElementById('attachmentBtn').textContent.trim() === '＋'")
             and btn["x"] >= 0 and btn["x"] + btn["width"] <= 390, str(btn))
+    await c.page.click("#attachmentBtn")
+    await c.page.wait_for_function("() => !els.attachmentMenu.hidden")
+    menu_box = await c.page.locator("#attachmentMenu").bounding_box()
+    c.check("390px 附件菜单可见且不横向溢出",
+            await c.page.locator("#attachmentMenu").is_visible() and menu_box
+            and menu_box["x"] >= 0 and menu_box["x"] + menu_box["width"] <= 390, str(menu_box))
+    await c.page.keyboard.press("Escape")
+    await c.page.wait_for_function("() => els.attachmentMenu.hidden")
     await c.page.set_input_files("#imageInput", [
         {"name": "m1.png", "mimeType": "image/png", "buffer": PNG_BYTES},
         {"name": "m2.gif", "mimeType": "image/gif", "buffer": GIF_BYTES},

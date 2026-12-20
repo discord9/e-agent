@@ -1660,6 +1660,37 @@
        不依赖 .composer-meta 占位（它 hidden 时不占 flex 空间） */
     margin-left: auto;
   }
+  /* 统一附件按钮（＋）：一个紧凑入口 + 图片/音频类型菜单。 */
+  .attach-menu-wrap { position: relative; display: inline-flex; }
+  #attachmentBtn { padding: 6px 10px; line-height: 1; }
+  .attach-menu {
+    position: absolute;
+    right: 0;
+    bottom: 100%;
+    margin-bottom: 6px;
+    z-index: 20;
+    min-width: 72px;
+    background: var(--base2);
+    border: 1px solid var(--base1);
+    border-radius: 4px;
+    box-shadow: 0 2px 8px rgba(0, 43, 54, 0.18);
+    padding: 4px 0;
+  }
+  .attach-menu[hidden] { display: none; }
+  .attach-menu-item {
+    display: block;
+    width: 100%;
+    padding: 6px 10px;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    color: var(--base02);
+    font-size: 13px;
+    text-align: left;
+    white-space: nowrap;
+  }
+  .attach-menu-item:hover:not(:disabled),
+  .attach-menu-item:focus-visible { background: var(--base3); color: var(--blue); }
 
   /* 输入框底行：meta（模型·角色）在左下、操作按钮在右下；长 model 省略号 */
   .composer-foot {

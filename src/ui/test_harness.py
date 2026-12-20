@@ -303,7 +303,21 @@ for(const id of ["topActions","backParentBtn","connState","banner","bannerText",
   "quotaRefreshBtn","quotaPopover","quotaPopoverBtn","quotaPopoverClose","quotaUpdatedAt","quotaCardsRow",
   "usageRefreshBtn","usageCloseBtn","usageFilters","usageFrom","usageTo","usageRootSession",
   "usageModel","usageRole","usageKind","usageBucket","usageResetBtn","usageStatus","usageContent","usageKpis",
-  "usageTrendChart","usageModelChart","usageCompositionChart","usageTable","usageTableNote"]) elsById[id]=new El(id);
+  "usageTrendChart","usageModelChart","usageCompositionChart","usageTable","usageTableNote",
+  "attachmentBtn","attachmentMenu"]) elsById[id]=new El(id);
+// 统一附件按钮 + 菜单（index.html 的静态节点；stub 不解析 HTML，须手动补）。
+elsById["attachmentBtn"].setAttribute("aria-label", "添加附件");
+elsById["attachmentBtn"].setAttribute("aria-expanded", "false");
+elsById["attachmentMenu"].hidden = true;
+elsById["attachmentMenu"].setAttribute("role", "menu");
+elsById["attachmentMenu"].setAttribute("aria-label", "选择附件类型");
+for (const [kind, label] of [["image", "图片"], ["audio", "音频"]]) {
+  const item = new El("button");
+  item.className = "attach-menu-item";
+  item.setAttribute("data-kind", kind);
+  item.append(label);
+  elsById["attachmentMenu"].appendChild(item);
+}
 elsById["waitingInputPanel"].setAttribute("role", "status");
 elsById["waitingInputPanel"].setAttribute("aria-live", "polite");
 elsById["waitingInputError"].setAttribute("role", "alert");
@@ -4350,6 +4364,43 @@ async function main(){
     openSession("s1");
     await flush();
     await flush();
+
+    // 统一附件按钮（＋）：唯一入口弹出图片/音频类型菜单，选择后关闭并绑定选择器；
+    // 锁定/读取/结束时禁用并收起菜单。
+    {
+      const abtn = elsById["attachmentBtn"], amenu = elsById["attachmentMenu"];
+      const items = amenu.querySelectorAll(".attach-menu-item");
+      chk("attachment button + menu are wired once",
+          abtn._listeners.click && abtn._listeners.click.length === 1
+          && amenu._listeners.click && amenu._listeners.click.length === 1
+          && items.length === 2, "items=" + items.length);
+      abtn._listeners.click[0]();
+      chk("attachment button opens menu and sets aria-expanded",
+          !amenu.hidden && abtn.getAttribute("aria-expanded") === "true");
+      amenu._listeners.click[0]({ target: items[0] });
+      chk("choosing image closes menu and binds image picker",
+          amenu.hidden && abtn.getAttribute("aria-expanded") === "false"
+          && imagePickerTarget && imagePickerTarget.sid === "s1",
+          JSON.stringify(imagePickerTarget));
+      abtn._listeners.click[0]();
+      amenu._listeners.click[0]({ target: items[1] });
+      chk("choosing audio closes menu and binds audio picker",
+          amenu.hidden && abtn.getAttribute("aria-expanded") === "false"
+          && audioPickerTarget && audioPickerTarget.sid === "s1",
+          JSON.stringify(audioPickerTarget));
+      abtn._listeners.click[0]();
+      const prevStatus = state.status;
+      state.status = "Finished";
+      syncComposerDraftLock();
+      chk("finished state disables attachment button and closes menu",
+          abtn.disabled && amenu.hidden);
+      state.status = prevStatus;
+      syncComposerDraftLock();
+      chk("restored state re-enables attachment button",
+          !abtn.disabled && amenu.hidden);
+      imagePickerTarget = null;
+      audioPickerTarget = null;
+    }
 
     if (MODE === 'composer-history') {
       const pin = elsById["promptInput"];
@@ -14202,6 +14253,26 @@ if os.environ.get('KEEP') != '1':
 # 带 margin-left:auto，meta 隐藏时按钮仍靠右（不依赖 meta 占位）。
 import re
 _css = open(os.path.join(HERE, 'style.css'), encoding='utf-8').read()
+# 统一附件按钮：页面只有一个可见附件按钮（文本 ＋），旧的图片/音频长按钮已移除；
+# 隐藏 input 保留各自 accept 白名单；类型菜单有可访问 label 与图片/音频两项。
+_attach_html = open(os.path.join(HERE, 'index.html'), encoding='utf-8').read()
+_attach_btn_m = re.search(r'<button\s+id="attachmentBtn"[^>]*>([^<]*)</button>', _attach_html)
+_attach_menu_m = re.search(r'<div\s+id="attachmentMenu"[^>]*>', _attach_html)
+_attach_ok = bool(
+    _attach_btn_m and _attach_btn_m.group(1).strip() == "＋"
+    and 'aria-label="添加附件"' in _attach_btn_m.group(0)
+    and 'title="添加图片或音频"' in _attach_btn_m.group(0)
+    and 'id="imageBtn"' not in _attach_html and 'id="audioBtn"' not in _attach_html
+    and re.search(r'<input\s+id="imageInput"[^>]*accept="image/png,image/jpeg,image/webp,image/gif"', _attach_html)
+    and re.search(r'<input\s+id="audioInput"[^>]*accept="audio/wav,audio/mpeg,\.wav,\.mp3"', _attach_html)
+    and _attach_menu_m
+    and 'role="menu"' in _attach_menu_m.group(0)
+    and 'aria-label="选择附件类型"' in _attach_menu_m.group(0)
+    and _attach_html.count('class="attach-menu-item"') == 2
+    and _attach_html.count('data-kind="image"') == 1
+    and _attach_html.count('data-kind="audio"') == 1
+    and re.search(r'\.attach-menu\[hidden\]\s*\{\s*display:\s*none;\s*\}', _css))
+print(("PASS" if _attach_ok else "FAIL") + " single compact attachment button + labeled media menu")
 # Child-task hierarchy must shift the full card (not just its descendants), with
 # a visible desktop/mobile inset and a reduced width that cannot overflow.
 _task_child_rule = re.search(r'\.task-row\[data-task-depth="1"\]\s*\{([^}]*)\}', _css)

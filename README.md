@@ -682,7 +682,7 @@ Keep old behavior with `vision = false` per profile, e.g.
 
 ## Audio input (user-selected files)
 
-Users can attach an audio file to a prompt three ways: the web composer's `＋音频` picker (WAV/MP3,
+Users can attach an audio file to a prompt three ways: the web composer's `＋` attachment button → `音频` menu item (WAV/MP3,
 multiple selection) sending `POST /api/sessions/{id}/prompt` with
 `{"text", "audios": [{"mime", "data"}]}`, the REPL `/audio <path>` command (attaches to the next
 prompt), or any caller of that prompt route. Only `.wav` (`audio/wav`) and `.mp3` (`audio/mpeg`) are

@@ -190,8 +190,13 @@
     <div class="composer-foot">
       <div id="composerMeta" class="composer-meta" hidden></div>
       <div class="composer-actions">
-        <button id="imageBtn" type="button" title="添加图片（支持多选和粘贴截图）" aria-label="添加图片">＋图片</button>
-        <button id="audioBtn" type="button" title="添加音频（WAV/MP3，≤10 MiB）" aria-label="添加音频">＋音频</button>
+        <div class="attach-menu-wrap">
+          <button id="attachmentBtn" type="button" title="添加图片或音频" aria-label="添加附件" aria-haspopup="menu" aria-controls="attachmentMenu" aria-expanded="false">＋</button>
+          <div id="attachmentMenu" class="attach-menu" role="menu" aria-label="选择附件类型" hidden>
+            <button type="button" class="attach-menu-item" role="menuitem" data-kind="image" aria-label="添加图片" title="添加图片（支持多选和粘贴截图）">图片</button>
+            <button type="button" class="attach-menu-item" role="menuitem" data-kind="audio" aria-label="添加音频" title="添加音频（WAV/MP3，≤10 MiB）">音频</button>
+          </div>
+        </div>
         <button id="cancelBtn" disabled title="取消当前回合">取消</button>
         <button id="sendBtn" class="primary">发送</button>
       </div>

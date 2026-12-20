@@ -4071,8 +4071,9 @@ function syncComposerDraftLock() {
   const reading = composerImageReadPending();
   const waiting = state.status === "WaitingInput";
   const finished = !!state.status && state.status.startsWith("Finished");
-  if (els.imageBtn) els.imageBtn.disabled = finished || locked || reading;
-  if (els.audioBtn) els.audioBtn.disabled = finished || locked || reading;
+  const attachmentDisabled = finished || locked || reading;
+  if (els.attachmentBtn) els.attachmentBtn.disabled = attachmentDisabled;
+  if (attachmentDisabled) closeAttachmentMenu();
   if (locked && els.banner && els.banner.hidden) setBanner(currentSendLockHint());
   if (waiting) return;   // 等待回答的输入/按钮由 waiting 面板管理，不受图片锁影响
   if (els.promptInput) els.promptInput.disabled = finished || locked || !!state.waitingSubmit;
@@ -4362,6 +4363,7 @@ function renderComposerImages() {
 function resetComposerImagesForSwitch() {
   state.composerImages = [];
   state.composerAudios = [];
+  closeAttachmentMenu();
   renderComposerImages();
 }
 
@@ -4525,6 +4527,74 @@ function handleComposerAudioInput() {
 
 function cancelComposerAudioPicker() {
   audioPickerTarget = null;
+}
+
+/* ---- 统一附件按钮（＋）：一个紧凑入口，先选图片/音频再触发对应隐藏 input ----
+   旧 #imageBtn/#audioBtn 长按钮已移除；隐藏 input 保留各自 accept 白名单与
+   校验/发送路径。app.js/sse.js 不再能绑定旧按钮，事件集中在这里注册。 */
+const attachmentMenu = { open: false };
+
+function closeAttachmentMenu() {
+  if (!attachmentMenu.open) return;
+  attachmentMenu.open = false;
+  if (els.attachmentMenu) els.attachmentMenu.hidden = true;
+  if (els.attachmentBtn) els.attachmentBtn.setAttribute("aria-expanded", "false");
+}
+
+function toggleAttachmentMenu() {
+  if (attachmentMenu.open) { closeAttachmentMenu(); return; }
+  if (!state.sessionId) { setBanner("⚠ 请先打开会话。", true); return; }
+  if (currentImageLock()) { setBanner(currentSendLockHint()); return; }
+  if (composerImageReadPending()) { setBanner(currentReadHint()); return; }
+  attachmentMenu.open = true;
+  if (els.attachmentMenu) els.attachmentMenu.hidden = false;
+  if (els.attachmentBtn) els.attachmentBtn.setAttribute("aria-expanded", "true");
+}
+
+function chooseAttachmentKind(kind) {
+  closeAttachmentMenu();
+  if (kind === "image") openComposerImagePicker();
+  else if (kind === "audio") openComposerAudioPicker();
+}
+
+els.attachmentBtn = els.attachmentBtn || $("attachmentBtn");
+els.attachmentMenu = els.attachmentMenu || $("attachmentMenu");
+if (els.attachmentBtn) els.attachmentBtn.addEventListener("click", toggleAttachmentMenu);
+if (els.attachmentMenu) {
+  els.attachmentMenu.addEventListener("click", (ev) => {
+    const target = ev && ev.target;
+    const item = target && typeof target.closest === "function"
+      ? target.closest(".attach-menu-item") : null;
+    if (!item) return;
+    chooseAttachmentKind(item.getAttribute("data-kind"));
+  });
+}
+if (els.imageInput) {
+  els.imageInput.addEventListener("click", bindComposerImagePicker);
+  els.imageInput.addEventListener("change", handleComposerImageInput);
+  els.imageInput.addEventListener("cancel", cancelComposerImagePicker);
+}
+if (els.audioInput) {
+  els.audioInput.addEventListener("click", bindComposerAudioPicker);
+  els.audioInput.addEventListener("change", handleComposerAudioInput);
+  els.audioInput.addEventListener("cancel", cancelComposerAudioPicker);
+}
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("keydown", (ev) => {
+    if (!attachmentMenu.open || !ev || ev.key !== "Escape") return;
+    closeAttachmentMenu();
+    if (els.attachmentBtn && typeof els.attachmentBtn.focus === "function") els.attachmentBtn.focus();
+  });
+  document.addEventListener("click", (ev) => {
+    if (!attachmentMenu.open) return;
+    const target = ev && ev.target;
+    if (!target) return;
+    if (target === els.attachmentBtn) return;
+    if (els.attachmentMenu && (target === els.attachmentMenu || els.attachmentMenu.contains(target))) return;
+    if (els.attachmentBtn && typeof els.attachmentBtn.contains === "function"
+        && els.attachmentBtn.contains(target)) return;
+    closeAttachmentMenu();
+  });
 }
 
 function handleComposerPaste(ev) {

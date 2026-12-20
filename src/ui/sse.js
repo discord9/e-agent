@@ -926,18 +926,6 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && tokenBoxOpen) setTokenBoxOpen(false);   // Esc 收起 token 输入框
 });
 els.sendBtn.addEventListener("click", sendPrompt);
-if (els.imageBtn && els.imageInput) {
-  els.imageBtn.addEventListener("click", openComposerImagePicker);
-  els.imageInput.addEventListener("click", bindComposerImagePicker);
-  els.imageInput.addEventListener("change", handleComposerImageInput);
-  els.imageInput.addEventListener("cancel", cancelComposerImagePicker);
-}
-if (els.audioBtn && els.audioInput) {
-  els.audioBtn.addEventListener("click", openComposerAudioPicker);
-  els.audioInput.addEventListener("click", bindComposerAudioPicker);
-  els.audioInput.addEventListener("change", handleComposerAudioInput);
-  els.audioInput.addEventListener("cancel", cancelComposerAudioPicker);
-}
 els.cancelBtn.addEventListener("click", cancelTurn);
 els.compactBtn.addEventListener("click", compactSession);
 els.promptInput.addEventListener("keydown", (e) => {

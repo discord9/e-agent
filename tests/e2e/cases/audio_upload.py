@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """聊天框上传音频用例（真实 Chromium，全部 page.route mock；无真实 provider）。
 
-  * audio_upload_composer —— `＋音频` 可见按钮与多选文件入口；WAV/MP3 选择后
+  * audio_upload_composer —— 统一 `＋` 附件按钮 + 菜单选择音频与多选文件入口；WAV/MP3 选择后
     仅显示名字 chip（无 <audio>/data URL 回显、不回显字节）；移除；非音频/坏
     容器/单文件 >10 MiB/超过 4 个的校验；纯音频发送 POST body `audios[]`
     （`images: []`、空 text 允许）；UserPrompt 到达后才显示、音频只渲染纯文字
@@ -15,7 +15,7 @@ import struct
 import time
 
 import common
-from .upload import S, wait_until, push, open_row, PNG_BYTES
+from .upload import S, wait_until, push, open_row, PNG_BYTES, choose_attachment
 
 WAV_BYTES = (b"RIFF" + struct.pack("<I", 36 + 160) + b"WAVE"
              + b"fmt " + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 16000, 2, 16)
@@ -60,8 +60,7 @@ async def snapshot(c):
         input: els.promptInput.value,
         inputDisabled: els.promptInput.disabled,
         sendDisabled: els.sendBtn.disabled,
-        imageDisabled: els.imageBtn.disabled,
-        audioDisabled: els.audioBtn.disabled,
+        attachmentDisabled: els.attachmentBtn.disabled,
         removeDisabled: rm ? rm.disabled : null,
         banner: els.bannerText.textContent,
         msgUsers: document.querySelectorAll('#messages .msg-user').length,
@@ -114,22 +113,23 @@ async def run_audio_upload(c):
     await open_row(c, "sess-a", "会话A")
     await c.ev("stopSSE()")
 
-    # 可见按钮 + 多选文件入口（accept 白名单）
+    # 统一附件按钮（＋）+ 音频隐藏入口（accept 白名单）
     attrs = await c.ev("""() => {
-      const b = document.getElementById('audioBtn'), i = document.getElementById('audioInput');
+      const b = document.getElementById('attachmentBtn'), i = document.getElementById('audioInput');
       const r = b.getBoundingClientRect();
-      return {visible: r.width > 0 && r.height > 0, text: b.textContent,
+      return {visible: r.width > 0 && r.height > 0, text: (b.textContent || '').trim(),
+              legacyButtons: document.querySelectorAll('#imageBtn, #audioBtn').length,
+              menuHidden: document.getElementById('attachmentMenu').hidden,
               multiple: i.multiple, accept: i.getAttribute('accept') || ''};
     }""")
-    c.check("可见音频按钮 + 多选文件入口（WAV/MP3 accept 白名单）",
-            attrs["visible"] and "音频" in attrs["text"] and attrs["multiple"]
+    c.check("统一附件按钮（＋）+ 音频隐藏入口（WAV/MP3 accept 白名单）",
+            attrs["visible"] and attrs["text"] == "＋" and attrs["legacyButtons"] == 0
+            and attrs["menuHidden"] and attrs["multiple"]
             and "audio/wav" in attrs["accept"] and "audio/mpeg" in attrs["accept"]
             and ".wav" in attrs["accept"] and ".mp3" in attrs["accept"], str(attrs))
 
-    async with c.page.expect_file_chooser() as chooser_info:
-        await c.page.click("#audioBtn")
-    chooser = await chooser_info.value
-    c.check("点击按钮打开多选文件选择器", chooser.is_multiple(), "")
+    chooser = await choose_attachment(c, "audio")
+    c.check("统一按钮 + 菜单选择音频打开多选文件选择器", chooser.is_multiple(), "")
     await chooser.set_files([
         {"name": "clip.wav", "mimeType": "audio/wav", "buffer": WAV_BYTES},
         {"name": "song.mp3", "mimeType": "audio/mpeg", "buffer": MP3_BYTES},
@@ -210,7 +210,7 @@ async def run_audio_upload(c):
     s = await snapshot(c)
     c.check("音频慢发送：锁当前会话原稿/附件并提示音频发送中",
             s["auds"] == 1 and s["input"] == "慢音频" and s["inputDisabled"]
-            and s["sendDisabled"] and s["audioDisabled"] and s["imageDisabled"]
+            and s["sendDisabled"] and s["attachmentDisabled"]
             and s["removeDisabled"] and "音频发送中" in s["banner"], str(s))
     gates["慢音频"]["gate"].set()
     await c.page.wait_for_function("() => els.bannerText.textContent.includes('发送失败')")
@@ -218,7 +218,7 @@ async def run_audio_upload(c):
     c.check("失败后附件/原稿原封不动且可重试",
             s["auds"] == 1 and s["datas"] == [WAV_B64] and s["input"] == "慢音频"
             and not s["inputDisabled"] and not s["sendDisabled"]
-            and not s["audioDisabled"] and not s["removeDisabled"]
+            and not s["attachmentDisabled"] and not s["removeDisabled"]
             and "音频发送中" not in s["banner"], str(s))
     await c.page.click("#sendBtn")
     await wait_until(lambda: len(c.records["prompt"]) == before + 2)
