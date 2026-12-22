@@ -9,7 +9,7 @@
          边框色 / `::after` 的 conic-gradient），不是只看 class：`blocked` 为 true
          时 `::after` 必须画出含 `rgb(217, 119, 6)` 的 `conic-gradient`，而终态
          （merged）即使后端带 `blocked:true` 也不许画橙块（`::after` 背景 `none`）。
-      2. 打开时仅一次 `cache_only=1`，会话列表轮询不发状态请求。
+      2. 打开时只发 `cache_only=1`（`/refs` 首读 + SSE 建连成功补读），会话列表轮询不发状态请求。
          缓存读取就地更新点、tooltip 和浮层，↻ 才发 `refresh=1`，👁 只触发一次检查。
       3. 停止监视：响应带 `watching:"stopped"` + `reason` → 点变 unknown（空心灰）、
          不再有 `blocked` 橙块、tooltip 与浮层只说停止原因、旧徽章（未解决评论）消失，
@@ -18,7 +18,7 @@
          `document.activeElement` 还是同一个节点（就地同步、行不重排）。
       5. 滚轮：胶囊条溢出时在条上 `mouse.wheel(0, 240)` 横向滚动 `scrollLeft` 增大；
          在 `.chat-ref-actions`（按钮行）上滚轮不动条带。
-      6. 切换到只有普通链接的会话，仍只读一次缓存。
+      6. 切换到只有普通链接的会话，仍只发 `cache_only=1` 读取。
       7. stack：一组**各自独立**的 chip —— `(⧉ 10811): (● 10803) -> (● 10804)`
          `-> (● 10691) -> (● 10810)`。stack 自己一颗（`.chat-ref-chip.stack`、
          自己的点），紧跟一个纯文本 `:`，之后每层一颗**真正的 PR chip**
@@ -28,6 +28,13 @@
          `refs` 里的不重复发），所以层 chip 的点来自 `/refs/status` 里**它自己那
          一条**，缓存读取改一层就只动那一颗。被关掉一层的 stack 里，stack 自己是
          `open + blocked`（空心蓝环带 + 右半橙块），层 chip 各自照常画自己的点。
+
+  * refs_chips_hint —— SSE 建连成功后的 cache-only 补读与 `refs-status` 事件：
+      首开（fetchChatRefs 首读 + SSE 建连补读）、restartTransport（不调
+      fetchChatRefs，只重建流）、断线重连都只补一次 cache_only；事件就地更新
+      胶囊/浮层并保留焦点、侧栏关闭也工作；Notice 文本不触发；双链接乱序手动
+      刷新/交错手动/错误都会把手动期间的补读延后并合并，再 cache-only 读最终
+      缓存校正；会话切换后旧响应/旧事件不污染；全程不 refresh=1、不 watch、不轮询。
       8. `[ref_abbr]`：配了简称的跨仓库仓库，它的 PR chip 正文印 `EE#123`、
          浮层身份行 / `aria-label` 仍是完整 `owner/repo#123`；一条跨仓库的简称
          stack（`EE⧉66`）的每一层同样是**真链接**，所以层 chip 直接印后端给的
@@ -40,12 +47,13 @@
 真实 Chromium 才算得出来。
 
 """
+import asyncio
 import json
 import time
 from urllib.parse import parse_qs, urlparse
 
 MAIN = "chips-main"     # 带状态链接 + 一串普通链接（后者顺便把条带撑到溢出）
-PLAIN = "chips-plain"   # 只有普通链接：打开时只读一次缓存
+PLAIN = "chips-plain"   # 只有普通链接：打开时只发 cache_only 缓存读
 
 REPO = "https://github.com/acme/widget"
 URL_A = REPO + "/pull/1"   # ready
@@ -414,6 +422,9 @@ async def run_refs_chips(c):
     await strip.wait_for(state="attached", timeout=5000)
     await c.page.wait_for_function(
         "n => document.querySelectorAll('.chat-ref-chip').length === n", arg=MAIN_CHIPS)
+    # mock 的 SSE 会整段 fulfill 后立刻结束；停掉自动重连，让本用例的请求计数只由
+    # 显式操作决定（重连补读由 refs_chips_hint 单独覆盖）。
+    await c.ev("stopSSE()")
 
     n_chips = await c.page.locator(".chat-ref-chip").count()
     c.check("胶囊条为 /refs 里的每条链接渲染 chip（%d 条链接 → %d 颗：两条 stack 各带"
@@ -448,10 +459,16 @@ async def run_refs_chips(c):
                        "}" % json.dumps(layer_urls)),
             "refs=%r" % (await c.ev("() => ((state.sessionRefs || {}).refs || []).length"),))
     posts_before = len(main_posts)
+    await wait_py(lambda: len(reqs) >= 1)
+    open_count = len(reqs)
+    open_reqs = list(reqs)
     ticks = polls["n"]
     ticked = await wait_py(lambda: polls["n"] >= ticks + 2)
-    c.check("打开后会话列表轮询两轮，链接状态仍只读一次缓存，未自动检查",
-            ticked and not watches and reqs == [{"sid": MAIN, "cache_only": True, "refresh": False}],
+    c.check("打开时状态只发 cache_only（fetchChatRefs 首读；SSE 建连时 refs 已就绪则补读），"
+            "列表轮询不增加、不自动检查",
+            ticked and not watches and len(reqs) == open_count
+            and 1 <= open_count <= 2
+            and all(r == {"sid": MAIN, "cache_only": True, "refresh": False} for r in open_reqs),
             req_brief(reqs))
     c.check("…不重复关联已有层",
             len([p for p in add_posts if p["sid"] == MAIN]) == posts_before,
@@ -706,8 +723,9 @@ async def run_refs_chips(c):
     c.check("浮层一直开着（缓存读取不关浮层）", after["popHidden"] is False, str(after["popHidden"]))
 
     main_reqs = [r for r in reqs if r["sid"] == MAIN]
-    c.check("打开会话与主动读取缓存均带 cache_only=1，没有隐式刷新",
-            len(main_reqs) == 2 and all(r["cache_only"] and not r["refresh"] for r in reqs),
+    c.check("打开会话（首读及可能的 SSE 建连补读）与主动读取缓存均带 cache_only=1，没有隐式刷新",
+            len(main_reqs) == open_count + 1
+            and all(r["cache_only"] and not r["refresh"] for r in reqs),
             "main=%s all=%s" % (req_brief(main_reqs), req_brief(reqs)))
 
     # =====================================================================
@@ -904,11 +922,16 @@ async def run_refs_chips(c):
     await c.page.wait_for_function("() => state.sessionId === 'chips-plain'")
     await c.page.wait_for_function(
         "n => document.querySelectorAll('.chat-ref-chip').length === n", arg=len(PLAIN_REFS))
+    await c.ev("stopSSE()")
     polls_before = polls["n"]
     ticked = await wait_py(lambda: polls["n"] >= polls_before + 2)
-    c.check("切换会话后只读一次缓存，不随列表轮询发请求",
-            ticked and len(watches) == 1 and reqs[before:] == [{"sid": PLAIN, "cache_only": True, "refresh": False}],
-            req_brief(reqs[before:]))
+    switched_reqs = reqs[before:]
+    c.check("切换会话后状态只发 cache_only（首读及可能的 SSE 建连补读），不随列表轮询发请求",
+            ticked and len(watches) == 1
+            and 1 <= len(switched_reqs) <= 2
+            and all(r == {"sid": PLAIN, "cache_only": True, "refresh": False}
+                    for r in switched_reqs),
+            req_brief(switched_reqs))
     plain_dots2 = await c.page.eval_on_selector_all(
         ".chat-ref-chip.link .chat-ref-dot", "els => els.length")
     c.check("/refs/status 回了空 statuses：普通链接没有点，胶囊照常可用",
@@ -916,9 +939,371 @@ async def run_refs_chips(c):
             "dots=%d chips=%d" % (plain_dots2, await c.page.locator(".chat-ref-chip").count()))
 
 
+
+
+# ── refs_chips_hint：SSE 建连成功后的 cache-only 补读 & refs-status 信号 ──
+HINT = "chips-hint"
+HINT_OTHER = "chips-hint-other"
+HINT_URL_A = REPO + "/pull/21"
+HINT_URL_B = REPO + "/pull/22"
+HINT_OTHER_URL = REPO + "/pull/23"
+
+
+def hint_ref(url, n):
+    return {"url": url, "kind": "pr", "label": "acme/widget#%d" % n,
+            "short": "#%d" % n}
+
+
+HINT_REFS = [hint_ref(HINT_URL_A, 21), hint_ref(HINT_URL_B, 22)]
+HINT_OTHER_REFS = [hint_ref(HINT_OTHER_URL, 23)]
+HINT_SESSIONS = [
+    {"id": HINT, "model": "flash", "role": "main", "status": "Idle", "busy": False,
+     "parent_session_id": None, "title": "提示会话", "entry_count": 2,
+     "created_at": "2026-01-01T00:00:00Z", "active": True},
+    {"id": HINT_OTHER, "model": "flash", "role": "main", "status": "Idle",
+     "busy": False, "parent_session_id": None, "title": "另一会话",
+     "entry_count": 2, "created_at": "2026-01-01T00:00:00Z", "active": True},
+]
+
+
+async def run_refs_chips_hint(c):
+    """SSE 建连成功（首开/重连/restartTransport）若 refs 已支持就补读一次
+    cache-only；`event: refs-status` 也只做这一件事，且就地更新/保留焦点。
+    """
+    reqs, watches, gates = [], [], {}
+    world = {
+        HINT: {HINT_URL_A: ST("ready", "可合"), HINT_URL_B: ST("draft", "草稿")},
+        HINT_OTHER: {HINT_OTHER_URL: ST("open", "进行中")},
+    }
+    refs_by_sid = {HINT: list(HINT_REFS), HINT_OTHER: list(HINT_OTHER_REFS)}
+    events_gate = {"hold": True, "started": asyncio.Event(), "release": asyncio.Event()}
+
+    async def on_events(route, url, method):
+        if events_gate["hold"]:
+            events_gate["started"].set()
+            await events_gate["release"].wait()
+        body = ("event: bootstrap\ndata: " + json.dumps({
+            "entries": [], "locations": [], "next_before_seq": None, "replay": [],
+        }) + "\n\nretry: 3000\n\n")
+        return await route.fulfill(status=200, headers={"content-type": "text/event-stream"},
+                                   body=body)
+
+    async def on_status(route, url, method):
+        q = parse_qs(urlparse(url).query)
+        sid = url.split("/api/sessions/", 1)[1].split("/refs", 1)[0]
+        cache_only = q.get("cache_only", [""])[0] == "1"
+        refresh = q.get("refresh", [""])[0] == "1"
+        reqs.append({"sid": sid, "cache_only": cache_only, "refresh": refresh})
+        key = "manualUrl" if refresh and q.get("url") else ("manualAll" if refresh else "cache")
+        gate = gates.get(key)
+        if gate and gate["sid"] == sid:
+            gate["started"].set()
+            await gate["release"].wait()
+            status = gate.get("status", 200)
+            body = json.dumps({"supported": True, "statuses": gate["body"]})
+            gate["done"].set()
+            return await route.fulfill(status=status, content_type="application/json",
+                                       body="" if status != 200 else body)
+        body = json.dumps({"supported": True, "statuses": world.get(sid, {})})
+        return await route.fulfill(status=200, content_type="application/json", body=body)
+
+    async def on_refs(route, url, method):
+        sid = url.split("/api/sessions/", 1)[1].split("/refs", 1)[0]
+        return await route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"supported": True, "refs": refs_by_sid.get(sid, [])}))
+
+    async def on_watch(route, url, method):
+        watches.append(url)
+        return await route.fulfill(status=202, content_type="application/json",
+                                   body=json.dumps({"state": "woken"}))
+
+    c.sessions = HINT_SESSIONS
+    c.history = {"entries": [], "next_before_seq": None}
+    c.extra_handlers = [
+        (lambda url, method: method == "POST" and url.endswith("/refs/watch"), on_watch),
+        (lambda url, method: method == "GET" and url.split("?")[0].endswith("/events"),
+         on_events),
+        (lambda url, method: method == "GET" and url.split("?")[0].endswith("/refs/status"),
+         on_status),
+        (lambda url, method: method == "GET" and url.split("?")[0].endswith("/refs"),
+         on_refs),
+    ]
+
+    async def wait_py(cond, timeout=10.0):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            if cond():
+                return True
+            await c.page.wait_for_timeout(40)
+        return cond()
+
+    async def push_block(block, sid=None, ws=None, ep=None):
+        await c.page.evaluate(
+            "(arg) => handleSSEBlock(arg.block, arg.id, arg.ws, arg.ep)",
+            {"block": block,
+             "id": sid or await c.ev("state.sessionId"),
+             "ws": ws or await c.ev("state.workspace.id"),
+             "ep": await c.ev("sessionOpenEpoch") if ep is None else ep})
+
+    async def push_hint():
+        await push_block("event: refs-status\ndata: {}\n\n")
+
+    async def open_hint(title, sid, chips):
+        await c.page.locator("#sidebarTree .tree-row", has_text=title).first \
+            .locator(".tree-id").click()
+        await c.page.wait_for_function("id => state.sessionId === id", arg=sid)
+        await c.page.wait_for_function(
+            "n => document.querySelectorAll('.chat-ref-chip').length === n", arg=chips)
+        await c.page.wait_for_function("() => state.initSource === 'history'", timeout=8000)
+        await c.ev("stopSSE()")
+
+    def dot_js(url, cls):
+        return ("""() => {
+          const d = document.querySelector('.chat-ref-chip[data-ref-url="%s"] .chat-ref-dot');
+          return !!d && d.className === '%s';
+        }""" % (url, cls))
+
+    # 一、首开：先让 fetchChatRefs 的缓存首读落地并把 SSE 响应挂起，再放行建连，
+    # 确定性验证「首读早于 SSE 订阅」的空隙由建连成功后的补读接住
+    await c.start(wait_rows=len(HINT_SESSIONS))
+    await c.open_sidebar()
+    await c.page.locator("#sidebarTree .tree-row", has_text="提示会话").first \
+        .locator(".tree-id").click()
+    await c.page.wait_for_function("id => state.sessionId === id", arg=HINT)
+    await c.page.wait_for_function(
+        "n => document.querySelectorAll('.chat-ref-chip').length === n", arg=len(HINT_REFS))
+    await c.page.wait_for_function(dot_js(HINT_URL_A, "chat-ref-dot ready"))
+    await wait_py(lambda: len(reqs) >= 1)
+    await asyncio.wait_for(events_gate["started"].wait(), timeout=5)
+    events_gate["hold"] = False
+    events_gate["release"].set()
+    await c.page.wait_for_function("() => state.initSource === 'history'", timeout=8000)
+    await wait_py(lambda: len(reqs) >= 2)
+    await c.ev("stopSSE()")
+    c.check("首开：fetchChatRefs 首读 + SSE 建连成功补读都是 cache_only，无 watch/refresh",
+            reqs == [{"sid": HINT, "cache_only": True, "refresh": False}] * 2
+            and not watches, "reqs=%s watches=%d" % (req_brief(reqs), len(watches)))
+
+    # 二、refs-status 事件：侧栏关闭，只补一次 cache_only，就地点/浮层/保留焦点
+    await c.close_sidebar()
+    await c.page.wait_for_function("() => !state.sidebar.open")
+    chip_a = c.page.locator('.chat-ref-chip[data-ref-url="%s"]' % HINT_URL_A)
+    await chip_a.hover()
+    pop_a = chip_a.locator(".chat-ref-popover")
+    await pop_a.wait_for(state="visible", timeout=4000)
+    await pop_a.locator(".chat-ref-popover-label").focus()
+    await c.ev("""() => {
+      const chip = document.querySelector('.chat-ref-chip[data-ref-url="%s"]');
+      window.__hChip = chip;
+      window.__hDot = chip.querySelector('.chat-ref-dot');
+      window.__hRow = chip.querySelector('.chat-ref-popover .chat-ref-popover-state');
+      window.__hFocus = document.activeElement;
+    }""" % HINT_URL_A)
+    world[HINT][HINT_URL_A] = ST("open", "进行中 · 合并冲突", blocked=True, unresolved=2)
+    before = len(reqs)
+    await push_hint()
+    await c.page.wait_for_function(dot_js(HINT_URL_A, "chat-ref-dot open blocked"))
+    after = await c.ev("""() => {
+      const chip = document.querySelector('.chat-ref-chip[data-ref-url="%s"]');
+      const row = chip && chip.querySelector('.chat-ref-popover .chat-ref-popover-state');
+      const pop = chip && chip.querySelector('.chat-ref-popover');
+      return {
+        sameChip: chip === window.__hChip,
+        sameDot: chip.querySelector('.chat-ref-dot') === window.__hDot,
+        sameRow: row === window.__hRow,
+        sameFocus: document.activeElement === window.__hFocus
+          && !!(document.activeElement && document.activeElement.closest('.chat-ref-popover')),
+        row: row ? row.textContent : '',
+        popOpen: !!pop && !pop.hidden,
+        sidebarOpen: state.sidebar.open,
+      };
+    }""" % HINT_URL_A)
+    c.check("refs-status 事件：侧栏关闭时只补一次 cache_only，就地更新且浮层/焦点不变",
+            reqs[before:] == [{"sid": HINT, "cache_only": True, "refresh": False}]
+            and not watches and after["sameChip"] and after["sameDot"] and after["sameRow"]
+            and after["sameFocus"] and after["popOpen"] and after["sidebarOpen"] is False
+            and after["row"].strip() == "进行中 · 合并冲突",
+            "reqs=%s state=%s" % (req_brief(reqs[before:]), after))
+
+    # 三、Notice 文本不被解析成 refs-status；不轮询（静置后无新请求）
+    before = len(reqs)
+    world[HINT][HINT_URL_B] = ST("closed", "已关闭")
+    notice_block = ("event: Notice\ndata: " + json.dumps({
+        "text": "[自动检测 · 非用户消息] PR acme/widget#21 refs-status PR 通知",
+    }, ensure_ascii=False) + "\n\n")
+    await push_block(notice_block)
+    await c.page.wait_for_timeout(300)
+    c.check("Notice 文本不触发状态读取（静置无新请求）",
+            len(reqs) == before and not watches
+            and (await c.ev("""() => {
+              const d = document.querySelector('.chat-ref-chip[data-ref-url="%s"] .chat-ref-dot');
+              return d ? d.className : '';
+            }""" % HINT_URL_B)) == "chat-ref-dot draft",
+            "reqs=%s watches=%d" % (req_brief(reqs[before:]), len(watches)))
+
+    # 四、restartTransport 只重建流、不调 fetchChatRefs：建连成功补读要接住
+    before = len(reqs)
+    await c.ev("restartTransport()")
+    await c.page.wait_for_function(dot_js(HINT_URL_B, "chat-ref-dot closed"),
+                                   timeout=8000)
+    await c.ev("stopSSE()")
+    c.check("restartTransport：SSE 建连成功补读一次 cache_only（不是 refresh/watch）",
+            reqs[before:] == [{"sid": HINT, "cache_only": True, "refresh": False}]
+            and not watches, req_brief(reqs[before:]))
+
+    # 五、直接重连（同一条 connectSSE 成功路径）也补读 cache-only
+    world[HINT][HINT_URL_A] = ST("closed", "已关闭")
+    before = len(reqs)
+    await c.ev("connectSSE(state.sessionId, state.workspace.id, sessionOpenEpoch, true)")
+    await c.page.wait_for_function(dot_js(HINT_URL_A, "chat-ref-dot closed"),
+                                   timeout=8000)
+    await c.ev("stopSSE()")
+    c.check("断线重连：SSE 建连成功补读一次 cache_only（无 watch/refresh）",
+            reqs[before:] == [{"sid": HINT, "cache_only": True, "refresh": False}]
+            and not watches, req_brief(reqs[before:]))
+
+    # 六、双链接乱序手动整表：A 已读旧值还在等 B 时收到 refs-status；
+    # 缓存补读必须等到手动结束，再读最终缓存把 A 校正（不让迟到手动结果盖回 A）
+    world[HINT][HINT_URL_A] = ST("ready", "可合")
+    world[HINT][HINT_URL_B] = ST("draft", "草稿")
+    manual_gate = {"sid": HINT, "started": asyncio.Event(),
+                   "release": asyncio.Event(), "done": asyncio.Event(),
+                   "body": {HINT_URL_A: ST("draft", "草稿"),
+                            HINT_URL_B: ST("open", "进行中")}}
+    cache_gate = {"sid": HINT, "started": asyncio.Event(),
+                  "release": asyncio.Event(), "done": asyncio.Event(),
+                  "body": {HINT_URL_A: ST("merged", "已合并"),
+                           HINT_URL_B: ST("open", "进行中")}}
+    gates["manualAll"], gates["cache"] = manual_gate, cache_gate
+    before = len(reqs)
+    await c.ev("() => { window.__hManual = refreshAllChatRefStatuses(); }")
+    await asyncio.wait_for(manual_gate["started"].wait(), timeout=5)
+    await push_hint()
+    await c.page.wait_for_timeout(150)
+    c.check("手动全量在途收到 refs-status：先不发 cache-only（延后到手动结束）",
+            reqs[before:] == [{"sid": HINT, "cache_only": False, "refresh": True}]
+            and not cache_gate["started"].is_set(),
+            req_brief(reqs[before:]))
+    manual_gate["release"].set()
+    await asyncio.wait_for(manual_gate["done"].wait(), timeout=5)
+    await asyncio.wait_for(cache_gate["started"].wait(), timeout=5)
+    interim = await c.ev("""() => ({
+      dotA: (document.querySelector('.chat-ref-chip[data-ref-url="%s"] .chat-ref-dot') || {}).className,
+      dotB: (document.querySelector('.chat-ref-chip[data-ref-url="%s"] .chat-ref-dot') || {}).className,
+    })""" % (HINT_URL_A, HINT_URL_B))
+    cache_gate["release"].set()
+    await asyncio.wait_for(cache_gate["done"].wait(), timeout=5)
+    await c.page.wait_for_function(dot_js(HINT_URL_A, "chat-ref-dot merged"))
+    final = await c.ev("""() => ({
+      a: state.sessionRefs.statuses[%s] && state.sessionRefs.statuses[%s].state,
+      b: state.sessionRefs.statuses[%s] && state.sessionRefs.statuses[%s].state,
+      dotA: (document.querySelector('.chat-ref-chip[data-ref-url="%s"] .chat-ref-dot') || {}).className,
+      dotB: (document.querySelector('.chat-ref-chip[data-ref-url="%s"] .chat-ref-dot') || {}).className,
+    })""" % (json.dumps(HINT_URL_A), json.dumps(HINT_URL_A),
+             json.dumps(HINT_URL_B), json.dumps(HINT_URL_B),
+             HINT_URL_A, HINT_URL_B))
+    c.check("双链接乱序：手动旧 A 落地后由结束后的 cache-only 最终缓存校正，B 不回退",
+            interim["dotA"] == "chat-ref-dot draft" and interim["dotB"] == "chat-ref-dot open"
+            and final["a"] == "merged" and final["b"] == "open"
+            and final["dotA"] == "chat-ref-dot merged" and final["dotB"] == "chat-ref-dot open"
+            and reqs[before:] == [{"sid": HINT, "cache_only": False, "refresh": True},
+                                  {"sid": HINT, "cache_only": True, "refresh": False}]
+            and not watches, "%s interim=%s final=%s" % (req_brief(reqs[before:]), interim, final))
+
+    # 6b、交错手动 + 错误：单条重试先结束不能提前补读；整表最后失败仍要补读一次
+    world[HINT][HINT_URL_A] = ST("ready", "可合")
+    world[HINT][HINT_URL_B] = ST("draft", "草稿")
+    full_gate = {"sid": HINT, "status": 500, "started": asyncio.Event(),
+                 "release": asyncio.Event(), "done": asyncio.Event(), "body": {}}
+    url_gate = {"sid": HINT, "started": asyncio.Event(),
+                "release": asyncio.Event(), "done": asyncio.Event(),
+                "body": {HINT_URL_A: ST("draft", "草稿")}}
+    cache_gate = {"sid": HINT, "started": asyncio.Event(),
+                  "release": asyncio.Event(), "done": asyncio.Event(),
+                  "body": {HINT_URL_A: ST("merged", "已合并"),
+                           HINT_URL_B: ST("closed", "已关闭")}}
+    gates["manualAll"], gates["manualUrl"], gates["cache"] = full_gate, url_gate, cache_gate
+    before = len(reqs)
+    await c.ev("() => { window.__hFull = refreshAllChatRefStatuses(); }")
+    await asyncio.wait_for(full_gate["started"].wait(), timeout=5)
+    await c.page.evaluate("(u) => { window.__hRetry = refreshChatRefStatus({url: u}); }", HINT_URL_A)
+    await asyncio.wait_for(url_gate["started"].wait(), timeout=5)
+    await push_hint()
+    await c.page.wait_for_timeout(120)
+    c.check("交错手动在途：不发 cache-only（等到最后一个手动请求结束）",
+            reqs[before:] == [{"sid": HINT, "cache_only": False, "refresh": True},
+                              {"sid": HINT, "cache_only": False, "refresh": True}]
+            and not cache_gate["started"].is_set(),
+            req_brief(reqs[before:]))
+    url_gate["release"].set()
+    await asyncio.wait_for(url_gate["done"].wait(), timeout=5)
+    await c.page.wait_for_timeout(120)
+    early = await c.ev("() => state.sessionRefs.retrying === ''")
+    c.check("单条重试先结束：整表刷新仍在途时不提前补读",
+            early and not cache_gate["started"].is_set(),
+            "retrying=%r cacheStarted=%s" % (early, cache_gate["started"].is_set()))
+    full_gate["release"].set()
+    await asyncio.wait_for(full_gate["done"].wait(), timeout=5)
+    await asyncio.wait_for(cache_gate["started"].wait(), timeout=5)
+    cache_gate["release"].set()
+    await asyncio.wait_for(cache_gate["done"].wait(), timeout=5)
+    await c.page.wait_for_function(dot_js(HINT_URL_A, "chat-ref-dot merged"))
+    final2 = await c.ev("""() => ({
+      a: state.sessionRefs.statuses[%s] && state.sessionRefs.statuses[%s].state,
+      restoring: state.sessionRefs.refreshing || state.sessionRefs.retrying,
+    })""" % (json.dumps(HINT_URL_A), json.dumps(HINT_URL_A)))
+    c.check("整表手动失败后仍补读一次最终缓存并落地（无 stuck busy）",
+            final2["a"] == "merged" and final2["restoring"] == ""
+            and reqs[before:] == [{"sid": HINT, "cache_only": False, "refresh": True},
+                                  {"sid": HINT, "cache_only": False, "refresh": True},
+                                  {"sid": HINT, "cache_only": True, "refresh": False}]
+            and not watches, "%s %s" % (req_brief(reqs[before:]), final2))
+    gates.clear()
+
+    # 七、会话切换：旧会话在途缓存响应与陈旧 refs-status 块都不污染新会话
+    ws_id = await c.ev("state.workspace.id")
+    old_ep = await c.ev("sessionOpenEpoch")
+    stale_gate = {"sid": HINT, "started": asyncio.Event(),
+                  "release": asyncio.Event(), "done": asyncio.Event(),
+                  "body": {HINT_URL_A: ST("draft", "草稿"),
+                           HINT_URL_B: ST("merged", "已合并")}}
+    gates["cache"] = stale_gate
+    await push_hint()
+    await asyncio.wait_for(stale_gate["started"].wait(), timeout=5)
+    await c.open_sidebar()
+    await open_hint("另一会话", HINT_OTHER, len(HINT_OTHER_REFS))
+    await c.page.wait_for_function(dot_js(HINT_OTHER_URL, "chat-ref-dot open"))
+    stale_gate["release"].set()
+    await asyncio.wait_for(stale_gate["done"].wait(), timeout=5)
+    await c.page.wait_for_timeout(200)
+    gates.clear()
+    switched = await c.ev("""() => ({
+      sid: state.sessionId,
+      refsSid: state.sessionRefs && state.sessionRefs.id,
+      urls: [...document.querySelectorAll('.chat-ref-chip')].map((c) => c.getAttribute('data-ref-url')),
+      dot: (document.querySelector('.chat-ref-chip[data-ref-url="%s"] .chat-ref-dot') || {}).className,
+      stale: !!(state.sessionRefs && state.sessionRefs.statuses
+        && state.sessionRefs.statuses[%s]),
+    })""" % (HINT_OTHER_URL, json.dumps(HINT_URL_A)))
+    reqs_before_stale = len(reqs)
+    await push_block("event: refs-status\ndata: {}\n\n", HINT, ws_id, old_ep)
+    await c.page.wait_for_timeout(200)
+    c.check("会话切换：旧会话在途响应/陈旧 refs-status 均被拒绝，新会话保持原样",
+            switched["sid"] == HINT_OTHER and switched["refsSid"] == HINT_OTHER
+            and switched["urls"] == [HINT_OTHER_URL]
+            and switched["dot"] == "chat-ref-dot open" and not switched["stale"]
+            and len(reqs) == reqs_before_stale and not watches,
+            "%s new=%s" % (switched, req_brief(reqs[reqs_before_stale:])))
+
+
 CASES = [
     {"name": "refs_chips",
      "desc": "标题栏胶囊：/refs/status 状态点计算样式（blocked 右半橙块/终态无橙块）+ 手动刷新与缓存读取就地更新"
              "（点/tooltip/浮层状态行同一节点）+ 停止监视 + 浮层焦点 + 滚轮 + 无自动查询",
      "run": run_refs_chips},
+    {"name": "refs_chips_hint",
+     "desc": "SSE 建连成功（首开/restartTransport/断线重连）cache-only 补读 + refs-status 事件就地点/浮层/保留焦点"
+             " + 侧栏关闭 + 不解析 Notice/不 refresh/不 watch + 双链接乱序/交错手动/错误/会话切换",
+     "run": run_refs_chips_hint},
 ]

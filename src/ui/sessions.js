@@ -515,9 +515,11 @@ function maybeHandleDeepLink() {
         resumeSession(ws.id, target, claimed, DEEP_LINK_HISTORY_TIMEOUT_MS);
       } else {
         // The probe already initialized this session and its history returned
-        // 404.  Fresh active evidence is authoritative: enter the existing
-        // live SSE/snapshot path without issuing history a second time.
-        openWith(target, false, undefined, ws.id, sessionOpenEpoch);
+        // 404. Fresh active evidence is authoritative: enter the live web
+        // attach path directly. withHistory=true still resolves "web" (not
+        // loadHistory) because the fresh list marks it live, so no second
+        // history read happens and the stream carries refs-status events.
+        openWith(target, true, undefined, ws.id, sessionOpenEpoch);
       }
     } else {
       state.deepLink.handled = true;
@@ -1121,9 +1123,35 @@ function chatRefStatusRace(st) {
       manualAllDone: 0,      // 最近落地的全量刷新的完成序号
       cacheAllStart: 0,      // 最近落地的整表缓存读取的发射序号
       manualUrls: new Map(), // url -> { start, done }：最近落地的单条刷新
+      pendingCache: false,   // 手动刷新期间收到的 cache-only 补读（结束后发一次）
     };
   }
   return st.chatRefRace;
+}
+
+/* refs-status / SSE 建连的 cache-only 补读入口：手动刷新在途时不并发读取
+   （手动请求可能已读完 A 的旧值还在等 B），只记待补标记；等所有在途手动
+   请求（含交错的单条重试）结束——成功或失败——后合并结果再发一次
+   cache-only，校正中途变更过的链接。无定时器，仅一次。 */
+function requestChatRefStatusCatchUp(id) {
+  const st = state.sessionRefs;
+  if (!st || st.id !== id || st.supported !== true) return;
+  if (st.id !== state.sessionId || st.wsId !== state.workspace.id) return;
+  const race = chatRefStatusRace(st);
+  if (st.refreshing || st.retrying) {
+    race.pendingCache = true;
+    return;
+  }
+  void fetchChatRefStatuses(id);
+}
+
+function flushPendingChatRefStatusCatchUp(st) {
+  if (!st || state.sessionRefs !== st
+      || st.id !== state.sessionId || st.wsId !== state.workspace.id) return;
+  const race = chatRefStatusRace(st);
+  if (!race.pendingCache || st.refreshing || st.retrying) return;
+  race.pendingCache = false;
+  void fetchChatRefStatuses(st.id);
 }
 
 async function fetchChatRefStatuses(id, opts) {
@@ -1263,6 +1291,7 @@ async function refreshChatRefStatus(ref) {
     if (state.sessionRefs === st) {
       st.retrying = "";
       applyChatRefStatus(st, ref.url);
+      flushPendingChatRefStatusCatchUp(st);
     }
   }
 }
@@ -1280,6 +1309,7 @@ async function refreshAllChatRefStatuses() {
     if (state.sessionRefs === st) {
       st.refreshing = false;
       renderChatRefs();
+      flushPendingChatRefStatusCatchUp(st);
     }
   }
 }

@@ -374,7 +374,7 @@ The `/api` surface (JSON except SSE):
 |--------|------|-----------|
 | GET | `/api/sessions` | list sessions |
 | POST | `/api/sessions` | create a session |
-| GET | `/api/sessions/{id}/events` | SSE: snapshot, then live events |
+| GET | `/api/sessions/{id}/events` | SSE: snapshot, then live events; sessions that successfully received matching PR notifications may also get a web `refs-status` cache-read hint |
 | GET | `/api/sessions/{id}/history` | segmented history (head or older) |
 | GET | `/api/sessions/{id}/summary` | per-turn summary cache (desktop pet) |
 | POST | `/api/sessions/{id}/prompt` | queue a prompt (`{"text","images"?}`; `images` = up to 4 `{mime,data}` pure base64 png/jpeg/webp/gif, ≤10 MiB each and total, validated and stored as content-hash references — empty `text` allowed with images); with `call_id`/`answers`, answer the waiting question (images refused) |
@@ -399,7 +399,7 @@ The `/api` surface (JSON except SSE):
 | GET | `/api/tasks` | running background tasks, all sessions |
 | DELETE | `/api/sessions/{id}/tasks/{task_id}` | cancel one background task |
 | GET | `/api/sessions/{id}/tasks/{task_id}/output` | full output of a running bash task |
-| GET | `/api/sessions/{id}/refs/status` | only `?refresh=1` asks `gh`; default and `cache_only=1` (wins over refresh) return the last observation (state, `blocked`, `state_age_secs`, `watching: "stopped"` + `reason` when stopped) without `gh`; stack entries add `layers` (`{number, state, draft, title, head_ref}`, bottom → top, absent when unread); sidebar `refs[]` never carries them |
+| GET | `/api/sessions/{id}/refs/status` | this request asks `gh` only with `?refresh=1`; default and `cache_only=1` (wins over refresh) return the last observation (state, `blocked`, `state_age_secs`, `watching: "stopped"` + `reason` when stopped) without `gh` (a successfully delivered matched-PR notification may also update the shared cache; see [GitHub notifications](#github-notifications)); stack entries add `layers` (`{number, state, draft, title, head_ref}`, bottom → top, absent when unread); sidebar `refs[]` never carries them |
 | POST | `/api/sessions/{id}/refs/watch` | "check now": wake the live session's PR watcher for one ordinary poll (202 `woken` / `nothing` / `rate-limited`, 409 when there is no watcher) |
 | GET | `/api/refs/search?number=29` | ids of this workspace's sessions whose stored link IS PR/issue 29 (`…/pull/29` or `…/issues/29`); `supported: false` on JSONL — the sidebar filter's number union |
 | GET/POST | `/api/github/notifications` | GitHub account notifications from the shared incremental read; **on by default**, disabled by global `[github] notifications = false` or the startup env `E_AGENT_GITHUB_NOTIFICATIONS=0` (server restart required); responses include `items[].delivered`, optional `items[].delivery_pending`, and `read_pending`; see [GitHub notifications](#github-notifications) |
@@ -428,6 +428,8 @@ When enabled, the account-level read — a shared `gh api --hostname github.com 
 **Automatic detection (default on).** While the bell view is visible, that page drives `POST /api/github/notifications` refreshes; the independent server watcher queries GitHub only while at least one live main session has a stored link that normalizes to a GitHub pull request or issue, and makes zero `gh` queries with none (an explicit `POST` may still query). `since` starts at server startup, so the first fetch is not a silent baseline: every unseen `(id, updated_at)` version updated since startup is a delivery candidate. An updated version may deliver again; the same version is not delivered twice, and dedupe uses the raw pair only, never displayed fields, so identically rendered entries stay separate events in original order.
 
 New notifications are matched at delivery time against every live main session's current stored links by normalized `owner/repo` + PR/issue URL (same identity as session links: owner/repo case-folded, `/pulls/` → `/pull/`, `/issues/`); a removed, replaced, or closed session is neither queried nor delivered to. A matched session gets one batched `[自动检测 · 非用户消息]` notice through the same background Notice safe point as per-link notices: an idle session starts an ordinary model turn, a busy turn waits for its next safe point, unlinked notifications never wake/create/resume a session, and removing a link stops delivery. If a session's stored-link read fails, its pending events stay in memory (never persisted or truncated — the 50-item page is a per-fetch bound, not a lifetime cap) and a retry re-reads that session's current links without querying GitHub; a resolved event is not delivered twice. A removed link, exited session, or shutdown discards the retained events. The notice carries only trusted metadata from the validated link — PR/issue type, `owner/repo#number`, the canonical link, a whitelisted reason label, and a UTC update time; titles, bodies, `raw`, and raw reason strings do not reach the model. The per-link `POST /api/sessions/{id}/refs/watch` and `?refresh=1` checks stay manual and separate.
+
+**Display-cache refresh.** A successfully delivered PR notification matching a live session — including a successful pending-delivery retry — triggers best-effort, grouped GraphQL queries, deduplicated per delivery batch, to refresh the shared display cache for the successfully delivered matched PRs; a large batch may be split into chunks, so the request count is not fixed. Successful items update the cache; failed items keep their previous known values. After a cache update, a web SSE `refs-status` cache-read hint goes to the sessions that successfully received the corresponding notification. Unmatched notifications, issue notifications, and failed deliveries trigger no query or hint. This is display-only: it never resumes a stopped watch, adds no status polling or retry, changes no notification read state, and leaves manual refresh/watch actions unchanged.
 
 **CI notifications.** A `CheckSuite` notification with `reason: ci_activity` can wake a linked PR session only if `subject.url` itself is a canonical GitHub API or web PR link for the same repository. GitHub does not guarantee such a link. A missing URL, workflow run link, or check suite link leaves the notification in the bell without waking a session. No PR number is inferred from the title and no extra lookup is made.
 
@@ -516,7 +518,7 @@ layer (`draft`/`open`) decides and is named in the detail row (`底层 #10803 �
 `ready`/`approved` for stacks; the only stack blocker is `层已关闭`. A stack link is never watched or in sidebar `refs`; its
 layers are. Old plain-link stack URLs are repaired on connect.
 
-GitHub status is **manual only**. Opening, restoring or switching sessions and adding URLs do not
+GitHub status is **manual**, except for the display-only notification-delivery cache refresh described under [GitHub notifications](#github-notifications). Opening, restoring or switching sessions and adding URLs do not
 query GitHub. Last-known observations and their ages are held in memory only. Resolving an explicitly
 entered number can still use `gh` to identify the link. Failed is `unknown` (muted ring);
 never observed has no dot. Clicking opens the link; failed offers `重试`, never-observed `查询状态`, header
@@ -529,7 +531,7 @@ only from the memory cache (a miss omits it; no `gh` call): failed `"unknown"`, 
 ### PR/issue watcher
 
 `👁` (`POST /api/sessions/{id}/refs/watch`) checks the live session's linked PRs/issues once.
-There is no startup check, interval, or automatic retry. `403`/`429` blocks further checks until
+There is no startup check, interval, or automatic retry; the notification-delivery display-cache refresh above does not wake or resume this watcher. `403`/`429` blocks further checks until
 `X-RateLimit-Reset`; a blocked check reports the reset without contacting GitHub.
 
 The following changes can start a turn: checks all-passing/pending → failing, review
@@ -716,11 +718,14 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
   re-report old completions (text stays readable). Subagent completions stay immediate; `detached` tasks
   never complete.
 - MCP is local stdio servers only: no remote HTTP/SSE, OAuth, resources, prompts, or server restart.
-- Session links have no webhooks, dedicated scheduler/process, or persisted watcher state (watcher =
-  one session background task waiting for manual checks, rate-limit-aware, drops
-  merged/closed). Chip state is an in-memory observation (`unknown` on failure); plain links have no
-  status. Unresolved counts have no reminder loop/snooze/mute/repeat/per-link schedule/count history
-  — a value is stated once per distinct displayed `(count, floor)` not yet announced.
+- Session links have no webhooks, dedicated scheduler/process, persisted watcher state, or added
+  status polling (watcher = one session background task waiting for manual checks, rate-limit-aware,
+  drops merged/closed). The notification-delivery display-cache refresh is display-only: no
+  stopped-watch resume, added polling/retry, read-state change, or refresh for unmatched
+  notifications, issues, or failed deliveries; manual behavior is unchanged. Manual chip state is an
+  in-memory observation (`unknown` on manual failure); plain links have no status. Unresolved counts
+  have no reminder loop/snooze/mute/repeat/per-link schedule/count history — a value is stated once
+  per distinct displayed `(count, floor)` not yet announced.
 - No stack watcher, GraphQL `stack`/`stackEntry`, per-layer DESCRIBE read, or sidebar layer expansion: one REST
   read on demand by the chip; sidebar `refs[]` carries no `layers` (its layers are ordinary PR links the
   frontend created).

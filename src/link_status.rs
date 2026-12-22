@@ -40,6 +40,16 @@ const GH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How many review threads one page of `reviewThreads` asks for.
 pub(crate) const THREAD_PAGE: u32 = 100;
 
+/// How many pull requests one batched notification status read asks for.
+/// A small batch keeps one GraphQL document bounded while still covering
+/// several repositories in one `gh api graphql` call (no per-PR N+1).
+const NOTIFICATION_BATCH: usize = 8;
+
+/// How many check contexts one batch asks for on the last commit. Past this
+/// the list is a FLOOR: an unread tail is kept from looking green and no
+/// extra per-PR page is fetched.
+const CONTEXT_PAGE: u32 = 100;
+
 /// How many thread pages ONE observation may follow. A pull request with more
 /// than `THREAD_PAGE * MAX_THREAD_PAGES` (500) review threads stops here, and
 /// the count is reported as a FLOOR (`capped`), never as exact and never as a
@@ -1300,6 +1310,40 @@ impl StatusCache {
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        Self::put(&mut entries, key, now, status);
+    }
+
+    /// Store a batch observation only when no observation newer than the
+    /// read's own start is already cached. A manual refresh that landed after
+    /// `started` is the newer answer, so an older batch response must not
+    /// overwrite it. Returns whether the entry was written.
+    fn store_unless_superseded(
+        &self,
+        key: &str,
+        started: Instant,
+        now: Instant,
+        status: LinkStatus,
+    ) -> bool {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if entries
+            .get(key)
+            .is_some_and(|(stored_at, _)| *stored_at > started)
+        {
+            return false;
+        }
+        Self::put(&mut entries, key, now, status);
+        true
+    }
+
+    fn put(
+        entries: &mut HashMap<String, (Instant, LinkStatus)>,
+        key: &str,
+        now: Instant,
+        status: LinkStatus,
+    ) {
         entries.insert(key.to_owned(), (now, status));
         // An expired window still has a READER (the sidebar's last known
         // state), so it is NOT dropped on time any more. What bounds the map
@@ -1807,6 +1851,222 @@ pub(crate) async fn refresh(cache: &StatusCache, target: &Target, now: Instant) 
     status_force(cache, target, now, || gh_status(target)).await
 }
 
+/// Refresh the display cache for delivered GitHub notification PRs. `urls`
+/// are canonical PR URLs; the result is the input URLs actually written (in
+/// order, duplicates collapsed).
+///
+/// One small batch is ONE `gh api graphql` document with a `pN: repository`
+/// alias per PR (cross-repo), typed variables for every owner/name/number,
+/// [`GH_TIMEOUT`] and `kill_on_drop`. The answer goes through the same
+/// [`pr_status`], `reviewThreads` ([`thread_page`]) and check parsers as the
+/// chip, filling every original chip field from the LAST commit's
+/// `statusCheckRollup.contexts` and the PR's `reviewThreads`:
+/// - threads: FIRST page only; another page is `unresolved_capped` (a floor),
+///   while missing/damaged `reviewThreads` abandons the alias (old kept);
+/// - checks: first contexts page; a next page adds a pending sentinel, so a
+///   truncated rollup is a floor and can never be green;
+/// - a failed/malformed alias writes NOTHING (last known kept), while valid
+///   aliases from a non-zero `gh` exit are still read;
+/// - no stopped watch is resumed and no add-time watcher baseline is touched;
+/// - an entry stored after this refresh began (a manual refresh) wins.
+#[cfg(not(test))]
+pub(crate) async fn refresh_notification_prs(urls: &[String]) -> Vec<String> {
+    refresh_notification_prs_with("gh", urls).await
+}
+
+async fn refresh_notification_prs_with(program: &str, urls: &[String]) -> Vec<String> {
+    let targets = notification_targets(urls);
+    let mut written = Vec::new();
+    for batch in targets.chunks(NOTIFICATION_BATCH) {
+        // Anything stored strictly after this chunk's request began (a
+        // manual refresh) is newer than this batch's answer.
+        let started = Instant::now();
+        let Some(doc) = notification_batch_response(program, batch).await else {
+            continue;
+        };
+        let failed = failed_aliases(&doc, batch.len());
+        for (index, (input, target)) in batch.iter().enumerate() {
+            if failed[index] {
+                continue;
+            }
+            let Some(status) = notification_pr_status(&doc, index) else {
+                continue;
+            };
+            if cache().store_unless_superseded(target.key(), started, Instant::now(), status) {
+                written.push(input.clone());
+            }
+        }
+    }
+    written
+}
+
+/// Only canonical GitHub PRs with safe GraphQL parts are read; anything else
+/// has no cache entry to refresh and is skipped.
+fn notification_targets(urls: &[String]) -> Vec<(String, Target)> {
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for raw in urls {
+        let Some(target) = target("pr", raw) else {
+            continue;
+        };
+        if graphql_pr_parts(&target).is_none() || !seen.insert(target.key().to_owned()) {
+            continue;
+        }
+        targets.push((raw.clone(), target));
+    }
+    targets
+}
+
+fn graphql_pr_parts(target: &Target) -> Option<(String, String, u64)> {
+    if !target.is_pr() {
+        return None;
+    }
+    let (owner, name) = target.repo.split_once('/')?;
+    let safe = |part: &str| {
+        !part.is_empty()
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let number = target.number.parse::<u64>().ok()?;
+    (safe(owner) && safe(name)).then(|| (owner.to_owned(), name.to_owned(), number))
+}
+
+/// One alias per PR over the repository field, with every owner/name/number
+/// supplied as a GraphQL variable (never interpolated into the document).
+fn notification_batch_query(batch: &[(String, Target)]) -> String {
+    let variables = (0..batch.len())
+        .map(|i| format!("$owner{i}: String!, $name{i}: String!, $number{i}: Int!"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let fields = format!(
+        "state isDraft mergedAt title reviewDecision mergeStateStatus headRefOid \
+         additions deletions changedFiles \
+         reviewThreads(first: {THREAD_PAGE}) \
+         {{ pageInfo {{ hasNextPage endCursor }} nodes {{ isResolved }} }} \
+         commits(last: 1) {{ nodes {{ commit {{ statusCheckRollup {{ \
+         contexts(first: {CONTEXT_PAGE}) {{ pageInfo {{ hasNextPage }} nodes {{ \
+         __typename ... on CheckRun {{ name status conclusion }} \
+         ... on StatusContext {{ context state }} }} }} }} }} }} }}"
+    );
+    let selections = (0..batch.len())
+        .map(|i| {
+            format!(
+                "p{i}: repository(owner: $owner{i}, name: $name{i}) \
+                 {{ pullRequest(number: $number{i}) {{ {fields} }} }}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("query NotificationPrRefresh({variables}) {{ {selections} }}")
+}
+
+async fn notification_batch_response(program: &str, batch: &[(String, Target)]) -> Option<Value> {
+    let query = notification_batch_query(batch);
+    let mut command = tokio::process::Command::new(program);
+    command.kill_on_drop(true);
+    command
+        .arg("api")
+        .arg("graphql")
+        .arg("--hostname")
+        .arg("github.com");
+    command.arg("-f").arg(format!("query={query}"));
+    for (i, (_, target)) in batch.iter().enumerate() {
+        let (owner, name, number) = graphql_pr_parts(target)?;
+        command
+            .arg("-f")
+            .arg(format!("owner{i}={owner}"))
+            .arg("-f")
+            .arg(format!("name{i}={name}"))
+            .arg("-F")
+            .arg(format!("number{i}={number}"));
+    }
+    let Ok(Ok(output)) = tokio::time::timeout(GH_TIMEOUT, command.output()).await else {
+        return None;
+    };
+    // `gh api graphql` exits non-zero when the document carries GraphQL
+    // errors even though stdout can still hold the successful aliases, so
+    // the exit status is deliberately not consulted here.
+    serde_json::from_slice(&output.stdout).ok()
+}
+
+/// An error whose path starts at alias `pN` fails that PR; any error that
+/// cannot be attributed to one alias makes the whole document unreadable.
+fn failed_aliases(doc: &Value, count: usize) -> Vec<bool> {
+    let mut failed = vec![false; count];
+    let errors = match doc.get("errors") {
+        None | Some(Value::Null) => return failed,
+        Some(Value::Array(errors)) => errors,
+        Some(_) => return vec![true; count],
+    };
+    for error in errors {
+        let index = error
+            .get("path")
+            .and_then(Value::as_array)
+            .and_then(|path| path.first())
+            .and_then(Value::as_str)
+            .and_then(|alias| alias.strip_prefix('p'))
+            .and_then(|index| index.parse::<usize>().ok());
+        match index {
+            Some(index) if index < count => failed[index] = true,
+            _ => return vec![true; count],
+        }
+    }
+    failed
+}
+
+/// Map one alias (`data.pN.pullRequest`) onto the same [`LinkStatus`] the
+/// single-PR chip path builds: a flat document [`pr_status`] reads, with the
+/// LAST commit's contexts reinserted and the first thread page filled in.
+/// A missing or damaged `reviewThreads` abandons the alias (`None`, old
+/// complete status kept), exactly like any other malformed node.
+fn notification_pr_status(doc: &Value, index: usize) -> Option<LinkStatus> {
+    let pr = doc.pointer(&format!("/data/p{index}/pullRequest"))?;
+    let rollup = graphql_check_rollup(pr)?;
+    let mut flat = pr.as_object()?.clone();
+    flat.insert("statusCheckRollup".to_owned(), rollup);
+    let mut status = pr_status(&Value::Object(flat));
+    if status.state == UNKNOWN {
+        return None;
+    }
+    let threads = pr.get("reviewThreads")?;
+    let wrapper = serde_json::json!({
+        "data": {"repository": {"pullRequest": {"reviewThreads": threads.clone()}}}
+    });
+    let page = thread_page(&wrapper)?;
+    let (unresolved, capped) = (Some(page.unresolved), page.next.is_some());
+    status.unresolved = unresolved;
+    status.unresolved_capped = capped;
+    if let Some(watch) = &mut status.watch {
+        watch.unresolved = unresolved;
+        watch.unresolved_capped = capped;
+    }
+    Some(status)
+}
+
+/// The check rollup of the LAST commit as the flat array [`pr_status`] reads.
+/// Only an EXPLICIT `statusCheckRollup: null` is "no checks": a missing field
+/// or an empty `commits.nodes` is `None` (skip the PR, keep the last known),
+/// never an empty rollup that could turn an old failing status green. An
+/// advertised next contexts page adds an unknown/pending node so a truncated
+/// list can never look green either.
+fn graphql_check_rollup(pr: &Value) -> Option<Value> {
+    let commits = pr.pointer("/commits/nodes")?.as_array()?;
+    let last = commits.last()?;
+    let commit = last.get("commit").filter(|value| value.is_object())?;
+    let rollup = match commit.get("statusCheckRollup")? {
+        Value::Null => return Some(Value::Array(Vec::new())),
+        rollup => rollup,
+    };
+    let contexts = rollup.get("contexts")?;
+    let more = contexts.pointer("/pageInfo/hasNextPage")?.as_bool()?;
+    let mut items = contexts.get("nodes")?.as_array()?.clone();
+    if more {
+        items.push(serde_json::json!({"__typename": "StatusCheckRollupTruncated"}));
+    }
+    Some(Value::Array(items))
+}
+
 /// Capture one add-time baseline: reuse an observation that landed AT OR
 /// AFTER the add (a concurrent refresh's answer), otherwise fetch — a hit
 /// from before the add may describe a state the user never added. The answer
@@ -1901,7 +2161,12 @@ where
         return status;
     }
     let status = fetch().await;
-    cache.store(&key, now, status.clone());
+    // The write instant, not the caller's batch-start `now`: a manual refresh
+    // that started before a notification batch but wrote its result after that
+    // batch began must still look newer to the notification guard. `max(now)`
+    // keeps a test clock that is ahead of the wall clock visible.
+    let written_at = now.max(Instant::now());
+    cache.store(&key, written_at, status.clone());
     cache.in_flight.lock().await.remove(&key);
     status
 }
@@ -4420,5 +4685,507 @@ mod tests {
                 .contains_key(&Added::new("s1", "acme/widget#2 (pr)"))
         );
         drop(answer);
+    }
+
+    #[cfg(unix)]
+    fn notify_script(
+        dir: &std::path::Path,
+        name: &str,
+        log: Option<&std::path::Path>,
+        body: &str,
+    ) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let log = log
+            .map(|log| format!("printf '%s\\n' \"$*\" >> '{}'\n", log.display()))
+            .unwrap_or_default();
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{log}{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.display().to_string()
+    }
+
+    #[cfg(unix)]
+    fn notify_echo(
+        dir: &std::path::Path,
+        name: &str,
+        log: Option<&std::path::Path>,
+        doc: &Value,
+        nonzero: bool,
+    ) -> String {
+        let end = if nonzero { "\nexit 1" } else { "" };
+        let body = format!("cat <<'EOF'\n{doc}\nEOF{end}");
+        notify_script(dir, name, log, &body)
+    }
+
+    /// A `repository.pullRequest` node shaped like the batched GraphQL answer
+    /// (`data.pN.pullRequest`): every chip field, thread page and last commit.
+    #[cfg(unix)]
+    fn graphql_pr(
+        state: &str,
+        draft: bool,
+        merged_at: Option<&str>,
+        review: Option<&str>,
+        merge: Option<&str>,
+        contexts: Value,
+    ) -> Value {
+        json!({
+            "state": state,
+            "isDraft": draft,
+            "mergedAt": merged_at,
+            "title": "One identity for a link",
+            "reviewDecision": review,
+            "mergeStateStatus": merge,
+            "headRefOid": "255e5c0deadbeefcafe",
+            "additions": 12,
+            "deletions": 3,
+            "changedFiles": 4,
+            "reviewThreads": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": [],
+            },
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+                "pageInfo": {"hasNextPage": false},
+                "nodes": contexts,
+            }}}}]}
+        })
+    }
+
+    #[cfg(unix)]
+    fn graphql_batch(entries: &[Value]) -> Value {
+        let data = entries
+            .iter()
+            .enumerate()
+            .map(|(i, pr)| (format!("p{i}"), json!({"pullRequest": pr.clone()})))
+            .collect::<serde_json::Map<String, Value>>();
+        json!({"data": data})
+    }
+
+    #[cfg(unix)]
+    fn flat_pr(review: Value, merge: &str, contexts: Value) -> Value {
+        json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "mergedAt": null,
+            "title": "One identity for a link",
+            "reviewDecision": review,
+            "mergeStateStatus": merge,
+            "headRefOid": "255e5c0deadbeefcafe",
+            "additions": 12,
+            "deletions": 3,
+            "changedFiles": 4,
+            "statusCheckRollup": contexts,
+        })
+    }
+
+    #[cfg(unix)]
+    fn with_threads(mut status: LinkStatus, unresolved: u32, capped: bool) -> LinkStatus {
+        status.unresolved = Some(unresolved);
+        status.unresolved_capped = capped;
+        if let Some(watch) = &mut status.watch {
+            watch.unresolved = Some(unresolved);
+            watch.unresolved_capped = capped;
+        }
+        status
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notification_batch_matches_every_chip_field_and_crosses_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("args.log");
+        let url_a = "https://github.com/notify-field/widget/pull/27";
+        let url_b = "https://github.com/notify-other/lib/pull/5";
+        let contexts = json!([
+            {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            {"__typename": "StatusContext", "context": "ci/unit", "state": "SUCCESS"},
+            {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE"},
+        ]);
+        let mut pr_a = graphql_pr(
+            "OPEN",
+            false,
+            None,
+            Some("APPROVED"),
+            Some("BLOCKED"),
+            contexts.clone(),
+        );
+        pr_a["reviewThreads"] = json!({
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "nodes": [{"isResolved": false}, {"isResolved": true}],
+        });
+        let pr_b = graphql_pr("OPEN", false, None, None, Some("CLEAN"), green_checks());
+        let gh = notify_echo(
+            dir.path(),
+            "gh-fields",
+            Some(&log),
+            &graphql_batch(&[pr_a, pr_b]),
+            false,
+        );
+        let written =
+            refresh_notification_prs_with(&gh, &[url_a.to_owned(), url_b.to_owned()]).await;
+        assert_eq!(written, vec![url_a.to_owned(), url_b.to_owned()]);
+        assert_eq!(
+            cached_status("pr", url_a).expect("written"),
+            with_threads(
+                pr_status(&flat_pr(json!("APPROVED"), "BLOCKED", contexts)),
+                1,
+                false
+            )
+        );
+        assert_eq!(
+            cached_status("pr", url_b).expect("written"),
+            with_threads(
+                pr_status(&flat_pr(Value::Null, "CLEAN", green_checks())),
+                0,
+                false
+            )
+        );
+        let args = std::fs::read_to_string(&log).unwrap();
+        let calls: Vec<&str> = args.lines().collect();
+        assert_eq!(calls.len(), 1, "one batch call covers both repositories");
+        for expected in [
+            "owner0=notify-field",
+            "name0=widget",
+            "number0=27",
+            "owner1=notify-other",
+            "name1=lib",
+            "number1=5",
+            "p0: repository",
+            "p1: repository",
+        ] {
+            assert!(
+                calls[0].contains(expected),
+                "missing {expected} in {}",
+                calls[0]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notification_batches_split_across_small_cross_repo_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("args.log");
+        let gh = notify_echo(
+            dir.path(),
+            "gh-batches",
+            Some(&log),
+            &json!({"data": {}}),
+            false,
+        );
+        let urls: Vec<String> = (0..=NOTIFICATION_BATCH)
+            .map(|i| format!("https://github.com/notify-batch-{i}/repo/pull/{}", i + 1))
+            .collect();
+        assert!(refresh_notification_prs_with(&gh, &urls).await.is_empty());
+        let args = std::fs::read_to_string(&log).unwrap();
+        let calls: Vec<&str> = args.lines().collect();
+        assert_eq!(calls.len(), 2, "one gh call per small batch");
+        assert!(calls[0].contains("owner0=notify-batch-0"), "{}", calls[0]);
+        let last = NOTIFICATION_BATCH - 1;
+        assert!(
+            calls[0].contains(&format!("owner{last}=notify-batch-{last}")),
+            "{}",
+            calls[0]
+        );
+        assert!(
+            !calls[0].contains(&format!("owner{}=", NOTIFICATION_BATCH)),
+            "{}",
+            calls[0]
+        );
+        assert!(
+            calls[0].contains(&format!("p{last}: repository")),
+            "{}",
+            calls[0]
+        );
+        assert!(
+            calls[1].contains(&format!("owner0=notify-batch-{}", NOTIFICATION_BATCH)),
+            "{}",
+            calls[1]
+        );
+        assert!(!calls[1].contains("p1: repository"), "{}", calls[1]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notification_errors_keep_last_known_and_accept_partial_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let url_ok = "https://github.com/notify-err/ok/pull/8";
+        let url_err = "https://github.com/notify-err/partial/pull/9";
+        let url_bad = "https://github.com/notify-err/malformed/pull/10";
+        let url_shape = "https://github.com/notify-err/shape/pull/11";
+        let url_missing = "https://github.com/notify-err/missing/pull/12";
+        let url_no_threads = "https://github.com/notify-err/no-threads/pull/13";
+        let url_bad_threads = "https://github.com/notify-err/bad-threads/pull/14";
+        let prior = status_for_test(OPEN, None, vec!["old".into()], None);
+        let bad = [
+            url_err,
+            url_bad,
+            url_shape,
+            url_missing,
+            url_no_threads,
+            url_bad_threads,
+        ];
+        for url in bad {
+            seed_for_test("pr", url, prior.clone());
+        }
+        let good = graphql_pr("OPEN", false, None, None, Some("CLEAN"), green_checks());
+        let mut doc = graphql_batch(&vec![good; 7]);
+        doc["data"]["p1"] = Value::Null;
+        doc["data"]["p2"]["pullRequest"]["state"] = json!("SOMETHING_BAD");
+        doc["data"]["p3"] = json!({"pullRequest": {"state": "OPEN"}});
+        doc["data"]["p4"]["pullRequest"]["commits"]["nodes"][0]["commit"] = json!({});
+        doc["data"]["p5"]["pullRequest"]
+            .as_object_mut()
+            .unwrap()
+            .remove("reviewThreads");
+        doc["data"]["p6"]["pullRequest"]["reviewThreads"] = json!({
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "nodes": [{"isResolved": "not-a-bool"}],
+        });
+        doc["errors"] = json!([{"path": ["p1", "pullRequest"], "message": "partial failure"}]);
+        let gh = notify_echo(dir.path(), "gh-errors", None, &doc, true);
+        let written = refresh_notification_prs_with(
+            &gh,
+            &[
+                url_ok.to_owned(),
+                url_err.to_owned(),
+                url_bad.to_owned(),
+                url_shape.to_owned(),
+                url_missing.to_owned(),
+                url_no_threads.to_owned(),
+                url_bad_threads.to_owned(),
+            ],
+        )
+        .await;
+        assert_eq!(written, vec![url_ok.to_owned()]);
+        assert_eq!(
+            cached_status("pr", url_ok)
+                .expect("partial ok written")
+                .state,
+            READY
+        );
+        for url in bad {
+            assert_eq!(
+                cached_status("pr", url).expect("last known kept"),
+                prior,
+                "{url}"
+            );
+        }
+        let broken = notify_script(dir.path(), "gh-broken", None, "echo 'not json'");
+        assert!(
+            refresh_notification_prs_with(&broken, &[url_ok.to_owned(), url_err.to_owned()])
+                .await
+                .is_empty()
+        );
+        assert_eq!(cached_status("pr", url_ok).expect("kept").state, READY);
+        assert_eq!(cached_status("pr", url_err).expect("kept"), prior);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notification_truncation_is_explicit_never_green_and_reads_last_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let url_threads = "https://github.com/notify-trunc/threads/pull/1";
+        let url_checks = "https://github.com/notify-trunc/checks/pull/2";
+        let url_failing = "https://github.com/notify-trunc/failing/pull/3";
+        let mut pr_threads = graphql_pr("OPEN", false, None, None, Some("CLEAN"), green_checks());
+        pr_threads["reviewThreads"] = json!({
+            "pageInfo": {"hasNextPage": true, "endCursor": "CURSOR"},
+            "nodes": [{"isResolved": false}],
+        });
+        let mut pr_checks = graphql_pr("OPEN", false, None, None, Some("CLEAN"), green_checks());
+        pr_checks["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["pageInfo"]["hasNextPage"] =
+            json!(true);
+        let mut pr_failing = graphql_pr(
+            "OPEN",
+            false,
+            None,
+            None,
+            Some("CLEAN"),
+            json!([
+                {"__typename": "CheckRun", "name": "broken", "status": "COMPLETED", "conclusion": "FAILURE"},
+                {"__typename": "CheckRun", "name": "ok", "status": "COMPLETED", "conclusion": "SUCCESS"},
+            ]),
+        );
+        pr_failing["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["pageInfo"]
+            ["hasNextPage"] = json!(true);
+        let gh = notify_echo(
+            dir.path(),
+            "gh-trunc",
+            None,
+            &graphql_batch(&[pr_threads, pr_checks, pr_failing]),
+            false,
+        );
+        let written = refresh_notification_prs_with(
+            &gh,
+            &[
+                url_threads.to_owned(),
+                url_checks.to_owned(),
+                url_failing.to_owned(),
+            ],
+        )
+        .await;
+        assert_eq!(written.len(), 3);
+        let threads = cached_status("pr", url_threads).unwrap();
+        assert_eq!(threads.unresolved, Some(1));
+        assert!(threads.unresolved_capped);
+        let watch = threads.watch.as_ref().expect("baseline");
+        assert_eq!((watch.unresolved, watch.unresolved_capped), (Some(1), true));
+        assert_eq!(threads.state, READY);
+        let checks = cached_status("pr", url_checks).unwrap();
+        assert_ne!(checks.state, READY);
+        assert!(
+            checks.state_line.contains("pending"),
+            "{}",
+            checks.state_line
+        );
+        let failing = cached_status("pr", url_failing).unwrap();
+        assert_ne!(failing.state, READY);
+        assert_eq!(failing.failing, ["broken"]);
+        assert!(failing.blocked);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notification_older_response_never_overwrites_newer_manual_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://github.com/notify-stale/manual/pull/11";
+        let prior = status_for_test(READY, None, Vec::new(), None);
+        seed_at_for_test(
+            "pr",
+            url,
+            Instant::now() + Duration::from_secs(60),
+            prior.clone(),
+        );
+        let pr = graphql_pr(
+            "OPEN",
+            false,
+            None,
+            Some("CHANGES_REQUESTED"),
+            Some("DIRTY"),
+            green_checks(),
+        );
+        let gh = notify_echo(dir.path(), "gh-stale", None, &graphql_batch(&[pr]), false);
+        assert!(
+            refresh_notification_prs_with(&gh, &[url.to_owned()])
+                .await
+                .is_empty()
+        );
+        assert_eq!(cached_status("pr", url).expect("manual retained"), prior);
+        let old = "https://github.com/notify-stale/old/pull/12";
+        seed_at_for_test(
+            "pr",
+            old,
+            Instant::now() - Duration::from_secs(10),
+            status_for_test(DRAFT, None, Vec::new(), None),
+        );
+        assert_eq!(
+            refresh_notification_prs_with(&gh, &[old.to_owned()]).await,
+            vec![old.to_owned()]
+        );
+        assert_eq!(cached_status("pr", old).expect("replaced").state, OPEN);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notification_batch_cannot_overwrite_a_manual_write_that_raced_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let gate = dir.path().join("gate");
+        let url = "https://github.com/notify-race/manual/pull/15";
+        let target = target_of("pr", url);
+        let pr = graphql_pr(
+            "OPEN",
+            false,
+            None,
+            Some("CHANGES_REQUESTED"),
+            Some("DIRTY"),
+            green_checks(),
+        );
+        let body = format!(
+            "touch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.01; done\ncat <<'EOF'\n{}\nEOF",
+            started.display(),
+            gate.display(),
+            graphql_batch(&[pr]),
+        );
+        let gh = notify_script(dir.path(), "gh-race", None, &body);
+        // A full manual refresh captured its `now` before the notification
+        // request started, but writes this PR after the notification began.
+        let manual_now = Instant::now();
+        let task =
+            tokio::spawn(
+                async move { refresh_notification_prs_with(&gh, &[url.to_owned()]).await },
+            );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the notification gh command started");
+        let manual = status_for_test(READY, None, Vec::new(), None);
+        let fetched = manual.clone();
+        let written =
+            status_force(cache(), &target, manual_now, move || async move { fetched }).await;
+        assert_eq!(written, manual);
+        assert_eq!(cached_status("pr", url).expect("manual written"), manual);
+        std::fs::write(&gate, b"go").unwrap();
+        let notification_written = task.await.unwrap();
+        assert!(
+            notification_written.is_empty(),
+            "older batch response must not be cached"
+        );
+        assert_eq!(cached_status("pr", url).expect("manual retained"), manual);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notification_refresh_keeps_stopped_and_watcher_baseline_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "https://github.com/notify-baseline/watch/pull/13";
+        let target = target_of("pr", url);
+        let baseline = status_for_test(DRAFT, None, vec!["baseline".into()], None);
+        seed_baseline_for_test("notify-session", "pr", url, baseline.clone());
+        crate::ref_watch::stop_for_test("pr", url, true);
+        let pr = graphql_pr("OPEN", false, None, None, Some("CLEAN"), green_checks());
+        let gh = notify_echo(
+            dir.path(),
+            "gh-baseline",
+            None,
+            &graphql_batch(&[pr]),
+            false,
+        );
+        assert_eq!(
+            refresh_notification_prs_with(&gh, &[url.to_owned()]).await,
+            vec![url.to_owned()]
+        );
+        assert!(
+            watch_stopped("pr", url).is_some(),
+            "stopped watch must not resume"
+        );
+        crate::ref_watch::clear_stop_for_test("pr", url);
+        let (_, taken) = take_add("notify-session", &target)
+            .await
+            .expect("baseline present");
+        assert_eq!(
+            taken, baseline,
+            "display refresh leaves the watcher baseline alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn notification_refresh_skips_non_pr_inputs_without_running_gh() {
+        let urls: Vec<String> = [
+            "https://github.com/notify-empty/widget/issues/7",
+            "https://example.com/notify-empty/widget/pull/7",
+            "not a url",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert!(
+            refresh_notification_prs_with("/nonexistent/gh-for-e-agent-tests", &urls)
+                .await
+                .is_empty()
+        );
     }
 }

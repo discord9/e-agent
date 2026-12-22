@@ -3780,63 +3780,98 @@ async function main(){
           .every((f) => f.cache === "no-store"),
         "caches=" + JSON.stringify([...new Set(FETCH_OPTS.map((f) => f.cache))]));
     if (MODE === 'refresh-deep-link') {
-      const refreshReset = (list, failure) => {
+      const dlWs = { id: "ws1", name: "默认", url: "", token: "t" };
+      const staleHist = [{ id: "refresh-race", status: "Busy", active: false, entry_count: 1 }];
+      const refreshReset = (list, stale) => {
         sessionsData = list;
-        sessionsAListFailure = failure || null;
+        sessionsAListFailure = null;
         sessionsDelayed = false;
         sessionsResolve = null;
         refreshDeepLinkHistory = null;
-        state.workspace = state.workspaces[0];
+        state.workspaces = [dlWs];
+        state.workspace = dlWs;
+        state.globalToken = "t";
+        state.token = "t";
         state.workspaceLists = {};
         state.workspaceErrors = {};
         state.workspaceListPending = {};
-        state.lastList = [];
+        state.lastList = stale ? stale.slice() : [];
         state.sessionId = null;
-        state.deepLink = {pending: "refresh-race", handled: false, probing: false,
-          attemptEpoch: -1, waitingForList: false};
+        state.sidebar.open = true;
+        elsById["sidebar"].hidden = false;
+        state.deepLink = { pending: "refresh-race", handled: false, probing: false,
+          attemptEpoch: -1, waitingForList: false };
+        stopSSE();
+        attachById.delete("refresh-race");
+        sseOkIds.delete("refresh-race");
         elsById["banner"].hidden = true;
         elsById["bannerText"].textContent = "";
         location.search = "?session=refresh-race";
       };
-      // Every history request returns 404 while the initial list is delayed.
-      refreshReset([{id:"refresh-race", status:"Busy", active:true}], null);
+      // A stale historical row + in-flight fresh list: the probe's history
+      // 404 waits for the list instead of concluding gone.
+      refreshReset([{ id: "refresh-race", status: "Busy", active: true, entry_count: 1 }],
+        staleHist);
       sessionsDelayed = true;
       refreshDeepLinkHistory = 99;
-      sseOkIds.add("refresh-race");
+      attachById.set("refresh-race", {
+        entries: [{ type: "message", message: { User: { content: "深链恢复", images: [] } } }],
+        replay: [], next_before_seq: null,
+      });
       init();
-      await flush();
+      await flush(); await flush();
       chk("refresh deep link 404 stays pending before list",
           state.deepLink.pending === "refresh-race"
+          && state.deepLink.waitingForList === true
+          && FETCHES.filter((u) => u.includes("/api/sessions/refresh-race/history")).length === 1
+          && !FETCHES.some((u) => u.includes("/api/sessions/refresh-race/events"))
           && !elsById["bannerText"].textContent.includes("不存在"),
-          "pending=" + state.deepLink.pending);
+          "pending=" + state.deepLink.pending
+          + " waiting=" + state.deepLink.waitingForList);
       sessionsResolve(resp(200, sessionsData));
-      await flush(); await flush(); await flush(); await flush(); await flush();
+      await flush(); await flush(); await flush(); await flush();
       const _raceHistory = FETCHES.filter((u) => u.includes("/api/sessions/refresh-race/history")).length;
-      const _raceEvents = FETCHES.filter((u) => u === "/api/sessions/refresh-race/events").length;
+      const _raceWeb = "/api/sessions/refresh-race/events?view=web";
       chk("refresh deep link fresh active list opens SSE automatically",
           state.sessionId === "refresh-race"
           && _raceHistory === 1
-          && _raceEvents === 1
-          && FETCHES.indexOf("/api/sessions/refresh-race/events") > FETCHES.findIndex((u) => u.includes("/api/sessions/refresh-race/history"))
+          && FETCHES.filter((u) => u === _raceWeb).length === 1
+          && !FETCHES.includes("/api/sessions/refresh-race/events")
+          && FETCHES.indexOf(_raceWeb) > FETCHES.findIndex((u) => u.includes("/api/sessions/refresh-race/history"))
+          && elsById["messages"].textContent.includes("深链恢复")
           && !elsById["bannerText"].textContent.includes("不存在"),
-          "history=" + _raceHistory + " events=" + _raceEvents);
-      sseOkIds.delete("refresh-race");
+          "history=" + _raceHistory + " web=" + FETCHES.filter((u) => u === _raceWeb).length);
       // A fresh successful list that omits the target is authoritative.
-      refreshReset([], null);
-      refreshDeepLinkHistory = 1;
-      await pollSessions(); await flush(); await flush();
-      chk("refresh deep link fresh absence shows gone",
-          state.deepLink.pending === null
-          && elsById["bannerText"].textContent.includes("不存在"));
-      // A failed list remains retryable and must not classify the target gone.
-      refreshReset([], "http500");
-      refreshDeepLinkHistory = 1;
+      refreshReset([], staleHist);
       sessionsDelayed = true;
+      refreshDeepLinkHistory = 99;
       init();
       await flush(); await flush();
+      sessionsResolve(resp(200, []));
+      await flush(); await flush(); await flush(); await flush();
+      chk("refresh deep link fresh absence shows gone",
+          state.deepLink.pending === null
+          && elsById["bannerText"].textContent.includes("不存在"),
+          "pending=" + state.deepLink.pending + " banner="
+          + JSON.stringify(elsById["bannerText"].textContent));
+      // A failed (http500) list remains retryable and never shows gone.
+      refreshReset([], staleHist);
+      sessionsDelayed = true;
+      refreshDeepLinkHistory = 99;
+      init();
+      await flush(); await flush();
+      sessionsResolve(resp(500, {}, undefined));
+      await flush(); await flush(); await flush();
       chk("refresh deep link list failure stays pending",
           state.deepLink.pending === "refresh-race"
-          && !elsById["bannerText"].textContent.includes("不存在"));
+          && state.deepLink.waitingForList === true
+          && !elsById["bannerText"].textContent.includes("不存在"),
+          "pending=" + state.deepLink.pending + " banner="
+          + JSON.stringify(elsById["bannerText"].textContent));
+      stopSSE();
+      sessionsAListFailure = null;
+      sessionsDelayed = false;
+      location.search = "";
       console.log(fail===0 ? "ALL PASS" : fail+" FAILURES");
       imports.system.exit(0);
     }

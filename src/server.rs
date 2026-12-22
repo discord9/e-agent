@@ -5039,13 +5039,21 @@ async fn session_usage(
 /// behind the broadcast buffer, a fresh `event: resync` with the recent
 /// event array is re-sent (the frontend force-replaces its transcript) and
 /// the stream continues.
+///
+/// The `?view=web` stream also carries `event: refs-status` (`data: {}`): this
+/// session's PR chips were refreshed and should be re-read (cache-only `GET
+/// /api/sessions/{id}/refs/status`). Only a web stream whose own id was in
+/// the refreshed set gets the frame; a lagging subscriber gets one extra.
 async fn session_events(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(params): Query<EventsParams>,
 ) -> Result<Response, (StatusCode, String)> {
-    let session = live(&state, &id)?;
     let web = params.view.as_deref() == Some("web");
+    // Subscribed before the attach so a refresh landing during the bootstrap
+    // read is not missed; the plain non-web stream gets no receiver at all.
+    let refs = web.then(|| state.github_notifications.subscribe_ref_updates());
+    let session = live(&state, &id)?;
     let (initial, live, status) = if web {
         let attach = session
             .handle()
@@ -5077,7 +5085,7 @@ async fn session_events(
     let (tx, rx) = mpsc::channel::<Result<Event, Error>>(SSE_CHANNEL_CAPACITY);
     let shutdown = state.shutdown.subscribe();
     tokio::spawn(forward_events(
-        state, id, initial, live, status, pending, shutdown, tx, web,
+        state, id, initial, live, status, pending, shutdown, tx, web, refs,
     ));
     let mut response = Sse::new(SseReceiver(rx)).into_response();
     response.headers_mut().insert(
@@ -5109,6 +5117,7 @@ async fn forward_events(
     mut shutdown: watch::Receiver<()>,
     tx: mpsc::Sender<Result<Event, Error>>,
     web: bool,
+    mut refs: Option<broadcast::Receiver<Arc<HashSet<String>>>>,
 ) {
     // Bounded queue: a full queue means the client is too slow to keep up —
     // drop the connection instead of buffering without bound (the frontend
@@ -5182,6 +5191,22 @@ async fn forward_events(
                 // Broadcast sender dropped: the runner exited.
                 Err(RecvError::Closed) => return,
             },
+            // PR chip refresh: forwarded only when the set names this session.
+            refs_update = next_ref_update(&mut refs) => match refs_update {
+                Ok(ids) => {
+                    if ids.contains(&id) && !send(refs_status_event()) {
+                        return;
+                    }
+                }
+                // Lagged: the dropped batch may have named this session.
+                Err(RecvError::Lagged(_)) => {
+                    if !send(refs_status_event()) {
+                        return;
+                    }
+                }
+                // Closed: drop the receiver or select re-polls it forever.
+                Err(RecvError::Closed) => refs = None,
+            },
             _ = tick.tick() => {
                 if !send(Ok(Event::default().comment("ping"))) {
                     return;
@@ -5189,6 +5214,23 @@ async fn forward_events(
             }
         }
     }
+}
+
+/// One PR-chip refresh broadcast, or never when the stream has no such
+/// receiver (the plain non-web SSE stream passes `None`).
+async fn next_ref_update(
+    refs: &mut Option<broadcast::Receiver<Arc<HashSet<String>>>>,
+) -> Result<Arc<HashSet<String>>, RecvError> {
+    match refs {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// `event: refs-status` — this session's PR chips changed; the bare frame
+/// (`data: {}`) is the signal, the frontend re-reads them.
+fn refs_status_event() -> Result<Event, Error> {
+    Ok(Event::default().event("refs-status").data("{}"))
 }
 
 fn snapshot_event(events: &[AgentEvent]) -> Result<Event, Error> {
@@ -14723,6 +14765,7 @@ model = "deepseek-chat"
             state.shutdown.subscribe(),
             tx,
             false,
+            None,
         ));
 
         // Frame order: snapshot + status first, then the lag resync + a
@@ -14783,6 +14826,7 @@ model = "deepseek-chat"
             shutdown,
             tx,
             false,
+            None,
         ));
         tokio::time::timeout(std::time::Duration::from_secs(2), task)
             .await
@@ -14814,6 +14858,7 @@ model = "deepseek-chat"
             shutdown_rx,
             tx,
             false,
+            None,
         ));
 
         // 流活着：初始 snapshot + status 两帧先到（session_events 的既定
@@ -14836,6 +14881,74 @@ model = "deepseek-chat"
             rx.recv().await.is_none(),
             "SSE stream must be closed after shutdown"
         );
+    }
+
+    /// `refs-status` goes only to the web stream whose own id is in the
+    /// refreshed set, is re-sent once when lagging, and a closed refs sender
+    /// is dropped instead of spinning.
+    #[tokio::test]
+    async fn forward_events_emits_refs_status_for_this_session_only() {
+        let (handle, emitter, _commands) = crate::runner::session_test_channel();
+        let id = "web-refs".to_owned();
+        let session = live_session_with_handle(handle.clone());
+        let state = test_app_state("sekrit");
+        state.registry.insert(id.clone(), session.clone());
+        let (snapshot, live, status) = handle.attach();
+
+        let (refs_tx, refs_rx) = broadcast::channel::<Arc<HashSet<String>>>(4);
+        let (tx, mut rx) = mpsc::channel::<Result<Event, Error>>(16);
+        let task = tokio::spawn(forward_events(
+            state.clone(),
+            id.clone(),
+            snapshot_event(&tail_snapshot(snapshot)).unwrap(),
+            live,
+            status,
+            handle.downgrade(),
+            state.shutdown.subscribe(),
+            tx,
+            true,
+            Some(refs_rx),
+        ));
+        // Frame order: snapshot, then status.
+        let first = event_to_text(rx.recv().await.unwrap().unwrap()).await;
+        assert!(first.contains("event: snapshot"), "{first}");
+        let second = event_to_text(rx.recv().await.unwrap().unwrap()).await;
+        assert!(second.contains("event: status"), "{second}");
+
+        let others: Arc<HashSet<String>> = Arc::new(HashSet::from(["other".to_owned()]));
+        // Another session's refresh emits nothing, so the next frame is this
+        // session's.
+        refs_tx.send(others.clone()).unwrap();
+        refs_tx.send(Arc::new(HashSet::from([id.clone()]))).unwrap();
+        let third = event_to_text(rx.recv().await.unwrap().unwrap()).await;
+        assert!(third.contains("event: refs-status"), "{third}");
+        assert!(third.contains("data: {}"), "{third}");
+
+        // Capacity 4 and 8 sends with no recv in between: Lagged re-sends once.
+        for _ in 0..8 {
+            refs_tx.send(others.clone()).unwrap();
+        }
+        let fourth = event_to_text(rx.recv().await.unwrap().unwrap()).await;
+        assert!(
+            fourth.contains("event: refs-status"),
+            "lag must re-send once:\n{fourth}"
+        );
+
+        // Closed refs sender: dropped, and the stream keeps serving.
+        drop(refs_tx);
+        emitter.emit(AgentEvent::Notice("after-close".into()));
+        let fifth = event_to_text(rx.recv().await.unwrap().unwrap()).await;
+        assert!(fifth.contains("event: Notice"), "{fifth}");
+
+        drop(rx);
+        state.registry.remove(&id);
+        drop(session);
+        drop(handle);
+        drop(emitter);
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("forward_events must exit once the session is gone")
+            .expect("forward_events task must not panic");
     }
 
     /// M5 contract (frontend): each live SSE frame must pair the CamelCase
