@@ -6,6 +6,8 @@ auth/config paths and the real local --serve overlay test use only temporary
 HOME/XDG directories with dummy files and no subscription login.
 """
 import importlib.util
+import io
+import contextlib
 import json
 import os
 import socket
@@ -13,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -492,6 +495,537 @@ class HistoryShapeTests(unittest.TestCase):
             ], task, ("7391",))
 
 
+USER_PROMPT_SENTINEL = "USER_PROMPT_SENTINEL_SECRET 7391"
+MODEL_SENTINEL = "MODEL_REPLY_SENTINEL 7391"
+USER_ENTRY = {
+    "type": "message",
+    "message": {"User": {"content": USER_PROMPT_SENTINEL}},
+}
+TOOL_CALL_ENTRY = {
+    "type": "message",
+    "message": {"Assistant": {
+        "content": None,
+        "tool_calls": [{"id": "c1", "name": "read_video", "arguments": "{}"}],
+    }},
+}
+TOOL_RESULT_ENTRY = {
+    "type": "message",
+    "message": {"Tool": {
+        "call_id": "c1", "name": "read_video", "content": "ok",
+        "is_error": False, "synthetic": False,
+    }},
+}
+FINAL_ENTRY = {
+    "type": "message",
+    "message": {"Assistant": {"content": MODEL_SENTINEL, "tool_calls": []}},
+}
+EMPTY_ASSISTANT_ENTRY = {
+    "type": "message",
+    "message": {"Assistant": {"content": None, "tool_calls": []}},
+}
+DELEGATED_ENTRY = {
+    "type": "message",
+    "message": {"Assistant": {"content": "DELEGATED", "tool_calls": []}},
+}
+COMPLETION_ENTRY = {
+    "type": "background_completion", "id": 1, "kind": "delegate",
+    "status": "completed", "output": "subagent session: sub-x\n7391",
+    "label": "astra-child", "archived_only": True,
+}
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class FakeApi:
+    def __init__(self, history_steps, status_steps):
+        self.history_steps = list(history_steps)
+        self.status_steps = list(status_steps)
+        self.history_calls = 0
+        self.status_calls = 0
+
+    @staticmethod
+    def _step(steps, count):
+        return steps[count] if count < len(steps) else steps[-1]
+
+    def history(self, session_id):
+        step = self._step(self.history_steps, self.history_calls)
+        self.history_calls += 1
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+    def session_status(self, session_id):
+        step = self._step(self.status_steps, self.status_calls)
+        self.status_calls += 1
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+
+class HistoryResponseValidationTests(unittest.TestCase):
+    def _api(self, response):
+        api = verify.Api("http://127.0.0.1:9", "TOKEN_SECRET")
+        api.request = mock.Mock(return_value=response)
+        return api
+
+    def test_valid_history_shape_returns_entries(self):
+        api = self._api({"entries": [USER_ENTRY, FINAL_ENTRY],
+                         "locations": [None, None], "next_before_seq": None})
+        self.assertEqual(api.history("astra-media-audio"), [USER_ENTRY, FINAL_ENTRY])
+        self.assertEqual(self._api({"entries": []}).history("sid"), [])
+
+    def test_wrong_history_shape_is_rejected_not_coerced_to_empty(self):
+        for bad in (None, ["not", "an", "object"], {"entries": {}},
+                    {"entries": [42]}, {"entries": [{"message": {}}]},
+                    {"entries": [{"type": "message"}]},
+                    {"entries": [{"type": "message", "message": "text"}]},
+                    {"unexpected": [USER_ENTRY]}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(verify.FatalError) as ctx:
+                    self._api(bad).history("astra-media-audio")
+                message = str(ctx.exception)
+                self.assertIn("malformed", message)
+                self.assertNotIn(USER_PROMPT_SENTINEL, message)
+                self.assertNotIn(MODEL_SENTINEL, message)
+
+    def test_session_status_allowlist_and_shape(self):
+        api = verify.Api("http://127.0.0.1:9", "TOKEN_SECRET")
+        api.request = mock.Mock(return_value=[
+            {"id": "other", "status": "Idle"},
+            {"id": "sid", "status": "Busy"},
+        ])
+        self.assertEqual(api.session_status("sid"), "Busy")
+        api.request = mock.Mock(return_value=[{"id": "sid", "status": "Busy; rm -rf"}])
+        self.assertIsNone(api.session_status("sid"))
+        api.request = mock.Mock(return_value=[{"id": "other", "status": "Idle"}])
+        self.assertIsNone(api.session_status("sid"))
+        api.request = mock.Mock(return_value={"entries": []})
+        with self.assertRaises(verify.FatalError):
+            api.session_status("sid")
+
+    def test_request_errors_keep_status_and_never_echo_bodies_or_transport_text(self):
+        api = verify.Api("http://127.0.0.1:9", "TOKEN_SECRET")
+        body = f"{USER_PROMPT_SENTINEL} {MODEL_SENTINEL} MEDIA_SENTINEL".encode()
+        error = urllib.error.HTTPError(
+            "http://127.0.0.1:9/x", 500, "Internal Server Error", {}, io.BytesIO(body),
+        )
+        api.opener = mock.Mock()
+        api.opener.open.side_effect = error
+        with self.assertRaises(verify.ApiError) as ctx:
+            api.request("GET", "/x", expect=200)
+        self.assertEqual(ctx.exception.status, 500)
+        message = str(ctx.exception)
+        self.assertIn("HTTP 500", message)
+        for leaked in (USER_PROMPT_SENTINEL, MODEL_SENTINEL, "MEDIA_SENTINEL", "TOKEN_SECRET"):
+            self.assertNotIn(leaked, message)
+
+        api.opener = mock.Mock()
+        api.opener.open.side_effect = urllib.error.URLError(USER_PROMPT_SENTINEL)
+        with self.assertRaises(verify.ApiError) as ctx:
+            api.request("GET", "/x")
+        self.assertIsNone(ctx.exception.status)
+        self.assertIn("transport error (URLError)", str(ctx.exception))
+        self.assertNotIn(USER_PROMPT_SENTINEL, str(ctx.exception))
+
+        api.opener = mock.Mock()
+        api.opener.open.side_effect = TimeoutError(MODEL_SENTINEL)
+        with self.assertRaises(verify.ApiError) as ctx:
+            api.request("GET", "/x")
+        self.assertIn("transport error (TimeoutError)", str(ctx.exception))
+        self.assertNotIn(MODEL_SENTINEL, str(ctx.exception))
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b"{}"
+
+        api.opener = mock.Mock()
+        api.opener.open.return_value = Response()
+        with self.assertRaises(verify.ApiError) as ctx:
+            api.request("POST", "/x", expect=201)
+        self.assertEqual(ctx.exception.status, 200)
+
+
+class WaitDiagnosticsTests(unittest.TestCase):
+    def _wait(self, api, label="manual audio answer", extract=None, **kwargs):
+        clock = FakeClock()
+        kwargs.setdefault("timeout", 30)
+        kwargs.setdefault("clock", clock.monotonic)
+        kwargs.setdefault("sleep", clock.sleep)
+        return verify.wait_history(
+            api, "astra-media-audio", 0, label,
+            extract or verify.last_final_assistant, **kwargs
+        )
+
+    def test_status_verdict_race_and_phase_rules(self):
+        self.assertIsNone(verify.wait_status_verdict(
+            "Idle", saw_busy=False, has_output=False))  # initial idle race
+        self.assertIsNone(verify.wait_status_verdict(
+            "Busy", saw_busy=True, has_output=True))
+        self.assertIsNotNone(verify.wait_status_verdict(
+            "Idle", saw_busy=True, has_output=False))
+        self.assertIsNotNone(verify.wait_status_verdict(
+            "Idle", saw_busy=False, has_output=True))
+        self.assertIsNotNone(verify.wait_status_verdict(
+            "Finished", saw_busy=False, has_output=False))
+        self.assertIsNotNone(verify.wait_status_verdict(
+            "WaitingInput", saw_busy=False, has_output=False))
+        self.assertIsNotNone(verify.wait_status_verdict(
+            "WaitingInput", saw_busy=False, has_output=False, fail_on_idle_end=False))
+        # multi-phase waits keep waiting through Idle
+        self.assertIsNone(verify.wait_status_verdict(
+            "Idle", saw_busy=True, has_output=True, fail_on_idle_end=False))
+
+    def test_success_after_initial_idle_race_with_safe_progress(self):
+        api = FakeApi(
+            [[USER_ENTRY]] * 4
+            + [[USER_ENTRY, TOOL_CALL_ENTRY, TOOL_RESULT_ENTRY]] * 6
+            + [[USER_ENTRY, TOOL_CALL_ENTRY, TOOL_RESULT_ENTRY, FINAL_ENTRY]],
+            ["Idle", "Busy"],
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            entries, final = self._wait(api)
+        self.assertEqual(final, MODEL_SENTINEL)
+        self.assertEqual(len(entries), 4)
+        printed = out.getvalue()
+        self.assertIn("WAIT manual audio answer:", printed)
+        self.assertIn("status=Idle", printed)
+        self.assertIn("status=Busy", printed)
+        self.assertIn("user=yes", printed)
+        self.assertIn("entries=3", printed)
+        self.assertIn("tool_calls=1", printed)
+        self.assertIn("tool_results=1", printed)
+        for leaked in (USER_PROMPT_SENTINEL, MODEL_SENTINEL, "TOKEN_SECRET"):
+            self.assertNotIn(leaked, printed)
+
+    def test_error_entry_fails_fast_without_echoing_error_text(self):
+        error_text = (f"provider failed: {USER_PROMPT_SENTINEL} {MODEL_SENTINEL} "
+                      "MEDIA_SENTINEL")
+        api = FakeApi(
+            [[USER_ENTRY, {"type": "error", "text": error_text}]],
+            ["Busy"],
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(verify.FatalError) as ctx:
+                self._wait(api, timeout=600)
+        message = str(ctx.exception)
+        self.assertIn("session error (model/provider failure)", message)
+        for leaked in (USER_PROMPT_SENTINEL, MODEL_SENTINEL, "MEDIA_SENTINEL"):
+            self.assertNotIn(leaked, message)
+            self.assertNotIn(leaked, out.getvalue())
+        self.assertEqual(api.history_calls, 1)
+
+    def test_session_error_categories_are_allowlisted(self):
+        for text, expected in (
+            ("model call failed: provider request timed out", "request timeout"),
+            ("model call failed: boom", "model/provider failure"),
+            ("provider stream error: reset", "model/provider failure"),
+            ("auto compaction error: x", "compaction failure"),
+            ("image input unsupported", "image rejection"),
+            ("audio file too large", "media rejection"),
+            ("persisting accepted prompt failed", "persistence failure"),
+            (f"something odd {USER_PROMPT_SENTINEL}", "harness error"),
+        ):
+            with self.subTest(text=text):
+                category = verify.classify_session_error(text)
+                self.assertEqual(category, expected)
+                self.assertNotIn(USER_PROMPT_SENTINEL, category)
+
+    def test_finished_without_answer_fails_fast(self):
+        api = FakeApi([[USER_ENTRY]], ["Finished"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(verify.FatalError) as ctx:
+                self._wait(api, timeout=600)
+        message = str(ctx.exception)
+        self.assertIn("session finished without the expected result", message)
+        self.assertIn("status=Finished", message)
+        self.assertIn("user=yes", message)
+        self.assertIn("assistant=0", message)
+        # history, then one re-read after the terminal status before failing
+        self.assertEqual(api.history_calls, 2)
+        self.assertNotIn(USER_PROMPT_SENTINEL, message)
+
+    def test_turn_ended_without_answer_fails_fast_but_not_on_initial_idle(self):
+        api = FakeApi([[USER_ENTRY]], ["Busy", "Idle"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(verify.FatalError) as ctx:
+                self._wait(api, timeout=600)
+        message = str(ctx.exception)
+        self.assertIn("turn ended without the expected result", message)
+        self.assertIn("status=Idle", message)
+        self.assertNotIn(USER_PROMPT_SENTINEL, message)
+
+        # A fast turn that produced output but no matching answer also ends.
+        fast = FakeApi([[USER_ENTRY, EMPTY_ASSISTANT_ENTRY]], ["Idle"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(verify.FatalError) as ctx:
+                self._wait(fast, timeout=600)
+        self.assertIn("turn ended without the expected result", str(ctx.exception))
+        self.assertIn("assistant=1", str(ctx.exception))
+
+    def test_answer_or_error_after_status_read_is_not_missed(self):
+        # Existing records are visible, then the answer lands between the
+        # probe's history read and its status read (status says Idle).
+        existing = [USER_ENTRY, TOOL_CALL_ENTRY, TOOL_RESULT_ENTRY]
+        api = FakeApi(
+            [existing] * 5 + [[*existing, FINAL_ENTRY]],
+            ["Busy", "Idle"],
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            entries, final = self._wait(api, timeout=600)
+        self.assertEqual(final, MODEL_SENTINEL)
+        self.assertEqual(len(entries), 4)
+        self.assertEqual(api.history_calls, 6)
+        for leaked in (USER_PROMPT_SENTINEL, MODEL_SENTINEL):
+            self.assertNotIn(leaked, out.getvalue())
+
+        api = FakeApi(
+            [existing] * 5
+            + [[*existing, {"type": "error", "text": "provider failed SECRET_TOKEN"}]],
+            ["Busy", "Idle"],
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(verify.FatalError) as ctx:
+                self._wait(api, timeout=600)
+        self.assertIn("session error (model/provider failure)", str(ctx.exception))
+        self.assertNotIn("provider failed", str(ctx.exception))
+        self.assertNotIn("turn ended without the expected result", str(ctx.exception))
+        self.assertEqual(api.history_calls, 6)
+
+    def test_waiting_input_fails_immediately_in_every_wait(self):
+        api = FakeApi([[USER_ENTRY]], ["WaitingInput"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(verify.FatalError) as ctx:
+                self._wait(api, timeout=600)
+        message = str(ctx.exception)
+        self.assertIn("waiting for user input", message)
+        self.assertIn("status=WaitingInput", message)
+        self.assertEqual(api.history_calls, 2)
+        self.assertNotIn(USER_PROMPT_SENTINEL, message)
+
+        phase = FakeApi([[USER_ENTRY, DELEGATED_ENTRY]], ["WaitingInput"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(verify.FatalError) as ctx:
+                self._wait(phase, label="delegate child completion",
+                           extract=verify.find_delegate_completion,
+                           fail_on_idle_end=False, timeout=600)
+        self.assertIn("waiting for user input", str(ctx.exception))
+        self.assertEqual(phase.history_calls, 2)
+
+    def test_multi_phase_wait_ignores_idle_and_eventually_succeeds(self):
+        api = FakeApi(
+            [[USER_ENTRY, DELEGATED_ENTRY]] * 6
+            + [[USER_ENTRY, DELEGATED_ENTRY, COMPLETION_ENTRY]],
+            ["Busy", "Idle"],
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            entries, completion = self._wait(
+                api, label="delegate child completion",
+                extract=verify.find_delegate_completion,
+                fail_on_idle_end=False,
+            )
+        self.assertEqual(completion["status"], "completed")
+        self.assertGreaterEqual(api.history_calls, 6)
+        self.assertIn("status=Idle", out.getvalue())
+
+    def test_child_404_is_retried_only_when_allowed(self):
+        missing = verify.ApiError("GET /api/sessions/sub-x/history: HTTP 404: nope", 404)
+        api = FakeApi([missing, [], [FINAL_ENTRY]], [None, None, "Finished"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            entries, final = self._wait(
+                api, label="child history final answer", allow_missing=True
+            )
+        self.assertEqual(final, MODEL_SENTINEL)
+        self.assertIn("HTTP 404 (session not visible yet)", out.getvalue())
+
+        strict = FakeApi([missing], ["Idle"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(verify.FatalError) as ctx:
+                self._wait(strict, timeout=600)
+        self.assertIn("HTTP 404", str(ctx.exception))
+        self.assertEqual(strict.history_calls, 1)
+
+    def test_server_error_and_programming_errors_fail_immediately(self):
+        server_error = verify.ApiError("GET /api/: HTTP 500: boom", 500)
+        api = FakeApi([server_error], ["Idle"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(verify.FatalError) as ctx:
+                self._wait(api, timeout=600)
+        self.assertIn("HTTP 500", str(ctx.exception))
+        self.assertEqual(api.history_calls, 1)
+
+        broken = FakeApi([[USER_ENTRY]], ["Idle"])
+
+        def bad_extract(entries):
+            raise TypeError("client bug")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(TypeError):
+                self._wait(broken, extract=bad_extract, timeout=600)
+        self.assertEqual(broken.history_calls, 1)
+
+        class TypeErrorApi(FakeApi):
+            def history(self, session_id):
+                self.history_calls += 1
+                raise ValueError("bad value")
+
+        class_api = TypeErrorApi([[USER_ENTRY]], ["Idle"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(ValueError):
+                self._wait(class_api, timeout=600)
+        self.assertEqual(class_api.history_calls, 1)
+
+    def test_no_progress_stall_fails_with_summary_and_can_be_extended(self):
+        api = FakeApi([[USER_ENTRY]], ["Idle"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(verify.FatalError) as ctx:
+                self._wait(api, timeout=600, stall_timeout=2.0)
+        message = str(ctx.exception)
+        self.assertIn("no progress waiting for manual audio answer", message)
+        self.assertIn("2s", message)
+        self.assertIn("status=Idle", message)
+        self.assertIn("user=yes", message)
+        self.assertIn("assistant=0", message)
+        self.assertNotIn(USER_PROMPT_SENTINEL, message)
+
+        extended = FakeApi(
+            [[USER_ENTRY]] * 8 + [[USER_ENTRY, FINAL_ENTRY]], ["Busy"]
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            entries, final = self._wait(extended, timeout=600, stall_timeout=10.0)
+        self.assertEqual(final, MODEL_SENTINEL)
+
+    def test_progress_change_resets_stall_clock(self):
+        api = FakeApi(
+            [[USER_ENTRY]] * 4
+            + [[USER_ENTRY, TOOL_CALL_ENTRY, TOOL_RESULT_ENTRY]] * 4
+            + [[USER_ENTRY, TOOL_CALL_ENTRY, TOOL_RESULT_ENTRY, FINAL_ENTRY]],
+            ["Busy"],
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            entries, final = self._wait(api, timeout=600, stall_timeout=1.5)
+        self.assertEqual(final, MODEL_SENTINEL)
+        printed = out.getvalue()
+        self.assertIn("tool_calls=1", printed)
+        self.assertIn("tool_results=1", printed)
+        self.assertNotIn(MODEL_SENTINEL, printed)
+
+    def test_timeout_summary_has_last_progress_and_heartbeats(self):
+        transient = verify.ApiError("GET /api/sessions/x/history: ConnectionRefused", None)
+        api = FakeApi([transient], ["Busy"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with self.assertRaises(verify.FatalError) as ctx:
+                self._wait(api, timeout=3.0, progress_interval=1.0)
+        message = str(ctx.exception)
+        self.assertIn("timeout waiting for manual audio answer after 3s", message)
+        self.assertIn("ConnectionRefused", message)
+        self.assertIn("last progress: WAIT manual audio answer:", message)
+        self.assertIn("status=Busy", message)
+        printed = out.getvalue()
+        self.assertGreaterEqual(printed.count("WAIT manual audio answer:"), 3)
+        self.assertIn("[0s]", printed)
+        self.assertIn("[1s]", printed)
+
+    def test_wait_for_retry_classification(self):
+        clock = FakeClock()
+        transient = verify.ApiError("GET /x: ConnectionRefused", None)
+        calls = []
+
+        def flaky():
+            calls.append(1)
+            if len(calls) < 3:
+                raise transient
+            return "ok"
+
+        self.assertEqual(
+            verify.wait_for("flaky", flaky, timeout=5, clock=clock.monotonic,
+                            sleep=clock.sleep),
+            "ok",
+        )
+        self.assertEqual(len(calls), 3)
+
+        calls.clear()
+
+        def not_missing():
+            calls.append(1)
+            raise verify.ApiError("GET /x: HTTP 404: missing", 404)
+
+        with self.assertRaises(verify.FatalError):
+            verify.wait_for("strict", not_missing, timeout=5,
+                            clock=clock.monotonic, sleep=clock.sleep)
+        self.assertEqual(len(calls), 1)
+
+    def test_server_exit_reports_exit_code_not_log_tail(self):
+        class FakeProc:
+            def poll(self):
+                return 9
+
+        class FakeServer:
+            proc = FakeProc()
+
+            def tail(self):
+                raise AssertionError("server log tail must not be read")
+
+        clock = FakeClock()
+        with self.assertRaises(verify.FatalError) as ctx:
+            verify.wait_for("waiting", lambda: None, timeout=5, server=FakeServer(),
+                            clock=clock.monotonic, sleep=clock.sleep)
+        message = str(ctx.exception)
+        self.assertIn("e-agent server exited (exit code 9)", message)
+        self.assertNotIn("tail", message)
+
+    def test_wait_token_startup_exit_reports_exit_code_only(self):
+        class FakeProc:
+            def poll(self):
+                return 3
+
+        with tempfile.TemporaryDirectory(prefix="astra-token-") as td:
+            server = verify.Server.__new__(verify.Server)
+            server.proc = FakeProc()
+            server.state_dir = Path(td)
+            server.secrets = []
+            with self.assertRaises(verify.FatalError) as ctx:
+                server.wait_token(5)
+            message = str(ctx.exception)
+            self.assertIn("exit code 3", message)
+            self.assertNotIn("SECRET_TOKEN", message)
+
+
 BINARY = verify.ROOT / "target/debug/e-agent"
 
 
@@ -562,7 +1096,7 @@ class RealServeOverlayTests(unittest.TestCase):
                     )
                     server.start()
                     token = server.wait_token(30)
-                    api = verify.Api(f"http://127.0.0.1:{server.port}", token, server.secrets)
+                    api = verify.Api(f"http://127.0.0.1:{server.port}", token)
                     verify.wait_for(
                         "server API readiness",
                         lambda: api.request("GET", "/api/sessions", expect=200) is not None,
@@ -705,6 +1239,14 @@ class OfflineCliTests(unittest.TestCase):
             self.assertIn("PASS offline synthesis", proc.stdout)
             self.assertIn("live ready: yes", proc.stdout)
             self.assertNotIn("DUMMY_NOT_A_REAL_TOKEN", proc.stdout + proc.stderr)
+
+    def test_no_progress_timeout_must_be_positive(self):
+        with self.assertRaises(SystemExit) as ctx:
+            verify.main(["--no-progress-timeout", "0"])
+        self.assertEqual(ctx.exception.code, 2)
+        with self.assertRaises(SystemExit) as ctx:
+            verify.main(["--timeout", "0"])
+        self.assertEqual(ctx.exception.code, 2)
 
     def test_live_refuses_missing_auth_without_building(self):
         with tempfile.TemporaryDirectory(prefix="astra-cli-") as td:

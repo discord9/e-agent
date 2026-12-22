@@ -46,6 +46,9 @@ Requirements / limits:
   summarizer too, so a live run makes a few extra real subscription calls.
 - The default offline mode verifies local synthesis/preconditions only; it
   cannot prove subscription audio/vision behavior.
+- `--live` prints content-free progress lines while waiting (status, entry
+  counts, user/assistant/tool presence) and fails the first turn early when
+  nothing progresses for 120 s by default (`--no-progress-timeout` extends it).
 """
 from __future__ import annotations
 
@@ -93,6 +96,7 @@ FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/lato/Lato-Bold.ttf",
 )
 PROVIDER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+SESSION_STATUSES = frozenset({"Idle", "Busy", "Compacting", "WaitingInput", "Finished"})
 
 
 class AcceptanceError(RuntimeError):
@@ -108,7 +112,11 @@ class CheckFailed(FatalError):
 
 
 class ApiError(Exception):
-    pass
+    """An API/HTTP failure; `status` is None for a transport error."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
 # ---------------------------------------------------------------------------
@@ -1036,8 +1044,9 @@ class Server:
         token_path = self.state_dir / "e-agent/server.token"
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                raise FatalError("e-agent server exited during startup: " + self.tail())
+            code = self.proc.poll()
+            if code is not None:
+                raise FatalError(f"e-agent server exited during startup (exit code {code})")
             if token_path.is_file() and token_path.stat().st_size > 0:
                 token = token_path.read_text(encoding="utf-8").strip()
                 if token:
@@ -1045,12 +1054,6 @@ class Server:
                     return token
             time.sleep(0.05)
         raise FatalError("timeout waiting for e-agent server token")
-
-    def tail(self, limit: int = 1200) -> str:
-        try:
-            return tail_text(self.log_path.read_text(errors="replace"), limit, self.secrets)
-        except OSError:
-            return ""
 
     def stop(self) -> bool:
         ok = True
@@ -1101,10 +1104,9 @@ def cleanup_run(server, run_dir: Path) -> list[str]:
 
 
 class Api:
-    def __init__(self, base: str, token: str, extra_secrets=()):
+    def __init__(self, base: str, token: str):
         self.base = base.rstrip("/")
         self.token = token
-        self.extra_secrets = list(extra_secrets)
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def request(self, method: str, path: str, data=None, expect=None, timeout: float = 30.0):
@@ -1120,46 +1122,298 @@ class Api:
             with self.opener.open(req, timeout=timeout) as response:
                 raw = response.read()
                 if expect is not None and response.status != expect:
-                    raise ApiError(f"{method} {path}: expected HTTP {expect}, got {response.status}")
+                    raise ApiError(
+                        f"{method} {path}: expected HTTP {expect}, got {response.status}",
+                        response.status,
+                    )
                 return json.loads(raw) if raw else None
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")
-            raise ApiError(
-                f"{method} {path}: HTTP {exc.code}: "
-                + tail_text(detail, 400, self.extra_secrets + [self.token])
-            ) from None
+            raise ApiError(f"{method} {path}: HTTP {exc.code}", exc.code) from None
         except urllib.error.URLError as exc:
-            reason = redact_text(str(exc.reason), self.extra_secrets + [self.token])
-            raise ApiError(f"{method} {path}: {reason}") from None
+            kind = (type(exc.reason).__name__
+                    if isinstance(exc.reason, BaseException) else "URLError")
+            raise ApiError(f"{method} {path}: transport error ({kind})") from None
         except OSError as exc:
-            raise ApiError(f"{method} {path}: {type(exc).__name__}") from None
+            raise ApiError(f"{method} {path}: transport error ({type(exc).__name__})") from None
 
     def history(self, session_id: str) -> list[dict]:
         response = self.request("GET", f"/api/sessions/{session_id}/history?limit=1000", expect=200)
-        return response.get("entries", []) if isinstance(response, dict) else []
+        if not isinstance(response, dict):
+            raise FatalError(
+                f"history response for {session_id} is malformed: expected an object, "
+                f"got {type(response).__name__}"
+            )
+        entries = response.get("entries")
+        if not isinstance(entries, list):
+            raise FatalError(
+                f"history response for {session_id} is malformed: expected an entries list"
+            )
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict) or not isinstance(entry.get("type"), str):
+                raise FatalError(
+                    f"history response for {session_id} entry {index} is malformed: "
+                    "expected an object with a string type"
+                )
+            if entry["type"] == "message" and not isinstance(entry.get("message"), dict):
+                raise FatalError(
+                    f"history response for {session_id} entry {index} is malformed: "
+                    "message entry without a message object"
+                )
+        return entries
+
+    def session_status(self, session_id: str):
+        """Allowlisted list status for one session (None when unlisted/unknown)."""
+        sessions = self.request("GET", "/api/sessions", expect=200)
+        if not isinstance(sessions, list):
+            raise FatalError(
+                "sessions list response is malformed: expected a list, "
+                f"got {type(sessions).__name__}"
+            )
+        for meta in sessions:
+            if isinstance(meta, dict) and meta.get("id") == session_id:
+                status = meta.get("status")
+                return status if status in SESSION_STATUSES else None
+        return None
 
     def post_prompt(self, session_id: str, payload: dict):
         return self.request("POST", f"/api/sessions/{session_id}/prompt", payload, expect=202)
 
 
-def wait_for(label: str, fn, *, timeout: float, server: Server | None = None):
-    deadline = time.monotonic() + max(0.1, timeout)
+def wait_for(label: str, fn, *, timeout: float, server: Server | None = None,
+             allow_missing: bool = False, stall_timeout: float | None = None,
+             progress=None, progress_interval: float = 10.0, clock=None, sleep=None):
+    """Poll `fn()` until it returns a truthy value.
+
+    Only transport failures (ApiError without a status) and — with
+    `allow_missing` — HTTP 404 are retried; any other API error fails
+    immediately and non-API (programming) errors are never swallowed.
+    `progress()` returns a content-free allowlisted status line printed at
+    once when it changes and every `progress_interval` seconds; a change
+    also resets the `stall_timeout` no-progress clock.
+    """
+    now_fn = clock or time.monotonic
+    sleep_fn = sleep or time.sleep
+    started = now_fn()
+    deadline = started + max(0.1, timeout)
     last_error = None
-    while time.monotonic() < deadline:
-        if server is not None and server.proc is not None and server.proc.poll() is not None:
-            raise FatalError(f"{label}: e-agent server exited: {server.tail()}")
+    last_line = None
+    last_change = started
+    last_print = started
+    while True:
+        now = now_fn()
+        if now >= deadline:
+            break
+        if stall_timeout is not None and now - last_change >= stall_timeout:
+            suffix = f"; last progress: {last_line}" if last_line else ""
+            raise FatalError(
+                f"no progress waiting for {label} for {stall_timeout:.0f}s "
+                f"({now - started:.0f}s elapsed){suffix}"
+            )
+        if server is not None and server.proc is not None:
+            code = server.proc.poll()
+            if code is not None:
+                raise FatalError(f"{label}: e-agent server exited (exit code {code})")
         try:
             value = fn()
         except FatalError:
             raise
-        except Exception as exc:  # noqa: BLE001 - API/HTTP transient reads retry
-            last_error = exc
+        except ApiError as exc:
+            if exc.status is None or (exc.status == 404 and allow_missing):
+                last_error = exc
+            else:
+                raise FatalError(f"{label}: {exc}") from exc
         else:
             if value:
                 return value
-        time.sleep(0.25)
+        if progress is not None:
+            now = now_fn()
+            line = progress()
+            if line:
+                if line != last_line:
+                    last_line = line
+                    last_change = now
+                    print(f"{line} [{now - started:.0f}s]", flush=True)
+                    last_print = now
+                elif now - last_print >= progress_interval:
+                    print(f"{line} [{now - started:.0f}s]", flush=True)
+                    last_print = now
+        sleep_fn(0.25)
     detail = f": {redact_text(str(last_error))[:300]}" if last_error else ""
-    raise FatalError(f"timeout waiting for {label} after {timeout:.0f}s{detail}")
+    suffix = f"; last progress: {last_line}" if last_line else ""
+    raise FatalError(f"timeout waiting for {label} after {timeout:.0f}s{detail}{suffix}")
+
+
+def wait_progress_facts(entries, start_len: int):
+    """Allowlisted, content-free counters over one wait's history slice."""
+    if entries is None:
+        return None
+    window = entries[start_len:]
+    facts = {
+        "entries": len(entries),
+        "new": len(window),
+        "user": first_user_message(window) is not None,
+        "assistant": 0,
+        "tool_calls": 0,
+        "tool_results": 0,
+        "errors": 0,
+    }
+    for entry in window:
+        kind = entry.get("type")
+        if kind == "error":
+            facts["errors"] += 1
+        elif kind == "message":
+            message = entry.get("message")
+            if not isinstance(message, dict):
+                raise FatalError("history message entry is missing its message object")
+            assistant = message.get("Assistant")
+            if isinstance(assistant, dict):
+                facts["assistant"] += 1
+                calls = assistant.get("tool_calls")
+                if isinstance(calls, list):
+                    facts["tool_calls"] += len(calls)
+            if isinstance(message.get("Tool"), dict):
+                facts["tool_results"] += 1
+    return facts
+
+
+def wait_progress_line(facts, status, *, history_404: bool = False) -> str:
+    safe_status = status if status in SESSION_STATUSES else "unknown"
+    if facts is None:
+        history = "HTTP 404 (session not visible yet)" if history_404 else "none yet"
+        return f"status={safe_status} history={history}"
+    return (
+        f"status={safe_status} entries={facts['entries']} new={facts['new']} "
+        f"user={'yes' if facts['user'] else 'no'} assistant={facts['assistant']} "
+        f"tool_calls={facts['tool_calls']} tool_results={facts['tool_results']} "
+        f"errors={facts['errors']}"
+    )
+
+
+def classify_session_error(text: str) -> str:
+    """Map arbitrary session error text to one fixed allowlisted category."""
+    lowered = text.lower()
+    if "timed out" in lowered or "timeout" in lowered:
+        return "request timeout"
+    if "compaction" in lowered:
+        return "compaction failure"
+    if "model" in lowered or "provider" in lowered or "stream" in lowered:
+        return "model/provider failure"
+    if "image" in lowered:
+        return "image rejection"
+    if "audio" in lowered or "video" in lowered:
+        return "media rejection"
+    if "persist" in lowered:
+        return "persistence failure"
+    return "harness error"
+
+
+def wait_status_verdict(status, *, saw_busy: bool, has_output: bool,
+                        fail_on_idle_end: bool = True):
+    """Reason the session can no longer yield the awaited result, else None."""
+    if status == "WaitingInput":
+        return "session is waiting for user input that this driver never answers"
+    if status == "Finished":
+        return "session finished without the expected result"
+    if fail_on_idle_end and status == "Idle" and (saw_busy or has_output):
+        return "turn ended without the expected result"
+    return None
+
+
+def wait_history(api, session_id: str, start_len: int, label: str, extract, *,
+                 timeout: float, server=None, allow_missing: bool = False,
+                 stall_timeout: float | None = None, fail_on_idle_end: bool = True,
+                 progress_interval: float = 10.0, clock=None, sleep=None):
+    """Wait for `extract` over one session's new history entries.
+
+    Progress lines, early failures and timeout summaries carry only
+    allowlisted metadata (counts, allowlisted status, elapsed seconds) —
+    never message text, media or credentials. An HTTP 404 is retried only
+    with `allow_missing` (a subagent session before it is visible), and a
+    turn/ session that ended without the awaited result fails immediately.
+    `WaitingInput` fails immediately too: this driver never answers a
+    question, so that session can never progress.
+    """
+    state = {
+        "entries": None,
+        "status": None,
+        "status_at": -1e9,
+        "status_entries": -1,
+        "missing": False,
+        "saw_busy": False,
+    }
+
+    def refresh_status(entries_len: int):
+        now = clock() if clock else time.monotonic()
+        if now - state["status_at"] >= 1.0:
+            state["status_at"] = now
+            state["status_entries"] = entries_len
+            try:
+                state["status"] = api.session_status(session_id)
+            except ApiError:
+                state["status"] = None
+            if state["status"] in ("Busy", "Compacting"):
+                state["saw_busy"] = True
+        return state["status"]
+
+    def scan(entries):
+        window = entries[start_len:]
+        for entry in window:
+            if entry.get("type") == "error":
+                category = classify_session_error(str(entry.get("text", "")))
+                raise FatalError(f"{label}: session error ({category})")
+        return extract(window)
+
+    def probe():
+        try:
+            entries = api.history(session_id)
+        except ApiError as exc:
+            if exc.status == 404:
+                state["missing"] = True
+                state["entries"] = None
+            raise
+        state["missing"] = False
+        state["entries"] = entries
+        value = scan(entries)
+        if value is not None:
+            return (entries, value)
+        status = refresh_status(len(entries))
+        if state["status_entries"] != len(entries):
+            # No status sample for this exact history snapshot yet: never
+            # judge an ended turn from a stale Idle sample.
+            return None
+        facts = wait_progress_facts(entries, start_len)
+        has_output = bool(
+            facts and (facts["assistant"] or facts["tool_calls"] or facts["tool_results"])
+        )
+        verdict = wait_status_verdict(
+            status, saw_busy=state["saw_busy"], has_output=has_output,
+            fail_on_idle_end=fail_on_idle_end,
+        )
+        if not verdict:
+            return None
+        # The terminal status was sampled AFTER `entries`: re-read history so
+        # an answer or error that landed between the two reads is not missed.
+        fresh = api.history(session_id)
+        state["entries"] = fresh
+        value = scan(fresh)
+        if value is not None:
+            return (fresh, value)
+        if len(fresh) != len(entries):
+            return None
+        raise FatalError(f"{label}: {verdict}; " + wait_progress_line(facts, status))
+
+    def progress():
+        entries = state["entries"]
+        status = refresh_status(-1 if entries is None else len(entries))
+        facts = wait_progress_facts(entries, start_len)
+        return f"WAIT {label}: " + wait_progress_line(
+            facts, status, history_404=state["missing"]
+        )
+
+    return wait_for(label, probe, timeout=timeout, server=server,
+                    allow_missing=allow_missing, stall_timeout=stall_timeout,
+                    progress=progress, progress_interval=progress_interval,
+                    clock=clock, sleep=sleep)
 
 
 class Checks:
@@ -1279,7 +1533,7 @@ def run_live(args) -> int:
                         temp_config=temp_config)
         server.start()
         token = server.wait_token(30)
-        api = Api(f"http://127.0.0.1:{server.port}", token, server.secrets)
+        api = Api(f"http://127.0.0.1:{server.port}", token)
         wait_for("server API readiness",
                  lambda: api.request("GET", "/api/sessions", expect=200) is not None,
                  timeout=30, server=server)
@@ -1301,33 +1555,29 @@ def run_live(args) -> int:
             api.request("POST", "/api/sessions", {"id": session_id}, expect=201)
             return session_id
 
-        def wait_history(session_id: str, start_len: int, label: str, extract):
-            def probe():
-                entries = api.history(session_id)
-                slice_ = entries[start_len:]
-                for entry in slice_:
-                    if entry.get("type") == "error":
-                        raise FatalError(
-                            f"{label}: session error: "
-                            + tail_text(str(entry.get("text", "")), 600, server.secrets)
-                        )
-                value = extract(slice_)
-                if value is None:
-                    return None
-                return (entries, value)
-            return wait_for(label, probe, timeout=remaining(), server=server)
+        def submit_prompt(session_id: str, payload: dict, label: str):
+            api.post_prompt(session_id, payload)
+            print(f"prompt accepted (HTTP 202): {label}", flush=True)
 
-        def wait_final(session_id: str, start_len: int, label: str):
-            return wait_history(session_id, start_len, label, last_final_assistant)
+        def wait_final(session_id: str, start_len: int, label: str, *,
+                       allow_missing: bool = False, stall_timeout: float | None = None):
+            return wait_history(
+                api, session_id, start_len, label, last_final_assistant,
+                timeout=remaining(), server=server, allow_missing=allow_missing,
+                stall_timeout=stall_timeout,
+            )
 
         # 1. Manual audio upload.
         audio_sid = create_session("astra-media-audio")
         start = len(api.history(audio_sid))
-        api.post_prompt(audio_sid, {
+        submit_prompt(audio_sid, {
             "text": manual_prompt(),
             "audios": [{"mime": "audio/wav", "data": manual_b64}],
-        })
-        entries, final = wait_final(audio_sid, start, "manual audio answer")
+        }, "manual audio answer")
+        entries, final = wait_final(
+            audio_sid, start, "manual audio answer",
+            stall_timeout=args.no_progress_timeout,
+        )
         audio_slice = entries[start:]
         user = first_user_message(audio_slice)
         audios = (user or {}).get("audios") or []
@@ -1353,10 +1603,10 @@ def run_live(args) -> int:
         # 2. Uploaded video with time-aligned split audio/video passcode.
         video_sid = create_session("astra-media-video")
         video_start = len(api.history(video_sid))
-        api.post_prompt(video_sid, {
+        submit_prompt(video_sid, {
             "text": video_prompt(),
             "videos": [{"mime": "video/mp4", "data": video_b64}],
-        })
+        }, "video joint answer")
         video_entries, video_final = wait_final(video_sid, video_start, "video joint answer")
         video_slice = video_entries[video_start:]
         user = first_user_message(video_slice)
@@ -1385,11 +1635,13 @@ def run_live(args) -> int:
         # 3. Real delegate subagent that calls the media tools itself.
         delegate_sid = create_session("astra-media-delegate")
         third_start = len(api.history(delegate_sid))
-        api.post_prompt(delegate_sid, {"text": delegate_prompt(workspace)})
+        submit_prompt(delegate_sid, {"text": delegate_prompt(workspace)},
+                      "delegate tool call + child session")
 
         _, (delegate_call, delegate_tool, task_id, child_id) = wait_history(
-            delegate_sid, third_start, "delegate tool call + child session",
+            api, delegate_sid, third_start, "delegate tool call + child session",
             find_delegate_tool_result,
+            timeout=remaining(), server=server,
         )
         calls_args = delegate_call.get("args") or {}
         workspace_arg = calls_args.get("workspace")
@@ -1423,8 +1675,9 @@ def run_live(args) -> int:
         )
 
         delegate_entries, completion = wait_history(
-            delegate_sid, third_start, "delegate child completion",
+            api, delegate_sid, third_start, "delegate child completion",
             find_delegate_completion,
+            timeout=remaining(), server=server, fail_on_idle_end=False,
         )
         try:
             validate_delegate_parent_tools(delegate_entries, third_start, completion)
@@ -1441,7 +1694,7 @@ def run_live(args) -> int:
         )
 
         child_entries, child_final = wait_final(
-            child_id, 0, f"child {child_id} history final answer"
+            child_id, 0, f"child {child_id} history final answer", allow_missing=True
         )
         try:
             validate_child_history(
@@ -1571,11 +1824,16 @@ def main(argv=None) -> int:
                         help="temporary provider name in the generated config (default: chatgpt)")
     parser.add_argument("--timeout", type=float, default=600.0,
                         help="live acceptance timeout in seconds (default 600)")
+    parser.add_argument("--no-progress-timeout", type=float, default=120.0,
+                        help="live: fail the first turn when no progress is seen for this "
+                             "many seconds (default 120; raise it to extend the wait)")
     args = parser.parse_args(argv)
     if args.live and args.offline:
         parser.error("--live and --offline are mutually exclusive")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
+    if args.no_progress_timeout <= 0:
+        parser.error("--no-progress-timeout must be positive")
     if not args.live:
         return run_offline(args.provider)
 
