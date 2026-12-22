@@ -240,6 +240,18 @@ pub struct Sandbox {
     /// Master switch. Absent section or `enabled = false` means no sandbox.
     #[serde(default)]
     pub enabled: bool,
+    /// Whether the sandbox also applies to the main session's bash tool
+    /// (default true = the historical behavior). Global config only; a
+    /// project `[sandbox] apply_to_main` is rejected by the strict project
+    /// schema. With `enabled = true, apply_to_main = false`, the main
+    /// session's bash runs unsandboxed while every subagent's bash (delegate,
+    /// `fork: true`, resume, `/btw`, background/detached) stays sandboxed
+    /// under this same live policy; a main session fork counts as a main
+    /// session. In this child-only mode a project `[sandbox] enabled = false`
+    /// is rejected as a conflicting override. File tools, `run_rust`, `.git`
+    /// protection and preflight semantics are unchanged.
+    #[serde(default = "default_true")]
+    pub apply_to_main: bool,
     /// Allow network access inside the sandbox (default true).
     #[serde(default = "default_true")]
     pub network: bool,
@@ -276,6 +288,7 @@ impl Default for Sandbox {
     fn default() -> Self {
         Sandbox {
             enabled: false,
+            apply_to_main: true,
             network: true,
             workspace_writable: true,
             gpu: false,
@@ -302,6 +315,15 @@ impl SandboxPolicy {
     /// The policy in force right now.
     pub fn snapshot(&self) -> Option<Sandbox> {
         self.0.read().unwrap().clone()
+    }
+
+    /// The policy in force for a tool assembled for the main session
+    /// (`is_main`) or a subagent session: `apply_to_main = false` excludes
+    /// only the main session's bash. Derived per call from the shared cell —
+    /// neither the cell nor the caller's copy is ever mutated or frozen.
+    pub fn effective_snapshot(&self, is_main: bool) -> Option<Sandbox> {
+        self.snapshot()
+            .filter(|policy| !is_main || policy.apply_to_main)
     }
 
     /// Install an already-validated policy (config reload).
@@ -1388,6 +1410,19 @@ pub(crate) fn resolve_sandbox_with_project(
     project: Option<&ProjectSandbox>,
 ) -> anyhow::Result<Sandbox> {
     let mut result = config.and_then(|c| c.sandbox.clone()).unwrap_or_default();
+    // Explicit global child-only mode (`enabled = true, apply_to_main =
+    // false`): a project `enabled = false` would silently disable the
+    // sandbox for the subagents it still protects, so the override is a
+    // conflicting edit (startup fails; a reload rejects and keeps the last
+    // good policy).
+    if result.enabled
+        && !result.apply_to_main
+        && project.and_then(|local| local.enabled) == Some(false)
+    {
+        bail!(
+            "project [sandbox] enabled = false conflicts with the global [sandbox] enabled = true, apply_to_main = false: the global policy keeps the sandbox on for subagents only, so the project override cannot disable that protection; remove the project `enabled = false`"
+        );
+    }
     // Collect configured (canonical source, configured dest) mount pairs
     // from the RAW canonical_roots output, before merge/normalize narrowing.
     // normalize_roots drops a readable root shadowed by a writable root, but

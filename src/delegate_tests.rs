@@ -2098,6 +2098,7 @@ async fn run_subagent_and_capture(
     let mut tool = delegate_with_url(temp.path(), url).with_roles_root(temp.path().to_path_buf());
     if with_sandbox {
         tool = tool.with_sandbox(SandboxPolicy::fixed(Some(crate::config::Sandbox {
+            apply_to_main: true,
             enabled: true,
             network: true,
             workspace_writable: true,
@@ -5238,6 +5239,19 @@ fn captured_request_body(captured: &Arc<Mutex<Vec<u8>>>) -> serde_json::Value {
     serde_json::from_slice(&bytes[split..]).expect("captured request body is JSON")
 }
 
+/// The `bash` tool description out of a captured provider request.
+fn captured_bash_description(captured: &Arc<Mutex<Vec<u8>>>) -> String {
+    let body = captured_request_body(captured);
+    body["tools"]
+        .as_array()
+        .expect("captured request has a tools array")
+        .iter()
+        .find(|tool| tool["function"]["name"] == "bash")
+        .and_then(|tool| tool["function"]["description"].as_str())
+        .expect("the subagent request exposes bash")
+        .to_owned()
+}
+
 /// Seed the parent session with an arbitrary history (the fork source).
 fn seed_parent_entries(
     root: &std::path::Path,
@@ -5450,6 +5464,7 @@ async fn fork_bash_keeps_the_subagent_git_protection() {
     let root = temp.path().to_path_buf();
     seed_fork_parent(&root, "parent");
     let sandbox = SandboxPolicy::fixed(Some(crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         network: true,
         workspace_writable: true,
@@ -5511,6 +5526,185 @@ async fn fork_bash_keeps_the_subagent_git_protection() {
     );
 }
 
+/// `[sandbox] apply_to_main = false` at the child entry points: ordinary
+/// delegate (with a custom workspace), `fork: true` (with another workspace),
+/// resume, and `/btw` all assemble their bash through the SUBAGENT builder, so
+/// every one of them keeps the sandbox even though the main session's bash is
+/// unsandboxed under the same live policy.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn child_only_sandbox_policy_reaches_delegate_fork_resume_and_btw() {
+    #[cfg(windows)]
+    let sandbox_marker = "Windows restricted primary token";
+    #[cfg(not(windows))]
+    let sandbox_marker = "bubblewrap sandbox";
+    let _guard = crate::roles::XDG_TEST_LOCK.lock().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let xdg = temp.path().join("xdg-empty");
+    std::fs::create_dir_all(&xdg).unwrap();
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", &xdg) };
+    let root = temp.path().join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let child_only = SandboxPolicy::fixed(Some(crate::config::Sandbox {
+        enabled: true,
+        apply_to_main: false,
+        network: true,
+        workspace_writable: true,
+        gpu: false,
+        writable_paths: Vec::new(),
+        readable_paths: Vec::new(),
+        readable_mounts: Vec::new(),
+        writable_mounts: Vec::new(),
+    }));
+
+    // 1) Ordinary delegate in a DIFFERENT workspace.
+    let custom = root.join("custom");
+    std::fs::create_dir(&custom).unwrap();
+    let (url, captured) = capturing_model().await;
+    let mut delegate = delegate_with_url(&root, url).with_sandbox(child_only.clone());
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    delegate.set_event_sender(sender);
+    delegate
+        .execute(json!({
+            "task": "ordinary child",
+            "workspace": custom.display().to_string()
+        }))
+        .await
+        .expect("the ordinary delegate spawns");
+    let output = await_completion(&mut receiver).await;
+    assert!(output.contains("done"), "{output}");
+    let description = captured_bash_description(&captured);
+    assert!(
+        description.contains(sandbox_marker),
+        "ordinary delegate child bash must stay sandboxed: {description}"
+    );
+
+    // 2) `fork: true` in another workspace.
+    seed_fork_parent(&root, "parent");
+    let other = root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let (url, captured) = capturing_model().await;
+    let mut fork = forking_delegate(
+        &root,
+        &fork_record(&root, "parent"),
+        chat_model(url, "fork-model"),
+    )
+    .with_sandbox(child_only.clone());
+    let (sender, mut completions) = tokio::sync::mpsc::unbounded_channel();
+    fork.set_event_sender(sender);
+    fork.set_session_handle("parent", live_parent_endpoint());
+    fork.execute(json!({
+        "task": "forked child",
+        "fork": true,
+        "workspace": other.display().to_string()
+    }))
+    .await
+    .expect("the fork spawns");
+    let (status, output) = await_background_status(&mut completions).await;
+    assert_eq!(status.as_deref(), Some("completed"), "{output}");
+    let description = captured_bash_description(&captured);
+    assert!(
+        description.contains(sandbox_marker),
+        "delegate fork child bash must stay sandboxed: {description}"
+    );
+
+    // 3) Resume of a recorded subagent session.
+    let resume_root = temp.path().join("resume-root");
+    std::fs::create_dir_all(&resume_root).unwrap();
+    seed_subagent_session(&resume_root, "sub-child-only", None).await;
+    let (url, captured) = capturing_model().await;
+    let mut resumed = delegate_with_url(&resume_root, url)
+        .persist_sessions(resume_root.clone())
+        .with_roles_root(temp.path().to_path_buf())
+        .with_sandbox(child_only.clone());
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    resumed.set_event_sender(sender);
+    resumed
+        .execute(json!({
+            "task": "resumed child",
+            "resume": "sub-child-only",
+            "workspace": resume_root.display().to_string()
+        }))
+        .await
+        .expect("the resume spawns");
+    let output = await_completion(&mut receiver).await;
+    assert!(output.contains("done"), "{output}");
+    let description = captured_bash_description(&captured);
+    assert!(
+        description.contains(sandbox_marker),
+        "resumed child bash must stay sandboxed: {description}"
+    );
+
+    // 4) `/btw` fork (the Web/TUI btw entry point uses this same spawn).
+    let btw_root = temp.path().join("btw-root");
+    std::fs::create_dir_all(&btw_root).unwrap();
+    seed_fork_parent(&btw_root, "btw-main");
+    let workspace = Workspace::new(&btw_root).unwrap();
+    let (_, mut background) = builtins(workspace.clone(), SandboxPolicy::fixed(None), false, None);
+    let (bg_sender, _completions) = tokio::sync::mpsc::unbounded_channel();
+    background.set_event_sender(bg_sender);
+    let sessions = Sessions::default();
+    let (url, captured) = capturing_model().await;
+    let model = chat_model(url, "btw-model");
+    let dead = chat_model("http://127.0.0.1:9".into(), "parent-model");
+    let (parent_runner, parent_handle) = SessionRunner::new(
+        Agent::new(Box::new(dead), vec![]),
+        SessionStore::Jsonl,
+        btw_root.clone(),
+        "btw-main".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let _parent_runner = parent_runner;
+    let id = spawn_btw_subagent(
+        "btw-main",
+        "side question",
+        BtwContext {
+            model,
+            context_window: None,
+            workspace,
+            sandbox: child_only.clone(),
+            ref_abbr: crate::config::RefAbbrPolicy::default(),
+            read_only: false,
+            background: background.clone(),
+            sessions,
+            persist_root: btw_root.clone(),
+            backend: SessionBackend::Jsonl,
+            record_in: Some(crate::session_store::BackgroundRecord {
+                root: btw_root.clone(),
+                session: "btw-main".into(),
+                store: SessionStore::Jsonl,
+            }),
+            local_sessions: crate::session_factory::LocalSessionRegistry::default(),
+            parent_handle: parent_handle.downgrade(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(id.starts_with("btw-"), "{id}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while captured.lock().unwrap().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "btw child never issued its first request"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let description = captured_bash_description(&captured);
+    assert!(
+        description.contains(sandbox_marker),
+        "btw child bash must stay sandboxed: {description}"
+    );
+    for task_id in background.all_running_ids() {
+        background.cancel_with_source(task_id, crate::agent::CancellationSource::User);
+    }
+    assert_eq!(
+        child_only.snapshot().map(|policy| policy.apply_to_main),
+        Some(false),
+        "the shared cell must stay the same live child-only policy"
+    );
+    unsafe { std::env::remove_var("XDG_CONFIG_HOME") };
+}
+
 /// The `.git` guard is a property of the SESSION: a role may opt an ordinary
 /// delegate out, a fork may never be opted out — a fork that already ended is
 /// resumed through `start_runner`, not `spawn_fork`, and must install the same
@@ -5529,6 +5723,7 @@ async fn resume_of_a_finished_fork_refuses_a_write_to_git() {
     // The workspace itself stays writable: only the fork's `.git` guard can
     // refuse the write (exactly the main-session baseline other tests pin).
     let sandbox = SandboxPolicy::fixed(Some(crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         network: true,
         workspace_writable: true,
@@ -5634,6 +5829,7 @@ async fn sandbox_fork_bash_refuses_git_writes_that_the_parent_allows() {
     // The workspace (including `.git`) is writable: only the fork's own
     // `protect_git` bind can refuse the write below.
     let sandbox = SandboxPolicy::fixed(Some(crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         network: true,
         workspace_writable: true,
@@ -5726,6 +5922,7 @@ async fn sandbox_resumed_fork_after_its_own_compaction_still_refuses_git_writes(
     seed_fork_parent(&root, "parent");
     // Writable workspace: only the fork's guard can refuse the resumed write.
     let sandbox = SandboxPolicy::fixed(Some(crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         network: true,
         workspace_writable: true,
@@ -5860,6 +6057,7 @@ async fn sandbox_resumed_copy_based_fork_after_compaction_refuses_git_writes() {
     std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     // Writable workspace: only the fork's guard can refuse the resumed write.
     let sandbox = SandboxPolicy::fixed(Some(crate::config::Sandbox {
+        apply_to_main: true,
         enabled: true,
         network: true,
         workspace_writable: true,

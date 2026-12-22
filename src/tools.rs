@@ -368,6 +368,10 @@ pub fn builtins_with_background(
         sandbox,
         protect_git,
         read_only,
+        // Tool-assembly identity: the delegate/subagent builder is a CHILD
+        // session for `[sandbox] apply_to_main = false` (unlike a main
+        // session fork built by the session factory).
+        false,
         bash_timeout,
         self_session_id,
         // Subagents: enable the unchanged-snapshot poll guard on
@@ -398,6 +402,10 @@ fn builtins_with_web_search(
         sandbox,
         false,
         read_only,
+        // Tool-assembly identity: every main session (including a main
+        // fork/resume and the Web/TUI main session) uses this builder, so
+        // `[sandbox] apply_to_main = false` leaves its bash unsandboxed.
+        true,
         bash_timeout,
         // The main agent has no own session id to annotate.
         None,
@@ -420,6 +428,7 @@ fn builtins_with_web_search(
 pub(crate) fn read_only_sandbox(sandbox: &crate::config::Sandbox) -> crate::config::Sandbox {
     crate::config::Sandbox {
         enabled: true,
+        apply_to_main: sandbox.apply_to_main,
         network: sandbox.network,
         workspace_writable: false,
         gpu: sandbox.gpu,
@@ -439,6 +448,7 @@ fn tools_with_background_and_web_search(
     sandbox: crate::config::SandboxPolicy,
     protect_git: bool,
     read_only: bool,
+    is_main: bool,
     bash_timeout: Option<Duration>,
     self_session_id: Option<String>,
     poll_guard: Option<u8>,
@@ -460,11 +470,12 @@ fn tools_with_background_and_web_search(
         background: background.clone(),
         self_session_id: self_session_id.clone(),
     }));
-    // Bash for read-only roles only exists inside a bwrap policy; without one
-    // (sandbox disabled / bwrap unavailable) there is no bash — fail closed
-    // rather than an unsandboxed shell. A later reload that drops the policy
-    // is caught per dispatch by the tool itself.
-    if (!read_only || sandbox.snapshot().is_some())
+    // Bash for read-only roles only exists inside an EFFECTIVE bwrap policy
+    // (the identity-aware live snapshot: `apply_to_main = false` leaves the
+    // main session without one); without one there is no bash — fail closed
+    // rather than an unsandboxed shell. A later reload that drops/changes the
+    // policy is caught per dispatch by the tool itself.
+    if (!read_only || sandbox.effective_snapshot(is_main).is_some())
         && let Ok(tool) = bash_tool(
             workspace,
             background,
@@ -476,6 +487,7 @@ fn tools_with_background_and_web_search(
             // bash 后台任务在共享 registry 里标注真正的发起者。GetBackgroundTasks
             // 后面还要用 self_session_id，这里 clone。
             self_session_id.clone(),
+            is_main,
         )
     {
         tools.push(tool);

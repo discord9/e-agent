@@ -1607,6 +1607,116 @@ fn project_sandbox_policy_switch_fields_are_per_key_overrides() {
 }
 
 #[test]
+fn sandbox_apply_to_main_defaults_true_and_global_false_parses() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = write_config(
+        temp.path(),
+        "[sandbox]\nenabled = true\napply_to_main = false\n",
+    );
+    let sandbox = Config::from_path(&path)
+        .unwrap()
+        .sandbox(temp.path())
+        .unwrap();
+    assert!(sandbox.enabled);
+    assert!(
+        !sandbox.apply_to_main,
+        "global apply_to_main = false must parse: {sandbox:?}"
+    );
+    // Absent field keeps the historical behavior (applies to main too).
+    let other = tempfile::tempdir().unwrap();
+    let path = write_config(other.path(), "[sandbox]\nenabled = true\n");
+    let sandbox = Config::from_path(&path)
+        .unwrap()
+        .sandbox(other.path())
+        .unwrap();
+    assert!(
+        sandbox.apply_to_main,
+        "apply_to_main must default to true: {sandbox:?}"
+    );
+    assert!(Sandbox::default().apply_to_main);
+}
+
+#[test]
+fn project_sandbox_cannot_set_apply_to_main() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("ws");
+    std::fs::create_dir_all(workspace.join(".e-agent")).unwrap();
+    let path = write_config(temp.path(), "");
+    std::fs::write(
+        workspace.join(".e-agent/config.toml"),
+        "[sandbox]\napply_to_main = false\n",
+    )
+    .unwrap();
+    let config = Config::from_path(&path).unwrap();
+    let error = format!("{:#}", config.sandbox(&workspace).unwrap_err());
+    assert!(
+        error.contains("apply_to_main") && error.contains("unknown field"),
+        "project apply_to_main must be rejected by the strict project schema: {error}"
+    );
+    // The observed-overlay path used by reload applies the same strict schema.
+    let observed: toml::Value = toml::from_str("[sandbox]\napply_to_main = false\n").unwrap();
+    let error = format!(
+        "{:#}",
+        crate::config::project_sandbox_from_observation(Some(&observed)).unwrap_err()
+    );
+    assert!(
+        error.contains("apply_to_main") && error.contains("unknown field"),
+        "{error}"
+    );
+}
+
+#[test]
+fn child_only_global_sandbox_rejects_project_enabled_false() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("ws");
+    std::fs::create_dir_all(workspace.join(".e-agent")).unwrap();
+    let path = write_config(
+        temp.path(),
+        "[sandbox]\nenabled = true\napply_to_main = false\n",
+    );
+    let config = Config::from_path(&path).unwrap();
+    std::fs::write(
+        workspace.join(".e-agent/config.toml"),
+        "[sandbox]\nenabled = false\n",
+    )
+    .unwrap();
+    let error = format!("{:#}", config.sandbox(&workspace).unwrap_err());
+    assert!(
+        error.contains("conflicts")
+            && error.contains("apply_to_main = false")
+            && error.contains("remove the project `enabled = false`"),
+        "project enabled = false must not disable child protection: {error}"
+    );
+    assert!(
+        !error.contains("apply_to_main = true"),
+        "the conflict hint must not suggest a setting that still lets the project override disable both sides: {error}"
+    );
+    // Explicit project enabled = true and non-switch narrowing stay allowed
+    // and keep the global child-only identity bit.
+    for project in [
+        "[sandbox]\nenabled = true\n",
+        "[sandbox]\nnetwork = false\n",
+    ] {
+        std::fs::write(workspace.join(".e-agent/config.toml"), project).unwrap();
+        let sandbox = config.sandbox(&workspace).unwrap();
+        assert!(sandbox.enabled);
+        assert!(!sandbox.apply_to_main, "{sandbox:?}");
+    }
+    let sandbox = config.sandbox(&workspace).unwrap();
+    assert!(!sandbox.network, "project narrowing still applies");
+    // Without the global child-only mode the existing per-key project
+    // override keeps working (old behavior).
+    let path = write_config(temp.path(), "[sandbox]\nenabled = true\n");
+    let config = Config::from_path(&path).unwrap();
+    std::fs::write(
+        workspace.join(".e-agent/config.toml"),
+        "[sandbox]\nenabled = false\n",
+    )
+    .unwrap();
+    assert!(!config.sandbox(&workspace).unwrap().enabled);
+}
+
+#[test]
 fn sandbox_project_empty_rejections_aliases_and_malformed() {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("ws");

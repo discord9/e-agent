@@ -298,6 +298,7 @@ fn test_skills_read_capability_scoped_to_skills_dir() {
     let sibling = tmp.path().join("config/e-agent/config.toml");
     fs::write(&sibling, "sibling secret").unwrap();
     let policy = Sandbox {
+        apply_to_main: true,
         readable_paths: vec![skills.to_string_lossy().into_owned()],
         ..Sandbox::default()
     };
