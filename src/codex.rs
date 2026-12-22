@@ -630,7 +630,9 @@ async fn consume_stream(
             .unwrap_or(event.event.as_str());
         match kind {
             "response.output_text.delta" => {
-                if let Some(delta) = value.get("delta").and_then(Value::as_str) {
+                if let Some(delta) = value.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
                     content.push_str(delta);
                     if let Some(callback) = on_delta {
                         callback(ModelDeltaKind::Content, delta);
@@ -673,7 +675,18 @@ async fn consume_stream(
             "response.completed" => {
                 let response = value.get("response").unwrap_or(&value);
                 usage = response_usage(response, wire)?;
+                // A provider that streams no `response.output_text.delta` at
+                // all still reports the final assistant text/refusal in the
+                // completed payload's `output`. Only fill it in when no
+                // content delta arrived, so streamed text is never duplicated.
+                if content.is_empty() {
+                    content = completed_output_text(response);
+                }
                 completed = true;
+                // `response.completed` is terminal: finish here instead of
+                // waiting for EOF, which a keep-alive SSE connection may
+                // never deliver (the request would hang until its timeout).
+                break;
             }
             "response.failed" | "response.incomplete" | "error" | "response.error" => {
                 let message = provider_error(&value);
@@ -699,6 +712,42 @@ async fn consume_stream(
         },
         usage,
     ))
+}
+
+/// Final assistant text carried by a `response.completed` payload's `output`
+/// array: `output_text` and `refusal` content parts of `assistant` `message`
+/// items only. Used as a fallback when the stream delivered no content delta.
+/// Reasoning items/parts, other roles and tool items are never read.
+fn completed_output_text(response: &Value) -> String {
+    let mut text = String::new();
+    for item in response
+        .get("output")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if item.get("type").and_then(Value::as_str) != Some("message")
+            || item.get("role").and_then(Value::as_str) != Some("assistant")
+        {
+            continue;
+        }
+        for part in item
+            .get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let piece = match part.get("type").and_then(Value::as_str) {
+                Some("output_text") => part.get("text"),
+                Some("refusal") => part.get("refusal"),
+                _ => None,
+            };
+            if let Some(piece) = piece.and_then(Value::as_str) {
+                text.push_str(piece);
+            }
+        }
+    }
+    text
 }
 
 /// Read the token usage of a `response.completed` payload into the

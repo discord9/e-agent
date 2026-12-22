@@ -564,6 +564,255 @@ async fn sse_requires_completed_before_done_or_eof() {
     }
 }
 
+#[tokio::test]
+async fn completed_event_returns_without_waiting_for_connection_close() {
+    // A real SSE server that keeps the connection OPEN after
+    // `response.completed` until the client has returned. The response is
+    // close-delimited (no Content-Length / chunked framing), so the old
+    // consumer waited for an EOF the server never sent and hung until the
+    // request timeout.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/responses", listener.local_addr().unwrap());
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_request_head(&mut stream).await;
+        let body = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"
+        );
+        stream
+            .write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n{body}")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        // Hold the socket open until the client returned (with a safety
+        // timeout so a broken client fails the assertion instead of hanging
+        // the test forever).
+        let _ = tokio::time::timeout(Duration::from_secs(5), done_rx).await;
+        let _ = stream.shutdown().await;
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+        endpoint,
+    );
+    let (message, usage) = tokio::time::timeout(
+        Duration::from_secs(2),
+        model.complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+                audios: Vec::new(),
+                videos: Vec::new(),
+            }],
+            &[],
+            None,
+        ),
+    )
+    .await
+    .expect("response.completed must finish the stream without waiting for EOF")
+    .unwrap();
+    assert_eq!(message.content.as_deref(), Some("hi"));
+    assert_eq!(
+        usage,
+        Some(Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+            ..Default::default()
+        })
+    );
+    let _ = done_tx.send(());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn completed_output_text_is_used_when_no_content_delta_arrived() {
+    // No non-empty output_text delta: a leading EMPTY content delta must not
+    // invoke the Content callback (the runner would then skip the final
+    // AssistantText) and the final assistant message in the completed
+    // payload supplies the text. Reasoning, non-assistant roles, non-text
+    // parts and tool items are ignored.
+    let body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{",
+        "\"output\":[",
+        "{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"hidden reasoning\"}]},",
+        "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"output_text\",\"text\":\"user text\"}]},",
+        "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[",
+        "{\"type\":\"output_text\",\"text\":\"final \"},",
+        "{\"type\":\"reasoning_text\",\"text\":\"hidden part\"},",
+        "{\"type\":\"output_text\",\"text\":\"answer\"}]},",
+        "{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{}\"}",
+        "],",
+        "\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}",
+        "\n\n"
+    );
+    let (base_url, server) = sse_script(vec![body.into()]).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+        format!("{base_url}/responses"),
+    );
+    let mut deltas = Vec::new();
+    let (message, usage) = model
+        .complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+                audios: Vec::new(),
+                videos: Vec::new(),
+            }],
+            &[],
+            Some(&mut |kind, text| deltas.push((kind, text.to_owned()))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.await.unwrap(), 1);
+    assert_eq!(message.content.as_deref(), Some("final answer"));
+    assert_eq!(message.reasoning, None);
+    // A function_call in the completed payload's output is not a tool call;
+    // only `response.output_item.done` produces them.
+    assert!(message.tool_calls.is_empty());
+    assert!(deltas.is_empty());
+    assert_eq!(
+        usage,
+        Some(Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+            ..Default::default()
+        })
+    );
+}
+
+#[tokio::test]
+async fn completed_output_refusal_is_used_as_content_when_no_delta_arrived() {
+    // A refusal content part is assistant text too; a reasoning delta does
+    // not suppress the fallback because no CONTENT delta arrived.
+    let body = concat!(
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[",
+        "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[",
+        "{\"type\":\"refusal\",\"refusal\":\"I cannot help with that.\"}]}",
+        "]}}\n\n"
+    );
+    let (base_url, server) = sse_script(vec![body.into()]).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+        format!("{base_url}/responses"),
+    );
+    let mut deltas = Vec::new();
+    let (message, usage) = model
+        .complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+                audios: Vec::new(),
+                videos: Vec::new(),
+            }],
+            &[],
+            Some(&mut |kind, text| deltas.push((kind, text.to_owned()))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.await.unwrap(), 1);
+    assert_eq!(message.content.as_deref(), Some("I cannot help with that."));
+    assert_eq!(message.reasoning.as_deref(), Some("thinking"));
+    // The reasoning delta still reaches the callback; only CONTENT is
+    // suppressed when no content delta arrived.
+    assert_eq!(
+        deltas,
+        [(ModelDeltaKind::Reasoning, "thinking".to_string())]
+    );
+    assert_eq!(usage, None);
+}
+
+#[tokio::test]
+async fn completed_output_does_not_duplicate_streamed_content() {
+    // A content delta already streamed: the completed payload's assistant
+    // text is not appended a second time, and existing tool call / usage
+    // handling is unchanged.
+    let body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{}\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[",
+        "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}",
+        "],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"
+    );
+    let (base_url, server) = sse_script(vec![body.into()]).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+        format!("{base_url}/responses"),
+    );
+    let mut deltas = Vec::new();
+    let (message, usage) = model
+        .complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+                audios: Vec::new(),
+                videos: Vec::new(),
+            }],
+            &[],
+            Some(&mut |kind, text| deltas.push((kind, text.to_owned()))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.await.unwrap(), 1);
+    assert_eq!(message.content.as_deref(), Some("hi"));
+    assert_eq!(message.tool_calls.len(), 1);
+    assert_eq!(message.tool_calls[0].id, "c1");
+    assert_eq!(deltas, [(ModelDeltaKind::Content, "hi".to_string())]);
+    assert_eq!(
+        usage,
+        Some(Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+            ..Default::default()
+        })
+    );
+}
+
+#[tokio::test]
+async fn completed_output_without_assistant_text_keeps_empty_reply_semantics() {
+    // Reasoning, other roles and tool items in the completed output must not
+    // turn a completely empty reply into non-empty content or a tool call.
+    let body = concat!(
+        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[",
+        "{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"only reasoning\"}]},",
+        "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"output_text\",\"text\":\"not assistant\"}]},",
+        "{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{}\"}",
+        "],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"
+    );
+    let (base_url, server) = sse_script(vec![body.into()]).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+        format!("{base_url}/responses"),
+    );
+    let (message, _) = model
+        .complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+                audios: Vec::new(),
+                videos: Vec::new(),
+            }],
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.await.unwrap(), 1);
+    assert_eq!(message.content, None);
+    assert_eq!(message.reasoning, None);
+    assert!(message.tool_calls.is_empty());
+}
+
 /// Multi-connection mock Responses server for retry tests: serves `bodies` in
 /// order (one SSE response per accepted connection), then watches briefly for
 /// a stray extra connection so an unexpected retry is counted instead of
