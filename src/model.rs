@@ -100,6 +100,13 @@ impl Model for ConfiguredModel {
         }
     }
 
+    fn uses_codex_image_budget(&self) -> bool {
+        match &self.kind {
+            ConfiguredModelKind::Chat(model) => model.uses_codex_image_budget(),
+            ConfiguredModelKind::Codex(model) => model.uses_codex_image_budget(),
+        }
+    }
+
     fn wire_request_images(&self, messages: &[Message]) -> Vec<ImagePart> {
         match &self.kind {
             ConfiguredModelKind::Chat(model) => model.wire_request_images(messages),

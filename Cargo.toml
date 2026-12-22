@@ -38,6 +38,9 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-util", "time", "net", "sync", "signal"] }
 toml = "0.9"
+# Incremental Codex subscription WebSocket connection: `connect` only, with the
+# same rustls + webpki-roots TLS stack reqwest already uses (no native-tls).
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 unicode-width = "0.2.2"
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"], optional = true }
 turso = { version = "=0.7.2", optional = true }

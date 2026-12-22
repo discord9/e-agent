@@ -43,6 +43,7 @@ pub use background::{
 pub use bash::bash_tool;
 pub use file::{file_tools, read_only_file_tools, undo_file_op};
 pub(crate) use image_generation::{AuthResolver, generate_image_tool};
+pub use images::{codex_image_tokens, prepare_codex_image};
 #[cfg(target_os = "linux")]
 pub(crate) use rust::resolve_rustc;
 #[cfg(target_os = "linux")]

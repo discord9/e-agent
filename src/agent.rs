@@ -506,6 +506,54 @@ fn ordered_request_images(messages: &[Message]) -> Vec<ImagePart> {
     images
 }
 
+/// Official Codex retained-tail ceiling (64k tokens), referenced by the
+/// compaction-boundary image budget. This is NOT a configurable setting: it
+/// is the published retained-context ceiling. A configured context window
+/// below 256k scales the budget down to a quarter of the window
+/// ([`retained_image_budget`]) so the retained tail stays well inside the
+/// 80% auto-compaction threshold.
+const CODEX_RETAINED_IMAGE_TOKEN_LIMIT: u64 = 64 * 1024;
+/// The small-window adaptation: a configured context window below 4x the
+/// retained ceiling (256k) caps the retained IMAGE budget at this fraction
+/// of the window.
+const CODEX_RETAINED_IMAGE_WINDOW_DIVISOR: u64 = 4;
+
+/// Image-budget tokens the compaction boundary may KEEP in the retained
+/// tail: the official 64k retained ceiling, clamped to a quarter of a
+/// configured smaller context window (`None`/0 = no adaptation). Text stays
+/// governed by the existing message-count rule; only the Codex patch
+/// estimate is budgeted here.
+fn retained_image_budget(context_window: Option<u64>) -> u64 {
+    match context_window {
+        Some(window) if window > 0 => {
+            CODEX_RETAINED_IMAGE_TOKEN_LIMIT.min(window / CODEX_RETAINED_IMAGE_WINDOW_DIVISOR)
+        }
+        _ => CODEX_RETAINED_IMAGE_TOKEN_LIMIT,
+    }
+}
+
+/// Codex image-budget tokens for one message's attachments: user images and
+/// tool images (video frames extracted by `read_video` are ordinary tool
+/// images). Audio/video references themselves cost no image patches, and
+/// System/Assistant messages carry no images. Live-rejected `omitted` image
+/// hashes are skipped: they are stripped from request copies and cost no
+/// image patches on the wire.
+fn message_image_budget_tokens(
+    store: Option<&Path>,
+    message: &Message,
+    omitted: &HashSet<String>,
+) -> u64 {
+    let images = match message {
+        Message::User { images, .. } | Message::Tool { images, .. } => images,
+        Message::System { .. } | Message::Assistant(_) => return 0,
+    };
+    images
+        .iter()
+        .filter(|image| !omitted.contains(&image.hash))
+        .map(|image| crate::tools::codex_image_tokens(store, image))
+        .fold(0, u64::saturating_add)
+}
+
 /// Ordered video references of one provider REQUEST copy, in message order.
 /// This is the authoritative numbering snapshot passed to tools; it is never
 /// re-derived from message text.
@@ -2236,6 +2284,19 @@ pub trait Model: Send {
     fn wire_request_images(&self, messages: &[Message]) -> Vec<ImagePart> {
         ordered_request_images(messages)
     }
+
+    /// Whether this model's wire opts into the LOCAL Codex image budget in
+    /// the auto-compaction decision. True only for the ChatGPT Codex
+    /// subscription wire (an explicit per-wire opt-in, never inferred from a
+    /// model or profile name): its prompt images are prepared/downscaled
+    /// into 32px patches, and the reported `input_tokens` of a request does
+    /// not cover images added AFTER it. Default: false — provider usage
+    /// alone drives the 80% auto-compaction threshold. Provider-reported
+    /// usage is never modified by this flag; it only adds an estimate on
+    /// top of the decision threshold.
+    fn uses_codex_image_budget(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -2486,6 +2547,25 @@ pub struct Agent {
     /// Notice (never persisted: a restart does not re-report, and the full
     /// text stays readable through `history`/`read_output`).
     background_reported_upto: usize,
+    /// Ordered image references (`ImagePart` refs only, never bytes) carried
+    /// by the last regular provider request whose usage is
+    /// `last_context_input` — the baseline of the Codex image budget.
+    /// `None` = no provider-input baseline exists yet (fresh, restored,
+    /// model switched, or that request reported no usage), so the local
+    /// image estimate contributes 0 rather than guessing. Transient,
+    /// never persisted.
+    last_input_images: Option<Vec<ImagePart>>,
+    /// Images of the in-flight regular request, captured by
+    /// [`Self::complete_round_omitting`] right before the model call (i.e.
+    /// after the request-copy transforms that decide which images are
+    /// actually sent). Promoted to `last_input_images` when the round's
+    /// usage is recorded with `refresh_context = true`. Transient.
+    round_request_images: Option<Vec<ImagePart>>,
+    /// Test-only image-store override for the Codex image budget.
+    /// Production resolves the global content-addressed image cache lazily
+    /// through [`image_store_dir`] — the same default the Codex wire uses.
+    #[cfg(test)]
+    image_store_override: Option<PathBuf>,
 }
 
 impl Agent {
@@ -2530,6 +2610,10 @@ impl Agent {
             request_videos: Vec::new(),
             deferred_background_delivery: false,
             background_reported_upto: 0,
+            last_input_images: None,
+            round_request_images: None,
+            #[cfg(test)]
+            image_store_override: None,
         }
     }
 
@@ -2687,6 +2771,11 @@ impl Agent {
         self.last_context_input = None;
         self.last_observed_context_input = 0;
         self.auto_compacted = false;
+        // The Codex image-budget baseline belongs to the OLD model's wire:
+        // a switch (to or from a `uses_codex_image_budget` model) starts
+        // with no counted images, exactly like the usage baseline above.
+        self.last_input_images = None;
+        self.round_request_images = None;
         // A replacement model gets the untouched request again — including a
         // same-profile replacement. The omission set is live-session state,
         // never derived from history.
@@ -2745,6 +2834,99 @@ impl Agent {
     /// This is intentionally transient: resume begins unknown.
     pub(crate) fn context_usage(&self) -> (Option<u64>, Option<u64>) {
         (self.context_window, self.last_context_input)
+    }
+
+    /// Store used by the Codex image-budget estimate (the patch count reads
+    /// the same content-addressed image cache the Codex wire prepares from).
+    fn image_budget_store(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(store) = &self.image_store_override {
+            return Some(store.clone());
+        }
+        image_store_dir()
+    }
+
+    /// Pin a test image store for the Codex image-budget estimate (never
+    /// called in production: the global `image_store_dir()` is used).
+    #[cfg(test)]
+    pub(crate) fn set_image_store_for_test(&mut self, store: PathBuf) {
+        self.image_store_override = Some(store);
+    }
+
+    /// Ordered user/tool image references the NEXT provider request copy
+    /// would carry: mirrors the request-copy transforms that decide which
+    /// images are actually sent (a non-vision model strips every image;
+    /// live-rejected omission hashes are skipped; undelivered items never
+    /// reach the request; the output-receipt projection never bounds
+    /// images).
+    fn request_copy_images(&self) -> Vec<ImagePart> {
+        if !self.model.supports_vision() {
+            return Vec::new();
+        }
+        let mut images = Vec::new();
+        for item in self.repaired_items() {
+            if !item.model_visible {
+                continue;
+            }
+            if let Message::User {
+                images: attached, ..
+            }
+            | Message::Tool {
+                images: attached, ..
+            } = &item.message
+            {
+                images.extend(
+                    attached
+                        .iter()
+                        .filter(|image| !self.omitted_images.contains(&image.hash))
+                        .cloned(),
+                );
+            }
+        }
+        images
+    }
+
+    /// Codex image-budget tokens for user/tool images (including video
+    /// frames) added AFTER the most recent provider input and therefore not
+    /// covered by its reported `input_tokens`: the current request-image
+    /// multiset minus the multiset that provider input carried. An image
+    /// already counted in the baseline is never billed again, and a new
+    /// occurrence is billed exactly once. Zero for a model without the local
+    /// Codex image budget, and zero without a provider-input baseline
+    /// (fresh/restored/model switched).
+    fn pending_image_budget_tokens(&self) -> u64 {
+        if !self.model.uses_codex_image_budget() {
+            return 0;
+        }
+        let Some(counted) = self.last_input_images.as_deref() else {
+            return 0;
+        };
+        let mut remaining: Vec<&ImagePart> = counted.iter().collect();
+        let store = self.image_budget_store();
+        let mut tokens = 0u64;
+        for image in self.request_copy_images() {
+            if let Some(index) = remaining.iter().position(|counted| **counted == image) {
+                remaining.swap_remove(index);
+            } else {
+                tokens = tokens
+                    .saturating_add(crate::tools::codex_image_tokens(store.as_deref(), &image));
+            }
+        }
+        tokens
+    }
+
+    /// Context input used ONLY for the auto-compaction threshold decision:
+    /// the provider-reported `last_context_input` (never altered — Usage
+    /// events, persisted usage, and `context_usage()` keep the real number)
+    /// plus, for a wire that opts into the local Codex image budget, the
+    /// estimated patches of images added after that provider input. `None`
+    /// while no regular provider usage is known.
+    fn auto_compact_input(&self) -> Option<u64> {
+        let input = self.last_context_input?;
+        if !self.model.uses_codex_image_budget() {
+            return Some(input);
+        }
+        Some(input.saturating_add(self.pending_image_budget_tokens()))
     }
 
     /// The current model's wire name ([`Model::name`]; the display name is
@@ -2985,6 +3167,11 @@ impl Agent {
         self.inherited = 0;
         self.older_route = None;
         self.history = history;
+        // A restored/resumed history has no live provider input to bill
+        // against: the Codex image budget starts unbased (resume also
+        // begins with `last_context_input = None`).
+        self.last_input_images = None;
+        self.round_request_images = None;
         self.reset_background_reporting();
     }
 
@@ -3102,9 +3289,29 @@ impl Agent {
         entry: SessionEntry,
         location: Option<EntryLocation>,
     ) {
-        if let SessionEntry::GoalUpdated { goal } = &entry {
-            self.goal = goal.clone();
-            self.goal_cleared = goal.is_none();
+        match &entry {
+            SessionEntry::GoalUpdated { goal } => {
+                self.goal = goal.clone();
+                self.goal_cleared = goal.is_none();
+            }
+            SessionEntry::Compaction { .. } => {
+                // A successful compaction rewrites the provider context
+                // (summarized prefix + new retained tail), so the
+                // image-decision baseline of the PRE-compaction provider
+                // input no longer describes what the next request carries.
+                // Invalidate ONLY that baseline — the reported usage / UI
+                // baseline (`last_context_input`,
+                // `last_observed_context_input`) is preserved untouched.
+                // Every applied Compaction entry (automatic, requested, or
+                // manual) passes here, so neither a compaction followed by
+                // another trigger nor a later failed regular provider call
+                // can re-fire image-budget auto-compaction from stale
+                // images. The next successful regular provider input
+                // re-establishes the baseline.
+                self.last_input_images = None;
+                self.round_request_images = None;
+            }
+            _ => {}
         }
         self.entry_locations.push(location);
         self.history.push(entry);
@@ -3619,6 +3826,72 @@ impl Agent {
         self.prepare_compaction_omitting(None).await
     }
 
+    /// Move a retained-tail boundary forward (later in the context) so the
+    /// kept tail's Codex patch estimate fits [`retained_image_budget`].
+    ///
+    /// Rules, in priority order:
+    /// - The tail still opens on an Assistant: an assistant/tool batch is
+    ///   never cut, and moving only to later Assistants keeps every retained
+    ///   tool result paired with the call in its batch.
+    /// - The newest complete messages are preferred: only the oldest tail
+    ///   messages are dropped, and the first boundary that fits wins.
+    /// - A current actual-user prompt the nominal tail kept stays retained
+    ///   (`split <=` its index): the user's unanswered prompt is never
+    ///   summarized away by the image budget alone.
+    /// - Over budget with no legal boundary left (the protected tail alone
+    ///   exceeds the budget): the latest legal boundary is kept, which never
+    ///   drops the protected suffix; the caller proceeds normally.
+    ///
+    /// Message content (image references, audio, video, text) is never
+    /// modified and history stays append-only; only which messages live in
+    /// `retained` vs. the summarized prefix changes.
+    fn adjust_retained_split_for_image_budget(
+        &self,
+        items: &[ContextItem],
+        context: &[Message],
+        split: usize,
+    ) -> usize {
+        let store = self.image_budget_store();
+        let budget = retained_image_budget(self.context_window);
+        // ONE backward accumulation from the tail: `suffix[i]` is the
+        // budget of `context[i..]`, computed with a single read of every
+        // image's patch estimate. Candidate boundaries then cost O(1) —
+        // never re-read (decompress) the retained images per candidate.
+        // Live-rejected `omitted_images` hashes are never sent on the wire
+        // and cost no patches, so they are ignored here too.
+        let mut suffix = vec![0u64; context.len() + 1];
+        for index in (split..context.len()).rev() {
+            let tokens = message_image_budget_tokens(
+                store.as_deref(),
+                &context[index],
+                &self.omitted_images,
+            );
+            suffix[index] = suffix[index + 1].saturating_add(tokens);
+        }
+        if suffix[split] <= budget {
+            return split;
+        }
+        // Keep the last actual-user prompt the nominal tail carries: the new
+        // boundary must stay at or before it so the current prompt remains
+        // retained (an Assistant index is always strictly before a User one).
+        let max_split = items[split..]
+            .iter()
+            .rposition(|item| item.actual_user)
+            .map_or(context.len(), |offset| split + offset);
+        let mut chosen = split;
+        let mut index = split + 1;
+        while index < context.len() && index <= max_split {
+            if matches!(context[index], Message::Assistant(_)) {
+                chosen = index;
+                if suffix[index] <= budget {
+                    return index;
+                }
+            }
+            index += 1;
+        }
+        chosen
+    }
+
     /// [`Self::prepare_compaction`] with the diagnostic of the image
     /// rejection this summarization request is the immediate retry of
     /// (`None` for every ordinary compaction). Only the REQUEST prefix is
@@ -3762,6 +4035,16 @@ impl Agent {
         {
             anyhow::bail!("nothing to compact");
         }
+        // Compaction-boundary-only Codex image budget: images are never
+        // stripped from history, request copies, or the retained tail. Only
+        // the retained-tail BOUNDARY moves (later, never earlier) so the
+        // kept tail's patch estimate fits the official retained ceiling
+        // adapted to a small window. Moving later only enlarges the
+        // replaced prefix, so the activity check above stays valid and no
+        // inherited (zero-copy fork) message can enter `retained`.
+        if self.model.uses_codex_image_budget() {
+            split = self.adjust_retained_split_for_image_budget(&items, &context, split);
+        }
         // Request and retained tail are complementary halves of the full
         // context: the replaced prefix (bounded projection) and the tail
         // (verbatim).
@@ -3901,14 +4184,30 @@ impl Agent {
             if let Some(usage) = &usage {
                 self.last_observed_context_input = usage.input_tokens;
             }
+            // The regular request whose usage this is becomes the Codex
+            // image-budget baseline: its images are now counted by the
+            // provider-reported input and must not be billed again as new.
+            // A missing usage report leaves no baseline to bill against.
+            let captured = self.round_request_images.take();
+            self.last_input_images = usage.as_ref().map(|_| match captured {
+                Some(images) => images,
+                // Direct `apply_usage` callers (tests) have no captured
+                // request: the current request copy stands in. Only a
+                // budget-using model needs the list at all.
+                None if self.model.uses_codex_image_budget() => self.request_copy_images(),
+                None => Vec::new(),
+            });
         }
         if let Some(usage) = usage {
             self.session_input_tokens += usage.input_tokens;
             self.session_output_tokens += usage.output_tokens;
             // Reset auto-compacted flag when a known regular context drops
             // below 80% of the window. Unknown usage never triggers a reset.
+            // The decision estimate (not the reported usage) includes the
+            // local Codex image budget when the wire opted in.
             if self.auto_compacted
-                && let (Some(window), Some(input)) = (self.context_window, self.last_context_input)
+                && let (Some(window), Some(input)) =
+                    (self.context_window, self.auto_compact_input())
                 && window > 0
                 && (input as u128) * 100 < (window as u128) * 80
             {
@@ -3973,7 +4272,10 @@ impl Agent {
             read_video_tool,
             read_audio_tool,
         );
-        let (assistant, usage) = {
+        // Nothing is captured before the provider call: a failed or
+        // cancelled (dropped) round must never leave a stale baseline.
+        self.round_request_images = None;
+        let response = {
             let model = &mut self.model;
             let event_handler = &mut self.event_handler;
             let mut on_delta = |kind: ModelDeltaKind, delta: &str| {
@@ -3990,19 +4292,46 @@ impl Agent {
             };
             model
                 .complete_with_prefix(&context, specs, has_static_prefix, Some(&mut on_delta))
-                .await?
+                .await
         };
-        // Tools called by this round see the images of the request that
-        // produced their calls: refresh the snapshot only now, and only when
-        // this successful response actually starts a tool batch. Real wires
-        // report the images they actually encoded (missing store files are
-        // text placeholders and were never sent); scripted/test models fall
-        // back to the ordered request copy. The slice stays fixed for the
-        // whole sibling batch — images produced by those tool results are in
-        // the NEXT request, never added to this one.
+        let (assistant, usage) = match response {
+            Ok(response) => response,
+            Err(error) => {
+                // A failed call carries no usage: never promote its images.
+                self.round_request_images = None;
+                return Err(error);
+            }
+        };
+        // Images this successful request ACTUALLY encoded: real wires
+        // report the images the wire carried (a missing store file degraded
+        // to a text placeholder was never sent and must NOT enter the
+        // baseline); scripted/test models fall back to the ordered request
+        // copy. One read is reused by both consumers below:
+        // - the tool-call snapshot (images of the request that produced the
+        //   calls, fixed for the whole sibling batch), and
+        // - the Codex image-budget baseline promoted by `record_usage`
+        //   (refresh_context=true), including a tool-free round.
+        // A non-opt-in model without tool calls reads no extra copy.
+        let mut encoded_images =
+            if !assistant.tool_calls.is_empty() || self.model.uses_codex_image_budget() {
+                Some(self.model.wire_request_images(&context))
+            } else {
+                None
+            };
         if !assistant.tool_calls.is_empty() {
-            self.request_images = self.model.wire_request_images(&context);
             self.request_videos = ordered_request_videos(&context);
+        }
+        if self.model.uses_codex_image_budget() {
+            self.round_request_images = if assistant.tool_calls.is_empty() {
+                encoded_images.take()
+            } else {
+                encoded_images.clone()
+            };
+        } else {
+            self.round_request_images = None;
+        }
+        if !assistant.tool_calls.is_empty() {
+            self.request_images = encoded_images.unwrap_or_default();
         }
         Ok(RoundOutput {
             assistant,
@@ -4022,6 +4351,21 @@ impl Agent {
             rounds += 1;
             self.drain_background();
             self.inject_pending_background().await?;
+            // Codex image-budget pre-request safe point: user/tool images
+            // committed since the last provider input are not in its
+            // reported `input_tokens`, yet this request will carry them.
+            // When their estimate alone crosses the 80% threshold, compact
+            // before sending them instead of after the provider saw them.
+            if self.take_image_auto_compact_request() {
+                self.emit(AgentEvent::Display("──── auto-compacting… ────".into()));
+                if let Err(error) = self.compact().await {
+                    self.auto_compacted = false;
+                    self.emit(AgentEvent::Display(format!(
+                        "auto-compaction error: {error:#}"
+                    )));
+                }
+                self.emit(AgentEvent::Display("──── auto-compaction ────".into()));
+            }
             let round = self.complete_round(specs).await?;
             let RoundOutput {
                 assistant,
@@ -4029,8 +4373,10 @@ impl Agent {
                 produced_content_delta: produced_delta,
             } = round;
             self.record_usage(usage, true);
-            // Auto-compact when usage exceeds 80% of the configured context window.
-            if let (Some(window), Some(input)) = (self.context_window, self.last_context_input)
+            // Auto-compact when usage exceeds 80% of the configured context
+            // window (the decision estimate includes the local Codex image
+            // budget on wires that opt in; the reported usage stays real).
+            if let (Some(window), Some(input)) = (self.context_window, self.auto_compact_input())
                 && window > 0
                 && !self.auto_compacted
                 && (input as u128) * 100 >= (window as u128) * 80
@@ -4320,12 +4666,43 @@ impl Agent {
 
     pub(crate) fn take_auto_compact_request(&mut self) -> bool {
         let requested = matches!(
-            (self.context_window, self.last_context_input),
+            (self.context_window, self.auto_compact_input()),
             (Some(window), Some(input))
                 if window > 0
                     && !self.auto_compacted
                     && (input as u128) * 100 >= (window as u128) * 80
         );
+        if requested {
+            self.auto_compacted = true;
+        }
+        requested
+    }
+
+    /// Pre-request trigger for the Codex image budget: user/tool images
+    /// (including video frames) committed AFTER the most recent provider
+    /// input are not covered by its reported `input_tokens`, yet the NEXT
+    /// provider request will carry them. When that local estimate is what
+    /// pushes the request over the 80% threshold — the reported input
+    /// itself is still below it, because a text-driven overage belongs to
+    /// the ordinary post-round trigger — request an auto-compaction before
+    /// the request is sent.
+    ///
+    /// Loop safety: it never fires without an uncounted image budget (> 0),
+    /// and the first provider input after the compaction folds those images
+    /// into the baseline, so the same images can never trigger twice. The
+    /// latch is the same `auto_compacted` flag every other trigger shares.
+    pub(crate) fn take_image_auto_compact_request(&mut self) -> bool {
+        let requested = match (self.context_window, self.last_context_input) {
+            (Some(window), Some(input))
+                if window > 0 && !self.auto_compacted && self.model.uses_codex_image_budget() =>
+            {
+                let images = self.pending_image_budget_tokens();
+                images > 0
+                    && (input as u128) * 100 < (window as u128) * 80
+                    && (input.saturating_add(images) as u128) * 100 >= (window as u128) * 80
+            }
+            _ => false,
+        };
         if requested {
             self.auto_compacted = true;
         }

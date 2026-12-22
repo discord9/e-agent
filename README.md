@@ -56,12 +56,14 @@ thinking-mode tool-call turns. DeepSeek thinks by default, so set `reasoning_eff
 thinking (`thinking = true` only forces it on). Everything else keeps the standard wire where reasoning is
 display-only, and the `responses` wire is unchanged.
 
-`api_format` selects `chat_completions` (default when absent) or `responses`. A `responses` provider POSTs to `{base_url}/responses` (trailing slashes trimmed)
-with plain `Authorization: Bearer` (omitted when no key), using the same SSE stream and function-call replay as the
-ChatGPT Codex backend. No Codex-specific header, no ChatGPT login loading/refresh; a 401 is a
+`api_format` selects `chat_completions` (default when absent) or `responses`. An API-key `responses` provider is HTTP-only: it POSTs to `{base_url}/responses` (trailing slashes trimmed)
+with plain `Authorization: Bearer` (omitted when no key), using the same HTTP/SSE event and function-call replay rules as the
+ChatGPT wire, and never opens a WebSocket. No Codex-specific header, no ChatGPT login loading/refresh; a 401 is a
 rejected API key, not a subscription problem. `--base-url` replaces the provider root for that run. `auth = "chatgpt"`
-always speaks `responses` (subscription auth/quota behavior); explicit `api_format = "chat_completions"` with it is a config error, and
+always speaks `responses` (subscription auth/quota behavior; it cannot set `base_url` or API-key fields); explicit `api_format = "chat_completions"` with it is a config error, and
 any other `api_format` value is rejected. Wire only: `api_key_file` / `api_key_env`, `model`, `reasoning_effort`, `vision`, `audio` (Responses profiles only), `context_window` keep their meaning.
+
+The ChatGPT subscription wire first tries the Responses WebSocket at the same endpoint (`wss://`). The first request is full; a follow-up on the same live connection sends `previous_response_id` plus only new input items when every non-input request property and the exact previous-input plus assistant-output prefix match, and otherwise sends a full request. Local history stays complete and append-only, and HTTP (including fallback) still replays the full transcript. A handshake/transport/decode failure or a rejected `previous_response_id` before any output falls back to the full HTTP request in the same attempt; a failure after any visible delta or output item is terminal (no HTTP resend). A delta-free overload counts against the existing whole-request retry budget. With `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` or lowercase forms set, the subscription wire stays on HTTP rather than bypassing the proxy. Provider `cached_tokens` are prompt-cache usage metrics, not a measure of transport bytes or bandwidth saved.
 
 ```toml
 [providers.openai]
@@ -279,7 +281,14 @@ before a bounded tail of the most recent messages and appends a compaction entry
 retained tail) to the append-only session log; earlier messages stay persisted and visible in the
 TUI. The cut never splits a tool batch; in a fork, parent messages are only ever summarized.
 Subsequent model calls use the latest summary plus everything after it. With a configured model
-profile's context window, the agent also compacts automatically at 80% usage.
+profile's context window, the agent also compacts automatically at 80% usage. For the ChatGPT
+subscription vision wire, the decision adds a local estimate of images added since the last provider
+input (32 px patches at prepared dimensions) so unseen images can trigger compaction before they are
+sent; provider-reported usage is never changed. A retained tail has a soft image budget (64k local
+patch estimate, or a quarter of a configured window below 256k; not configurable): exceeding it moves
+the tail boundary later only, never cuts a tool batch or drops the current user prompt, and an
+over-budget protected tail still compacts. History stays complete and append-only; no content or
+image reference is stripped.
 
 ## Session goals
 
@@ -640,12 +649,26 @@ them. The prompt route's larger body limit is local (image/audio/video budgets):
 `read_image` can process before attaching a path or an image already in this request, e.g. `{"path": "shot.png", "crop": {"x": 0, "y": 0, "width": 800, "height": 600}, "max_width": 1024}`. `crop` is a
 zero-origin ORIGINAL-pixel rectangle (`x`/`y` ≥ 0, `width`/`height` > 0; outside/overflow rejected, not
 clamped). Crop first, then `max_width` shrinks preserving aspect (never enlarges). With either,
-decode/process/re-encode as PNG and report original/cropped/result sizes; with neither, attach
-original bytes unchanged (no decode; encoding/hash/metadata survive). Decode is bounded from the
-header before allocation (12000 px/side, 16000000 px total) and processed PNG must fit 10 MiB; the
-whole image decodes before `crop`, so a crop never rescues an oversized image. GIF/WebP first-frame
-only; no EXIF orientation or color-profile conversion. Source never modified, no temp workspace
-file: only the global cache is written.
+decode/process/re-encode as PNG and report original/cropped/result sizes; with neither, the local
+attachment keeps the original bytes unchanged (no decode; encoding/hash/metadata survive). Decode is
+bounded from the header before allocation (12000 px/side, 16000000 px total) and processed PNG must
+fit 10 MiB; the whole image decodes before `crop`, so a crop never rescues an oversized image.
+GIF/WebP first-frame only; no EXIF orientation or color-profile conversion. Source never modified, no
+temp workspace file: only the global cache is written.
+
+**On the wire.** The local cache always keeps the original bytes unchanged, and history/references
+stay on the original `{hash, mime}`. The ChatGPT subscription wire prepares a wire copy per request:
+an image within Codex's Original limits (≤6000 px per side and ≤10,000 32×32 patches) is sent
+byte-for-byte with its sniffed or declared MIME; an over-limit image is proportionally downscaled
+(never enlarged) and re-encoded in its PNG/JPEG/WebP format (GIF/other becomes PNG); when
+decoding/conversion is unsupported, the original bytes and MIME are kept. The original cached file is
+never modified or replaced; a prepared copy lives only in a bounded in-memory cache (not persisted,
+and it may be recomputed after eviction). Identical request assembly prepares identical bytes, and
+local image indices still address the original hash even when the subscription wire carries a
+prepared copy. API-key `responses` and Chat Completions send the original cached bytes with no such
+preparation. A local 32 px patch count of the prepared dimensions is used only for compaction
+budgeting (see [Compaction](#compaction)), not provider tokenization or billing, and no `detail`
+field is added.
 
 `compare_images` compares pixels (RGBA8 with alpha) and reports changed count, percentage, minimum bounding box
 (`x`, `y`, `width`, `height`) and a PNG diff (unchanged `#000000`, changed `#ff0000`). Different sizes report both
@@ -657,8 +680,8 @@ ordinary and read-only sets; neither grants write.
 Both tools also take a 1-based index into images the CURRENT request carries (`image` / `before_image` / `after_image`, e.g.
 `{"before_image": 2, "after": "shot.png"}` or `{"image": 1, "crop": {...}}`), selecting the N-th most recent image of this request (1 = LAST; attachments and
 image-bearing tool results count). Numbering is a per-request snapshot that changes next turn (new
-attachments shift indices; compaction drops images): never durable; re-derive, never reuse across
-turns. Each compare side takes path OR index (`before` XOR `before_image`, `after` XOR `after_image`), sides may mix. A reference
+attachments shift indices; compaction drops images from the request copy while history keeps the
+references): never durable; re-derive, never reuse across turns. Each compare side takes path OR index (`before` XOR `before_image`, `after` XOR `after_image`), sides may mix. A reference
 resolves only from that request's slice: the tool reads the already-validated 64-char lowercase hex
 hash from the global cache and rejects anything else (arbitrary hash, bare name, traversal,
 uncached). Only sent images count; missing cached bytes become a text placeholder and occupy no
@@ -814,11 +837,13 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
 - No provider/model catalog fetching, config generation, metadata caching, or context-window
   inference; TOML profiles are static local settings.
 - `api_format` is one two-value enum with one adapter each, not a protocol framework: no sniffing, protocol
-  catalog, third wire, or per-format auth; API-key `responses` has no OAuth login/token refresh (401
-  reported, not retried).
+  catalog, third wire, or per-format auth; API-key `responses` is HTTP-only (no OAuth login/token
+  refresh, never the subscription WebSocket; 401 reported, not retried).
 - Model-call retries have no configuration surface: the exact Responses overload message
   (`Our servers are currently overloaded`) uses the fixed whole-request retry budget only before
-  any visible delta streams, while other provider terminal errors surface without retry.
+  any visible delta streams, while other provider terminal errors surface without retry. The
+  subscription WebSocket falls back to full HTTP only before any output; after output a failure is
+  terminal and is never resent, and there is no WebSocket-specific proxy or fallback knob.
 - `AGENTS.md` loading is workspace-root only: no parent/nested discovery.
 - Subagents are runtime tasks, not processes: no agent-to-agent messaging beyond live parent/child
   `send_message`, no delegation past one level.
@@ -874,7 +899,9 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
   session/model-hash/durable-cross-turn/subagent-forward. Also no perceptual/structural diff,
   per-channel tolerance/threshold knob, change list beyond one bounding box, animated/multi-frame
   comparison, EXIF/color-profile normalization, alpha compositing, automatic diff attachment, or new
-  per-workspace storage — the global image cache is only read and written for a processed result.
+  per-workspace storage — the global image cache is the only image store (validated image input and
+  processed results write it; reference re-attaches never do), no prepared wire copy is persisted as
+  an image entry, and the local patch estimate is not a provider `detail`/token/billing model.
 - Web image input has no separate upload endpoint, no base64/bytes in session persistence, no
   client-supplied hash trust, and no image-bearing answers (`call_id`/`answers`).
 - Media input is manual or explicit workspace-tool only: no native video input on any wire, no

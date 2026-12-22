@@ -2206,6 +2206,17 @@ enum OperationFlow {
     Finished,
 }
 
+/// Outcome of the shared post-compaction safe point (pre-request Codex
+/// image-budget auto-compaction and model-requested compaction).
+enum PostCompactionFlow {
+    /// Continue this turn to the next provider request.
+    Continue,
+    /// End this turn; the outer loop consumes queued FIFO work.
+    BreakTurn,
+    /// The runner finalized or terminated: return from `run`.
+    Return,
+}
+
 enum PendingCommand {
     AgentMessage {
         source: String,
@@ -4850,6 +4861,56 @@ impl SessionRunner {
         }
     }
 
+    /// Post-compaction safe point shared by the pre-request Codex image-budget
+    /// auto-compaction and the model-requested compaction: asynchronous
+    /// answers and subagent completions that arrived while the compaction was
+    /// in flight are committed here, and a command queued during it is FIFO
+    /// work that must run before the old automatic request (`Steering::None`
+    /// only means no Cancel arrived). A Goal driver hands a regular reaction
+    /// off to a Background turn instead of consuming fresh ingress itself.
+    async fn post_compaction_safe_point(
+        &mut self,
+        goal_turn: bool,
+        human_required_continuation: bool,
+    ) -> PostCompactionFlow {
+        if let Err(error) = self.commit_answers().await {
+            self.terminate(SessionResult::Failed(format!("{error:#}")), Vec::new())
+                .await;
+            return PostCompactionFlow::Return;
+        }
+        if let Err(error) = self.commit_backgrounds().await {
+            self.terminate(SessionResult::Failed(format!("{error:#}")), Vec::new())
+                .await;
+            return PostCompactionFlow::Return;
+        }
+        // A command queued while the compaction was in flight (or during the
+        // answer/background safe point) is FIFO work: it must be processed
+        // before this old automatic request, exactly like the post-tool-batch
+        // safe point.
+        let steering = self.drain_ready_commands();
+        self.publish_web_attaches();
+        if steering != Steering::None {
+            self.shared
+                .lock()
+                .unwrap()
+                .emit_presentation(AgentEvent::Display("turn cancelled".into()));
+            if self.release_after_preempt(steering).await {
+                return PostCompactionFlow::Return;
+            }
+            return PostCompactionFlow::BreakTurn;
+        }
+        if self.has_work() {
+            self.defer_turn_for_queued_work(goal_turn, human_required_continuation, true)
+                .await;
+            return PostCompactionFlow::BreakTurn;
+        }
+        if goal_turn && !human_required_continuation && self.pending_regular_reaction {
+            self.arm_background_turn();
+            return PostCompactionFlow::BreakTurn;
+        }
+        PostCompactionFlow::Continue
+    }
+
     /// Pop the contiguous leading Prompt commands as one batch. The commands
     /// themselves are returned (no parallel tuples): `commit_user_batch`
     /// consumes the same `PendingCommand::Prompt { text, queued, images }`
@@ -5596,7 +5657,92 @@ impl SessionRunner {
                 {
                     break 'turn;
                 }
-                // This is the regular-request linearization point. A prompt
+                // Codex image-budget pre-request safe point: user images
+                // from a newly committed prompt and tool images (including
+                // video frames) from the last tool batch were added AFTER
+                // the most recent provider input, so its reported usage does
+                // not cover them. The NEXT provider request will carry them:
+                // when their local patch estimate pushes the request over
+                // the 80% threshold, compact here — after every sibling tool
+                // result / durable ingress is committed and before the
+                // request — instead of letting the provider reject it.
+                let auto_compaction_allowed = !goal_turn
+                    || human_required_continuation
+                    || self.goal_continuation_allows_compaction();
+                if auto_compaction_allowed && self.agent.take_image_auto_compact_request() {
+                    self.shared
+                        .lock()
+                        .unwrap()
+                        .emit_presentation(AgentEvent::Display(
+                            "──── auto-compacting… ────".into(),
+                        ));
+                    match self
+                        .compact_operation(
+                            CompactionSource::Auto,
+                            goal_turn && !human_required_continuation,
+                        )
+                        .await
+                    {
+                        OperationFlow::Done(steering, committed) => {
+                            if steering != Steering::None {
+                                self.shared
+                                    .lock()
+                                    .unwrap()
+                                    .emit_presentation(AgentEvent::Display(
+                                        "turn cancelled".into(),
+                                    ));
+                                if self.release_after_preempt(steering).await {
+                                    return;
+                                }
+                                break 'turn;
+                            }
+                            // A failed charged auto-compaction ends this
+                            // automatic Goal turn; ordinary turns commit the
+                            // error and keep working.
+                            if !committed && goal_turn && !human_required_continuation {
+                                break 'turn;
+                            }
+                            // Completion, asynchronous-question answers and
+                            // queued commands may arrive while the compaction
+                            // was in flight; `Steering::None` only means no
+                            // Cancel arrived. Reuse the requested-compaction
+                            // safe point before the next provider call.
+                            match self
+                                .post_compaction_safe_point(goal_turn, human_required_continuation)
+                                .await
+                            {
+                                PostCompactionFlow::Continue => {}
+                                PostCompactionFlow::BreakTurn => break 'turn,
+                                PostCompactionFlow::Return => return,
+                            }
+                            // The compaction may have spent the last charged
+                            // tokens or lost usage, which stops the automatic
+                            // driver before the next provider call.
+                            if goal_turn && !human_required_continuation {
+                                if self.goal_continuation_token_exhausted() {
+                                    self.stop_goal_continuation("token budget exhausted").await;
+                                    break 'turn;
+                                }
+                                if self.goal_continuation_usage_unavailable {
+                                    break 'turn;
+                                }
+                            }
+                        }
+                        OperationFlow::Released(steering) => {
+                            if self.release_after_preempt(steering).await {
+                                return;
+                            }
+                            break 'turn;
+                        }
+                        OperationFlow::Finished => return,
+                    }
+                }
+                // This is the regular-request linearization point. It runs
+                // AFTER the pre-request image compaction: that await may
+                // commit asynchronous answers/completions, queue FIFO work,
+                // or end the turn, so consuming request-boundary state before
+                // it would count an abandoned attempt or leave a reaction
+                // armed after the request already carried it. A prompt
                 // coalesces fresh ingress; Background is its empty request.
                 // A resumed accepted answer is ordinary human-required work,
                 // not a Goal call, and consumes ingress already committed
@@ -6628,56 +6774,13 @@ impl SessionRunner {
                             // requested-compaction path goes straight back to
                             // await_round, so this is its only safe point
                             // between the compaction and that request.
-                            if let Err(error) = self.commit_answers().await {
-                                self.terminate(
-                                    SessionResult::Failed(format!("{error:#}")),
-                                    Vec::new(),
-                                )
-                                .await;
-                                return;
-                            }
-                            if let Err(error) = self.commit_backgrounds().await {
-                                self.terminate(
-                                    SessionResult::Failed(format!("{error:#}")),
-                                    Vec::new(),
-                                )
-                                .await;
-                                return;
-                            }
-                            // A command queued while the compaction was in
-                            // flight (or during the answer/background safe
-                            // point) is FIFO work: it must be processed before
-                            // this old automatic request, exactly like the
-                            // post-tool-batch safe point.
-                            let steering = self.drain_ready_commands();
-                            self.publish_web_attaches();
-                            if steering != Steering::None {
-                                self.shared
-                                    .lock()
-                                    .unwrap()
-                                    .emit_presentation(AgentEvent::Display(
-                                        "turn cancelled".into(),
-                                    ));
-                                if self.release_after_preempt(steering).await {
-                                    return;
-                                }
-                                break 'turn;
-                            }
-                            if self.has_work() {
-                                self.defer_turn_for_queued_work(
-                                    goal_turn,
-                                    human_required_continuation,
-                                    true,
-                                )
-                                .await;
-                                break 'turn;
-                            }
-                            if goal_turn
-                                && !human_required_continuation
-                                && self.pending_regular_reaction
+                            match self
+                                .post_compaction_safe_point(goal_turn, human_required_continuation)
+                                .await
                             {
-                                self.arm_background_turn();
-                                break 'turn;
+                                PostCompactionFlow::Continue => {}
+                                PostCompactionFlow::BreakTurn => break 'turn,
+                                PostCompactionFlow::Return => return,
                             }
                         }
                         OperationFlow::Released(steering) => {

@@ -1,5 +1,5 @@
-//! Image decoding/processing shared by `read_image` (crop + downscale) and
-//! `compare_images` (pixel diff).
+//! Image decoding/processing shared by `read_image` (crop + downscale),
+//! `compare_images` (pixel diff), and Codex prompt-image preparation.
 //!
 //! Boundaries this module keeps on purpose:
 //! - Decoding is bounded twice: a 10 MiB *input* file is not a promise about
@@ -22,8 +22,10 @@
 
 use super::*;
 
+use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use image::{ExtendedColorType, ImageEncoder, ImageFormat, Rgba, RgbaImage};
@@ -446,14 +448,22 @@ fn fit_width(width: u32, height: u32, max_width: u32) -> (u32, u32) {
     (max_width, u32::try_from(scaled).unwrap_or(u32::MAX))
 }
 
+/// The existing safe decode dimension gate, shared by `decode_rgba8` and the
+/// Codex budget estimate so both agree on which headers cannot be decoded.
+fn decode_dimensions_fit(width: u32, height: u32) -> bool {
+    width <= MAX_DECODE_SIDE
+        && height <= MAX_DECODE_SIDE
+        && u64::from(width) * u64::from(height) <= MAX_DECODE_PIXELS
+}
+
 /// Decode the first frame of a supported image to RGBA8, bounded by the
 /// header dimension cap and the decoder allocation limit.
 fn decode_rgba8(bytes: &[u8], path: &str) -> Result<RgbaImage, String> {
     let (width, height) = reader(bytes, path)?
         .into_dimensions()
         .map_err(|error| format!("cannot read the image header of {path}: {error}"))?;
-    let pixels = u64::from(width) * u64::from(height);
-    if width > MAX_DECODE_SIDE || height > MAX_DECODE_SIDE || pixels > MAX_DECODE_PIXELS {
+    if !decode_dimensions_fit(width, height) {
+        let pixels = u64::from(width) * u64::from(height);
         return Err(format!(
             "image {path} is {width}x{height} ({pixels} pixels), exceeding the decode limit of {MAX_DECODE_SIDE} pixels per side and {MAX_DECODE_PIXELS} pixels total (the whole image is decoded before `crop` runs, so a crop cannot make it fit); downscale it outside the agent and read the smaller copy"
         ));
@@ -510,6 +520,253 @@ fn encode_png(image: &RgbaImage, path: &str) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(png)
+}
+
+/// Codex's unified Original prompt-image limits: at most 6000 px per side
+/// and at most 10000 patches of 32x32 px.
+const CODEX_IMAGE_MAX_DIMENSION: u32 = 6000;
+const CODEX_IMAGE_MAX_PATCHES: u64 = 10_000;
+const CODEX_IMAGE_PATCH_SIZE: u32 = 32;
+
+/// At most this many prepared images stay in the in-memory Codex cache.
+const CODEX_IMAGE_CACHE_MAX_ENTRIES: usize = 16;
+/// Total prepared bytes retained by the in-memory Codex cache (same bound
+/// as the official Codex prompt-image cache).
+const CODEX_IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+type CachedCodexImage = (String, Vec<u8>);
+
+/// Small bounded in-memory cache of successfully converted Codex derivatives,
+/// keyed by the original content hash. It is never persisted, never replaces
+/// the original cache entry, and every call still validates the original
+/// through [`read_reference`] before consulting it.
+type CodexImageCache = Mutex<VecDeque<(String, CachedCodexImage)>>;
+
+static CODEX_IMAGE_CACHE: CodexImageCache = Mutex::new(VecDeque::new());
+
+/// Prepare one stored image for the ChatGPT Codex subscription wire,
+/// returning the actual MIME type and the model-use bytes.
+///
+/// The original cached image is never modified or replaced. Every call first
+/// validates the original entry (hash shape, regular file, size cap, content
+/// hash); a missing or corrupt original returns `None`. The image header is
+/// then read with [`reader`] for dimensions only: an image that already fits
+/// Codex's unified Original limits (max side 6000 px, max 10000 patches of
+/// 32x32 px) is passed through byte-for-byte with its content-sniffed MIME,
+/// without decoding or caching. Only an over-limit image is decoded,
+/// proportionally downscaled (never enlarged) and re-encoded (PNG/JPEG/WebP
+/// keep their format, GIF and other over-limit sources become PNG); only that
+/// successfully converted derivative is cached in a small bounded in-memory
+/// cache keyed by `image.hash`. When dimensions exceed the existing safe
+/// decode limits or decoding/conversion is otherwise unsupported, the
+/// original bytes and their actual/declared MIME are preserved without
+/// caching them. No configuration, `detail` field, or
+/// persistent protocol is added: preparation happens only on this side of
+/// the model call.
+pub fn prepare_codex_image(
+    store: Option<&Path>,
+    image: &crate::agent::ImagePart,
+) -> Option<(String, Vec<u8>)> {
+    let original = read_reference(store, image).ok()?;
+    if let Some(cached) = codex_cache_get(&image.hash) {
+        return Some(cached);
+    }
+    let sniffed = image::guess_format(&original).ok();
+    let source_mime = sniffed
+        .and_then(codex_mime_from_format)
+        .map(str::to_owned)
+        .unwrap_or_else(|| image.mime.clone());
+    let Some((width, height)) = codex_dimensions(&original, &image.hash) else {
+        // Unknown bytes / unreadable header: keep the original bytes and the
+        // actual (or declared) MIME, and never cache a guessed derivative.
+        return Some((source_mime, original));
+    };
+    if codex_dimensions_fit(width, height) {
+        return Some((source_mime, original));
+    }
+    if !decode_dimensions_fit(width, height) {
+        // Beyond the existing safe decode bounds: preparation preserves the
+        // original bytes unchanged, so the model sees the original size.
+        return Some((source_mime, original));
+    }
+    let rgba = match decode_rgba8(&original, &image.hash) {
+        Ok(rgba) => rgba,
+        Err(_) => return Some((source_mime, original)),
+    };
+    let (width, height) = rgba.dimensions();
+    let (target_width, target_height) = codex_target_dimensions(width, height);
+    if (target_width, target_height) == (width, height) {
+        return Some((source_mime, original));
+    }
+    let resized = image::imageops::resize(
+        &rgba,
+        target_width,
+        target_height,
+        image::imageops::FilterType::Triangle,
+    );
+    let target_format = match sniffed {
+        Some(ImageFormat::Png) => ImageFormat::Png,
+        Some(ImageFormat::Jpeg) => ImageFormat::Jpeg,
+        Some(ImageFormat::WebP) => ImageFormat::WebP,
+        _ => ImageFormat::Png,
+    };
+    let Some((mime, bytes)) = encode_codex_image(&resized, target_format) else {
+        return Some((source_mime, original));
+    };
+    codex_cache_put(image.hash.clone(), (mime.clone(), bytes.clone()));
+    Some((mime, bytes))
+}
+
+/// Estimate the local Codex prompt-image patch count for one stored image:
+/// `ceil(width / 32) * ceil(height / 32)` at the target dimensions derived
+/// from the ORIGINAL header dimensions using the same limits as
+/// [`prepare_codex_image`], or at the original header dimensions themselves
+/// when the image exceeds the existing safe decode limits (preparation then
+/// preserves it unchanged, e.g. 5000x5000 counts 24649 patches). This reads
+/// only the validated header dimensions: it never decodes, transcodes, or
+/// copies a prepared image just to estimate.
+///
+/// This is ONLY a local size-based patch-count estimate for budgeting, not
+/// the official provider tokenizer, prompt-detail rule, or billing math: no
+/// `detail` field is added or assumed, and an image with no explicit original
+/// detail keeps this same size-based estimate rather than an official
+/// upcharge. Unknown or unreadable dimensions measure as `0` (an explicit
+/// underestimate).
+pub fn codex_image_tokens(store: Option<&Path>, image: &crate::agent::ImagePart) -> u64 {
+    let Ok(original) = read_reference(store, image) else {
+        return 0;
+    };
+    let Some((width, height)) = codex_dimensions(&original, &image.hash) else {
+        return 0;
+    };
+    let (width, height) = if decode_dimensions_fit(width, height) {
+        codex_target_dimensions(width, height)
+    } else {
+        // Over the existing safe decode limits: prepare_codex_image keeps the
+        // original bytes unchanged, so measure the original dimensions.
+        (width, height)
+    };
+    codex_patch_count(width, height)
+}
+
+fn codex_patch_count(width: u32, height: u32) -> u64 {
+    if width == 0 || height == 0 {
+        return 0;
+    }
+    u64::from(width.div_ceil(CODEX_IMAGE_PATCH_SIZE))
+        * u64::from(height.div_ceil(CODEX_IMAGE_PATCH_SIZE))
+}
+
+fn codex_dimensions(bytes: &[u8], label: &str) -> Option<(u32, u32)> {
+    let (width, height) = reader(bytes, label).ok()?.into_dimensions().ok()?;
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn codex_mime_from_format(format: ImageFormat) -> Option<&'static str> {
+    match format {
+        ImageFormat::Png => Some("image/png"),
+        ImageFormat::Jpeg => Some("image/jpeg"),
+        ImageFormat::WebP => Some("image/webp"),
+        ImageFormat::Gif => Some("image/gif"),
+        _ => None,
+    }
+}
+
+fn codex_dimensions_fit(width: u32, height: u32) -> bool {
+    width <= CODEX_IMAGE_MAX_DIMENSION
+        && height <= CODEX_IMAGE_MAX_DIMENSION
+        && codex_patch_count(width, height) <= CODEX_IMAGE_MAX_PATCHES
+}
+
+/// The official unified Original resize math: first cap the longest side at
+/// 6000 px, then (if the patch grid is still over 10000) shrink by area and
+/// round the scaled patch grid down. Never enlarges.
+fn codex_target_dimensions(width: u32, height: u32) -> (u32, u32) {
+    let width = width.max(1);
+    let height = height.max(1);
+    if codex_dimensions_fit(width, height) {
+        return (width, height);
+    }
+
+    let max_dimension_scale =
+        (f64::from(CODEX_IMAGE_MAX_DIMENSION) / f64::from(width.max(height))).min(1.0);
+    let width = ((f64::from(width) * max_dimension_scale).round() as u32).max(1);
+    let height = ((f64::from(height) * max_dimension_scale).round() as u32).max(1);
+    if codex_dimensions_fit(width, height) {
+        return (width, height);
+    }
+
+    let width_f64 = f64::from(width);
+    let height_f64 = f64::from(height);
+    let patch_size = f64::from(CODEX_IMAGE_PATCH_SIZE);
+    let mut scale =
+        (patch_size * patch_size * CODEX_IMAGE_MAX_PATCHES as f64 / width_f64 / height_f64).sqrt();
+    let scaled_patches_wide = width_f64 * scale / patch_size;
+    let scaled_patches_high = height_f64 * scale / patch_size;
+    scale *= (scaled_patches_wide.floor() / scaled_patches_wide)
+        .min(scaled_patches_high.floor() / scaled_patches_high);
+
+    (
+        ((width_f64 * scale).floor() as u32).max(1),
+        ((height_f64 * scale).floor() as u32).max(1),
+    )
+}
+
+/// Re-encode a downscaled image in `format` (JPEG 85 / lossless WebP / PNG),
+/// returning the actual MIME and bytes. Metadata is not carried over, like
+/// `read_image` processing; `None` lets the caller preserve the original.
+fn encode_codex_image(image: &RgbaImage, format: ImageFormat) -> Option<(String, Vec<u8>)> {
+    let (width, height) = image.dimensions();
+    let mut bytes = Vec::new();
+    match format {
+        ImageFormat::Jpeg => {
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 85)
+                .encode_image(image)
+                .ok()?;
+            Some(("image/jpeg".to_owned(), bytes))
+        }
+        ImageFormat::WebP => {
+            image::codecs::webp::WebPEncoder::new_lossless(&mut bytes)
+                .write_image(image.as_raw(), width, height, ExtendedColorType::Rgba8)
+                .ok()?;
+            Some(("image/webp".to_owned(), bytes))
+        }
+        _ => {
+            image::codecs::png::PngEncoder::new(&mut bytes)
+                .write_image(image.as_raw(), width, height, ExtendedColorType::Rgba8)
+                .ok()?;
+            Some(("image/png".to_owned(), bytes))
+        }
+    }
+}
+
+fn codex_cache_get(hash: &str) -> Option<CachedCodexImage> {
+    let mut cache = CODEX_IMAGE_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let index = cache.iter().position(|(key, _)| key == hash)?;
+    let entry = cache.remove(index)?;
+    let found = entry.1.clone();
+    cache.push_back(entry);
+    Some(found)
+}
+
+fn codex_cache_put(hash: String, entry: CachedCodexImage) {
+    if entry.1.len() > CODEX_IMAGE_CACHE_MAX_BYTES {
+        return;
+    }
+    let mut cache = CODEX_IMAGE_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.retain(|(key, _)| key != &hash);
+    cache.push_back((hash, entry));
+    let mut bytes: usize = cache.iter().map(|(_, (_, bytes))| bytes.len()).sum();
+    while cache.len() > CODEX_IMAGE_CACHE_MAX_ENTRIES || bytes > CODEX_IMAGE_CACHE_MAX_BYTES {
+        let Some((_, (_, evicted))) = cache.pop_front() else {
+            break;
+        };
+        bytes = bytes.saturating_sub(evicted.len());
+    }
 }
 
 /// Result of a same-size pixel comparison.
@@ -776,6 +1033,263 @@ mod tests {
         assert!(
             !error.contains(&(crate::agent::IMAGE_MAX_BYTES + 1).to_string()),
             "{error}"
+        );
+    }
+
+    fn png_for_test(width: u32, height: u32, color: Rgba<u8>) -> Vec<u8> {
+        encode_png(&RgbaImage::from_pixel(width, height, color), "test").unwrap()
+    }
+
+    fn png_crc(type_bytes: &[u8], data: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in type_bytes.iter().chain(data) {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// A tiny PNG carrying only enough header/IDAT framing for dimension
+    /// probing: never decoded, so an over-limit 5000x5000 test allocates no
+    /// pixel buffer.
+    fn png_header_only(width: u32, height: u32) -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&png_crc(b"IHDR", &ihdr).to_be_bytes());
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.extend_from_slice(&png_crc(b"IDAT", &[]).to_be_bytes());
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&png_crc(b"IEND", &[]).to_be_bytes());
+        png
+    }
+
+    fn store_codex_image(
+        temp: &tempfile::TempDir,
+        bytes: &[u8],
+        mime: &str,
+    ) -> (PathBuf, crate::agent::ImagePart) {
+        let store = temp.path().join("images");
+        let hash = crate::agent::store_image_bytes(&store, bytes).unwrap();
+        (
+            store,
+            crate::agent::ImagePart {
+                hash,
+                mime: mime.into(),
+            },
+        )
+    }
+
+    fn store_entries(store: &Path) -> Vec<String> {
+        let mut entries: Vec<String> = std::fs::read_dir(store)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    #[test]
+    fn codex_prepare_downscales_large_image_and_preserves_original() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = png_for_test(3500, 3500, Rgba([12, 34, 56, 255]));
+        let original_hash = crate::agent::image_sha256(&original);
+        let (store, part) = store_codex_image(&temp, &original, "image/png");
+        assert_eq!(part.hash, original_hash);
+
+        // Budget comes straight from the header + target dimensions.
+        assert_eq!(codex_image_tokens(Some(&store), &part), 100 * 100);
+
+        let (mime, bytes) = prepare_codex_image(Some(&store), &part).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_ne!(bytes, original);
+        assert_eq!(image::guess_format(&bytes).unwrap(), ImageFormat::Png);
+        let (width, height) = reader(&bytes, "prepared")
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        assert_eq!((width, height), codex_target_dimensions(3500, 3500));
+        assert_eq!((width, height), (3200, 3200));
+        assert!(width <= CODEX_IMAGE_MAX_DIMENSION && height <= CODEX_IMAGE_MAX_DIMENSION);
+        assert!(codex_patch_count(width, height) <= CODEX_IMAGE_MAX_PATCHES);
+        assert_eq!(codex_image_tokens(Some(&store), &part), 100 * 100);
+
+        // Repeated calls are stable.
+        let (mime_again, bytes_again) = prepare_codex_image(Some(&store), &part).unwrap();
+        assert_eq!((mime_again, bytes_again), (mime, bytes));
+
+        // The original bytes remain readable through the unchanged validator,
+        // the original ImagePart is untouched, and nothing new was persisted.
+        assert_eq!(read_reference(Some(&store), &part).unwrap(), original);
+        assert_eq!(
+            crate::agent::load_image_bytes(Some(&store), &part.hash).unwrap(),
+            original
+        );
+        assert_eq!(store_entries(&store), vec![part.hash.clone()]);
+        assert_eq!(part.hash, original_hash);
+        assert_eq!(part.mime, "image/png");
+    }
+
+    #[test]
+    fn codex_prepare_caps_max_side_without_upscaling() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = png_for_test(6500, 100, Rgba([1, 2, 3, 255]));
+        let (store, part) = store_codex_image(&temp, &original, "image/png");
+
+        let (mime, bytes) = prepare_codex_image(Some(&store), &part).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_ne!(bytes, original);
+        let (width, height) = reader(&bytes, "prepared")
+            .unwrap()
+            .into_dimensions()
+            .unwrap();
+        assert_eq!((width, height), codex_target_dimensions(6500, 100));
+        assert_eq!(width, CODEX_IMAGE_MAX_DIMENSION);
+        assert!(height <= 100, "must not upscale the short side: {height}");
+        assert_eq!(
+            codex_image_tokens(Some(&store), &part),
+            codex_patch_count(width, height)
+        );
+        assert_eq!(read_reference(Some(&store), &part).unwrap(), original);
+    }
+
+    #[test]
+    fn codex_images_over_decode_limits_fall_back_and_budget_original_patches() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = png_header_only(5000, 5000);
+        assert!(
+            original.len() < 1024,
+            "test must not allocate a 5000x5000 image"
+        );
+        let (store, part) = store_codex_image(&temp, &original, "image/png");
+
+        // 5000x5000 is over the existing 16,000,000-pixel decode limit, so
+        // preparation falls back to the original bytes and the budget counts
+        // the ORIGINAL 157x157 patches, not a hypothetical 10000-patch resize.
+        assert_eq!(codex_patch_count(5000, 5000), 24649);
+        assert_eq!(codex_image_tokens(Some(&store), &part), 24649);
+        let (mime, bytes) = prepare_codex_image(Some(&store), &part).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, original);
+        assert_eq!(codex_image_tokens(Some(&store), &part), 24649);
+        assert_eq!(read_reference(Some(&store), &part).unwrap(), original);
+
+        // The per-side decode cap (12000 px) is shared the same way.
+        let wide = png_header_only(12_001, 1);
+        let (store, wide_part) = store_codex_image(&temp, &wide, "image/png");
+        assert_eq!(codex_image_tokens(Some(&store), &wide_part), 376);
+        let (mime, bytes) = prepare_codex_image(Some(&store), &wide_part).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, wide);
+    }
+
+    #[test]
+    fn codex_prepare_passes_through_fitting_images_and_reports_actual_mime() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // Content sniffing wins over a mismatched declared ImagePart.mime.
+        let png = png_for_test(33, 33, Rgba([7, 8, 9, 255]));
+        let (store, png_part) = store_codex_image(&temp, &png, "image/jpeg");
+        let (mime, bytes) = prepare_codex_image(Some(&store), &png_part).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, png);
+        assert_eq!(
+            png_part.mime, "image/jpeg",
+            "input ImagePart stays unchanged"
+        );
+        assert_eq!(codex_image_tokens(Some(&store), &png_part), 2 * 2);
+        let (mime_again, bytes_again) = prepare_codex_image(Some(&store), &png_part).unwrap();
+        assert_eq!((mime_again, bytes_again), (mime, bytes));
+
+        // A fitting JPEG is passed through byte-for-byte with its real MIME.
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+            .encode_image(&RgbaImage::from_pixel(64, 64, Rgba([90, 80, 70, 255])))
+            .unwrap();
+        let (store, jpeg_part) = store_codex_image(&temp, &jpeg, "image/jpeg");
+        let (mime, bytes) = prepare_codex_image(Some(&store), &jpeg_part).unwrap();
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(bytes, jpeg);
+        assert_eq!(codex_image_tokens(Some(&store), &jpeg_part), 2 * 2);
+
+        // A 1x1 image still counts as one patch.
+        let tiny = png_for_test(1, 1, Rgba([0, 0, 0, 255]));
+        let (store, tiny_part) = store_codex_image(&temp, &tiny, "image/png");
+        assert_eq!(codex_image_tokens(Some(&store), &tiny_part), 1);
+    }
+
+    #[test]
+    fn codex_prepare_validates_original_and_scales_cached_derivative() {
+        let temp = tempfile::tempdir().unwrap();
+        // Over-limit, so a successfully converted derivative is cached.
+        let original = png_for_test(6500, 100, Rgba([44, 55, 66, 255]));
+        let (store, part) = store_codex_image(&temp, &original, "image/png");
+        let file = store.join(&part.hash);
+        let first = prepare_codex_image(Some(&store), &part).unwrap();
+        let expected_tokens = codex_patch_count(
+            codex_target_dimensions(6500, 100).0,
+            codex_target_dimensions(6500, 100).1,
+        );
+        assert_eq!(codex_image_tokens(Some(&store), &part), expected_tokens);
+
+        // A cached derivative is never served once the original disappears.
+        std::fs::remove_file(&file).unwrap();
+        assert!(prepare_codex_image(Some(&store), &part).is_none());
+        assert_eq!(codex_image_tokens(Some(&store), &part), 0);
+
+        // Restoring the original recovers the same result.
+        std::fs::write(&file, &original).unwrap();
+        assert_eq!(prepare_codex_image(Some(&store), &part).unwrap(), first);
+        assert_eq!(codex_image_tokens(Some(&store), &part), expected_tokens);
+
+        // Corrupt content under the same hash also fails validation.
+        std::fs::write(&file, b"corrupt bytes").unwrap();
+        assert!(prepare_codex_image(Some(&store), &part).is_none());
+        assert_eq!(codex_image_tokens(Some(&store), &part), 0);
+        std::fs::write(&file, &original).unwrap();
+        assert_eq!(prepare_codex_image(Some(&store), &part).unwrap(), first);
+
+        // No store / invalid hash: None and 0.
+        assert!(prepare_codex_image(None, &part).is_none());
+        assert_eq!(codex_image_tokens(None, &part), 0);
+        let bad_part = reference_part("../../etc/passwd");
+        assert!(prepare_codex_image(Some(&store), &bad_part).is_none());
+        assert_eq!(codex_image_tokens(Some(&store), &bad_part), 0);
+        assert_eq!(read_reference(Some(&store), &part).unwrap(), original);
+    }
+
+    #[test]
+    fn codex_prepare_unknown_bytes_keep_declared_mime_without_cache_pollution() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("images");
+        let junk = b"not an image at all".to_vec();
+        let hash = crate::agent::store_image_bytes(&store, &junk).unwrap();
+
+        // The same unknown bytes declared with different MIME types each
+        // return their own declared MIME: no guessed/unknown result is cached.
+        for mime in ["image/png", "image/jpeg", "image/webp"] {
+            let part = crate::agent::ImagePart {
+                hash: hash.clone(),
+                mime: mime.into(),
+            };
+            let (prepared_mime, bytes) = prepare_codex_image(Some(&store), &part).unwrap();
+            assert_eq!(prepared_mime, mime);
+            assert_eq!(bytes, junk);
+            assert_eq!(codex_image_tokens(Some(&store), &part), 0);
+        }
+        assert_eq!(
+            read_reference(Some(&store), &reference_part(&hash)).unwrap(),
+            junk
         );
     }
 

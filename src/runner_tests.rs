@@ -27413,3 +27413,586 @@ async fn withdrawn_capability_re_defers_released_prompt_preserving_order_without
     );
     assert_eq!(committed.len(), 2);
 }
+
+// ── Codex subscription image budget: pre-request auto-compaction trigger.
+//
+// A 320x320 PNG is 10x10 = 100 Codex 32px patches. With a 1000-token context
+// window the 80% threshold is 800 tokens; the retained image budget is 250.
+
+fn codex_budget_store_image(store: &std::path::Path, seed: u8) -> ImagePart {
+    use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+    let image = RgbaImage::from_pixel(320, 320, Rgba([seed, seed.wrapping_mul(5), 9, 255]));
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(image.as_raw(), 320, 320, ExtendedColorType::Rgba8)
+        .unwrap();
+    let hash = crate::agent::store_image_bytes(store, &bytes).unwrap();
+    ImagePart {
+        hash,
+        mime: "image/png".into(),
+    }
+}
+
+struct CodexBudgetRunnerModel {
+    replies: VecDeque<(AssistantMessage, Option<Usage>)>,
+    calls: Arc<Mutex<Vec<Vec<Message>>>>,
+    image_budget: bool,
+    /// Optional gate on the compaction summarization call so a test can queue
+    /// work / deliver an answer while the pre-request image compaction is in
+    /// flight.
+    compaction_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+}
+
+#[async_trait]
+impl Model for CodexBudgetRunnerModel {
+    fn supports_vision(&self) -> bool {
+        true
+    }
+
+    fn uses_codex_image_budget(&self) -> bool {
+        self.image_budget
+    }
+
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+        _: &[ToolSpec],
+        _: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        self.calls.lock().unwrap().push(messages.to_vec());
+        let is_compaction = matches!(
+            messages.last(),
+            Some(Message::User { content, .. })
+                if content.contains("Summarize the earlier conversation")
+        );
+        if is_compaction && let Some((entered, release)) = &self.compaction_gate {
+            entered.notify_one();
+            release.notified().await;
+        }
+        Ok(self.replies.pop_front().expect("unexpected model call"))
+    }
+}
+
+/// `keep_alive` that also returns an image attachment (a tool image, like
+/// `read_image` or a `read_video` frame).
+struct ImageResultTool {
+    image: ImagePart,
+}
+
+#[async_trait]
+impl Tool for ImageResultTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "keep_alive".into(),
+            description: "test only".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }
+    }
+
+    async fn execute(&self, _: Value) -> Result<ToolOutput, String> {
+        Ok(ToolOutput {
+            content: "[image read: budget.png]".into(),
+            images: vec![self.image.clone()],
+            audios: Vec::new(),
+            background_started: false,
+        })
+    }
+}
+
+fn codex_budget_prior_history() -> Vec<SessionEntry> {
+    let mut history: Vec<SessionEntry> = (0..15)
+        .flat_map(|index| {
+            [
+                SessionEntry::from(Message::User {
+                    content: format!("prior question {index}"),
+                    images: vec![],
+                    audios: Vec::new(),
+                    videos: Vec::new(),
+                }),
+                SessionEntry::from(Message::Assistant(AssistantMessage {
+                    content: Some(format!("prior answer {index}")),
+                    tool_calls: vec![],
+                    reasoning: None,
+                })),
+            ]
+        })
+        .collect();
+    history.extend([
+        Message::User {
+            content: "old question".into(),
+            images: vec![],
+            audios: Vec::new(),
+            videos: Vec::new(),
+        }
+        .into(),
+        Message::Assistant(AssistantMessage {
+            content: Some("old answer".into()),
+            tool_calls: vec![],
+            reasoning: None,
+        })
+        .into(),
+    ]);
+    history
+}
+
+fn codex_budget_usage(input_tokens: u64, output_tokens: u64) -> Option<Usage> {
+    Some(Usage {
+        input_tokens,
+        output_tokens,
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn codex_image_budget_compacts_before_the_next_request_carrying_new_tool_images() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let image = codex_budget_store_image(&store, 71);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let model = CodexBudgetRunnerModel {
+        replies: vec![
+            (
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "call-1".into(),
+                        name: "keep_alive".into(),
+                        arguments: "{}".into(),
+                    }],
+                    reasoning: None,
+                },
+                codex_budget_usage(700, 10),
+            ),
+            (
+                AssistantMessage {
+                    content: Some(
+                        "Image-budget compaction summary: the earlier conversation is condensed."
+                            .into(),
+                    ),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+                codex_budget_usage(50, 20),
+            ),
+            (
+                AssistantMessage {
+                    content: Some("done".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+                // 750 is below the 800 threshold; if the carried image were
+                // billed a second time this would be 850 and re-trigger.
+                codex_budget_usage(750, 5),
+            ),
+        ]
+        .into(),
+        calls: calls.clone(),
+        image_budget: true,
+        compaction_gate: None,
+    };
+    let mut agent = Agent::new(
+        Box::new(model),
+        vec![Box::new(ImageResultTool {
+            image: image.clone(),
+        })],
+    );
+    agent.set_image_store_for_test(store.clone());
+    agent.set_context_window(1000);
+    agent.restore_history(codex_budget_prior_history());
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "codex-image-budget".into(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    let task = runner.start(Some("current question".into()));
+    let mut status = handle.status();
+    let result = wait_for_status(&mut status, |s| matches!(s, SessionStatus::Finished(_))).await;
+    assert_eq!(
+        result,
+        SessionStatus::Finished(SessionResult::Completed(Some("done".into())))
+    );
+    task.join().await.unwrap();
+
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            3,
+            "expected round 1, pre-request image compaction, round 2: {calls:?}"
+        );
+        assert!(
+            calls[1]
+                .last()
+                .is_some_and(|message| matches!(message, Message::User { content, .. } if content.contains("Summarize the earlier conversation"))),
+            "call 2 must be the compaction summary request"
+        );
+        assert!(
+            matches!(
+                &calls[2][0],
+                Message::User { content, .. }
+                    if content.starts_with("[compacted summary of earlier conversation]")
+            ),
+            "round 2 must open with the compaction summary: {:?}",
+            calls[2][0]
+        );
+        assert!(
+            calls[2].iter().any(|message| match message {
+                Message::User { images, .. } | Message::Tool { images, .. } =>
+                    images.contains(&image),
+                _ => false,
+            }),
+            "round 2 still carries the retained tool image: {:?}",
+            calls[2]
+        );
+        // Round 1 (before the tool ran) never carried the tool image.
+        assert!(calls[0].iter().all(|message| match message {
+            Message::User { images, .. } | Message::Tool { images, .. } => !images.contains(&image),
+            _ => true,
+        }));
+    }
+
+    // Exactly one persisted Compaction entry: the post-round check after
+    // round 2 sees 750 (< 800) and does not re-bill the carried image.
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "codex-image-budget")
+        .await
+        .unwrap();
+    let compactions = loaded
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry, SessionEntry::Compaction { .. }))
+        .count();
+    assert_eq!(
+        compactions, 1,
+        "the carried image must not trigger a second compaction"
+    );
+
+    // Usage events keep the provider's real reported numbers (never the
+    // image-adjusted decision estimate).
+    let usage_inputs: Vec<u64> = handle
+        .snapshot()
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::Usage { context_input, .. } => Some(*context_input),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        usage_inputs.contains(&700) && usage_inputs.contains(&750),
+        "raw provider inputs must be reported: {usage_inputs:?}"
+    );
+    assert!(
+        !usage_inputs.contains(&800) && !usage_inputs.contains(&850),
+        "image patches must never leak into reported usage: {usage_inputs:?}"
+    );
+}
+
+#[tokio::test]
+async fn codex_image_budget_pre_request_trigger_requires_the_wire_opt_in() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let image = codex_budget_store_image(&store, 72);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let model = CodexBudgetRunnerModel {
+        replies: vec![
+            (
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "call-1".into(),
+                        name: "keep_alive".into(),
+                        arguments: "{}".into(),
+                    }],
+                    reasoning: None,
+                },
+                codex_budget_usage(700, 10),
+            ),
+            (
+                AssistantMessage {
+                    content: Some("done".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+                codex_budget_usage(750, 5),
+            ),
+        ]
+        .into(),
+        calls: calls.clone(),
+        image_budget: false,
+        compaction_gate: None,
+    };
+    let mut agent = Agent::new(
+        Box::new(model),
+        vec![Box::new(ImageResultTool {
+            image: image.clone(),
+        })],
+    );
+    agent.set_image_store_for_test(store.clone());
+    agent.set_context_window(1000);
+    agent.restore_history(codex_budget_prior_history());
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "codex-image-budget-off".into(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    let task = runner.start(Some("current question".into()));
+    let mut status = handle.status();
+    let result = wait_for_status(&mut status, |s| matches!(s, SessionStatus::Finished(_))).await;
+    assert_eq!(
+        result,
+        SessionStatus::Finished(SessionResult::Completed(Some("done".into())))
+    );
+    task.join().await.unwrap();
+
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        2,
+        "without the Codex image-budget opt-in, 700 + image patches must not compact"
+    );
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "codex-image-budget-off")
+        .await
+        .unwrap();
+    assert!(
+        loaded
+            .entries
+            .iter()
+            .all(|entry| !matches!(entry, SessionEntry::Compaction { .. })),
+        "no auto-compaction without the wire opt-in"
+    );
+}
+
+/// A prompt queued while the pre-request image compaction is in flight is
+/// FIFO work: it owns the next turn instead of letting the old automatic
+/// request run first (`Steering::None` from the compaction says nothing about
+/// queued commands).
+#[tokio::test]
+async fn codex_image_budget_queued_prompt_during_compaction_preempts_the_old_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let image = codex_budget_store_image(&store, 73);
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let model = CodexBudgetRunnerModel {
+        replies: vec![
+            (
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![ToolCall {
+                        id: "call-1".into(),
+                        name: "keep_alive".into(),
+                        arguments: "{}".into(),
+                    }],
+                    reasoning: None,
+                },
+                codex_budget_usage(700, 10),
+            ),
+            (
+                assistant_reply(
+                    "Image-budget compaction summary: the earlier conversation is condensed.",
+                ),
+                codex_budget_usage(50, 20),
+            ),
+            (
+                assistant_reply("queued prompt answer"),
+                codex_budget_usage(750, 5),
+            ),
+            (
+                assistant_reply("unexpected old automatic request"),
+                codex_budget_usage(750, 5),
+            ),
+        ]
+        .into(),
+        calls: calls.clone(),
+        image_budget: true,
+        compaction_gate: Some((entered.clone(), release.clone())),
+    };
+    let mut agent = Agent::new(
+        Box::new(model),
+        vec![Box::new(ImageResultTool {
+            image: image.clone(),
+        })],
+    );
+    agent.set_image_store_for_test(store.clone());
+    agent.set_context_window(1000);
+    agent.restore_history(codex_budget_prior_history());
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "codex-image-budget-queued".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let task = runner.start(Some("current question".into()));
+    wait_for_notify(&entered, "image-budget compaction entry").await;
+    handle.prompt("queued during image compaction");
+    release.notify_one();
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::AssistantText(text) if text == "queued prompt answer"),
+    )
+    .await;
+    wait_for_status(&mut handle.status(), |status| {
+        matches!(status, SessionStatus::Idle)
+    })
+    .await;
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            3,
+            "initial round, image compaction, then the queued prompt turn; no old request: {calls:?}"
+        );
+        assert!(
+            calls[2].iter().any(|message| matches!(
+                message,
+                Message::User { content, .. } if content == "queued during image compaction"
+            )),
+            "the third request belongs to the queued prompt: {:?}",
+            calls[2]
+        );
+    }
+    assert!(
+        !handle.snapshot().iter().any(|event| matches!(
+            event,
+            AgentEvent::AssistantText(text) if text == "unexpected old automatic request"
+        )),
+        "the old automatic request must not run before the queued prompt"
+    );
+    drop(handle);
+    task.join().await.unwrap();
+}
+
+/// An asynchronous answer that arrives while the pre-request image compaction
+/// is in flight is committed at its completed safe point and carried by the
+/// next provider request; the reaction marker is consumed by that request (it
+/// runs after the compaction safe point), so no extra turn follows.
+#[tokio::test]
+async fn codex_image_budget_async_answer_during_compaction_lands_in_the_next_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let image = codex_budget_store_image(&store, 74);
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let model = CodexBudgetRunnerModel {
+        replies: vec![
+            (
+                AssistantMessage {
+                    content: None,
+                    tool_calls: vec![
+                        ToolCall {
+                            id: "ask1".into(),
+                            name: "request_user_input".into(),
+                            arguments: r#"{"async":true,"questions":[{"id":"q","prompt":"Q?"}]}"#
+                                .into(),
+                        },
+                        ToolCall {
+                            id: "call-1".into(),
+                            name: "keep_alive".into(),
+                            arguments: "{}".into(),
+                        },
+                    ],
+                    reasoning: None,
+                },
+                codex_budget_usage(700, 10),
+            ),
+            (
+                assistant_reply(
+                    "Image-budget compaction summary: the earlier conversation is condensed.",
+                ),
+                codex_budget_usage(50, 20),
+            ),
+            (assistant_reply("done"), codex_budget_usage(750, 5)),
+            (
+                assistant_reply("unexpected extra reaction request"),
+                codex_budget_usage(750, 5),
+            ),
+        ]
+        .into(),
+        calls: calls.clone(),
+        image_budget: true,
+        compaction_gate: Some((entered.clone(), release.clone())),
+    };
+    let mut agent = Agent::new(
+        Box::new(model),
+        vec![
+            Box::new(crate::tools::user_input::RequestUserInput),
+            Box::new(ImageResultTool {
+                image: image.clone(),
+            }),
+        ],
+    );
+    agent.set_image_store_for_test(store.clone());
+    agent.set_context_window(1000);
+    agent.restore_history(codex_budget_prior_history());
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "codex-image-budget-answer".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner = runner.with_user_input_allowed();
+    let task = runner.start(Some("current question".into()));
+    wait_for_notify(&entered, "image-budget compaction entry").await;
+    assert_eq!(
+        handle.submit_prompt_with_call_id(Some("ask1".into()), "A".into()),
+        PromptSubmission::Answered
+    );
+    release.notify_one();
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::AssistantText(text) if text == "done"),
+    )
+    .await;
+    wait_for_status(&mut handle.status(), |status| {
+        matches!(status, SessionStatus::Idle)
+    })
+    .await;
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            3,
+            "initial round, image compaction, then the next request carrying the answer: {calls:?}"
+        );
+        assert_eq!(
+            calls[2]
+                .iter()
+                .filter(|message| matches!(
+                    message,
+                    Message::User { content, .. } if content == &answer_notice("ask1", "Q?", "A")
+                ))
+                .count(),
+            1,
+            "the answer Notice must land in the next request exactly once: {:?}",
+            calls[2]
+        );
+    }
+    assert!(
+        !handle.snapshot().iter().any(|event| matches!(
+            event,
+            AgentEvent::AssistantText(text) if text == "unexpected extra reaction request"
+        )),
+        "the request must consume the reaction marker (no extra turn)"
+    );
+    let entries = SessionStore::Jsonl
+        .load(temp.path(), "codex-image-budget-answer")
+        .await
+        .unwrap()
+        .entries;
+    assert_eq!(
+        notice_texts(&entries),
+        vec![answer_notice("ask1", "Q?", "A")],
+        "the asynchronous answer commits exactly one durable Notice"
+    );
+    assert!(handle.pending_questions().is_empty());
+    drop(handle);
+    task.join().await.unwrap();
+}

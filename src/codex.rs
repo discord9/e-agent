@@ -14,6 +14,8 @@ use crate::agent::{
 use crate::codex_auth::CodexAuth;
 use crate::model::ImageRejection;
 
+mod websocket;
+
 const RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 
 /// Shared transient retry policy for model requests (both the codex wire here
@@ -169,13 +171,21 @@ enum ResponsesAuth {
     ApiKey { api_key: String },
 }
 
-#[derive(Clone)]
 pub struct CodexModel {
     client: reqwest::Client,
     auth: ResponsesAuth,
     model: String,
     pub(crate) reasoning_effort: Option<String>,
     endpoint: String,
+    /// WebSocket endpoint for the real ChatGPT subscription wire. `Some` only
+    /// for [`CodexModel::new`] and the local WS test constructor: API-key
+    /// endpoints and the legacy local HTTP test constructor stay HTTP-only.
+    websocket_endpoint: Option<String>,
+    /// The single live Responses WebSocket connection (and its incremental
+    /// baseline) owned by this model instance. Never shared across clones,
+    /// never persisted; taken out for the duration of a request so a
+    /// cancelled future drops the connection with it.
+    websocket: Option<Box<websocket::WsState>>,
     /// Whether the model accepts image input (responses wire builds
     /// `input_image` parts only for vision-capable models).
     vision: bool,
@@ -199,6 +209,42 @@ pub struct CodexModel {
     last_request_images: Vec<ImagePart>,
 }
 
+impl Clone for CodexModel {
+    /// Clone settings and auth, never the live WebSocket connection or its
+    /// incremental baseline: each model instance owns its own connection and
+    /// a cloned model (e.g. another session/subagent) must start clean.
+    fn clone(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            auth: self.auth.clone(),
+            model: self.model.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            endpoint: self.endpoint.clone(),
+            websocket_endpoint: self.websocket_endpoint.clone(),
+            websocket: None,
+            vision: self.vision,
+            audio: self.audio,
+            image_store: self.image_store.clone(),
+            audio_store: self.audio_store.clone(),
+            prompt_cache_key: self.prompt_cache_key.clone(),
+            last_request_images: self.last_request_images.clone(),
+        }
+    }
+}
+
+/// The Responses WebSocket endpoint is the same URL as the HTTP endpoint with
+/// the `https`/`http` scheme swapped for `wss`/`ws` (the official Codex
+/// `websocket_url_for_path` rule).
+fn websocket_url(http_url: &str) -> String {
+    if let Some(rest) = http_url.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = http_url.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        http_url.to_owned()
+    }
+}
+
 impl CodexModel {
     pub fn new(
         auth: CodexAuth,
@@ -213,6 +259,8 @@ impl CodexModel {
             model,
             reasoning_effort,
             endpoint: RESPONSES_URL.into(),
+            websocket_endpoint: Some(websocket_url(RESPONSES_URL)),
+            websocket: None,
             vision: false,
             audio: false,
             image_store: crate::agent::image_store_dir(),
@@ -241,6 +289,8 @@ impl CodexModel {
             model,
             reasoning_effort,
             endpoint: format!("{}/responses", base_url.trim_end_matches('/')),
+            websocket_endpoint: None,
+            websocket: None,
             vision: false,
             audio: false,
             image_store: crate::agent::image_store_dir(),
@@ -262,12 +312,12 @@ impl CodexModel {
     /// Agent's structured marker says so, moves the first System message to
     /// the static `developer` input item; the public API-key Responses body
     /// is unchanged.
-    fn responses_request<'a>(
-        &'a self,
+    fn responses_request(
+        &self,
         messages: &[Message],
         tools: &[ToolSpec],
         has_static_prefix: bool,
-    ) -> anyhow::Result<ResponsesRequest<'a>> {
+    ) -> anyhow::Result<ResponsesRequest> {
         let mut request = ResponsesRequest::from_internal(
             &self.model,
             self.reasoning_effort.as_deref(),
@@ -321,6 +371,8 @@ impl CodexModel {
             model: "codex".into(),
             reasoning_effort: Some("high".into()),
             endpoint,
+            websocket_endpoint: None,
+            websocket: None,
             vision: false,
             audio: false,
             image_store: crate::agent::image_store_dir(),
@@ -328,6 +380,15 @@ impl CodexModel {
             prompt_cache_key: None,
             last_request_images: Vec::new(),
         }
+    }
+
+    /// Test constructor for the ChatGPT subscription wire with a local WebSocket
+    /// endpoint (and a local HTTP endpoint for fallback captures).
+    #[cfg(test)]
+    fn with_websocket_endpoint(auth: CodexAuth, endpoint: String, websocket: String) -> Self {
+        let mut model = Self::with_endpoint(auth, endpoint);
+        model.websocket_endpoint = Some(websocket);
+        model
     }
 
     /// Test constructor for the API-key wire: the production
@@ -350,7 +411,7 @@ impl CodexModel {
 
     async fn send(
         &self,
-        request: &ResponsesRequest<'_>,
+        request: &ResponsesRequest,
         refresh: bool,
     ) -> anyhow::Result<(reqwest::Response, Option<String>)> {
         let (bearer, account_id) = match &self.auth {
@@ -443,7 +504,13 @@ impl Model for CodexModel {
     /// request identity. Only the ChatGPT Responses wire uses it.
     fn set_request_session_id(&mut self, id: &str) {
         if self.wire() == ResponsesWire::ChatGpt {
-            self.prompt_cache_key = Some(prompt_cache_key(id));
+            let key = prompt_cache_key(id);
+            if self.prompt_cache_key.as_deref() != Some(key.as_str()) {
+                // A rebound session identity must never continue another
+                // session's socket or incremental baseline.
+                self.websocket = None;
+            }
+            self.prompt_cache_key = Some(key);
         }
     }
 
@@ -457,6 +524,10 @@ impl Model for CodexModel {
 
     fn supports_audio(&self) -> bool {
         self.audio
+    }
+
+    fn uses_codex_image_budget(&self) -> bool {
+        self.vision && self.wire() == ResponsesWire::ChatGpt
     }
 
     fn wire_request_images(&self, _messages: &[Message]) -> Vec<ImagePart> {
@@ -516,9 +587,60 @@ impl CodexModel {
         // idempotent generation request is safe. An overloaded error after a
         // visible delta is not retried (consume_stream records it), so the
         // streamed fragment is never duplicated.
+        //
+        // The ChatGPT subscription wire first tries its owned WebSocket
+        // connection. A safe WebSocket fallback (handshake/transport/decode/
+        // invalid previous_response_id before any output) runs the full HTTP
+        // request in the same attempt. A delta-free provider overload counts
+        // against the same HTTP_RETRY_ATTEMPTS budget. Any WebSocket failure
+        // after output was produced is terminal so nothing is regenerated.
         let mut attempt = 0u32;
+        let mut websocket_pending = wire == ResponsesWire::ChatGpt
+            && self.websocket_endpoint.is_some()
+            && !websocket::proxy_configured();
         loop {
             attempt += 1;
+            if websocket_pending {
+                websocket_pending = false;
+                let endpoint = self
+                    .websocket_endpoint
+                    .clone()
+                    .expect("websocket endpoint checked above");
+                let prompt_cache_key = self.prompt_cache_key.clone();
+                let (access_token, account_id) = match &self.auth {
+                    ResponsesAuth::ChatGpt(auth) => auth.access_token_and_account().await?,
+                    ResponsesAuth::ApiKey { .. } => unreachable!(),
+                };
+                match websocket::complete(
+                    &mut self.websocket,
+                    &endpoint,
+                    &access_token,
+                    &account_id,
+                    prompt_cache_key.as_deref(),
+                    &request,
+                    messages,
+                    &mut on_delta,
+                )
+                .await?
+                {
+                    websocket::WsOutcome::Completed(result) => {
+                        self.last_request_images = request.encoded_images.clone();
+                        return Ok(result);
+                    }
+                    websocket::WsOutcome::Fallback => {}
+                    websocket::WsOutcome::Overloaded(error) => {
+                        if attempt < HTTP_RETRY_ATTEMPTS {
+                            tokio::time::sleep(Duration::from_millis(retry_backoff_ms(
+                                HTTP_RETRY_BASE_BACKOFF_MS,
+                                attempt,
+                            )))
+                            .await;
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
             let (mut response, rejected_access_token) = self.send(&request, true).await?;
             if response.status() == reqwest::StatusCode::UNAUTHORIZED {
                 match &self.auth {
@@ -602,6 +724,349 @@ impl CodexModel {
     }
 }
 
+/// A server-returned output item normalized to what e-agent history can
+/// represent. Reasoning items are ignored (never replayed); any other item
+/// type is `Unmapped` and blocks a WebSocket continuation baseline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VisibleOutput {
+    Message(String),
+    FunctionCall {
+        call_id: String,
+        name: String,
+        arguments: String,
+    },
+}
+
+enum ClassifiedOutput {
+    Reasoning,
+    Visible(VisibleOutput),
+    Unmapped,
+}
+
+fn classify_output_item(item: &Value) -> ClassifiedOutput {
+    match item.get("type").and_then(Value::as_str) {
+        Some("reasoning") => ClassifiedOutput::Reasoning,
+        Some("message") => {
+            if item
+                .get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|role| role != "assistant")
+            {
+                return ClassifiedOutput::Unmapped;
+            }
+            let Some(content) = item.get("content").and_then(Value::as_array) else {
+                return ClassifiedOutput::Unmapped;
+            };
+            let mut text = String::new();
+            for part in content {
+                let part_text = match part.get("type").and_then(Value::as_str) {
+                    Some("output_text") => part.get("text").and_then(Value::as_str),
+                    Some("refusal") => part
+                        .get("refusal")
+                        .and_then(Value::as_str)
+                        .or_else(|| part.get("text").and_then(Value::as_str)),
+                    _ => None,
+                };
+                let Some(part_text) = part_text else {
+                    return ClassifiedOutput::Unmapped;
+                };
+                text.push_str(part_text);
+            }
+            ClassifiedOutput::Visible(VisibleOutput::Message(text))
+        }
+        Some("function_call") => {
+            let Some(call_id) = item.get("call_id").and_then(Value::as_str) else {
+                return ClassifiedOutput::Unmapped;
+            };
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                return ClassifiedOutput::Unmapped;
+            };
+            if call_id.is_empty() || name.is_empty() {
+                return ClassifiedOutput::Unmapped;
+            }
+            let arguments = item
+                .get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            ClassifiedOutput::Visible(VisibleOutput::FunctionCall {
+                call_id: call_id.to_owned(),
+                name: name.to_owned(),
+                arguments,
+            })
+        }
+        _ => ClassifiedOutput::Unmapped,
+    }
+}
+
+/// Final assistant message text carried by `response.completed.response.output`
+/// (used when the server sent no body deltas): only `role:"assistant"` message
+/// items and only `output_text`/`refusal` parts. Reasoning items are ignored.
+fn completed_assistant_text(response: &Value) -> Option<String> {
+    let items = response.get("output")?.as_array()?;
+    let mut text = String::new();
+    let mut found = false;
+    for item in items {
+        if item.get("type").and_then(Value::as_str) != Some("message")
+            || item.get("role").and_then(Value::as_str) != Some("assistant")
+        {
+            continue;
+        }
+        let Some(parts) = item.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for part in parts {
+            let part_text = match part.get("type").and_then(Value::as_str) {
+                Some("output_text") => part.get("text").and_then(Value::as_str),
+                Some("refusal") => part
+                    .get("refusal")
+                    .and_then(Value::as_str)
+                    .or_else(|| part.get("text").and_then(Value::as_str)),
+                _ => None,
+            };
+            if let Some(part_text) = part_text {
+                text.push_str(part_text);
+                found = true;
+            }
+        }
+    }
+    found.then_some(text)
+}
+
+/// Shared Responses event accumulator for the SSE and WebSocket transports:
+/// identical content / reasoning / tool-call / usage / provider-error rules
+/// for both wires. Also tracks whether any output was produced so a
+/// WebSocket failure after a delta or an output item (especially a tool call)
+/// is never reissued, and records the server's visible output items so a
+/// WebSocket continuation baseline only forms when they losslessly map to the
+/// local assistant history.
+struct StreamAccumulator {
+    wire: ResponsesWire,
+    content: String,
+    reasoning: String,
+    calls: Vec<ToolCall>,
+    usage: Option<Usage>,
+    completed: bool,
+    completed_id: Option<String>,
+    /// Any visible delta reached `on_delta` (existing overload retry gate).
+    emitted_delta: bool,
+    /// The server produced real output (delta, output item, content part...).
+    received_output: bool,
+    visible_done: Vec<VisibleOutput>,
+    visible_completed: Option<Vec<VisibleOutput>>,
+    visible_unmapped: bool,
+}
+
+impl StreamAccumulator {
+    fn new(wire: ResponsesWire) -> Self {
+        Self {
+            wire,
+            content: String::new(),
+            reasoning: String::new(),
+            calls: Vec::new(),
+            usage: None,
+            completed: false,
+            completed_id: None,
+            emitted_delta: false,
+            received_output: false,
+            visible_done: Vec::new(),
+            visible_completed: None,
+            visible_unmapped: false,
+        }
+    }
+
+    fn emitted_delta(&self) -> bool {
+        self.emitted_delta
+    }
+
+    fn received_output(&self) -> bool {
+        self.received_output
+    }
+
+    fn completed(&self) -> bool {
+        self.completed
+    }
+
+    fn handle_event(
+        &mut self,
+        value: &Value,
+        kind: &str,
+        on_delta: &mut DeltaSink<'_>,
+    ) -> anyhow::Result<()> {
+        match kind {
+            "response.output_text.delta" => {
+                if let Some(delta) = value.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    self.content.push_str(delta);
+                    self.received_output = true;
+                    if let Some(callback) = on_delta {
+                        callback(ModelDeltaKind::Content, delta);
+                        self.emitted_delta = true;
+                    }
+                }
+            }
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if let Some(delta) = value.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
+                    self.reasoning.push_str(delta);
+                    self.received_output = true;
+                    if let Some(callback) = on_delta {
+                        callback(ModelDeltaKind::Reasoning, delta);
+                        self.emitted_delta = true;
+                    }
+                }
+            }
+            "response.reasoning_summary_part.added" => {
+                if !self.reasoning.is_empty() {
+                    self.reasoning.push_str("\n\n");
+                    self.received_output = true;
+                    if let Some(callback) = on_delta {
+                        callback(ModelDeltaKind::Reasoning, "\n\n");
+                        self.emitted_delta = true;
+                    }
+                }
+            }
+            "response.output_item.done" => {
+                self.received_output = true;
+                let item = value.get("item").unwrap_or(value);
+                match classify_output_item(item) {
+                    ClassifiedOutput::Reasoning => {}
+                    ClassifiedOutput::Visible(output) => self.visible_done.push(output),
+                    ClassifiedOutput::Unmapped => self.visible_unmapped = true,
+                }
+                if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                    let id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+                    let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or("");
+                    if id.is_empty() || name.is_empty() {
+                        bail!("{} returned an incomplete function call", self.wire.label());
+                    }
+                    self.calls.push(ToolCall {
+                        id: id.into(),
+                        name: name.into(),
+                        arguments: arguments.into(),
+                    });
+                }
+            }
+            "response.output_item.added"
+            | "response.content_part.added"
+            | "response.content_part.done"
+            | "response.output_text.done"
+            | "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done"
+            | "response.custom_tool_call_input.delta"
+            | "response.custom_tool_call_input.done"
+            | "response.reasoning_summary_part.done"
+            | "response.reasoning_summary_text.done" => {
+                self.received_output = true;
+            }
+            "response.completed" => {
+                let response = value.get("response").unwrap_or(value);
+                self.usage = response_usage(response, self.wire)?;
+                if let Some(items) = response.get("output").and_then(Value::as_array) {
+                    let mut visible = Vec::new();
+                    for item in items {
+                        match classify_output_item(item) {
+                            ClassifiedOutput::Reasoning => {}
+                            ClassifiedOutput::Visible(output) => visible.push(output),
+                            ClassifiedOutput::Unmapped => self.visible_unmapped = true,
+                        }
+                    }
+                    self.visible_completed = Some(visible);
+                }
+                if self.content.is_empty()
+                    && let Some(text) = completed_assistant_text(response)
+                {
+                    self.content = text;
+                }
+                self.completed_id = response
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
+                self.completed = true;
+            }
+            "response.failed" | "response.incomplete" | "error" | "response.error" => {
+                let message = provider_error(value);
+                if message.contains(PROVIDER_OVERLOADED_MESSAGE) {
+                    return Err(anyhow::Error::new(ProviderOverloaded {
+                        message: format!("{} {kind}: {message}", self.wire.label()),
+                        emitted_delta: self.emitted_delta,
+                    }));
+                }
+                bail!("{} {kind}: {message}", self.wire.label())
+            }
+            kind if kind.ends_with(".delta") => {
+                self.received_output = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> anyhow::Result<(AssistantMessage, Option<Usage>, Option<String>)> {
+        let (message, usage, completed_id, _) = self.finish_checked()?;
+        Ok((message, usage, completed_id))
+    }
+
+    /// The server's visible output must map losslessly to the local assistant
+    /// history we are about to treat as the continuation prefix: same message
+    /// text and function calls in the same order, with no unmapped visible
+    /// item. Reasoning items are ignored (never replayed). A completed
+    /// `response.output` array is authoritative when present; any
+    /// `output_item.done` items observed alongside it must agree.
+    fn baseline_output_matches(&self, content: &str, calls: &[ToolCall]) -> bool {
+        if self.visible_unmapped {
+            return false;
+        }
+        let mut local = Vec::new();
+        if !content.is_empty() {
+            local.push(VisibleOutput::Message(content.to_owned()));
+        }
+        for call in calls {
+            local.push(VisibleOutput::FunctionCall {
+                call_id: call.id.clone(),
+                name: call.name.clone(),
+                arguments: call.arguments.clone(),
+            });
+        }
+        match &self.visible_completed {
+            Some(completed) => {
+                if !self.visible_done.is_empty() && &self.visible_done != completed {
+                    return false;
+                }
+                completed == &local
+            }
+            None => self.visible_done == local,
+        }
+    }
+
+    fn finish_checked(
+        self,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>, Option<String>, bool)> {
+        if !self.completed {
+            bail!(
+                "{} stream ended before response.completed",
+                self.wire.label()
+            );
+        }
+        let baseline_output_matches = self.baseline_output_matches(&self.content, &self.calls);
+        Ok((
+            AssistantMessage {
+                content: (!self.content.is_empty()).then_some(self.content),
+                tool_calls: self.calls,
+                reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
+            },
+            self.usage,
+            self.completed_id,
+            baseline_output_matches,
+        ))
+    }
+}
+
 /// Consume an SSE response stream, accumulating content / reasoning / tool
 /// calls / usage into an assistant message. Returns Err for any stream
 /// failure; the caller decides retryability (`is_retryable_stream_failure`).
@@ -610,12 +1075,7 @@ async fn consume_stream(
     on_delta: &mut DeltaSink<'_>,
     wire: ResponsesWire,
 ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
-    let mut content = String::new();
-    let mut reasoning = String::new();
-    let mut calls = Vec::new();
-    let mut usage = None;
-    let mut completed = false;
-    let mut emitted_delta = false;
+    let mut accumulator = StreamAccumulator::new(wire);
     let mut events = response.bytes_stream().eventsource();
     while let Some(event) = events.next().await {
         let event = event.with_context(|| format!("cannot parse {} event", wire.label()))?;
@@ -628,77 +1088,15 @@ async fn consume_stream(
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or(event.event.as_str());
-        match kind {
-            "response.output_text.delta" => {
-                if let Some(delta) = value.get("delta").and_then(Value::as_str) {
-                    content.push_str(delta);
-                    if let Some(callback) = on_delta {
-                        callback(ModelDeltaKind::Content, delta);
-                        emitted_delta = true;
-                    }
-                }
-            }
-            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                if let Some(delta) = value.get("delta").and_then(Value::as_str) {
-                    reasoning.push_str(delta);
-                    if let Some(callback) = on_delta {
-                        callback(ModelDeltaKind::Reasoning, delta);
-                        emitted_delta = true;
-                    }
-                }
-            }
-            "response.reasoning_summary_part.added" if !reasoning.is_empty() => {
-                reasoning.push_str("\n\n");
-                if let Some(callback) = on_delta {
-                    callback(ModelDeltaKind::Reasoning, "\n\n");
-                    emitted_delta = true;
-                }
-            }
-            "response.output_item.done" => {
-                let item = value.get("item").unwrap_or(&value);
-                if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                    let id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
-                    let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-                    let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or("");
-                    if id.is_empty() || name.is_empty() {
-                        bail!("{} returned an incomplete function call", wire.label());
-                    }
-                    calls.push(ToolCall {
-                        id: id.into(),
-                        name: name.into(),
-                        arguments: arguments.into(),
-                    });
-                }
-            }
-            "response.completed" => {
-                let response = value.get("response").unwrap_or(&value);
-                usage = response_usage(response, wire)?;
-                completed = true;
-            }
-            "response.failed" | "response.incomplete" | "error" | "response.error" => {
-                let message = provider_error(&value);
-                if message.contains(PROVIDER_OVERLOADED_MESSAGE) {
-                    return Err(anyhow::Error::new(ProviderOverloaded {
-                        message: format!("{} {kind}: {message}", wire.label()),
-                        emitted_delta,
-                    }));
-                }
-                bail!("{} {kind}: {message}", wire.label())
-            }
-            _ => {}
+        accumulator.handle_event(&value, kind, on_delta)?;
+        if accumulator.completed() {
+            // The response is complete: never wait for [DONE]/EOF on a
+            // keep-alive server that keeps the connection open.
+            break;
         }
     }
-    if !completed {
-        bail!("{} stream ended before response.completed", wire.label());
-    }
-    Ok((
-        AssistantMessage {
-            content: (!content.is_empty()).then_some(content),
-            tool_calls: calls,
-            reasoning: (!reasoning.is_empty()).then_some(reasoning),
-        },
-        usage,
-    ))
+    let (message, usage, _) = accumulator.finish()?;
+    Ok((message, usage))
 }
 
 /// Read the token usage of a `response.completed` payload into the
@@ -752,8 +1150,8 @@ fn provider_error(value: &Value) -> String {
 }
 
 #[derive(Serialize)]
-struct ResponsesRequest<'a> {
-    model: &'a str,
+struct ResponsesRequest {
+    model: String,
     /// Session-scoped cache key: ChatGPT Responses only (`None` on the
     /// public API-key Responses wire and when no session identity is bound).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -775,14 +1173,72 @@ struct ResponsesRequest<'a> {
     /// for [`Model::wire_request_images`], never wire data.
     #[serde(skip)]
     encoded_images: Vec<ImagePart>,
+    /// Whether `input[0]` is the marked static-prefix developer item. Internal
+    /// bookkeeping for the WebSocket payload, where the separate HTTP
+    /// `instructions` field becomes a developer input item placed right after
+    /// it; never serialized.
+    #[serde(skip)]
+    static_prefix: bool,
 }
 
-impl<'a> ResponsesRequest<'a> {
+/// Replayed assistant history items for one wire. Extracted so the WebSocket
+/// continuation baseline hashes exactly what the next request will encode.
+fn assistant_input_items(message: &AssistantMessage, wire: ResponsesWire) -> Vec<Value> {
+    let mut items = Vec::new();
+    if let Some(content) = &message.content {
+        items.push(match wire {
+            ResponsesWire::ChatGpt => {
+                json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":content}]})
+            }
+            ResponsesWire::ApiKey => {
+                json!({"type":"message","role":"assistant","content":content})
+            }
+        });
+    }
+    items.extend(message.tool_calls.iter().map(|call| {
+        json!({"type":"function_call","name":call.name,"arguments":call.arguments,"call_id":call.id})
+    }));
+    items
+}
+
+/// One `input_image` data URL for the given wire. Only the ChatGPT
+/// subscription wire prepares Codex-size images (`prepare_codex_image`,
+/// returning the actual MIME + bytes); the API-key wire keeps the original
+/// stored bytes and declared MIME. `encoded_images` always records the
+/// original [`ImagePart`], so read_image/crop addressing stays on the source
+/// hash even when the subscription wire prepared downscaled bytes.
+fn image_data_url(
+    wire: ResponsesWire,
+    image_store: Option<&Path>,
+    image: &ImagePart,
+) -> Option<String> {
+    match wire {
+        ResponsesWire::ChatGpt => {
+            crate::tools::prepare_codex_image(image_store, image).map(|(mime, bytes)| {
+                format!(
+                    "data:{mime};base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                )
+            })
+        }
+        ResponsesWire::ApiKey => {
+            crate::agent::load_image_bytes(image_store, &image.hash).map(|bytes| {
+                format!(
+                    "data:{};base64,{}",
+                    image.mime,
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                )
+            })
+        }
+    }
+}
+
+impl ResponsesRequest {
     // One positional argument per wire input keeps the constructor explicit;
     // the image and audio stores are two independent content-addressed caches.
     #[allow(clippy::too_many_arguments)]
     fn from_internal(
-        model: &'a str,
+        model: &str,
         reasoning_effort: Option<&str>,
         wire: ResponsesWire,
         messages: &[Message],
@@ -843,9 +1299,9 @@ impl<'a> ResponsesRequest<'a> {
             } => {
                 let mut parts = vec![json!({"type":"input_text","text":content})];
                 for image in images {
-                    match crate::agent::load_image_bytes(image_store, &image.hash) {
-                        Some(bytes) => {
-                            parts.push(json!({"type":"input_image","image_url":format!("data:{};base64,{}", image.mime, base64::engine::general_purpose::STANDARD.encode(bytes))}));
+                    match image_data_url(wire, image_store, image) {
+                        Some(url) => {
+                            parts.push(json!({"type":"input_image","image_url":url}));
                             encoded_images.push(image.clone());
                         }
                         None => parts.push(json!({"type":"input_text","text":format!("[image missing: {}]", image.hash)})),
@@ -861,15 +1317,7 @@ impl<'a> ResponsesRequest<'a> {
             // the legal "easy input message" form (a plain string), which
             // does not demand output-item id/status fields on replay.
             Message::Assistant(message) => {
-                let mut items = Vec::new();
-                if let Some(content) = &message.content {
-                    items.push(match wire {
-                        ResponsesWire::ChatGpt => json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":content}]}),
-                        ResponsesWire::ApiKey => json!({"type":"message","role":"assistant","content":content}),
-                    });
-                }
-                items.extend(message.tool_calls.iter().map(|call| json!({"type":"function_call","name":call.name,"arguments":call.arguments,"call_id":call.id})));
-                Some(Value::Array(items))
+                Some(Value::Array(assistant_input_items(message, wire)))
             }
             // A tool result with attached media is encoded natively as a
             // `function_call_output` whose `output` is an ARRAY of
@@ -897,9 +1345,9 @@ impl<'a> ResponsesRequest<'a> {
                 } else {
                     let mut parts = vec![json!({"type":"input_text","text":text})];
                     for image in images {
-                        match crate::agent::load_image_bytes(image_store, &image.hash) {
-                            Some(bytes) => {
-                                parts.push(json!({"type":"input_image","image_url":format!("data:{};base64,{}", image.mime, base64::engine::general_purpose::STANDARD.encode(bytes))}));
+                        match image_data_url(wire, image_store, image) {
+                            Some(url) => {
+                                parts.push(json!({"type":"input_image","image_url":url}));
                                 encoded_images.push(image.clone());
                             }
                             None => parts.push(json!({"type":"input_text","text":format!("[image missing: {}]", image.hash)})),
@@ -921,7 +1369,7 @@ impl<'a> ResponsesRequest<'a> {
         }).flat_map(|value| match value { Value::Array(values) => values, value => vec![value] }));
         let tools = tools.iter().map(|tool| json!({"type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters,"strict":false})).collect();
         Ok(Self {
-            model,
+            model: model.to_owned(),
             prompt_cache_key: None,
             instructions,
             input,
@@ -939,6 +1387,7 @@ impl<'a> ResponsesRequest<'a> {
                 ResponsesWire::ApiKey => json!({"effort": effort}),
             }),
             encoded_images,
+            static_prefix: static_prefix.is_some(),
         })
     }
 }
@@ -1167,3 +1616,5 @@ fn plan_tool_audio(
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod websocket_tests;

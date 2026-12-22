@@ -10222,3 +10222,1132 @@ fn media_cache_writes_never_follow_symlinks_and_reads_refuse_them() {
     symlink(&same_audio, store.join(&audio_hash)).unwrap();
     assert!(load_audio_bytes(Some(&store), &audio_hash).is_none());
 }
+
+// ── Codex subscription image budget: auto-compaction estimate and the
+// ── compaction-boundary retained image budget.
+//
+// Sizes are chosen so `codex_image_tokens` is exact and small: a 320x320
+// image is 10x10 = 100 32px patches. A 1000-token context window puts the
+// 80% auto-compaction threshold at 800 tokens and the retained image budget
+// at 1000 / 4 = 250 tokens.
+
+/// Encode a small uniform PNG for the Codex image-budget tests.
+fn codex_budget_png(width: u32, height: u32, seed: u8) -> Vec<u8> {
+    use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+    let image = RgbaImage::from_pixel(width, height, Rgba([seed, seed.wrapping_mul(3), 7, 255]));
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(image.as_raw(), width, height, ExtendedColorType::Rgba8)
+        .unwrap();
+    bytes
+}
+
+/// Store one 320x320 image (100 Codex patches) under the content hash.
+fn store_codex_budget_image(store: &std::path::Path, seed: u8) -> ImagePart {
+    let bytes = codex_budget_png(320, 320, seed);
+    let hash = store_image_bytes(store, &bytes).unwrap();
+    ImagePart {
+        hash,
+        mime: "image/png".into(),
+    }
+}
+
+/// Vision scripted model reporting per-call usage, with the Codex image
+/// budget opt-in switchable (the Codex subscription wire behavior).
+struct CodexImageBudgetModel {
+    replies: Vec<AssistantMessage>,
+    usages: Vec<Option<Usage>>,
+    requests: Arc<Mutex<Vec<Vec<Message>>>>,
+    image_budget: bool,
+    vision: bool,
+}
+
+#[async_trait]
+impl Model for CodexImageBudgetModel {
+    fn supports_vision(&self) -> bool {
+        self.vision
+    }
+
+    fn uses_codex_image_budget(&self) -> bool {
+        self.image_budget
+    }
+
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+        _: &[ToolSpec],
+        _: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        self.requests.lock().unwrap().push(messages.to_vec());
+        let usage = if self.usages.is_empty() {
+            None
+        } else {
+            self.usages.remove(0)
+        };
+        Ok((self.replies.remove(0), usage))
+    }
+}
+
+fn budget_reply(content: &str) -> AssistantMessage {
+    AssistantMessage {
+        content: Some(content.into()),
+        tool_calls: vec![],
+        reasoning: None,
+    }
+}
+
+fn budget_usage(input: u64) -> Option<Usage> {
+    Some(Usage {
+        input_tokens: input,
+        output_tokens: 5,
+        ..Default::default()
+    })
+}
+
+fn user_entry(content: &str, images: Vec<ImagePart>) -> SessionEntry {
+    Message::User {
+        content: content.into(),
+        images,
+        audios: Vec::new(),
+        videos: Vec::new(),
+    }
+    .into()
+}
+
+fn assistant_entry(content: &str) -> SessionEntry {
+    Message::Assistant(AssistantMessage {
+        content: Some(content.into()),
+        tool_calls: vec![],
+        reasoning: None,
+    })
+    .into()
+}
+
+fn tool_image_entry(call_id: &str, image: ImagePart) -> SessionEntry {
+    Message::Tool {
+        call_id: call_id.into(),
+        name: "read_image".into(),
+        content: format!("[image read: hash {}]", image.hash),
+        images: vec![image],
+        is_error: false,
+        synthetic: false,
+        audios: Vec::new(),
+    }
+    .into()
+}
+
+fn assistant_call_entry(call_id: &str) -> SessionEntry {
+    Message::Assistant(AssistantMessage {
+        content: None,
+        tool_calls: vec![call(call_id, "read_image", r#"{"path":"a.png"}"#)],
+        reasoning: None,
+    })
+    .into()
+}
+
+#[test]
+fn codex_image_budget_retained_ceiling_adapts_to_small_windows() {
+    assert_eq!(retained_image_budget(None), 64 * 1024);
+    assert_eq!(retained_image_budget(Some(0)), 64 * 1024);
+    assert_eq!(retained_image_budget(Some(1000)), 250);
+    assert_eq!(retained_image_budget(Some(32_000)), 8_000);
+    assert_eq!(retained_image_budget(Some(128_000)), 32_000);
+    // 272k / 4 = 68k > the 64k official ceiling: the ceiling wins.
+    assert_eq!(retained_image_budget(Some(272_000)), 64 * 1024);
+}
+
+#[tokio::test]
+async fn codex_image_budget_counts_only_images_added_after_the_provider_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let first = store_codex_budget_image(&store, 1);
+    let second = store_codex_budget_image(&store, 2);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let model = CodexImageBudgetModel {
+        replies: vec![budget_reply("ok")],
+        usages: vec![budget_usage(700)],
+        requests: requests.clone(),
+        image_budget: true,
+        vision: true,
+    };
+    let mut agent = Agent::new(Box::new(model), vec![]);
+    agent.set_image_store_for_test(store.clone());
+    agent.set_context_window(1000);
+    agent.restore_history(vec![user_entry("see this", vec![first.clone()])]);
+
+    // One regular provider input carried image `first` and reported 700.
+    let round = agent.complete_round(&[]).await.unwrap();
+    agent.apply_usage(round.usage, true);
+    // The provider's real usage is reported verbatim (never image-adjusted).
+    assert_eq!(agent.context_usage(), (Some(1000), Some(700)));
+    assert_eq!(
+        agent.pending_image_budget_tokens(),
+        0,
+        "the image the provider input carried is already counted; it must not be billed again"
+    );
+    assert!(
+        !agent.take_auto_compact_request(),
+        "700 + an already-counted image must stay below the 800 threshold"
+    );
+    assert!(!agent.take_image_auto_compact_request());
+
+    // An image added AFTER that provider input is not counted in its usage.
+    agent.push_message(Message::Assistant(AssistantMessage {
+        content: None,
+        tool_calls: vec![call("c1", "read_image", r#"{}"#)],
+        reasoning: None,
+    }));
+    agent.push_message(Message::Tool {
+        call_id: "c1".into(),
+        name: "read_image".into(),
+        content: "fresh image".into(),
+        images: vec![second.clone()],
+        is_error: false,
+        synthetic: false,
+        audios: Vec::new(),
+    });
+    assert_eq!(agent.pending_image_budget_tokens(), 100);
+    assert!(
+        agent.take_image_auto_compact_request(),
+        "700 + 100 new image patches reaches the 80% threshold of 1000"
+    );
+    // The shared latch prevents the same trigger from firing twice.
+    assert!(!agent.take_image_auto_compact_request());
+    // The general post-round predicate uses the same decision estimate.
+    agent.clear_auto_compacted();
+    assert!(agent.take_auto_compact_request());
+    // Usage is still the provider's real number after decision estimates.
+    assert_eq!(agent.context_usage(), (Some(1000), Some(700)));
+
+    // A second occurrence of the same new image is another wire part: billed
+    // once per new occurrence, never accumulated across checks.
+    agent.push_message(Message::Assistant(AssistantMessage {
+        content: None,
+        tool_calls: vec![call("c2", "read_image", r#"{}"#)],
+        reasoning: None,
+    }));
+    agent.push_message(Message::Tool {
+        call_id: "c2".into(),
+        name: "read_image".into(),
+        content: "same image again".into(),
+        images: vec![second.clone()],
+        is_error: false,
+        synthetic: false,
+        audios: Vec::new(),
+    });
+    assert_eq!(agent.pending_image_budget_tokens(), 200);
+}
+
+#[tokio::test]
+async fn codex_image_budget_provider_input_folds_pending_images_into_baseline() {
+    // Non-duplication across provider inputs: an image billed as pending for
+    // the NEXT request is counted by that request's own usage afterwards and
+    // never billed a second time.
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let first = store_codex_budget_image(&store, 11);
+    let second = store_codex_budget_image(&store, 12);
+    let third = store_codex_budget_image(&store, 13);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let model = CodexImageBudgetModel {
+        replies: vec![budget_reply("ok"), budget_reply("ok again")],
+        usages: vec![budget_usage(700), budget_usage(750)],
+        requests: requests.clone(),
+        image_budget: true,
+        vision: true,
+    };
+    let mut agent = Agent::new(Box::new(model), vec![]);
+    agent.set_image_store_for_test(store.clone());
+    agent.set_context_window(1000);
+    agent.restore_history(vec![
+        user_entry("question", vec![first.clone()]),
+        assistant_call_entry("c1"),
+        tool_image_entry("c1", second.clone()),
+    ]);
+
+    // Round 1 carries [first, second] and reports 700.
+    let round = agent.complete_round(&[]).await.unwrap();
+    agent.apply_usage(round.usage, true);
+    assert_eq!(agent.pending_image_budget_tokens(), 0);
+    assert!(!agent.take_auto_compact_request());
+
+    // A new tool image is billed as pending...
+    agent.push_message(Message::Assistant(AssistantMessage {
+        content: None,
+        tool_calls: vec![call("c2", "read_image", r#"{}"#)],
+        reasoning: None,
+    }));
+    agent.push_message(Message::Tool {
+        call_id: "c2".into(),
+        name: "read_image".into(),
+        content: "third image".into(),
+        images: vec![third.clone()],
+        is_error: false,
+        synthetic: false,
+        audios: Vec::new(),
+    });
+    assert_eq!(agent.pending_image_budget_tokens(), 100);
+
+    // ...and round 2 carries it, reports 750, and folds it into the baseline.
+    let round = agent.complete_round(&[]).await.unwrap();
+    agent.apply_usage(round.usage, true);
+    assert_eq!(
+        agent.pending_image_budget_tokens(),
+        0,
+        "images carried by the latest provider input are counted by its usage"
+    );
+    assert!(
+        !agent.take_auto_compact_request(),
+        "750 + 0 pending must not trigger; re-billing the carried images (1050) would"
+    );
+}
+
+#[tokio::test]
+async fn codex_image_budget_defaults_off_and_model_switch_or_restore_drops_the_baseline() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let first = store_codex_budget_image(&store, 21);
+    let second = store_codex_budget_image(&store, 22);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let model = CodexImageBudgetModel {
+        replies: vec![budget_reply("ok")],
+        usages: vec![budget_usage(700)],
+        requests: requests.clone(),
+        image_budget: false,
+        vision: true,
+    };
+    let mut agent = Agent::new(Box::new(model), vec![]);
+    agent.set_image_store_for_test(store.clone());
+    agent.set_context_window(1000);
+    agent.restore_history(vec![user_entry("question", vec![first.clone()])]);
+    let round = agent.complete_round(&[]).await.unwrap();
+    agent.apply_usage(round.usage, true);
+    agent.push_message(Message::Assistant(AssistantMessage {
+        content: None,
+        tool_calls: vec![call("c1", "read_image", r#"{}"#)],
+        reasoning: None,
+    }));
+    agent.push_message(Message::Tool {
+        call_id: "c1".into(),
+        name: "read_image".into(),
+        content: "fresh".into(),
+        images: vec![second.clone()],
+        is_error: false,
+        synthetic: false,
+        audios: Vec::new(),
+    });
+    assert_eq!(
+        agent.pending_image_budget_tokens(),
+        0,
+        "a model without the Codex image budget never adds image tokens"
+    );
+    assert!(!agent.take_image_auto_compact_request());
+    assert!(!agent.take_auto_compact_request());
+
+    // Switching to a Codex-budget model invalidates the old usage/baseline:
+    // pre-existing images are not billed as "new" and no stale trigger fires.
+    agent.set_model(
+        Box::new(CodexImageBudgetModel {
+            replies: vec![budget_reply("budget ok")],
+            usages: vec![budget_usage(700)],
+            requests: requests.clone(),
+            image_budget: true,
+            vision: true,
+        }),
+        Some(1000),
+    );
+    assert_eq!(agent.context_usage(), (Some(1000), None));
+    assert_eq!(agent.pending_image_budget_tokens(), 0);
+    assert!(!agent.take_image_auto_compact_request());
+
+    // After the new model's first provider input, the carried images are the
+    // baseline again: only images added after it are pending.
+    let round = agent.complete_round(&[]).await.unwrap();
+    agent.apply_usage(round.usage, true);
+    assert_eq!(agent.pending_image_budget_tokens(), 0);
+    assert!(!agent.take_image_auto_compact_request());
+
+    // Restore/resume clears the transient baseline as well.
+    agent.restore_history(vec![
+        user_entry("question", vec![first.clone()]),
+        assistant_call_entry("c1"),
+        tool_image_entry("c1", second.clone()),
+    ]);
+    assert_eq!(agent.pending_image_budget_tokens(), 0);
+    assert!(!agent.take_image_auto_compact_request());
+}
+
+/// Ten plain user/assistant pairs (20 messages) so `RETAIN_TAIL` picks the
+/// codex-budget compaction boundary, followed by the caller's messages.
+fn budget_plain_prefix(entries: &mut Vec<SessionEntry>) {
+    for index in 0..10 {
+        entries.push(user_entry(&format!("prior question {index}"), vec![]));
+        entries.push(assistant_entry(&format!("prior answer {index}")));
+    }
+}
+
+#[tokio::test]
+async fn codex_image_budget_compaction_moves_retained_boundary_to_fit_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let old_a = store_codex_budget_image(&store, 31);
+    let old_b = store_codex_budget_image(&store, 32);
+    let current = store_codex_budget_image(&store, 33);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let model = CodexImageBudgetModel {
+        replies: vec![budget_reply("summary text")],
+        usages: vec![None],
+        requests: requests.clone(),
+        image_budget: true,
+        vision: true,
+    };
+    let mut agent = Agent::new(Box::new(model), vec![]);
+    agent.set_image_store_for_test(store.clone());
+    agent.set_context_window(1000); // retained image budget = 250
+    let mut history = Vec::new();
+    budget_plain_prefix(&mut history);
+    history.extend([
+        user_entry("old image question", vec![old_a.clone(), old_b.clone()]),
+        assistant_entry("old image answer"),
+        user_entry("current question", vec![current.clone()]),
+        assistant_entry("current answer"),
+    ]);
+    agent.restore_history(history.clone());
+
+    agent.compact().await.unwrap();
+
+    let SessionEntry::Compaction {
+        retained,
+        current_prompt_at,
+        ..
+    } = agent.history().last().unwrap()
+    else {
+        panic!("expected a compaction entry");
+    };
+    // Nominal boundary was message index 5 (A2, 20-message tail with 300
+    // image patches); the image budget moves it forward to "old image answer"
+    // (index 21), dropping the oldest tail messages first and keeping the
+    // newest complete messages.
+    assert_eq!(
+        retained.first(),
+        Some(&Message::Assistant(AssistantMessage {
+            content: Some("old image answer".into()),
+            tool_calls: vec![],
+            reasoning: None,
+        }))
+    );
+    assert_eq!(
+        retained.len(),
+        3,
+        "the retained tail keeps the newest complete messages within budget: {retained:?}"
+    );
+    assert!(
+        matches!(
+            &retained[1],
+            Message::User { content, images, .. }
+                if content == "current question" && images == &vec![current.clone()]
+        ),
+        "the current actual-user prompt and its original image reference stay retained"
+    );
+    assert_eq!(*current_prompt_at, Some(1));
+    // The compaction request still carries the images of the summarized
+    // prefix (they are summarized, not deleted), and it does NOT carry the
+    // retained tail's image.
+    let request = requests.lock().unwrap().remove(0);
+    let request_images: Vec<ImagePart> = request
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { images, .. } | Message::Tool { images, .. } => Some(images.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(request_images.contains(&old_a));
+    assert!(request_images.contains(&old_b));
+    assert!(!request_images.contains(&current));
+
+    // History stays append-only: the original entries (and their image
+    // references) are untouched, and the compaction entry is appended after
+    // them.
+    assert_eq!(&agent.history()[..history.len()], &history[..]);
+    assert_eq!(agent.history().len(), history.len() + 1);
+}
+
+#[tokio::test]
+async fn codex_image_budget_compaction_keeps_current_user_when_over_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let old = store_codex_budget_image(&store, 41);
+    let current: Vec<ImagePart> = (42..45)
+        .map(|seed| store_codex_budget_image(&store, seed))
+        .collect();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let model = CodexImageBudgetModel {
+        replies: vec![budget_reply("summary text")],
+        usages: vec![None],
+        requests: requests.clone(),
+        image_budget: true,
+        vision: true,
+    };
+    let mut agent = Agent::new(Box::new(model), vec![]);
+    agent.set_image_store_for_test(store.clone());
+    agent.set_context_window(1000); // retained image budget = 250
+    let mut history = Vec::new();
+    budget_plain_prefix(&mut history);
+    history.extend([
+        user_entry("old image question", vec![old.clone()]),
+        assistant_entry("old image answer"),
+        // The current prompt's own images (300 patches) exceed the budget.
+        user_entry("current question", current.clone()),
+        assistant_entry("current answer"),
+    ]);
+    agent.restore_history(history.clone());
+
+    agent.compact().await.unwrap();
+
+    let SessionEntry::Compaction {
+        retained,
+        current_prompt_at,
+        ..
+    } = agent.history().last().unwrap()
+    else {
+        panic!("expected a compaction entry");
+    };
+    // The oldest droppable tail messages are still summarized, but the
+    // protected current prompt's images are kept verbatim: the budget does
+    // not drop a current user prompt or mutate its references.
+    assert_eq!(
+        retained.first(),
+        Some(&Message::Assistant(AssistantMessage {
+            content: Some("old image answer".into()),
+            tool_calls: vec![],
+            reasoning: None,
+        }))
+    );
+    assert!(matches!(
+        &retained[1],
+        Message::User { content, images, .. }
+            if content == "current question" && images == &current
+    ));
+    assert_eq!(*current_prompt_at, Some(1));
+    // The compacted context (summary + retained) still projects the current
+    // user prompt and every image reference (history remains accessible).
+    let context = agent.context();
+    assert!(
+        context
+            .iter()
+            .any(|message| matches!(message, Message::User { content, images, .. } if content == "current question" && images == &current)),
+        "the current user prompt must survive the over-budget compaction: {context:?}"
+    );
+}
+
+#[tokio::test]
+async fn codex_image_budget_compaction_preserves_tool_pairing_in_retained_tail() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let old_a = store_codex_budget_image(&store, 51);
+    let old_b = store_codex_budget_image(&store, 52);
+    let current = store_codex_budget_image(&store, 53);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let model = CodexImageBudgetModel {
+        replies: vec![budget_reply("summary text")],
+        usages: vec![None],
+        requests: requests.clone(),
+        image_budget: true,
+        vision: true,
+    };
+    let mut agent = Agent::new(Box::new(model), vec![]);
+    agent.set_image_store_for_test(store.clone());
+    agent.set_context_window(1000); // retained image budget = 250
+    let mut history = Vec::new();
+    budget_plain_prefix(&mut history);
+    history.extend([
+        user_entry("old tool question", vec![]),
+        Message::Assistant(AssistantMessage {
+            content: None,
+            tool_calls: vec![call("old-call", "read_image", r#"{"path":"a.png"}"#)],
+            reasoning: None,
+        })
+        .into(),
+        tool_image_entry_many("old-call", vec![old_a.clone(), old_b.clone()]),
+        assistant_entry("old tool answer"),
+        user_entry("current question", vec![]),
+        Message::Assistant(AssistantMessage {
+            content: None,
+            tool_calls: vec![call("current-call", "read_image", r#"{"path":"b.png"}"#)],
+            reasoning: None,
+        })
+        .into(),
+        tool_image_entry_many("current-call", vec![current.clone()]),
+    ]);
+    agent.restore_history(history.clone());
+
+    agent.compact().await.unwrap();
+
+    let SessionEntry::Compaction {
+        retained,
+        current_prompt_at,
+        ..
+    } = agent.history().last().unwrap()
+    else {
+        panic!("expected a compaction entry");
+    };
+    // The boundary moved to "old tool answer", dropping the old assistant
+    // call together with its tool result; the current call and result stay
+    // paired inside the retained tail (no orphan Tool message).
+    assert_eq!(
+        retained.first(),
+        Some(&Message::Assistant(AssistantMessage {
+            content: Some("old tool answer".into()),
+            tool_calls: vec![],
+            reasoning: None,
+        }))
+    );
+    let retained_calls: Vec<&str> = retained
+        .iter()
+        .filter_map(|message| match message {
+            Message::Assistant(assistant) => {
+                assistant.tool_calls.first().map(|call| call.id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    let retained_results: Vec<&str> = retained
+        .iter()
+        .filter_map(|message| match message {
+            Message::Tool { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(retained_calls, vec!["current-call"]);
+    assert_eq!(retained_results, vec!["current-call"]);
+    assert!(retained.iter().any(|message| matches!(
+        message,
+        Message::Tool { call_id, images, .. }
+            if call_id == "current-call" && images == &vec![current.clone()]
+    )));
+    assert!(
+        !retained.iter().any(|message| matches!(
+            message,
+            Message::Tool { call_id, .. } if call_id == "old-call"
+        )),
+        "the old tool result must be summarized together with its call"
+    );
+    assert_eq!(*current_prompt_at, Some(1));
+    // The compaction request carries the old assistant call AND its result
+    // together (paired in the summarized prefix, with both image refs).
+    let request = requests.lock().unwrap().remove(0);
+    let old_call_at = request
+        .iter()
+        .position(|message| matches!(
+            message,
+            Message::Assistant(assistant) if assistant.tool_calls.iter().any(|call| call.id == "old-call")
+        ))
+        .expect("old assistant call in compaction request");
+    let old_result_at = request
+        .iter()
+        .position(|message| {
+            matches!(
+                message,
+                Message::Tool { call_id, images, .. } if call_id == "old-call" && images.len() == 2
+            )
+        })
+        .expect("old tool result paired in compaction request");
+    assert!(old_call_at < old_result_at);
+}
+
+fn tool_image_entry_many(call_id: &str, images: Vec<ImagePart>) -> SessionEntry {
+    Message::Tool {
+        call_id: call_id.into(),
+        name: "read_image".into(),
+        content: "[image read]".into(),
+        images,
+        is_error: false,
+        synthetic: false,
+        audios: Vec::new(),
+    }
+    .into()
+}
+
+#[tokio::test]
+async fn codex_image_budget_compaction_boundary_is_unchanged_without_opt_in() {
+    // Same image-heavy history as the boundary-fit test, but the model does
+    // NOT opt into the Codex image budget: the original message-count
+    // boundary is untouched (the boundary adjustment is only for the Codex
+    // subscription image budget).
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let old_a = store_codex_budget_image(&store, 61);
+    let old_b = store_codex_budget_image(&store, 62);
+    let current = store_codex_budget_image(&store, 63);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let model = CodexImageBudgetModel {
+        replies: vec![budget_reply("summary text")],
+        usages: vec![None],
+        requests: requests.clone(),
+        image_budget: false,
+        vision: true,
+    };
+    let mut agent = Agent::new(Box::new(model), vec![]);
+    agent.set_image_store_for_test(store.clone());
+    agent.set_context_window(1000);
+    let mut history = Vec::new();
+    budget_plain_prefix(&mut history);
+    history.extend([
+        user_entry("old image question", vec![old_a.clone(), old_b.clone()]),
+        assistant_entry("old image answer"),
+        user_entry("current question", vec![current.clone()]),
+        assistant_entry("current answer"),
+    ]);
+    agent.restore_history(history);
+
+    agent.compact().await.unwrap();
+
+    let SessionEntry::Compaction { retained, .. } = agent.history().last().unwrap() else {
+        panic!("expected a compaction entry");
+    };
+    // Nominal split: the first assistant at/after index 4 -> index 5 (A2),
+    // so the retained tail is 19 messages and still carries both old images.
+    assert_eq!(
+        retained.first(),
+        Some(&Message::Assistant(AssistantMessage {
+            content: Some("prior answer 2".into()),
+            tool_calls: vec![],
+            reasoning: None,
+        }))
+    );
+    assert_eq!(retained.len(), 19);
+}
+
+#[tokio::test]
+async fn codex_image_budget_compaction_never_retains_inherited_messages() {
+    // Zero-copy fork provenance stays intact when the image budget is on:
+    // inherited messages (even image-bearing ones) are never copied into
+    // `Compaction.retained`, and the boundary adjustment only moves the
+    // retained tail LATER inside this session's own region.
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let inherited_a = store_codex_budget_image(&store, 81);
+    let inherited_b = store_codex_budget_image(&store, 82);
+    let own_image = store_codex_budget_image(&store, 83);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let model = CodexImageBudgetModel {
+        replies: vec![budget_reply("fork summary")],
+        usages: vec![None],
+        requests: requests.clone(),
+        image_budget: true,
+        vision: true,
+    };
+    let mut agent = Agent::new(Box::new(model), vec![]);
+    agent.set_image_store_for_test(store.clone());
+    agent.set_context_window(1000); // retained image budget = 250
+    let history = vec![
+        user_entry("inherited q0", vec![inherited_a.clone()]),
+        assistant_entry("inherited a0"),
+        user_entry("inherited q1", vec![inherited_b.clone()]),
+        assistant_entry("inherited a1"),
+        SessionEntry::ForkedFrom {
+            source: "source-session".into(),
+            at: Some(4),
+            event_time: None,
+            seq: Some(3),
+        },
+        user_entry("own q", vec![own_image.clone()]),
+        assistant_entry("own a"),
+    ];
+    agent.restore_history(history);
+    agent.set_inherited_prefix(4);
+
+    assert_eq!(agent.compact().await.unwrap(), "fork summary");
+    let SessionEntry::Compaction {
+        retained,
+        current_prompt_at,
+        no_current_prompt,
+        ..
+    } = agent.history().last().unwrap()
+    else {
+        panic!("expected a compaction entry");
+    };
+    assert_eq!(
+        retained,
+        &vec![Message::Assistant(AssistantMessage {
+            content: Some("own a".into()),
+            tool_calls: vec![],
+            reasoning: None,
+        })],
+        "only this session's own messages may be retained: {retained:?}"
+    );
+    assert!(
+        !retained
+            .iter()
+            .any(|message| message_text(message).contains("inherited")),
+        "an inherited message reached `retained`: {retained:?}"
+    );
+    // The inherited image references are still in the summarized prefix
+    // (history untouched, request carries them), not in the retained tail.
+    let request = requests.lock().unwrap().remove(0);
+    assert!(request.iter().any(|message| matches!(
+        message,
+        Message::User { content, images, .. }
+            if content == "inherited q0" && images.contains(&inherited_a)
+    )));
+    assert!(request.iter().any(|message| matches!(
+        message,
+        Message::User { content, images, .. }
+            if content == "inherited q1" && images.contains(&inherited_b)
+    )));
+    assert!(request.iter().any(|message| matches!(
+        message,
+        Message::User { content, images, .. }
+            if content == "own q" && images.contains(&own_image)
+    )));
+    assert_eq!(*current_prompt_at, None);
+    assert!(*no_current_prompt);
+}
+
+/// Codex-budget model whose `wire_request_images` reports ONLY the images
+/// actually encoded on the wire (a missing store file degrades to a text
+/// placeholder and is not reported), the contract real wires implement.
+struct WireEncodedBudgetModel {
+    replies: Vec<AssistantMessage>,
+    usages: Vec<Option<Usage>>,
+    store: std::path::PathBuf,
+    calls: usize,
+    fail_on_call: Option<usize>,
+}
+
+#[async_trait]
+impl Model for WireEncodedBudgetModel {
+    fn supports_vision(&self) -> bool {
+        true
+    }
+
+    fn uses_codex_image_budget(&self) -> bool {
+        true
+    }
+
+    fn wire_request_images(&self, messages: &[Message]) -> Vec<ImagePart> {
+        ordered_request_images(messages)
+            .into_iter()
+            .filter(|image| load_image_bytes(Some(&self.store), &image.hash).is_some())
+            .collect()
+    }
+
+    async fn complete(
+        &mut self,
+        _: &[Message],
+        _: &[ToolSpec],
+        _: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        let call = self.calls;
+        self.calls += 1;
+        if self.fail_on_call == Some(call) {
+            anyhow::bail!("provider failed");
+        }
+        let usage = if self.usages.is_empty() {
+            None
+        } else {
+            self.usages.remove(0)
+        };
+        Ok((self.replies.remove(0), usage))
+    }
+}
+
+#[tokio::test]
+async fn codex_image_budget_missing_image_counts_once_restored() {
+    // A missing store file degrades to a text placeholder on the wire and
+    // must NOT enter the image-budget baseline as if the provider had
+    // counted it: once the original is restored and actually encoded, the
+    // budget must count it as new (and then fold it in once it was sent).
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let bytes = codex_budget_png(320, 320, 91);
+    let hash = image_sha256(&bytes);
+    let image = ImagePart {
+        hash: hash.clone(),
+        mime: "image/png".into(),
+    };
+    std::fs::create_dir_all(&store).unwrap();
+    let model = WireEncodedBudgetModel {
+        replies: vec![
+            budget_reply("ok"),
+            AssistantMessage {
+                content: None,
+                tool_calls: vec![call("c1", "read_image", r#"{}"#)],
+                reasoning: None,
+            },
+            budget_reply("after"),
+        ],
+        usages: vec![budget_usage(700), budget_usage(750), budget_usage(760)],
+        store: store.clone(),
+        calls: 0,
+        fail_on_call: Some(0),
+    };
+    let mut agent = Agent::new(Box::new(model), vec![]);
+    agent.set_image_store_for_test(store.clone());
+    agent.set_context_window(1000);
+    agent.restore_history(vec![user_entry("see this", vec![image.clone()])]);
+
+    // A failed provider call never creates or promotes a baseline.
+    let error = match agent.complete_round(&[]).await {
+        Ok(_) => panic!("expected the provider call to fail"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("provider failed"), "{error}");
+    assert!(
+        agent.round_request_images.is_none(),
+        "a failed round must not capture request images"
+    );
+    assert!(agent.last_input_images.is_none());
+
+    // A dropped (cancelled) round never captures anything either.
+    drop(agent.complete_round(&[]));
+    assert!(agent.round_request_images.is_none());
+
+    // Round 1 succeeds while the store file is missing: the wire encoded no
+    // image, so the baseline is EMPTY (the placeholder was never sent).
+    let round = agent.complete_round(&[]).await.unwrap();
+    agent.apply_usage(round.usage, true);
+    assert_eq!(agent.context_usage(), (Some(1000), Some(700)));
+    assert!(
+        agent
+            .last_input_images
+            .as_ref()
+            .is_some_and(|images| images.is_empty()),
+        "a missing-image placeholder must not enter the provider-input baseline: {:?}",
+        agent.last_input_images
+    );
+    assert_eq!(agent.pending_image_budget_tokens(), 0);
+
+    // Restoring the original makes the image real and still uncounted by
+    // any provider input: it now enters the budget (100 patches) and can
+    // trigger the threshold (700 + 100 = 800).
+    assert_eq!(store_image_bytes(&store, &bytes).unwrap(), hash);
+    assert_eq!(agent.pending_image_budget_tokens(), 100);
+    assert!(agent.take_image_auto_compact_request());
+
+    // The next request encodes it: the tool-call snapshot and the budget
+    // baseline both reuse the SAME wire request-image list, and the usage
+    // of that request folds the image into the baseline (no double bill).
+    let round = agent.complete_round(&[]).await.unwrap();
+    assert_eq!(agent.request_images, vec![image.clone()]);
+    assert_eq!(
+        agent.round_request_images.as_deref(),
+        Some(&[image.clone()][..]),
+        "the budget baseline reuses the wire request-image snapshot"
+    );
+    agent.apply_usage(round.usage, true);
+    assert!(
+        agent
+            .last_input_images
+            .as_ref()
+            .is_some_and(|images| images == &vec![image.clone()]),
+        "the encoded image is now counted by that provider input"
+    );
+    assert_eq!(agent.pending_image_budget_tokens(), 0);
+    agent.clear_auto_compacted();
+    assert!(!agent.take_image_auto_compact_request());
+}
+
+#[tokio::test]
+async fn codex_image_budget_compaction_invalidates_only_the_image_baseline() {
+    // A successfully applied compaction (manual here; requested/automatic
+    // take the same `apply_entry_located` path) makes the pre-compaction
+    // provider-input image baseline stale. Only that image-decision baseline
+    // is invalidated: the reported/UI usage baseline is preserved. Neither
+    // a compaction followed by more context nor a later FAILED regular call
+    // may re-fire image-budget auto-compaction from the stale images.
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let first = store_codex_budget_image(&store, 101);
+    let second = store_codex_budget_image(&store, 102);
+    let third = store_codex_budget_image(&store, 103);
+    let model = WireEncodedBudgetModel {
+        replies: vec![
+            budget_reply("ok"),
+            budget_reply("summary text"),
+            budget_reply("after compaction"),
+        ],
+        usages: vec![budget_usage(700), budget_usage(50), budget_usage(760)],
+        store: store.clone(),
+        calls: 0,
+        fail_on_call: Some(2),
+    };
+    let mut agent = Agent::new(Box::new(model), vec![]);
+    agent.set_image_store_for_test(store.clone());
+    agent.set_context_window(1000);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    agent.set_event_handler(Box::new(move |event| sink.lock().unwrap().push(event)));
+    let mut history = Vec::new();
+    budget_plain_prefix(&mut history);
+    history.push(user_entry("question", vec![first.clone()]));
+    agent.restore_history(history);
+
+    // Regular provider input carrying `first`; its usage is the real 700.
+    let round = agent.complete_round(&[]).await.unwrap();
+    agent.apply_usage(round.usage, true);
+    assert_eq!(
+        agent.last_input_images.as_deref(),
+        Some(&[first.clone()][..])
+    );
+    // A new tool image added after that provider input is pending.
+    agent.push_message(Message::Assistant(AssistantMessage {
+        content: None,
+        tool_calls: vec![call("c1", "read_image", r#"{}"#)],
+        reasoning: None,
+    }));
+    agent.push_message(Message::Tool {
+        call_id: "c1".into(),
+        name: "read_image".into(),
+        content: "[image read]".into(),
+        images: vec![second.clone()],
+        is_error: false,
+        synthetic: false,
+        audios: Vec::new(),
+    });
+    assert_eq!(agent.pending_image_budget_tokens(), 100);
+
+    // Manual compaction succeeds (summary model call carries usage 50,
+    // applied with refresh_context=false as the runner does).
+    agent.compact().await.unwrap();
+    assert!(
+        agent.last_input_images.is_none(),
+        "an applied compaction must invalidate the stale image baseline"
+    );
+    assert!(agent.round_request_images.is_none());
+    // The reported/UI usage baseline is preserved, and the Usage event still
+    // reports the real provider input (700), not the compaction call (50).
+    assert_eq!(agent.context_usage(), (Some(1000), Some(700)));
+    let last_usage_input = events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            AgentEvent::Usage { context_input, .. } => Some(*context_input),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(last_usage_input, 700);
+
+    // No stale image-trigger: the pending image is not re-billed from the
+    // invalidated baseline, and the reported input alone is below 80%.
+    assert_eq!(agent.pending_image_budget_tokens(), 0);
+    assert!(!agent.take_image_auto_compact_request());
+    assert!(!agent.take_auto_compact_request());
+
+    // A FAILED regular provider call after the compaction must not pollute
+    // or resurrect the baseline either (model call 2 fails).
+    let error = match agent.complete_round(&[]).await {
+        Ok(_) => panic!("expected the provider call to fail"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("provider failed"), "{error}");
+    assert!(agent.last_input_images.is_none());
+    assert!(agent.round_request_images.is_none());
+    assert_eq!(agent.context_usage(), (Some(1000), Some(700)));
+    assert!(!agent.take_image_auto_compact_request());
+    assert!(!agent.take_auto_compact_request());
+
+    // A fresh successful regular provider input re-establishes the encoded
+    // baseline; only images added after IT are billed as new again.
+    let round = agent.complete_round(&[]).await.unwrap();
+    agent.apply_usage(round.usage, true);
+    assert_eq!(
+        agent.last_input_images.as_deref(),
+        Some(&[first.clone(), second.clone()][..]),
+        "the post-compaction request's encoded images become the new baseline"
+    );
+    assert_eq!(agent.pending_image_budget_tokens(), 0);
+    agent.push_message(Message::Assistant(AssistantMessage {
+        content: None,
+        tool_calls: vec![call("c2", "read_image", r#"{}"#)],
+        reasoning: None,
+    }));
+    agent.push_message(Message::Tool {
+        call_id: "c2".into(),
+        name: "read_image".into(),
+        content: "[image read]".into(),
+        images: vec![third.clone()],
+        is_error: false,
+        synthetic: false,
+        audios: Vec::new(),
+    });
+    assert_eq!(agent.pending_image_budget_tokens(), 100);
+    assert!(
+        agent.take_image_auto_compact_request(),
+        "760 + 100 new image patches crosses the 800 threshold again"
+    );
+}
+
+#[tokio::test]
+async fn codex_image_budget_retained_boundary_ignores_omitted_images() {
+    // Live-rejected (omitted) image hashes are stripped from request copies
+    // and cost no patches on the wire. They must not count against the
+    // retained-tail image budget and move the boundary: the same history as
+    // the boundary-fit test keeps its nominal tail when the old images are
+    // omitted.
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("images");
+    let old_a = store_codex_budget_image(&store, 111);
+    let old_b = store_codex_budget_image(&store, 112);
+    let current = store_codex_budget_image(&store, 113);
+    let model = CodexImageBudgetModel {
+        replies: vec![budget_reply("summary text")],
+        usages: vec![None],
+        requests: Arc::new(Mutex::new(Vec::new())),
+        image_budget: true,
+        vision: true,
+    };
+    let mut agent = Agent::new(Box::new(model), vec![]);
+    agent.set_image_store_for_test(store.clone());
+    agent.set_context_window(1000); // retained image budget = 250
+    let mut history = Vec::new();
+    budget_plain_prefix(&mut history);
+    history.extend([
+        user_entry("old image question", vec![old_a.clone(), old_b.clone()]),
+        assistant_entry("old image answer"),
+        user_entry("current question", vec![current.clone()]),
+        assistant_entry("current answer"),
+    ]);
+    agent.restore_history(history);
+    // Both old images are in the live omission set: on the wire they are
+    // text placeholders, so the retained tail's real image cost is just the
+    // current prompt's 100 patches (<= 250 budget).
+    agent.omit_images(vec![old_a.hash.clone(), old_b.hash.clone()]);
+
+    agent.compact().await.unwrap();
+
+    let SessionEntry::Compaction {
+        retained,
+        current_prompt_at,
+        ..
+    } = agent.history().last().unwrap()
+    else {
+        panic!("expected a compaction entry");
+    };
+    assert_eq!(
+        retained.first(),
+        Some(&Message::Assistant(AssistantMessage {
+            content: Some("prior answer 2".into()),
+            tool_calls: vec![],
+            reasoning: None,
+        })),
+        "omitted images must not move the nominal retained boundary"
+    );
+    assert_eq!(retained.len(), 19);
+    assert_eq!(*current_prompt_at, Some(17));
+    // The original references are still intact in the retained tail and
+    // history (omission is request-layer only).
+    assert!(retained.iter().any(|message| matches!(
+        message,
+        Message::User { content, images, .. }
+            if content == "old image question" && images == &vec![old_a.clone(), old_b.clone()]
+    )));
+    assert!(matches!(
+        &retained[17],
+        Message::User { content, images, .. }
+            if content == "current question" && images == &vec![current.clone()]
+    ));
+}

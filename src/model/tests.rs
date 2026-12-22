@@ -10,6 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::*;
 use crate::agent::{Agent, Tool, ToolOutput};
+use crate::codex_auth::CodexAuth;
 
 #[tokio::test]
 async fn opencode_send_chat_sets_session_and_agent_user_agent() {
@@ -75,6 +76,68 @@ fn configured_model_clone_rebinding_is_isolated() {
     };
     assert_eq!(parent_chat.request_session_id, original_id);
     assert_eq!(child_chat.request_session_id, "child-session");
+}
+
+#[test]
+fn configured_codex_chatgpt_vision_opts_into_image_budget() {
+    let model = ConfiguredModel::codex(
+        CodexModel::new(
+            CodexAuth::test_auth(std::path::PathBuf::from("unused-codex-auth.json")),
+            "codex".into(),
+            None,
+        )
+        .unwrap()
+        .with_vision(true),
+    );
+    assert!(model.supports_vision());
+    assert!(model.uses_codex_image_budget());
+}
+
+#[test]
+fn configured_codex_chatgpt_without_vision_does_not_use_image_budget() {
+    let model = ConfiguredModel::codex(
+        CodexModel::new(
+            CodexAuth::test_auth(std::path::PathBuf::from("unused-codex-auth.json")),
+            "codex".into(),
+            None,
+        )
+        .unwrap()
+        .with_vision(false),
+    );
+    assert!(!model.supports_vision());
+    assert!(!model.uses_codex_image_budget());
+}
+
+#[test]
+fn configured_codex_api_key_vision_does_not_use_image_budget() {
+    let model = ConfiguredModel::codex(
+        CodexModel::api_key(
+            "https://example.invalid/v1",
+            "test-key".into(),
+            "codex".into(),
+            None,
+        )
+        .unwrap()
+        .with_vision(true),
+    );
+    assert!(model.supports_vision());
+    assert!(!model.uses_codex_image_budget());
+}
+
+#[test]
+fn configured_chat_vision_does_not_use_codex_image_budget() {
+    let model = ConfiguredModel::chat(
+        OpenAiModel::new(
+            "https://example.invalid/v1".into(),
+            "test-key".into(),
+            "test".into(),
+            None,
+        )
+        .unwrap()
+        .with_vision(true),
+    );
+    assert!(model.supports_vision());
+    assert!(!model.uses_codex_image_budget());
 }
 
 #[tokio::test]
