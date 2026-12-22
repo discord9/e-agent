@@ -171,7 +171,7 @@ async fn run(raw_arguments: Vec<String>) -> anyhow::Result<()> {
             "--read-only" => {} // consumed via read_only_requested above
             "--help" | "-h" => {
                 println!(
-                    "usage: e-agent --version|-V\n       e-agent login|logout\n       e-agent usage [--workspace PATH]\n       e-agent --serve [--host ADDR] [--port PORT] [--profile PROFILE] [--base-url URL] [--model MODEL] [--workspace PATH] [--read-only]\n       e-agent web [-p PORT] [--host ADDR] [--profile PROFILE] [--base-url URL] [--model MODEL] [--workspace PATH] [--read-only]\n       e-agent [--profile PROFILE] [--base-url URL] [--model MODEL] [--workspace PATH] [--session|-s ID] [--fork SESSION] [--at N] [--max-rounds N] [--read-only] [--repl] [PROMPT]\n\nwithout --session a fresh unique session id is created every launch;\npass --session <id> to resume it (ids print on startup);\npass --fork <id> to start a new session from a completed turn of an existing one\n(--at N forks at the N-th entry, 1-based and inclusive, and must be a turn boundary);\n--read-only applies the read-only role policy to the main session only (no write/edit tools, no MCP tools, narrowed bash sandbox); delegated subagents keep their full default toolset and can write — give their role template read_only = true to make them read-only too;\nthe web subcommand starts a headless HTTP server (default http://127.0.0.1:8766);\n--serve runs a headless HTTP server (default http://127.0.0.1:8766) with a token-authenticated /api and a web UI;\nthe usage subcommand prints token-usage statistics per session/model/kind (Greptime/SQLite backends only)"
+                    "usage: e-agent --version|-V\n       e-agent login|logout\n       e-agent usage [--workspace PATH]\n       e-agent --serve [--host ADDR] [--port PORT] [--profile PROFILE] [--base-url URL] [--model MODEL] [--workspace PATH] [--read-only]\n       e-agent web [-p PORT] [--host ADDR] [--profile PROFILE] [--base-url URL] [--model MODEL] [--workspace PATH] [--read-only]\n       e-agent [--profile PROFILE] [--base-url URL] [--model MODEL] [--workspace PATH] [--session|-s ID] [--fork SESSION] [--at N] [--max-rounds N] [--read-only] [--repl] [PROMPT]\n\nwithout --session a fresh unique session id is created every launch;\npass --session <id> to resume it (ids print on startup);\npass --fork <id> to start a new session from a completed turn of an existing one\n(--at N forks at the N-th entry, 1-based and inclusive, and must be a turn boundary);\n--read-only applies the read-only role policy to the main session only (no write/edit tools, no MCP tools, narrowed bash sandbox); delegated subagents keep their full default toolset and can write — give their role template read_only = true to make them read-only too;\nthe web subcommand starts a headless HTTP server (default http://127.0.0.1:8766; global [web] listen replaces the default address(es) and --host overrides the list);\n--serve runs a headless HTTP server (default http://127.0.0.1:8766) with a token-authenticated /api and a web UI (global [web] listen replaces the default address(es) and --host overrides the list);\nthe usage subcommand prints token-usage statistics per session/model/kind (Greptime/SQLite backends only)"
                 );
                 return Ok(());
             }
@@ -201,12 +201,7 @@ async fn run(raw_arguments: Vec<String>) -> anyhow::Result<()> {
             read_only,
             true,
         )?;
-        return e_agent::server::run(
-            factory,
-            host.as_deref().unwrap_or("127.0.0.1"),
-            port.unwrap_or(8766),
-        )
-        .await;
+        return e_agent::server::run(factory, host.as_deref(), port.unwrap_or(8766)).await;
     }
     let tui_mode = prompt.is_empty() && std::io::stdout().is_terminal() && !repl_mode;
     let prompt = if prompt.is_empty() && !tui_mode && !repl_mode {

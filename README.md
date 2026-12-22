@@ -92,9 +92,10 @@ reasoning_effort = "high"
 | `[roles]` | role → model profile routing |
 | `[bash].timeout_secs`, `[background].timeout_secs` | command timeouts |
 | `[github].notifications` | GitHub notifications switch: `POST`/`PUT /api/github/notifications` and the automatic linked-session notices (default true; global-only; server restart required) |
+| `[web].listen` | headless server listen IP literals (IPv4/IPv6; replaces the default `127.0.0.1`; global-only; server restart required; explicit `--host` overrides) |
 
 A workspace `.e-agent/config.toml` may add or override models, roles, MCP servers, `[bash]`, and `[background]`; it cannot define
-providers, the session backend, or `[github]` (a project `[github]` section is ignored). `--model`, `--base-url`, `--profile` override for one run.
+providers, the session backend, `[github]`, or `[web]` (a project `[github]`/`[web]` section is ignored). `--model`, `--base-url`, `--profile` override for one run.
 
 ## Safety boundaries
 
@@ -356,15 +357,35 @@ query"); SQLite has no candidate window.
 ## Web UI / headless server
 
 `e-agent --serve` (alias `e-agent web`) serves the web UI at `/` and a token-authenticated `/api/*` surface for live sessions. It
-binds `127.0.0.1:8766`; `--host` and `--port` (or `-p`) override:
+binds `127.0.0.1:8766` by default; `--host` and `--port` (or `-p`) override:
 
 ```sh
 e-agent web                       # http://127.0.0.1:8766
 e-agent --serve --port 9000       # http://127.0.0.1:9000
+e-agent --serve --host localhost  # single explicit host (overrides [web] listen)
 ```
 
-Every route needs `Authorization: Bearer <token>` (or `?token=<token>`, the EventSource fallback), except public read-only `GET /api/usage/dashboard`, which ignores
-missing/invalid Authorization and accepts no browser token. The token is generated once at first
+### Multiple listen addresses
+
+The **global** config can bind several addresses in one process; every listener shares the same app/state, session registry, token, and background watchers:
+
+```toml
+[web]
+listen = ["127.0.0.1", "10.144.0.4"]   # IPv4 or IPv6 literals
+```
+
+- Absent `[web]` or absent `listen` keeps the historical single `127.0.0.1` bind.
+- The list **replaces** the default address (it is not appended to `127.0.0.1`); an explicit `--host ADDR` overrides the whole list and keeps the old single-host CLI semantics (hostnames allowed).
+- List entries must be IPv4/IPv6 literals such as `"::1"`. An empty array, a non-IP entry, or a duplicate address is rejected at startup.
+  Validation runs on config load, before `--host` is considered, so `--host` does not bypass an invalid global `[web] listen`.
+- All addresses share the one `--port` (default `8766`). With `--port 0`, the first bind picks an ephemeral port and every address binds that same actual port.
+- Every address is bound **before** anything is reported ready or any background task starts. If one bind fails, startup exits naming the failing address, releases the already-bound sockets, and serves nothing (no partial service).
+- Startup output lists every usable URL with IPv6 bracketed (e.g. `http://[::1]:8766`); a single address keeps the old startup line.
+- `[web] listen` is startup-only (restart required) and global-only: a project `<workspace>/.e-agent/config.toml` `[web]` section is ignored, so opening an untrusted workspace cannot widen the exposure surface.
+- **Exposure risk:** binding a non-loopback address exposes the web UI and `/api/*` on that interface. The only protection is the single shared bearer token over plain HTTP (no TLS, no per-user isolation): anyone who can reach the address and knows the token can control the agent and read/write its workspaces, and `GET /api/usage/dashboard` is public read-only. Only listen on interfaces you trust; keep the token file private.
+
+Every API route needs `Authorization: Bearer <token>` (or `?token=<token>`, the EventSource fallback), except public read-only `GET /api/usage/dashboard`, which ignores
+missing/invalid Authorization and accepts no browser token. The web UI shell at `/` is public so a browser can load it. The token is generated once at first
 start — 32 random bytes, base64url, mode 0600 at `$XDG_STATE_HOME/e-agent/server.token` (fallback `~/.local/state/e-agent/server.token`) — reused across restarts;
 startup logs print token and path.
 
@@ -747,7 +768,9 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
 - Streaming Markdown has no incremental parser or per-token re-render: whole-bubble render on a
   bounded throttle, one DOM rewrite per frame, no raw-text tail between frames. Client-side only;
   server/TUI/REPL/tool views unchanged; no per-provider/model variant.
-- The web server has no multi-user model: one token, one workspace per process.
+- The web server has no multi-user model: one token, one workspace per process. Multiple listen addresses share that one
+  token/state and one port; no per-listener auth, TLS, per-address port, project-level `[web]` override, or partial-service
+  fallback (all-or-nothing startup, linked shutdown).
 - No generic rebinding of a workspace subdirectory under the mask: only the same-path `writable_paths`/`readable_paths` entry
   is restored (descriptor-pinned) — never an alias, child-repointable pathname bind, silent drop, or
   mode downgrade.

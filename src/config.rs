@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -45,6 +46,12 @@ pub struct Config {
     /// a workspace file cannot enable or override the switch.
     #[serde(default)]
     github: Option<GithubConfig>,
+    /// Optional global `[web]` section: headless server listen addresses.
+    /// Global-only: a project `[web]` section is white-listed in
+    /// `ProjectConfig` but ignored, so a workspace file cannot widen the
+    /// server's exposure surface.
+    #[serde(default)]
+    web: Option<WebConfig>,
     /// Optional `[acp]` section: the external ACP (Agent Client Protocol)
     /// stdio agent behind the main session's `acp_prompt` tool. Absent = no
     /// tool (opt-in, like a `[web_search]` without a usable credential).
@@ -154,6 +161,18 @@ pub struct GithubConfig {
     /// Read only at server startup, so a change requires a restart.
     #[serde(default = "default_true")]
     pub notifications: bool,
+}
+
+/// Global `[web]` settings for the headless HTTP server.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    /// Listen IP addresses (IPv4 or IPv6 literals). Absent keeps the
+    /// historical single `127.0.0.1` bind; an explicit `--host` overrides the
+    /// list. The list is validated by [`Config::web_listen`]: empty,
+    /// non-IP, and duplicate entries are configuration errors.
+    #[serde(default)]
+    pub listen: Option<Vec<String>>,
 }
 
 /// The `[tui]` section: submit/newline key mapping. A project-level
@@ -792,9 +811,9 @@ impl Config {
     /// keep their workspace-aware resolvers (`resolve_sandbox`,
     /// `resolve_background_timeout`, `resolve_bash_timeout`), which read
     /// the project file themselves and apply per-key overrides. The
-    /// remaining sections (`providers`, `web_search`, `session`, `github`)
-    /// stay global-only — a project file that carries them is accepted for
-    /// compatibility but the sections are ignored. `[acp]` is global-only
+    /// remaining sections (`providers`, `web_search`, `session`, `github`,
+    /// `web`) stay global-only — a project file that carries them is accepted
+    /// for compatibility but the sections are ignored. `[acp]` is global-only
     /// too, but is NOT white-listed: it names a program to spawn, so a
     /// project `[acp]` fails `deny_unknown_fields` instead of being
     /// silently dropped.
@@ -893,6 +912,12 @@ impl Config {
         config
             .ref_abbr()
             .with_context(|| format!("cannot use [ref_abbr] in {}", path.display()))?;
+        // `[web] listen` is validated HERE for the same reason: an empty,
+        // non-IP, or duplicate listen list refuses startup instead of
+        // silently binding a subset of the configured exposure surface.
+        config
+            .web_listen()
+            .with_context(|| format!("cannot use [web] in {}", path.display()))?;
         Ok(config)
     }
 
@@ -1164,6 +1189,33 @@ impl Config {
         self.github
             .as_ref()
             .is_none_or(|github| github.notifications)
+    }
+
+    /// Resolve the global `[web] listen` list into bind IP addresses.
+    /// `Ok(None)` when the section or `listen` is absent (the server keeps
+    /// its historical single `127.0.0.1` bind). An explicit empty list, a
+    /// non-IP entry, or a duplicate address is a configuration error: the
+    /// server refuses to start instead of binding a subset of the list.
+    pub fn web_listen(&self) -> anyhow::Result<Option<Vec<IpAddr>>> {
+        let Some(raw) = self.web.as_ref().and_then(|web| web.listen.as_ref()) else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            bail!("[web] listen must not be an empty list");
+        }
+        let mut addresses: Vec<IpAddr> = Vec::with_capacity(raw.len());
+        for entry in raw {
+            let address: IpAddr = entry.trim().parse().with_context(|| {
+                format!(
+                    "[web] listen entry `{entry}` is not an IP address (expected an IPv4 or IPv6 literal)"
+                )
+            })?;
+            if addresses.contains(&address) {
+                bail!("[web] listen contains duplicate address `{entry}`");
+            }
+            addresses.push(address);
+        }
+        Ok(Some(addresses))
     }
 
     /// The session backend from `[session] backend`, defaulting to Sqlite
@@ -1553,8 +1605,8 @@ pub fn resolve_background_timeout(
 /// below: the merged ones (`default`, `[models]`, `[mcp]`, `[roles]`,
 /// `[tui]`, `[pet]`, `[ref_abbr]`) are applied by `merged_with_project`; `[sandbox]`, `[bash]`,
 /// `[background]` is consumed by its own workspace-aware resolver; and `[providers]`, `[web_search]`,
-/// `[session]`, `[github]` are white-listed for compatibility — they parse
-/// but stay global-only and are silently ignored by the project layer (a
+/// `[session]`, `[github]`, `[web]` are white-listed for compatibility — they
+/// parse but stay global-only and are silently ignored by the project layer (a
 /// project file that carried them before this strictness was added keeps
 /// starting).
 /// `[acp]` is deliberately absent from this list: it names a program to
@@ -1598,6 +1650,12 @@ struct ProjectConfig {
     session: Option<SessionConfig>,
     #[allow(dead_code)]
     github: Option<GithubConfig>,
+    /// Global-only `[web]` section, white-listed for compatibility: parsed so
+    /// the project file does not fail `deny_unknown_fields`, but never merged
+    /// into the effective config (a workspace cannot widen the server's
+    /// exposure surface).
+    #[allow(dead_code)]
+    web: Option<WebConfig>,
     #[serde(skip)]
     diagnostic_source: Option<toml::Value>,
 }
@@ -2189,7 +2247,10 @@ fn classify_source_edit_with_snapshots(
             }
             return ("effective", None);
         }
-        if matches!(section, "providers" | "web_search" | "session" | "github") {
+        if matches!(
+            section,
+            "providers" | "web_search" | "session" | "github" | "web"
+        ) {
             return ("shadowed", Some("project compatibility section is ignored"));
         }
         if section == "tui" {
@@ -2247,7 +2308,7 @@ fn classify_source_edit_with_snapshots(
     }
     if matches!(
         section,
-        "session" | "web_search" | "code_mode" | "tui" | "acp" | "github"
+        "session" | "web_search" | "code_mode" | "tui" | "acp" | "github" | "web"
     ) {
         return ("shadowed", Some("setting requires restart"));
     }
