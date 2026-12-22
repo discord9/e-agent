@@ -198,6 +198,7 @@ pub(crate) fn repair_tool_pairs(messages: Vec<Message>) -> Vec<Message> {
                 name: call.name,
                 content: INTERRUPTED.into(),
                 images: vec![],
+                audios: vec![],
                 is_error: true,
                 synthetic: true,
             });
@@ -267,6 +268,7 @@ fn repair_item_pairs(items: Vec<ContextItem>) -> Vec<ContextItem> {
                     name: call.name,
                     content: INTERRUPTED.into(),
                     images: vec![],
+                    audios: vec![],
                     is_error: true,
                     synthetic: true,
                 },
@@ -378,9 +380,10 @@ pub const AUDIO_MAX_REQUEST_BYTES: usize = 25 * 1024 * 1024;
 /// exceeded instead of silently dropping a user-submitted clip.
 pub const AUDIO_MAX_REQUEST_DECODED_BYTES: u64 = 64 * 1024 * 1024;
 
-/// A structured tool result: display/content text plus optional image
-/// attachments. `read_image` fills `images`; the runner persists them on the
-/// `Message::Tool` entry and each wire encodes them natively (chat: one
+/// A structured tool result: display/content text plus optional image and
+/// audio attachments. `read_image` fills `images`, `read_audio` fills
+/// `audios`; the runner persists them on the `Message::Tool` entry and each
+/// wire encodes the parts it supports natively (chat: images only, one
 /// aggregated temporary user wire message per consecutive tool batch;
 /// responses: a `function_call_output` output array). Every other tool
 /// returns text only via [`ToolOutput::text`].
@@ -388,6 +391,7 @@ pub const AUDIO_MAX_REQUEST_DECODED_BYTES: u64 = 64 * 1024 * 1024;
 pub struct ToolOutput {
     pub content: String,
     pub images: Vec<ImagePart>,
+    pub audios: Vec<AudioPart>,
     /// Set by a tool that just STARTED background work whose completion
     /// arrives asynchronously (`bash` non-detached background, or a
     /// foreground command auto-adopted past the threshold). The runner folds
@@ -399,11 +403,12 @@ pub struct ToolOutput {
 }
 
 impl ToolOutput {
-    /// Plain text result with no image attachments.
+    /// Plain text result with no image or audio attachments.
     pub fn text(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
             images: Vec::new(),
+            audios: Vec::new(),
             background_started: false,
         }
     }
@@ -441,6 +446,45 @@ pub fn strip_images(messages: &mut [Message]) {
     }
 }
 
+/// Remove audio attachments from tool messages, replacing each clipped
+/// reference with an explicit text note that names its content hash. A model
+/// whose profile does not enable audio cannot consume `input_audio` parts, so
+/// the REQUEST COPY degrades tool audio before sending instead of silently
+/// dropping it (user audio keeps the strict failure semantics of
+/// [`ensure_audio_supported`]). The persisted history and compaction
+/// `retained` tail are untouched: switching back to an audio-enabled model
+/// restores the references on the next request.
+pub fn strip_audio(messages: &mut [Message]) {
+    for message in messages {
+        if let Message::Tool {
+            content, audios, ..
+        } = message
+            && !audios.is_empty()
+        {
+            let mut notes = Vec::with_capacity(audios.len());
+            for audio in audios.iter() {
+                notes.push(format!(
+                    "[audio skipped: current model does not support audio input (hash {}, mime {})]",
+                    audio.hash, audio.mime
+                ));
+            }
+            audios.clear();
+            for note in notes {
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                content.push_str(&note);
+            }
+            if !content.ends_with("（当前模型不支持音频，已跳过附加）") {
+                if !content.is_empty() {
+                    content.push('\n');
+                }
+                content.push_str("（当前模型不支持音频，已跳过附加）");
+            }
+        }
+    }
+}
+
 /// Ordered image references of one provider REQUEST copy, in message order:
 /// user attachments and image-bearing tool results only. `ImagePart` carries
 /// just a hash + MIME, so the snapshot never copies image bytes, message
@@ -460,6 +504,80 @@ fn ordered_request_images(messages: &[Message]) -> Vec<ImagePart> {
         }
     }
     images
+}
+
+/// Ordered video references of one provider REQUEST copy, in message order.
+/// This is the authoritative numbering snapshot passed to tools; it is never
+/// re-derived from message text.
+fn ordered_request_videos(messages: &[Message]) -> Vec<crate::video::VideoPart> {
+    let mut videos = Vec::new();
+    for message in messages {
+        if let Message::User {
+            videos: attached, ..
+        } = message
+        {
+            videos.extend(attached.iter().cloned());
+        }
+    }
+    videos
+}
+
+/// Append a REQUEST-COPY-only reading hint for video references on each
+/// user message. Numbering is global across the request in message order
+/// (1-based) and matches [`ordered_request_videos`], the snapshot tools
+/// receive. The persisted message text is never modified.
+fn annotate_video_references(
+    messages: &mut [Message],
+    vision: bool,
+    audio: bool,
+    read_video_tool: bool,
+    read_audio_tool: bool,
+) {
+    let read_video_available = vision && read_video_tool;
+    let read_audio_available = audio && read_audio_tool;
+    let mut next = 1usize;
+    for message in messages {
+        let Message::User {
+            content, videos, ..
+        } = message
+        else {
+            continue;
+        };
+        if videos.is_empty() {
+            continue;
+        }
+        let mut hint = String::from(
+            "[video attachments: references are numbered in message order from 1 and are NOT automatically understood unless read]",
+        );
+        for video in videos.iter() {
+            let number = next;
+            next += 1;
+            let line = match (read_video_available, read_audio_available) {
+                (true, true) => format!(
+                    "video {number} (hash {}, {}): call read_video(video:{number}) to inspect its frames, or read_audio(video:{number}) to extract its audio track; an unread video is not automatically understood.",
+                    video.hash, video.mime
+                ),
+                (true, false) => format!(
+                    "video {number} (hash {}, {}): call read_video(video:{number}) to inspect its frames; audio-track extraction is unavailable on this model, and an unread video is not automatically understood.",
+                    video.hash, video.mime
+                ),
+                (false, true) => format!(
+                    "video {number} (hash {}, {}): only audio is available; call read_audio(video:{number}) to extract its audio track. Frame inspection is unavailable on this model, and an unread video is not automatically understood.",
+                    video.hash, video.mime
+                ),
+                (false, false) => format!(
+                    "video {number} (hash {}, {}): unavailable for this request (no compatible reading tool is available); it is not automatically understood.",
+                    video.hash, video.mime
+                ),
+            };
+            hint.push('\n');
+            hint.push_str(&line);
+        }
+        if !content.is_empty() {
+            content.push('\n');
+        }
+        content.push_str(&hint);
+    }
 }
 
 /// Global content-addressed image store: `$XDG_STATE_HOME/e-agent/images`,
@@ -503,28 +621,24 @@ pub fn image_mime_from_extension(path: &str) -> Option<&'static str> {
     }
 }
 
-/// Store image bytes under their SHA-256 hex hash, creating the store
-/// directory as needed. Already-present files are skipped (cross-session
-/// dedup). Returns the hash.
+/// Store image bytes under their SHA-256 hex hash through the shared atomic
+/// media publication (never follows a symlink at the target; a planted
+/// symlink/hardlink/FIFO is replaced as a directory entry, never written
+/// through). Returns the hash.
 pub fn store_image_bytes(store: &Path, bytes: &[u8]) -> Result<String, String> {
     let hash = image_sha256(bytes);
-    std::fs::create_dir_all(store)
-        .map_err(|error| format!("create image store {}: {error}", store.display()))?;
-    let target = store.join(&hash);
-    match std::fs::write(&target, bytes) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(format!("write image {}: {error}", target.display())),
-    }
+    crate::video::publish_media(store, &hash, bytes)?;
     Ok(hash)
 }
 
-/// Load stored image bytes for `hash` (wire side). None when the store or
-/// the file is missing — the wire then degrades to a text placeholder
-/// instead of failing the whole request.
+/// Load stored image bytes for `hash` (wire side) through the shared
+/// restricted media read: 64-char lowercase hex hash, NOFOLLOW|NONBLOCK
+/// regular-file check, bounded to [`IMAGE_MAX_BYTES`], and hash re-verified.
+/// None when the store or the file is missing/refused — the wire then
+/// degrades to a text placeholder instead of failing the whole request.
 pub fn load_image_bytes(store: Option<&Path>, hash: &str) -> Option<Vec<u8>> {
     let store = store?;
-    std::fs::read(store.join(hash)).ok()
+    crate::video::read_media_entry(store, hash, IMAGE_MAX_BYTES).ok()
 }
 
 /// Validate (extension whitelist + size cap) and store an image read from
@@ -596,46 +710,22 @@ pub fn audio_wire_format(mime: &str) -> Option<&'static str> {
 }
 
 /// Store audio bytes under their SHA-256 hex hash in the independent audio
-/// store, creating the directory as needed. Already-present files are
-/// skipped (cross-session dedup). Returns the hash.
+/// store through the shared atomic media publication (never follows a
+/// symlink at the target). Returns the hash.
 pub fn store_audio_bytes(store: &Path, bytes: &[u8]) -> Result<String, String> {
     let hash = audio_sha256(bytes);
-    std::fs::create_dir_all(store)
-        .map_err(|error| format!("create audio store {}: {error}", store.display()))?;
-    let target = store.join(&hash);
-    match std::fs::write(&target, bytes) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(format!("write audio {}: {error}", target.display())),
-    }
+    crate::video::publish_media(store, &hash, bytes)?;
     Ok(hash)
 }
 
-/// Load and verify stored audio bytes for `hash` (wire side). The hash must
-/// be a 64-character lowercase hex digest (the store's only legal file
-/// name), the file is read with a `AUDIO_MAX_BYTES + 1` bound, and the
-/// bytes must still hash to `hash`. None otherwise — the Responses wire
-/// then fails the model call instead of sending or silently dropping the
-/// reference.
+/// Load and verify stored audio bytes for `hash` (wire side) through the
+/// shared restricted media read: 64-char lowercase hex hash,
+/// NOFOLLOW|NONBLOCK regular-file check, bounded to [`AUDIO_MAX_BYTES`], and
+/// hash re-verified. None otherwise — the Responses wire then fails the
+/// model call instead of sending or silently dropping the reference.
 pub fn load_audio_bytes(store: Option<&Path>, hash: &str) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-    if hash.len() != 64
-        || !hash
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return None;
-    }
     let store = store?;
-    let file = std::fs::File::open(store.join(hash)).ok()?;
-    let mut bytes = Vec::new();
-    std::io::Read::take(file, AUDIO_MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > AUDIO_MAX_BYTES || audio_sha256(&bytes) != hash {
-        return None;
-    }
-    Some(bytes)
+    crate::video::read_media_entry(store, hash, AUDIO_MAX_BYTES).ok()
 }
 
 /// Parsed WAV/MP3 metadata used by both the prompt validator and the
@@ -1025,7 +1115,7 @@ pub fn ensure_audio_supported(
     messages: &[Message],
 ) -> anyhow::Result<()> {
     let has_audio = messages.iter().any(|message| match message {
-        Message::User { audios, .. } => !audios.is_empty(),
+        Message::User { audios, .. } | Message::Tool { audios, .. } => !audios.is_empty(),
         _ => false,
     });
     if has_audio && !audio {
@@ -1078,6 +1168,15 @@ pub enum Message {
         /// loadable.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         audios: Vec<AudioPart>,
+        /// Attached video references into the global video store. Only the
+        /// reference (hash + MIME) is persisted; request copies append a
+        /// numbered reading hint telling the model to call
+        /// `read_video(video:N)` / `read_audio(video:N)` rather than
+        /// assuming an unread video is understood.
+        /// `#[serde(default)]` keeps old session files (no `videos` field)
+        /// loadable.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        videos: Vec<crate::video::VideoPart>,
     },
     Assistant(AssistantMessage),
     Tool {
@@ -1092,6 +1191,15 @@ pub enum Message {
         /// loadable.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImagePart>,
+        /// Audio attachments produced by the tool (e.g. `read_audio`) as
+        /// content-hash references into the global audio store (never inline
+        /// base64 in the session). Only the reference is persisted; the
+        /// Responses wire layer re-reads the file and encodes an
+        /// `input_audio` part.
+        /// `#[serde(default)]` keeps old session files (no `audios` field)
+        /// loadable.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        audios: Vec<AudioPart>,
         is_error: bool,
         /// Synthetic interrupted-turn placeholder from a snapshot/compaction
         /// repair, never a real tool result. Used instead of matching the
@@ -1600,6 +1708,9 @@ pub enum AgentEvent {
         /// bytes; omitted when empty like `images`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         audios: Vec<AudioPart>,
+        /// Video references (`VideoPart`), omitted when empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        videos: Vec<crate::video::VideoPart>,
     },
     AssistantText(String),
     AssistantDelta(String),
@@ -1615,6 +1726,11 @@ pub enum AgentEvent {
         content: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImagePart>,
+        /// Audio attachments as content-hash references (`AudioPart`), never
+        /// bytes; omitted when empty so text/image-only payloads keep their
+        /// historical shape.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        audios: Vec<AudioPart>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         call_id: Option<String>,
     },
@@ -2141,6 +2257,35 @@ pub trait Tool: Send + Sync {
     ) -> Result<ToolOutput, String> {
         self.execute(arguments).await
     }
+    /// [`Self::execute_with_images`] plus the ordered video references of the
+    /// provider request that produced this call, in the SAME 1-based
+    /// numbering as the request-copy video hint (an immutable snapshot fixed
+    /// for the whole sibling batch). Tools must authorize a `video:N`
+    /// argument against this slice, never by re-parsing message text.
+    /// Default: ignore videos and call [`Self::execute_with_images`].
+    #[must_use = "tool execution results must be handled"]
+    async fn execute_with_media(
+        &self,
+        arguments: Value,
+        images: &[ImagePart],
+        _videos: &[crate::video::VideoPart],
+    ) -> Result<ToolOutput, String> {
+        self.execute_with_images(arguments, images).await
+    }
+    /// Whether this tool produces image attachments and is therefore only
+    /// available when the current model accepts image input.
+    /// `Agent::tool_specs` hides such tools from unsupported models and
+    /// tool execution rejects a call before the tool body can run.
+    fn requires_vision(&self) -> bool {
+        false
+    }
+    /// Whether this tool produces native audio attachments and is therefore
+    /// only available when the current model profile enables audio input.
+    /// `Agent::tool_specs` hides such tools from unsupported models and
+    /// tool execution rejects a call before the tool body can read anything.
+    fn requires_audio(&self) -> bool {
+        false
+    }
     fn set_event_sender(&mut self, _sender: mpsc::UnboundedSender<AgentEvent>) {}
     /// Bind this tool to the live session that owns the agent. Tools that
     /// route live work may retain this endpoint; normal tools ignore it.
@@ -2326,6 +2471,11 @@ pub struct Agent {
     /// never from history and never grown by this batch's own tool results.
     /// Transient request-layer state, never persisted.
     request_images: Vec<ImagePart>,
+    /// Ordered video references of the request that produced the current
+    /// tool-call batch: the SAME numbering snapshot the request-copy hint
+    /// named (1-based, message order). Fixed for the whole sibling batch,
+    /// never grown by this batch's tool results and never parsed from text.
+    request_videos: Vec<crate::video::VideoPart>,
     /// Main-session deferred background delivery: an ordinary completion is
     /// persisted and shown immediately (task panel / transcript / archive)
     /// but NEVER enters the provider context — the model reads it through
@@ -2377,6 +2527,7 @@ impl Agent {
             compaction_mode: CompactionMode::Main,
             omitted_images: HashSet::new(),
             request_images: Vec::new(),
+            request_videos: Vec::new(),
             deferred_background_delivery: false,
             background_reported_upto: 0,
         }
@@ -2585,6 +2736,7 @@ impl Agent {
             content,
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         });
         true
     }
@@ -3127,6 +3279,7 @@ impl Agent {
                     content: format!("{prefix}{summary}"),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
                 prefix,
                 location: location.clone(),
@@ -3200,6 +3353,7 @@ impl Agent {
                         content: text.clone(),
                         images: vec![],
                         audios: Vec::new(),
+                        videos: Vec::new(),
                     },
                     prefix: String::new(),
                     location,
@@ -3233,6 +3387,7 @@ impl Agent {
                             content: format!("{header}\n{output}"),
                             images: vec![],
                             audios: Vec::new(),
+                            videos: Vec::new(),
                         },
                         prefix: format!("{header}\n"),
                         location,
@@ -3294,6 +3449,7 @@ impl Agent {
                 content,
                 images,
                 audios,
+                videos,
             } => {
                 let rest = &content[item.prefix.len()..];
                 let bounded = bound_field(rest, location, field, field_total(rest.len()));
@@ -3301,6 +3457,7 @@ impl Agent {
                     content: format!("{}{}", item.prefix, bounded),
                     images: images.clone(),
                     audios: audios.clone(),
+                    videos: videos.clone(),
                 }
             }
             Message::Assistant(assistant) => {
@@ -3321,6 +3478,7 @@ impl Agent {
                 name,
                 content,
                 images,
+                audios,
                 is_error,
                 synthetic,
             } => {
@@ -3330,6 +3488,7 @@ impl Agent {
                     name: name.clone(),
                     content: bound_field(content, location, field, field_total(content.len())),
                     images: images.clone(),
+                    audios: audios.clone(),
                     is_error: *is_error,
                     synthetic: *synthetic,
                 }
@@ -3418,12 +3577,13 @@ impl Agent {
                     content: prompt,
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 }
                 .into(),
                 None,
             );
         }
-        let specs: Vec<_> = self.tools.iter().map(|tool| tool.spec()).collect();
+        let specs = self.tool_specs();
 
         let result = self.run_loop(&specs).await;
         self.drain_background();
@@ -3618,13 +3778,23 @@ impl Agent {
         if !self.model.supports_vision() {
             strip_images(&mut request);
         }
+        if !self.model.supports_audio() {
+            strip_audio(&mut request);
+        }
         // Request-prefix only: the summarization instruction is appended
         // after the synthetic omission notice.
         self.omit_rejected_images(&mut request, rejection);
+        // Compaction sends an EMPTY tool list: never instruct the summarizer
+        // to call read_video/read_audio; state that no reading tool is
+        // available for this request instead.
+        let vision = self.model.supports_vision();
+        let audio = self.model.supports_audio();
+        annotate_video_references(&mut request, vision, audio, false, false);
         request.push(Message::User {
             content: COMPACTION_SUMMARY_PROMPT.into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         });
         let retained = context[split..].to_vec();
         // Provenance: the LAST actual-user item inside the retained tail — if
@@ -3669,11 +3839,25 @@ impl Agent {
     }
 
     pub(crate) fn tool_specs(&self) -> Vec<ToolSpec> {
-        self.tools.iter().map(|tool| tool.spec()).collect()
+        let audio = self.model.supports_audio();
+        let vision = self.model.supports_vision();
+        self.tools
+            .iter()
+            .filter(|tool| (audio || !tool.requires_audio()) && (vision || !tool.requires_vision()))
+            .map(|tool| tool.spec())
+            .collect()
     }
 
     pub(crate) async fn execute_tool(&mut self, call: &ToolCall) -> Result<ToolOutput, String> {
-        Self::execute_on(&self.tools, call, &self.request_images).await
+        Self::execute_on(
+            &self.tools,
+            call,
+            &self.request_images,
+            &self.request_videos,
+            self.model.supports_audio(),
+            self.model.supports_vision(),
+        )
+        .await
     }
 
     pub(crate) fn apply_entry(&mut self, entry: SessionEntry) {
@@ -3774,7 +3958,21 @@ impl Agent {
         if !self.model.supports_vision() {
             strip_images(&mut context);
         }
+        if !self.model.supports_audio() {
+            strip_audio(&mut context);
+        }
         self.omit_rejected_images(&mut context, rejection);
+        let vision = self.model.supports_vision();
+        let audio = self.model.supports_audio();
+        let read_video_tool = specs.iter().any(|tool| tool.name == "read_video");
+        let read_audio_tool = specs.iter().any(|tool| tool.name == "read_audio");
+        annotate_video_references(
+            &mut context,
+            vision,
+            audio,
+            read_video_tool,
+            read_audio_tool,
+        );
         let (assistant, usage) = {
             let model = &mut self.model;
             let event_handler = &mut self.event_handler;
@@ -3804,6 +4002,7 @@ impl Agent {
         // the NEXT request, never added to this one.
         if !assistant.tool_calls.is_empty() {
             self.request_images = self.model.wire_request_images(&context);
+            self.request_videos = ordered_request_videos(&context);
         }
         Ok(RoundOutput {
             assistant,
@@ -3882,7 +4081,15 @@ impl Agent {
                     arguments: call.arguments.clone(),
                     call_id: Some(call.id.clone()),
                 });
-                let result = Self::execute_on(&self.tools, call, &self.request_images).await;
+                let result = Self::execute_on(
+                    &self.tools,
+                    call,
+                    &self.request_images,
+                    &self.request_videos,
+                    self.model.supports_audio(),
+                    self.model.supports_vision(),
+                )
+                .await;
                 if call.name == "get_background_tasks" && is_poll_guard_terminate(&result) {
                     poll_terminate = true;
                 }
@@ -3898,15 +4105,20 @@ impl Agent {
                 // Non-vision models never see the images: the request copy
                 // is stripped at send time (strip_images), while history
                 // keeps them so a later vision model regains them.
-                let (content, images) = match &result {
-                    Ok(output) => (output.content.clone(), output.images.clone()),
-                    Err(error) => (tool_error_content(error).to_owned(), Vec::new()),
+                let (content, images, audios) = match &result {
+                    Ok(output) => (
+                        output.content.clone(),
+                        output.images.clone(),
+                        output.audios.clone(),
+                    ),
+                    Err(error) => (tool_error_content(error).to_owned(), Vec::new(), Vec::new()),
                 };
                 let is_error = result.is_err();
                 self.emit(AgentEvent::ToolResult {
                     is_error,
                     content: content.clone(),
                     images: images.clone(),
+                    audios: audios.clone(),
                     call_id: Some(call.id.clone()),
                 });
                 self.push_message(Message::Tool {
@@ -3914,6 +4126,7 @@ impl Agent {
                     name: call.name.clone(),
                     content,
                     images,
+                    audios,
                     is_error,
                     synthetic: false,
                 });
@@ -3946,13 +4159,28 @@ impl Agent {
         tools: &[Box<dyn Tool>],
         call: &ToolCall,
         images: &[ImagePart],
+        videos: &[crate::video::VideoPart],
+        audio: bool,
+        vision: bool,
     ) -> Result<ToolOutput, String> {
         let arguments = serde_json::from_str(&call.arguments)
             .map_err(|error| format!("invalid JSON arguments: {error}"))?;
         let Some(tool) = tools.iter().find(|tool| tool.spec().name == call.name) else {
             return Err(format!("unknown tool: {}", call.name));
         };
-        tool.execute_with_images(arguments, images).await
+        if tool.requires_audio() && !audio {
+            return Err(format!(
+                "{} is unavailable: the current model profile does not enable audio input (set `audio = true` on a Responses profile)",
+                call.name
+            ));
+        }
+        if tool.requires_vision() && !vision {
+            return Err(format!(
+                "{} is unavailable: the current model does not support image input",
+                call.name
+            ));
+        }
+        tool.execute_with_media(arguments, images, videos).await
     }
 
     fn emit(&mut self, event: AgentEvent) {

@@ -1167,6 +1167,7 @@ mod tests {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }
             .into(),
             Message::Assistant(crate::agent::AssistantMessage {
@@ -1721,6 +1722,7 @@ mod tests {
                 content: "first".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }
             .into(),
             SessionEntry::BackgroundCompletion {
@@ -1793,6 +1795,7 @@ mod tests {
                 images: vec![],
                 is_error: false,
                 synthetic: false,
+                audios: Vec::new(),
             },
         }];
         let two = vec![SessionEntry::Message {
@@ -1803,6 +1806,7 @@ mod tests {
                 images: vec![],
                 is_error: false,
                 synthetic: false,
+                audios: Vec::new(),
             },
         }];
         Session::append(temp.path(), "one", &one).unwrap();
@@ -2010,6 +2014,7 @@ mod tests {
                         content: format!("writer {i}"),
                         images: vec![],
                         audios: Vec::new(),
+                        videos: Vec::new(),
                     }
                     .into()
                 })

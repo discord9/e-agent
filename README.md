@@ -45,6 +45,7 @@ vision = true                      # default; a text-only model sets false
 ```
 
 `vision` defaults on: a text-only profile must set `vision = false` or requests carry images — see the [upgrade note](#image-input-multimodal).
+`audio` defaults off: a Responses profile must set `audio = true` explicitly to accept audio (Chat Completions never supports audio; `audio = true` there is a config error) — see [Audio input](#audio-input-user-selected-files).
 
 A provider sets at most one of `api_key_file` / `api_key_env`; with neither it is an unauthenticated endpoint
 (vLLM, Ollama, llama.cpp) omitting `Authorization`. Provider names come from the prefix before `/`.
@@ -60,7 +61,7 @@ with plain `Authorization: Bearer` (omitted when no key), using the same SSE str
 ChatGPT Codex backend. No Codex-specific header, no ChatGPT login loading/refresh; a 401 is a
 rejected API key, not a subscription problem. `--base-url` replaces the provider root for that run. `auth = "chatgpt"`
 always speaks `responses` (subscription auth/quota behavior); explicit `api_format = "chat_completions"` with it is a config error, and
-any other `api_format` value is rejected. Wire only: `api_key_file` / `api_key_env`, `model`, `reasoning_effort`, `vision`, `context_window` keep their meaning.
+any other `api_format` value is rejected. Wire only: `api_key_file` / `api_key_env`, `model`, `reasoning_effort`, `vision`, `audio` (Responses profiles only), `context_window` keep their meaning.
 
 ```toml
 [providers.openai]
@@ -84,6 +85,7 @@ reasoning_effort = "high"
 | `thinking` | force provider thinking mode on where supported (DeepSeek thinks by default) |
 | `context_window` | token budget used for compaction |
 | `vision` | allow image input (default true; a text-only model sets false) |
+| `audio` | native audio input on Responses profiles (default false; requires `api_format = "responses"`; Chat Completions rejects `true`; never inferred from model names) |
 | `deepseek_compat` | DeepSeek Chat reasoning-replay and `content: ""` wire contract |
 | `[sandbox].enabled` | run bash inside bubblewrap |
 | `[sandbox].network` / `workspace_writable` | defaults for that sandbox |
@@ -377,7 +379,7 @@ The `/api` surface (JSON except SSE):
 | GET | `/api/sessions/{id}/events` | SSE: snapshot, then live events |
 | GET | `/api/sessions/{id}/history` | segmented history (head or older) |
 | GET | `/api/sessions/{id}/summary` | per-turn summary cache (desktop pet) |
-| POST | `/api/sessions/{id}/prompt` | queue a prompt (`{"text","images"?,"audios"?}`; `images` = up to 4 `{mime,data}` pure base64 png/jpeg/webp/gif, ≤10 MiB each and total; `audios` = up to 4 `{mime,data}` pure base64 `audio/wav`/`audio/mpeg`, ≤10 MiB per file and ≤25 MiB total; both validated and stored as content-hash references — empty `text` allowed with media); with `call_id`/`answers`, answer the waiting question (media refused) |
+| POST | `/api/sessions/{id}/prompt` | queue a prompt (`{"text","images"?,"audios"?,"videos"?}`; `images` = up to 4 `{mime,data}` pure base64 png/jpeg/webp/gif, ≤10 MiB each and total; `audios` = up to 4 `{mime,data}` pure base64 `audio/wav`/`audio/mpeg`, ≤10 MiB per file and ≤25 MiB total; `videos` = at most 1 `{mime,data}` pure base64 `video/mp4`/`video/quicktime`/`video/webm`/`video/x-matroska`, ≤64 MiB raw; all validated and stored as content-hash references — empty `text` allowed with media); with `call_id`/`answers`, answer the waiting question (media refused) |
 | POST | `/api/sessions/{id}/btw` | fork into a persistent subagent |
 | GET | `/api/sessions/{id}/fork-candidates` | turn boundaries to fork at |
 | POST | `/api/sessions/{id}/fork` | fork at a turn boundary into a `fork-…` session |
@@ -631,7 +633,7 @@ and in total). The server sniffs the real format/dimensions (12000 px/side, 16,0
 MIME matches, rejects invalid/oversized/malformed data, ignores any client-supplied hash, and queues only `{hash, mime}`
 references; live `UserPrompt` events and history carry the same reference list. Non-empty `images` allow empty `text`;
 `call_id`/`answers` submissions never accept images; a non-vision model refuses them explicitly instead of dropping
-them. The prompt route's larger body limit is local: text-only prompt bodies keep the original 2 MiB cap.
+them. The prompt route's larger body limit is local (image/audio/video budgets): text-only prompt bodies keep the original 2 MiB cap.
 
 ### Working on images (crop and downscale)
 
@@ -691,7 +693,7 @@ Sessions persist only the reference (`{hash, mime, format}`, never bytes or base
 `UserPrompt` events and history carry the same `audios` list, and no audio read-back endpoint is
 provided (the UI shows a plain count, never a player).
 
-Limits are local conservative guards concentrated in `agent` constants (official Responses audio
+Limits are local conservative guards (official Responses audio
 limits are a 20-minute clip, a 50 MiB inline data URL, and 64 MiB of decoded audio per request):
 10 MiB per file and 20 minutes per clip, 25 MiB raw audio and 64 MiB **decoded PCM** per provider
 request, and at most 4 audio attachments per prompt (an ordinary prompt may also carry up to 4
@@ -705,29 +707,96 @@ Layer I/II/III frame chain with optional ID3v1/ID3v2 tags), duration, and size; 
 hash is ignored and only server-computed references are queued. Non-empty `audios` allow an empty
 `text`; `call_id`/`answers` submissions never accept audio.
 
-Only the Responses/Codex wire encodes audio: each user message's `audios` become official
-Responses `input_audio` parts — `{"type":"input_audio","audio_url":"data:<mime>;base64,...","format":{"type":"audio/wav"}}`
-(the container media type, no `sample_rate`). The wire reads the cached bytes itself and re-verifies
-the reference's hash, MIME, container, duration, and the raw/decoded request budgets; a missing,
-corrupt, unsupported, over-20-minute, or over-budget user audio reference makes that model call
-**fail** with a readable error naming the reference hash (never audio bytes) — the reference stays
-in session history, and the runner records the failure as a visible/persisted `Error`. A
+Only a Responses profile with `audio = true` encodes audio: each user message's `audios` become
+Responses `input_audio` parts. The ChatGPT subscription wire sends only
+`{"type":"input_audio","audio_url":"data:<mime>;base64,..."}` (no `format`), while an API-key
+Responses provider keeps `{"format":{"type":"audio/wav"|"audio/mpeg"}}` for user audio (the
+container media type, no `sample_rate`); tool audio results are `type` + `audio_url` without
+`format` on both wires. The wire reads the cached bytes itself and re-verifies the reference's
+hash, MIME, container, duration, and the raw/decoded request budgets; a missing, corrupt,
+unsupported, over-20-minute, or over-budget user audio reference makes that model call **fail**
+with a readable error naming the reference hash (never audio bytes) — the reference stays in
+session history, and the runner records the failure as a visible/persisted `Error`. A
 user-submitted clip is never silently degraded to placeholder text or dropped.
 
-The Chat Completions wire has no audio support, and audio is never stripped from a request to fake
-success: a prompt with audio on such a model is refused before anything is queued (Web `400` keeps
-the composer attachment; the REPL/runner path records a durable `Error` naming the retained
-attachment hashes and keeps the prompt held, not consumed), and any later request copy that still
-carries an audio reference (e.g. a resumed session under a Chat model) fails before a provider
-request is sent. Audio support is a wire property, never inferred from a model or profile name, and
-there is no `audio = true` profile switch. Whether the ChatGPT subscription backend accepts
-`input_audio` is not verified here.
+**Upgrading from #136.** `audio` defaults to `false` on every profile (never inferred from a model
+or provider name), so existing audio users must set `audio = true` explicitly on each Responses
+profile; `audio = true` on a Chat Completions profile is a configuration error. User audio is
+budgeted first; historical tool audio claims the remaining request budget newest-first, and any
+such tool clip that is missing, corrupt, invalid, overlong, or over budget becomes a visible text
+placeholder naming its hash and how to re-read it instead of failing the call. On a model without
+audio, the request copy replaces tool audio with visible skipped placeholders (hash + MIME) while
+persisted history keeps the references, so switching back restores them. Manual WAV/MP3 references
+remain strict; only tool-generated audio can degrade to a placeholder.
 
-A queued audio prompt whose model is switched to a wire without audio support before consumption is
-not treated as accepted: the runner records one durable `Error` naming the retained attachment
+The Chat Completions wire has no audio support and a request copy that still carries user audio
+under an audio-off profile fails before a provider request is sent. A prompt with audio on an
+audio-off profile is refused before anything is queued (Web `400` keeps the composer attachment;
+the REPL/runner path records a durable `Error` naming the retained attachment hashes and keeps the
+prompt held, not consumed). Whether the ChatGPT subscription backend accepts `input_audio` is not
+verified here.
+
+A queued audio prompt whose model is switched to a model without audio support before consumption
+is not treated as accepted: the runner records one durable `Error` naming the retained attachment
 hashes and holds the prompt out of history; switching back to an audio-capable model re-queues it
 in FIFO order and commits the original references. Only if the session ends while it is still held
 does the prompt go away — the durable error with its hashes remains in the session log.
+
+## Video input and media tools
+
+Users can attach one video clip to a prompt from the web composer's `＋` attachment button → `视频`
+menu item or the REPL `/video <path>` command (attaches to the next prompt); callers of the prompt
+route can send `{"text", "videos": [{"mime", "data"}]}`. Only MP4 (`video/mp4`), MOV
+(`video/quicktime`), WebM (`video/webm`), and MKV (`video/x-matroska`) are accepted, at most 1 clip
+per prompt and ≤64 MiB raw; `data` is pure base64 transport only, and the declared MIME must match
+the container magic sniffed from the bytes. The server ignores any client-supplied hash, requires a
+real video stream with positive dimensions and duration (cover art and audio-only files are not
+videos), and stores the bytes once in a content-addressed cache at
+`$XDG_STATE_HOME/e-agent/videos/`; sessions persist only `{hash, mime}` references. Live
+`UserPrompt` events and history carry the same `videos` list, with no video read-back/download
+endpoint, no `<video>` rendering in the web UI, and no inline preview (only a name chip and note).
+Non-empty `videos` allow an empty `text`; `call_id`/`answers` submissions never accept video.
+
+No wire has native video input and video bytes never leave the local cache: the provider request
+copy only appends a numbered reading hint to each user message that carries videos. Numbers are
+1-based in message order across THIS request's video attachments, are not hashes or durable ids,
+stay fixed for the whole tool batch, and are recomputed on the next turn and after compaction — an
+unread video is never automatically understood. A prompt carrying a video needs a vision-capable
+model: Web returns `400` and keeps the composer attachment, while a queued REPL/runner prompt
+records a durable `Error` naming the retained attachment hashes and is held until a vision model
+is installed. The two media tools are in the ordinary and read-only sets for main sessions and
+subagents alike and are gated per session by the current model: `read_video` requires `vision`
+(default true), `read_audio` requires `audio = true` (Responses only, default false).
+
+Both tools accept either a capability-checked workspace/authorized-root `path` (a regular file
+≤64 MiB, same capability resolution as file reads) or `video: N` for the current request's `N`-th
+video reference; arbitrary hashes and unknown arguments are rejected. Source containers accepted
+by the media sniffer are MP4/MOV/M4A, WebM/MKV, WAV, MP3, and OGG; playlists, links, and images are
+rejected before any decoder runs, and cover art never counts as a video stream. `read_video`
+requires a real video stream and attaches up to 4 PNG frames (default 3 sampled evenly, or 1–4
+`timestamps` in seconds within the duration) through the global image cache; frames are bounded to ≤1280 px per side
+and ≤8 MiB, and `metadata_only: true` reports duration, dimensions, and whether an audio track
+exists without extracting frames — it never analyzes audio. `read_audio` requires an audio track
+and extracts one mono 16 kHz 16-bit PCM WAV segment of at most 120 seconds (default 120;
+`start_secs` defaults to 0; `duration_secs` over 120 is rejected, and the segment is clamped to the
+remaining duration). It reports the requested interval, actual decoded duration and known gaps,
+stores the segment in the global audio cache, and never attaches frames; `metadata_only: true` probes without decoding. Both tools leave
+the source untouched and validate decoder output before returning it.
+
+Media probing/decoding (including manual video validation and tool calls) is Linux-only; on other
+platforms it fails closed with a readable error. It requires `/usr/bin/bwrap`, `/usr/bin/ffmpeg`,
+`/usr/bin/ffprobe`, and `/usr/bin/ldd` at those fixed paths (no PATH or config override; a missing
+binary or unresolved runtime library fails the operation). Each probe/frame/audio decode runs in a
+fresh `bwrap` sandbox: all namespaces unshared (including network and PID), cleared environment,
+new session, die-with-parent, only the decoder binary and its `ldd`-resolved runtime libraries
+mounted read-only plus fresh `/dev` and `/proc`; the input bytes are copied into a sealed memfd
+mounted read-only at a fixed path, so the original path, workspace, home, and host `/tmp` are never
+mounted. Decoders are restricted to the sniffed demuxer and the `file` protocol (no playlists or
+network), ffmpeg runs single-threaded, and each invocation is capped at 15 s wall time, 10 s CPU,
+512 MiB address space, 64 MiB file size and 64 open files; at most 4 decoders run
+concurrently. Output is further bounded: 256 KiB probe output, 8 MiB PNG frames (≤1280 px per
+side), and 120 s of 16 kHz mono 16-bit WAV; decoder stderr is bounded, and timeouts/errors are
+returned as tool or prompt errors.
 
 ## SQLite session backend
 
@@ -808,10 +877,18 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
   per-workspace storage — the global image cache is only read and written for a processed result.
 - Web image input has no separate upload endpoint, no base64/bytes in session persistence, no
   client-supplied hash trust, and no image-bearing answers (`call_id`/`answers`).
-- Audio input is user-selected attachment only: no video, no Realtime/microphone/camera capture, no
-  model-initiated recording or upload tool, no Files API/`file_id` path, no audio on the Chat
-  Completions wire, no audio echo/playback endpoint or `<audio>` rendering in the web UI, no
-  transcription/decoding/conversion, no per-profile `audio` switch or model-name inference, and no
-  verified claim that the ChatGPT subscription backend accepts `input_audio`. Old sessions keep
-  loading (a missing `audios` field is empty).
+- Media input is manual or explicit workspace-tool only: no native video input on any wire, no
+  full-video upload (video bytes stay in the local cache; only references and extracted frames or
+  audio reach a provider), no generic file upload endpoint, no Files API/`file_id` path, no
+  Realtime/microphone/camera capture, no model-initiated recording or upload tool, no audio on the
+  Chat Completions wire, no audio/video echo/download/playback endpoint or `<audio>`/`<video>`
+  rendering in the web UI, no transcription/speech-to-text, and no general transcoding/conversion
+  beyond bounded frame extraction and the fixed 16 kHz mono WAV segment. Audio capability is only
+  the explicit Responses-only `audio = true` profile flag and is never inferred from a model or
+  provider name; there is no verified claim that the ChatGPT subscription backend accepts
+  `input_audio`. Old sessions keep loading (a missing `audios` or `videos` field is empty).
+- Video references are request-local 1-based message-order numbering, not a durable id or hash: a
+  number addresses only the current request's video attachments, is fixed for one tool batch, and
+  is never reusable across turns or compaction. No video indexing or understanding happens without
+  an explicit `read_video`/`read_audio` call.
 - Windows support is narrower than Linux (see [Safety boundaries](#safety-boundaries)).

@@ -584,6 +584,14 @@ struct ModelProfile {
     /// alive.
     #[serde(default)]
     vision: Option<bool>,
+    /// Whether the model accepts native audio input (`input_audio` parts on
+    /// the Responses wire). Defaults to false and is independent of `vision`:
+    /// support is explicit per profile, never inferred from the model name.
+    /// Only valid with `api_format = "responses"` (ChatGPT Codex or an
+    /// API-key Responses provider); a Chat Completions profile with
+    /// `audio = true` is a config error.
+    #[serde(default)]
+    audio: Option<bool>,
     /// DeepSeek Chat wire compatibility (default false). Solely for
     /// DeepSeek Chat profiles in thinking mode: when `thinking = true`,
     /// assistant turns that carry `tool_calls` echo their original
@@ -616,6 +624,9 @@ pub struct ResolvedModel {
     pub display: String,
     pub context_window: Option<u64>,
     pub vision: bool,
+    /// Explicit native audio input capability (`audio = true` on a
+    /// Responses profile). Independent of `vision`; default false.
+    pub audio: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1263,6 +1274,7 @@ impl Config {
                 display: profile.to_owned(),
                 context_window: model_profile.context_window,
                 vision: model_profile.vision.unwrap_or(true),
+                audio: model_profile.audio.unwrap_or(false),
             });
         }
         let base_url = provider
@@ -1292,6 +1304,15 @@ impl Config {
         if configured && api_key.is_empty() {
             bail!("credential for provider `{provider_name}` is empty");
         }
+        // Native audio input is only wired on the Responses protocol; an
+        // explicit audio = true on a Chat Completions profile is a config
+        // error instead of a silently ignored knob.
+        let audio = model_profile.audio.unwrap_or(false);
+        if audio && api_format != ApiFormat::Responses {
+            bail!(
+                "model profile `{profile}` sets audio = true, which requires provider `{provider_name}` to use api_format = `responses`"
+            );
+        }
         Ok(ResolvedModel {
             base_url,
             api_key,
@@ -1304,6 +1325,7 @@ impl Config {
             display: profile.to_owned(),
             context_window: model_profile.context_window,
             vision: model_profile.vision.unwrap_or(true),
+            audio,
         })
     }
 

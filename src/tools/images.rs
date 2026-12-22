@@ -22,7 +22,7 @@
 
 use super::*;
 
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -289,10 +289,13 @@ fn select_image<'a>(
     Ok(&images[images.len() - index])
 }
 
-/// Read a referenced attachment from the global image store. The hash must be
-/// a 64-char lowercase hex digest (the store's only legal file name), so no
-/// model-supplied name or hash can address anything else; the cached bytes
-/// must still hash to it.
+/// Read a referenced attachment from the global image store through the
+/// shared restricted media-cache read (`crate::video::read_media_entry`):
+/// the hash must be a 64-char lowercase hex digest (the store's only legal
+/// file name), the entry must be a regular file opened with
+/// `NOFOLLOW | NONBLOCK` (symlinks, FIFOs, and directories are refused), at
+/// most `IMAGE_MAX_BYTES + 1` bytes are read, and the cached bytes must
+/// still hash to the hash.
 fn read_reference(store: Option<&Path>, part: &crate::agent::ImagePart) -> Result<Vec<u8>, String> {
     let hash = part.hash.as_str();
     if hash.len() != 64
@@ -305,29 +308,28 @@ fn read_reference(store: Option<&Path>, part: &crate::agent::ImagePart) -> Resul
         ));
     }
     let store = store.ok_or("no image store: XDG_STATE_HOME or HOME is not set")?;
-    let path = store.join(hash);
-    let file = std::fs::File::open(&path)
-        .map_err(|error| format!("image {hash} is missing from the image cache: {error}"))?;
-    // Read at most one byte past the cap: enough to reject an oversized entry
-    // without loading it whole, and the truncated count is never reported as
-    // the file's size. A regular file at or below the cap is read completely,
-    // so the hash below still covers every cached byte.
-    let mut bytes = Vec::new();
-    file.take(crate::agent::IMAGE_MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot read image {hash} from the image cache: {error}"))?;
-    if bytes.len() > crate::agent::IMAGE_MAX_BYTES {
-        return Err(format!(
+    crate::video::read_media_entry(store, hash, crate::agent::IMAGE_MAX_BYTES)
+        .map_err(|error| image_cache_error(hash, error))
+}
+
+/// Keep the image-specific cache error wording (missing / oversize / corrupt)
+/// while every other refusal from the shared read (symlink, FIFO,
+/// non-regular entry, unreadable file) stays an explicit read error.
+fn image_cache_error(hash: &str, error: String) -> String {
+    if error.contains("missing from the media cache") {
+        format!("image {hash} is missing from the image cache: {error}")
+    } else if error.contains("is corrupt") {
+        format!("image {hash} is corrupt: the cached bytes do not hash to it")
+    } else if error.contains("exceeds the") {
+        // Never report the truncated byte count (or hash the loaded prefix)
+        // for an oversize entry.
+        format!(
             "image {hash} exceeds the {} MiB limit",
             crate::agent::IMAGE_MAX_BYTES / (1024 * 1024)
-        ));
+        )
+    } else {
+        format!("cannot read image {hash} from the image cache: {error}")
     }
-    if crate::agent::image_sha256(&bytes) != hash {
-        return Err(format!(
-            "image {hash} is corrupt: the cached bytes do not hash to it"
-        ));
-    }
-    Ok(bytes)
 }
 
 /// The optional string argument `name`, `None` when absent.
@@ -681,6 +683,7 @@ impl Tool for CompareImages {
                         png.len(),
                     ),
                     images: vec![image],
+                    audios: Vec::new(),
                     background_started: false,
                 })
             }
@@ -719,4 +722,91 @@ fn compare_files(
         bbox: diff.bbox,
         png,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_part(hash: &str) -> crate::agent::ImagePart {
+        crate::agent::ImagePart {
+            hash: hash.to_owned(),
+            mime: "image/png".into(),
+        }
+    }
+
+    #[test]
+    fn read_image_reference_uses_the_shared_restricted_cache_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("images");
+        std::fs::create_dir_all(&store).unwrap();
+        let bytes = b"cached image bytes";
+        let hash = crate::agent::image_sha256(bytes);
+        std::fs::write(store.join(&hash), bytes).unwrap();
+        assert_eq!(
+            read_reference(Some(&store), &reference_part(&hash)).unwrap(),
+            bytes
+        );
+
+        // Existing error semantics stay intact.
+        let error = read_reference(Some(&store), &reference_part(&"0".repeat(64))).unwrap_err();
+        assert!(error.contains("missing from the image cache"), "{error}");
+        let error = read_reference(Some(&store), &reference_part("../../etc/passwd")).unwrap_err();
+        assert!(
+            error.contains("not a 64-character lowercase hex digest"),
+            "{error}"
+        );
+        let error = read_reference(None, &reference_part(&hash)).unwrap_err();
+        assert!(error.contains("no image store"), "{error}");
+        std::fs::write(store.join(&hash), b"corrupt bytes").unwrap();
+        let error = read_reference(Some(&store), &reference_part(&hash)).unwrap_err();
+        assert!(error.contains("is corrupt"), "{error}");
+        std::fs::write(store.join(&hash), bytes).unwrap();
+
+        // An oversize entry fails with the size wording only: never the
+        // truncated byte count, and never a hash pass over the prefix.
+        let big = "c".repeat(64);
+        let file = std::fs::File::create(store.join(&big)).unwrap();
+        file.set_len(crate::agent::IMAGE_MAX_BYTES as u64 + 1)
+            .unwrap();
+        drop(file);
+        let error = read_reference(Some(&store), &reference_part(&big)).unwrap_err();
+        assert!(error.contains("exceeds the 10 MiB limit"), "{error}");
+        assert!(!error.contains("is corrupt"), "{error}");
+        assert!(
+            !error.contains(&(crate::agent::IMAGE_MAX_BYTES + 1).to_string()),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_image_reference_refuses_symlinks_and_fifos() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("images");
+        std::fs::create_dir_all(&store).unwrap();
+        let bytes = b"cached image bytes";
+        let hash = crate::agent::image_sha256(bytes);
+
+        // A symlink is refused even when its target would hash correctly,
+        // and the link target is never read through it.
+        let real = temp.path().join("real-image");
+        std::fs::write(&real, bytes).unwrap();
+        std::os::unix::fs::symlink(&real, store.join(&hash)).unwrap();
+        let error = read_reference(Some(&store), &reference_part(&hash)).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        assert_eq!(std::fs::read(&real).unwrap(), bytes);
+        std::fs::remove_file(store.join(&hash)).unwrap();
+
+        // A FIFO at the content address must never block: it is opened
+        // non-blocking and refused by the opened file's metadata.
+        let fifo_hash = "d".repeat(64);
+        let created = std::process::Command::new("mkfifo")
+            .arg(store.join(&fifo_hash))
+            .status();
+        if created.is_ok_and(|status| status.success()) {
+            let error = read_reference(Some(&store), &reference_part(&fifo_hash)).unwrap_err();
+            assert!(error.contains("not a regular file"), "{error}");
+        }
+    }
 }

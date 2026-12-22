@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::agent::{
-    AssistantMessage, ImagePart, Message, Model, ModelDeltaKind, ToolCall, ToolSpec, Usage, preview,
+    AssistantMessage, AudioPart, ImagePart, Message, Model, ModelDeltaKind, ToolCall, ToolSpec,
+    Usage, preview,
 };
 use crate::codex_auth::CodexAuth;
 use crate::model::ImageRejection;
@@ -178,6 +179,10 @@ pub struct CodexModel {
     /// Whether the model accepts image input (responses wire builds
     /// `input_image` parts only for vision-capable models).
     vision: bool,
+    /// Whether the model accepts native audio input. Explicit per profile
+    /// (`audio = true` on a Responses profile); never inferred from the
+    /// model name. The responses wire builds `input_audio` parts only here.
+    audio: bool,
     /// Global content-addressed image store (see `agent::image_store_dir`).
     image_store: Option<PathBuf>,
     /// Global content-addressed audio store (see `agent::audio_store_dir`).
@@ -209,6 +214,7 @@ impl CodexModel {
             reasoning_effort,
             endpoint: RESPONSES_URL.into(),
             vision: false,
+            audio: false,
             image_store: crate::agent::image_store_dir(),
             audio_store: crate::agent::audio_store_dir(),
             prompt_cache_key: None,
@@ -236,6 +242,7 @@ impl CodexModel {
             reasoning_effort,
             endpoint: format!("{}/responses", base_url.trim_end_matches('/')),
             vision: false,
+            audio: false,
             image_store: crate::agent::image_store_dir(),
             audio_store: crate::agent::audio_store_dir(),
             prompt_cache_key: None,
@@ -284,6 +291,13 @@ impl CodexModel {
         self
     }
 
+    /// Mark the model as natively audio-capable (only an explicit
+    /// `audio = true` Responses profile).
+    pub fn with_audio(mut self, audio: bool) -> Self {
+        self.audio = audio;
+        self
+    }
+
     #[cfg(test)]
     fn with_image_store(mut self, store: PathBuf) -> Self {
         self.image_store = Some(store);
@@ -308,6 +322,7 @@ impl CodexModel {
             reasoning_effort: Some("high".into()),
             endpoint,
             vision: false,
+            audio: false,
             image_store: crate::agent::image_store_dir(),
             audio_store: crate::agent::audio_store_dir(),
             prompt_cache_key: None,
@@ -441,7 +456,7 @@ impl Model for CodexModel {
     }
 
     fn supports_audio(&self) -> bool {
-        true
+        self.audio
     }
 
     fn wire_request_images(&self, _messages: &[Message]) -> Vec<ImagePart> {
@@ -479,9 +494,12 @@ impl CodexModel {
         mut on_delta: DeltaSink<'_>,
     ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
         crate::agent::ensure_vision_supported(&self.model, self.vision, messages)?;
-        // Both Responses wires encode user audio references; the subscription
-        // backend's acceptance of `input_audio` is not verified here.
-        crate::agent::ensure_audio_supported(&self.model, true, messages)?;
+        // Audio is an explicit per-profile capability: `supports_audio()`
+        // returns exactly this `audio` flag and the preflight gate rejects a
+        // request copy that still carries audio when it is off. The agent's
+        // request copy placeholders unsupported-model tool audio before the
+        // wire sees it (see `agent::strip_audio`).
+        crate::agent::ensure_audio_supported(&self.model, self.audio, messages)?;
         let wire = self.wire();
         // A user audio reference that cannot be sent reliably fails this
         // model call BEFORE any request is attempted (see
@@ -612,7 +630,9 @@ async fn consume_stream(
             .unwrap_or(event.event.as_str());
         match kind {
             "response.output_text.delta" => {
-                if let Some(delta) = value.get("delta").and_then(Value::as_str) {
+                if let Some(delta) = value.get("delta").and_then(Value::as_str)
+                    && !delta.is_empty()
+                {
                     content.push_str(delta);
                     if let Some(callback) = on_delta {
                         callback(ModelDeltaKind::Content, delta);
@@ -655,7 +675,18 @@ async fn consume_stream(
             "response.completed" => {
                 let response = value.get("response").unwrap_or(&value);
                 usage = response_usage(response, wire)?;
+                // A provider that streams no `response.output_text.delta` at
+                // all still reports the final assistant text/refusal in the
+                // completed payload's `output`. Only fill it in when no
+                // content delta arrived, so streamed text is never duplicated.
+                if content.is_empty() {
+                    content = completed_output_text(response);
+                }
                 completed = true;
+                // `response.completed` is terminal: finish here instead of
+                // waiting for EOF, which a keep-alive SSE connection may
+                // never deliver (the request would hang until its timeout).
+                break;
             }
             "response.failed" | "response.incomplete" | "error" | "response.error" => {
                 let message = provider_error(&value);
@@ -681,6 +712,42 @@ async fn consume_stream(
         },
         usage,
     ))
+}
+
+/// Final assistant text carried by a `response.completed` payload's `output`
+/// array: `output_text` and `refusal` content parts of `assistant` `message`
+/// items only. Used as a fallback when the stream delivered no content delta.
+/// Reasoning items/parts, other roles and tool items are never read.
+fn completed_output_text(response: &Value) -> String {
+    let mut text = String::new();
+    for item in response
+        .get("output")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if item.get("type").and_then(Value::as_str) != Some("message")
+            || item.get("role").and_then(Value::as_str) != Some("assistant")
+        {
+            continue;
+        }
+        for part in item
+            .get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let piece = match part.get("type").and_then(Value::as_str) {
+                Some("output_text") => part.get("text"),
+                Some("refusal") => part.get("refusal"),
+                _ => None,
+            };
+            if let Some(piece) = piece.and_then(Value::as_str) {
+                text.push_str(piece);
+            }
+        }
+    }
+    text
 }
 
 /// Read the token usage of a `response.completed` payload into the
@@ -798,7 +865,7 @@ impl<'a> ResponsesRequest<'a> {
             (ResponsesWire::ChatGpt, true) => None,
             _ => Some(systems.join("\n\n")),
         };
-        let audio_slots = plan_request_audio(messages, audio_store)?;
+        let planned_audio = plan_request_audio(messages, audio_store)?;
         // `body_messages` may drop the leading static-prefix System item;
         // keep the audio-slot index aligned with the full message list.
         let body_start = messages.len() - body_messages.len();
@@ -813,11 +880,13 @@ impl<'a> ResponsesRequest<'a> {
             // - images: `input_image` whose image_url is a BARE STRING here
             //   (unlike the chat wire's object form). A missing store file
             //   degrades to a text placeholder and is not recorded as encoded.
-            // - audio: the official Responses `input_audio` part
-            //   `{"type":"input_audio","audio_url":"data:<mime>;base64,...","format":{"type":"audio/wav"}}`
-            //   (container formats carry no sample_rate). Every audio
+            // - audio: `input_audio` with a data URL. The ChatGPT
+            //   subscription wire sends only `type` + `audio_url`, while the
+            //   API-key Responses wire keeps the original `format` object
+            //   (container formats carry no sample_rate). Every user audio
             //   reference was verified by `plan_request_audio`; one that
-            //   cannot be sent reliably already failed this call.
+            //   cannot be sent reliably already failed this call and is never
+            //   degraded to placeholder text.
             Message::User {
                 content, images, ..
             } => {
@@ -831,12 +900,8 @@ impl<'a> ResponsesRequest<'a> {
                         None => parts.push(json!({"type":"input_text","text":format!("[image missing: {}]", image.hash)})),
                     }
                 }
-                for audio in &audio_slots[body_start + index] {
-                    parts.push(json!({
-                        "type":"input_audio",
-                        "audio_url":format!("data:{};base64,{}", audio.mime, base64::engine::general_purpose::STANDARD.encode(&audio.bytes)),
-                        "format":{"type":audio.format},
-                    }));
+                for audio in &planned_audio.user[body_start + index] {
+                    parts.push(input_audio_part(audio, wire == ResponsesWire::ApiKey));
                 }
                 Some(json!({"type":"message","role":"user","content":parts}))
             }
@@ -855,11 +920,14 @@ impl<'a> ResponsesRequest<'a> {
                 items.extend(message.tool_calls.iter().map(|call| json!({"type":"function_call","name":call.name,"arguments":call.arguments,"call_id":call.id})));
                 Some(Value::Array(items))
             }
-            // A tool result with attached images is encoded natively as a
+            // A tool result with attached media is encoded natively as a
             // `function_call_output` whose `output` is an ARRAY of
-            // `input_text` + `input_image` parts (scalar string for plain
-            // text results). A missing store file degrades to a text
-            // placeholder part.
+            // `input_text` + `input_image` + `input_audio` parts (scalar
+            // string for plain text results). Missing images degrade to a
+            // text placeholder part; tool audio is replayable history, so a
+            // missing/corrupt/invalid/overlong/over-budget clip degrades to
+            // a visible text placeholder (hash + re-read hint) instead of
+            // failing the call or locking the session.
             Message::Tool {
                 call_id,
                 content,
@@ -872,7 +940,8 @@ impl<'a> ResponsesRequest<'a> {
                 } else {
                     content.clone()
                 };
-                if images.is_empty() {
+                let tool_audio = &planned_audio.tool[body_start + index];
+                if images.is_empty() && tool_audio.is_empty() {
                     Some(json!({"type":"function_call_output","call_id":call_id,"output":text}))
                 } else {
                     let mut parts = vec![json!({"type":"input_text","text":text})];
@@ -883,6 +952,16 @@ impl<'a> ResponsesRequest<'a> {
                                 encoded_images.push(image.clone());
                             }
                             None => parts.push(json!({"type":"input_text","text":format!("[image missing: {}]", image.hash)})),
+                        }
+                    }
+                    for slot in tool_audio {
+                        match slot {
+                            ToolAudioSlot::Send(audio) => {
+                                parts.push(input_audio_part(audio, false));
+                            }
+                            ToolAudioSlot::Unsent(text) => {
+                                parts.push(json!({"type":"input_text","text":text}));
+                            }
                         }
                     }
                     Some(json!({"type":"function_call_output","call_id":call_id,"output":parts}))
@@ -913,29 +992,88 @@ impl<'a> ResponsesRequest<'a> {
     }
 }
 
-/// One user audio reference verified and ready to inline into a Responses
-/// request (`input_audio`).
+/// One verified audio reference ready to inline into a Responses request
+/// (`input_audio`).
 struct RequestAudio {
     bytes: Vec<u8>,
     mime: &'static str,
+    /// Responses `input_audio.format.type` value (`audio/wav` |
+    /// `audio/mpeg`); only the API-key Responses wire serializes it for user
+    /// audio, the ChatGPT subscription wire sends `type` + `audio_url` only.
     format: &'static str,
 }
 
-/// Load, verify, and budget EVERY user audio reference in the request copy.
+/// One tool audio reference's decided request-copy fate.
+enum ToolAudioSlot {
+    Send(RequestAudio),
+    /// Visible placeholder text for a clip that is not sent (missing,
+    /// corrupt, invalid, overlong, or over the local request budget).
+    Unsent(String),
+}
+
+/// Planned audio slots aligned with the full message list.
+struct PlannedAudio {
+    /// Verified user audio per message. User audio is explicit: every
+    /// reference is either sent or the whole call fails (never degraded).
+    user: Vec<Vec<RequestAudio>>,
+    /// Historical tool audio per message, in original audio order. Newest
+    /// references claim the remaining request budget; the rest are visible
+    /// placeholders.
+    tool: Vec<Vec<ToolAudioSlot>>,
+}
+
+/// One `input_audio` wire part. The ChatGPT subscription wire sends only
+/// `type` + `audio_url`; the API-key Responses wire keeps `format` for user
+/// audio (`include_format` true) and sends tool audio without it.
+fn input_audio_part(audio: &RequestAudio, include_format: bool) -> Value {
+    let data_url = format!(
+        "data:{};base64,{}",
+        audio.mime,
+        base64::engine::general_purpose::STANDARD.encode(&audio.bytes)
+    );
+    if include_format {
+        json!({
+            "type": "input_audio",
+            "audio_url": data_url,
+            "format": {"type": audio.format},
+        })
+    } else {
+        json!({"type": "input_audio", "audio_url": data_url})
+    }
+}
+
+/// Visible placeholder for a tool audio reference that is not sent. It names
+/// the cache hash and how to re-attach the clip so the omission is never
+/// silent and never locks the session.
+fn unsent_tool_audio_placeholder(hash: &str, reason: &str) -> String {
+    format!("[audio not sent: {reason} (hash {hash}); re-read the source audio to attach it again]")
+}
+
+/// Load, validate, and budget EVERY audio reference in the request copy.
 ///
-/// A user-submitted audio reference that cannot be sent reliably fails the
-/// whole model call (the error names the reference hash and reason — never
-/// audio bytes): missing or corrupt cache entry, non-whitelisted container,
-/// clip over the 20-minute limit, or a request whose raw bytes exceed
+/// User audio is prioritized and never degraded: a user-submitted reference
+/// that cannot be sent reliably fails the whole model call (the error names
+/// the reference hash and reason — never audio bytes): missing or corrupt
+/// cache entry, non-whitelisted container, clip over the 20-minute limit, or
+/// a request whose raw bytes exceed
 /// [`crate::agent::AUDIO_MAX_REQUEST_BYTES`] or whose metadata-derived
 /// decoded PCM (see [`crate::agent::AudioInfo::decoded_bytes`]) exceeds
-/// [`crate::agent::AUDIO_MAX_REQUEST_DECODED_BYTES`]. The references stay in
-/// session history; nothing is silently degraded to placeholder text.
+/// [`crate::agent::AUDIO_MAX_REQUEST_DECODED_BYTES`]. All user audio is
+/// counted first so historical tool clips can never crowd it out.
+///
+/// Historical tool audio is replayable context, not an explicit user
+/// submission: a missing, corrupt, invalid, overlong, or over-budget clip
+/// becomes a visible text placeholder naming its hash and how to re-read it
+/// instead of failing the call or locking the session. Newest references
+/// claim the remaining request budget first (`messages` and each message's
+/// audios are walked in reverse), and every reference is loaded and decided
+/// on the spot so an unsent clip's bytes are dropped immediately rather than
+/// holding the whole history in memory.
 fn plan_request_audio(
     messages: &[Message],
     audio_store: Option<&Path>,
-) -> anyhow::Result<Vec<Vec<RequestAudio>>> {
-    let mut slots: Vec<Vec<RequestAudio>> = messages.iter().map(|_| Vec::new()).collect();
+) -> anyhow::Result<PlannedAudio> {
+    let mut user: Vec<Vec<RequestAudio>> = messages.iter().map(|_| Vec::new()).collect();
     let mut raw_used = 0usize;
     let mut decoded_used = 0u64;
     for (index, message) in messages.iter().enumerate() {
@@ -985,14 +1123,95 @@ fn plan_request_audio(
                     crate::agent::AUDIO_MAX_REQUEST_DECODED_BYTES / (1024 * 1024)
                 );
             }
-            slots[index].push(RequestAudio {
+            user[index].push(RequestAudio {
                 bytes,
                 mime: info.mime,
                 format,
             });
         }
     }
-    Ok(slots)
+    let mut tool: Vec<Vec<ToolAudioSlot>> = messages.iter().map(|_| Vec::new()).collect();
+    for (index, message) in messages.iter().enumerate().rev() {
+        let Message::Tool { audios, .. } = message else {
+            continue;
+        };
+        let mut slots = Vec::with_capacity(audios.len());
+        for audio in audios.iter().rev() {
+            slots.push(plan_tool_audio(
+                audio,
+                audio_store,
+                &mut raw_used,
+                &mut decoded_used,
+            ));
+        }
+        // The reverse walk decided newest-first; restore this message's
+        // original audio order for the wire.
+        slots.reverse();
+        tool[index] = slots;
+    }
+    Ok(PlannedAudio { user, tool })
+}
+
+/// Load and decide one historical tool audio reference against the
+/// remaining request budget. Never fails the call: every unsendable case
+/// becomes a visible placeholder, and an over-budget clip's bytes are
+/// dropped here instead of being retained.
+fn plan_tool_audio(
+    audio: &AudioPart,
+    audio_store: Option<&Path>,
+    raw_used: &mut usize,
+    decoded_used: &mut u64,
+) -> ToolAudioSlot {
+    let hash = &audio.hash;
+    let Some(bytes) = crate::agent::load_audio_bytes(audio_store, hash) else {
+        return ToolAudioSlot::Unsent(unsent_tool_audio_placeholder(
+            hash,
+            "clip is missing or corrupt in the audio store",
+        ));
+    };
+    let Ok(info) = crate::agent::inspect_audio(&bytes, &audio.mime) else {
+        return ToolAudioSlot::Unsent(unsent_tool_audio_placeholder(
+            hash,
+            "clip is not a valid whitelisted WAV/MP3 clip",
+        ));
+    };
+    let Some(format) = audio.wire_format().filter(|format| *format == info.mime) else {
+        return ToolAudioSlot::Unsent(unsent_tool_audio_placeholder(
+            hash,
+            "clip has an unsupported audio MIME/format",
+        ));
+    };
+    if info.duration_secs > crate::agent::AUDIO_MAX_DURATION_SECS {
+        let reason = format!(
+            "clip is {:.2}s, exceeding the {}-minute clip limit",
+            info.duration_secs,
+            crate::agent::AUDIO_MAX_DURATION_SECS / 60.0
+        );
+        return ToolAudioSlot::Unsent(unsent_tool_audio_placeholder(hash, &reason));
+    }
+    let raw = bytes.len();
+    let decoded = info.decoded_bytes();
+    if raw_used.saturating_add(raw) > crate::agent::AUDIO_MAX_REQUEST_BYTES {
+        let reason = format!(
+            "local request raw audio guard of {} MiB exceeded",
+            crate::agent::AUDIO_MAX_REQUEST_BYTES / (1024 * 1024)
+        );
+        return ToolAudioSlot::Unsent(unsent_tool_audio_placeholder(hash, &reason));
+    }
+    if decoded_used.saturating_add(decoded) > crate::agent::AUDIO_MAX_REQUEST_DECODED_BYTES {
+        let reason = format!(
+            "local request decoded PCM guard of {} MiB exceeded",
+            crate::agent::AUDIO_MAX_REQUEST_DECODED_BYTES / (1024 * 1024)
+        );
+        return ToolAudioSlot::Unsent(unsent_tool_audio_placeholder(hash, &reason));
+    }
+    *raw_used += raw;
+    *decoded_used += decoded;
+    ToolAudioSlot::Send(RequestAudio {
+        bytes,
+        mime: info.mime,
+        format,
+    })
 }
 
 #[cfg(test)]

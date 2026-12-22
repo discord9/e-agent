@@ -108,6 +108,7 @@ const state = {
   latestLocalPrompts: new Map(), // wsId:sessionId -> latest normal prompt submitted locally
   composerImages: [],        // current composer image attachments [{mime,data,bytes,width,height,url,...}] (memory only)
   composerAudios: [],        // current composer audio attachments [{name,mime,data,bytes}] (memory only)
+  composerVideos: [],        // current composer video attachments [{name,mime,data,bytes}] (memory only, max 1)
   deepLink: { pending: null, handled: false, probing: false, attemptEpoch: -1 },
   // URL ?session= 深链：pending=待打开 id；handled=已消费（一次性）；
   // probing+attemptEpoch=深链 attempt 标记（防重复发起 + SSE 404 恢复判定）
@@ -157,7 +158,7 @@ const els = {
   chatStatus: $("chatStatus"), usageInfo: $("usageInfo"),
   messages: $("messages"), promptInput: $("promptInput"), queueBar: $("queueBar"),
   composerAttachments: $("composerAttachments"), imageInput: $("imageInput"),
-  audioInput: $("audioInput"),
+  audioInput: $("audioInput"), videoInput: $("videoInput"),
   goalBar: $("goalBar"), goalPanel: $("goalPanel"),
   waitingInputPanel: $("waitingInputPanel"), waitingInputQuestions: $("waitingInputQuestions"),
   waitingInputStatus: $("waitingInputStatus"), waitingInputError: $("waitingInputError"),

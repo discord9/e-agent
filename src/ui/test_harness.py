@@ -304,14 +304,14 @@ for(const id of ["topActions","backParentBtn","connState","banner","bannerText",
   "usageRefreshBtn","usageCloseBtn","usageFilters","usageFrom","usageTo","usageRootSession",
   "usageModel","usageRole","usageKind","usageBucket","usageResetBtn","usageStatus","usageContent","usageKpis",
   "usageTrendChart","usageModelChart","usageCompositionChart","usageTable","usageTableNote",
-  "attachmentBtn","attachmentMenu"]) elsById[id]=new El(id);
+  "attachmentBtn","attachmentMenu","composerAttachments"]) elsById[id]=new El(id);
 // 统一附件按钮 + 菜单（index.html 的静态节点；stub 不解析 HTML，须手动补）。
 elsById["attachmentBtn"].setAttribute("aria-label", "添加附件");
 elsById["attachmentBtn"].setAttribute("aria-expanded", "false");
 elsById["attachmentMenu"].hidden = true;
 elsById["attachmentMenu"].setAttribute("role", "menu");
 elsById["attachmentMenu"].setAttribute("aria-label", "选择附件类型");
-for (const [kind, label] of [["image", "图片"], ["audio", "音频"]]) {
+for (const [kind, label] of [["image", "图片"], ["audio", "音频"], ["video", "视频"]]) {
   const item = new El("button");
   item.className = "attach-menu-item";
   item.setAttribute("data-kind", kind);
@@ -4365,7 +4365,7 @@ async function main(){
     await flush();
     await flush();
 
-    // 统一附件按钮（＋）：唯一入口弹出图片/音频类型菜单，选择后关闭并绑定选择器；
+    // 统一附件按钮（＋）：唯一入口弹出图片/音频/视频类型菜单，选择后关闭并绑定选择器；
     // 锁定/读取/结束时禁用并收起菜单。
     {
       const abtn = elsById["attachmentBtn"], amenu = elsById["attachmentMenu"];
@@ -4373,7 +4373,7 @@ async function main(){
       chk("attachment button + menu are wired once",
           abtn._listeners.click && abtn._listeners.click.length === 1
           && amenu._listeners.click && amenu._listeners.click.length === 1
-          && items.length === 2, "items=" + items.length);
+          && items.length === 3, "items=" + items.length);
       abtn._listeners.click[0]();
       chk("attachment button opens menu and sets aria-expanded",
           !amenu.hidden && abtn.getAttribute("aria-expanded") === "true");
@@ -4389,6 +4389,12 @@ async function main(){
           && audioPickerTarget && audioPickerTarget.sid === "s1",
           JSON.stringify(audioPickerTarget));
       abtn._listeners.click[0]();
+      amenu._listeners.click[0]({ target: items[2] });
+      chk("choosing video closes menu and binds video picker",
+          amenu.hidden && abtn.getAttribute("aria-expanded") === "false"
+          && videoPickerTarget && videoPickerTarget.sid === "s1",
+          JSON.stringify(videoPickerTarget));
+      abtn._listeners.click[0]();
       const prevStatus = state.status;
       state.status = "Finished";
       syncComposerDraftLock();
@@ -4400,6 +4406,47 @@ async function main(){
           !abtn.disabled && amenu.hidden);
       imagePickerTarget = null;
       audioPickerTarget = null;
+      videoPickerTarget = null;
+    }
+
+    // 视频附件：容器 sniff、锁/读取提示、composer chip 与移除、说明文案。
+    {
+      const iso = new Uint8Array([0,0,0,24,0x66,0x74,0x79,0x70,0x69,0x73,0x6f,0x6d]);
+      const qt = new Uint8Array([0,0,0,24,0x66,0x74,0x79,0x70,0x71,0x74,0x20,0x20]);
+      const ebml = (tag) => new Uint8Array([0x1a,0x45,0xdf,0xa3,0x9f,0x42,0x86,0x81,0x01]
+        .concat(Array.from(tag, (c) => c.charCodeAt(0))));
+      const mp4Info = inspectVideoBytes(iso), qtInfo = inspectVideoBytes(qt);
+      const webmInfo = inspectVideoBytes(ebml("webm"));
+      const mkvInfo = inspectVideoBytes(ebml("matroska"));
+      chk("video container sniff recognizes MP4/MOV/WebM/MKV families",
+          !!mp4Info && mp4Info.mime === "video/mp4" && mp4Info.family === "isobmff"
+          && !!qtInfo && qtInfo.mime === "video/quicktime"
+          && !!webmInfo && webmInfo.mime === "video/webm"
+          && !!mkvInfo && mkvInfo.mime === "video/x-matroska"
+          && inspectVideoBytes(new Uint8Array([1,2,3,4,5,6,7,8,9,10,11,12])) === null,
+          JSON.stringify([mp4Info, qtInfo, webmInfo, mkvInfo]));
+      chk("video send lock hint distinguishes video-only vs mixed",
+          sendLockHintFor({ images: [], audios: [], videos: [{}] }) === VIDEO_SEND_LOCK_HINT
+          && sendLockHintFor({ images: [{}], audios: [], videos: [{}] }) === MEDIA_SEND_LOCK_HINT
+          && sendLockHintFor({ images: [], audios: [{}], videos: [{}] }) === MEDIA_SEND_LOCK_HINT
+          && SEND_LOCK_HINTS.includes(VIDEO_SEND_LOCK_HINT)
+          && READ_HINTS.includes(VIDEO_READ_HINT));
+      state.composerVideos = [{ name: "clip.mp4", mime: "video/mp4", data: "AAAA", bytes: 3 }];
+      renderComposerImages();
+      const box = elsById["composerAttachments"];
+      const chip = box.querySelector(".composer-attachment-video");
+      const note = box.querySelector(".composer-attachment-video-note");
+      const rm = box.querySelector(".composer-attachment-remove");
+      chk("video chip shows name + local framing/audio note, no player or data URL",
+          !box.hidden && !!chip && chip.textContent === "clip.mp4"
+          && !!note && note.textContent === VIDEO_ATTACH_HINT
+          && box.querySelectorAll("video").length === 0
+          && !box.innerHTML.includes("data:video")
+          && !!rm && rm.getAttribute("aria-label") === "移除视频",
+          box.innerHTML);
+      rm._listeners.click[0]();
+      chk("video chip remove clears composer",
+          state.composerVideos.length === 0 && box.hidden && box.textContent === "");
     }
 
     if (MODE === 'composer-history') {
@@ -7356,6 +7403,30 @@ async function main(){
     chk("malformed image entries are skipped",
         elsById["messages"].querySelectorAll("img.attached-image").length === 0,
         "imgs=" + elsById["messages"].querySelectorAll("img.attached-image").length);
+    // 用户消息附带视频（videos:[{hash,mime}]）：只渲染纯文字提示，无下载/播放器。
+    elsById["messages"].innerHTML = "";
+    state.acc = newAccumulator();
+    renderMessage({ User: { content: "历史视频", images: [], videos: [
+      { hash: "f".repeat(64), mime: "video/mp4" }] } }, state.acc, new Map());
+    const vnote = elsById["messages"].querySelector(".msg-video-note");
+    chk("history user videos render note with explicit wording",
+        !!vnote && vnote.textContent.includes("已附带 1 个视频文件")
+        && vnote.textContent.includes("视频由 Agent 按需在本地抽帧")
+        && vnote.textContent.includes("声音需音频模型")
+        && vnote.textContent.includes("不自动传完整视频")
+        && elsById["messages"].querySelectorAll("video").length === 0
+        && !elsById["messages"].innerHTML.includes("/api/videos"),
+        vnote && vnote.textContent);
+    elsById["messages"].innerHTML = "";
+    state.acc = newAccumulator();
+    applyLiveEvent("UserPrompt", { type: "user_prompt", text: "", videos: [
+      { hash: "9".repeat(64), mime: "video/webm" }] });
+    const liveVNote = elsById["messages"].querySelector(".msg-video-note");
+    chk("live UserPrompt videos render the same note",
+        !!liveVNote && liveVNote.textContent.includes("已附带 1 个视频文件")
+        && elsById["messages"].querySelectorAll("video").length === 0
+        && !elsById["messages"].innerHTML.includes("/api/videos"),
+        liveVNote && liveVNote.textContent);
 
     // =====================================================================
     // 统一结果渲染（renderToolResult）：特殊结果 live + history 双路径一致
@@ -7366,24 +7437,44 @@ async function main(){
       const cs = elsById["messages"].querySelectorAll("details.tool-card");
       return cs[cs.length - 1];
     };
-    const liveToolResult = (name, argsJson, content, isError) => {
+    const liveToolResult = (name, argsJson, content, isError, audios) => {
       appendToolCall(name, argsJson, state.acc, null);
       const c = lastResultCard();
-      appendToolResult(isError || false, content, state.acc, null);
+      appendToolResult(isError || false, content, state.acc, null, undefined, audios);
       return c;
     };
     let _histSeq = 0;
-    const histToolResult = (name, argsJson, content, isError) => {
+    const histToolResult = (name, argsJson, content, isError, audios) => {
       const hc = "hrc" + (++_histSeq);
       const hmap = new Map();
       renderMessage({ Assistant: { content: "", reasoning: null,
         tool_calls: [{ id: hc, name, arguments: argsJson }] } }, state.acc, hmap);
-      renderMessage({ Tool: { call_id: hc, name, content, is_error: isError || false } },
-        state.acc, hmap);
+      renderMessage({ Tool: { call_id: hc, name, content, images: [],
+        audios, is_error: isError || false } }, state.acc, hmap);
       return lastResultCard();
     };
     const resText = (c) => c.querySelector(".tool-result").textContent;
     const resCls = (c) => c.querySelector(".tool-result").className;
+    // ToolResult audios（read_audio 等）：与用户音频引用同款纯文字提示，live/history 一致。
+    for (const [path, c] of [
+      ["live", liveToolResult("read_audio", '{"path":"a.wav"}', "audio extracted", false,
+        [{ hash: "1".repeat(64), mime: "audio/wav", format: "audio/wav" }])],
+      ["history", histToolResult("read_audio", '{"path":"a.wav"}', "audio extracted", false,
+        [{ hash: "1".repeat(64), mime: "audio/wav", format: "audio/wav" }])],
+    ]) {
+      const note = c.querySelector(".tool-audio-note");
+      chk("tool result audios render audio ref note (" + path + ")",
+          !!note && note.textContent === "已附带 1 个音频文件（不提供回显）"
+          && c.hasAttribute("open") && c.querySelectorAll("audio").length === 0
+          && !c.querySelector(".tool-result").innerHTML.includes("data:audio"),
+          "note=" + (note && note.textContent) + " open=" + c.hasAttribute("open"));
+    }
+    const errAudio = liveToolResult("read_audio", '{"path":"e.wav"}', "failed", true,
+      [{ hash: "2".repeat(64), mime: "audio/wav" }]);
+    chk("tool error suppresses audios note", !errAudio.querySelector(".tool-audio-note"));
+    const emptyAudio = liveToolResult("read_audio", '{"path":"b.wav"}', "no audio", false, []);
+    chk("tool result without audios stays collapsed",
+        !emptyAudio.querySelector(".tool-audio-note") && !emptyAudio.hasAttribute("open"));
     // web_search：结果 markdown 化（.tool-markdown），live 与 history 一致
     for (const [path, c] of [
       ["live", liveToolResult("web_search", '{"query":"rust"}', "结果：**加粗**", false)],
@@ -14254,25 +14345,40 @@ if os.environ.get('KEEP') != '1':
 import re
 _css = open(os.path.join(HERE, 'style.css'), encoding='utf-8').read()
 # 统一附件按钮：页面只有一个可见附件按钮（文本 ＋），旧的图片/音频长按钮已移除；
-# 隐藏 input 保留各自 accept 白名单；类型菜单有可访问 label 与图片/音频两项。
+# 隐藏 input 保留各自 accept 白名单；类型菜单有可访问 label 与图片/音频/视频三项。
 _attach_html = open(os.path.join(HERE, 'index.html'), encoding='utf-8').read()
 _attach_btn_m = re.search(r'<button\s+id="attachmentBtn"[^>]*>([^<]*)</button>', _attach_html)
 _attach_menu_m = re.search(r'<div\s+id="attachmentMenu"[^>]*>', _attach_html)
+_video_note_text = "视频由 Agent 按需在本地抽帧，声音需音频模型，不自动传完整视频"
 _attach_ok = bool(
     _attach_btn_m and _attach_btn_m.group(1).strip() == "＋"
     and 'aria-label="添加附件"' in _attach_btn_m.group(0)
-    and 'title="添加图片或音频"' in _attach_btn_m.group(0)
+    and 'title="添加图片、音频或视频"' in _attach_btn_m.group(0)
     and 'id="imageBtn"' not in _attach_html and 'id="audioBtn"' not in _attach_html
     and re.search(r'<input\s+id="imageInput"[^>]*accept="image/png,image/jpeg,image/webp,image/gif"', _attach_html)
     and re.search(r'<input\s+id="audioInput"[^>]*accept="audio/wav,audio/mpeg,\.wav,\.mp3"', _attach_html)
+    and re.search(r'<input\s+id="videoInput"[^>]*accept="video/mp4,video/quicktime,video/webm,video/x-matroska,\.mp4,\.mov,\.webm,\.mkv"', _attach_html)
+    and not re.search(r'<input\s+id="videoInput"[^>]*\bmultiple\b', _attach_html)
     and _attach_menu_m
     and 'role="menu"' in _attach_menu_m.group(0)
     and 'aria-label="选择附件类型"' in _attach_menu_m.group(0)
-    and _attach_html.count('class="attach-menu-item"') == 2
+    and _attach_html.count('class="attach-menu-item"') == 3
     and _attach_html.count('data-kind="image"') == 1
     and _attach_html.count('data-kind="audio"') == 1
+    and _attach_html.count('data-kind="video"') == 1
+    and _video_note_text in _attach_html
     and re.search(r'\.attach-menu\[hidden\]\s*\{\s*display:\s*none;\s*\}', _css))
 print(("PASS" if _attach_ok else "FAIL") + " single compact attachment button + labeled media menu")
+# 视频 composer chip / 用户 video ref / 工具 audio ref 的 CSS 与文案。
+_video_ok = bool(
+    re.search(r'\.composer-attachment-video-item\s*\{', _css)
+    and re.search(r'\.composer-attachment-video-note\s*\{', _css)
+    and re.search(r'\.msg-video-note\s*,\s*\n\s*\.msg-audio-note|\.msg-video-note', _css)
+    and '.tool-audio-note' in _css
+    and 'VIDEO_ATTACH_HINT' in js
+    and 'appendUserVideos' in js
+    and 'appendToolAudioNote' in js)
+print(("PASS" if _video_ok else "FAIL") + " video attachment note + tool audio ref rules")
 # Child-task hierarchy must shift the full card (not just its descendants), with
 # a visible desktop/mobile inset and a reduced width that cannot overflow.
 _task_child_rule = re.search(r'\.task-row\[data-task-depth="1"\]\s*\{([^}]*)\}', _css)
@@ -14844,4 +14950,4 @@ if MODE == 'connector':
     sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _task_card_indent_ok and _task_connector_ok else 1)
 if MODE == 'header':
     sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _header_busy_ok else 1)
-sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _refs_watch_ok and _refs_strip_css_ok and _css_ok and _spin_ok and _status_rules_ok and _status_contrast_ok and _status_scope_ok and _header_busy_ok and _marker_ok and _empty_ok and _diagram_font_ok and _usage_mobile_ok and _chip_ok and _diff_rules_ok and _args_expand_css_ok and _txt_ok and _contrast_ok and _viewport_ok and _zoom_guard_ok and _icon_ok and _usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok and _goal_cont_css_ok else 1)
+sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _attach_ok and _video_ok and _refs_watch_ok and _refs_strip_css_ok and _css_ok and _spin_ok and _status_rules_ok and _status_contrast_ok and _status_scope_ok and _header_busy_ok and _marker_ok and _empty_ok and _diagram_font_ok and _usage_mobile_ok and _chip_ok and _diff_rules_ok and _args_expand_css_ok and _txt_ok and _contrast_ok and _viewport_ok and _zoom_guard_ok and _icon_ok and _usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok and _goal_cont_css_ok else 1)

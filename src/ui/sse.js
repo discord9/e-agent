@@ -743,12 +743,15 @@ function applyLiveEvent(name, payload, source) {
         ? payload.images : [];
       const audios = (payload && typeof payload === "object" && Array.isArray(payload.audios))
         ? payload.audios : [];
+      const videos = (payload && typeof payload === "object" && Array.isArray(payload.videos))
+        ? payload.videos : [];
       // Durable UserPrompt is the only event that consumes a pending prompt;
       // queued/consumed display events deliberately do not touch this ledger.
       removeMatchingPendingPrompt(state.workspace.id, state.sessionId, text);
       appendUserMsg(text);
       appendUserImages(images);
       appendUserAudios(audios);
+      appendUserVideos(videos);
       break;
     }
     case "AssistantText":
@@ -776,7 +779,7 @@ function applyLiveEvent(name, payload, source) {
       else content = pickText(p, ["content", "text", "result", "error"]);
       const pendingCard = acc && p.call_id ? acc.pendingByCall.get(p.call_id) : null;
       const toolName = pendingCard ? cardToolName(pendingCard) : "";
-      appendToolResult(isErr, content, acc, p.call_id, p.images);
+      appendToolResult(isErr, content, acc, p.call_id, p.images, p.audios);
       // 链接增删成功后立即刷新顶部 chips（不必等下一次打开会话）。只换
       // chips：正在编辑/提交的编辑器状态不能被这次刷新替换掉。
       if (!isErr && (toolName === "link_ref" || toolName === "unlink_ref")) {

@@ -18,6 +18,7 @@ fn responses_wire_flattens_system_tools_and_tool_results() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
             Message::Assistant(AssistantMessage {
                 content: Some("working".into()),
@@ -35,6 +36,7 @@ fn responses_wire_flattens_system_tools_and_tool_results() {
                 is_error: true,
                 synthetic: false,
                 images: vec![],
+                audios: Vec::new(),
             },
         ],
         &[ToolSpec {
@@ -94,6 +96,7 @@ fn responses_wire_emits_input_image_parts_for_attached_images() {
                 mime: "image/png".into(),
             }],
             audios: Vec::new(),
+            videos: Vec::new(),
         }],
         &[],
         Some(temp.path()),
@@ -130,6 +133,7 @@ fn responses_wire_degrades_missing_image_to_text_placeholder() {
                 mime: "image/png".into(),
             }],
             audios: Vec::new(),
+            videos: Vec::new(),
         }],
         &[],
         None,
@@ -176,6 +180,7 @@ fn responses_wire_encodes_image_bearing_tool_output_as_output_array() {
                 }],
                 is_error: false,
                 synthetic: false,
+                audios: Vec::new(),
             },
         ],
         &[],
@@ -233,6 +238,7 @@ fn responses_wire_degrades_missing_tool_image_to_text_part() {
                 }],
                 is_error: false,
                 synthetic: false,
+                audios: Vec::new(),
             },
         ],
         &[],
@@ -273,6 +279,7 @@ fn responses_wire_image_snapshot_skips_missing_store_files_in_wire_order() {
             content: "look".into(),
             images: vec![a.clone(), b.clone(), c.clone()],
             audios: Vec::new(),
+            videos: Vec::new(),
         }],
         &[],
         Some(temp.path()),
@@ -304,6 +311,7 @@ fn responses_wire_image_snapshot_skips_missing_store_files_in_wire_order() {
         images,
         is_error: false,
         synthetic: false,
+        audios: Vec::new(),
     };
     let request = ResponsesRequest::from_internal(
         "codex",
@@ -362,6 +370,7 @@ async fn responses_complete_image_snapshot_records_wire_images_and_configured_mo
         content: "look".into(),
         images: vec![a.clone(), b, c.clone()],
         audios: Vec::new(),
+        videos: Vec::new(),
     }];
     let model = CodexModel::with_endpoint(
         crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
@@ -463,6 +472,7 @@ async fn local_sse_emits_text_reasoning_function_call_and_usage() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             Some(&mut |kind, text| deltas.push((kind, text.to_owned()))),
@@ -514,6 +524,7 @@ async fn sse_failure(body: String) -> anyhow::Error {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -551,6 +562,255 @@ async fn sse_requires_completed_before_done_or_eof() {
         let error = sse_failure(body.into()).await;
         assert!(format!("{error:#}").contains("before response.completed"));
     }
+}
+
+#[tokio::test]
+async fn completed_event_returns_without_waiting_for_connection_close() {
+    // A real SSE server that keeps the connection OPEN after
+    // `response.completed` until the client has returned. The response is
+    // close-delimited (no Content-Length / chunked framing), so the old
+    // consumer waited for an EOF the server never sent and hung until the
+    // request timeout.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/responses", listener.local_addr().unwrap());
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = read_request_head(&mut stream).await;
+        let body = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"
+        );
+        stream
+            .write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n{body}")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        // Hold the socket open until the client returned (with a safety
+        // timeout so a broken client fails the assertion instead of hanging
+        // the test forever).
+        let _ = tokio::time::timeout(Duration::from_secs(5), done_rx).await;
+        let _ = stream.shutdown().await;
+    });
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+        endpoint,
+    );
+    let (message, usage) = tokio::time::timeout(
+        Duration::from_secs(2),
+        model.complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+                audios: Vec::new(),
+                videos: Vec::new(),
+            }],
+            &[],
+            None,
+        ),
+    )
+    .await
+    .expect("response.completed must finish the stream without waiting for EOF")
+    .unwrap();
+    assert_eq!(message.content.as_deref(), Some("hi"));
+    assert_eq!(
+        usage,
+        Some(Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+            ..Default::default()
+        })
+    );
+    let _ = done_tx.send(());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn completed_output_text_is_used_when_no_content_delta_arrived() {
+    // No non-empty output_text delta: a leading EMPTY content delta must not
+    // invoke the Content callback (the runner would then skip the final
+    // AssistantText) and the final assistant message in the completed
+    // payload supplies the text. Reasoning, non-assistant roles, non-text
+    // parts and tool items are ignored.
+    let body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{",
+        "\"output\":[",
+        "{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"hidden reasoning\"}]},",
+        "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"output_text\",\"text\":\"user text\"}]},",
+        "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[",
+        "{\"type\":\"output_text\",\"text\":\"final \"},",
+        "{\"type\":\"reasoning_text\",\"text\":\"hidden part\"},",
+        "{\"type\":\"output_text\",\"text\":\"answer\"}]},",
+        "{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{}\"}",
+        "],",
+        "\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}",
+        "\n\n"
+    );
+    let (base_url, server) = sse_script(vec![body.into()]).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+        format!("{base_url}/responses"),
+    );
+    let mut deltas = Vec::new();
+    let (message, usage) = model
+        .complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+                audios: Vec::new(),
+                videos: Vec::new(),
+            }],
+            &[],
+            Some(&mut |kind, text| deltas.push((kind, text.to_owned()))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.await.unwrap(), 1);
+    assert_eq!(message.content.as_deref(), Some("final answer"));
+    assert_eq!(message.reasoning, None);
+    // A function_call in the completed payload's output is not a tool call;
+    // only `response.output_item.done` produces them.
+    assert!(message.tool_calls.is_empty());
+    assert!(deltas.is_empty());
+    assert_eq!(
+        usage,
+        Some(Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+            ..Default::default()
+        })
+    );
+}
+
+#[tokio::test]
+async fn completed_output_refusal_is_used_as_content_when_no_delta_arrived() {
+    // A refusal content part is assistant text too; a reasoning delta does
+    // not suppress the fallback because no CONTENT delta arrived.
+    let body = concat!(
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[",
+        "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[",
+        "{\"type\":\"refusal\",\"refusal\":\"I cannot help with that.\"}]}",
+        "]}}\n\n"
+    );
+    let (base_url, server) = sse_script(vec![body.into()]).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+        format!("{base_url}/responses"),
+    );
+    let mut deltas = Vec::new();
+    let (message, usage) = model
+        .complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+                audios: Vec::new(),
+                videos: Vec::new(),
+            }],
+            &[],
+            Some(&mut |kind, text| deltas.push((kind, text.to_owned()))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.await.unwrap(), 1);
+    assert_eq!(message.content.as_deref(), Some("I cannot help with that."));
+    assert_eq!(message.reasoning.as_deref(), Some("thinking"));
+    // The reasoning delta still reaches the callback; only CONTENT is
+    // suppressed when no content delta arrived.
+    assert_eq!(
+        deltas,
+        [(ModelDeltaKind::Reasoning, "thinking".to_string())]
+    );
+    assert_eq!(usage, None);
+}
+
+#[tokio::test]
+async fn completed_output_does_not_duplicate_streamed_content() {
+    // A content delta already streamed: the completed payload's assistant
+    // text is not appended a second time, and existing tool call / usage
+    // handling is unchanged.
+    let body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{}\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[",
+        "{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hi\"}]}",
+        "],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"
+    );
+    let (base_url, server) = sse_script(vec![body.into()]).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+        format!("{base_url}/responses"),
+    );
+    let mut deltas = Vec::new();
+    let (message, usage) = model
+        .complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+                audios: Vec::new(),
+                videos: Vec::new(),
+            }],
+            &[],
+            Some(&mut |kind, text| deltas.push((kind, text.to_owned()))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.await.unwrap(), 1);
+    assert_eq!(message.content.as_deref(), Some("hi"));
+    assert_eq!(message.tool_calls.len(), 1);
+    assert_eq!(message.tool_calls[0].id, "c1");
+    assert_eq!(deltas, [(ModelDeltaKind::Content, "hi".to_string())]);
+    assert_eq!(
+        usage,
+        Some(Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+            ..Default::default()
+        })
+    );
+}
+
+#[tokio::test]
+async fn completed_output_without_assistant_text_keeps_empty_reply_semantics() {
+    // Reasoning, other roles and tool items in the completed output must not
+    // turn a completely empty reply into non-empty content or a tool call.
+    let body = concat!(
+        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[",
+        "{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"only reasoning\"}]},",
+        "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"output_text\",\"text\":\"not assistant\"}]},",
+        "{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{}\"}",
+        "],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"
+    );
+    let (base_url, server) = sse_script(vec![body.into()]).await;
+    let temp = tempfile::tempdir().unwrap();
+    let mut model = CodexModel::with_endpoint(
+        crate::codex_auth::CodexAuth::test_auth(temp.path().join("auth.json")),
+        format!("{base_url}/responses"),
+    );
+    let (message, _) = model
+        .complete(
+            &[Message::User {
+                content: "hello".into(),
+                images: vec![],
+                audios: Vec::new(),
+                videos: Vec::new(),
+            }],
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.await.unwrap(), 1);
+    assert_eq!(message.content, None);
+    assert_eq!(message.reasoning, None);
+    assert!(message.tool_calls.is_empty());
 }
 
 /// Multi-connection mock Responses server for retry tests: serves `bodies` in
@@ -620,6 +880,7 @@ async fn provider_overload_sse_error_is_retried_then_succeeds() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -662,6 +923,7 @@ async fn provider_overload_sse_error_exhausts_http_retry_budget() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -704,6 +966,7 @@ async fn provider_overload_after_visible_delta_is_not_retried() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             Some(&mut |kind, text| deltas.push((kind, text.to_owned()))),
@@ -746,6 +1009,7 @@ async fn non_overloaded_provider_errors_are_not_retried() {
                     content: "hello".into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 }],
                 &[],
                 None,
@@ -770,6 +1034,7 @@ async fn api_key_responses_provider_overload_retries_with_api_key_label() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -831,6 +1096,7 @@ async fn backend_401_refreshes_once_persists_rotation_and_retries_once() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -901,6 +1167,7 @@ async fn transient_connect_errors_are_retried_then_fail_with_context() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -964,6 +1231,7 @@ async fn transient_connect_error_retries_and_recovers() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -1030,6 +1298,7 @@ async fn image_rejection_is_typed_and_bypasses_the_retryable_403_path() {
                     mime: "image/png".into(),
                 }],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -1090,6 +1359,7 @@ async fn http_5xx_is_retried_then_succeeds() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -1139,6 +1409,7 @@ async fn http_5xx_is_retried_then_fails_with_status() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -1209,6 +1480,7 @@ async fn stream_decode_error_is_retried_then_succeeds() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -1253,6 +1525,7 @@ async fn responses_request_hot_reloads_disk_login_headers() {
         content: "hello".into(),
         images: vec![],
         audios: Vec::new(),
+        videos: Vec::new(),
     }];
     model.complete(&messages, &[], None).await.unwrap();
     std::fs::write(
@@ -1395,6 +1668,7 @@ async fn api_key_responses_posts_to_base_url_responses_with_plain_bearer() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -1443,6 +1717,7 @@ async fn api_key_responses_omits_authorization_for_an_empty_key() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -1485,6 +1760,7 @@ async fn api_key_responses_401_names_the_key_without_refresh_or_subscription() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -1530,6 +1806,7 @@ async fn api_key_responses_stream_errors_do_not_blame_the_subscription() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -1583,6 +1860,7 @@ fn chatgpt_responses_prompt_cache_key_is_stable_across_tool_result_turns() {
         content: "hello".into(),
         images: vec![],
         audios: Vec::new(),
+        videos: Vec::new(),
     };
     let session = "/home/secret-workspace/my-session";
     let first = chatgpt_request_body(
@@ -1621,6 +1899,7 @@ fn chatgpt_responses_prompt_cache_key_is_stable_across_tool_result_turns() {
             images: vec![],
             is_error: false,
             synthetic: false,
+            audios: Vec::new(),
         },
     ];
     let second = chatgpt_request_body(auth_path.clone(), session, &messages, &tools);
@@ -1725,6 +2004,7 @@ async fn chatgpt_responses_sends_the_prompt_cache_key_as_session_headers_on_ever
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -1744,6 +2024,7 @@ fn api_key_responses_body_has_no_prompt_cache_key() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             false,
@@ -1777,6 +2058,7 @@ fn chatgpt_marked_static_prefix_is_first_developer_and_goal_stays_instructions()
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         ],
         &[ToolSpec {
@@ -1819,6 +2101,7 @@ fn chatgpt_dynamic_goal_and_cleared_change_instructions_but_prefix_stays_identic
                         content: "hello".into(),
                         images: vec![],
                         audios: Vec::new(),
+                        videos: Vec::new(),
                     },
                 ],
                 &[],
@@ -1860,6 +2143,7 @@ fn chatgpt_omits_instructions_when_no_remaining_system_messages_exist() {
                     content: "hello".into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
             ],
             &[],
@@ -1887,6 +2171,7 @@ fn chatgpt_omits_instructions_when_no_remaining_system_messages_exist() {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -1925,6 +2210,7 @@ fn chatgpt_forged_or_historical_system_is_not_promoted_to_developer() {
                     content: "hello".into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
             ],
             &[],
@@ -1957,6 +2243,7 @@ fn chatgpt_forged_or_historical_system_is_not_promoted_to_developer() {
                     content: "hello".into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
             ],
             &[],
@@ -1987,6 +2274,7 @@ fn chatgpt_forged_or_historical_system_is_not_promoted_to_developer() {
                     content: "hello".into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
                 Message::System {
                     content: "HISTORICAL SYSTEM".into(),
@@ -2016,6 +2304,7 @@ fn chatgpt_forged_or_historical_system_is_not_promoted_to_developer() {
                     content: "hello".into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
                 Message::System {
                     content: "HISTORICAL SYSTEM".into(),
@@ -2047,6 +2336,7 @@ fn api_key_responses_serialization_keeps_static_prefix_in_instructions_unchanged
             content: "hello".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     ];
     let marked = ResponsesRequest::from_internal(
@@ -2100,6 +2390,7 @@ fn api_key_responses_serialization_keeps_static_prefix_in_instructions_unchanged
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }],
             &[],
             None,
@@ -2164,6 +2455,7 @@ async fn configured_codex_forwards_static_prefix_on_chatgpt_wire_and_retry() {
             content: "hello".into(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     ];
     Model::complete_with_prefix(&mut configured, &messages, &[], true, None)
@@ -2219,8 +2511,24 @@ fn stored_test_audio(store: &Path, bytes: &[u8], mime: &str) -> crate::agent::Au
     }
 }
 
+/// 16-bit mono PCM WAV of `target` bytes (even): a high sample rate keeps the
+/// metadata-derived decoded PCM size close to the raw size while staying far
+/// below the 20-minute clip limit.
+fn audio_test_wav_of_size(target: usize) -> Vec<u8> {
+    let data_len = (target - 44) / 2 * 2;
+    audio_test_wav(192_000, data_len / 2)
+}
+
+/// Same size/duration as [`audio_test_wav_of_size`] but a distinct content
+/// hash (mutated PCM byte), for budget tests with several distinct clips.
+fn audio_test_wav_of_size_variant(target: usize, variant: u8) -> Vec<u8> {
+    let mut bytes = audio_test_wav_of_size(target);
+    bytes[44] = variant;
+    bytes
+}
+
 #[test]
-fn responses_wire_encodes_user_audio_as_input_audio_data_url_and_format() {
+fn responses_wire_encodes_user_audio_on_both_wires_and_keeps_api_key_format() {
     let temp = tempfile::tempdir().unwrap();
     let wav = audio_test_wav(8000, 80);
     let mp3 = audio_test_mp3(2);
@@ -2230,7 +2538,19 @@ fn responses_wire_encodes_user_audio_as_input_audio_data_url_and_format() {
         content: "listen".into(),
         images: vec![],
         audios: vec![wav_part.clone(), mp3_part.clone()],
+        videos: Vec::new(),
     }];
+    let wav_url = format!(
+        "data:audio/wav;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&wav)
+    );
+    let mp3_url = format!(
+        "data:audio/mpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&mp3)
+    );
+
+    // ChatGPT subscription wire: user `input_audio` is only `type` +
+    // `audio_url` (the `format` object is removed).
     let request = ResponsesRequest::from_internal(
         "gpt-6.3-astra",
         None,
@@ -2245,26 +2565,49 @@ fn responses_wire_encodes_user_audio_as_input_audio_data_url_and_format() {
     let value = serde_json::to_value(request).unwrap();
     let content = value["input"][0]["content"].as_array().unwrap();
     assert_eq!(content[0], json!({"type": "input_text", "text": "listen"}));
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
+    assert_eq!(
+        content[1],
+        json!({"type": "input_audio", "audio_url": wav_url})
+    );
+    assert_eq!(
+        content[2],
+        json!({"type": "input_audio", "audio_url": mp3_url})
+    );
+    assert!(content[1].get("format").is_none());
+    assert!(content[2].get("format").is_none());
+    // Nothing else leaks into the wire (no raw bytes, no base64 in text).
+    assert_eq!(content.len(), 3);
+
+    // API-key Responses wire keeps the original user `format` object.
+    let request = ResponsesRequest::from_internal(
+        "gpt-6.3-astra",
+        None,
+        ResponsesWire::ApiKey,
+        &messages,
+        &[],
+        None,
+        Some(temp.path()),
+        false,
+    )
+    .unwrap();
+    let value = serde_json::to_value(request).unwrap();
+    let content = value["input"][0]["content"].as_array().unwrap();
     assert_eq!(
         content[1],
         json!({
             "type": "input_audio",
-            "audio_url": format!("data:audio/wav;base64,{b64}"),
+            "audio_url": wav_url,
             "format": {"type": "audio/wav"}
         })
     );
-    let mp3_b64 = base64::engine::general_purpose::STANDARD.encode(&mp3);
     assert_eq!(
         content[2],
         json!({
             "type": "input_audio",
-            "audio_url": format!("data:audio/mpeg;base64,{mp3_b64}"),
+            "audio_url": mp3_url,
             "format": {"type": "audio/mpeg"}
         })
     );
-    // Nothing else leaks into the wire (no raw bytes, no base64 in text).
-    assert_eq!(content.len(), 3);
 }
 
 #[test]
@@ -2281,6 +2624,7 @@ fn responses_wire_rejects_missing_and_unsupported_audio_instead_of_placeholder()
         content: "listen".into(),
         images: vec![],
         audios: vec![missing],
+        videos: Vec::new(),
     }];
     let error = ResponsesRequest::from_internal(
         "gpt-6.3-astra",
@@ -2310,6 +2654,7 @@ fn responses_wire_rejects_missing_and_unsupported_audio_instead_of_placeholder()
         content: "listen".into(),
         images: vec![],
         audios: vec![forged],
+        videos: Vec::new(),
     }];
     let error = ResponsesRequest::from_internal(
         "gpt-6.3-astra",
@@ -2335,6 +2680,7 @@ fn responses_wire_rejects_missing_and_unsupported_audio_instead_of_placeholder()
         content: "listen".into(),
         images: vec![],
         audios: vec![unsupported],
+        videos: Vec::new(),
     }];
     let error = ResponsesRequest::from_internal(
         "gpt-6.3-astra",
@@ -2362,6 +2708,7 @@ fn responses_wire_rejects_over_twenty_minute_audio_instead_of_placeholder() {
         content: "listen".into(),
         images: vec![],
         audios: vec![part],
+        videos: Vec::new(),
     }];
     let error = ResponsesRequest::from_internal(
         "gpt-6.3-astra",
@@ -2393,6 +2740,7 @@ fn responses_wire_rejects_audio_over_decoded_budget_using_real_metadata() {
         content: "listen".into(),
         images: vec![],
         audios: vec![part],
+        videos: Vec::new(),
     }];
     let error = ResponsesRequest::from_internal(
         "gpt-6.3-astra",
@@ -2427,6 +2775,7 @@ fn responses_wire_rejects_audio_over_raw_budget_including_48k_stereo_wav() {
             content: "listen".into(),
             images: vec![],
             audios: vec![part.clone()],
+            videos: Vec::new(),
         })
         .collect();
     let error = ResponsesRequest::from_internal(
@@ -2515,9 +2864,480 @@ async fn codex_model_supports_audio_and_configured_model_delegates_it() {
         "http://127.0.0.1:1".into(),
     )
     .with_audio_store(temp.path().to_path_buf());
+    // Explicit per-profile opt-in: audio defaults to false on both wires and
+    // is never inferred from the model name.
+    assert!(!model.supports_audio());
+    assert!(
+        !CodexModel::api_key(
+            "http://127.0.0.1:1",
+            "sk-test".into(),
+            "gpt-6.3-astra".into(),
+            None
+        )
+        .unwrap()
+        .supports_audio()
+    );
+    let model = model.with_audio(true);
     assert!(model.supports_audio());
     let configured = crate::model::ConfiguredModel::codex(model);
     assert!(configured.supports_audio());
     // The ChatGPT Responses wire carries the audio store through assembly.
     assert!(temp.path().exists());
+}
+
+#[tokio::test]
+async fn codex_audio_disabled_rejects_tool_audio_before_any_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let wav = audio_test_wav(8000, 80);
+    let part = stored_test_audio(temp.path(), &wav, "audio/wav");
+    let messages = [Message::Tool {
+        call_id: "call-1".into(),
+        name: "read_audio".into(),
+        content: "[audio read: a.wav]".into(),
+        images: vec![],
+        audios: vec![part],
+        is_error: false,
+        synthetic: false,
+    }];
+    // Port 1 is not listening: the audio=false preflight gate (the same flag
+    // `supports_audio()` reports) must fail before any connection.
+    let mut model = CodexModel::with_api_key_endpoint("http://127.0.0.1:1", "sk-test")
+        .with_audio_store(temp.path().to_path_buf());
+    let error = model.complete(&messages, &[], None).await.unwrap_err();
+    assert!(
+        format!("{error:#}").contains("does not support audio input"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn responses_wire_encodes_tool_audio_on_both_wires_without_format() {
+    let temp = tempfile::tempdir().unwrap();
+    let wav = audio_test_wav(8000, 80);
+    let mp3 = audio_test_mp3(2);
+    let wav_part = stored_test_audio(temp.path(), &wav, "audio/wav");
+    let mp3_part = stored_test_audio(temp.path(), &mp3, "audio/mpeg");
+    let image = stored_test_image(temp.path(), b"\x89PNG\r\n\x1a\nAUDIO");
+    let messages = [
+        Message::Assistant(AssistantMessage {
+            content: None,
+            tool_calls: vec![ToolCall {
+                id: "call-1".into(),
+                name: "read_audio".into(),
+                arguments: r#"{"path":"a.wav"}"#.into(),
+            }],
+            reasoning: None,
+        }),
+        Message::Tool {
+            call_id: "call-1".into(),
+            name: "read_audio".into(),
+            content: "[audio read: a.wav] (hash x, audio/wav, 4 bytes)".into(),
+            images: vec![image.clone()],
+            audios: vec![wav_part.clone(), mp3_part.clone()],
+            is_error: false,
+            synthetic: false,
+        },
+    ];
+    let wav_url = format!(
+        "data:audio/wav;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&wav)
+    );
+    let mp3_url = format!(
+        "data:audio/mpeg;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&mp3)
+    );
+    let image_url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nAUDIO")
+    );
+    for wire in [ResponsesWire::ChatGpt, ResponsesWire::ApiKey] {
+        let request = ResponsesRequest::from_internal(
+            "gpt-6.3-astra",
+            None,
+            wire,
+            &messages,
+            &[],
+            Some(temp.path()),
+            Some(temp.path()),
+            false,
+        )
+        .unwrap();
+        assert_eq!(request.encoded_images, vec![image.clone()]);
+        let value = serde_json::to_value(&request).unwrap();
+        let output = value["input"][1]["output"].as_array().unwrap();
+        // Text + image stay intact and in place; audio follows them.
+        assert_eq!(output.len(), 4);
+        assert_eq!(output[0]["type"], "input_text");
+        assert_eq!(
+            output[0]["text"],
+            "[audio read: a.wav] (hash x, audio/wav, 4 bytes)"
+        );
+        assert_eq!(output[1]["type"], "input_image");
+        assert_eq!(output[1]["image_url"].as_str().unwrap(), image_url);
+        // Tool audio is `type` + `audio_url` only on BOTH wires.
+        assert_eq!(
+            output[2],
+            json!({"type": "input_audio", "audio_url": wav_url})
+        );
+        assert_eq!(
+            output[3],
+            json!({"type": "input_audio", "audio_url": mp3_url})
+        );
+        assert!(output[2].get("format").is_none());
+        assert!(output[3].get("format").is_none());
+    }
+}
+
+#[test]
+fn responses_wire_degrades_unsendable_tool_audio_to_hash_placeholders() {
+    let temp = tempfile::tempdir().unwrap();
+    // Missing store entry (valid 64-hex hash, never stored).
+    let missing = crate::agent::AudioPart {
+        hash: "a".repeat(64),
+        mime: "audio/wav".into(),
+        format: Some("audio/wav".into()),
+    };
+    // Corrupt cached bytes (hash no longer matches).
+    let corrupt = stored_test_audio(temp.path(), &audio_test_wav(8000, 80), "audio/wav");
+    std::fs::write(temp.path().join(&corrupt.hash), b"tampered").unwrap();
+    // Claimed MIME disagrees with the cached container (WAV bytes as MP3).
+    let forged = stored_test_audio(temp.path(), &audio_test_wav(8000, 82), "audio/mpeg");
+    // Hash-valid cache entry whose bytes are not audio at all.
+    let garbage = crate::agent::AudioPart {
+        hash: crate::agent::store_audio_bytes(temp.path(), b"not audio").unwrap(),
+        mime: "audio/wav".into(),
+        format: Some("audio/wav".into()),
+    };
+    // Stored format metadata disagrees with both the MIME and the container.
+    let wav = audio_test_wav(8000, 84);
+    let format_mismatch = crate::agent::AudioPart {
+        hash: crate::agent::store_audio_bytes(temp.path(), &wav).unwrap(),
+        mime: "audio/wav".into(),
+        format: Some("audio/mpeg".into()),
+    };
+    // Valid but >20-minute WAV cached before the duration limit existed.
+    let overlong = stored_test_audio(temp.path(), &audio_test_wav8(8000, 9_600_001), "audio/wav");
+    let parts = [
+        missing.clone(),
+        corrupt.clone(),
+        forged.clone(),
+        garbage.clone(),
+        format_mismatch.clone(),
+        overlong.clone(),
+    ];
+    let messages = [Message::Tool {
+        call_id: "call-1".into(),
+        name: "read_audio".into(),
+        content: "mixed clips".into(),
+        images: vec![],
+        audios: parts.to_vec(),
+        is_error: false,
+        synthetic: false,
+    }];
+    let request = ResponsesRequest::from_internal(
+        "gpt-6.3-astra",
+        None,
+        ResponsesWire::ApiKey,
+        &messages,
+        &[],
+        None,
+        Some(temp.path()),
+        false,
+    )
+    .unwrap();
+    let value = serde_json::to_value(&request).unwrap();
+    let output = value["input"][0]["output"].as_array().unwrap();
+    assert_eq!(
+        output[0],
+        json!({"type": "input_text", "text": "mixed clips"})
+    );
+    assert_eq!(output.len(), 7);
+    for (slot, part) in output[1..].iter().zip(parts.iter()) {
+        assert_eq!(slot["type"], "input_text");
+        let text = slot["text"].as_str().unwrap();
+        assert!(text.contains("[audio not sent:"), "{text}");
+        assert!(text.contains(&part.hash), "{text}");
+        assert!(text.contains("re-read the source audio"), "{text}");
+    }
+    assert!(
+        output[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("missing or corrupt")
+    );
+    assert!(
+        output[2]["text"]
+            .as_str()
+            .unwrap()
+            .contains("missing or corrupt")
+    );
+    assert!(
+        output[3]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not a valid whitelisted WAV/MP3 clip")
+    );
+    assert!(
+        output[4]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not a valid whitelisted WAV/MP3 clip")
+    );
+    assert!(
+        output[5]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unsupported audio MIME/format")
+    );
+    assert!(output[6]["text"].as_str().unwrap().contains("20-minute"));
+    // Missing/over-limit tool audio never fails the request or locks the
+    // session, and never leaks bytes into text.
+    assert!(!value.to_string().contains("input_audio"));
+}
+
+#[test]
+fn responses_wire_tool_audio_budget_is_newest_first_and_keeps_message_order() {
+    let temp = tempfile::tempdir().unwrap();
+    // Three distinct 9 MiB WAVs: newest-first allocation keeps the newest
+    // (new) and the middle (mid) under the 25 MiB raw cap and drops the
+    // oldest (old) with a visible placeholder, while the wire keeps original
+    // message order.
+    let old = stored_test_audio(
+        temp.path(),
+        &audio_test_wav_of_size_variant(9 * 1024 * 1024, 1),
+        "audio/wav",
+    );
+    let mid = stored_test_audio(
+        temp.path(),
+        &audio_test_wav_of_size_variant(9 * 1024 * 1024, 2),
+        "audio/wav",
+    );
+    let new = stored_test_audio(
+        temp.path(),
+        &audio_test_wav_of_size_variant(9 * 1024 * 1024, 3),
+        "audio/wav",
+    );
+    let tool = |call_id: &str, audios: Vec<crate::agent::AudioPart>| Message::Tool {
+        call_id: call_id.into(),
+        name: "read_audio".into(),
+        content: format!("clips {call_id}"),
+        images: vec![],
+        audios,
+        is_error: false,
+        synthetic: false,
+    };
+    let request = ResponsesRequest::from_internal(
+        "gpt-6.3-astra",
+        None,
+        ResponsesWire::ChatGpt,
+        &[
+            tool("old", vec![old.clone()]),
+            tool("mid", vec![mid.clone()]),
+            tool("new", vec![new.clone()]),
+        ],
+        &[],
+        None,
+        Some(temp.path()),
+        false,
+    )
+    .unwrap();
+    let value = serde_json::to_value(&request).unwrap();
+    let input = value["input"].as_array().unwrap();
+    assert_eq!(input.len(), 3);
+    // Across messages: the oldest message's audio drops to a visible
+    // placeholder naming its hash and the re-read hint.
+    assert_eq!(input[0]["output"][1]["type"], "input_text");
+    let placeholder = input[0]["output"][1]["text"].as_str().unwrap();
+    assert!(placeholder.contains("[audio not sent:"), "{placeholder}");
+    assert!(placeholder.contains("25 MiB"), "{placeholder}");
+    assert!(placeholder.contains(&old.hash), "{placeholder}");
+    assert!(
+        placeholder.contains("re-read the source audio"),
+        "{placeholder}"
+    );
+    for index in [1usize, 2] {
+        assert_eq!(input[index]["output"][1]["type"], "input_audio");
+        assert!(input[index]["output"][1].get("format").is_none());
+    }
+    assert_eq!(
+        value
+            .to_string()
+            .matches("\"type\":\"input_audio\"")
+            .count(),
+        2
+    );
+
+    // Within one message: newest audios claim budget first, but the output
+    // parts keep the message's original audio order.
+    let request = ResponsesRequest::from_internal(
+        "gpt-6.3-astra",
+        None,
+        ResponsesWire::ChatGpt,
+        &[tool("batch", vec![old.clone(), mid.clone(), new.clone()])],
+        &[],
+        None,
+        Some(temp.path()),
+        false,
+    )
+    .unwrap();
+    let value = serde_json::to_value(&request).unwrap();
+    let output = value["input"][0]["output"].as_array().unwrap();
+    assert_eq!(output.len(), 4);
+    assert_eq!(output[1]["type"], "input_text");
+    let placeholder = output[1]["text"].as_str().unwrap();
+    assert!(placeholder.contains(&old.hash), "{placeholder}");
+    assert_eq!(output[2]["type"], "input_audio");
+    assert_eq!(output[3]["type"], "input_audio");
+    assert_eq!(
+        value
+            .to_string()
+            .matches("\"type\":\"input_audio\"")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn responses_wire_tool_audio_decoded_budget_is_newest_first() {
+    let temp = tempfile::tempdir().unwrap();
+    // Two ~39.6 MiB decoded MP3s (18k frames each): raw stays tiny, but both
+    // exceed the 64 MiB decoded PCM guard, so only the newest fits.
+    let old = stored_test_audio(
+        temp.path(),
+        &audio_test_mp3_mpeg2_stereo(18_000),
+        "audio/mpeg",
+    );
+    let mut new_bytes = audio_test_mp3_mpeg2_stereo(18_000);
+    new_bytes[4] = 1; // distinct content hash, identical frame metadata
+    let new = stored_test_audio(temp.path(), &new_bytes, "audio/mpeg");
+    let tool = |call_id: &str, audio: crate::agent::AudioPart| Message::Tool {
+        call_id: call_id.into(),
+        name: "read_audio".into(),
+        content: format!("clip {call_id}"),
+        images: vec![],
+        audios: vec![audio],
+        is_error: false,
+        synthetic: false,
+    };
+    let request = ResponsesRequest::from_internal(
+        "gpt-6.3-astra",
+        None,
+        ResponsesWire::ApiKey,
+        &[tool("old", old.clone()), tool("new", new.clone())],
+        &[],
+        None,
+        Some(temp.path()),
+        false,
+    )
+    .unwrap();
+    let value = serde_json::to_value(&request).unwrap();
+    let input = value["input"].as_array().unwrap();
+    assert_eq!(input[0]["output"][1]["type"], "input_text");
+    let placeholder = input[0]["output"][1]["text"].as_str().unwrap();
+    assert!(placeholder.contains("[audio not sent:"), "{placeholder}");
+    assert!(placeholder.contains("64 MiB"), "{placeholder}");
+    assert!(placeholder.contains(&old.hash), "{placeholder}");
+    assert!(
+        placeholder.contains("re-read the source audio"),
+        "{placeholder}"
+    );
+    assert_eq!(input[1]["output"][1]["type"], "input_audio");
+    assert!(input[1]["output"][1].get("format").is_none());
+    assert_eq!(
+        value
+            .to_string()
+            .matches("\"type\":\"input_audio\"")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn responses_wire_user_audio_takes_priority_over_historical_tool_audio() {
+    let temp = tempfile::tempdir().unwrap();
+    let cap = crate::agent::AUDIO_MAX_BYTES;
+    let tool_audio = stored_test_audio(
+        temp.path(),
+        &audio_test_wav_of_size_variant(cap, 1),
+        "audio/wav",
+    );
+    let user_a = stored_test_audio(
+        temp.path(),
+        &audio_test_wav_of_size_variant(cap, 2),
+        "audio/wav",
+    );
+    let user_b = stored_test_audio(
+        temp.path(),
+        &audio_test_wav_of_size_variant(cap, 3),
+        "audio/wav",
+    );
+    // The historical tool message comes FIRST in history, but both 10 MiB
+    // user clips (20 MiB) claim budget before it: the tool clip cannot fit in
+    // the remaining 5 MiB and becomes a visible placeholder, never displacing
+    // a user clip.
+    let messages = [
+        Message::Tool {
+            call_id: "call-1".into(),
+            name: "read_audio".into(),
+            content: "old tool clip".into(),
+            images: vec![],
+            audios: vec![tool_audio.clone()],
+            is_error: false,
+            synthetic: false,
+        },
+        Message::User {
+            content: "first".into(),
+            images: vec![],
+            audios: vec![user_a],
+            videos: Vec::new(),
+        },
+        Message::User {
+            content: "second".into(),
+            images: vec![],
+            audios: vec![user_b],
+            videos: Vec::new(),
+        },
+    ];
+    let request = ResponsesRequest::from_internal(
+        "gpt-6.3-astra",
+        None,
+        ResponsesWire::ChatGpt,
+        &messages,
+        &[],
+        None,
+        Some(temp.path()),
+        false,
+    )
+    .unwrap();
+    let value = serde_json::to_value(&request).unwrap();
+    let output = value["input"][0]["output"].as_array().unwrap();
+    assert_eq!(output[0]["type"], "input_text");
+    assert_eq!(output[1]["type"], "input_text");
+    let placeholder = output[1]["text"].as_str().unwrap();
+    assert!(placeholder.contains("[audio not sent:"), "{placeholder}");
+    assert!(placeholder.contains("25 MiB"), "{placeholder}");
+    assert!(placeholder.contains(&tool_audio.hash), "{placeholder}");
+    assert!(
+        placeholder.contains("re-read the source audio"),
+        "{placeholder}"
+    );
+    for index in [1usize, 2] {
+        let content = value["input"][index]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "input_text");
+        assert_eq!(content[1]["type"], "input_audio");
+        assert!(content[1].get("format").is_none());
+        assert!(
+            content[1]["audio_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:audio/wav;base64,")
+        );
+    }
+    assert_eq!(
+        value
+            .to_string()
+            .matches("\"type\":\"input_audio\"")
+            .count(),
+        2
+    );
 }

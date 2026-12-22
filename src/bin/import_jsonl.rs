@@ -448,6 +448,7 @@ mod tests {
             content: content.to_owned(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }
         .into()
     }

@@ -5858,6 +5858,7 @@ mod shared_helpers {
                 content: "hi".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }
             .into(),
             Message::Assistant(AssistantMessage {
@@ -5873,6 +5874,7 @@ mod shared_helpers {
                 is_error: false,
                 synthetic: false,
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             Message::Tool {
@@ -5882,6 +5884,7 @@ mod shared_helpers {
                 is_error: true,
                 synthetic: false,
                 images: vec![],
+                audios: Vec::new(),
             }
             .into(),
             SessionEntry::Compaction {
@@ -6059,6 +6062,7 @@ mod shared_helpers {
             content: content.to_owned(),
             images: vec![],
             audios: Vec::new(),
+            videos: Vec::new(),
         }))
         .unwrap()
     }
@@ -6467,6 +6471,7 @@ mod tests {
                     content: format!("m{i}"),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
             })
             .collect();
@@ -6535,6 +6540,7 @@ mod tests {
                 content: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }
             .into(),
             Message::Assistant(AssistantMessage {
@@ -6596,6 +6602,7 @@ mod tests {
                     content: format!("m{i}"),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
             })
             .collect();
@@ -6660,6 +6667,7 @@ mod tests {
                     content: format!("m{i}"),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
             })
             .collect();
@@ -6681,6 +6689,7 @@ mod tests {
                     content: format!("m{i}"),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
             })
             .collect();
@@ -6739,6 +6748,7 @@ mod tests {
                     content: format!("m{i}"),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
             })
             .collect();
@@ -6809,6 +6819,7 @@ mod tests {
                     content: "hello world".into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 }
                 .into(),
                 Message::Assistant(AssistantMessage {
@@ -7248,6 +7259,7 @@ mod tests {
                     content: format!("m{i}"),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
             })
             .collect();
@@ -7291,16 +7303,19 @@ mod tests {
                 content: "one".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
             Message::User {
                 content: "two".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
             Message::User {
                 content: "three".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         ];
         let dir = root.path().join(".e-agent/sessions");
@@ -7335,6 +7350,7 @@ mod tests {
                 content: text.to_owned(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         }
     }

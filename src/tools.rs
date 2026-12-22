@@ -13,6 +13,7 @@ pub(crate) mod history;
 mod image_generation;
 mod images;
 pub(crate) mod link_ref;
+mod media;
 mod notes;
 pub mod output;
 #[cfg(target_os = "linux")]

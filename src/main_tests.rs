@@ -176,6 +176,56 @@ fn repl_invalid_error_targets_the_question_the_runner_blames() {
     );
 }
 
+/// A bare attachment command — with or without trailing whitespace — prints
+/// usage and is never forwarded as a prompt; a real path still falls through
+/// to the existing `/image <path>` / `/audio <path>` / `/video <path>` arms.
+#[test]
+fn bare_attachment_commands_print_usage_and_never_become_prompts() {
+    for (line, needle) in [
+        ("/image", "/image <path>"),
+        ("/audio", "/audio <path>"),
+        ("/video", "/video <path>"),
+        ("/video   ", "/video <path>"),
+        ("/image\t", "/image <path>"),
+        ("/audio \t ", "/audio <path>"),
+    ] {
+        let usage = repl_attachment_usage(line).expect("bare command recognized");
+        assert!(usage.contains("用法"), "{usage}");
+        assert!(usage.contains(needle), "{usage}");
+    }
+    assert!(repl_attachment_usage("/video clip.mp4").is_none());
+    assert!(repl_attachment_usage("/image a.png").is_none());
+    assert!(repl_attachment_usage("/audio a.wav").is_none());
+    assert!(repl_attachment_usage("/videos").is_none());
+    assert!(repl_attachment_usage("ordinary prompt").is_none());
+}
+
+/// The REPL `/video` helper reads THROUGH the workspace capability: an
+/// unsupported extension is refused before any read, and a missing file is
+/// reported by the bounded workspace read instead of touching the ambient
+/// filesystem.
+#[tokio::test]
+async fn repl_video_attachment_refuses_unsupported_or_missing_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let workspace = Workspace::new(tmp.path()).unwrap();
+    let unsupported = attach_video_from_workspace(&workspace, "clip.avi")
+        .await
+        .unwrap_err();
+    assert!(
+        unsupported.contains("unsupported video type"),
+        "{unsupported}"
+    );
+    assert!(unsupported.contains("clip.avi"), "{unsupported}");
+    let missing = attach_video_from_workspace(&workspace, "missing.mp4")
+        .await
+        .unwrap_err();
+    assert!(!missing.contains("unsupported video type"), "{missing}");
+    assert!(
+        missing.contains("read failed") || missing.contains("not found"),
+        "{missing}"
+    );
+}
+
 #[test]
 fn test_version_requested() {
     assert!(version_requested(&["--version".into()]).unwrap());

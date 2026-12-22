@@ -2192,13 +2192,19 @@ const PROMPT_IMAGE_TOTAL_BYTES: usize = crate::agent::IMAGE_MAX_BYTES;
 const PROMPT_AUDIO_MAX_COUNT: usize = crate::agent::AUDIO_PROMPT_MAX_COUNT;
 /// Max raw audio bytes in ONE prompt AND in one provider request.
 const PROMPT_AUDIO_TOTAL_BYTES: usize = crate::agent::AUDIO_MAX_REQUEST_BYTES;
-/// The prompt route's extractor limit: base64 of the total image + audio
-/// budgets, plus the text-only body allowance and JSON framing. Applied ONLY
-/// to `/api/sessions/{id}/prompt`; every other route keeps axum's 2 MiB
-/// default.
+/// Max video attachments per prompt: one manual video clip per message.
+const PROMPT_VIDEO_MAX_COUNT: usize = 1;
+/// Max raw video bytes in ONE prompt (the shared video cache cap: 64 MiB).
+const PROMPT_VIDEO_TOTAL_BYTES: usize = crate::video::MAX_VIDEO_BYTES;
+/// The prompt route's extractor limit: base64 of the total image + audio +
+/// video budgets, plus the text-only body allowance and JSON framing. This is
+/// the mixed-submission upper bound: an upload carrying several media kinds
+/// at once must fit their combined budgets. Applied ONLY to
+/// `/api/sessions/{id}/prompt`; every other route keeps axum's 2 MiB default.
 const PROMPT_BODY_LIMIT: usize = PROMPT_TEXT_BODY_LIMIT
     + 4 * PROMPT_IMAGE_TOTAL_BYTES.div_ceil(3)
     + 4 * PROMPT_AUDIO_TOTAL_BYTES.div_ceil(3)
+    + 4 * PROMPT_VIDEO_TOTAL_BYTES.div_ceil(3)
     + 16 * 1024;
 /// Decode limits mirrored from `tools/images.rs` (header check before decode,
 /// plus an allocation budget).
@@ -2219,6 +2225,17 @@ struct PromptImageBody {
 #[derive(Deserialize)]
 struct PromptAudioBody {
     /// Declared MIME; validated against the real container header.
+    mime: String,
+    /// Pure standard base64; transport-only, never persisted or logged. A
+    /// client-supplied `hash` (or any extra field) is ignored: the content
+    /// address is computed from the decoded bytes.
+    data: String,
+}
+
+#[derive(Deserialize)]
+struct PromptVideoBody {
+    /// Declared MIME; must be one of the four whitelisted container types and
+    /// is checked again against the real container by the shared video store.
     mime: String,
     /// Pure standard base64; transport-only, never persisted or logged. A
     /// client-supplied `hash` (or any extra field) is ignored: the content
@@ -2251,6 +2268,12 @@ struct PromptBody {
     /// validated and stored server-side, never accepted for answers.
     #[serde(default)]
     audios: Vec<PromptAudioBody>,
+    /// Video attachments for an ordinary prompt (`video/mp4`,
+    /// `video/quicktime`, `video/webm`, `video/x-matroska`). At most one clip
+    /// per prompt, 64 MiB raw cap; same transport rules as `images`/`audios`
+    /// and never accepted for answers.
+    #[serde(default)]
+    videos: Vec<PromptVideoBody>,
 }
 
 #[derive(Deserialize)]
@@ -2378,12 +2401,16 @@ fn validate_prompt_image(
     Ok((bytes, mime))
 }
 
-/// Validate every image, enforce the per-image and total raw-byte caps, then
-/// store the validated bytes in the existing content-addressed image cache.
-/// Only `ImagePart` references leave this function.
-fn prepare_prompt_images(
+/// Validated media bytes plus their verified MIME, awaiting cache storage.
+type ValidatedMediaBytes = Vec<(Vec<u8>, &'static str)>;
+
+/// Validate every image and enforce the per-image and total raw-byte caps
+/// WITHOUT writing anything yet: the caller stores the returned bytes only
+/// after the whole mixed prompt passed validation (so a later invalid video
+/// cannot leave image cache entries behind).
+fn validate_prompt_images(
     images: Vec<PromptImageBody>,
-) -> Result<Vec<crate::agent::ImagePart>, (StatusCode, String)> {
+) -> Result<ValidatedMediaBytes, (StatusCode, String)> {
     let mut total = 0usize;
     let mut validated = Vec::with_capacity(images.len());
     for image in images {
@@ -2403,6 +2430,14 @@ fn prepare_prompt_images(
         }
         validated.push((bytes, mime));
     }
+    Ok(validated)
+}
+
+/// Store previously validated image bytes in the content-addressed image
+/// cache. Only `ImagePart` references leave this function.
+fn store_prompt_images(
+    validated: ValidatedMediaBytes,
+) -> Result<Vec<crate::agent::ImagePart>, (StatusCode, String)> {
     let store = crate::agent::image_store_dir().ok_or_else(|| {
         error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2472,12 +2507,12 @@ fn validate_prompt_audio(
     Ok((bytes, info.mime))
 }
 
-/// Validate every audio attachment, enforce the per-file and total raw-byte
-/// caps, then store the validated bytes in the content-addressed audio
-/// store. Only `AudioPart` references leave this function.
-fn prepare_prompt_audios(
+/// Validate every audio attachment and enforce the per-file and total
+/// raw-byte caps WITHOUT writing anything yet (the mixed prompt stores the
+/// returned bytes only after every attachment — video included — validated).
+fn validate_prompt_audios(
     audios: Vec<PromptAudioBody>,
-) -> Result<Vec<crate::agent::AudioPart>, (StatusCode, String)> {
+) -> Result<ValidatedMediaBytes, (StatusCode, String)> {
     let mut total = 0usize;
     let mut validated = Vec::with_capacity(audios.len());
     for audio in audios {
@@ -2497,6 +2532,14 @@ fn prepare_prompt_audios(
         }
         validated.push((bytes, mime));
     }
+    Ok(validated)
+}
+
+/// Store previously validated audio bytes in the content-addressed audio
+/// store. Only `AudioPart` references leave this function.
+fn store_prompt_audios(
+    validated: ValidatedMediaBytes,
+) -> Result<Vec<crate::agent::AudioPart>, (StatusCode, String)> {
     let store = crate::agent::audio_store_dir().ok_or_else(|| {
         error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2514,6 +2557,87 @@ fn prepare_prompt_audios(
         });
     }
     Ok(parts)
+}
+
+/// Validate one uploaded video attachment against its declared MIME whitelist,
+/// the 64 MiB raw cap and pure base64 decoding. The decoded bytes are then
+/// handed to [`crate::video::store_video`], which runs the isolated probe and
+/// persists the content-addressed file; the server never trusts a
+/// client-supplied hash. Error text never includes the video bytes.
+fn validate_prompt_video(
+    declared_mime: &str,
+    data: &str,
+) -> Result<(Vec<u8>, &'static str), String> {
+    let mime = match declared_mime {
+        "video/mp4" => "video/mp4",
+        "video/quicktime" => "video/quicktime",
+        "video/webm" => "video/webm",
+        "video/x-matroska" => "video/x-matroska",
+        other => {
+            return Err(format!(
+                "unsupported video mime {other:?}: expected video/mp4, video/quicktime, video/webm, or video/x-matroska"
+            ));
+        }
+    };
+    if data.is_empty() {
+        return Err("video data must not be empty".to_owned());
+    }
+    if data.len() > 4 * PROMPT_VIDEO_TOTAL_BYTES.div_ceil(3) {
+        return Err(format!(
+            "video base64 payload exceeds the {} MiB limit",
+            PROMPT_VIDEO_TOTAL_BYTES / (1024 * 1024)
+        ));
+    }
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
+        .map_err(|error| format!("invalid base64 video data: {error}"))?;
+    if bytes.is_empty() {
+        return Err("video data must not be empty".to_owned());
+    }
+    if bytes.len() > PROMPT_VIDEO_TOTAL_BYTES {
+        return Err(format!(
+            "video is {} bytes, exceeding the {} MiB limit",
+            bytes.len(),
+            PROMPT_VIDEO_TOTAL_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok((bytes, mime))
+}
+
+/// Validate every uploaded video (mime/size/base64) and hand the decoded
+/// bytes to the shared video store (isolated probe + content-addressed
+/// persistence). Only `VideoPart` references leave this function.
+async fn prepare_prompt_videos(
+    videos: Vec<PromptVideoBody>,
+) -> Result<Vec<crate::video::VideoPart>, (StatusCode, String)> {
+    let mut parts = Vec::with_capacity(videos.len());
+    for video in videos {
+        let (bytes, mime) = validate_prompt_video(&video.mime, &video.data)
+            .map_err(|message| error(StatusCode::BAD_REQUEST, message))?;
+        let part = crate::video::store_video(&bytes, mime)
+            .await
+            .map_err(|message| {
+                let status = if message.starts_with("no video store") {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                error(status, message)
+            })?;
+        parts.push(part);
+    }
+    Ok(parts)
+}
+
+/// The rejection text for a media-bearing prompt arriving while the session
+/// waits for a blocking answer. Keeps the historical wording for images,
+/// audio, and their combination, and names a video-only upload explicitly.
+fn waiting_answer_message(has_images: bool, has_audios: bool, has_videos: bool) -> &'static str {
+    match (has_images, has_audios, has_videos) {
+        (true, false, false) => "images cannot answer a waiting question",
+        (false, true, false) => "audio cannot answer a waiting question",
+        (false, false, true) => "video cannot answer a waiting question",
+        _ => "attachments cannot answer a waiting question",
+    }
 }
 
 async fn session_prompt(
@@ -2535,7 +2659,21 @@ async fn session_prompt(
     };
     let has_images = !body.images.is_empty();
     let has_audios = !body.audios.is_empty();
-    let has_media = has_images || has_audios;
+    let has_videos = !body.videos.is_empty();
+    let has_media = has_images || has_audios || has_videos;
+    // The original 2 MiB prompt allowance caps the prompt TEXT itself too,
+    // never waived by attachments: a mixed upload may use the raised body
+    // budget for media only. Exactly 2 MiB is accepted; one byte over is not.
+    if body
+        .prompt
+        .as_deref()
+        .is_some_and(|text| text.len() > PROMPT_TEXT_BODY_LIMIT)
+    {
+        return Err(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "prompt text exceeds the 2 MiB limit",
+        ));
+    }
     // Keep the original text-only/answers body cap on this route even though
     // the extractor limit is raised for media payloads.
     if !has_media && bytes.len() > PROMPT_TEXT_BODY_LIMIT {
@@ -2585,6 +2723,18 @@ async fn session_prompt(
             "audio cannot be attached when `call_id` is set",
         ));
     }
+    if has_videos && body.answers.is_some() {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "video cannot be attached to an `answers` submission",
+        ));
+    }
+    if has_videos && body.call_id.is_some() {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "video cannot be attached when `call_id` is set",
+        ));
+    }
     if body.answers.is_none()
         && !has_media
         && body
@@ -2604,6 +2754,12 @@ async fn session_prompt(
         return Err(error(
             StatusCode::BAD_REQUEST,
             format!("at most {PROMPT_AUDIO_MAX_COUNT} audio attachments are allowed"),
+        ));
+    }
+    if body.videos.len() > PROMPT_VIDEO_MAX_COUNT {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            format!("at most {PROMPT_VIDEO_MAX_COUNT} video attachment is allowed"),
         ));
     }
     let session = live(&state, &id)?;
@@ -2629,18 +2785,24 @@ async fn session_prompt(
             if matches!(*status.borrow(), SessionStatus::WaitingInput(_)) {
                 return Err(error(
                     StatusCode::BAD_REQUEST,
-                    if has_audios && !has_images {
-                        "audio cannot answer a waiting question"
-                    } else if has_audios {
-                        "attachments cannot answer a waiting question"
-                    } else {
-                        "images cannot answer a waiting question"
-                    },
+                    waiting_answer_message(has_images, has_audios, has_videos),
                 ));
             }
-            let images = prepare_prompt_images(body.images)?;
-            let audios = prepare_prompt_audios(body.audios)?;
-            handle.submit_prompt_with_media(body.prompt.unwrap_or_default(), images, audios)
+            // Validate images and audio first WITHOUT writing caches;
+            // validate + store the video next; only then store the
+            // already-validated image/audio bytes. A rejected video therefore
+            // leaves no new image/audio cache entry behind.
+            let validated_images = validate_prompt_images(body.images)?;
+            let validated_audios = validate_prompt_audios(body.audios)?;
+            let videos = prepare_prompt_videos(body.videos).await?;
+            let images = store_prompt_images(validated_images)?;
+            let audios = store_prompt_audios(validated_audios)?;
+            handle.submit_prompt_with_attachments(
+                body.prompt.unwrap_or_default(),
+                images,
+                audios,
+                videos,
+            )
         }
         None => handle.submit_prompt_with_call_id(body.call_id, body.prompt.unwrap_or_default()),
     };
@@ -4297,6 +4459,29 @@ struct ForkCandidate {
     preview: String,
 }
 
+/// Media-only label for a user message/prompt whose text is blank: names the
+/// attachment counts in the same shape whether the label comes from a
+/// persisted history entry or a live summary digest.
+fn user_media_label(images: usize, audios: usize, videos: usize) -> String {
+    let mut label = String::new();
+    if images > 0 {
+        label.push_str(&format!("[{images} image(s)]"));
+    }
+    if audios > 0 {
+        if !label.is_empty() {
+            label.push(' ');
+        }
+        label.push_str(&format!("[{audios} audio clip(s)]"));
+    }
+    if videos > 0 {
+        if !label.is_empty() {
+            label.push(' ');
+        }
+        label.push_str(&format!("[{videos} video clip(s)]"));
+    }
+    label
+}
+
 /// Display preview for one history entry, truncated to ≤ 80 chars via
 /// `agent::preview` (keeps a 2:1 head-to-tail ratio inside the budget).
 /// Drives the fork panel's message list.
@@ -4304,8 +4489,22 @@ fn entry_preview(entry: &SessionEntry) -> String {
     const MAX: usize = 80;
     let text = match entry {
         SessionEntry::Message {
-            message: Message::User { content, .. },
-        } => content.clone(),
+            message:
+                Message::User {
+                    content,
+                    images,
+                    audios,
+                    videos,
+                },
+        } => {
+            if content.trim().is_empty()
+                && !(images.is_empty() && audios.is_empty() && videos.is_empty())
+            {
+                user_media_label(images.len(), audios.len(), videos.len())
+            } else {
+                content.clone()
+            }
+        }
         SessionEntry::Message {
             message: Message::Assistant(assistant),
         } => match &assistant.content {
@@ -4527,21 +4726,13 @@ fn digest_recent(events: &[AgentEvent], max: usize) -> String {
                 text,
                 images,
                 audios,
+                videos,
             } => {
-                let mut label = if text.trim().is_empty() {
-                    String::new()
+                let label = if text.trim().is_empty() {
+                    user_media_label(images.len(), audios.len(), videos.len())
                 } else {
                     text.clone()
                 };
-                if text.trim().is_empty() && !images.is_empty() {
-                    label.push_str(&format!("[{} image(s)]", images.len()));
-                }
-                if text.trim().is_empty() && !audios.is_empty() {
-                    if !label.is_empty() {
-                        label.push(' ');
-                    }
-                    label.push_str(&format!("[{} audio clip(s)]", audios.len()));
-                }
                 Some(format!("用户: {}", preview(&label, 80)))
             }
             AgentEvent::AssistantText(text) => Some(format!("助手: {}", preview(text, 80))),
@@ -4601,6 +4792,7 @@ async fn generate_summary(state: &AppState, id: &str, digest: &str) {
             content: format!("最近的会话记录：\n{digest}"),
             images: Vec::new(),
             audios: Vec::new(),
+            videos: Vec::new(),
         },
     ];
     let model_name = model.name().to_owned();
@@ -5414,6 +5606,7 @@ fn event_payload(event: &AgentEvent) -> serde_json::Value {
             text,
             images,
             audios,
+            videos,
         } => {
             let mut payload = serde_json::Map::new();
             payload.insert("text".into(), json!(text));
@@ -5422,6 +5615,9 @@ fn event_payload(event: &AgentEvent) -> serde_json::Value {
             }
             if !audios.is_empty() {
                 payload.insert("audios".into(), json!(audios));
+            }
+            if !videos.is_empty() {
+                payload.insert("videos".into(), json!(videos));
             }
             serde_json::Value::Object(payload)
         }
@@ -5445,13 +5641,20 @@ fn event_payload(event: &AgentEvent) -> serde_json::Value {
             is_error,
             content,
             images,
+            audios,
             call_id,
         } => {
-            if images.is_empty() {
-                json!({ "is_error": is_error, "content": content, "call_id": call_id })
-            } else {
-                json!({ "is_error": is_error, "content": content, "call_id": call_id, "images": images })
+            let mut payload = serde_json::Map::new();
+            payload.insert("is_error".into(), json!(is_error));
+            payload.insert("content".into(), json!(content));
+            payload.insert("call_id".into(), json!(call_id));
+            if !images.is_empty() {
+                payload.insert("images".into(), json!(images));
             }
+            if !audios.is_empty() {
+                payload.insert("audios".into(), json!(audios));
+            }
+            serde_json::Value::Object(payload)
         }
         AgentEvent::BackgroundCompleted {
             id,
@@ -7112,7 +7315,7 @@ mod tests {
     }
 
     #[test]
-    fn prepare_prompt_images_enforces_total_raw_byte_budget() {
+    fn validate_prompt_images_enforces_total_raw_byte_budget() {
         let _env_lock = IMAGE_STORE_ENV_LOCK.blocking_lock();
         let _env_guard = set_image_store_env();
         let mut padded = test_png(1, 1);
@@ -7124,7 +7327,7 @@ mod tests {
             mime: "image/png".into(),
             data: data.clone(),
         };
-        let error = prepare_prompt_images(vec![image(), image()]).unwrap_err();
+        let error = validate_prompt_images(vec![image(), image()]).unwrap_err();
         assert!(error.1.contains("total image payload exceeds"));
     }
 
@@ -7164,6 +7367,26 @@ mod tests {
             receiver.try_recv(),
             Ok(SessionCommand::PromptWithImages { .. })
         ));
+
+        // The 2 MiB prompt-text cap is independent of attachments: one byte
+        // over is rejected even though the media body budget is much larger.
+        let too_long = "a".repeat(PROMPT_TEXT_BODY_LIMIT + 1);
+        let (status, detail) = post_prompt(
+            &app,
+            "web-limit",
+            serde_json::json!({
+                "text": too_long,
+                "images": [{"mime": "image/png", "data": data}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{detail}");
+        assert!(detail.contains("prompt text"), "{detail}");
+        assert!(detail.contains("2 MiB"), "{detail}");
+        assert!(
+            receiver.try_recv().is_err(),
+            "an overlong mixed prompt must not reach the session queue"
+        );
 
         // Other routes keep axum's original 2 MiB body limit.
         let other = app
@@ -7220,6 +7443,7 @@ mod tests {
             content: "ok".into(),
             images: vec![],
             call_id: Some("call-2".into()),
+            audios: Vec::new(),
         })
         .unwrap();
         assert_eq!(some_result["data"]["call_id"], "call-2");
@@ -7232,6 +7456,7 @@ mod tests {
                 mime: "image/png".into(),
             }],
             call_id: Some("call-image".into()),
+            audios: Vec::new(),
         })
         .unwrap();
         assert_eq!(image_result["data"]["is_error"], false);
@@ -7261,6 +7486,7 @@ mod tests {
                 text: "x".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }),
             "UserPrompt"
         );
@@ -7290,6 +7516,7 @@ mod tests {
                 content: "o".into(),
                 images: vec![],
                 call_id: None,
+                audios: Vec::new(),
             }),
             "ToolResult"
         );
@@ -7354,6 +7581,7 @@ mod tests {
                 text: "hello".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             }),
             json!({"text": "hello"})
         );
@@ -7383,6 +7611,7 @@ mod tests {
                 content: "boom".into(),
                 images: vec![],
                 call_id: None,
+                audios: Vec::new(),
             }),
             json!({"is_error": true, "content": "boom", "call_id": null})
         );
@@ -7395,6 +7624,7 @@ mod tests {
                     mime: "image/png".into()
                 }],
                 call_id: Some("c".into()),
+                audios: Vec::new(),
             }),
             json!({"is_error": false, "content": "image result", "call_id": "c", "images": [{"hash": "abc", "mime": "image/png"}]})
         );
@@ -7473,6 +7703,7 @@ mod tests {
                 text: "帮我修 bug".into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
             AgentEvent::AssistantDelta("增量".into()),
             AgentEvent::AssistantText("我先看看".into()),
@@ -7486,6 +7717,7 @@ mod tests {
                 content: "ok".into(),
                 images: vec![],
                 call_id: None,
+                audios: Vec::new(),
             },
             AgentEvent::ReasoningDelta("思考".into()),
             AgentEvent::Notice("后台任务完成".into()),
@@ -13891,6 +14123,7 @@ model = "deepseek-chat"
                     content: "hello".into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
             },
             SessionEntry::Compaction {
@@ -14061,6 +14294,7 @@ model = "deepseek-chat"
                     content: "hello from the past".into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
             }],
         )
@@ -14112,6 +14346,7 @@ model = "deepseek-chat"
                 content: content.to_owned(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         }
     }
@@ -14152,6 +14387,7 @@ model = "deepseek-chat"
                 is_error: false,
                 synthetic: false,
                 images: vec![],
+                audios: Vec::new(),
             },
         }
     }
@@ -14290,6 +14526,7 @@ model = "deepseek-chat"
                     content: "q0".into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
             },
             SessionEntry::Message {
@@ -14310,6 +14547,7 @@ model = "deepseek-chat"
                     content: "q1".into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
             },
             SessionEntry::Message {
@@ -14418,6 +14656,7 @@ model = "deepseek-chat"
                 content: text.into(),
                 images: vec![],
                 audios: Vec::new(),
+                videos: Vec::new(),
             },
         };
         let assistant = |text: &str| SessionEntry::Message {
@@ -15039,6 +15278,7 @@ model = "deepseek-chat"
                     text: "hi".into(),
                     images: vec![],
                     audios: Vec::new(),
+                    videos: Vec::new(),
                 },
                 "UserPrompt",
                 json!({"text": "hi"}),
@@ -15083,6 +15323,7 @@ model = "deepseek-chat"
                     content: "no".into(),
                     images: vec![],
                     call_id: None,
+                    audios: Vec::new(),
                 },
                 "ToolResult",
                 json!({"is_error": true, "content": "no", "call_id": null}),
@@ -19576,6 +19817,7 @@ model = "deepseek-chat"
                 text: "listen".into(),
                 images: vec![],
                 audios: vec![part.clone()],
+                videos: Vec::new(),
             }),
             json!({"text": "listen", "audios": [{
                 "hash": "a".repeat(64), "mime": "audio/wav", "format": "audio/wav"
@@ -19587,6 +19829,7 @@ model = "deepseek-chat"
                 text: "hi".into(),
                 images: vec![],
                 audios: vec![],
+                videos: Vec::new(),
             }),
             json!({"text": "hi"})
         );
@@ -19599,10 +19842,518 @@ model = "deepseek-chat"
                     mime: "image/png".into(),
                 }],
                 audios: vec![],
+                videos: Vec::new(),
             }),
             json!({"text": "look", "images": [{
                 "hash": "b".repeat(64), "mime": "image/png"
             }]})
+        );
+    }
+
+    #[test]
+    fn event_payload_carries_video_and_tool_audio_references() {
+        use serde_json::json;
+        let video = crate::video::VideoPart {
+            hash: "c".repeat(64),
+            mime: "video/mp4".into(),
+        };
+        assert_eq!(
+            event_payload(&AgentEvent::UserPrompt {
+                text: "watch".into(),
+                images: vec![],
+                audios: vec![],
+                videos: vec![video.clone()],
+            }),
+            json!({"text": "watch", "videos": [{
+                "hash": "c".repeat(64), "mime": "video/mp4"
+            }]})
+        );
+        // Text-only keeps the historical shape (no `videos` key).
+        assert_eq!(
+            event_payload(&AgentEvent::UserPrompt {
+                text: "hi".into(),
+                images: vec![],
+                audios: vec![],
+                videos: vec![],
+            }),
+            json!({"text": "hi"})
+        );
+        let audio = crate::agent::AudioPart {
+            hash: "a".repeat(64),
+            mime: "audio/wav".into(),
+            format: Some("audio/wav".into()),
+        };
+        assert_eq!(
+            event_payload(&AgentEvent::ToolResult {
+                is_error: false,
+                content: "listen".into(),
+                images: vec![],
+                audios: vec![audio.clone()],
+                call_id: None,
+            }),
+            json!({"is_error": false, "content": "listen", "call_id": null, "audios": [{
+                "hash": "a".repeat(64), "mime": "audio/wav", "format": "audio/wav"
+            }]})
+        );
+        // Text/image-only tool results keep their historical shape.
+        assert_eq!(
+            event_payload(&AgentEvent::ToolResult {
+                is_error: false,
+                content: "ok".into(),
+                images: vec![],
+                audios: vec![],
+                call_id: None,
+            }),
+            json!({"is_error": false, "content": "ok", "call_id": null})
+        );
+    }
+
+    #[test]
+    fn digest_and_entry_preview_label_media_only_prompts() {
+        let event = AgentEvent::UserPrompt {
+            text: "  ".into(),
+            images: vec![crate::agent::ImagePart {
+                hash: "b".repeat(64),
+                mime: "image/png".into(),
+            }],
+            audios: vec![crate::agent::AudioPart {
+                hash: "a".repeat(64),
+                mime: "audio/wav".into(),
+                format: Some("audio/wav".into()),
+            }],
+            videos: vec![crate::video::VideoPart {
+                hash: "c".repeat(64),
+                mime: "video/mp4".into(),
+            }],
+        };
+        assert_eq!(
+            digest_recent(&[event], 4),
+            "用户: [1 image(s)] [1 audio clip(s)] [1 video clip(s)]"
+        );
+        let video_only = AgentEvent::UserPrompt {
+            text: String::new(),
+            images: vec![],
+            audios: vec![],
+            videos: vec![crate::video::VideoPart {
+                hash: "c".repeat(64),
+                mime: "video/mp4".into(),
+            }],
+        };
+        assert_eq!(digest_recent(&[video_only], 4), "用户: [1 video clip(s)]");
+        let entry = SessionEntry::Message {
+            message: Message::User {
+                content: String::new(),
+                images: vec![],
+                audios: vec![],
+                videos: vec![crate::video::VideoPart {
+                    hash: "c".repeat(64),
+                    mime: "video/mp4".into(),
+                }],
+            },
+        };
+        assert_eq!(entry_preview(&entry), "[1 video clip(s)]");
+    }
+
+    // ---- Video input (POST /api/sessions/{id}/prompt `videos[]`) ----
+
+    /// A tiny real MP4 generated with the system `ffmpeg`; None when ffmpeg
+    /// is unavailable (the success-path test then skips visibly).
+    fn tiny_mp4_bytes() -> Option<Vec<u8>> {
+        let dir = tempfile::tempdir().ok()?;
+        let path = dir.path().join("tiny.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=16x16:d=0.2",
+                "-c:v",
+                "mpeg4",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&path)
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+        std::fs::read(path).ok()
+    }
+
+    /// `POST /api/sessions/{id}/prompt` accepts `videos: [{mime, data}]`
+    /// (pure base64, transport-only): validates/stores the clip through the
+    /// shared video store (isolated probe), forwards ONLY `VideoPart`
+    /// references through the session queue (ignoring any client-supplied
+    /// hash), allows an empty text with video, keeps image/audio references
+    /// in a mixed prompt, and provides no video read-back endpoint.
+    #[tokio::test]
+    async fn prompt_endpoint_accepts_video_stores_bytes_and_forwards_references() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let _env_lock = IMAGE_STORE_ENV_LOCK.lock().await;
+        let _env_guard = set_image_store_env();
+        let state = test_app_state("sekrit");
+        let (handle, emitter, mut receiver) = crate::runner::session_test_channel();
+        emitter.set_status(SessionStatus::Idle);
+        state.registry.insert(
+            "web-videos".into(),
+            live_session_with_handle(handle.clone()),
+        );
+        let app = router(state);
+        let Some(mp4) = tiny_mp4_bytes() else {
+            eprintln!(
+                "skipping prompt_endpoint_accepts_video_stores_bytes_and_forwards_references: ffmpeg unavailable"
+            );
+            return;
+        };
+        if let Err(error) = crate::media::probe(&mp4).await {
+            eprintln!(
+                "skipping prompt_endpoint_accepts_video_stores_bytes_and_forwards_references: media probe unavailable ({error})"
+            );
+            return;
+        }
+        let b64 = |bytes: &[u8]| {
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+        };
+        let hash = crate::video::video_sha256(&mp4);
+
+        // Unauthenticated video prompts are rejected before any parsing.
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/web-videos/prompt")
+                    .method("POST")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "text": "watch",
+                            "videos": [{"mime": "video/mp4", "data": b64(&mp4)}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Text + MP4: a client-supplied hash is ignored; the server computes
+        // the content address from the decoded bytes and stores them.
+        let (status, body) = post_prompt(
+            &app,
+            "web-videos",
+            serde_json::json!({
+                "text": "watch",
+                "videos": [{"mime": "video/mp4", "data": b64(&mp4), "hash": "deadbeef"}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        match receiver.try_recv().expect("queued video prompt") {
+            crate::runner::SessionCommand::PromptWithAttachments {
+                text,
+                images,
+                audios,
+                videos,
+            } => {
+                assert_eq!(text, "watch");
+                assert!(images.is_empty());
+                assert!(audios.is_empty());
+                assert_eq!(
+                    videos,
+                    vec![crate::video::VideoPart {
+                        hash: hash.clone(),
+                        mime: "video/mp4".into(),
+                    }]
+                );
+            }
+            _ => panic!("expected a PromptWithAttachments command"),
+        }
+        let stored = std::fs::read(
+            crate::video::video_store_dir()
+                .expect("test store")
+                .join(&hash),
+        )
+        .unwrap();
+        assert_eq!(stored, mp4);
+
+        // Non-empty videos allow an empty text (video-only prompt).
+        let (status, body) = post_prompt(
+            &app,
+            "web-videos",
+            serde_json::json!({
+                "videos": [{"mime": "video/mp4", "data": b64(&mp4)}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        match receiver.try_recv().expect("queued video-only prompt") {
+            crate::runner::SessionCommand::PromptWithAttachments { text, videos, .. } => {
+                assert_eq!(text, "");
+                assert_eq!(
+                    videos,
+                    vec![crate::video::VideoPart {
+                        hash: hash.clone(),
+                        mime: "video/mp4".into(),
+                    }]
+                );
+            }
+            _ => panic!("expected a PromptWithAttachments command"),
+        }
+
+        // Video + image + audio in one prompt keeps all reference lists.
+        let png = test_png(2, 2);
+        let wav = test_wav(8000, 80);
+        let (status, body) = post_prompt(
+            &app,
+            "web-videos",
+            serde_json::json!({
+                "text": "all",
+                "images": [{"mime": "image/png", "data": b64(&png)}],
+                "audios": [{"mime": "audio/wav", "data": b64(&wav)}],
+                "videos": [{"mime": "video/mp4", "data": b64(&mp4)}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        match receiver.try_recv().expect("queued mixed prompt") {
+            crate::runner::SessionCommand::PromptWithAttachments {
+                images,
+                audios,
+                videos,
+                ..
+            } => {
+                assert_eq!(images.len(), 1);
+                assert_eq!(audios.len(), 1);
+                assert_eq!(videos.len(), 1);
+                assert_eq!(videos[0].hash, hash);
+            }
+            _ => panic!("expected a PromptWithAttachments command"),
+        }
+        // Image/audio bytes were validated first but stored only after the
+        // video passed its probe and was cached.
+        assert_eq!(
+            std::fs::read(
+                crate::agent::image_store_dir()
+                    .expect("test store")
+                    .join(crate::agent::image_sha256(&png))
+            )
+            .unwrap(),
+            png
+        );
+        assert_eq!(
+            std::fs::read(
+                crate::agent::audio_store_dir()
+                    .expect("test store")
+                    .join(crate::agent::audio_sha256(&wav))
+            )
+            .unwrap(),
+            wav
+        );
+
+        // No video read-back endpoint is provided.
+        let echo = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/video/{hash}?token=sekrit"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(echo.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn prompt_endpoint_rejects_invalid_video_and_answer_shapes() {
+        let _env_lock = IMAGE_STORE_ENV_LOCK.lock().await;
+        let _env_guard = set_image_store_env();
+        let state = test_app_state("sekrit");
+        let (handle, emitter, mut receiver) = crate::runner::session_test_channel();
+        emitter.set_status(SessionStatus::Idle);
+        state
+            .registry
+            .insert("web-bad-video".into(), live_session_with_handle(handle));
+        let app = router(state);
+
+        let waiting_state = test_app_state("sekrit");
+        let (waiting, waiting_emitter, mut waiting_receiver) =
+            crate::runner::session_test_channel();
+        waiting_emitter.set_status(SessionStatus::WaitingInput(UserInputRequest {
+            call_id: "call-wait".into(),
+            questions: vec![crate::runner::UserQuestion {
+                id: "q".into(),
+                prompt: "?".into(),
+                options: Vec::new(),
+                free_text: true,
+            }],
+        }));
+        waiting_state
+            .registry
+            .insert("web-wait-video".into(), live_session_with_handle(waiting));
+        let waiting_app = router(waiting_state);
+
+        let b64 = |bytes: &[u8]| {
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+        };
+        let video = |mime: &str, data: &str| serde_json::json!({"mime": mime, "data": data});
+        let mp4_magic = b64(b"\0\0\0\x18ftypisom\0\0\x02\0isomiso2");
+
+        let cases: Vec<(serde_json::Value, &str)> = vec![
+            (serde_json::json!({}), "must not be empty"),
+            (
+                serde_json::json!({"videos": [video("video/mp4", "@@@")]}),
+                "base64",
+            ),
+            (
+                serde_json::json!({"videos": [video("video/mp4", "")]}),
+                "empty",
+            ),
+            (
+                serde_json::json!({"videos": [video("video/avi", &mp4_magic)]}),
+                "unsupported video mime",
+            ),
+            (
+                serde_json::json!({"videos": [video("video/mp4", &b64(b"not video"))]}),
+                "not a supported",
+            ),
+            (
+                serde_json::json!({"videos": [video("video/webm", &mp4_magic)]}),
+                "does not match",
+            ),
+            (
+                serde_json::json!({
+                    "text": "x",
+                    "call_id": "call-wait",
+                    "videos": [video("video/mp4", &mp4_magic)]
+                }),
+                "call_id",
+            ),
+            (
+                serde_json::json!({
+                    "call_id": "call-wait",
+                    "answers": [{"id": "q", "text": "a"}],
+                    "videos": [video("video/mp4", &mp4_magic)]
+                }),
+                "answers",
+            ),
+            (
+                serde_json::json!({
+                    "videos": [
+                        video("video/mp4", &mp4_magic),
+                        video("video/mp4", &mp4_magic)
+                    ]
+                }),
+                "at most 1 video",
+            ),
+        ];
+        for (body, expected) in cases {
+            let (status, detail) = post_prompt(&app, "web-bad-video", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{expected}: {detail}");
+            assert!(
+                detail.contains(expected),
+                "{expected} missing from {detail:?}"
+            );
+        }
+        // A mixed request whose video is invalid returns 400 BEFORE any image
+        // or audio cache entry is written, and the invalid video itself is
+        // never cached.
+        let mixed_png = test_png(1, 1);
+        let mixed_wav = test_wav(8000, 80);
+        let bad_video = b"not video".as_slice();
+        let (status, detail) = post_prompt(
+            &app,
+            "web-bad-video",
+            serde_json::json!({
+                "text": "mixed",
+                "images": [{"mime": "image/png", "data": b64(&mixed_png)}],
+                "audios": [{"mime": "audio/wav", "data": b64(&mixed_wav)}],
+                "videos": [{"mime": "video/mp4", "data": b64(bad_video)}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{detail}");
+        assert!(detail.contains("not a supported"), "{detail}");
+        assert!(
+            !crate::agent::image_store_dir()
+                .expect("test store")
+                .join(crate::agent::image_sha256(&mixed_png))
+                .exists(),
+            "invalid video must not leave an image cache entry behind"
+        );
+        assert!(
+            !crate::agent::audio_store_dir()
+                .expect("test store")
+                .join(crate::agent::audio_sha256(&mixed_wav))
+                .exists(),
+            "invalid video must not leave an audio cache entry behind"
+        );
+        assert!(
+            !crate::video::video_store_dir()
+                .expect("test store")
+                .join(crate::video::video_sha256(bad_video))
+                .exists(),
+            "invalid video must not be cached"
+        );
+        assert!(receiver.try_recv().is_err());
+        // WaitingInput never accepts video as the answer.
+        let (status, detail) = post_prompt(
+            &waiting_app,
+            "web-wait-video",
+            serde_json::json!({"videos": [video("video/mp4", &mp4_magic)]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{detail}");
+        assert!(detail.contains("video cannot answer"), "{detail}");
+        assert!(detail.contains("waiting"), "{detail}");
+        assert!(
+            receiver.try_recv().is_err(),
+            "no rejected video request may reach the session queue"
+        );
+        assert!(waiting_receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn validate_prompt_video_checks_mime_base64_and_size() {
+        let b64 = |bytes: &[u8]| {
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+        };
+        for mime in [
+            "video/mp4",
+            "video/quicktime",
+            "video/webm",
+            "video/x-matroska",
+        ] {
+            assert!(validate_prompt_video(mime, &b64(b"data")).is_ok());
+        }
+        assert!(
+            validate_prompt_video("video/avi", &b64(b"data"))
+                .unwrap_err()
+                .contains("unsupported video mime")
+        );
+        assert!(
+            validate_prompt_video("video/mp4", "")
+                .unwrap_err()
+                .contains("must not be empty")
+        );
+        assert!(
+            validate_prompt_video("video/mp4", "@@@")
+                .unwrap_err()
+                .contains("invalid base64")
+        );
+        let huge = "A".repeat(4 * PROMPT_VIDEO_TOTAL_BYTES.div_ceil(3) + 1);
+        assert!(
+            validate_prompt_video("video/mp4", &huge)
+                .unwrap_err()
+                .contains("base64 payload exceeds")
         );
     }
 }

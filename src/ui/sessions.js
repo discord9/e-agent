@@ -2522,6 +2522,7 @@ function saveSessionState() {
     draft: state.waitingInput ? state.waitingInput.priorDraft : els.promptInput.value,
     images: state.composerImages ? state.composerImages.slice() : [],
     audios: state.composerAudios ? state.composerAudios.slice() : [],
+    videos: state.composerVideos ? state.composerVideos.slice() : [],
   };
 }
 
@@ -2651,6 +2652,7 @@ function openSession(id, onReady, epoch, timeoutMs) {
     els.promptInput.value = cached.draft || "";
     state.composerImages = Array.isArray(cached.images) ? cached.images.slice() : [];
     state.composerAudios = Array.isArray(cached.audios) ? cached.audios.slice() : [];
+    state.composerVideos = Array.isArray(cached.videos) ? cached.videos.slice() : [];
     renderComposerImages();
     autosizeInput();
     const cachedStatus = state.lastStatusPayload[wsId + ":" + id];
@@ -2679,6 +2681,7 @@ function openSession(id, onReady, epoch, timeoutMs) {
     els.promptInput.value = "";    // 输入框草稿跟随会话：新会话从空开始
     state.composerImages = [];     // 待发送图片同样 per-session，不串到新会话
     state.composerAudios = [];     // 待发送音频同样 per-session，不串到新会话
+    state.composerVideos = [];     // 待发送视频同样 per-session，不串到新会话
     renderComposerImages();
     autosizeInput();
     userScrolled = false;          // 打开新会话：恢复自动跟随
@@ -3124,13 +3127,14 @@ async function sendPrompt() {
   const text = raw.trim();
   const pendingImages = (state.composerImages || []).slice();
   const pendingAudios = (state.composerAudios || []).slice();
+  const pendingVideos = (state.composerVideos || []).slice();
   if (!state.sessionId) return;
   // 多问的阻塞等待：composer 不作答（它是空的），底部按钮一次提交全部回答。
   if (state.status === "WaitingInput" && state.waitingInput && state.waitingInput.multi) {
     await submitWaitingAnswer();
     return;
   }
-  if (!text && !pendingImages.length && !pendingAudios.length) return;
+  if (!text && !pendingImages.length && !pendingAudios.length && !pendingVideos.length) return;
   if (state.status === "WaitingInput") {
     // 回答走 call_id，不混入图片；附件留在 composer 不吞掉，待下一轮普通发送。
     if (text) await submitWaitingAnswer();
@@ -3433,7 +3437,7 @@ async function sendPrompt() {
   const stillCurrent = () => state.sessionId === sid
     && state.workspace.id === wid && sessionOpenEpoch === ep;
   // 纯文字路径保持原行为（立即清输入，失败只提示，不引入附件锁）。
-  if (!pendingImages.length && !pendingAudios.length) {
+  if (!pendingImages.length && !pendingAudios.length && !pendingVideos.length) {
     // Record the local submission before clearing or awaiting HTTP. This is a
     // composer-only recall source and does not claim server acceptance.
     state.latestLocalPrompts.set(pendingPromptKey(wid, sid), text);
@@ -3467,6 +3471,7 @@ async function sendPrompt() {
   if (imageSendLocks.has(lockKey)) { setBanner(currentSendLockHint()); return; }
   const sendRecord = {
     wsId: wid, sid, draftText: raw, images: pendingImages, audios: pendingAudios,
+    videos: pendingVideos,
   };
   imageSendLocks.set(lockKey, sendRecord);
   state.latestLocalPrompts.set(pendingPromptKey(wid, sid), text);
@@ -3474,12 +3479,18 @@ async function sendPrompt() {
   renderComposerImages();
   syncComposerDraftLock();
   setBanner(sendLockHintFor(sendRecord));
-  const body = JSON.stringify({
-    text,
-    images: pendingImages.map((img) => ({ mime: img.mime, data: img.data })),
-    audios: pendingAudios.map((aud) => ({ mime: aud.mime, data: aud.data })),
-  });
   try {
+    // 请求体构造与序列化也在 try 内：任何抛错都走统一失败清理（解锁、保留原稿/附件）。
+    const mediaBody = {
+      text,
+      images: pendingImages.map((img) => ({ mime: img.mime, data: img.data })),
+      audios: pendingAudios.map((aud) => ({ mime: aud.mime, data: aud.data })),
+    };
+    // 未选视频时省略 videos 键，保持既有图片/音频请求体形状不变。
+    if (pendingVideos.length) {
+      mediaBody.videos = pendingVideos.map((vid) => ({ mime: vid.mime, data: vid.data }));
+    }
+    const body = JSON.stringify(mediaBody);
     const res = await apiFor(state.workspaces.find((w) => w.id === wid) || state.workspace,
       "/api/sessions/" + encodeURIComponent(sid) + "/prompt",
       { method: "POST", body });
@@ -4014,6 +4025,11 @@ const COMPOSER_AUDIO_MAX = 4;
 const COMPOSER_AUDIO_MAX_BYTES = 10 * 1024 * 1024;
 const COMPOSER_AUDIO_TOTAL_BYTES = 25 * 1024 * 1024;
 const COMPOSER_AUDIO_MIMES = ["audio/wav", "audio/mpeg"];
+const COMPOSER_VIDEO_MAX = 1;
+const COMPOSER_VIDEO_MAX_BYTES = 64 * 1024 * 1024;
+const COMPOSER_VIDEO_MIMES = ["video/mp4", "video/quicktime", "video/webm", "video/x-matroska"];
+/* 视频只传引用：由 Agent 在本地按需抽帧 / 抽音轨，不会把完整视频发给模型。 */
+const VIDEO_ATTACH_HINT = "视频由 Agent 按需在本地抽帧，声音需音频模型，不自动传完整视频";
 const COMPOSER_IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 const COMPOSER_IMAGE_MAX_SIDE = 12000;
 const COMPOSER_IMAGE_MAX_PIXELS = 16000000;
@@ -4022,14 +4038,17 @@ const IMAGE_SEND_LOCK_HINT = "图片发送中，请稍候…";
 const IMAGE_READ_HINT = "图片读取中，请稍候…";
 const AUDIO_SEND_LOCK_HINT = "音频发送中，请稍候…";
 const AUDIO_READ_HINT = "音频读取中，请稍候…";
+const VIDEO_SEND_LOCK_HINT = "视频发送中，请稍候…";
+const VIDEO_READ_HINT = "视频读取中，请稍候…";
 const MEDIA_SEND_LOCK_HINT = "附件发送中，请稍候…";
 const MEDIA_READ_HINT = "附件读取中，请稍候…";
-const SEND_LOCK_HINTS = [IMAGE_SEND_LOCK_HINT, AUDIO_SEND_LOCK_HINT, MEDIA_SEND_LOCK_HINT];
-const READ_HINTS = [IMAGE_READ_HINT, AUDIO_READ_HINT, MEDIA_READ_HINT];
+const SEND_LOCK_HINTS = [IMAGE_SEND_LOCK_HINT, AUDIO_SEND_LOCK_HINT, VIDEO_SEND_LOCK_HINT, MEDIA_SEND_LOCK_HINT];
+const READ_HINTS = [IMAGE_READ_HINT, AUDIO_READ_HINT, VIDEO_READ_HINT, MEDIA_READ_HINT];
 const imageSendLocks = new Map();    // wsId:sid -> 提交中的原稿记录（仅锁该会话）
-const composerReadQueues = new Map(); // wsId:sid:epoch -> {count, tail} 读取串行化
+const composerReadQueues = new Map(); // wsId:sid:epoch -> {count, audio, video, tail} 读取串行化
 let imagePickerTarget = null;        // 打开文件选择器时绑定的 ws/session/epoch
 let audioPickerTarget = null;        // 音频选择器绑定的 ws/session/epoch
+let videoPickerTarget = null;        // 视频选择器绑定的 ws/session/epoch
 
 function composerOwner() {
   return { wsId: state.workspace.id, sid: state.sessionId, epoch: sessionOpenEpoch };
@@ -4048,6 +4067,8 @@ function sendLockHintFor(record) {
   if (!record) return IMAGE_SEND_LOCK_HINT;
   const imgs = (record.images || []).length;
   const auds = (record.audios || []).length;
+  const vids = (record.videos || []).length;
+  if (vids) return (imgs || auds) ? MEDIA_SEND_LOCK_HINT : VIDEO_SEND_LOCK_HINT;
   if (auds && !imgs) return AUDIO_SEND_LOCK_HINT;
   if (auds && imgs) return MEDIA_SEND_LOCK_HINT;
   return IMAGE_SEND_LOCK_HINT;
@@ -4056,8 +4077,12 @@ function currentSendLockHint() { return sendLockHintFor(currentImageLock()); }
 function currentReadHint() {
   if (!state.workspace || !state.sessionId) return IMAGE_READ_HINT;
   const q = composerReadQueues.get(readQueueKey(composerOwner()));
-  if (!q || q.count <= 0 || !q.audio) return IMAGE_READ_HINT;
-  return q.audio >= q.count ? AUDIO_READ_HINT : MEDIA_READ_HINT;
+  if (!q || q.count <= 0) return IMAGE_READ_HINT;
+  const vids = q.video || 0;
+  const auds = q.audio || 0;
+  if (vids) return vids >= q.count ? VIDEO_READ_HINT : MEDIA_READ_HINT;
+  if (!auds) return IMAGE_READ_HINT;
+  return auds >= q.count ? AUDIO_READ_HINT : MEDIA_READ_HINT;
 }
 function readQueueKey(o) { return o.wsId + ":" + o.sid + ":" + o.epoch; }
 function composerImageReadPending() {
@@ -4166,12 +4191,12 @@ function readImageFileBytes(file) {
 }
 
 function bytesToBase64(bytes) {
-  let binary = "";
+  const chunks = [];
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + chunk)));
   }
-  return btoa(binary);
+  return btoa(chunks.join(""));
 }
 
 async function imageDecodes(bytes, mime, data) {
@@ -4280,7 +4305,7 @@ async function addComposerImageFiles(fileList, ownerOverride) {
   const key = readQueueKey(owner);
   let q = composerReadQueues.get(key);
   if (!q) {
-    q = { count: 0, audio: 0, tail: Promise.resolve() };
+    q = { count: 0, audio: 0, video: 0, tail: Promise.resolve() };
     composerReadQueues.set(key, q);
   }
   q.count += 1;
@@ -4301,14 +4326,15 @@ function renderComposerImages() {
   if (!box) return;
   const items = state.composerImages || [];
   const audioItems = state.composerAudios || [];
-  if (!items.length && !audioItems.length) {
+  const videoItems = state.composerVideos || [];
+  if (!items.length && !audioItems.length && !videoItems.length) {
     box.hidden = true;
     box.textContent = "";
     return;
   }
   box.hidden = false;
   box.textContent = "";
-  box.setAttribute("aria-label", "待发送附件（" + (items.length + audioItems.length) + "）");
+  box.setAttribute("aria-label", "待发送附件（" + (items.length + audioItems.length + videoItems.length) + "）");
   const locked = !!currentImageLock();
   const reading = composerImageReadPending();
   for (const att of items) {
@@ -4356,6 +4382,30 @@ function renderComposerImages() {
     item.append(label, rm);
     box.appendChild(item);
   }
+  // 视频也只显示名字/类型与说明（不回显字节、不内嵌 <video> 播放器）。
+  for (const att of videoItems) {
+    const item = el("div", "composer-attachment composer-attachment-video-item");
+    item.setAttribute("data-mime", att.mime);
+    const label = el("span", "composer-attachment-video", att.name || att.mime);
+    label.setAttribute("title", (att.name || "待发送视频") + " · " + att.mime + "\n" + VIDEO_ATTACH_HINT);
+    const note = el("span", "composer-attachment-video-note", VIDEO_ATTACH_HINT);
+    note.setAttribute("title", VIDEO_ATTACH_HINT);
+    const rm = el("button", "composer-attachment-remove", "×");
+    rm.type = "button";
+    rm.disabled = locked || reading;
+    rm.setAttribute("aria-label", "移除视频");
+    rm.setAttribute("title", locked ? currentSendLockHint() : reading ? currentReadHint() : "移除视频");
+    rm.addEventListener("click", () => {
+      if (currentImageLock()) { setBanner(currentSendLockHint()); return; }
+      if (composerImageReadPending()) { setBanner(currentReadHint()); return; }
+      const i = state.composerVideos.indexOf(att);
+      if (i < 0) return;
+      state.composerVideos.splice(i, 1);
+      renderComposerImages();
+    });
+    item.append(label, note, rm);
+    box.appendChild(item);
+  }
 }
 
 /* 切换会话/工作区时只清 active 列表（旧会话缓存仍持有自己的附件，切回可
@@ -4363,6 +4413,7 @@ function renderComposerImages() {
 function resetComposerImagesForSwitch() {
   state.composerImages = [];
   state.composerAudios = [];
+  state.composerVideos = [];
   closeAttachmentMenu();
   renderComposerImages();
 }
@@ -4480,7 +4531,7 @@ async function addComposerAudioFiles(fileList, ownerOverride) {
   const key = readQueueKey(owner);
   let q = composerReadQueues.get(key);
   if (!q) {
-    q = { count: 0, audio: 0, tail: Promise.resolve() };
+    q = { count: 0, audio: 0, video: 0, tail: Promise.resolve() };
     composerReadQueues.set(key, q);
   }
   q.count += 1;
@@ -4529,7 +4580,167 @@ function cancelComposerAudioPicker() {
   audioPickerTarget = null;
 }
 
-/* ---- 统一附件按钮（＋）：一个紧凑入口，先选图片/音频再触发对应隐藏 input ----
+/* ---- Composer 视频附件（本地选择 / 轻量容器识别 / 移除）----
+   每次最多 1 个、单个 ≤64 MiB；MP4/MOV/WebM/MKV。前端只做轻量 MIME 与
+   容器族校验（真实容器校验由服务端完成），沿用图片/音频的锁与读取队列。
+   视频不生成预览 data URL、不保留原始字节副本：只把一次编码出的纯 base64
+   存进内存 state.composerVideos，发送时随 POST prompt `videos[]` 上传。 */
+function videoMimeFromName(name) {
+  const m = /\.([a-z0-9]+)$/i.exec(String(name || ""));
+  if (!m) return "";
+  switch (m[1].toLowerCase()) {
+    case "mp4": return "video/mp4";
+    case "mov": return "video/quicktime";
+    case "webm": return "video/webm";
+    case "mkv": return "video/x-matroska";
+    default: return "";
+  }
+}
+
+function inspectVideoBytes(b) {
+  if (!b || b.length < 12) return null;
+  // ISO Base Media File Format（MP4/MOV）：box size + 'ftyp' + major brand。
+  if (b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) {
+    const brand = String.fromCharCode(b[8], b[9], b[10], b[11]);
+    return { family: "isobmff", mime: brand === "qt  " ? "video/quicktime" : "video/mp4" };
+  }
+  // 老式 QuickTime 可没有 ftyp：常见顶层 atom（moov/mdat/wide/free/skip/pnot）。
+  const atom = String.fromCharCode(b[4], b[5], b[6], b[7]);
+  if (["moov", "mdat", "wide", "free", "skip", "pnot"].includes(atom)) {
+    return { family: "isobmff", mime: null };
+  }
+  // EBML（WebM/MKV）：1A 45 DF A3；DocType 在头部 early bytes 里。
+  if (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) {
+    const n = Math.min(b.length, 256);
+    let head = "";
+    for (let i = 0; i < n; i++) head += String.fromCharCode(b[i]);
+    if (head.includes("webm")) return { family: "ebml", mime: "video/webm" };
+    if (head.includes("matroska")) return { family: "ebml", mime: "video/x-matroska" };
+    return { family: "ebml", mime: null };
+  }
+  return null;
+}
+
+async function processComposerVideoFiles(files, owner) {
+  for (const file of files) {
+    if (!composerOwnerCurrent(owner)) return;
+    if (imageSendLocks.has(imageDraftKey(owner.wsId, owner.sid))) {
+      setBanner(currentSendLockHint());
+      return;
+    }
+    if (state.composerVideos.length >= COMPOSER_VIDEO_MAX) {
+      setBanner("⚠ 最多添加 1 个视频", true);
+      break;
+    }
+    const declaredRaw = typeof file.type === "string" ? file.type.toLowerCase() : "";
+    const declared = declaredRaw || videoMimeFromName(file.name);
+    if (declared && !COMPOSER_VIDEO_MIMES.includes(declared)) {
+      setBanner("⚠ 仅支持 MP4/MOV/WebM/MKV 视频", true);
+      continue;
+    }
+    if (typeof file.size === "number" && file.size > COMPOSER_VIDEO_MAX_BYTES) {
+      setBanner("⚠ 单个视频不能超过 64 MiB", true);
+      continue;
+    }
+    try {
+      const bytes = await readImageFileBytes(file);
+      if (!composerOwnerCurrent(owner)) return;
+      const info = inspectVideoBytes(bytes);
+      const family = info ? info.family : "";
+      const familyMatches = family === "isobmff"
+        ? (!declared || declared === "video/mp4" || declared === "video/quicktime")
+        : family === "ebml"
+          ? (!declared || declared === "video/webm" || declared === "video/x-matroska")
+          : false;
+      if (!info || !familyMatches) {
+        setBanner("⚠ 仅支持 MP4/MOV/WebM/MKV 视频", true);
+        continue;
+      }
+      if (bytes.length > COMPOSER_VIDEO_MAX_BYTES) {
+        setBanner("⚠ 单个视频不能超过 64 MiB", true);
+        continue;
+      }
+      if (state.composerVideos.length >= COMPOSER_VIDEO_MAX) {
+        setBanner("⚠ 最多添加 1 个视频", true);
+        break;
+      }
+      const mime = declared || info.mime || "video/mp4";
+      const att = {
+        name: typeof file.name === "string" && file.name ? file.name : "video-" + mime.split("/")[1],
+        mime,
+        data: bytesToBase64(bytes),
+        bytes: bytes.length,
+      };
+      state.composerVideos.push(att);
+      renderComposerImages();
+    } catch (_e) {
+      if (composerOwnerCurrent(owner)) setBanner("⚠ 无法读取视频", true);
+    }
+  }
+}
+
+async function addComposerVideoFiles(fileList, ownerOverride) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length || !state.workspace || !state.sessionId) return;
+  const owner = ownerOverride || composerOwner();
+  if (!composerOwnerCurrent(owner)) return;
+  if (imageSendLocks.has(imageDraftKey(owner.wsId, owner.sid))) {
+    setBanner(currentSendLockHint());
+    return;
+  }
+  const key = readQueueKey(owner);
+  let q = composerReadQueues.get(key);
+  if (!q) {
+    q = { count: 0, audio: 0, video: 0, tail: Promise.resolve() };
+    composerReadQueues.set(key, q);
+  }
+  q.count += 1;
+  q.video = (q.video || 0) + 1;
+  updateComposerReadUi();
+  const run = q.tail.then(() => processComposerVideoFiles(files, owner));
+  q.tail = run.catch(() => {});
+  try {
+    await run;
+  } finally {
+    q.count -= 1;
+    q.video = Math.max(0, (q.video || 0) - 1);
+    if (q.count <= 0) composerReadQueues.delete(key);
+    updateComposerReadUi();
+  }
+}
+
+function bindComposerVideoPicker() {
+  if (state.workspace && state.sessionId) videoPickerTarget = composerOwner();
+}
+
+function openComposerVideoPicker() {
+  if (!state.sessionId) { setBanner("⚠ 请先打开会话。", true); return; }
+  if (currentImageLock()) { setBanner(currentSendLockHint()); return; }
+  if (composerImageReadPending()) { setBanner(currentReadHint()); return; }
+  bindComposerVideoPicker();
+  if (els.videoInput) els.videoInput.click();
+}
+
+function handleComposerVideoInput() {
+  const input = els.videoInput;
+  if (!input) return;
+  const files = input.files ? Array.from(input.files) : [];
+  input.value = "";   // 允许再次选择同一个文件
+  const target = videoPickerTarget;
+  videoPickerTarget = null;
+  if (!files.length) return;
+  if (target && !composerOwnerCurrent(target)) {
+    setBanner("⚠ 会话已切换，已忽略迟到的视频选择。", true);
+    return;
+  }
+  void addComposerVideoFiles(files, target || composerOwner());
+}
+
+function cancelComposerVideoPicker() {
+  videoPickerTarget = null;
+}
+
+/* ---- 统一附件按钮（＋）：一个紧凑入口，先选图片/音频/视频再触发对应隐藏 input ----
    旧 #imageBtn/#audioBtn 长按钮已移除；隐藏 input 保留各自 accept 白名单与
    校验/发送路径。app.js/sse.js 不再能绑定旧按钮，事件集中在这里注册。 */
 const attachmentMenu = { open: false };
@@ -4555,6 +4766,7 @@ function chooseAttachmentKind(kind) {
   closeAttachmentMenu();
   if (kind === "image") openComposerImagePicker();
   else if (kind === "audio") openComposerAudioPicker();
+  else if (kind === "video") openComposerVideoPicker();
 }
 
 els.attachmentBtn = els.attachmentBtn || $("attachmentBtn");
@@ -4578,6 +4790,11 @@ if (els.audioInput) {
   els.audioInput.addEventListener("click", bindComposerAudioPicker);
   els.audioInput.addEventListener("change", handleComposerAudioInput);
   els.audioInput.addEventListener("cancel", cancelComposerAudioPicker);
+}
+if (els.videoInput) {
+  els.videoInput.addEventListener("click", bindComposerVideoPicker);
+  els.videoInput.addEventListener("change", handleComposerVideoInput);
+  els.videoInput.addEventListener("cancel", cancelComposerVideoPicker);
 }
 if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
   document.addEventListener("keydown", (ev) => {
@@ -4706,9 +4923,11 @@ function latestCurrentSessionUserText() {
 function clearSubmittedImageDraft(record) {
   const remove = new Set(record.images);
   const removeAudios = new Set(record.audios || []);
+  const removeVideos = new Set(record.videos || []);
   const waiting = state.status === "WaitingInput" && !!state.waitingInput;
   state.composerImages = (state.composerImages || []).filter((img) => !remove.has(img));
   state.composerAudios = (state.composerAudios || []).filter((aud) => !removeAudios.has(aud));
+  state.composerVideos = (state.composerVideos || []).filter((vid) => !removeVideos.has(vid));
   renderComposerImages();
   if (waiting) {
     if (state.waitingInput.priorDraft === record.draftText) state.waitingInput.priorDraft = "";
@@ -4721,6 +4940,7 @@ function clearSubmittedImageDraft(record) {
     if (st.draft === record.draftText) st.draft = "";
     st.images = (st.images || []).filter((img) => !remove.has(img));
     st.audios = (st.audios || []).filter((aud) => !removeAudios.has(aud));
+    st.videos = (st.videos || []).filter((vid) => !removeVideos.has(vid));
   }
 }
 
@@ -4742,6 +4962,8 @@ function finishImageSendSuccess(record) {
   st.images = (st.images || []).filter((img) => !remove.has(img));
   const removeAudios = new Set(record.audios || []);
   st.audios = (st.audios || []).filter((aud) => !removeAudios.has(aud));
+  const removeVideos = new Set(record.videos || []);
+  st.videos = (st.videos || []).filter((vid) => !removeVideos.has(vid));
 }
 
 function finishImageSendFailure(record, bannerMessage) {

@@ -163,6 +163,7 @@ vision = false
             content: "hi".into(),
             images: vec![image],
             audios: Vec::new(),
+            videos: Vec::new(),
         }],
     )
     .unwrap_err();
@@ -170,6 +171,113 @@ vision = false
         format!("{error:#}").contains("deepseek-chat does not support image input"),
         "{error:#}"
     );
+}
+
+#[test]
+fn audio_defaults_to_false_and_requires_an_explicit_responses_profile_flag() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("key"), "key").unwrap();
+    // Default: audio is off even on a Responses provider, independent of vision.
+    let path = write_config(
+        temp.path(),
+        r#"
+default = "openai/gpt-5"
+[providers.openai]
+base_url = "https://api.openai.com/v1"
+api_key_file = "key"
+api_format = "responses"
+[models."openai/gpt-5"]
+model = "gpt-5"
+vision = false
+"#,
+    );
+    let resolved = Config::from_path(&path).unwrap().resolve(None).unwrap();
+    assert!(!resolved.audio);
+    assert!(!resolved.vision, "audio and vision stay independent");
+
+    // Explicit audio = true on a Responses profile.
+    let path = write_config(
+        temp.path(),
+        r#"
+default = "openai/gpt-5"
+[providers.openai]
+base_url = "https://api.openai.com/v1"
+api_key_file = "key"
+api_format = "responses"
+[models."openai/gpt-5"]
+model = "gpt-5"
+audio = true
+"#,
+    );
+    let resolved = Config::from_path(&path).unwrap().resolve(None).unwrap();
+    assert!(resolved.audio);
+    assert!(resolved.vision);
+
+    // The ChatGPT subscription provider always speaks Responses, so the
+    // explicit flag is accepted there too (and still defaults to false).
+    let path = write_config(
+        temp.path(),
+        r#"
+default = "cg/m"
+[providers.cg]
+auth = "chatgpt"
+[models."cg/m"]
+model = "gpt-5"
+"#,
+    );
+    let resolved = Config::from_path(&path).unwrap().resolve(None).unwrap();
+    assert_eq!(resolved.auth, AuthMode::ChatGpt);
+    assert!(!resolved.audio);
+    let path = write_config(
+        temp.path(),
+        r#"
+default = "cg/m"
+[providers.cg]
+auth = "chatgpt"
+[models."cg/m"]
+model = "gpt-5"
+audio = true
+"#,
+    );
+    let resolved = Config::from_path(&path).unwrap().resolve(None).unwrap();
+    assert!(resolved.audio);
+
+    // Explicit audio = true on a Chat Completions profile is a config error.
+    let path = write_config(
+        temp.path(),
+        r#"
+default = "local/m"
+[providers.local]
+base_url = "http://localhost:8000/v1"
+[models."local/m"]
+model = "m"
+audio = true
+"#,
+    );
+    let error = format!(
+        "{:#}",
+        Config::from_path(&path).unwrap().resolve(None).unwrap_err()
+    );
+    assert!(
+        error.contains("audio = true") && error.contains("api_format = `responses`"),
+        "{error}"
+    );
+
+    // An explicit audio = false on Chat Completions is the default, not an error.
+    let path = write_config(
+        temp.path(),
+        r#"
+default = "local/m"
+[providers.local]
+base_url = "http://localhost:8000/v1"
+[models."local/m"]
+model = "m"
+audio = false
+"#,
+    );
+    let resolved = Config::from_path(&path).unwrap().resolve(None).unwrap();
+    assert!(!resolved.audio);
+    assert_eq!(resolved.api_format, ApiFormat::ChatCompletions);
 }
 
 #[test]

@@ -530,9 +530,27 @@ function renderImageReceipt(resEl, content, images) {
   if (appendImagesToTarget(resEl, images)) resEl.classList.add("tool-image");
 }
 
+/* 音频引用（用户消息与工具结果同款纯文字提示）：不提供回显/播放 endpoint，
+   也不内嵌 <audio> 或字节。 */
+function audioRefCount(audios) {
+  if (!Array.isArray(audios) || !audios.length) return 0;
+  return audios.filter((a) => a && a.hash).length;
+}
+function audioRefNoteText(audios) {
+  const count = audioRefCount(audios);
+  return count ? "已附带 " + count + " 个音频文件（不提供回显）" : "";
+}
+function appendToolAudioNote(resEl, audios) {
+  const text = audioRefNoteText(audios);
+  if (!text) return false;
+  resEl.appendChild(el("div", "tool-audio-note", text));
+  return true;
+}
+
 /* 统一结果入口：isError → 纯文本（保持完整可复制）；否则按工具名分派。
-   args 只对文件工具传入（diff 渲染需要）；其余工具结果渲染只依赖 content。 */
-function renderToolResult(resEl, name, args, content, isError, images) {
+   args 只对文件工具传入（diff 渲染需要）；其余工具结果渲染只依赖 content。
+   audios 非空时追加与用户音频引用同款的纯文字提示（ToolResult audios）。 */
+function renderToolResult(resEl, name, args, content, isError, images, audios) {
   resEl.textContent = "";
   resEl.classList.remove("expandable", "expanded");
   if (isError) { renderPlainResult(resEl, content, "(无错误信息)"); return; }
@@ -541,22 +559,23 @@ function renderToolResult(resEl, name, args, content, isError, images) {
     case "write_file":
     case "edit_file":
       renderFileToolResult(resEl, name, args, content);
-      return;
+      break;
     case "web_search":
       renderSearchResult(resEl, content);
-      return;
+      break;
     case "delegate":
       renderDelegateResult(resEl, content);
-      return;
+      break;
     case "get_background_tasks":
       renderBackgroundTaskList(resEl, content);
-      return;
+      break;
     case "read_image":
       renderImageReceipt(resEl, content, images);
-      return;
+      break;
     default:
       renderPlainResult(resEl, content, "(无输出)");
   }
+  appendToolAudioNote(resEl, audios);
 }
 /* =====================================================================
  * 统一工具参数渲染（renderToolArgs）：返回三种值——
@@ -1009,12 +1028,28 @@ function appendUserImages(images) {
 /* 用户消息附带的音频引用（AudioPart {hash, mime, format}）：不提供回显
    endpoint，也不按图片渲染；只显示一条纯文字提示，确认该消息带音频附件。 */
 function appendUserAudios(audios) {
-  if (!audios || !audios.length) return;
-  const count = audios.filter((a) => a && a.hash).length;
-  if (!count) return;
+  const text = audioRefNoteText(audios);
+  if (!text) return;
   const msg = el("div", "msg msg-audio-note");
   const who = el("span", "who", "audio>");
-  const body = el("div", "msg-body", "已附带 " + count + " 个音频文件（不提供回显）");
+  const body = el("div", "msg-body", text);
+  msg.append(who, body);
+  els.messages.appendChild(msg);
+  scrollBottom(false);
+  pruneMessages();
+}
+
+/* 用户消息附带的视频引用（VideoPart {hash, mime}）：没有视频下载端点，
+   不按 <video> 渲染、不请求 /api/videos；只显示纯文字提示并明确说明。 */
+function appendUserVideos(videos) {
+  if (!Array.isArray(videos) || !videos.length) return;
+  const count = videos.filter((v) => v && v.hash).length;
+  if (!count) return;
+  const msg = el("div", "msg msg-video-note");
+  const who = el("span", "who", "video>");
+  const body = el("div", "msg-body",
+    "已附带 " + count + " 个视频文件（不提供视频下载）："
+    + "视频由 Agent 按需在本地抽帧，声音需音频模型，不自动传完整视频");
   msg.append(who, body);
   els.messages.appendChild(msg);
   scrollBottom(false);
@@ -1150,7 +1185,7 @@ function appendToolCall(name, args, acc, callId) {
   pruneMessages();      // 卡片是「执行中…」：进行中，不折叠
 }
 
-function appendToolResult(isError, content, acc, callId, images) {
+function appendToolResult(isError, content, acc, callId, images, audios) {
   let card = null;
   if (callId && acc.pendingByCall.has(callId)) {
     card = acc.pendingByCall.get(callId);
@@ -1175,8 +1210,10 @@ function appendToolResult(isError, content, acc, callId, images) {
     const tArgs = (name === "edit_file" || name === "read_file" || name === "write_file")
       ? cardArgs(card) : null;
     const isFileTool = tArgs !== null;
-    renderToolResult(resEl, name, tArgs, content, isError, images);
-    if ((isFileTool || (name === "read_image" && resEl.querySelector("img.attached-image"))) && !isError) {
+    renderToolResult(resEl, name, tArgs, content, isError, images, audios);
+    if ((isFileTool
+         || (name === "read_image" && resEl.querySelector("img.attached-image"))
+         || resEl.querySelector(".tool-audio-note")) && !isError) {
       card.setAttribute("open", "");
     } else {
       card.removeAttribute("open");   // 结果到达：收起为标题行（默认折叠）
@@ -1184,13 +1221,16 @@ function appendToolResult(isError, content, acc, callId, images) {
   } else {
     // 没有可配对的卡片：独立展示结果行
     const hasOrphanImages = !isError && images && images.length;
+    const hasOrphanAudios = !isError && !!audioRefNoteText(audios);
     const card2 = buildToolCard("工具结果", "", isError ? "失败" : "完成",
-      isError ? "err" : "", content || "", !!hasOrphanImages);
+      isError ? "err" : "", content || "", !!hasOrphanImages || hasOrphanAudios);
     const orphanResult = card2.querySelector(".tool-result");
     orphanResult.classList.toggle("err", isError);
-    if (hasOrphanImages) {
-      renderImageReceipt(orphanResult, content, images);
-      if (orphanResult.querySelector("img.attached-image")) card2.setAttribute("open", "");
+    if (hasOrphanImages) renderImageReceipt(orphanResult, content, images);
+    if (hasOrphanAudios) appendToolAudioNote(orphanResult, audios);
+    if (orphanResult.querySelector("img.attached-image")
+        || orphanResult.querySelector(".tool-audio-note")) {
+      card2.setAttribute("open", "");
     }
     els.messages.appendChild(card2);
     pruneMessages();
@@ -1214,9 +1254,9 @@ function buildToolCard(name, args, stateText, stateCls, resultText, structuredRe
   let parsed = null;
   try { parsed = JSON.parse(argsText); } catch (e) { /* 原文回退 */ }
   // 结构化结果（diff 行 / markdown / 任务列表）及 read_image receipt+图片容器用 div。
-  const structuredResult = structuredResultOverride || name === "read_image" || name === "edit_file" || name === "read_file"
-    || name === "write_file" || name === "web_search" || name === "delegate"
-    || name === "get_background_tasks";
+  const structuredResult = structuredResultOverride || name === "read_image" || name === "read_audio"
+    || name === "edit_file" || name === "read_file" || name === "write_file"
+    || name === "web_search" || name === "delegate" || name === "get_background_tasks";
   const argsEl = el("div", "tool-args");
   const resEl = el(structuredResult ? "div" : "pre", "tool-result " + stateCls);
   card.append(head, argsEl, resEl);
@@ -1650,6 +1690,7 @@ function renderMessage(m, acc, pendingCards) {
     appendUserMsg(m.User.content || "");
     appendUserImages(m.User.images || []);
     appendUserAudios(m.User.audios || []);
+    appendUserVideos(m.User.videos || []);
     return;
   }
   if (m.System) { appendSystemMsg(m.System.content || ""); return; }
@@ -1706,22 +1747,27 @@ function renderMessage(m, acc, pendingCards) {
         ? cardArgs(card) : null;
       // 与 live 路径同一 renderToolResult：特殊结果（web_search / delegate /
       // get_background_tasks / 文件 diff）在 history 重放时渲染一致
-      renderToolResult(resEl, name, tArgs, t.content, t.is_error, t.images);
+      renderToolResult(resEl, name, tArgs, t.content, t.is_error, t.images, t.audios);
       const isFileTool = tArgs !== null;
-      if ((isFileTool || (name === "read_image" && resEl.querySelector("img.attached-image"))) && !t.is_error) {
+      if ((isFileTool
+           || (name === "read_image" && resEl.querySelector("img.attached-image"))
+           || resEl.querySelector(".tool-audio-note")) && !t.is_error) {
         card.setAttribute("open", "");
       } else {
         card.removeAttribute("open");
       }
     } else {
-      // 无对应 ToolCall 保持基线纯文本行为；图片 read_image 结果需要结构化容器。
+      // 无对应 ToolCall 保持基线纯文本行为；图片 read_image / 带音频结果需要结构化容器。
       const hasImages = t.name === "read_image" && !t.is_error && t.images && t.images.length;
+      const hasAudios = !t.is_error && !!audioRefNoteText(t.audios);
       const card2 = buildToolCard(t.name, "", t.is_error ? "失败" : "完成",
-        t.is_error ? "err" : "", t.content || "", !!hasImages);
-      if (hasImages) {
-        const result = card2.querySelector(".tool-result");
-        renderImageReceipt(result, t.content, t.images);
-        if (result.querySelector("img.attached-image")) card2.setAttribute("open", "");
+        t.is_error ? "err" : "", t.content || "", !!hasImages || hasAudios);
+      const result = card2.querySelector(".tool-result");
+      if (hasImages) renderImageReceipt(result, t.content, t.images);
+      if (hasAudios) appendToolAudioNote(result, t.audios);
+      if (result.querySelector("img.attached-image")
+          || result.querySelector(".tool-audio-note")) {
+        card2.setAttribute("open", "");
       }
       els.messages.appendChild(card2);
     }

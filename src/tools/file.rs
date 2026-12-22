@@ -22,11 +22,11 @@ pub fn file_tools(workspace: &Workspace) -> Vec<Box<dyn Tool>> {
     tools
 }
 
-/// The READ side of the file tools: `read_file` plus the two image
-/// readers. Read-only roles get exactly these — `read_image` and
-/// `compare_images` only ever write the global content-addressed image
-/// cache (never the workspace), so they stay available without granting any
-/// write capability.
+/// The READ side of the file tools: `read_file`, the two image readers, and
+/// the two media readers. Read-only roles get exactly these — `read_image`,
+/// `compare_images`, `read_video`, and `read_audio` only ever write the
+/// global content-addressed image/audio caches (never the workspace), so
+/// they stay available without granting any write capability.
 pub fn read_only_file_tools(workspace: &Workspace) -> Vec<Box<dyn Tool>> {
     vec![
         Box::new(ReadFile {
@@ -34,6 +34,8 @@ pub fn read_only_file_tools(workspace: &Workspace) -> Vec<Box<dyn Tool>> {
         }),
         Box::new(ReadImage::new(workspace.clone())),
         Box::new(CompareImages::new(workspace.clone())),
+        Box::new(super::media::ReadVideo::new(workspace.clone())),
+        Box::new(super::media::ReadAudio::new(workspace.clone())),
     ]
 }
 
@@ -72,6 +74,11 @@ impl Tool for ReadFile {
             return Err(format!(
                 "`{path}` looks like an image file; use `read_image` to attach it to the conversation"
             ));
+        }
+        // Audio/video containers are binary media; point the model at the
+        // structured media tools instead of lossily decoding them as text.
+        if let Some(guidance) = super::media::read_file_guidance(path) {
+            return Err(guidance);
         }
         let bytes = self.workspace.read(path)?;
         let text = String::from_utf8_lossy(&bytes);
@@ -196,6 +203,7 @@ impl Tool for ReadImage {
             return Ok(ToolOutput {
                 content,
                 images: vec![image],
+                audios: Vec::new(),
                 background_started: false,
             });
         }
@@ -223,6 +231,7 @@ impl Tool for ReadImage {
         Ok(ToolOutput {
             content,
             images: vec![image],
+            audios: Vec::new(),
             background_started: false,
         })
     }
