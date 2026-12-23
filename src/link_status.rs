@@ -532,7 +532,7 @@ pub(crate) async fn gh_status(target: &Target) -> LinkStatus {
 
 /// The `gh` program: `gh`, or the fixture a test armed.
 fn gh_program() -> String {
-    #[cfg(test)]
+    #[cfg(all(test, unix, feature = "sqlite"))]
     if let Some(program) = TEST_GH_PROGRAM.with(|program| program.borrow().clone()) {
         return program;
     }
@@ -541,17 +541,18 @@ fn gh_program() -> String {
 
 // Test seam for the handlers that run the display refresh end-to-end: a
 // fixture script stands in for `gh`. Thread-local, like the tripwire below.
-#[cfg(test)]
+// Unix-only, like every test that arms a shell fixture.
+#[cfg(all(test, unix, feature = "sqlite"))]
 thread_local! {
     static TEST_GH_PROGRAM: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// Arms [`TEST_GH_PROGRAM`] for the current thread and disarms it on drop.
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "sqlite"))]
 pub(crate) struct GhProgramGuard;
 
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "sqlite"))]
 impl GhProgramGuard {
     pub(crate) fn arm(program: &str) -> Self {
         TEST_GH_PROGRAM.with(|slot| *slot.borrow_mut() = Some(program.to_owned()));
@@ -559,7 +560,7 @@ impl GhProgramGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix, feature = "sqlite"))]
 impl Drop for GhProgramGuard {
     fn drop(&mut self) {
         TEST_GH_PROGRAM.with(|slot| *slot.borrow_mut() = None);
@@ -1320,53 +1321,78 @@ fn known_age(fetched_at: Instant, now: Instant) -> u64 {
     now.saturating_duration_since(fetched_at).as_secs()
 }
 
-/// One in-flight manual fetch gate for a link. `turn` serializes the fetch;
-/// `manual_done` records ONLY completions of a manual read that ran under
-/// THIS same gate, so a waiter coalesces on that exact answer. A cache write
-/// from another path (a notification refresh, an automatic first-screen or
-/// prewarm read) is never evidence that a manual full read happened.
-struct InFlightGate {
-    turn: Arc<tokio::sync::Mutex<()>>,
-    manual_done: Mutex<Option<(Instant, LinkStatus)>>,
+/// One in-flight manual fetch gate: the serializing turn guard IS the mutex,
+/// and its value records ONLY the completion of a manual read that ran under
+/// THIS same gate, so a waiter coalesces on that exact answer. The single
+/// `Arc<Mutex>` is both the gate's identity (its `strong_count` decides
+/// abandoned map entries) and the turn lock; an owned guard keeps the same
+/// allocation alive while the turn is held.
+type ManualCompletion = Option<(Instant, LinkStatus)>;
+type Gate = Arc<tokio::sync::Mutex<ManualCompletion>>;
+
+async fn lock_gate(gate: &Gate) -> tokio::sync::OwnedMutexGuard<ManualCompletion> {
+    gate.clone().lock_owned().await
 }
 
-impl InFlightGate {
-    fn new() -> Self {
-        Self {
-            turn: Arc::new(tokio::sync::Mutex::new(())),
-            manual_done: Mutex::new(None),
-        }
-    }
+/// The manual result completed STRICTLY after the caller began, if any.
+fn manual_completion_after(state: &ManualCompletion, begun: Instant) -> Option<LinkStatus> {
+    state
+        .as_ref()
+        .filter(|(completed_at, _)| *completed_at > begun)
+        .map(|(_, status)| status.clone())
+}
 
-    /// The manual result completed STRICTLY after the caller began, if any.
-    fn manual_completion_after(&self, begun: Instant) -> Option<LinkStatus> {
-        self.manual_done
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .as_ref()
-            .filter(|(completed_at, _)| *completed_at > begun)
-            .map(|(_, status)| status.clone())
-    }
+fn record_manual_completion(
+    state: &mut ManualCompletion,
+    completed_at: Instant,
+    status: &LinkStatus,
+) {
+    // The caller holds the gate's turn exclusively: the latest completion
+    // simply replaces the value, with no competing recorder to order against.
+    *state = Some((completed_at, status.clone()));
+}
 
-    fn record_manual_completion(&self, completed_at: Instant, status: &LinkStatus) {
-        let mut done = self
-            .manual_done
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if done
-            .as_ref()
-            .is_none_or(|(previous, _)| *previous <= completed_at)
-        {
-            *done = Some((completed_at, status.clone()));
-        }
+/// A recorded manual completion is reusable ONLY while it still describes
+/// the cache: a newer observation makes reusing it a regression, so the
+/// waiter must take its own fresh full read instead.
+fn reusable_manual_completion(
+    cache: &StatusCache,
+    key: &str,
+    state: &ManualCompletion,
+    begun: Instant,
+) -> Option<LinkStatus> {
+    let status = manual_completion_after(state, begun)?;
+    match cache.latest(key) {
+        Some(current) if current != status => None,
+        _ => Some(status),
     }
 }
 
 /// One link's gate held by a manual batch while it fetches/writes that link.
 struct HeldGate {
     key: String,
-    gate: Arc<InFlightGate>,
-    _turn: tokio::sync::OwnedMutexGuard<()>,
+    turn: tokio::sync::OwnedMutexGuard<ManualCompletion>,
+}
+
+impl HeldGate {
+    fn reusable_completion(&self, cache: &StatusCache, begun: Instant) -> Option<LinkStatus> {
+        reusable_manual_completion(cache, &self.key, &self.turn, begun)
+    }
+
+    fn record_manual_completion(&mut self, completed_at: Instant, status: &LinkStatus) {
+        record_manual_completion(&mut self.turn, completed_at, status);
+    }
+}
+
+/// One cached observation. `observation_started` orders concurrent reads —
+/// the read that began later is newer even when an earlier-started one lands
+/// first — while `written_at` is the landing instant that drives age and
+/// eviction.
+#[derive(Clone)]
+struct CacheEntry {
+    observation_started: Instant,
+    written_at: Instant,
+    status: LinkStatus,
 }
 
 /// The in-memory cache. Two READINGS, one map: "may I answer from the
@@ -1377,22 +1403,22 @@ struct HeldGate {
 /// reaches the session store.
 #[derive(Default)]
 pub(crate) struct StatusCache {
-    entries: Mutex<HashMap<String, (Instant, LinkStatus)>>,
+    entries: Mutex<HashMap<String, CacheEntry>>,
     /// Concurrent manual refreshes of the same link share one fetch.
-    in_flight: tokio::sync::Mutex<HashMap<String, Arc<InFlightGate>>>,
+    in_flight: tokio::sync::Mutex<HashMap<String, Gate>>,
 }
 
 impl StatusCache {
     /// The current gate for `key`. While holding the map lock, only
     /// `strong_count == 1` entries are swept: that is a cancelled request's
-    /// map-only leftover, NEVER a gate a waiter or a current generation
-    /// still holds.
-    async fn acquire_gate(&self, key: &str) -> Arc<InFlightGate> {
+    /// map-only leftover, NEVER a gate whose owned guard or waiter still
+    /// holds the same allocation.
+    async fn acquire_gate(&self, key: &str) -> Gate {
         let mut in_flight = self.in_flight.lock().await;
         in_flight.retain(|_, gate| Arc::strong_count(gate) > 1);
         in_flight
             .entry(key.to_owned())
-            .or_insert_with(|| Arc::new(InFlightGate::new()))
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
             .clone()
     }
 
@@ -1411,53 +1437,111 @@ impl StatusCache {
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let (fetched_at, status) = entries.get(key)?;
-        (now.saturating_duration_since(*fetched_at) < CACHE_TTL).then(|| status.clone())
+        let entry = entries.get(key)?;
+        (now.saturating_duration_since(entry.written_at) < CACHE_TTL).then(|| entry.status.clone())
     }
 
-    /// Store one DISPLAY observation. This is what the chip paints and what a
-    /// refresh rewrites; it is deliberately not an add-time baseline, so no
-    /// refresh can move the state the watcher compares against.
+    /// Store one DISPLAY observation directly. Test-only: production writes
+    /// all go through the observation-start guard below.
+    #[cfg(test)]
     fn store(&self, key: &str, now: Instant, status: LinkStatus) {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        Self::put(&mut entries, key, now, status);
+        Self::put(&mut entries, key, now, now, status);
     }
 
-    /// Store a batch observation only when no observation newer than the
-    /// read's own start is already cached. A manual refresh that landed after
-    /// `started` is the newer answer, so an older batch response must not
-    /// overwrite it. Returns whether the entry was written.
+    /// Store an observation only when no observation that STARTED after
+    /// `started` is already cached. Ordering is by observation start, not by
+    /// cache write time: a later-started read stays newer even if an
+    /// earlier-started one lands (writes) first. Returns whether the entry
+    /// was written and the observation now standing in the cache: the written
+    /// answer, or the newer one that superseded it.
     fn store_unless_superseded(
         &self,
         key: &str,
         started: Instant,
-        now: Instant,
+        written_at: Instant,
         status: LinkStatus,
-    ) -> bool {
+    ) -> (bool, LinkStatus) {
         let mut entries = self
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if entries
-            .get(key)
-            .is_some_and(|(stored_at, _)| *stored_at > started)
+        if let Some(entry) = entries.get(key)
+            && entry.observation_started > started
         {
-            return false;
+            return (false, entry.status.clone());
         }
-        Self::put(&mut entries, key, now, status);
-        true
+        Self::put(&mut entries, key, started, written_at, status.clone());
+        (true, status)
+    }
+
+    /// Store a successful detail read. Its MAIN status is ordered from
+    /// `detail_started`, which can beat an auto observation that landed while
+    /// a sibling target waited. The batch snapshot's thread floor is only
+    /// backfilled when no observation newer than `batch_started` is cached,
+    /// and the check, merge and put happen under one lock so a concurrent
+    /// write cannot slip between the decision and the commit.
+    fn store_detail_unless_superseded(
+        &self,
+        key: &str,
+        batch_started: Instant,
+        detail_started: Instant,
+        written_at: Instant,
+        snapshot: &LinkStatus,
+        detail: LinkStatus,
+    ) -> (bool, LinkStatus) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(entry) = entries.get(key)
+            && entry.observation_started > detail_started
+        {
+            return (false, entry.status.clone());
+        }
+        let allow_batch_threads = entries
+            .get(key)
+            .is_none_or(|entry| entry.observation_started <= batch_started);
+        let status = merge_overflow_detail(snapshot, detail, allow_batch_threads);
+        Self::put(
+            &mut entries,
+            key,
+            detail_started,
+            written_at,
+            status.clone(),
+        );
+        (true, status)
+    }
+
+    /// The observation currently cached for `key`, without any freshness
+    /// check. Used to reconcile a returned manual answer with a newer
+    /// observation that landed while other links were still waiting.
+    fn latest(&self, key: &str) -> Option<LinkStatus> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        entries.get(key).map(|entry| entry.status.clone())
     }
 
     fn put(
-        entries: &mut HashMap<String, (Instant, LinkStatus)>,
+        entries: &mut HashMap<String, CacheEntry>,
         key: &str,
-        now: Instant,
+        observation_started: Instant,
+        written_at: Instant,
         status: LinkStatus,
     ) {
-        entries.insert(key.to_owned(), (now, status));
+        entries.insert(
+            key.to_owned(),
+            CacheEntry {
+                observation_started,
+                written_at,
+                status,
+            },
+        );
         // An expired window still has a READER (the sidebar's last known
         // state), so it is NOT dropped on time any more. What bounds the map
         // is a capacity: past `MAX_KNOWN` the oldest observation goes. That
@@ -1467,7 +1551,7 @@ impl StatusCache {
         while entries.len() > MAX_KNOWN {
             let oldest = entries
                 .iter()
-                .min_by_key(|(_, (fetched_at, _))| *fetched_at)
+                .min_by_key(|(_, entry)| entry.written_at)
                 .map(|(key, _)| key.clone());
             match oldest {
                 Some(key) => {
@@ -1497,12 +1581,12 @@ impl StatusCache {
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let (fetched_at, status) = entries.get(key)?;
+        let entry = entries.get(key)?;
         Some(LastKnown {
-            state: status.state,
-            blocked: status.blocked,
-            blockers: status.blockers.clone(),
-            age_secs: known_age(*fetched_at, now),
+            state: entry.status.state,
+            blocked: entry.status.blocked,
+            blockers: entry.status.blockers.clone(),
+            age_secs: known_age(entry.written_at, now),
         })
     }
 
@@ -1520,8 +1604,8 @@ impl StatusCache {
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let (fetched_at, status) = entries.get(key)?;
-        Some((status.clone(), known_age(*fetched_at, now)))
+        let entry = entries.get(key)?;
+        Some((entry.status.clone(), known_age(entry.written_at, now)))
     }
 
     fn forget(&self, key: &str) {
@@ -1539,7 +1623,9 @@ impl StatusCache {
             .entries
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        entries.get(key).cloned()
+        entries
+            .get(key)
+            .map(|entry| (entry.written_at, entry.status.clone()))
     }
 }
 
@@ -1983,6 +2069,13 @@ pub(crate) async fn refresh(cache: &StatusCache, target: &Target, now: Instant) 
 ///   path only, so the 500-thread walk and the full check list are never
 ///   lost; the rest of the batch is not re-queried. If that overflow detail
 ///   read fails, the valid batch status with its floor/pending floor is kept;
+/// - non-detail results are committed as soon as the batch document arrives,
+///   before any overflow detail read can wait. A delayed detail result (and a
+///   failed batch) is written only when no observation that STARTED later is
+///   cached; when superseded, the newer cached answer is returned and the
+///   stale result is NOT recorded as a manual completion, so a subsequent
+///   waiter takes a fresh full read instead of coalescing on a regressed
+///   answer;
 /// - concurrent manual refreshes of a link coalesce on that link's in-flight
 ///   gate: the gate records the manual completion time and result under that
 ///   same gate. An arbitrary cache write (notification, automatic
@@ -1991,9 +2084,10 @@ pub(crate) async fn refresh(cache: &StatusCache, target: &Target, now: Instant) 
 ///   never holds the map lock across an await, and sweeps only abandoned
 ///   map entries, so overlapping requests cannot deadlock, delete a live
 ///   gate, or overwrite each other;
-/// - write times are the actual write instant (`now.max(Instant::now())`), so
-///   a manual result that lands after a notification batch began still wins
-///   that batch's supersede guard.
+/// - observations are ordered by the instant their read STARTED, never by
+///   cache write time: a later-started observation stays newer even when an
+///   earlier-started one lands first. `written_at` (`now.max(Instant::now())`)
+///   remains the age/eviction stamp.
 ///
 /// `targets` are in caller order and the returned vector is 1:1 with them.
 pub(crate) async fn refresh_batch(
@@ -2018,43 +2112,40 @@ async fn refresh_batch_with(
     }
     let mut statuses = vec![LinkStatus::unknown(); targets.len()];
     let mut batchable = Vec::new();
-    let mut fallback = Vec::new();
     for (index, target) in targets.iter().enumerate() {
-        match target.kind {
-            Kind::Pr | Kind::Issue => {
-                if graphql_parts(target).is_some() {
-                    batchable.push(index);
-                } else {
-                    // An illegal/non-GraphQL link is isolated from the batch:
-                    // it can never poison other aliases, and its manual
-                    // answer is `unknown` without spending a command.
-                    let status = LinkStatus::unknown();
-                    statuses[index] = status.clone();
-                    let written_at = now.max(Instant::now());
-                    cache.store(target.key(), written_at, status);
-                }
-            }
-            // A stack (if a caller ever batches it) keeps the detailed
-            // single read instead of failing the batch.
-            Kind::Stack => fallback.push(index),
+        // Stacks are routed to the single-link read by every caller and are
+        // never part of a batch.
+        if !matches!(target.kind, Kind::Pr | Kind::Issue) {
+            continue;
         }
-    }
-    for index in fallback {
-        let target = &targets[index];
-        statuses[index] =
-            status_force(cache, target, now, || gh_status_with(program, target)).await;
+        if graphql_parts(target).is_some() {
+            batchable.push(index);
+        } else {
+            // An illegal/non-GraphQL link is isolated from the batch: it can
+            // never poison other aliases, and its manual answer is `unknown`
+            // without spending a command.
+            let written_at = now.max(Instant::now());
+            let (_, effective) = cache.store_unless_superseded(
+                target.key(),
+                begun,
+                written_at,
+                LinkStatus::unknown(),
+            );
+            statuses[index] = effective;
+        }
     }
     for chunk in batchable.chunks(STATUS_BATCH) {
         let entries: Vec<&Target> = chunk.iter().map(|&index| &targets[index]).collect();
-        let held = lock_batch_gates(cache, &entries).await;
+        let mut held = lock_batch_gates(cache, &entries).await;
         let mut fetch = Vec::new();
         for &index in chunk {
             let target = &targets[index];
             // Only a MANUAL completion recorded under this same gate (from a
             // concurrent manual refresh that began before it landed) is our
             // answer. A cache write from any other path never satisfies a
-            // manual full read.
-            if let Some(status) = held_gate(&held, target.key()).manual_completion_after(begun) {
+            // manual full read; nor does a completion the cache has already
+            // superseded.
+            if let Some(status) = held_gate(&held, target.key()).reusable_completion(cache, begun) {
                 statuses[index] = status;
             } else {
                 fetch.push((index, target));
@@ -2063,53 +2154,128 @@ async fn refresh_batch_with(
         if !fetch.is_empty() {
             let fetch_targets: Vec<Target> =
                 fetch.iter().map(|(_, target)| (*target).clone()).collect();
+            let started = Instant::now();
             if let Some(doc) = batch_response(program, &fetch_targets).await {
-                let failures = manual_alias_failures(&doc, fetch_targets.len());
+                let failures = alias_failures(&doc, fetch_targets.len());
+                let mut delayed: Vec<(usize, &Target, LinkStatus)> = Vec::new();
                 for (position, (index, target)) in fetch.iter().enumerate() {
-                    let status = match failures[position] {
-                        ManualAliasFailure::Whole => LinkStatus::unknown(),
+                    let failure = failures[position];
+                    let status = match failure {
+                        AliasFailure::Whole => LinkStatus::unknown(),
                         failure => match manual_batch_status(&doc, position, target, failure) {
                             // Truncated detail: only the overflow PR pays for
                             // the old complete read (all thread pages, full
                             // check rollup). Notification keeps its floor.
                             Some(mapped) if mapped.truncated && target.is_pr() => {
-                                let detail = gh_status_with(program, target).await;
-                                merge_overflow_detail(&mapped.status, detail)
+                                delayed.push((*index, *target, mapped.status));
+                                continue;
                             }
                             Some(mapped) => mapped.status,
                             None => LinkStatus::unknown(),
                         },
                     };
-                    statuses[*index] = status.clone();
+                    // Parse-and-commit: every non-detail answer lands BEFORE
+                    // an overflow detail read can wait behind `gh`.
+                    statuses[*index] =
+                        commit_manual_status(cache, &mut held, target, started, now, status);
+                }
+                for (index, target, snapshot) in delayed {
+                    let detail_started = Instant::now();
+                    let detail = gh_status_with(program, target).await;
                     let completed_at = Instant::now();
                     let written_at = now.max(completed_at);
-                    cache.store(target.key(), written_at, status.clone());
-                    held_gate(&held, target.key()).record_manual_completion(completed_at, &status);
+                    let (written, effective) = if detail.state == UNKNOWN {
+                        // The whole detail failed: fall back to the batch
+                        // snapshot, ordered from the batch read's start.
+                        cache.store_unless_superseded(target.key(), started, written_at, snapshot)
+                    } else {
+                        // The main detail success is ordered from its own
+                        // read start, not the batch snapshot's.
+                        cache.store_detail_unless_superseded(
+                            target.key(),
+                            started,
+                            detail_started,
+                            written_at,
+                            &snapshot,
+                            detail,
+                        )
+                    };
+                    statuses[index] =
+                        finish_manual_write(&mut held, target, completed_at, written, effective);
                 }
             } else {
                 // A failed batch stores `unknown` for its links (the manual
                 // failure contract) and never fans out into per-link retries.
                 for (index, target) in &fetch {
-                    let status = LinkStatus::unknown();
-                    statuses[*index] = status.clone();
-                    let completed_at = Instant::now();
-                    let written_at = now.max(completed_at);
-                    cache.store(target.key(), written_at, status.clone());
-                    held_gate(&held, target.key()).record_manual_completion(completed_at, &status);
+                    statuses[*index] = commit_manual_status(
+                        cache,
+                        &mut held,
+                        target,
+                        started,
+                        now,
+                        LinkStatus::unknown(),
+                    );
                 }
             }
         }
         drop(held);
         cache.sweep_in_flight().await;
     }
+    // A newer observation that landed while another target was waiting (for
+    // example a notification/check write during an overflow detail read)
+    // wins the returned answer too: the HTTP response must not paint an
+    // older value back over the cache.
+    for (index, target) in targets.iter().enumerate() {
+        if !matches!(target.kind, Kind::Pr | Kind::Issue) {
+            continue;
+        }
+        if let Some(current) = cache.latest(target.key())
+            && current != statuses[index]
+        {
+            statuses[index] = current;
+        }
+    }
     statuses
 }
 
-fn held_gate<'a>(held: &'a [HeldGate], key: &str) -> &'a InFlightGate {
+fn held_gate<'a>(held: &'a [HeldGate], key: &str) -> &'a HeldGate {
     held.iter()
         .find(|held| held.key == key)
-        .map(|held| held.gate.as_ref())
         .expect("every batch target has a held gate")
+}
+
+fn held_gate_mut<'a>(held: &'a mut [HeldGate], key: &str) -> &'a mut HeldGate {
+    held.iter_mut()
+        .find(|held| held.key == key)
+        .expect("every batch target has a held gate")
+}
+
+fn finish_manual_write(
+    held: &mut [HeldGate],
+    target: &Target,
+    completed_at: Instant,
+    written: bool,
+    effective: LinkStatus,
+) -> LinkStatus {
+    if written {
+        held_gate_mut(held, target.key()).record_manual_completion(completed_at, &effective);
+    }
+    effective
+}
+
+fn commit_manual_status(
+    cache: &StatusCache,
+    held: &mut [HeldGate],
+    target: &Target,
+    started: Instant,
+    now: Instant,
+    status: LinkStatus,
+) -> LinkStatus {
+    let completed_at = Instant::now();
+    let written_at = now.max(completed_at);
+    let (written, effective) =
+        cache.store_unless_superseded(target.key(), started, written_at, status);
+    finish_manual_write(held, target, completed_at, written, effective)
 }
 
 /// One in-flight gate per DISTINCT key, acquired in ascending key order so
@@ -2130,20 +2296,15 @@ async fn lock_batch_gates(cache: &StatusCache, targets: &[&Target]) -> Vec<HeldG
         for key in &keys {
             let gate = in_flight
                 .entry(key.clone())
-                .or_insert_with(|| Arc::new(InFlightGate::new()))
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None)))
                 .clone();
             gates.push((key.clone(), gate));
         }
     }
     let mut held = Vec::with_capacity(gates.len());
     for (key, gate) in gates {
-        let turn = gate.turn.clone();
-        let guard = turn.lock_owned().await;
-        held.push(HeldGate {
-            key,
-            gate,
-            _turn: guard,
-        });
+        let turn = gate.lock_owned().await;
+        held.push(HeldGate { key, turn });
     }
     held
 }
@@ -2165,7 +2326,7 @@ async fn lock_batch_gates(cache: &StatusCache, targets: &[&Target]) -> Vec<HeldG
 /// - a failed/malformed alias writes NOTHING (last known kept), while valid
 ///   aliases from a non-zero `gh` exit are still read;
 /// - no stopped watch is resumed and no add-time watcher baseline is touched;
-/// - an entry stored after this refresh began (a manual refresh) wins.
+/// - an observation that started after this refresh began (a manual refresh) wins.
 #[cfg(not(test))]
 pub(crate) async fn refresh_notification_prs(urls: &[String]) -> Vec<String> {
     refresh_notification_prs_with(&gh_program(), urls).await
@@ -2175,8 +2336,8 @@ async fn refresh_notification_prs_with(program: &str, urls: &[String]) -> Vec<St
     let targets = notification_targets(urls);
     let mut written = Vec::new();
     for batch in targets.chunks(STATUS_BATCH) {
-        // Anything stored strictly after this chunk's request began (a
-        // manual refresh) is newer than this batch's answer.
+        // Any observation that STARTED strictly after this chunk's request
+        // began (a manual refresh) is newer than this batch's answer.
         let started = Instant::now();
         let batch_targets: Vec<Target> = batch.iter().map(|(_, target)| target.clone()).collect();
         let Some(doc) = batch_response(program, &batch_targets).await else {
@@ -2257,7 +2418,7 @@ pub(crate) fn pr_status_fields() -> String {
 /// owner/name/number supplied as a GraphQL variable (never interpolated into
 /// the document). PR aliases share [`pr_status_fields`] through a fragment;
 /// issue aliases ask only for `state` and `title`.
-pub(crate) fn batch_query(targets: &[Target]) -> Option<String> {
+fn batch_query(targets: &[Target]) -> Option<String> {
     if targets.is_empty() {
         return None;
     }
@@ -2305,8 +2466,7 @@ pub(crate) fn batch_query(targets: &[Target]) -> Option<String> {
 /// Run one `gh api graphql` batched status document. `gh` exits non-zero when
 /// a document carries GraphQL errors even though stdout can still hold the
 /// successful aliases, so the exit status is deliberately not consulted here.
-/// Public for the watcher's later reuse.
-pub(crate) async fn batch_response(program: &str, targets: &[Target]) -> Option<Value> {
+async fn batch_response(program: &str, targets: &[Target]) -> Option<Value> {
     let query = batch_query(targets)?;
     let mut command = tokio::process::Command::new(program);
     command.kill_on_drop(true);
@@ -2332,52 +2492,11 @@ pub(crate) async fn batch_response(program: &str, targets: &[Target]) -> Option<
     serde_json::from_slice(&output.stdout).ok()
 }
 
-/// An error whose path starts at alias `pN` fails that link; any error that
-/// cannot be attributed to one alias makes the whole document unreadable.
-/// Public for the watcher's later reuse.
-pub(crate) fn failed_aliases(doc: &Value, count: usize) -> Vec<bool> {
-    let mut failed = vec![false; count];
-    let errors = match doc.get("errors") {
-        None | Some(Value::Null) => return failed,
-        Some(Value::Array(errors)) => errors,
-        Some(_) => return vec![true; count],
-    };
-    for error in errors {
-        let index = error
-            .get("path")
-            .and_then(Value::as_array)
-            .and_then(|path| path.first())
-            .and_then(Value::as_str)
-            .and_then(|alias| alias.strip_prefix('p'))
-            .and_then(|index| index.parse::<usize>().ok());
-        match index {
-            Some(index) if index < count => failed[index] = true,
-            _ => return vec![true; count],
-        }
-    }
-    failed
-}
-
-/// Store a batched observation through the watcher/notification supersede
-/// guard: anything stored strictly after `started` (a manual refresh that
-/// raced this read) wins, and the result says whether this write landed.
-pub(crate) fn store_watch_status(target: &Target, started: Instant, status: LinkStatus) -> bool {
-    cache().store_unless_superseded(target.key(), started, Instant::now(), status)
-}
-
-/// One batch alias mapped onto the chip's [`LinkStatus`]. `truncated` means
-/// the batch document advertised more `reviewThreads` or check-context pages:
-/// notification keeps its floor, while manual re-reads JUST that PR through
-/// the detailed CLI path.
-pub(crate) struct BatchStatus {
-    pub(crate) status: LinkStatus,
-    pub(crate) truncated: bool,
-}
-
-/// How a MANUAL batch must treat a GraphQL error attributed to one alias.
-/// The notification path keeps its strict all-or-nothing `failed_aliases`.
+/// How one alias was affected by the document's GraphQL errors. The strict
+/// notification/watcher API treats every non-`None` as failed; the manual
+/// path can keep the main status of a `reviewThreads`-only error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ManualAliasFailure {
+enum AliasFailure {
     None,
     /// Only `pullRequest.reviewThreads` failed: main state/checks/review stay
     /// valid, only the thread count is unknown.
@@ -2386,12 +2505,16 @@ enum ManualAliasFailure {
     Whole,
 }
 
-fn manual_alias_failures(doc: &Value, count: usize) -> Vec<ManualAliasFailure> {
-    let mut failed = vec![ManualAliasFailure::None; count];
+/// The ONE attribution walk shared by `failed_aliases` and manual batches:
+/// an error under `pN` belongs to that alias (thread-only when its path goes
+/// through `pullRequest.reviewThreads`), and any error that cannot be
+/// attributed makes the whole document unreadable.
+fn alias_failures(doc: &Value, count: usize) -> Vec<AliasFailure> {
+    let mut failed = vec![AliasFailure::None; count];
     let errors = match doc.get("errors") {
         None | Some(Value::Null) => return failed,
         Some(Value::Array(errors)) => errors,
-        Some(_) => return vec![ManualAliasFailure::Whole; count],
+        Some(_) => return vec![AliasFailure::Whole; count],
     };
     for error in errors {
         let path = error.get("path").and_then(Value::as_array);
@@ -2401,19 +2524,49 @@ fn manual_alias_failures(doc: &Value, count: usize) -> Vec<ManualAliasFailure> {
             .and_then(|alias| alias.strip_prefix('p'))
             .and_then(|index| index.parse::<usize>().ok());
         let Some(index) = index.filter(|index| *index < count) else {
-            return vec![ManualAliasFailure::Whole; count];
+            return vec![AliasFailure::Whole; count];
         };
         let threads_only = path.is_some_and(|path| {
             path.get(1).and_then(Value::as_str) == Some("pullRequest")
                 && path.get(2).and_then(Value::as_str) == Some("reviewThreads")
         });
         failed[index] = match (failed[index], threads_only) {
-            (ManualAliasFailure::Whole, _) | (_, false) => ManualAliasFailure::Whole,
-            (ManualAliasFailure::None, true) => ManualAliasFailure::ThreadsOnly,
-            (ManualAliasFailure::ThreadsOnly, true) => ManualAliasFailure::ThreadsOnly,
+            (AliasFailure::Whole, _) | (_, false) => AliasFailure::Whole,
+            (AliasFailure::None, true) => AliasFailure::ThreadsOnly,
+            (AliasFailure::ThreadsOnly, true) => AliasFailure::ThreadsOnly,
         };
     }
     failed
+}
+
+/// An error whose path starts at alias `pN` fails that link; any error that
+/// cannot be attributed to one alias makes the whole document unreadable.
+/// This is the strict notification/watcher projection of [`alias_failures`].
+/// Public for the watcher's later reuse.
+pub(crate) fn failed_aliases(doc: &Value, count: usize) -> Vec<bool> {
+    alias_failures(doc, count)
+        .into_iter()
+        .map(|failure| failure != AliasFailure::None)
+        .collect()
+}
+
+/// Store a batched observation through the watcher/notification supersede
+/// guard: an observation that STARTED strictly after `started` (a manual
+/// refresh that overlapped this read) wins, and the result says whether this
+/// write landed.
+pub(crate) fn store_watch_status(target: &Target, started: Instant, status: LinkStatus) -> bool {
+    cache()
+        .store_unless_superseded(target.key(), started, Instant::now(), status)
+        .0
+}
+
+/// One batch alias mapped onto the chip's [`LinkStatus`]. `truncated` means
+/// the batch document advertised more `reviewThreads` or check-context pages:
+/// notification keeps its floor, while manual re-reads JUST that PR through
+/// the detailed CLI path.
+pub(crate) struct BatchStatus {
+    pub(crate) status: LinkStatus,
+    pub(crate) truncated: bool,
 }
 
 /// Map one alias (`data.pN`) onto the same [`LinkStatus`] the single-link
@@ -2426,6 +2579,14 @@ pub(crate) fn batch_status(doc: &Value, index: usize, target: &Target) -> Option
         Kind::Issue => batch_issue_status(doc, index),
         Kind::Stack => None,
     }
+}
+
+/// The watcher's chip-store mapping: like [`batch_status`] for the main
+/// fields, but a missing or damaged `reviewThreads` read leaves only the
+/// unresolved count unknown instead of dropping the whole alias. The strict
+/// notification rule (`batch_status`) is unchanged.
+pub(crate) fn watch_batch_status(doc: &Value, index: usize, target: &Target) -> Option<LinkStatus> {
+    manual_batch_status(doc, index, target, AliasFailure::None).map(|mapped| mapped.status)
 }
 
 fn batch_issue_status(doc: &Value, index: usize) -> Option<BatchStatus> {
@@ -2445,16 +2606,11 @@ fn manual_batch_status(
     doc: &Value,
     index: usize,
     target: &Target,
-    failure: ManualAliasFailure,
+    failure: AliasFailure,
 ) -> Option<BatchStatus> {
     match target.kind {
-        Kind::Pr => batch_pr_status_with(
-            doc,
-            index,
-            false,
-            failure == ManualAliasFailure::ThreadsOnly,
-        ),
-        Kind::Issue if failure == ManualAliasFailure::None => batch_issue_status(doc, index),
+        Kind::Pr => batch_pr_status_with(doc, index, false, failure == AliasFailure::ThreadsOnly),
+        Kind::Issue if failure == AliasFailure::None => batch_issue_status(doc, index),
         Kind::Issue | Kind::Stack => None,
     }
 }
@@ -2513,13 +2669,18 @@ fn batch_pr_status_with(
 /// Adopt an overflow PR's detailed read without losing the valid batch
 /// information when that read failed: `unknown` keeps the batch status, and
 /// a successful detail read that could not read threads keeps the batch's
-/// floor/count instead of dropping it to `None`.
-fn merge_overflow_detail(batch: &LinkStatus, detail: LinkStatus) -> LinkStatus {
+/// floor/count only when `allow_batch_threads` says no newer-than-batch
+/// observation exists to respect.
+fn merge_overflow_detail(
+    batch: &LinkStatus,
+    detail: LinkStatus,
+    allow_batch_threads: bool,
+) -> LinkStatus {
     if detail.state == UNKNOWN {
         return batch.clone();
     }
     let mut detail = detail;
-    if detail.unresolved.is_none() && batch.unresolved.is_some() {
+    if allow_batch_threads && detail.unresolved.is_none() && batch.unresolved.is_some() {
         detail.unresolved = batch.unresolved;
         detail.unresolved_capped = batch.unresolved_capped;
         if let Some(watch) = &mut detail.watch {
@@ -2573,7 +2734,26 @@ where
     let key = target.key().to_owned();
     let status = match cache().stamped(&key) {
         Some((stored_at, status)) if stored_at >= added => status,
-        _ => status_force_inner(cache(), target, Instant::now(), false, fetch).await,
+        _ => {
+            let begun = Instant::now();
+            let gate = cache().acquire_gate(&key).await;
+            let guard = lock_gate(&gate).await;
+            let status =
+                if let Some(status) = reusable_manual_completion(cache(), &key, &guard, begun) {
+                    status
+                } else {
+                    let started = Instant::now();
+                    let status = fetch().await;
+                    let completed_at = Instant::now();
+                    let (_, effective) =
+                        cache().store_unless_superseded(&key, started, completed_at, status);
+                    effective
+                };
+            drop(guard);
+            drop(gate);
+            cache().sweep_in_flight().await;
+            status
+        }
     };
     if let Some(slot) = slot {
         let _ = slot.send(Some(status.clone()));
@@ -2599,8 +2779,7 @@ where
         return hit;
     }
     let gate = cache.acquire_gate(&key).await;
-    let turn = gate.turn.clone();
-    let guard = turn.lock_owned().await;
+    let guard = lock_gate(&gate).await;
     if let Some(hit) = cache.fresh(&key, now) {
         drop(guard);
         drop(gate);
@@ -2615,9 +2794,11 @@ where
     status
 }
 
-/// [`status_force_inner`] for a MANUAL refresh: its completion is recorded
-/// on the gate so only another manual caller waiting on the same gate can
-/// coalesce on it.
+/// A MANUAL refresh: its completion is recorded on the gate so only another
+/// manual caller waiting on the same gate can coalesce on it, and its result
+/// is written only when no later-started observation is cached. On a
+/// supersede, the newer cached answer is returned and the stale one is not
+/// recorded as a manual completion.
 async fn status_force<F, Fut>(
     cache: &StatusCache,
     target: &Target,
@@ -2628,50 +2809,34 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = LinkStatus>,
 {
-    status_force_inner(cache, target, now, true, fetch).await
-}
-
-async fn status_force_inner<F, Fut>(
-    cache: &StatusCache,
-    target: &Target,
-    now: Instant,
-    record_manual: bool,
-    fetch: F,
-) -> LinkStatus
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = LinkStatus>,
-{
     let key = target.key().to_owned();
     let begun = Instant::now();
     let gate = cache.acquire_gate(&key).await;
-    let turn = gate.turn.clone();
-    let guard = turn.lock_owned().await;
-    // Only a manual completion recorded under THIS same gate is a coalesced
-    // manual answer. A merely warm entry, or any other cache write that
-    // landed while we waited (notification, automatic first-screen/prewarm),
-    // is not a manual full read, so the fetch still happens.
-    let status = if let Some(status) = gate.manual_completion_after(begun) {
+    let mut guard = lock_gate(&gate).await;
+    // Only a manual completion recorded under THIS same gate — and still
+    // matching the cache — is a coalesced manual answer. A merely warm entry,
+    // or any other cache write that landed while we waited (notification,
+    // automatic first-screen/prewarm), is not a manual full read, so the
+    // fetch still happens.
+    let status = if let Some(status) = reusable_manual_completion(cache, &key, &guard, begun) {
         status
     } else {
+        let started = Instant::now();
         let status = fetch().await;
         let completed_at = Instant::now();
-        // The write instant, not the caller's batch-start `now`: a manual
-        // refresh that started before a notification batch but wrote its
-        // result after that batch began must still look newer to the
-        // notification guard. `max(now)` keeps a test clock ahead of the wall
-        // clock visible.
+        // `written_at` feeds age/eviction; observation ordering compares the
+        // read's own `started` instant.
         let written_at = now.max(completed_at);
-        cache.store(&key, written_at, status.clone());
-        if record_manual {
-            gate.record_manual_completion(completed_at, &status);
+        let (written, effective) = cache.store_unless_superseded(&key, started, written_at, status);
+        if written {
+            record_manual_completion(&mut guard, completed_at, &effective);
         }
-        status
+        effective
     };
     drop(guard);
     drop(gate);
     cache.sweep_in_flight().await;
-    status
+    cache.latest(&key).unwrap_or(status)
 }
 
 /// A DISPLAY observation only — exactly what a chip read or a manual refresh
@@ -5220,6 +5385,17 @@ mod tests {
         notify_script(dir, name, log, &body)
     }
 
+    #[cfg(unix)]
+    async fn wait_for_file(path: &std::path::Path) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !path.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("fixture gate file appeared");
+    }
+
     /// A `repository.pullRequest` node shaped like the batched GraphQL answer
     /// (`data.pN.pullRequest`): every chip field, thread page and last commit.
     #[cfg(unix)]
@@ -6114,9 +6290,9 @@ mod tests {
         );
     }
 
-    /// The in-flight map sweeps only abandoned (map-only) gates: a waiter or
-    /// a newer generation keeps its gate, and cancellation cannot delete
-    /// someone else's entry.
+    /// The in-flight map sweeps only abandoned (map-only) gates: a waiter
+    /// keeps its gate, a fresh generation carries no stale completion, and
+    /// dropping every holder lets the entry go.
     #[tokio::test]
     async fn gate_sweep_only_drops_abandoned_map_entries() {
         let cache = StatusCache::default();
@@ -6136,16 +6312,104 @@ mod tests {
             "only the map-only leftover is swept"
         );
         let fresh = cache.acquire_gate(key).await;
-        assert_eq!(
-            Arc::strong_count(&fresh),
-            2,
-            "a new generation is its own map + caller Arc"
+        assert!(
+            lock_gate(&fresh).await.is_none(),
+            "a fresh acquisition starts with no completion"
+        );
+        drop(fresh);
+        cache.sweep_in_flight().await;
+        assert!(!cache.in_flight.lock().await.contains_key(key));
+    }
+
+    /// Two overlapping batches whose target order is reversed must acquire
+    /// their shared gates in the same ascending order: while A is held, the
+    /// batch that names B first must still wait on A without holding B, and
+    /// both complete once A is released.
+    #[tokio::test]
+    async fn reverse_order_batch_gates_do_not_hold_each_other_back() {
+        use std::task::{Context, Poll, Waker};
+        let cache = StatusCache::default();
+        let a = target_of("pr", "https://github.com/gate-order/a/pull/1");
+        let b = target_of("pr", "https://github.com/gate-order/b/pull/2");
+        let gate_a = cache.acquire_gate(a.key()).await;
+        let held_a = lock_gate(&gate_a).await;
+        let first_targets = [&a, &b];
+        let second_targets = [&b, &a];
+        let mut first = Box::pin(lock_batch_gates(&cache, &first_targets));
+        let mut second = Box::pin(lock_batch_gates(&cache, &second_targets));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(std::future::Future::poll(first.as_mut(), &mut cx).is_pending());
+        assert!(std::future::Future::poll(second.as_mut(), &mut cx).is_pending());
+        let probe_b = cache.acquire_gate(b.key()).await;
+        assert!(
+            probe_b.try_lock().is_ok(),
+            "a batch waiting on A must not have locked B"
+        );
+        drop(probe_b);
+        drop(held_a);
+        drop(gate_a);
+        let mut first_done = false;
+        let mut second_done = false;
+        for _ in 0..4 {
+            if !first_done
+                && let Poll::Ready(held) = std::future::Future::poll(first.as_mut(), &mut cx)
+            {
+                drop(held);
+                first_done = true;
+            }
+            if !second_done
+                && let Poll::Ready(held) = std::future::Future::poll(second.as_mut(), &mut cx)
+            {
+                drop(held);
+                second_done = true;
+            }
+            if first_done && second_done {
+                break;
+            }
+        }
+        assert!(
+            first_done && second_done,
+            "both reverse-order batches acquire and finish"
         );
     }
 
+    /// Cancelling a batch that awaits its second gate drops the first guard
+    /// and leaves map-only leftovers that the next sweep removes, while a
+    /// live gate someone still holds is never deleted.
+    #[tokio::test]
+    async fn cancelled_gate_wait_sweeps_abandoned_entries_without_deleting_live_ones() {
+        use std::task::{Context, Waker};
+        let cache = StatusCache::default();
+        let a = target_of("pr", "https://github.com/gate-cancel/a/pull/1");
+        let b = target_of("pr", "https://github.com/gate-cancel/b/pull/2");
+        let gate_b = cache.acquire_gate(b.key()).await;
+        let held_b = lock_gate(&gate_b).await;
+        let targets = [&a, &b];
+        let mut task = Box::pin(lock_batch_gates(&cache, &targets));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(std::future::Future::poll(task.as_mut(), &mut cx).is_pending());
+        drop(task);
+        cache.sweep_in_flight().await;
+        {
+            let in_flight = cache.in_flight.lock().await;
+            assert!(
+                !in_flight.contains_key(a.key()),
+                "the cancelled request's abandoned gate is swept"
+            );
+            assert!(
+                in_flight.contains_key(b.key()),
+                "a live gate is never deleted by cancellation"
+            );
+        }
+        drop(held_b);
+        drop(gate_b);
+        cache.sweep_in_flight().await;
+        assert!(!cache.in_flight.lock().await.contains_key(b.key()));
+    }
+
     /// A manual request waiting on a gate must NOT coalesce on an automatic
-    /// or otherwise unrelated cache write — even one stamped far in the
-    /// future. Only a manual completion recorded under the same gate counts.
+    /// or otherwise unrelated cache write that lands while it waits. Only a
+    /// manual completion recorded under the same gate counts.
     #[cfg(unix)]
     #[tokio::test]
     async fn manual_refresh_ignores_non_manual_cache_writes_while_waiting() {
@@ -6162,8 +6426,7 @@ mod tests {
             false,
         );
         let gate = cache().acquire_gate(target.key()).await;
-        let turn = gate.turn.clone();
-        let guard = turn.lock_owned().await;
+        let guard = lock_gate(&gate).await;
         let task = {
             let gh = gh.clone();
             let target = target.clone();
@@ -6176,7 +6439,7 @@ mod tests {
         seed_at_for_test(
             "pr",
             url,
-            Instant::now() + Duration::from_secs(3600),
+            Instant::now(),
             status_for_test(DRAFT, None, Vec::new(), None),
         );
         drop(guard);
@@ -6360,5 +6623,409 @@ mod tests {
         assert_eq!(calls.len(), 1, "the illegal link spends no command");
         assert!(calls[0].contains("owner0=manual-isolate"), "{}", calls[0]);
         assert!(!calls[0].contains("owner1="), "{}", calls[0]);
+    }
+
+    /// A single-link manual refresh whose fetch is delayed does not overwrite
+    /// a newer observation written while it was running: the cache and the
+    /// returned answer both keep the newer value.
+    #[tokio::test]
+    async fn single_manual_refresh_keeps_newer_write_made_during_its_fetch() {
+        let cache = Arc::new(StatusCache::default());
+        let target = target_of("pr", "https://github.com/single-race/widget/pull/1");
+        let key = target.key().to_owned();
+        let newer = status_for_test(CLOSED, Some("closed"), Vec::new(), None);
+        let stale = status_for_test(OPEN, None, Vec::new(), None);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let task = {
+            let cache = cache.clone();
+            let target = target.clone();
+            let stale = stale.clone();
+            tokio::spawn(async move {
+                status_force(
+                    cache.as_ref(),
+                    &target,
+                    Instant::now(),
+                    move || async move {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.await;
+                        stale
+                    },
+                )
+                .await
+            })
+        };
+        entered_rx.await.unwrap();
+        cache.store(&key, Instant::now(), newer.clone());
+        release_tx.send(()).unwrap();
+        let got = task.await.unwrap();
+        assert_eq!(got, newer, "a superseded fetch result must not be returned");
+        assert_eq!(cache.latest(&key).expect("cached"), newer);
+    }
+
+    /// Reverse ordering for one link: an earlier-started observation that
+    /// lands while this manual read is running is older than the manual
+    /// observation, so the later manual result still wins.
+    #[tokio::test]
+    async fn single_manual_refresh_keeps_later_observation_when_earlier_one_lands_first() {
+        let cache = Arc::new(StatusCache::default());
+        let target = target_of("pr", "https://github.com/single-reverse/widget/pull/1");
+        let key = target.key().to_owned();
+        let earlier = Instant::now();
+        let early = status_for_test(OPEN, None, Vec::new(), None);
+        let manual = status_for_test(MERGED, Some("merged"), Vec::new(), None);
+        let fetched = manual.clone();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let task = {
+            let cache = cache.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                status_force(
+                    cache.as_ref(),
+                    &target,
+                    Instant::now(),
+                    move || async move {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.await;
+                        fetched
+                    },
+                )
+                .await
+            })
+        };
+        entered_rx.await.unwrap();
+        let (written, effective) =
+            cache.store_unless_superseded(&key, earlier, Instant::now(), early.clone());
+        assert!(written);
+        assert_eq!(effective, early);
+        release_tx.send(()).unwrap();
+        let got = task.await.unwrap();
+        assert_eq!(got, manual, "the later-started manual observation must win");
+        assert_eq!(cache.latest(&key).expect("cached"), manual);
+    }
+
+    /// A recorded manual completion that the cache has since superseded is
+    /// not reused by a waiter: it takes its own fresh manual read instead of
+    /// returning the regressed answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_manual_gate_completion_is_not_reused_after_newer_cache_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("args.log");
+        let url = "https://github.com/gate-stale/widget/pull/1";
+        let target = target_of("pr", url);
+        let cache = Arc::new(StatusCache::default());
+        let key = target.key().to_owned();
+        let stale = status_for_test(READY, None, Vec::new(), None);
+        let newer = status_for_test(OPEN, None, Vec::new(), None);
+        let pr = graphql_pr(
+            "CLOSED",
+            false,
+            Some("2026-01-02T03:04:05Z"),
+            None,
+            None,
+            green_checks(),
+        );
+        let gh = notify_echo(
+            dir.path(),
+            "gh-gate-stale",
+            Some(&log),
+            &graphql_batch(&[pr]),
+            false,
+        );
+        let gate = cache.acquire_gate(&key).await;
+        let mut guard = lock_gate(&gate).await;
+        let task = {
+            let cache = cache.clone();
+            let gh = gh.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                refresh_batch_with(
+                    cache.as_ref(),
+                    &gh,
+                    std::slice::from_ref(&target),
+                    Instant::now(),
+                )
+                .await
+            })
+        };
+        // A completion that would look newer than the waiter's start, plus a
+        // newer cache observation that invalidates it.
+        record_manual_completion(&mut guard, Instant::now() + Duration::from_secs(1), &stale);
+        cache.store(&key, Instant::now(), newer);
+        drop(guard);
+        drop(gate);
+        let statuses = task.await.unwrap();
+        assert_eq!(
+            statuses[0].state, MERGED,
+            "the stale completion must not be reused"
+        );
+        assert_eq!(cache.latest(&key).expect("cached").state, MERGED);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().lines().count(),
+            1,
+            "the waiter fetched its own full read"
+        );
+    }
+
+    /// #142: a manual batch takes an A+B(+C) snapshot; while A's overflow
+    /// pagination is waiting, a notification writes newer answers. Neither
+    /// the old snapshots nor a delayed detail may write older values back.
+    /// C adds the mixed timing: the auto observation starts after the batch
+    /// snapshot but before C's detail read, whose main state (MERGED) succeeds
+    /// while its thread read fails. C's main state must still win, without
+    /// backfilling the old batch thread floor.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manual_batch_snapshot_never_overwrites_newer_results_during_paged_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let release = dir.path().join("release");
+        let url_a = "https://github.com/manual-stale/a/pull/1";
+        let url_b = "https://github.com/manual-stale/b/pull/2";
+        let url_c = "https://github.com/manual-stale/c/pull/3";
+        let target_a = target_of("pr", url_a);
+        let target_b = target_of("pr", url_b);
+        let target_c = target_of("pr", url_c);
+        let mut pr_a_batch = graphql_pr("OPEN", false, None, None, Some("CLEAN"), green_checks());
+        pr_a_batch["reviewThreads"] = json!({
+            "pageInfo": {"hasNextPage": true, "endCursor": "CURSOR"},
+            "nodes": [{"isResolved": false}],
+        });
+        let pr_b_batch = graphql_pr("OPEN", false, None, None, Some("CLEAN"), green_checks());
+        let mut pr_c_batch = graphql_pr("OPEN", false, None, None, Some("CLEAN"), green_checks());
+        pr_c_batch["reviewThreads"] = json!({
+            "pageInfo": {"hasNextPage": true, "endCursor": "CURSOR"},
+            "nodes": [{"isResolved": false}],
+        });
+        let batch = graphql_batch(&[pr_a_batch, pr_b_batch, pr_c_batch]);
+        let flat_a = pr_fixture("OPEN", false, None, None, Some("CLEAN"), green_checks());
+        let flat_c = pr_fixture(
+            "CLOSED",
+            false,
+            Some("2026-01-02T03:04:05Z"),
+            None,
+            None,
+            green_checks(),
+        );
+        let body = format!(
+            "case \"$*\" in\n\
+               *StatusBatchRefresh*) cat <<'EOF'\n{batch}\nEOF\n ;;\n\
+               *\"pr view\"*manual-stale/c/pull/3*)\n\
+                 cat <<'EOF'\n{flat_c}\nEOF\n ;;\n\
+               *\"pr view\"*)\n\
+                 touch '{started}'\n\
+                 while [ ! -f '{release}' ]; do sleep 0.01; done\n\
+                 cat <<'EOF'\n{flat_a}\nEOF\n ;;\n\
+               *RefThreads*) printf 'HTTP/2.0 500 Internal Server Error\\r\\n\\r\\n' ;;\n\
+             esac",
+            started = started.display(),
+            release = release.display(),
+        );
+        let gh = notify_script(dir.path(), "gh-manual-stale", None, &body);
+        let newer = graphql_pr(
+            "CLOSED",
+            false,
+            Some("2026-01-02T03:04:05Z"),
+            None,
+            None,
+            green_checks(),
+        );
+        let mut auto_c = graphql_pr("OPEN", false, None, None, Some("CLEAN"), green_checks());
+        auto_c["reviewThreads"] = json!({
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "nodes": [
+                {"isResolved": false},
+                {"isResolved": false},
+                {"isResolved": false},
+                {"isResolved": false}
+            ],
+        });
+        let notify_gh = notify_echo(
+            dir.path(),
+            "gh-manual-stale-notify",
+            None,
+            &graphql_batch(&[newer.clone(), newer, auto_c]),
+            false,
+        );
+        let task = {
+            let gh = gh.clone();
+            let targets = vec![target_a.clone(), target_b.clone(), target_c.clone()];
+            tokio::spawn(
+                async move { refresh_batch_with(cache(), &gh, &targets, Instant::now()).await },
+            )
+        };
+        wait_for_file(&started).await;
+        assert_eq!(
+            refresh_notification_prs_with(
+                &notify_gh,
+                &[url_a.to_owned(), url_b.to_owned(), url_c.to_owned()]
+            )
+            .await,
+            vec![url_a.to_owned(), url_b.to_owned(), url_c.to_owned()]
+        );
+        std::fs::write(&release, b"go").unwrap();
+        let statuses = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("manual batch finished")
+            .unwrap();
+        assert_eq!(statuses.len(), 3);
+        for (status, url) in statuses[..2].iter().zip([url_a, url_b]) {
+            assert_eq!(
+                status.state, MERGED,
+                "the HTTP answer must not regress: {url}"
+            );
+            assert_eq!(
+                cached_status("pr", url).expect("cached").state,
+                MERGED,
+                "the old batch snapshot must not overwrite a newer write: {url}"
+            );
+        }
+        assert_eq!(
+            statuses[2].state, MERGED,
+            "C's successful detail main read must beat the older auto observation"
+        );
+        let cached_c = cached_status("pr", url_c).expect("cached");
+        assert_eq!(cached_c.state, MERGED);
+        for status in [&statuses[2], &cached_c] {
+            assert_ne!(
+                status.unresolved,
+                Some(1),
+                "the old batch thread floor must not be backfilled"
+            );
+            assert!(!status.unresolved_capped);
+            let watch = status.watch.as_ref().expect("watch baseline");
+            assert_ne!(watch.unresolved, Some(1));
+            assert!(!watch.unresolved_capped);
+        }
+    }
+
+    /// No-race overflow detail keeps the batch floor/watch only when no
+    /// newer-than-batch observation exists; otherwise threads stay unknown.
+    #[test]
+    fn overflow_detail_backfills_batch_threads_only_without_newer_observation() {
+        let batch = status_for_test(OPEN, None, Vec::new(), None).with_unresolved_page(1, true);
+        let detail = status_for_test(MERGED, Some("merged"), Vec::new(), None);
+        let with_floor = merge_overflow_detail(&batch, detail.clone(), true);
+        assert_eq!(with_floor.state, MERGED);
+        assert_eq!(with_floor.unresolved, Some(1));
+        assert!(with_floor.unresolved_capped);
+        let watch = with_floor.watch.as_ref().expect("watch");
+        assert_eq!((watch.unresolved, watch.unresolved_capped), (Some(1), true));
+        let unknown = merge_overflow_detail(&batch, detail, false);
+        assert_eq!(unknown.state, MERGED);
+        assert_eq!(unknown.unresolved, None);
+        assert!(!unknown.unresolved_capped);
+        let watch = unknown.watch.as_ref().expect("watch");
+        assert_eq!((watch.unresolved, watch.unresolved_capped), (None, false));
+    }
+
+    /// Reverse ordering for a batch: an earlier-started watch observation
+    /// lands while this manual batch waits on its thread pagination, but the
+    /// later-started manual detail must still win cache and answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manual_batch_later_observation_beats_earlier_landed_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let release = dir.path().join("release");
+        let url = "https://github.com/manual-reverse/widget/pull/1";
+        let target = target_of("pr", url);
+        let early = Instant::now();
+        let early_status = status_for_test(OPEN, None, Vec::new(), None);
+        let mut pr_batch = graphql_pr("OPEN", false, None, None, Some("CLEAN"), green_checks());
+        pr_batch["reviewThreads"] = json!({
+            "pageInfo": {"hasNextPage": true, "endCursor": "CURSOR"},
+            "nodes": [{"isResolved": false}],
+        });
+        let batch = graphql_batch(&[pr_batch]);
+        let flat_manual = pr_fixture(
+            "CLOSED",
+            false,
+            Some("2026-01-02T03:04:05Z"),
+            None,
+            None,
+            green_checks(),
+        );
+        let thread_doc = thread_answer(json!([]), false);
+        let body = format!(
+            "case \"$*\" in\n\
+               *StatusBatchRefresh*) cat <<'EOF'\n{batch}\nEOF\n ;;\n\
+               *\"pr view\"*)\n\
+                 touch '{started}'\n\
+                 while [ ! -f '{release}' ]; do sleep 0.01; done\n\
+                 cat <<'EOF'\n{flat_manual}\nEOF\n ;;\n\
+               *RefThreads*) {thread_doc} ;;\n\
+             esac",
+            started = started.display(),
+            release = release.display(),
+        );
+        let gh = notify_script(dir.path(), "gh-manual-reverse", None, &body);
+        let task = {
+            let gh = gh.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                refresh_batch_with(cache(), &gh, std::slice::from_ref(&target), Instant::now())
+                    .await
+            })
+        };
+        wait_for_file(&started).await;
+        assert!(store_watch_status(&target, early, early_status));
+        std::fs::write(&release, b"go").unwrap();
+        let statuses = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("manual batch finished")
+            .unwrap();
+        assert_eq!(statuses[0].state, MERGED);
+        assert_eq!(
+            cached_status("pr", url).expect("cached").state,
+            MERGED,
+            "the later-started manual observation must win"
+        );
+    }
+
+    /// `watch_batch_status` tolerates a missing thread read (leaving only the
+    /// count unknown) while `batch_status` keeps the notification/watcher
+    /// strict policy unchanged.
+    #[test]
+    fn watch_batch_status_allows_unknown_threads_without_loosening_notification() {
+        let pr = json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "mergedAt": null,
+            "title": "Threads unknown",
+            "reviewDecision": null,
+            "mergeStateStatus": "CLEAN",
+            "headRefOid": "255e5c0deadbeefcafe",
+            "additions": 0,
+            "deletions": 0,
+            "changedFiles": 0,
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+                "pageInfo": {"hasNextPage": false},
+                "nodes": [
+                    {"__typename": "StatusContext", "context": "ci/unit", "state": "SUCCESS"},
+                ]
+            }}}}]}
+        });
+        let doc = json!({"data": {"p0": {"pullRequest": pr}}});
+        let target = target_of("pr", "https://github.com/watch-map/widget/pull/5");
+        assert!(
+            batch_status(&doc, 0, &target).is_none(),
+            "notification skips a missing thread read strictly"
+        );
+        let watched = watch_batch_status(&doc, 0, &target).expect("watch keeps the main status");
+        assert_eq!(watched.state, READY);
+        assert_eq!(watched.unresolved, None);
+        let issue_target = target_of("issue", "https://github.com/watch-map/widget/issues/5");
+        let issue_doc = json!({"data": {"p0": {"issue": {"state": "CLOSED", "title": "t"}}}});
+        assert_eq!(
+            watch_batch_status(&issue_doc, 0, &issue_target)
+                .expect("issue mapped")
+                .state,
+            CLOSED
+        );
+        let stack = target_of("stack", "https://github.com/watch-map/widget/stack/5");
+        assert!(watch_batch_status(&issue_doc, 0, &stack).is_none());
     }
 }

@@ -1293,13 +1293,18 @@ impl Watcher {
                     {
                         continue;
                     }
+                    // A successful observation refreshes the chip with the
+                    // watcher's mapping, which keeps state/checks/review when
+                    // only the thread page is unknown (`reviewThreads: null`
+                    // without GraphQL errors). Failed aliases were skipped
+                    // above.
                     if matches!(
                         step,
                         Step::Idle | Step::Emit(_) | Step::Stop | Step::EmitStop(_)
                     ) && let Ok(doc) = &response
-                        && let Some(mapped) = link_status::batch_status(doc, i, &watch.link)
+                        && let Some(status) = link_status::watch_batch_status(doc, i, &watch.link)
                     {
-                        link_status::store_watch_status(&watch.link, started, mapped.status);
+                        link_status::store_watch_status(&watch.link, started, status);
                     }
                     tally(&mut tallies, watch.link.key(), &step, baseline);
                     if let Some(reset_at) =
@@ -2062,7 +2067,8 @@ mod tests {
     }
 
     /// A REST `repos/{repo}/pulls/{n}` document, shaped like the real one:
-    /// state, `merged`, `draft`, `head.sha` — and NO `reviewDecision`, which
+    /// state, `merged`, `merged_at`, `draft`, `head.sha`, the title, the
+    /// mergeability and the diff counters — and NO `reviewDecision`, which
     /// GitHub publishes only through GraphQL. A fixture that invented that
     /// field would let the watcher pass a test by reading something GitHub
     /// never sends.
@@ -2070,8 +2076,14 @@ mod tests {
         json!({
             "state": state,
             "merged": merged,
+            "merged_at": merged.then_some("2023-11-14T22:13:20Z"),
             "draft": false,
             "head": {"sha": sha},
+            "title": "A watched pull request",
+            "mergeable_state": "clean",
+            "additions": 12,
+            "deletions": 3,
+            "changed_files": 4,
         })
     }
 
@@ -2309,7 +2321,12 @@ mod tests {
                     let verdict = &decision["data"]["repository"]["pullRequest"];
                     main = json!({
                         "state": if main["merged"] == true { json!("MERGED") } else { main["state"].clone() },
-                        "headRefOid":sha, "isDraft":main["draft"], "reviewDecision":verdict["reviewDecision"],
+                        "headRefOid":sha, "isDraft":main["draft"],
+                        "mergedAt":main["merged_at"], "title":main["title"],
+                        "reviewDecision":verdict["reviewDecision"],
+                        "mergeStateStatus":main["mergeable_state"].as_str().map(str::to_ascii_uppercase),
+                        "additions":main["additions"], "deletions":main["deletions"],
+                        "changedFiles":main["changed_files"],
                         "reviewThreads":verdict["reviewThreads"],
                         "commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{
                             "pageInfo":{"hasNextPage":more(&checks) || more(&status)}, "nodes":nodes
@@ -3494,6 +3511,123 @@ mod tests {
             lines_equal(&message, "PR acme/widget#27 有 3 条未解决评论"),
             1,
             "{message}"
+        );
+    }
+
+    /// #142: a successful observation must still refresh the chip when only
+    /// its thread page is unknown (`reviewThreads: null`, no GraphQL errors).
+    #[tokio::test]
+    async fn a_successful_close_with_an_unknown_thread_page_still_updates_the_chip() {
+        use crate::link_status::{CLOSED, OPEN, cached_status};
+
+        let fake = FakeGh::default();
+        seed_pr(&fake, "null-thread/widget", 142, "abc123def456");
+        let link = link_in("null-thread/widget", true, 142);
+        let fetch = fake.fetch();
+        let mut watcher = Watcher::for_session("null-thread-142");
+        let tick = Tick {
+            now: Instant::now(),
+            woken: false,
+        };
+
+        // A full real-shape GitHub GraphQL answer for the watcher's query.
+        let open = json!({
+            "data": {"p0": {"pullRequest": {
+                "state": "OPEN",
+                "isDraft": false,
+                "mergedAt": null,
+                "title": "Fix the null thread page",
+                "reviewDecision": null,
+                "mergeStateStatus": "CLEAN",
+                "headRefOid": "abc123def456",
+                "additions": 12,
+                "deletions": 3,
+                "changedFiles": 4,
+                "reviewThreads": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [{"isResolved": false}],
+                },
+                "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+                    "pageInfo": {"hasNextPage": false},
+                    "nodes": [
+                        {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                        {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE"},
+                        {"__typename": "StatusContext", "context": "ci/pending", "state": "PENDING"},
+                    ],
+                }}}}]},
+                "reviews": {"pageInfo": {"hasNextPage": false}, "nodes": []},
+            }}},
+        });
+        fake.set("graphql", "graphql-open", open.clone());
+
+        let (notice, result) = watcher
+            .tick(std::slice::from_ref(&link), &*fetch, tick, at(0))
+            .await;
+        assert_eq!(notice, None, "the first observation is a silent baseline");
+        assert_eq!(
+            (
+                result.checked,
+                result.baselines,
+                result.failed,
+                result.changed
+            ),
+            (1, 1, 0, false)
+        );
+        let opened = cached_status("pr", &link.url).expect("OPEN reaches the chip");
+        assert_eq!(opened.state, OPEN);
+        assert_eq!(opened.title.as_deref(), Some("Fix the null thread page"));
+        assert_eq!(opened.unresolved, Some(1));
+        assert_eq!(opened.failing, ["lint"]);
+        assert!(opened.state_line.contains("checks 2✓/1✗/1 pending"));
+
+        // The close is a successful observation too: `reviewThreads` is null
+        // with NO `errors` array.
+        let mut closed = open;
+        closed["data"]["p0"]["pullRequest"]["state"] = json!("CLOSED");
+        closed["data"]["p0"]["pullRequest"]["reviewThreads"] = json!(null);
+        fake.set("graphql", "graphql-closed", closed);
+
+        let (notice, result) = watcher
+            .tick(std::slice::from_ref(&link), &*fetch, tick, at(300))
+            .await;
+        let notice = notice.expect("the close is one automatic notice");
+        assert!(notice.starts_with(HEADER) && notice.ends_with(DISCLAIMER));
+        assert_eq!(
+            lines_equal(&notice, "PR null-thread/widget#142 已关闭"),
+            1,
+            "{notice}"
+        );
+        assert_eq!(
+            (
+                result.checked,
+                result.baselines,
+                result.failed,
+                result.changed
+            ),
+            (1, 0, 0, true)
+        );
+
+        let status = cached_status("pr", &link.url).expect("the close refreshes the chip");
+        assert_eq!(status.state, CLOSED);
+        assert_eq!(status.title.as_deref(), Some("Fix the null thread page"));
+        assert_eq!(
+            (
+                status.head.as_deref(),
+                status.additions,
+                status.deletions,
+                status.changed_files
+            ),
+            (Some("abc123def456"), Some(12), Some(3), Some(4))
+        );
+        assert_eq!(status.unresolved, None);
+        assert!(!status.unresolved_capped);
+        assert_eq!(status.failing, ["lint"]);
+        assert!(status.blocked);
+        let watch = status.watch.as_ref().expect("the watcher baseline");
+        assert_eq!(
+            (watch.terminal, watch.unresolved, watch.unresolved_capped),
+            (Some("closed"), None, false)
         );
     }
 

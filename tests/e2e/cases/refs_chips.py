@@ -29,6 +29,11 @@
          一条**，缓存读取改一层就只动那一颗。被关掉一层的 stack 里，stack 自己是
          `open + blocked`（空心蓝环带 + 右半橙块），层 chip 各自照常画自己的点。
 
+  * refs_chips_resume —— #142 active:false 会话恢复：POST /api/sessions 201
+      后旧列表仍标 active:false，也必须进入 live `?view=web` SSE（不是
+      `/history` + 裸 `/events`）；web SSE 的 `refs-status` 只触发 cache_only
+      读取并就地更新顶部 chip（ready「可合」→ merged「已合并」）。
+
   * refs_chips_hint —— SSE 建连成功后的 cache-only 补读与 `refs-status` 事件：
       首开（fetchChatRefs 首读 + SSE 建连补读）、restartTransport（不调
       fetchChatRefs，只重建流）、断线重连都只补一次 cache_only；事件就地更新
@@ -933,8 +938,9 @@ async def run_refs_chips(c):
     await c.page.wait_for_function("() => !state.sessionRefs.checking")
     await wait_py(lambda: len(reqs) == before + 2)
     message = await c.page.locator("#bannerText").text_content()
-    c.check("👁 部分失败不掩盖已通知的变更",
-            "1 项检查失败" in message and "已通知 agent" in message, message)
+    c.check("👁 部分失败不掩盖已将变更通知加入队列",
+            "1 项检查失败" in message and "已将变更通知加入队列" in message
+            and "已通知 agent" not in message, message)
     await c.page.mouse.click(640, 630)
     release_watch.clear()
     await c.page.locator(".chat-ref-watch").click()
@@ -1323,6 +1329,141 @@ async def run_refs_chips_hint(c):
             "%s new=%s" % (switched, req_brief(reqs[reqs_before_stale:])))
 
 
+# ── refs_chips_resume：#142 resume 后必须走 live ?view=web attach ──
+RESUME = "chips-resume"
+RESUME_URL = REPO + "/pull/51"
+RESUME_REFS = [{"url": RESUME_URL, "kind": "pr",
+                "label": "acme/widget#51", "short": "#51"}]
+RESUME_SESSIONS = [
+    {"id": RESUME, "model": "flash", "role": "main", "status": "Finished",
+     "busy": False, "parent_session_id": None, "title": "历史恢复会话",
+     "entry_count": 2, "created_at": "2026-01-01T00:00:00Z", "active": False},
+]
+
+
+async def run_refs_chips_resume(c):
+    """active:false 的历史会话点击恢复：POST /api/sessions {id} 返回 201 后，
+    旧列表里的行仍是 active:false，但恢复成功本身就是 live 证据——必须进入
+    live `?view=web` SSE（不是 `/history` + 裸 `/events`）。
+
+    web SSE 收到 `refs-status` 后只补一次 cache_only 读取并就地更新顶部 chip
+    （同一颗 chip / 点节点）：ready「可合」→ merged「已合并」。mock 的会话
+    列表全程保持 active:false（旧列表不会自己变新），所以修复前的实现会请求
+    `/history` 与裸 `/events`，被 `?view=web` 断言抓住。
+    """
+    status_reqs, events_reqs, watches = [], [], []
+    world = {"row": ST("ready", "可合")}
+    gates = {"started": asyncio.Event(), "release": asyncio.Event()}
+
+    async def on_events(route, url, method):
+        events_reqs.append(url)
+        gates["started"].set()
+        await gates["release"].wait()
+        body = ("event: bootstrap\ndata: " + json.dumps({
+            "entries": [], "locations": [], "next_before_seq": None, "replay": [],
+        }) + "\n\nevent: refs-status\ndata: {}\n\nretry: 3000\n\n")
+        return await route.fulfill(status=200,
+                                   headers={"content-type": "text/event-stream"},
+                                   body=body)
+
+    async def on_status(route, url, method):
+        q = parse_qs(urlparse(url).query)
+        status_reqs.append({"cache_only": q.get("cache_only", [""])[0] == "1",
+                            "refresh": q.get("refresh", [""])[0] == "1"})
+        body = json.dumps({"supported": True, "statuses": {RESUME_URL: world["row"]}})
+        return await route.fulfill(status=200, content_type="application/json", body=body)
+
+    async def on_refs(route, url, method):
+        return await route.fulfill(
+            status=200, content_type="application/json",
+            body=json.dumps({"supported": True, "refs": RESUME_REFS}))
+
+    async def on_watch(route, url, method):
+        watches.append(url)
+        return await route.fulfill(status=202, content_type="application/json",
+                                   body=json.dumps({"state": "woken"}))
+
+    c.sessions = RESUME_SESSIONS
+    c.history = {"entries": [], "next_before_seq": None}
+    c.extra_handlers = [
+        (lambda url, method: method == "POST"
+                               and url.split("?")[0].endswith("/refs/watch"), on_watch),
+        (lambda url, method: method == "GET"
+                               and url.split("?")[0].endswith("/events"), on_events),
+        (lambda url, method: method == "GET"
+                               and url.split("?")[0].endswith("/refs/status"), on_status),
+        (lambda url, method: method == "GET"
+                               and url.split("?")[0].endswith("/refs"), on_refs),
+    ]
+
+    async def wait_py(cond, timeout=10.0):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            if cond():
+                return True
+            await c.page.wait_for_timeout(40)
+        return cond()
+
+    await c.start(wait_rows=len(RESUME_SESSIONS))
+    await c.open_sidebar()
+    await c.page.locator("#sidebarTree .tree-row", has_text="历史恢复会话").first \
+        .locator(".tree-id").click()
+    await c.page.wait_for_function("id => state.sessionId === id", arg=RESUME)
+    await wait_py(lambda: gates["started"].is_set())
+    await c.page.wait_for_function(
+        """u => !!(state.sessionRefs && state.sessionRefs.statuses
+                   && state.sessionRefs.statuses[u]
+                   && document.querySelector(
+                        '.chat-ref-chip[data-ref-url="' + u + '"] .chat-ref-dot.ready'))""",
+        arg=RESUME_URL)
+    before_state = await c.page.evaluate("""u => {
+      const chip = document.querySelector('.chat-ref-chip[data-ref-url="' + u + '"]');
+      const dot = chip && chip.querySelector('.chat-ref-dot');
+      window.__resumeChip = chip;
+      window.__resumeDot = dot;
+      return {dot: dot ? dot.className : '', title: chip ? chip.title : ''};
+    }""", RESUME_URL)
+    before = len(status_reqs)
+    world["row"] = ST("merged", "已合并")
+    gates["release"].set()
+    await c.page.wait_for_function("""u => {
+      const chip = document.querySelector('.chat-ref-chip[data-ref-url="' + u + '"]');
+      const dot = chip && chip.querySelector('.chat-ref-dot');
+      return !!dot && dot.className === 'chat-ref-dot merged';
+    }""", arg=RESUME_URL)
+    await wait_py(lambda: len(status_reqs) > before)
+    await c.ev("stopSSE()")
+    after = await c.page.evaluate("""u => {
+      const chip = document.querySelector('.chat-ref-chip[data-ref-url="' + u + '"]');
+      const dot = chip && chip.querySelector('.chat-ref-dot');
+      return {
+        sameChip: !!chip && chip === window.__resumeChip,
+        sameDot: !!dot && dot === window.__resumeDot,
+        dot: dot ? dot.className : '',
+        title: chip ? chip.title : '',
+      };
+    }""", RESUME_URL)
+
+    c.check("#142：active:false 恢复（POST 201）后走 live ?view=web（不读 /history、不发裸 /events）",
+            c.records["create"] == ['{"id":"%s"}' % RESUME]
+            and len(events_reqs) == 1
+            and events_reqs[0].endswith("/api/sessions/%s/events?view=web" % RESUME)
+            and not c.records["history"],
+            "create=%r events=%r history=%r"
+            % (c.records["create"], events_reqs, c.records["history"]))
+    c.check("顶部 chip 先显示旧缓存状态，refs-status 后只做 cache_only 读取",
+            before_state["dot"] == "chat-ref-dot ready" and before_state["title"] == "可合"
+            and len(status_reqs) > before
+            and all(r["cache_only"] and not r["refresh"] for r in status_reqs)
+            and not watches,
+            "before=%d status=%r watches=%r"
+            % (before, status_reqs, watches))
+    c.check("web SSE 的 refs-status 就地更新同一颗顶部 chip（可合 → 已合并）",
+            after["sameChip"] and after["sameDot"]
+            and after["dot"] == "chat-ref-dot merged" and after["title"] == "已合并",
+            "%s -> %s" % (before_state, after))
+
+
 CASES = [
     {"name": "refs_chips",
      "desc": "标题栏胶囊：/refs/status 状态点计算样式（blocked 右半橙块/终态无橙块）+ 手动刷新与缓存读取就地更新"
@@ -1332,4 +1473,8 @@ CASES = [
      "desc": "SSE 建连成功（首开/restartTransport/断线重连）cache-only 补读 + refs-status 事件就地点/浮层/保留焦点"
              " + 侧栏关闭 + 不解析 Notice/不 refresh/不 watch + 双链接乱序/交错手动/错误/会话切换",
      "run": run_refs_chips_hint},
+    {"name": "refs_chips_resume",
+     "desc": "#142：active:false 恢复 POST 201 后走 live ?view=web SSE，refs-status 触发 cache_only 读取"
+             "并就地更新顶部 chip（旧列表一直 active:false）",
+     "run": run_refs_chips_resume},
 ]

@@ -594,6 +594,24 @@ function wsChipClass(ws) {
   return i < 0 ? "" : "ws-chip-" + (i % WS_CHIP_PALETTE);
 }
 
+/* POST 201 是恢复后会话已 live 的证据：把缓存列表里的旧行标回 active:true，
+   否则 openWith 会按旧列表 active:false 走历史路径（裸 /events 而非
+   live ?view=web）。只改已有行，真正历史会话路径不变。 */
+function markSessionLive(wsId, id) {
+  const ws = (state.workspaces || []).find((w) => w.id === wsId) || state.workspace;
+  const detailKey = ws ? workspaceIdentityKey(ws, workspaceToken(ws)) : null;
+  const lists = [
+    state.workspaceLists && state.workspaceLists[wsId],
+    state.lastList,
+    detailKey ? workspaceDetailLists.get(detailKey) : null,
+  ];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    const row = list.find((r) => r && r.id === id);
+    if (row) row.active = true;
+  }
+}
+
 /* 恢复（resume）一个历史会话：POST /api/sessions {id} 建回活跃会话后打开。
    wsId 是发起恢复的服务器（调用方在发起时捕获，不能是 POST await 期间的
    实时激活服务器）；POST 成功后必须重新校验 epoch 与 wsId 才打开——否则
@@ -612,8 +630,12 @@ async function resumeSession(wsId, id, epoch, timeoutMs) {
     const s = await res.json();
     if (claimed !== sessionOpenEpoch) return;    // 期间有更新的打开/切换：过期恢复丢弃
     if (state.workspace.id !== wsId) return;     // 发起恢复的服务器已不是激活的：不在这里打开
-    // timeoutMs（深链恢复路径传入）透传给恢复后打开的 history：深链的
-    // 有界超时覆盖整个恢复生命周期；普通恢复不传 → 无超时，语义不变。
+    // 恢复成功即新的 live 证据：先同步缓存行，openWith 才会走 live web
+    // attach（#142）；epoch/workspace 守卫仍在其上，陈旧恢复不会改缓存。
+    markSessionLive(wsId, s.id);
+    // timeoutMs（深链恢复路径传入）仍透传给 openSession：恢复后的 live
+    // web attach 不读 /history；历史路径的有界超时语义不变（普通恢复不传
+    // → 无超时）。
     openSession(s.id, undefined, claimed, timeoutMs);
   } catch (e) {
     setBanner("⚠ 恢复会话失败：" + e.message);
@@ -1337,13 +1359,13 @@ async function wakeChatRefWatch() {
       return;
     }
     if (data.state === "nothing") {
-      setBanner("这个会话没有可检查的 PR / issue");
+      setBanner("当前没有可检查的链接，已停止监视的链接可手动刷新后重试");
       return;
     }
     const parts = [];
     if (data.checked) parts.push("已检查 " + data.checked + " 项");
     if (data.baselines) parts.push("建立基线 " + data.baselines + " 项");
-    if (data.changed) parts.push("检测到变更，已通知 agent");
+    if (data.changed) parts.push("检测到变更，已将变更通知加入队列");
     else if (data.checked > data.baselines) parts.push("未发现新变更");
     if (data.failed) parts.push(data.failed + " 项检查失败");
     if (data.state === "rate-limited") {
