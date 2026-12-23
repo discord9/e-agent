@@ -1314,39 +1314,51 @@ async function refreshAllChatRefStatuses() {
   }
 }
 
-/* 👁 手动发起一次变更检查。服务端负责发送变更通知，前端不轮询结果。 */
+/* 👁 等待这次检查的回执；受理不等于完成，不轮询或重复唤醒。 */
 async function wakeChatRefWatch() {
   const st = state.sessionRefs;
   if (!st || st.supported !== true || st.checking) return;
-  const id = st.id;
+  const current = () => state.sessionRefs === st && st.id === state.sessionId
+    && st.wsId === state.workspace.id;
+  if (!current()) return;
   st.checking = true;
   renderChatRefs();
   try {
-    const res = await api("/api/sessions/" + encodeURIComponent(id) + "/refs/watch", {
+    const res = await api("/api/sessions/" + encodeURIComponent(st.id) + "/refs/watch?wait=1", {
       method: "POST",
     });
     const text = await res.text();
-    let data = {};
-    try { data = text ? JSON.parse(text) : {}; } catch (_e) { data = {}; }
+    if (!current()) return;
+    let data;
+    try { data = JSON.parse(text); } catch (_e) { data = {}; }
     if (!res.ok) throw new Error(data.error || text || ("HTTP " + res.status));
+    if (data.state === "pending" || data.state === "woken") {
+      setBanner("检查已受理，尚未收到完成结果");
+      return;
+    }
+    if (data.state === "nothing") {
+      setBanner("这个会话没有可检查的 PR / issue");
+      return;
+    }
+    const parts = [];
+    if (data.checked) parts.push("已检查 " + data.checked + " 项");
+    if (data.baselines) parts.push("建立基线 " + data.baselines + " 项");
+    if (data.changed) parts.push("检测到变更，已通知 agent");
+    else if (data.checked > data.baselines) parts.push("未发现新变更");
+    if (data.failed) parts.push(data.failed + " 项检查失败");
     if (data.state === "rate-limited") {
       const until = data.until ? new Date(data.until * 1000).toLocaleTimeString() : "";
-      setBanner("检查已限流" + (until ? "，到 " + until + " 后请手动重试" : "，请稍后手动重试"), true);
-    } else if (data.state === "nothing") {
-      setBanner("这个会话没有可检查的 PR / issue");
-    } else {
-      setBanner("已请求检查一次 PR / issue 变更");
+      parts.push("检查已限流" + (until ? "，到 " + until + " 后请手动重试" : "，请稍后手动重试"));
+    } else if (!["completed", "partial", "failed"].includes(data.state) || !parts.length) {
+      throw new Error("未收到有效的检查结果");
     }
+    setBanner(parts.join("；"), data.state !== "completed");
+    if (data.checked || data.failed) requestChatRefStatusCatchUp(st.id);
   } catch (e) {
-    // 409 这类「没有监视器可叫醒」走同一条瞬时提示，绝不弹 alert。
-    setBanner("立即检查失败：" + ((e && e.message) || e), true);
+    if (current()) setBanner("立即检查失败：" + ((e && e.message) || e), true);
   } finally {
-    if (state.sessionRefs === st) {
-      st.checking = false;
-      renderChatRefs();
-      // 只读一次当前缓存，不再发起另一次 GitHub 查询。
-      fetchChatRefStatuses(id);
-    }
+    st.checking = false;
+    if (current()) renderChatRefs();
   }
 }
 
@@ -2282,7 +2294,7 @@ function renderChatRefs() {
   // 👁 检查变更，↻ 刷新状态。
   const watch = el("button", "chat-ref-watch", st.checking ? "…" : "👁");
   watch.type = "button";
-  watch.title = "立即检查一次 PR / issue 变更（不会自动轮询）";
+  watch.title = "立即检查一次 PR / issue 变更（首次建立基线，发现变化时通知 agent）";
   watch.setAttribute("aria-label", "立即检查");
   watch.disabled = !!st.checking;
   watch.addEventListener("click", () => wakeChatRefWatch());

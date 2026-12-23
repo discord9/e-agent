@@ -328,14 +328,18 @@ async def run_refs_chips(c):
 
     c.sessions = sessions_payload
     watches = []
+    release_watch = asyncio.Event()
+    watch_result = {"state": "completed", "checked": 2, "baselines": 2,
+                    "failed": 0, "changed": False}
 
     async def on_watch(route, url, method):
         watches.append(url)
-        return await route.fulfill(status=202, content_type="application/json",
-                                   body=json.dumps({"state": "woken"}))
+        await release_watch.wait()
+        return await route.fulfill(status=200, content_type="application/json",
+                                   body=json.dumps(watch_result))
 
     c.extra_handlers = [
-        (lambda url, method: method == "POST" and url.endswith("/refs/watch"), on_watch),
+        (lambda url, method: method == "POST" and url.split("?")[0].endswith("/refs/watch"), on_watch),
         (lambda url, method: method == "GET" and url.split("?")[0].endswith("/refs/status"),
          on_status),
         (lambda url, method: method == "GET" and url.split("?")[0].endswith("/refs"),
@@ -911,23 +915,45 @@ async def run_refs_chips(c):
             req_brief(reqs[before:]))
     before = len(reqs)
     await c.page.locator(".chat-ref-watch").click()
+    await wait_py(lambda: len(watches) == 1)
+    c.check("👁 等待完成回执，未提前读取缓存",
+            len(watches) == 1 and watches[0].endswith("/refs/watch?wait=1")
+            and len(reqs) == before and await c.page.locator(".chat-ref-watch").is_disabled(),
+            str(watches))
+    release_watch.set()
     await c.page.wait_for_function("() => !state.sessionRefs.checking")
     await wait_py(lambda: len(reqs) > before)
-    c.check("👁 仅一次 POST 检查，随后只读缓存",
-            len(watches) == 1 and reqs[before:] == [{"sid": MAIN, "cache_only": True, "refresh": False}],
+    c.check("👁 报告基线，随后只读缓存一次",
+            "建立基线 2 项" in await c.page.locator("#bannerText").text_content()
+            and reqs[before:] == [{"sid": MAIN, "cache_only": True, "refresh": False}],
             req_brief(reqs[before:]))
+    await c.page.mouse.click(640, 630)  # 横幅改变布局时，移开指针关闭悬浮详情。
+    watch_result.update(state="partial", checked=1, baselines=0, failed=1, changed=True)
+    await c.page.locator(".chat-ref-watch").click()
+    await c.page.wait_for_function("() => !state.sessionRefs.checking")
+    await wait_py(lambda: len(reqs) == before + 2)
+    message = await c.page.locator("#bannerText").text_content()
+    c.check("👁 部分失败不掩盖已通知的变更",
+            "1 项检查失败" in message and "已通知 agent" in message, message)
+    await c.page.mouse.click(640, 630)
+    release_watch.clear()
+    await c.page.locator(".chat-ref-watch").click()
+    await wait_py(lambda: len(watches) == 3)
     before = len(reqs)
     await c.page.locator("#sidebarTree .tree-row", has_text="只有普通链接").first \
         .locator(".tree-id").click()
     await c.page.wait_for_function("() => state.sessionId === 'chips-plain'")
     await c.page.wait_for_function(
         "n => document.querySelectorAll('.chat-ref-chip').length === n", arg=len(PLAIN_REFS))
+    await c.ev("() => setBanner('new-session')")
+    release_watch.set()
     await c.ev("stopSSE()")
     polls_before = polls["n"]
     ticked = await wait_py(lambda: polls["n"] >= polls_before + 2)
     switched_reqs = reqs[before:]
     c.check("切换会话后状态只发 cache_only（首读及可能的 SSE 建连补读），不随列表轮询发请求",
-            ticked and len(watches) == 1
+            ticked and len(watches) == 3
+            and "1 项检查失败" not in await c.page.locator("#bannerText").text_content()
             and 1 <= len(switched_reqs) <= 2
             and all(r == {"sid": PLAIN, "cache_only": True, "refresh": False}
                     for r in switched_reqs),
@@ -1021,7 +1047,7 @@ async def run_refs_chips_hint(c):
     c.sessions = HINT_SESSIONS
     c.history = {"entries": [], "next_before_seq": None}
     c.extra_handlers = [
-        (lambda url, method: method == "POST" and url.endswith("/refs/watch"), on_watch),
+        (lambda url, method: method == "POST" and url.split("?")[0].endswith("/refs/watch"), on_watch),
         (lambda url, method: method == "GET" and url.split("?")[0].endswith("/events"),
          on_events),
         (lambda url, method: method == "GET" and url.split("?")[0].endswith("/refs/status"),
