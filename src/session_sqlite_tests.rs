@@ -944,6 +944,7 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             after: None,
             after_event_time: None,
             exact_seq: None,
+            kind: None,
             limit: 2,
         })
         .await
@@ -960,6 +961,7 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             after: Some((session.workspace_id.clone(), session.session_id.clone(), 6)),
             after_event_time: None,
             exact_seq: None,
+            kind: None,
             limit: 4,
         })
         .await
@@ -979,6 +981,7 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             after: None,
             after_event_time: None,
             exact_seq: None,
+            kind: None,
             limit: 4,
         })
         .await
@@ -995,6 +998,7 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             after: None,
             after_event_time: None,
             exact_seq: Some(9),
+            kind: None,
             limit: 1,
         })
         .await
@@ -1060,6 +1064,7 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             after: None,
             after_event_time: None,
             exact_seq: None,
+            kind: None,
             limit: 4,
         })
         .await
@@ -1079,6 +1084,7 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             after: None,
             after_event_time: None,
             exact_seq: None,
+            kind: None,
             limit: 4,
         })
         .await
@@ -1099,6 +1105,7 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             after: None,
             after_event_time: None,
             exact_seq: None,
+            kind: None,
             limit: 4,
         })
         .await
@@ -1119,6 +1126,7 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             after: None,
             after_event_time: None,
             exact_seq: None,
+            kind: None,
             limit: 4,
         })
         .await
@@ -1137,6 +1145,7 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             after: None,
             after_event_time: None,
             exact_seq: None,
+            kind: None,
             limit: 4,
         })
         .await
@@ -1184,6 +1193,7 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             after: None,
             after_event_time: None,
             exact_seq: None,
+            kind: None,
             limit: 4,
         })
         .await
@@ -1207,6 +1217,7 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             after: None,
             after_event_time: None,
             exact_seq: None,
+            kind: None,
             limit: 4,
         })
         .await
@@ -1227,6 +1238,7 @@ async fn history_query_search_is_literal_and_ignores_unselected_bad_json() {
             after: None,
             after_event_time: None,
             exact_seq: None,
+            kind: None,
             limit: 4,
         })
         .await
@@ -1258,6 +1270,7 @@ async fn history_query_pages_logical_entries_across_superseded_versions() {
                     after: arguments_after.clone(),
                     after_event_time: None,
                     exact_seq: None,
+                    kind: None,
                     limit,
                 })
                 .await
@@ -1330,6 +1343,7 @@ async fn history_query_finds_background_completion_output_and_label() {
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
+                kind: None,
                 limit: 4,
             })
             .await
@@ -1392,6 +1406,7 @@ async fn history_query_separates_assistant_content_from_tool_call_name() {
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
+                kind: None,
                 limit: 4,
             })
             .await

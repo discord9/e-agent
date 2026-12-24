@@ -344,6 +344,17 @@ newest, identical payloads at one timestamp fold, divergent ones are an error. "
 holds only in a **fixed snapshot**: a write between pages can appear behind the cursor; for a stable
 walk re-read from the start.
 
+`list`/`search` also take an optional single `kind` (`read` does not): it keeps only hits of one kind, matched
+verbatim against the same lowercase values a hit's `kind` reports (the tool schema enumerates them). It filters
+**before** `limit`, so `list` with `kind` and no `query` returns that kind's newest N entries **within one session**
+(e.g. the last 5 `user` turns of the current session); wider scopes (`workspace`, `global`) keep the row order the
+store already returns — the filter never re-sorts a page. `search` with `kind` only narrows what `query` may match.
+The page byte budget is unchanged (a page may hold fewer hits than `limit` and still carry `next_cursor`), and on
+Greptime and JSONL the filter spends the same bounded candidate scan window, whose exhaustion stays an explicit
+error rather than a short page. `next_cursor` continues only the same `kind` (a cursor reused with a different or
+missing `kind` is rejected), an unknown kind is an explicit error naming the accepted ones, and omitting `kind`
+behaves exactly as before.
+
 `read` returns the entry body (completion `output`, message text). A body over 8 KiB that is one persisted
 field of the CURRENT session's entry is served head+tail with a `read_output ref=…`; any other long body (other
 session, or several fields) returns whole as `text` with a `note`, because refs resolve only against the
@@ -757,6 +768,10 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
   per-channel tolerance/threshold knob, change list beyond one bounding box, animated/multi-frame
   comparison, EXIF/color-profile normalization, alpha compositing, automatic diff attachment, or new
   per-workspace storage — the global image cache is only read and written for a processed result.
+- History `kind` is one value from the hit-`kind` vocabulary: no multi-kind lists, exclusions, aliases
+  (`tool_call`/`tool_result` are not kinds — a hit reports `tool`), role-by-tool-name filtering, or new kinds
+  beyond what a hit already reports. It never changes `read`, the stored format, the search projection, or the
+  row order of a wider scope.
 - Web image input has no separate upload endpoint, no base64/bytes in session persistence, no
   client-supplied hash trust, and no image-bearing answers (`call_id`/`answers`).
 - Windows support is narrower than Linux (see [Safety boundaries](#safety-boundaries)).

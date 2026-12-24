@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use crate::agent::{Message, SessionEntry, Tool, ToolOutput, ToolSpec};
 use crate::output_receipt::FieldId;
 use crate::session_store::{
-    HISTORY_SCAN_MAX_ROWS, HistoryEntry, HistoryQuery, HistoryWindowExhausted, SessionStore,
-    derive_workspace_id,
+    HISTORY_KIND_NAMES, HISTORY_SCAN_MAX_ROWS, HistoryEntry, HistoryKind, HistoryQuery,
+    HistoryWindowExhausted, SessionStore, derive_workspace_id, hit_kind,
 };
 
 pub const HISTORY_DEFAULT_LIMIT: usize = 20;
@@ -52,7 +52,7 @@ impl Tool for History {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "history".into(),
-            description: "Read logical transcripts. Per action: `read` requires `seq` and only `session` scope; `search` requires `query`; `limit` and `cursor` apply only to `list`/`search`. An omitted `scope` means `session`; omitted `workspace_id`/`session_id` default to the current workspace/session (in session scope, a `workspace_id` other than the current workspace requires `session_id`). `list`/`search` return lightweight hits — `workspace_id`, `session_id`, `seq`, `kind` and a bounded `snippet` — plus `next_cursor`; the body is one `read` away, so pass the hit's `workspace_id`, `session_id` and `seq` to `read`, which reads exactly that entry and never substitutes another workspace's row. Only when `workspace_id` is omitted does `read` fall back: the current workspace first, then a store-wide lookup by session and that exact `seq`, which reports an ambiguity error instead of choosing one when several workspaces hold it. A page can carry fewer hits than `limit` and still have `next_cursor` (the page is byte-budgeted and snippets shrink first): keep paging until `next_cursor` is null. `read` returns the entry body (a background completion's `output`, a message's text). A body over 8 KiB that IS a single persisted field of the CURRENT session's entry is served head+tail with a `read_output ref=…` that pages the rest; any other long body — another session's, or a projection of several fields — is returned whole as `text` with a `note`, because `read_output` refs only resolve against this session. `global` searches this configured store only. `search` matches `query` literally and case-sensitively over User content, Assistant text and tool calls (tool name plus the unparsed argument JSON), Notice text, and background-completion output and label; it does not search tool results, reasoning, compaction summaries, or other fields. A search is bounded to 60 seconds and to a fixed scan window: a timeout or an exhausted window is an explicit error, never an empty or partial result.".into(),
+            description: "Read logical transcripts. Per action: `read` requires `seq` and only `session` scope; `search` requires `query`; `limit` and `cursor` apply only to `list`/`search`. An omitted `scope` means `session`; omitted `workspace_id`/`session_id` default to the current workspace/session (in session scope, a `workspace_id` other than the current workspace requires `session_id`). `list`/`search` return lightweight hits — `workspace_id`, `session_id`, `seq`, `kind` and a bounded `snippet` — plus `next_cursor`; the body is one `read` away, so pass the hit's `workspace_id`, `session_id` and `seq` to `read`, which reads exactly that entry and never substitutes another workspace's row. Only when `workspace_id` is omitted does `read` fall back: the current workspace first, then a store-wide lookup by session and that exact `seq`, which reports an ambiguity error instead of choosing one when several workspaces hold it. A page can carry fewer hits than `limit` and still have `next_cursor` (the page is byte-budgeted and snippets shrink first): keep paging until `next_cursor` is null. `read` returns the entry body (a background completion's `output`, a message's text). A body over 8 KiB that IS a single persisted field of the CURRENT session's entry is served head+tail with a `read_output ref=…` that pages the rest; any other long body — another session's, or a projection of several fields — is returned whole as `text` with a `note`, because `read_output` refs only resolve against this session. `global` searches this configured store only. `search` matches `query` literally and case-sensitively over User content, Assistant text and tool calls (tool name plus the unparsed argument JSON), Notice text, and background-completion output and label; it does not search tool results, reasoning, compaction summaries, or other fields. A search is bounded to 60 seconds and to a fixed scan window: a timeout or an exhausted window is an explicit error, never an empty or partial result. `kind` (`list`/`search` only, never `read`) keeps only hits of ONE kind — the same lowercase value a hit's `kind` shows, with the accepted values enumerated in the schema. It filters BEFORE `limit`: with no `query`, `list` in the `session` scope returns that kind's newest N hits (the newest-N guarantee is scoped to one session); wider scopes keep the order the store already returns, because the filter never re-sorts a page. The page byte budget still applies, so a page can carry fewer hits than `limit` and a `next_cursor`; on Greptime and JSONL the filter spends the same bounded candidate scan window (an exhausted window is an explicit error, never a short page). A cursor continues only the same `kind`: reusing one with a different or missing `kind` is an error. An unknown kind is an error naming the accepted ones.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -75,6 +75,11 @@ impl Tool for History {
                         "minimum": 1,
                         "maximum": 100,
                         "description": "`list`/`search` only: maximum hits per page (default 20)."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": known_kinds(),
+                        "description": "`list`/`search` only: keep only hits of this kind (exactly a hit's `kind`, lowercase). Filtered before `limit`."
                     },
                     "scope": {
                         "type": "string",
@@ -99,6 +104,13 @@ impl Tool for History {
     }
 }
 
+/// Every accepted `kind` value, straight from the one vocabulary a hit's
+/// `kind` also comes from (so the schema, the error text and the filter can
+/// never drift apart).
+fn known_kinds() -> Vec<&'static str> {
+    HISTORY_KIND_NAMES.to_vec()
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Scope {
@@ -117,6 +129,13 @@ struct Cursor {
     /// carry kilobytes of needle text into a byte-budgeted response.
     #[serde(default)]
     query_hash: Option<String>,
+    /// The `kind` this page was filtered by: a cursor continues exactly the
+    /// filter that produced it, never a different (or unfiltered) walk.
+    /// Omitted when there was no filter, so an unfiltered cursor keeps the
+    /// exact shape it always had and a cursor written before this field
+    /// existed still deserializes (and still matches an unfiltered request).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
     after_workspace: String,
     after_session: String,
     after_seq: i64,
@@ -129,6 +148,7 @@ struct Args {
     limit: usize,
     seq: Option<i64>,
     query: Option<String>,
+    kind: Option<HistoryKind>,
     scope: Option<Scope>,
     workspace_id: Option<String>,
     session_id: Option<String>,
@@ -254,6 +274,7 @@ async fn execute_scoped(
             || cursor.workspace_id != workspace_id
             || cursor.session_id != session_id
             || cursor.query_hash != query_digest(args.query.as_deref())
+            || cursor.kind.as_deref() != args.kind.map(|kind| kind.name)
         {
             return Err("history cursor does not match this request".into());
         }
@@ -283,6 +304,7 @@ async fn execute_scoped(
                 workspace_id: workspace_id.clone(),
                 session_id: session_id.clone(),
                 query: args.query.clone(),
+                kind: args.kind,
                 after: cursor.as_ref().map(|c| {
                     (
                         c.after_workspace.clone(),
@@ -346,6 +368,11 @@ async fn execute_scoped(
                     scanned += 1;
                     if scanned > HISTORY_SCAN_MAX_ROWS {
                         return Err(window_exhausted(scanned));
+                    }
+                    // Filtered BEFORE search and page fill, matching the SQL
+                    // backends' filter-before-limit behavior.
+                    if args.kind.is_some_and(|kind| hit_kind(entry) != kind.name) {
+                        continue;
                     }
                     if args.action == "search"
                         && !searchable_content(entry).is_some_and(|text| {
@@ -445,6 +472,7 @@ async fn load_exact(
                 workspace_id,
                 session_id,
                 query: None,
+                kind: None,
                 after: None,
                 after_event_time: None,
                 exact_seq: Some(seq),
@@ -642,20 +670,6 @@ fn hit_value(entry: &HistoryEntry, query: Option<&str>, snippet_chars: usize) ->
     })
 }
 
-/// The `kind` a hit carries: the entry kind, refined to the message ROLE so a
-/// hit list says who said it instead of only "message".
-fn hit_kind(entry: &SessionEntry) -> &'static str {
-    match entry {
-        SessionEntry::Message { message } => match message {
-            Message::User { .. } => "user",
-            Message::Assistant(_) => "assistant",
-            Message::Tool { .. } => "tool",
-            Message::System { .. } => "system",
-        },
-        other => crate::session_store::entry_kind(other),
-    }
-}
-
 /// A VERBATIM window of `text` around the actual match, at most `max_chars`
 /// CHARACTERS, with `…` on each side that was elided.
 ///
@@ -752,6 +766,7 @@ fn next_cursor_for(
             workspace_id: workspace_id.clone(),
             session_id: session_id.clone(),
             query_hash: query_digest(args.query.as_deref()),
+            kind: args.kind.map(|kind| kind.name.to_owned()),
             after_workspace: entry.workspace_id.clone(),
             after_session: entry.session_id.clone(),
             after_seq: entry.seq,
@@ -850,6 +865,7 @@ fn parse_arguments(arguments: &Value) -> Result<Args, String> {
         "list" => &[
             "action",
             "limit",
+            "kind",
             "scope",
             "workspace_id",
             "session_id",
@@ -860,6 +876,7 @@ fn parse_arguments(arguments: &Value) -> Result<Args, String> {
             "action",
             "query",
             "limit",
+            "kind",
             "scope",
             "workspace_id",
             "session_id",
@@ -915,6 +932,25 @@ fn parse_arguments(arguments: &Value) -> Result<Args, String> {
                 .ok_or("history `query` must be a non-empty string")
         })
         .transpose()?;
+    // Exactly one of the schema's lowercase values, matched verbatim — the
+    // schema `enum` and this check accept the same set, so anything else
+    // (another case, padding, an unknown word) is a tool error naming the
+    // accepted ones, never a silently empty page.
+    let kind = object
+        .get("kind")
+        .map(|v| {
+            let raw = v
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("history `kind` must be a non-empty string")?;
+            HistoryKind::parse(raw).ok_or_else(|| {
+                format!(
+                    "unknown history kind `{raw}` (accepted kinds: {})",
+                    known_kinds().join(", ")
+                )
+            })
+        })
+        .transpose()?;
     if action == "read" && seq.is_none() {
         return Err("history read requires `seq` (an integer)".into());
     }
@@ -944,6 +980,7 @@ fn parse_arguments(arguments: &Value) -> Result<Args, String> {
         limit,
         seq,
         query,
+        kind,
         scope,
         workspace_id,
         session_id,
@@ -2067,7 +2104,7 @@ mod tests {
                 (ws_b.clone(), "z".into(), 0)
             ]
         );
-        let second_page: Value = serde_json::from_str(&execute(&current, &a, "same", &json!({"action":"search","scope":"global","query":"needle","limit":1,"cursor":serde_json::to_string(&Cursor { action: "search".into(), scope: Scope::Global, workspace_id: None, session_id: None, query_hash: query_digest(Some("needle")), after_workspace: ws_a.clone(), after_session: "same".into(), after_seq: 0, after_event_time: None }) .unwrap()})).await.unwrap()).unwrap();
+        let second_page: Value = serde_json::from_str(&execute(&current, &a, "same", &json!({"action":"search","scope":"global","query":"needle","limit":1,"cursor":serde_json::to_string(&Cursor { action: "search".into(), scope: Scope::Global, workspace_id: None, session_id: None, query_hash: query_digest(Some("needle")), kind: None, after_workspace: ws_a.clone(), after_session: "same".into(), after_seq: 0, after_event_time: None }) .unwrap()})).await.unwrap()).unwrap();
         assert!(!second_page["entries"].as_array().unwrap().is_empty());
         let selected: Value = serde_json::from_str(&execute(&current,&a,"same",&json!({"action":"read","scope":"session","workspace_id":ws_b,"session_id":"same","seq":0})).await.unwrap()).unwrap();
         assert_eq!(selected["text"], "needle b0");
@@ -2846,6 +2883,7 @@ mod tests {
                     workspace_id: Some(long_workspace.clone()),
                     session_id: None,
                     query_hash: query_digest(Some("needle")),
+                    kind: None,
                     after_workspace: entry.workspace_id.clone(),
                     after_session: entry.session_id.clone(),
                     after_seq: entry.seq,
@@ -2883,5 +2921,613 @@ mod tests {
             "the single oversized hit is still returned, with its snippet"
         );
         assert!(value["entries"][0]["snippet"].is_string());
+    }
+
+    fn tool_result(content: &str) -> SessionEntry {
+        SessionEntry::Message {
+            message: Message::Tool {
+                call_id: "call".into(),
+                name: "bash".into(),
+                content: content.into(),
+                images: vec![],
+                is_error: false,
+                synthetic: false,
+            },
+        }
+    }
+
+    /// Every kind interleaved (`index % 4`), every payload carrying `needle`: a
+    /// kind filter has to skip the other three quarters of the rows, so a page
+    /// that filtered AFTER `limit` would come back short or empty.
+    fn interleaved_kinds(count: usize) -> Vec<SessionEntry> {
+        (0..count)
+            .map(|index| match index % 4 {
+                0 => user(&format!("needle user {index}")),
+                1 => assistant(&format!("needle assistant {index}")),
+                2 => tool_result(&format!("needle tool {index}")),
+                _ => notice(&format!("needle notice {index}")),
+            })
+            .collect()
+    }
+
+    /// The tool-error text for an argument object (a `Result` whose `Ok` side
+    /// carries no `Debug`).
+    fn parse_error(value: &Value) -> String {
+        match parse_arguments(value) {
+            Ok(_) => panic!("expected a tool error for {value}"),
+            Err(error) => error,
+        }
+    }
+
+    fn hit_seqs(value: &Value) -> Vec<i64> {
+        value["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| hit["seq"].as_i64().unwrap())
+            .collect()
+    }
+
+    /// One `history` call, parsed. Replaces the repeated `execute(..).await`
+    /// plus `serde_json::from_str` chain in the tests below.
+    async fn run(
+        store: &SessionStore,
+        root: &std::path::Path,
+        session: &str,
+        arguments: &Value,
+    ) -> Value {
+        serde_json::from_str(&execute(store, root, session, arguments).await.unwrap()).unwrap()
+    }
+
+    /// Follow a page's own `next_cursor` to the end and return every hit's
+    /// `(seq, kind)`, so a test only has to say what it seeded.
+    async fn walk_pages(
+        store: &SessionStore,
+        root: &std::path::Path,
+        session: &str,
+        mut arguments: Value,
+    ) -> Vec<(i64, String)> {
+        let mut found = Vec::new();
+        let mut pages = 0;
+        loop {
+            let value = run(store, root, session, &arguments).await;
+            pages += 1;
+            assert!(pages <= 8, "paging must terminate");
+            for hit in value["entries"].as_array().unwrap() {
+                found.push((
+                    hit["seq"].as_i64().unwrap(),
+                    hit["kind"].as_str().unwrap().to_owned(),
+                ));
+            }
+            if value["next_cursor"].is_null() {
+                return found;
+            }
+            arguments["cursor"] = value["next_cursor"].clone();
+        }
+    }
+
+    /// The accepted `kind` values are the schema `enum` verbatim — matched
+    /// exactly, so another case or padding is an error like any unknown word —
+    /// and `read` has no `kind` at all.
+    #[test]
+    fn kind_is_one_known_lowercase_value_and_read_rejects_it() {
+        let listed = History.spec().parameters["properties"]["kind"]["enum"].clone();
+        assert_eq!(listed, json!(HISTORY_KIND_NAMES));
+        for name in HISTORY_KIND_NAMES {
+            let kind = HistoryKind::parse(name).unwrap();
+            let list = parse_arguments(&json!({"action": "list", "kind": name})).unwrap();
+            assert_eq!(list.kind, Some(kind), "{name}");
+            let search =
+                parse_arguments(&json!({"action": "search", "query": "x", "kind": name})).unwrap();
+            assert_eq!(search.kind, Some(kind), "{name}");
+        }
+        // A value no hit can report is an explicit error naming the accepted
+        // ones — never a silently empty page — and so is another case or
+        // padding: the value is matched verbatim.
+        for (value, literal) in [
+            ("tool_call", "tool_call"),
+            (" User ", " User "),
+            ("User", "User"),
+        ] {
+            let error = parse_error(&json!({"action": "search", "query": "x", "kind": value}));
+            assert!(
+                error.contains(&format!("unknown history kind `{literal}`")),
+                "{error}"
+            );
+            for name in HISTORY_KIND_NAMES {
+                assert!(error.contains(name), "`{name}` missing: {error}");
+            }
+        }
+        assert!(parse_arguments(&json!({"action": "list", "kind": ""})).is_err());
+        assert!(parse_arguments(&json!({"action": "list", "kind": 7})).is_err());
+        assert!(parse_arguments(&json!({"action": "list", "kind": ["user"]})).is_err());
+        assert!(parse_arguments(&json!({"action": "search", "query": "x", "kind": null})).is_err());
+        // `read` never gains a `kind` (its semantics are unchanged).
+        let error = parse_error(&json!({"action": "read", "seq": 1, "kind": "user"}));
+        assert!(error.contains("unknown field `kind`"), "{error}");
+    }
+
+    /// `list` with a `kind` and NO query: that kind's newest entries, found
+    /// through newer noise. Filtered BEFORE `limit`, so every page is full (a
+    /// limit-then-filter walk would come back short or empty), and paging with
+    /// the cursor neither repeats nor skips a match across the noise. Wider
+    /// scopes keep the store's own order — here, session keys ascending with
+    /// the newest entry first inside each session.
+    #[tokio::test]
+    async fn kind_filter_lists_the_newest_entries_of_one_kind_through_noise() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::Jsonl;
+        store
+            .append(temp.path(), "noisy", &interleaved_kinds(61))
+            .await
+            .unwrap();
+        // Without `kind` nothing changed: the two newest entries, any kind.
+        let latest = run(
+            &store,
+            temp.path(),
+            "noisy",
+            &json!({"action":"list","limit":2}),
+        )
+        .await;
+        assert_eq!(hit_seqs(&latest), vec![60, 59]);
+
+        let first = run(
+            &store,
+            temp.path(),
+            "noisy",
+            &json!({"action":"list","kind":"user","limit":2}),
+        )
+        .await;
+        assert_eq!(
+            hit_seqs(&first),
+            vec![60, 56],
+            "the two newest `user` entries, not a page trimmed by the noise"
+        );
+        assert!(
+            first["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|hit| hit["kind"] == json!("user"))
+        );
+        assert!(
+            first["entries"][0]["snippet"]
+                .as_str()
+                .unwrap()
+                .contains("needle user 60")
+        );
+
+        let walked = walk_pages(
+            &store,
+            temp.path(),
+            "noisy",
+            json!({"action":"list","kind":"user","limit":2}),
+        )
+        .await;
+        assert_eq!(
+            walked.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            (0..16).map(|page| 60 - 4 * page).collect::<Vec<_>>()
+        );
+        assert!(walked.iter().all(|(_, kind)| kind.as_str() == "user"));
+
+        // Workspace scope: the kind filter pages across sessions in the
+        // store's existing order instead of merging them into a newest-first.
+        store
+            .append(
+                temp.path(),
+                "second",
+                &[
+                    user("needle user b0"),
+                    notice("noise b1"),
+                    user("needle user b2"),
+                ],
+            )
+            .await
+            .unwrap();
+        let wide = walk_pages(
+            &store,
+            temp.path(),
+            "noisy",
+            json!({"action":"list","scope":"workspace","kind":"user","limit":3}),
+        )
+        .await;
+        let mut expected = (0..16).map(|page| 60 - 4 * page).collect::<Vec<_>>();
+        expected.extend([2, 0]);
+        assert_eq!(
+            wide.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            expected,
+            "`noisy` (session key ascending) then `second`, newest first in each"
+        );
+        assert!(wide.iter().all(|(_, kind)| kind.as_str() == "user"));
+    }
+
+    /// `search` with a `kind` only narrows: the needle matches the same
+    /// projection, it just has to be a hit of that kind — a kind filter can
+    /// neither invent a match for a kind `search` never indexes (tool results)
+    /// nor turn "no match" into an error.
+    #[tokio::test]
+    async fn search_with_kind_matches_only_that_kind() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::Jsonl;
+        store
+            .append(temp.path(), "kindsearch", &interleaved_kinds(4))
+            .await
+            .unwrap();
+        // Without a `kind`, search still skips the tool result (its content is
+        // not part of the search projection): the three searchable kinds.
+        let all = run(
+            &store,
+            temp.path(),
+            "kindsearch",
+            &json!({"action":"search","query":"needle"}),
+        )
+        .await;
+        assert_eq!(hit_seqs(&all), vec![3, 1, 0]);
+
+        let notices = run(
+            &store,
+            temp.path(),
+            "kindsearch",
+            &json!({"action":"search","query":"needle","kind":"notice"}),
+        )
+        .await;
+        assert_eq!(hit_seqs(&notices), vec![3]);
+        assert_eq!(notices["entries"][0]["snippet"], json!("needle notice 3"));
+        assert!(notices["next_cursor"].is_null());
+
+        let users = run(
+            &store,
+            temp.path(),
+            "kindsearch",
+            &json!({"action":"search","query":"needle","kind":"user"}),
+        )
+        .await;
+        assert_eq!(hit_seqs(&users), vec![0]);
+
+        // Tool results stay out of the search projection: a `kind` filter
+        // cannot reach them, and an empty match set is a normal empty page.
+        let tools = run(
+            &store,
+            temp.path(),
+            "kindsearch",
+            &json!({"action":"search","query":"needle","kind":"tool"}),
+        )
+        .await;
+        assert!(tools["entries"].as_array().unwrap().is_empty());
+        assert!(tools["next_cursor"].is_null());
+    }
+
+    /// A cursor continues exactly the filter that produced it: reusing it with
+    /// another kind, with no kind, or a kind-less cursor under a kind is
+    /// rejected instead of silently walking a different result set.
+    #[tokio::test]
+    async fn cursor_is_bound_to_the_kind_filter() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::Jsonl;
+        store
+            .append(temp.path(), "kinds", &interleaved_kinds(6))
+            .await
+            .unwrap();
+        let page = run(
+            &store,
+            temp.path(),
+            "kinds",
+            &json!({"action":"list","kind":"user","limit":1}),
+        )
+        .await;
+        assert_eq!(hit_seqs(&page), vec![4]);
+        let cursor = page["next_cursor"].as_str().unwrap().to_owned();
+
+        for arguments in [
+            json!({"action":"list","kind":"notice","limit":1,"cursor":cursor.clone()}),
+            json!({"action":"list","limit":1,"cursor":cursor.clone()}),
+        ] {
+            let error = execute(&store, temp.path(), "kinds", &arguments)
+                .await
+                .unwrap_err();
+            assert!(
+                error.contains("does not match this request"),
+                "a cursor from another kind must be rejected, got: {error}"
+            );
+        }
+
+        let plain = run(
+            &store,
+            temp.path(),
+            "kinds",
+            &json!({"action":"list","limit":1}),
+        )
+        .await;
+        let plain_cursor = plain["next_cursor"].as_str().unwrap().to_owned();
+        let error = execute(
+            &store,
+            temp.path(),
+            "kinds",
+            &json!({"action":"list","kind":"user","limit":1,"cursor":plain_cursor}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.contains("does not match this request"),
+            "an unfiltered cursor must not be adoptable by a kind filter, got: {error}"
+        );
+
+        // The page's own cursor keeps walking the same kind.
+        let next = run(
+            &store,
+            temp.path(),
+            "kinds",
+            &json!({"action":"list","kind":"user","limit":1,"cursor":cursor}),
+        )
+        .await;
+        assert_eq!(hit_seqs(&next), vec![0]);
+        assert_eq!(next["entries"][0]["kind"], json!("user"));
+    }
+
+    /// Adding `kind` to the cursor must not disturb an unfiltered walk: the
+    /// cursor JSON keeps exactly the shape it always had (no `kind` key), and a
+    /// cursor written before the field existed still reads and continues the
+    /// same page chain.
+    #[tokio::test]
+    async fn an_unfiltered_cursor_keeps_its_shape_and_old_cursors_still_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = SessionStore::Jsonl;
+        let entries = (0..3)
+            .map(|index| notice(&format!("entry {index}")))
+            .collect::<Vec<_>>();
+        store.append(temp.path(), "shape", &entries).await.unwrap();
+        let page = run(
+            &store,
+            temp.path(),
+            "shape",
+            &json!({"action":"list","limit":2}),
+        )
+        .await;
+        assert_eq!(hit_seqs(&page), vec![2, 1]);
+        let cursor = page["next_cursor"].as_str().unwrap().to_owned();
+        assert!(
+            !cursor.contains("\"kind\""),
+            "an unfiltered cursor must not grow a `kind` field: {cursor}"
+        );
+        // A cursor written before `kind` existed is that same JSON (same
+        // fields, no `kind`): it still deserializes and continues the chain.
+        let workspace = derive_workspace_id(temp.path());
+        let legacy = json!({
+            "action": "list",
+            "scope": "session",
+            "workspace_id": workspace.as_str(),
+            "session_id": "shape",
+            "query_hash": null,
+            "after_workspace": workspace.as_str(),
+            "after_session": "shape",
+            "after_seq": 1,
+            "after_event_time": null,
+        })
+        .to_string();
+        let next = run(
+            &store,
+            temp.path(),
+            "shape",
+            &json!({"action":"list","limit":2,"cursor":legacy}),
+        )
+        .await;
+        assert_eq!(hit_seqs(&next), vec![0]);
+        assert!(next["next_cursor"].is_null());
+    }
+
+    /// SQLite pushes the kind filter into the SQL itself (the winner's
+    /// `entry_kind` column plus the message ROLE read from its payload), so
+    /// `LIMIT` counts matches only and a superseded version's kind can never
+    /// decide a page. With four kinds interleaved, a small page is still full,
+    /// paging reaches every match exactly once in `session`, `workspace` and
+    /// `global` scope, and a same-`seq` replacement is judged by its winner.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_kind_filter_applies_in_sql_before_the_page_limit() {
+        use crate::config::SessionBackend;
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("kind.db");
+        let root = temp.path().join("ws");
+        let other_root = temp.path().join("other");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&other_root).unwrap();
+        let backend = SessionBackend::Sqlite {
+            path: Some(db.to_str().unwrap().to_owned()),
+        };
+        let store = SessionStore::connect(&backend, &root, "kinds")
+            .await
+            .unwrap();
+        let mut entries = interleaved_kinds(40);
+        entries.push(SessionEntry::Message {
+            message: Message::System {
+                content: "system role".into(),
+            },
+        });
+        store.append(&root, "kinds", &entries).await.unwrap();
+        let other = SessionStore::connect(&backend, &other_root, "kinds")
+            .await
+            .unwrap();
+        other
+            .append(&other_root, "kinds", &[user("needle user o0")])
+            .await
+            .unwrap();
+
+        let invalid = store
+            .query_history(&HistoryQuery {
+                workspace_id: None,
+                session_id: Some("kinds".into()),
+                query: None,
+                kind: HistoryKind::parse("user"),
+                after: None,
+                after_event_time: None,
+                exact_seq: Some(0),
+                limit: 1,
+            })
+            .await;
+        assert!(
+            invalid
+                .unwrap_err()
+                .to_string()
+                .contains("exact_seq and kind")
+        );
+
+        let page = run(
+            &store,
+            &root,
+            "kinds",
+            &json!({"action":"list","kind":"user","limit":2}),
+        )
+        .await;
+        assert_eq!(
+            hit_seqs(&page),
+            vec![36, 32],
+            "the two newest `user` rows, not a page shortened by the noise"
+        );
+        assert!(
+            page["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|hit| hit["kind"] == json!("user"))
+        );
+        let walked = walk_pages(
+            &store,
+            &root,
+            "kinds",
+            json!({"action":"list","kind":"user","limit":5}),
+        )
+        .await;
+        assert_eq!(
+            walked.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            (0..10).map(|page| 36 - 4 * page).collect::<Vec<_>>()
+        );
+        assert!(walked.iter().all(|(_, kind)| kind.as_str() == "user"));
+
+        // The role refinement is real: `assistant`, `tool` and `system` are
+        // `entry_kind = 'message'` rows, distinguished only by the payload.
+        for (kind, seq) in [
+            ("assistant", 37),
+            ("tool", 38),
+            ("notice", 39),
+            ("system", 40),
+        ] {
+            let one = run(
+                &store,
+                &root,
+                "kinds",
+                &json!({"action":"list","kind":kind,"limit":1}),
+            )
+            .await;
+            assert_eq!(hit_seqs(&one), vec![seq], "{kind}");
+        }
+        // Search and kind compose: the needle is in every entry, the kind
+        // decides which rows may answer.
+        let notices = run(
+            &store,
+            &root,
+            "kinds",
+            &json!({"action":"search","query":"needle","kind":"notice","limit":2}),
+        )
+        .await;
+        assert_eq!(hit_seqs(&notices), vec![39, 35]);
+        // A kind with no rows is an empty page, never an error.
+        let none = run(
+            &store,
+            &root,
+            "kinds",
+            &json!({"action":"list","kind":"compaction"}),
+        )
+        .await;
+        assert!(none["entries"].as_array().unwrap().is_empty());
+        assert!(none["next_cursor"].is_null());
+
+        // A newer physical version of an existing `seq` wins: the stale
+        // `notice` form of seq 100 must NOT answer a `notice` filter, and the
+        // winning `user` form must answer a `user` filter.
+        let raw_db = turso::Builder::new_local(db.to_str().unwrap())
+            .build()
+            .await
+            .unwrap();
+        let raw = raw_db.connect().unwrap();
+        let workspace = derive_workspace_id(&root);
+        for (event_time_us, kind, payload) in [
+            (
+                1i64,
+                "notice",
+                serde_json::to_string(&notice("needle stale notice")).unwrap(),
+            ),
+            (
+                9_000_000_000_000_000i64,
+                "message",
+                serde_json::to_string(&user("needle winner user")).unwrap(),
+            ),
+        ] {
+            raw.execute(
+                "INSERT INTO session_entries (workspace_id,session_id,seq,event_time_us,entry_kind,payload) VALUES (?1,'kinds',100,?2,?3,?4)",
+                (
+                    workspace.as_str(),
+                    event_time_us,
+                    kind,
+                    payload.as_str(),
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        let winners = run(
+            &store,
+            &root,
+            "kinds",
+            &json!({"action":"list","kind":"user","limit":1}),
+        )
+        .await;
+        assert_eq!(hit_seqs(&winners), vec![100]);
+        let stale = run(
+            &store,
+            &root,
+            "kinds",
+            &json!({"action":"list","kind":"notice","limit":1}),
+        )
+        .await;
+        assert_eq!(
+            hit_seqs(&stale),
+            vec![39],
+            "the superseded notice at seq 100 is not a notice any more"
+        );
+
+        // Workspace scope: only this workspace, the same newest-first order.
+        let workspace_scope = walk_pages(
+            &store,
+            &root,
+            "kinds",
+            json!({"action":"list","scope":"workspace","kind":"user","limit":3}),
+        )
+        .await;
+        let mut expected = vec![100];
+        expected.extend((0..10).map(|page| 36 - 4 * page));
+        assert_eq!(
+            workspace_scope
+                .iter()
+                .map(|(seq, _)| *seq)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        // Global scope: both workspaces, every `user` row once — the page order
+        // across workspaces is the store's own, so only the set is asserted.
+        let global_scope = walk_pages(
+            &store,
+            &root,
+            "kinds",
+            json!({"action":"list","scope":"global","kind":"user","limit":3}),
+        )
+        .await;
+        assert!(global_scope.iter().all(|(_, kind)| kind.as_str() == "user"));
+        let mut global_hits = global_scope.iter().map(|(seq, _)| *seq).collect::<Vec<_>>();
+        assert_eq!(global_hits.len(), expected.len() + 1);
+        global_hits.sort_unstable_by(|a, b| b.cmp(a));
+        let mut expected_global = expected.clone();
+        expected_global.push(0);
+        expected_global.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(global_hits, expected_global);
     }
 }
