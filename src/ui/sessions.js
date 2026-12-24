@@ -234,9 +234,168 @@ function pollWorkspaceSessions(ws) {
   return request;
 }
 
+/* 待答状态以同 workspaceIdentityKey 的快照 pending_question_ids 为唯一
+   来源。列表响应之间不靠全局序号：每个实际在途的列表请求自带一份“本请求
+   期间确认的 sid->pending”，只有它自己成功应用时才叠加；一个请求成功应用
+   后才把同身份更早的在途请求标为 pending 过时，失败/结束不否决其他请求。
+   status 帧写入在途请求并立即更新同身份快照；首次列表失败没有快照时，
+   只为当前身份建立保存已确认 ID 的空快照，不从旧行推导。 */
+const workspaceListRequests = new Map(); // identityKey -> [request]
+
+function beginWorkspaceListRequest(ws, identity) {
+  const key = workspaceIdentityKey(ws, identity.token);
+  const request = {key, pending:new Map(), obsolete:false};
+  const list = workspaceListRequests.get(key);
+  if (list) list.push(request);
+  else workspaceListRequests.set(key, [request]);
+  return request;
+}
+
+function endWorkspaceListRequest(request) {
+  const list = workspaceListRequests.get(request.key);
+  if (!list) return;
+  const at = list.indexOf(request);
+  if (at >= 0) list.splice(at, 1);
+  if (!list.length) workspaceListRequests.delete(request.key);
+}
+
+/* 新的请求成功应用后，同身份更早请求的 pending 覆盖层已过时；它们晚到的
+   响应只更新行，不能反转这次结果。 */
+function markEarlierListRequestsObsolete(request) {
+  const list = workspaceListRequests.get(request.key) || [];
+  const at = list.indexOf(request);
+  for (let i = 0; i < at; i++) list[i].obsolete = true;
+}
+
+function noteRequestLivePending(ws, sid, pending) {
+  const list = workspaceListRequests.get(workspaceIdentityKey(ws, workspaceToken(ws)));
+  if (!list) return;
+  for (const request of list) {
+    if (!request.obsolete) request.pending.set(sid, pending);
+  }
+}
+
+/* 只把本请求在途期间确认的会话结果叠加到 pending ID 数组；行/列表数据
+   保持服务端原样，不复制、不改写。 */
+function applyRequestPendingOverlay(request, pendingIds) {
+  if (!request.pending.size) return pendingIds;
+  const nextPending = Array.isArray(pendingIds) ? pendingIds.slice() : [];
+  for (const [sid, pending] of request.pending) {
+    const at = nextPending.indexOf(sid);
+    if (pending && at < 0) nextPending.push(sid);
+    else if (!pending && at >= 0) nextPending.splice(at, 1);
+  }
+  return nextPending;
+}
+
+function statusPayloadPending(payload) {
+  const status = payload && typeof payload.status === "string" ? payload.status : "";
+  return !status.startsWith("Finished") && normalizePendingQuestions(payload).length > 0;
+}
+
+function rowPendingQuestion(s) {
+  return !!s && s.pending_question === true
+    && !(s.status && s.status.startsWith("Finished"));
+}
+
+/* status 帧到达即同步出现/清除徽标：Finished 是明确终态，其余按
+   pending_questions 是否非空。树签名包含逐行 sidebarPending 的结果，重绘
+   按签名去重。openSession 自己生成的临时 Idle 不走这里，永远不是权威。 */
+function noteLivePendingQuestions(wsId, sid, payload) {
+  const pending = statusPayloadPending(payload);
+  const ws = (state.workspaces || []).find((w) => w.id === wsId);
+  if (!ws) return;
+  noteRequestLivePending(ws, sid, pending);
+  const identityKey = workspaceIdentityKey(ws, workspaceToken(ws));
+  let snapshot = workspaceSidebarSnapshots.get(identityKey);
+  if (!snapshot) {
+    // 首次列表持续失败/深链先于列表时没有快照：按当前身份建立一份只保存
+    // 已确认 pending ID 的空快照（不从 lastList/旧行推导，避免旧身份或旧
+    // 行字段混入）。之后列表恢复即使缺字段，也会保留这份结论。
+    snapshot = {partial:false, sessions:[], totals:null, child_counts:null,
+      summaries:{}, pending_question_ids:[]};
+    workspaceSidebarSnapshots.set(identityKey, snapshot);
+  }
+  const ids = Array.isArray(snapshot.pending_question_ids)
+    ? snapshot.pending_question_ids.slice() : [];
+  const at = ids.indexOf(sid);
+  if (pending && at < 0) ids.push(sid);
+  else if (!pending && at >= 0) ids.splice(at, 1);
+  snapshot.pending_question_ids = ids;
+  if (state.workspace.id !== wsId || state.sessionId !== sid) return;
+  renderSidebarTree();
+}
+
+/* 一次列表响应的待答结论。完整 ID 数组（含空数组）和每条都带
+   pending_question 布尔的全量是“完整结论”：它代表整个集合，可以整体作废
+   更早的在途请求。其余响应只对真正返回的行给出结论（显式布尔 / 明确
+   Finished），缺失字段没有结论，不能作废更早请求。 */
+function pendingResultForResponse(data, rows, previousPending) {
+  if (!Array.isArray(data) && Array.isArray(data.pending_question_ids)) {
+    return {complete:true, conclusions:new Map(),
+      ids:data.pending_question_ids.filter((id) => typeof id === "string")};
+  }
+  if (!Array.isArray(rows)) return null;
+  const complete = Array.isArray(data) && rows.every((row) =>
+    row && typeof row.pending_question === "boolean");
+  const ids = complete ? [] : (Array.isArray(previousPending) ? previousPending.slice() : []);
+  const conclusions = new Map();
+  for (const row of rows) {
+    if (!row || typeof row.id !== "string") continue;
+    const at = ids.indexOf(row.id);
+    if (typeof row.pending_question === "boolean") {
+      const pending = rowPendingQuestion(row);
+      conclusions.set(row.id, pending);
+      if (pending && at < 0) ids.push(row.id);
+      else if (!pending && at >= 0) ids.splice(at, 1);
+    } else if (typeof row.status === "string" && row.status.startsWith("Finished")) {
+      conclusions.set(row.id, false);
+      if (at >= 0) ids.splice(at, 1);
+    }
+  }
+  return {ids, complete, conclusions};
+}
+
+/* 两个列表入口（紧凑轮询 / 全量）共用的合并：缺失字段保留上一份结论；
+   本请求在途期间的 SSE 结论最后叠加（SSE 优先）；部分响应把自己的明确
+   结论写进更早的在途请求的 pending Map，防止它们晚到时反转；只有完整
+   结论才把更早请求整体作废。已过时的请求只保留更新请求的权威值。 */
+function resolveListPending(request, data, rows, previousPending) {
+  const previous = Array.isArray(previousPending) ? previousPending.slice() : null;
+  if (request.obsolete) return previous;
+  const result = pendingResultForResponse(data, rows, previousPending);
+  let pendingIds = result ? result.ids : previous;
+  pendingIds = applyRequestPendingOverlay(request, pendingIds);
+  if (!result || result.complete) {
+    if (result) markEarlierListRequestsObsolete(request);
+    return pendingIds;
+  }
+  const list = workspaceListRequests.get(request.key) || [];
+  const at = list.indexOf(request);
+  for (let i = 0; i < at; i++) {
+    const earlier = list[i];
+    if (earlier.obsolete) continue;
+    for (const [sid, pending] of result.conclusions) {
+      // 在途 SSE 已经写过同一行时以 SSE 为准；它同样已写入更早请求。
+      if (!request.pending.has(sid)) earlier.pending.set(sid, pending);
+    }
+  }
+  return pendingIds;
+}
+
+/* 待答只认同身份快照里的 pending ID 数组：完整 ID 数组（含空数组 = 权威
+   清空）、新全量显式布尔、SSE 明确清除/终态都会落到这里。缺失字段的旧列表
+   保留上次已确认的数组，不再从行副本或旧身份列表回退。 */
+function sidebarPending(snapshot, s) {
+  return !!s && !!snapshot && Array.isArray(snapshot.pending_question_ids)
+    && snapshot.pending_question_ids.includes(s.id);
+}
+
 /* Full detail rows are durable cache entries; window rows are a replaceable
    snapshot. Fresh window data wins, while absence from the window never deletes
-   a detail row. A snapshot row absent from both sets is no longer current. */
+   a detail row. 待答布尔不在这里特判：快照的 pending_question_ids 在渲染与
+   签名时覆盖行字段；旧服务端的窗口行自带显式 false/true，Object.assign 照样
+   覆盖底本。 */
 function mergePolledSessions(detailRows, windowRows) {
   const byId = new Map((detailRows || []).map((s) => [s.id, s]));
   for (const s of windowRows) byId.set(s.id, Object.assign({}, byId.get(s.id) || {}, s));
@@ -253,7 +412,7 @@ function foldWindowRowsIntoBaseline(baseline, windowRows) {
     if (!row || !row.id) continue;
     const at = baseline.findIndex((s) => s && s.id === row.id);
     if (at < 0) continue;                  // 底本还没有这一行：等它自己出现
-    Object.assign(baseline[at], row);      // 同一个会话对象：带上最新的 refs
+    Object.assign(baseline[at], row);
   }
 }
 
@@ -267,6 +426,8 @@ async function pollWorkspaceSessionsNow(ws, identity) {
   let list = null;
   let err = null;
   const fullKey = workspaceIdentityKey(ws, identity.token);
+  // 只有实际在途的请求记录自己期间的实时变更；成功应用时才作废旧请求。
+  const request = beginWorkspaceListRequest(ws, identity);
   try {
     // Summary-bearing sidebar window is used from the first request and every
     // 2s poll; full rows are fetched only on explicit demand.
@@ -283,13 +444,19 @@ async function pollWorkspaceSessionsNow(ws, identity) {
       return;
     } else {
       const data = response.json;
+      const previousPending = (workspaceSidebarSnapshots.get(fullKey) || {}).pending_question_ids;
+      const responseRows = Array.isArray(data) ? data : data.sessions;
+      // 缺失字段保留上一份快照值（缺字段不是清空）；本请求在途期间确认的
+      // 结论再叠加一次；完整结论才作废更早请求。两个列表入口共用同一处。
+      const pendingIds = resolveListPending(request, data, responseRows, previousPending);
       const snapshot = Array.isArray(data) ? {
-        partial: false, sessions: data, totals: null, child_counts: null,
-        summaries: {},
+        partial: false, sessions: responseRows, totals: null, child_counts: null,
+        summaries: {}, pending_question_ids: pendingIds,
       } : {
-        partial: true, sessions: data.sessions,
+        partial: true, sessions: responseRows,
         totals: data.totals || null, child_counts: data.child_counts || {},
         summaries: data.summaries || {},
+        pending_question_ids: pendingIds,
       };
       // 观测时刻只按**响应真正返回的行**记录：紧凑轮询没带回来的行继续从
       // 上一次观测算年龄（不重置、不变年轻）——这份快照之后会被合并进更大
@@ -322,6 +489,8 @@ async function pollWorkspaceSessionsNow(ws, identity) {
     // 超时（AbortError）和网络失败只在 workspace 侧边栏标记：保留旧列表
     // stale，但不占用全局 banner，避免把可继续使用的会话误报为致命故障。
     err = (e && e.name === "AbortError") ? "timeout" : "network";
+  } finally {
+    endWorkspaceListRequest(request);
   }
   // 在途请求守卫：请求发出后 workspace 被删除（removeWorkspace）→ 直接丢弃，
   // 绝不写回已删 workspace 的缓存/错误标记，也不重绘（聚合视图已随删除重绘，
@@ -457,26 +626,47 @@ function fetchAllSessions(ws) {
 
 async function fetchAllSessionsNow(ws, identity) {
   const key = workspaceIdentityKey(ws, identity.token);
-  const response = await fetchPollJson(ws, SESSIONS_PATH);
-  const res = response.res;
-  if (!res || !res.ok || response.formatError || !Array.isArray(response.json)) {
-    workspaceDetailErrors.add(key);
-    return null;
+  const request = beginWorkspaceListRequest(ws, identity);
+  try {
+    const response = await fetchPollJson(ws, SESSIONS_PATH);
+    const res = response.res;
+    if (!res || !res.ok || response.formatError || !Array.isArray(response.json)) {
+      workspaceDetailErrors.add(key);
+      return null;
+    }
+    if (!workspaceRequestCurrent(ws, identity)) return null;
+    const stale = request.obsolete;
+    const full = response.json;
+    // 全量行：每条的观测时刻都是新的；这次没出现的会话，其观测时刻随之清掉
+    // （清理只认「会话消失了」，不按年龄）。
+    noteSidebarRefObservations(ws.id, full);
+    pruneSidebarRefObservations(ws.id, full);
+    workspaceDetailErrors.delete(key);
+    workspaceDetailsStale.delete(key);   // 刚拉到的权威全量：不再过期
+    workspaceDetailLists.set(key, full);
+    workspaceDetailsLoaded.add(key);
+    state.workspaceLists[ws.id] = full;
+    if (ws === state.workspace) state.lastList = full;
+    // 全量行是权威基线：与紧凑响应共用同一判定（完整 ID 数组/统一布尔
+    // 全量；显式布尔/明确 Finished 给出逐行结论）；字段缺失时保留上一份
+    // 快照值（缺字段不是清空），在途 SSE 结论只在成功应用时叠加一次。
+    const previousPending = (workspaceSidebarSnapshots.get(key) || {}).pending_question_ids;
+    const pendingIds = resolveListPending(request, full, full, previousPending);
+    let snapshot = workspaceSidebarSnapshots.get(key);
+    if (!stale) {
+      if (!snapshot) {
+        snapshot = {partial:false, sessions:full, totals:null, child_counts:null,
+          summaries:{}, pending_question_ids:pendingIds};
+        workspaceSidebarSnapshots.set(key, snapshot);
+      } else {
+        snapshot.pending_question_ids = pendingIds;
+      }
+    }
+    renderSidebarTree(true);
+    return full;
+  } finally {
+    endWorkspaceListRequest(request);
   }
-  if (!workspaceRequestCurrent(ws, identity)) return null;
-  const full = response.json;
-  // 全量行：每条的观测时刻都是新的；这次没出现的会话，其观测时刻随之清掉
-  // （清理只认「会话消失了」，不按年龄）。
-  noteSidebarRefObservations(ws.id, full);
-  pruneSidebarRefObservations(ws.id, full);
-  workspaceDetailErrors.delete(key);
-  workspaceDetailsStale.delete(key);   // 刚拉到的权威全量：不再过期
-  workspaceDetailLists.set(key, full);
-  workspaceDetailsLoaded.add(key);
-  state.workspaceLists[ws.id] = full;
-  if (ws === state.workspace) state.lastList = full;
-  renderSidebarTree(true);
-  return full;
 }
 
 /* URL 深链：?session=<id>。token 就绪后立即尝试（init / restartTransport /
@@ -5026,22 +5216,25 @@ async function loadSidebarFilterRefs(number, filter, gen) {
 
 /* 聚合树签名：所有 workspace 的列表（激活 = lastList，背景 = 各自缓存）+
    激活标记 + 错误标记 + 当前会话 id + 树行渲染字段（含 model——树行
-   tooltip 渲染 model，缺了它 model 变化不会触发重绘）。任一变化 → 重绘
-   （保留展开/滚动状态）。 */
+   tooltip 渲染 model，缺了它 model 变化不会触发重绘）。待答状态由每行的
+   sidebarPending 布尔进入签名（快照/status 结论的变化会改变它），不再重复
+   序列化完整的 pending_question_ids 数组。任一变化 → 重绘（保留展开/滚动
+   状态）。 */
 function sidebarTreeSig() {
   const parts = [];
   for (const ws of state.workspaces) {
     const list = workspaceListFor(ws);
+    const snapshot = workspaceSnapshotFor(ws) || {};
     parts.push(ws.id + ":" + (ws === state.workspace ? 1 : 0) + ":"
       + (state.workspaceErrors[ws.id] || "") + ":"
       + (state.sidebar.showAllWs.has(ws.id) ? 1 : 0) + ":"
-      + JSON.stringify((workspaceSnapshotFor(ws) || {}).totals || {}) + ":"
-      + JSON.stringify((workspaceSnapshotFor(ws) || {}).child_counts || {}) + ":"
-      + JSON.stringify((workspaceSnapshotFor(ws) || {}).summaries || {}) + ":"
+      + JSON.stringify(snapshot.totals || {}) + ":"
+      + JSON.stringify(snapshot.child_counts || {}) + ":"
+      + JSON.stringify(snapshot.summaries || {}) + ":"
       + JSON.stringify([...(state.sidebar.filterRefs.get(ws.id) || [])].sort()) + ":"
       + JSON.stringify(list.map((s) => [
         s.id, s.title || "", s.label || "", s.status, s.busy ? 1 : 0, s.active === false ? 0 : 1,
-        s.entry_count ?? null, s.parent_session_id || "", s.pinned === true ? 1 : 0,
+        sidebarPending(snapshot, s) ? 1 : 0, s.entry_count ?? null, s.parent_session_id || "", s.pinned === true ? 1 : 0,
         s.archived === true ? 1 : 0, s.model || "",
         // PR/issue 行：url 是链接的身份（仓库 A 的 #47 换成仓库 B 的 #47 必须
         // 重绘，编号相同不等于同一条），kind 决定画不画。
@@ -5057,6 +5250,16 @@ function sidebarTreeSig() {
   }
   return state.sessionId + "|" + JSON.stringify(readPinOrder()) + "|" + parts.join("|")
     + "|" + tasksListSig(state.tasks.list);   // tasks.list 纳入签名：任务数据变化（dot 数据源）才能触发侧边栏重绘
+}
+
+/* 快照是否承载过真正的列表响应，而不是仅由 status 帧建立的待答 ID 快照。
+   只有前者才能参与“空列表”渲染；首轮失败时即使已有 SSE ID 快照，也必须
+   继续显示网络/认证错误提示。成功空列表保持原有“暂无会话”。 */
+function snapshotHasListData(ws, snapshot) {
+  if (!snapshot) return false;
+  if (snapshot.partial || snapshot.totals) return true;
+  if (Array.isArray(snapshot.sessions) && snapshot.sessions.length > 0) return true;
+  return workspaceDetailsLoaded.has(workspaceIdentityKey(ws, workspaceToken(ws)));
 }
 
 /* force=true 时无视签名强制重绘（筛选输入、展开全部按钮、切换 workspace）
@@ -5190,7 +5393,7 @@ function renderSidebarTree(force) {
     const detailsKey = workspaceIdentityKey(ws, workspaceToken(ws));
     if (state.sidebar.filter && (!workspaceDetailsLoaded.has(detailsKey) || workspaceDetailsStale.has(detailsKey))) {
       requestFullSessionsForSidebar(ws.id, body, "正在加载完整会话以搜索…");
-    } else if (!list.length && !snapshot) {
+    } else if (!list.length && !snapshotHasListData(ws, snapshot)) {
       const emptyText = (err === "network" || err === "timeout")
         ? "正在连接，重试中…"
         : err === "auth" ? "认证失败，请检查 Token。"
@@ -5788,7 +5991,8 @@ function buildTreeRoot(s, kids, wsId) {
       el("span", "tree-idline", s.id),
     );
   }
-  const statusBadge = s.status === "WaitingInput"
+  const waitingForAsync = sidebarPending(snapshot, s);
+  const statusBadge = s.status === "WaitingInput" || waitingForAsync
     ? el("span", "tree-status waiting", "等待回答") : null;
   if (statusBadge) statusBadge.setAttribute("aria-label", "会话状态：等待回答");
   // 📌 置顶按钮（仅主会话根节点）：放行尾。subagent 子节点不加——
@@ -5916,6 +6120,7 @@ function renderTreeChildren(container, kids, wsId, parentSid) {
 
 /* 渲染 subagent 行（不做活跃/历史分组）；hist=true 时行灰显小字 */
 function renderSubagentRows(container, kids, hist, wsId) {
+  const snapshot = workspaceSnapshotFor((state.workspaces || []).find((w) => w.id === wsId) || state.workspace);
   for (const k of kids) {
     const running = isSubagentRunning(k);
     const waiting = k.status === "WaitingInput";
@@ -5944,7 +6149,8 @@ function renderSubagentRows(container, kids, hist, wsId) {
       );
     }
     const badge = el("span", "child-badge", "子");
-    const waitBadge = waiting ? el("span", "tree-status waiting", "等待回答") : null;
+    const waitBadge = waiting || sidebarPending(snapshot, k)
+      ? el("span", "tree-status waiting", "等待回答") : null;
     row.append(dot, titleEl);
     if (waitBadge) row.append(waitBadge);
     row.append(badge);

@@ -1696,6 +1696,17 @@ impl SessionHandle {
         pending_questions(&self.shared.lock().unwrap())
     }
 
+    /// List metadata needs only a flag, not cloned question bodies. Read it
+    /// together with status under the same lock; claimed questions stay in
+    /// the map until their answer is committed.
+    pub(crate) fn status_with_pending_question(&self) -> (SessionStatus, bool) {
+        let shared = self.shared.lock().unwrap();
+        let status = shared.status.borrow().clone();
+        let pending =
+            !matches!(status, SessionStatus::Finished(_)) && !shared.pending_questions.is_empty();
+        (status, pending)
+    }
+
     pub fn snapshot(&self) -> Vec<AgentEvent> {
         self.shared
             .lock()

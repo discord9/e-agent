@@ -956,6 +956,15 @@ pub struct SessionMeta {
     /// `[]`.
     #[serde(default)]
     pub refs: Vec<SessionRefRow>,
+    /// Live-only indicator that this session has unanswered async questions.
+    /// Only main-registry handles ever set it: delegated/forked/btw runners
+    /// install no answering frontend and fail `request_user_input` back to
+    /// their model, so a parent's `Sessions` registry contributes no pending
+    /// flag. The sidebar's per-workspace authority is the snapshot's
+    /// `pending_question_ids`; this bool stays the row-level fallback for an
+    /// older server and the full list.
+    #[serde(default)]
+    pub pending_question: bool,
 }
 
 /// One stored PR/issue link as `GET /api/sessions` shows it: enough for the
@@ -1010,8 +1019,6 @@ pub struct SessionRefRow {
 }
 
 async fn session_meta(id: &str, session: &LiveSession, root: &std::path::Path) -> SessionMeta {
-    let status = session.handle.status();
-    let status = status.borrow().clone();
     // Entry count WITHOUT loading/parsing the whole transcript: JSONL
     // line-counts the file on a blocking thread (a full `load` per live
     // session per poll is the sync parse that blocked the executor);
@@ -1022,6 +1029,7 @@ async fn session_meta(id: &str, session: &LiveSession, root: &std::path::Path) -
         .await
         .map(|count| count.max(0) as usize)
         .unwrap_or(0);
+    let (status, pending_question) = session.handle.status_with_pending_question();
     SessionMeta {
         id: id.to_owned(),
         model: session.model_name(),
@@ -1051,6 +1059,7 @@ async fn session_meta(id: &str, session: &LiveSession, root: &std::path::Path) -
         // Links live in the `session_refs` row table; `list_sessions` fills
         // this from one batched read after the merge.
         refs: Vec::new(),
+        pending_question,
     }
 }
 
@@ -1202,6 +1211,7 @@ fn merge_session_metas(
                     label: None,
                     // Links are filled by `list_sessions` from the batched read.
                     refs: Vec::new(),
+                    pending_question: false,
                 });
             }
         }
@@ -1530,6 +1540,16 @@ struct SidebarSnapshot {
     /// key (and the sidebar omits the activity line).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     summaries: HashMap<String, SidebarSummary>,
+    /// Ids of every session in the merged list with an unanswered async
+    /// question. Complete for the workspace like `summaries`: the compact
+    /// window keeps only the recent roots, so a row the window dropped would
+    /// otherwise keep whatever flag its last full-list read saw. Ids only (no
+    /// question bodies). ALWAYS serialized: an empty array is the
+    /// authoritative "nothing is waiting" that clears a stale sidebar badge;
+    /// only an older server omits the key (the frontend then falls back to the
+    /// row's own `pending_question`).
+    #[serde(default)]
+    pending_question_ids: Vec<String>,
 }
 
 /// The summarizer's one cached reply, split for its two readers: `short`
@@ -1546,6 +1566,11 @@ fn sidebar_mode(mode: Option<&str>) -> bool {
 }
 
 fn compact_sidebar(merged: Vec<SessionMeta>) -> SidebarSnapshot {
+    let pending_question_ids: Vec<String> = merged
+        .iter()
+        .filter(|meta| meta.pending_question)
+        .map(|meta| meta.id.clone())
+        .collect();
     let totals = SidebarTotals {
         roots: merged
             .iter()
@@ -1622,6 +1647,7 @@ fn compact_sidebar(merged: Vec<SessionMeta>) -> SidebarSnapshot {
         totals,
         child_counts,
         summaries: HashMap::new(),
+        pending_question_ids,
     }
 }
 
@@ -1965,13 +1991,15 @@ async fn list_sessions(
     // entry sees the same view: subagent session id → current handle
     // status. A subagent id can hold several handles (resume re-registers);
     // any Busy/Compacting handle wins — an Idle handle must not mask a
-    // sibling that is still working.
+    // sibling that is still working. Only the main registry reports an
+    // unanswered question: delegated/forked/btw runners never install
+    // `user_input_allowed`, so `request_user_input` fails back to their
+    // model instead of parking a question nobody can answer.
     let mut subagent_status: std::collections::HashMap<String, SessionStatus> =
         std::collections::HashMap::new();
     for (_, session) in state.registry.list() {
         for (_, entry) in session.sessions.list() {
-            let status = entry.handle.status();
-            let status = status.borrow().clone();
+            let status = entry.handle.status().borrow().clone();
             let running = matches!(status, SessionStatus::Busy | SessionStatus::Compacting);
             let overwrite = match subagent_status.get(&entry.session_id) {
                 None => true,
@@ -5688,6 +5716,7 @@ mod tests {
             archived: Some(archived),
             label: None,
             refs: Vec::new(),
+            pending_question: false,
         }
     }
 
@@ -6466,6 +6495,223 @@ mod tests {
         assert_eq!(
             status_json(&SessionStatus::Idle, &handle.pending_questions()),
             json!({"status": "Idle", "pending_questions": []})
+        );
+    }
+
+    /// Exercise the actual list response, including the compact sidebar mode,
+    /// against the process-local pending map and the answer-commit boundary:
+    /// `pending_question` and the snapshot's complete `pending_question_ids`
+    /// track async answers for the main registry (a parent-linked session
+    /// resumed there included), never leak answer bodies, keep a rejected
+    /// answer at 400, stay pending through claim until the runner removes
+    /// them, and clear on Finished. Subagent registry handles are absent on
+    /// purpose: a real delegate/btw/fork runner installs no answering
+    /// frontend, so `request_user_input` fails back to its model.
+    #[tokio::test]
+    async fn list_pending_question_tracks_answers_and_sidebar_ids() {
+        use crate::runner::{SessionResult, UserOption, UserQuestion};
+
+        // The one list read: a bare array in full mode, a sidebar object in
+        // compact mode. Neither may leak question data — only the bool.
+        async fn list(state: &Arc<AppState>, sidebar: bool) -> serde_json::Value {
+            let response = list_sessions(
+                State(state.clone()),
+                Query(ListSessionsQuery {
+                    exclude: None,
+                    mode: sidebar.then(|| "sidebar".to_owned()),
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            for secret in [
+                "private-prompt",
+                "private-call",
+                "private-id",
+                "private-option",
+            ] {
+                assert!(!body.contains(secret), "list leaked {secret}: {body}");
+            }
+            assert!(!body.contains("\"pending_questions\""), "{body}");
+            serde_json::from_str(&body).unwrap()
+        }
+        fn rows(value: &serde_json::Value, sidebar: bool) -> Vec<serde_json::Value> {
+            let rows = if sidebar { &value["sessions"] } else { value };
+            rows.as_array().unwrap().clone()
+        }
+        /// The workspace-wide answer list, always serialized: a missing key is
+        /// a failure (`[]` is the authoritative "nothing waits").
+        fn pending_ids(value: &serde_json::Value) -> Vec<String> {
+            value["pending_question_ids"]
+                .as_array()
+                .expect("sidebar snapshot always carries pending_question_ids")
+                .iter()
+                .map(|id| id.as_str().unwrap().to_owned())
+                .collect()
+        }
+        fn row<'a>(rows: &'a [serde_json::Value], id: &str) -> &'a serde_json::Value {
+            rows.iter()
+                .find(|row| row["id"] == id)
+                .unwrap_or_else(|| panic!("no {id} row in {rows:?}"))
+        }
+        /// The compact sidebar's row-level fallback flag for one live row.
+        async fn sidebar_pending(state: &Arc<AppState>, id: &str) -> serde_json::Value {
+            row(&rows(&list(state, true).await, true), id)["pending_question"].clone()
+        }
+        fn question(call: &str) -> UserInputRequest {
+            UserInputRequest {
+                call_id: format!("private-call-{call}"),
+                questions: vec![UserQuestion {
+                    id: "private-id".into(),
+                    prompt: "private-prompt".into(),
+                    options: vec![UserOption {
+                        id: "yes".into(),
+                        label: "private-option".into(),
+                        description: None,
+                    }],
+                    free_text: false,
+                }],
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let state = rooted_state(crate::session_factory::SessionFactory::test_factory(
+            root.clone(),
+        ));
+        for id in ["root", "main-child", "historical"] {
+            SessionStore::Jsonl
+                .create_meta(
+                    &root,
+                    id,
+                    Some("test-model"),
+                    None,
+                    (id != "root").then_some("root"),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let (handle, emitter, mut commands) = crate::runner::session_test_channel();
+        emitter.allow_user_input();
+        emitter.set_status(SessionStatus::Busy);
+        state
+            .registry
+            .insert("root".into(), live_session_with_handle(handle));
+        let (main_handle, main_emitter, _main_commands) = crate::runner::session_test_channel();
+        main_emitter.allow_user_input();
+        main_emitter.set_status(SessionStatus::Busy);
+        state
+            .registry
+            .insert("main-child".into(), live_session_with_handle(main_handle));
+
+        // The full list carries every stored session — the inactive historical
+        // child included — and the bool is its only pending information.
+        let full = rows(&list(&state, false).await, false);
+        assert_eq!(row(&full, "root")["pending_question"], false);
+        // A parent-linked row in the MAIN registry keeps its own handle state
+        // (and keeps its parent link); no subagent-registry lookup touches it.
+        assert_eq!(row(&full, "main-child")["parent_session_id"], "root");
+        assert_eq!(row(&full, "main-child")["pending_question"], false);
+        assert_eq!(row(&full, "historical")["pending_question"], false);
+        assert!(
+            pending_ids(&list(&state, true).await).is_empty(),
+            "an empty array ships even when nothing waits"
+        );
+
+        emitter.register_pending_question(question("one"));
+        emitter.register_pending_question(question("two"));
+        main_emitter.register_pending_question(question("main"));
+        for sidebar in [false, true] {
+            let listed = rows(&list(&state, sidebar).await, sidebar);
+            assert_eq!(row(&listed, "root")["status"], "Busy");
+            assert_eq!(row(&listed, "root")["pending_question"], true);
+            assert_eq!(row(&listed, "main-child")["pending_question"], true);
+            // List contract: the compact window keeps pinned rows, recent
+            // roots and those roots' LIVE children, so an inactive historical
+            // child is only aggregated (`child_counts`/`totals`), never a row.
+            if sidebar {
+                assert!(
+                    listed.iter().all(|row| row["id"] != "historical"),
+                    "no inactive historical child row in the compact window"
+                );
+            } else {
+                assert_eq!(row(&listed, "historical")["pending_question"], false);
+            }
+        }
+        let mut ids = pending_ids(&list(&state, true).await);
+        ids.sort();
+        assert_eq!(
+            ids,
+            vec!["main-child".to_owned(), "root".to_owned()],
+            "the workspace-wide id list covers every pending session, rendering \
+             or not, and never carries the unpending historical row"
+        );
+
+        // A rejected answer cannot clear the flag. An accepted answer stays
+        // pending through claim until the runner commits and removes it.
+        let post_answer = |call_id: &str, answer: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/sessions/root/prompt")
+                .header(header::AUTHORIZATION, "Bearer sekrit")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({"call_id": call_id, "text": answer}).to_string(),
+                ))
+                .unwrap()
+        };
+        async fn answer_status(app: Router, request: Request<Body>) -> StatusCode {
+            use tower::util::ServiceExt as _;
+            app.oneshot(request).await.unwrap().status()
+        }
+        let app = router(state.clone());
+        assert_eq!(
+            answer_status(app.clone(), post_answer("private-call-one", "bad")).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(sidebar_pending(&state, "root").await, true);
+        assert_eq!(
+            answer_status(app.clone(), post_answer("private-call-one", "yes")).await,
+            StatusCode::ACCEPTED
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(SessionCommand::Answer { call_id, .. }) if call_id == "private-call-one"
+        ));
+        assert_eq!(sidebar_pending(&state, "root").await, true);
+        emitter.resolve_pending_question("private-call-one");
+        assert_eq!(
+            sidebar_pending(&state, "root").await,
+            true,
+            "the second question still waits"
+        );
+        assert_eq!(
+            answer_status(app, post_answer("private-call-two", "yes")).await,
+            StatusCode::ACCEPTED
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(SessionCommand::Answer { call_id, .. }) if call_id == "private-call-two"
+        ));
+        assert_eq!(sidebar_pending(&state, "root").await, true);
+        emitter.resolve_pending_question("private-call-two");
+        assert_eq!(sidebar_pending(&state, "root").await, false);
+        assert_eq!(sidebar_pending(&state, "main-child").await, true);
+        assert_eq!(
+            pending_ids(&list(&state, true).await),
+            vec!["main-child".to_owned()],
+            "an answered session leaves the workspace-wide list"
+        );
+        main_emitter.set_status(SessionStatus::Finished(SessionResult::Completed(None)));
+        assert_eq!(sidebar_pending(&state, "main-child").await, false);
+        assert!(
+            pending_ids(&list(&state, true).await).is_empty(),
+            "Finished clears the workspace-wide list"
         );
     }
 
@@ -12020,6 +12266,7 @@ model = "deepseek-chat"
             archived: None,
             label: None,
             refs: Vec::new(),
+            pending_question: false,
         };
         let history = |id: &str, created: i64, count: i64, title: Option<&str>| HistoryMeta {
             session_id: id.to_owned(),
@@ -12146,6 +12393,7 @@ model = "deepseek-chat"
             pinned: None,
             archived: None,
             label: None,
+            pending_question: false,
             refs: Vec::new(),
         };
         let history = |id: &str, created: i64, count: i64, archived: Option<bool>| HistoryMeta {
@@ -12235,6 +12483,7 @@ model = "deepseek-chat"
             title: None,
             pinned: None,
             archived: None,
+            pending_question: false,
             label: None,
             refs: Vec::new(),
         };
@@ -12550,6 +12799,7 @@ model = "deepseek-chat"
             parent_session_id: parent.map(str::to_owned),
             title: None,
             pinned,
+            pending_question: false,
             archived,
             label: None,
             refs: Vec::new(),
@@ -13333,11 +13583,36 @@ model = "deepseek-chat"
     /// sessions the 17th+ root is dropped from `sessions`, and an archived
     /// live main is never a window root — both must still ship their cached
     /// summary (the full list renders those rows on demand). A cached
-    /// subagent summary stays out.
+    /// subagent summary stays out. The same complete-list rule carries
+    /// `pending_question_ids`: the key is always on the wire (an empty array
+    /// is the authoritative "none waiting"), a question on a window-dropped
+    /// root ships its id, and clearing it returns the empty array again.
     #[tokio::test]
     async fn sidebar_summaries_cover_main_sessions_outside_the_compact_window() {
-        use axum::http::Request;
-        use tower::util::ServiceExt;
+        // One real sidebar read, parsed twice: the typed snapshot for list
+        // membership, the raw wire for the serialized keys.
+        async fn sidebar(
+            state: Arc<AppState>,
+            request: Request<Body>,
+        ) -> (SidebarSnapshot, serde_json::Value) {
+            use tower::util::ServiceExt as _;
+            let response = router(state).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            (
+                serde_json::from_slice(&body).unwrap(),
+                serde_json::from_slice(&body).unwrap(),
+            )
+        }
+        let sidebar_request = || {
+            Request::builder()
+                .uri("/api/sessions?mode=sidebar")
+                .header(header::AUTHORIZATION, "Bearer sekrit")
+                .body(Body::empty())
+                .unwrap()
+        };
 
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_path_buf();
@@ -13356,14 +13631,18 @@ model = "deepseek-chat"
         });
         // More live main roots than the compact window keeps.
         let mut roots = Vec::new();
+        let mut root_emitters = HashMap::new();
         for i in 0..(SIDEBAR_WINDOW_ROOTS + 2) {
             let id = format!("main-{i:02}");
             store
                 .create_meta(&root, &id, Some("test-model"), None, None, None, None)
                 .await
                 .unwrap();
-            let (live_id, session) = live_session(&id);
-            state.registry.insert(live_id, session);
+            let (handle, emitter, _commands) = crate::runner::session_test_channel();
+            state
+                .registry
+                .insert(id.clone(), live_session_with_handle(handle));
+            root_emitters.insert(id.clone(), emitter);
             summary_put(&state, &id, format!("短语{i}"), format!("摘要{i}"));
             roots.push(id);
         }
@@ -13413,24 +13692,7 @@ model = "deepseek-chat"
             "子摘要".to_owned(),
         );
 
-        let response = router(state.clone())
-            .oneshot(
-                Request::builder()
-                    .uri("/api/sessions?mode=sidebar")
-                    .header(header::AUTHORIZATION, "Bearer sekrit")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let snapshot: SidebarSnapshot = serde_json::from_slice(
-            &axum::body::to_bytes(response.into_body(), 1024 * 1024)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-
+        let (snapshot, wire) = sidebar(state.clone(), sidebar_request()).await;
         let outside: Vec<&String> = roots
             .iter()
             .filter(|id| !snapshot.sessions.iter().any(|m| &m.id == *id))
@@ -13439,12 +13701,12 @@ model = "deepseek-chat"
             !outside.is_empty(),
             "the compact window must overflow for this regression to mean anything"
         );
-        for id in &outside {
-            assert!(
-                snapshot.summaries.contains_key(*id),
-                "summary for a main root outside the compact window must still ship"
-            );
-        }
+        assert!(
+            outside
+                .iter()
+                .all(|id| snapshot.summaries.contains_key(*id)),
+            "every main root outside the compact window keeps its summary: {outside:?}"
+        );
         assert!(
             snapshot.sessions.iter().all(|m| m.id != "main-archived"),
             "an archived unpinned root is never a compact-window row"
@@ -13460,6 +13722,27 @@ model = "deepseek-chat"
             SIDEBAR_WINDOW_ROOTS + 3,
             "every cached main session ships, window or not"
         );
+
+        // Pending-question ids: absent (empty array, key still serialized) →
+        // present on a 17th+ root outside the compact window → cleared.
+        assert_eq!(wire["pending_question_ids"], serde_json::json!([]));
+        let outside_id = outside[0].clone();
+        let emitter = root_emitters.get(&outside_id).unwrap();
+        emitter.allow_user_input();
+        emitter.register_pending_question(UserInputRequest {
+            call_id: "outside-call".into(),
+            questions: Vec::new(),
+        });
+        let (snapshot, _) = sidebar(state.clone(), sidebar_request()).await;
+        assert!(
+            snapshot.sessions.iter().all(|m| m.id != outside_id),
+            "the pending row must stay outside the compact window"
+        );
+        assert_eq!(snapshot.pending_question_ids, vec![outside_id.clone()]);
+        emitter.resolve_pending_question("outside-call");
+        let (snapshot, wire) = sidebar(state.clone(), sidebar_request()).await;
+        assert!(snapshot.pending_question_ids.is_empty());
+        assert_eq!(wire["pending_question_ids"], serde_json::json!([]));
     }
 
     #[test]
