@@ -201,7 +201,8 @@ async fn run(raw_arguments: Vec<String>) -> anyhow::Result<()> {
             read_only,
             true,
         )?;
-        return e_agent::server::run(factory, host.as_deref(), port.unwrap_or(8766)).await;
+        return e_agent::server::run_with_config(factory, host.as_deref(), port.unwrap_or(8766))
+            .await;
     }
     let tui_mode = prompt.is_empty() && std::io::stdout().is_terminal() && !repl_mode;
     let prompt = if prompt.is_empty() && !tui_mode && !repl_mode {

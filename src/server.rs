@@ -265,14 +265,14 @@ async fn bind_listeners(hosts: Vec<String>, port: u16) -> anyhow::Result<Vec<Bou
     }
     let mut bound = Vec::with_capacity(hosts.len());
     let mut port = port;
-    for (index, host) in hosts.into_iter().enumerate() {
+    for host in hosts {
         let requested = format_host_authority(&host, port);
         let listener = tokio::net::TcpListener::bind((host.as_str(), port))
             .await
             .with_context(|| format!("cannot bind {requested}"))?;
         // Port 0: the first listener chooses the ephemeral port every
         // following listener must share.
-        if index == 0 && port == 0 {
+        if port == 0 {
             port = listener
                 .local_addr()
                 .with_context(|| format!("cannot inspect bound address {requested}"))?
@@ -296,25 +296,15 @@ async fn serve_listeners(
     let app = router(state.clone());
     // Subscribe to the shared shutdown watch synchronously while building the
     // futures, so a Ctrl-C racing construction cannot be missed.
-    let servers = listeners.into_iter().map(
-        |BoundListener {
-             listener,
-             authority,
-         }| {
-            let app = app.clone();
-            let mut shutdown = state.shutdown.subscribe();
-            let serve = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown.changed().await;
-                })
-                .into_future();
-            async move {
-                serve
-                    .await
-                    .map_err(|error| anyhow!("server error on {authority}: {error}"))
-            }
-        },
-    );
+    let servers = listeners.into_iter().map(|BoundListener { listener, .. }| {
+        let app = app.clone();
+        let mut shutdown = state.shutdown.subscribe();
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown.changed().await;
+            })
+            .into_future()
+    });
     let serve = futures_util::future::try_join_all(servers);
     tokio::pin!(serve);
     let shutdown = async {
@@ -343,7 +333,16 @@ async fn serve_listeners(
 
 /// Bind, authenticate, and serve until Ctrl-C. The factory is resolved once
 /// here and reused by every session `build()`.
-pub async fn run(factory: SessionFactory, host: Option<&str>, port: u16) -> anyhow::Result<()> {
+pub async fn run(factory: SessionFactory, host: &str, port: u16) -> anyhow::Result<()> {
+    run_with_config(factory, Some(host), port).await
+}
+
+/// Configuration-aware server entry point used by the CLI.
+pub async fn run_with_config(
+    factory: SessionFactory,
+    host: Option<&str>,
+    port: u16,
+) -> anyhow::Result<()> {
     // Resolve the server-scoped GitHub notifications cache before any config
     // hot reload: this switch is startup-only.
     let github_notifications = startup_github_notifications(&factory);
