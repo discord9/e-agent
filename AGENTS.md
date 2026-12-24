@@ -166,6 +166,12 @@ working `bwrap` (other platforms skip visibly by name); CI probes `bwrap --unsha
 
 ## Doc invariants moved out of README
 
+- Headless server `[web] listen` (global config only; a project `[web]` section is ignored) is an IPv4/IPv6 literal list that
+  replaces the historical `127.0.0.1` default; explicit `--host` overrides the list and keeps single-host CLI semantics;
+  empty/non-IP/duplicate entries are refused. All addresses share one port (port 0 picks one actual port for every
+  listener); all binds succeed before readiness is printed or any watcher/token side effect starts, one failure names the
+  address and exits with no partial service. One app/state/session registry/token/background watcher, linked shutdown,
+  IPv6 URLs bracketed in startup output; the unauthenticated placeholder UI never embeds the token.
 - Sandbox same-path grants: `openat2(RESOLVE_NO_SYMLINKS)` + descriptor bind (`--ro-bind-fd`/`--bind-fd`), one bind per destination; aliases fail closed; pinned/alias mounts share one target-depth order.
 - Fork `.git` guard lasts the whole session life (resume/own compaction too) for zero-copy and copy-based layouts, from stored session rows, not the compaction-bounded head.
 - Zero-copy fork compaction clamps the retained tail to the inherited boundary.

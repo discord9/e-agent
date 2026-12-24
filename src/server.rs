@@ -47,6 +47,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -212,12 +213,145 @@ fn spawn_notification_tasks(state: &Arc<AppState>) -> NotificationTasks {
     NotificationTasks { tasks, cancel }
 }
 
+/// Resolve the listen hosts once at startup: an explicit `--host` wins over
+/// the global `[web]` listen list, which in turn replaces the historical
+/// single loopback default. The config is global-only (`[web]` is ignored by
+/// the project layer), and a bad global list refuses startup here.
+fn listen_hosts(factory: &SessionFactory, host: Option<&str>) -> anyhow::Result<Vec<String>> {
+    // Validate the global `[web] listen` config first: `--host` overrides the
+    // list, but never bypasses an invalid global config.
+    let configured = factory
+        .current_config()
+        .map(|config| config.web_listen())
+        .transpose()?;
+    if let Some(host) = host {
+        return Ok(vec![host.to_owned()]);
+    }
+    match configured {
+        Some(Some(addresses)) => Ok(addresses.into_iter().map(|ip| ip.to_string()).collect()),
+        _ => Ok(vec![Ipv4Addr::LOCALHOST.to_string()]),
+    }
+}
+
+/// A bound listener plus its HTTP authority (`host:port`, IPv6 bracketed).
+/// All listeners are bound BEFORE the server reports readiness or starts any
+/// background task, so a single failure closes the already-bound sockets and
+/// exits with no partial service or side effects.
+struct BoundListener {
+    listener: tokio::net::TcpListener,
+    authority: String,
+}
+
+/// Format a listen host as an HTTP authority: an IPv6 literal gets brackets;
+/// a hostname or IPv4 stays as passed, preserving the old single-address
+/// output for `--host`. Accepts a non-IPv6 hostname unchanged.
+fn format_host_authority(host: &str, port: u16) -> String {
+    if host.parse::<Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Bind every listen host. All addresses share the single configured port;
+/// when that port is `0`, the first successful bind chooses the ephemeral port
+/// and every following host is bound to that same actual port. Any failure
+/// returns an error naming the failing address; callers have not started
+/// serving or any background task yet, so dropping the returned listeners
+/// leaves no partial service.
+async fn bind_listeners(hosts: Vec<String>, port: u16) -> anyhow::Result<Vec<BoundListener>> {
+    if hosts.is_empty() {
+        anyhow::bail!("no listen addresses configured");
+    }
+    let mut bound = Vec::with_capacity(hosts.len());
+    let mut port = port;
+    for host in hosts {
+        let requested = format_host_authority(&host, port);
+        let listener = tokio::net::TcpListener::bind((host.as_str(), port))
+            .await
+            .with_context(|| format!("cannot bind {requested}"))?;
+        // Port 0: the first listener chooses the ephemeral port every
+        // following listener must share.
+        if port == 0 {
+            port = listener
+                .local_addr()
+                .with_context(|| format!("cannot inspect bound address {requested}"))?
+                .port();
+        }
+        bound.push(BoundListener {
+            listener,
+            authority: format_host_authority(&host, port),
+        });
+    }
+    Ok(bound)
+}
+
+/// Serve one shared router/state on every bound listener with a linked
+/// lifecycle: one Ctrl-C starts graceful shutdown on all of them, and one
+/// hard drain deadline bounds the aggregate.
+async fn serve_listeners(
+    listeners: Vec<BoundListener>,
+    state: Arc<AppState>,
+) -> anyhow::Result<()> {
+    let app = router(state.clone());
+    // Subscribe to the shared shutdown watch synchronously while building the
+    // futures, so a Ctrl-C racing construction cannot be missed.
+    let servers = listeners.into_iter().map(|BoundListener { listener, .. }| {
+        let app = app.clone();
+        let mut shutdown = state.shutdown.subscribe();
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown.changed().await;
+            })
+            .into_future()
+    });
+    let serve = futures_util::future::try_join_all(servers);
+    tokio::pin!(serve);
+    let shutdown = async {
+        shutdown_signal().await;
+        let _ = state.shutdown.send(());
+    };
+    tokio::pin!(shutdown);
+    tokio::select! {
+        // Any listener error aborts the aggregate (and drops every other
+        // listener with it); graceful completion happens only after shutdown.
+        result = &mut serve => {
+            result?;
+            Ok(())
+        }
+        _ = &mut shutdown => {
+            match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut serve).await {
+                Ok(result) => {
+                    result?;
+                    Ok(())
+                }
+                Err(_elapsed) => Ok(()), // 到期：强制退出
+            }
+        }
+    }
+}
+
 /// Bind, authenticate, and serve until Ctrl-C. The factory is resolved once
 /// here and reused by every session `build()`.
 pub async fn run(factory: SessionFactory, host: &str, port: u16) -> anyhow::Result<()> {
-    // Resolve the server-scoped GitHub notifications cache before the config
-    // watcher can hot-reload edits: this switch is startup-only.
+    run_with_config(factory, Some(host), port).await
+}
+
+/// Configuration-aware server entry point used by the CLI.
+pub async fn run_with_config(
+    factory: SessionFactory,
+    host: Option<&str>,
+    port: u16,
+) -> anyhow::Result<()> {
+    // Resolve the server-scoped GitHub notifications cache before any config
+    // hot reload: this switch is startup-only.
     let github_notifications = startup_github_notifications(&factory);
+    // Resolve and bind the startup listen set BEFORE the config watcher, token
+    // file, or any server-lifetime task exists: a bind failure has no partial
+    // service and no background side effects. The resolved set is startup-only
+    // (a hot-reloaded `[web] listen` edit still needs a restart).
+    let hosts = listen_hosts(&factory, host)?;
+    let listeners = bind_listeners(hosts, port).await?;
     // Config hot reload: a background task polls the config files and, on a
     // valid change, atomically swaps the factory's config so new sessions
     // and `/model` switches pick up edited `[models]`/`[providers]`/`[roles]`
@@ -239,57 +373,27 @@ pub async fn run(factory: SessionFactory, host: &str, port: u16) -> anyhow::Resu
         list_read_store: tokio::sync::OnceCell::new(),
         shutdown: watch::channel(()).0,
     });
+    let urls = listeners
+        .iter()
+        .map(|bound| format!("http://{}", bound.authority))
+        .collect::<Vec<_>>()
+        .join(", ");
     eprintln!(
-        "e-agent: serving on http://{host}:{port} (token: {}; also at {})",
+        "e-agent: serving on {urls} (token: {}; also at {})",
         state.token,
         token_path()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "<no state dir>".to_owned())
     );
-
-    let listener = tokio::net::TcpListener::bind((host, port))
-        .await
-        .with_context(|| format!("cannot bind {host}:{port}"))?;
-    // GitHub 通知自动检测与 UI 共用同一个服务级缓存。Start only after the
-    // listener is bound: a bind failure returns with no task spawned, and the
-    // JoinSet aborts both tasks on every later exit or if this future is
-    // dropped. They also stop on the shutdown watch.
+    // GitHub 通知自动检测与 UI 共用同一个服务级缓存。Start exactly ONE set of
+    // server-lifetime tasks after all listeners are bound; the owner guard
+    // aborts them on every later exit or if this future is dropped.
     let _notification_tasks = spawn_notification_tasks(&state);
-    // Ctrl-C 触发 graceful shutdown：axum 停 accept，放行 in-flight 请求收尾
-    // （持久化写入在 handler 响应前已同步落盘，drain 截断不影响数据安全）。
-    // 但 graceful shutdown 会无限等待 in-flight 连接——浏览器标签页挂着的
-    // /api/sessions/{id}/events SSE 流永不结束（15s ping 保活），所以给整个
-    // serve future 一条"从 Ctrl-C 起算"的硬截止线：Ctrl-C 立刻停 accept 并
-    // 开始 drain（idle 连接秒关），drain 自然完成就立即退出；超过
-    // SHUTDOWN_DRAIN_TIMEOUT 仍未完成则强制退出。第二次 Ctrl-C 仍由默认
-    // handler 直接强杀。方案 B：Ctrl-C 同时通知 SSE 流自关闭（见 AppState
-    // 的 shutdown watch），让 drain 毫秒级完成，2s 截止线退化为纯兜底。
-    let (drain_started_tx, drain_started_rx) = tokio::sync::oneshot::channel::<()>();
-    let shutdown_tx = state.shutdown.clone();
-    let shutdown = async move {
-        shutdown_signal().await; // Ctrl-C
-        let _ = shutdown_tx.send(()); // 方案 B：SSE 流自感知 shutdown
-        let _ = drain_started_tx.send(()); // 硬截止线从现在开始计时
-    };
-    // `with_graceful_shutdown` 只实现 `IntoFuture`（非 `Future`），先转换为
-    // 真正的 future 再 pin，这样 select 的两个分支都能 `&mut serve` 轮询。
-    let serve = axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown)
-        .into_future();
-    tokio::pin!(serve);
-    tokio::select! {
-        // drain 自然完成（没有 in-flight / SSE 已自关闭）→ 正常退出。
-        result = &mut serve => Ok(result.context("server error")?),
-        // Ctrl-C 已按下：给 in-flight 请求至多 SHUTDOWN_DRAIN_TIMEOUT 收尾。
-        // 提前完成立即退出；到期强制退出——挂着的 SSE 流也不能无限拖住进程。
-        _ = drain_started_rx => {
-            match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut serve).await {
-                Ok(result) => result.context("server error")?,
-                Err(_elapsed) => {} // 到期：强制退出
-            }
-            Ok(())
-        }
-    }
+    // Ctrl-C 触发 graceful shutdown：所有 listener 同时停 accept，放行 in-flight
+    // 请求收尾（持久化写入在 handler 响应前已同步落盘，drain 截断不影响数据安全）。
+    // 方案 B：Ctrl-C 同时通知 SSE 流自关闭（见 AppState 的 shutdown watch），
+    // 让 drain 毫秒级完成，2s 截止线退化为纯兜底。
+    serve_listeners(listeners, state).await
 }
 
 /// Ctrl-C 后允许 drain 的硬上限：graceful shutdown 开始后，in-flight 请求
@@ -299,8 +403,7 @@ pub async fn run(factory: SessionFactory, host: &str, port: u16) -> anyhow::Resu
 const SHUTDOWN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 async fn shutdown_signal() {
-    // Ctrl-C only. A second Ctrl-C kills the process outright (default
-    // handler).
+    // Ctrl-C only.
     let _ = tokio::signal::ctrl_c().await;
 }
 
@@ -5358,7 +5461,9 @@ fn event_payload(event: &AgentEvent) -> serde_json::Value {
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 /// Minimal placeholder until the frontend task lands `src/ui/index.html`
-/// (which the build script then compiles in as `web_ui`).
+/// (which the build script then compiles in as `web_ui`). This page is
+/// unauthenticated and can be served on non-loopback listeners, so it never
+/// embeds the server token: it only tells the operator where to find it.
 #[cfg(not(web_ui))]
 const PLACEHOLDER_HTML: &str = r#"<!doctype html>
 <html lang="en">
@@ -5370,7 +5475,7 @@ const PLACEHOLDER_HTML: &str = r#"<!doctype html>
 <body>
 <h1>e-agent server running</h1>
 <p>The web UI has not been compiled into this binary yet (src/ui/index.html is missing).</p>
-<p>Server token: <code>__TOKEN__</code></p>
+<p>The server token is printed at startup and stored in the server token file; it is never shown on this public page.</p>
 <p>Authenticate API requests with <code>Authorization: Bearer &lt;token&gt;</code> or <code>?token=&lt;token&gt;</code>.</p>
 </body>
 </html>
@@ -5393,11 +5498,8 @@ fn html_headers() -> [(header::HeaderName, header::HeaderValue); 2] {
 }
 
 #[cfg(not(web_ui))]
-async fn index(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    (
-        html_headers(),
-        PLACEHOLDER_HTML.replace("__TOKEN__", &state.token),
-    )
+async fn index() -> impl IntoResponse {
+    (html_headers(), PLACEHOLDER_HTML)
 }
 
 #[cfg(web_ui)]
@@ -9120,10 +9222,13 @@ model = "deepseek-chat"
 
     #[test]
     #[cfg(not(web_ui))]
-    fn placeholder_contains_running_and_token() {
-        let html = PLACEHOLDER_HTML.replace("__TOKEN__", "abc");
-        assert!(html.contains("server running"));
-        assert!(html.contains("abc"));
+    fn placeholder_contains_running_and_never_echoes_the_token() {
+        assert!(PLACEHOLDER_HTML.contains("server running"));
+        assert!(
+            !PLACEHOLDER_HTML.contains("__TOKEN__"),
+            "the public placeholder must not interpolate the server token"
+        );
+        assert!(PLACEHOLDER_HTML.contains("Authorization: Bearer"));
     }
 
     #[test]
@@ -19049,5 +19154,168 @@ model = "deepseek-chat"
             .expect("watcher exits with shutdown")
             .unwrap();
         assert_eq!(mark_calls.load(Ordering::SeqCst), 0);
+    }
+    #[test]
+    fn format_host_authority_brackets_ipv6_and_preserves_hostname() {
+        assert_eq!(format_host_authority("::1", 8766), "[::1]:8766");
+        assert_eq!(format_host_authority("127.0.0.1", 8766), "127.0.0.1:8766");
+        assert_eq!(format_host_authority("localhost", 8766), "localhost:8766");
+    }
+
+    #[test]
+    fn listen_hosts_prefers_cli_host_then_global_config_then_loopback_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let factory =
+            crate::session_factory::SessionFactory::test_factory(temp.path().to_path_buf());
+        assert_eq!(
+            listen_hosts(&factory, None).unwrap(),
+            vec!["127.0.0.1".to_owned()],
+            "no config keeps the historical loopback default"
+        );
+        assert_eq!(
+            listen_hosts(&factory, Some("localhost")).unwrap(),
+            vec!["localhost".to_owned()],
+            "an explicit --host keeps its old single-host semantics"
+        );
+
+        let config: crate::config::Config =
+            toml::from_str("[web]\nlisten = [\"127.0.0.1\", \"::1\"]\n").unwrap();
+        let factory = crate::session_factory::SessionFactory::test_factory_with_config(
+            temp.path().to_path_buf(),
+            Some(config),
+        );
+        assert_eq!(
+            listen_hosts(&factory, None).unwrap(),
+            vec!["127.0.0.1".to_owned(), "::1".to_owned()],
+            "global [web] listen replaces the default address"
+        );
+        assert_eq!(
+            listen_hosts(&factory, Some("0.0.0.0")).unwrap(),
+            vec!["0.0.0.0".to_owned()],
+            "explicit --host overrides the configured list"
+        );
+
+        let invalid: crate::config::Config =
+            toml::from_str("[web]\nlisten = [\"not-an-ip\"]\n").unwrap();
+        let invalid_factory = crate::session_factory::SessionFactory::test_factory_with_config(
+            temp.path().to_path_buf(),
+            Some(invalid),
+        );
+        assert!(
+            listen_hosts(&invalid_factory, Some("0.0.0.0")).is_err(),
+            "--host must not bypass an invalid global [web] listen"
+        );
+    }
+
+    /// `127.0.0.2` is a Linux-style loopback alias; macOS needs an explicit
+    /// alias. Tests that need two loopback addresses probe it first instead
+    /// of assuming it exists.
+    async fn loopback_alias_available() -> bool {
+        tokio::net::TcpListener::bind(("127.0.0.2", 0))
+            .await
+            .is_ok()
+    }
+
+    async fn http_request(host: &str, port: u16, path: &str, token: Option<&str>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect((host, port)).await.unwrap();
+        let auth = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{auth}Connection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        String::from_utf8(response).unwrap()
+    }
+
+    #[tokio::test]
+    async fn multi_listen_loopback_shares_one_port_and_serves_one_app_state() {
+        if !loopback_alias_available().await {
+            eprintln!(
+                "skipping multi_listen_loopback_shares_one_port_and_serves_one_app_state: no 127.0.0.2 loopback alias on this platform"
+            );
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let state = rooted_state(crate::session_factory::SessionFactory::test_factory(
+            temp.path().to_path_buf(),
+        ));
+        let listeners = bind_listeners(vec!["127.0.0.1".to_owned(), "127.0.0.2".to_owned()], 0)
+            .await
+            .unwrap();
+        assert_eq!(listeners.len(), 2);
+        let port = listeners[0].listener.local_addr().unwrap().port();
+        assert_ne!(port, 0, "port 0 resolves to one actual port");
+        assert_eq!(
+            listeners[1].listener.local_addr().unwrap().port(),
+            port,
+            "every listen address shares the same actual port"
+        );
+        assert_eq!(listeners[0].authority, format!("127.0.0.1:{port}"));
+        assert_eq!(listeners[1].authority, format!("127.0.0.2:{port}"));
+
+        // Drive the real production multi-listener server path.
+        let handle = tokio::spawn(serve_listeners(listeners, state.clone()));
+
+        let first = http_request("127.0.0.1", port, "/api/models", Some("sekrit")).await;
+        let second = http_request("127.0.0.2", port, "/api/models", Some("sekrit")).await;
+        assert!(first.starts_with("HTTP/1.1 200 OK"), "{first}");
+        assert!(second.starts_with("HTTP/1.1 200 OK"), "{second}");
+        assert_eq!(
+            first.split("\r\n\r\n").nth(1),
+            second.split("\r\n\r\n").nth(1),
+            "both listeners serve the same app/state"
+        );
+        let unauthorized = http_request("127.0.0.2", port, "/api/models", None).await;
+        assert!(
+            unauthorized.starts_with("HTTP/1.1 401"),
+            "auth is enforced on every listener: {unauthorized}"
+        );
+
+        let _ = state.shutdown.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("linked shutdown drains every listener")
+            .expect("listener task did not panic")
+            .expect("listener task returned no server error");
+        for host in ["127.0.0.1", "127.0.0.2"] {
+            assert!(
+                tokio::net::TcpStream::connect((host, port)).await.is_err(),
+                "listener on {host}:{port} must be closed after shutdown"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bind_failure_names_the_address_and_releases_earlier_listeners() {
+        // Occupy the second loopback address on an ephemeral port so the
+        // second bind fails after the first address succeeded.
+        let Ok(occupied) = tokio::net::TcpListener::bind(("127.0.0.2", 0)).await else {
+            eprintln!(
+                "skipping bind_failure_names_the_address_and_releases_earlier_listeners: no 127.0.0.2 loopback alias on this platform"
+            );
+            return;
+        };
+        let port = occupied.local_addr().unwrap().port();
+        let error = match bind_listeners(vec!["127.0.0.1".to_owned(), "127.0.0.2".to_owned()], port)
+            .await
+        {
+            Ok(_) => panic!("expected the occupied address to fail the bind"),
+            Err(error) => error,
+        };
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(&format!("cannot bind 127.0.0.2:{port}")),
+            "the failing address must be named: {text}"
+        );
+        // Dropping the earlier bound listener leaves no partial service.
+        let rebound = tokio::net::TcpListener::bind(("127.0.0.1", port)).await;
+        assert!(
+            rebound.is_ok(),
+            "failed multi-bind must release earlier listeners: {rebound:?}"
+        );
     }
 }

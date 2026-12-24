@@ -1,4 +1,5 @@
 use super::*;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 fn write_config(dir: &Path, contents: &str) -> PathBuf {
     let path = dir.join("config.toml");
@@ -1943,6 +1944,9 @@ timeout_secs = 30
 [github]
 notifications = false
 
+[web]
+listen = ["127.0.0.1", "::1"]
+
 [tui]
 submit = "enter"
 newline = "alt+enter"
@@ -1977,6 +1981,13 @@ EE = "https://github.com/GreptimeTeam/greptimedb-enterprise"
     assert!(config.background.is_some());
     assert!(config.bash.is_some());
     assert!(!config.github_notifications_enabled());
+    assert_eq!(
+        config.web_listen().unwrap(),
+        Some(vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        ])
+    );
     assert!(config.tui.is_some());
     assert!(config.pet.is_some());
     assert_eq!(
@@ -2952,9 +2963,108 @@ fn merged_with_project_github_is_global_only() {
 }
 
 #[test]
+fn web_listen_parses_ipv4_ipv6_and_defaults_absent() {
+    let temp = tempfile::tempdir().unwrap();
+
+    // No [web] section: unconfigured (the server keeps 127.0.0.1).
+    let absent = Config::from_path(&write_config(temp.path(), "")).unwrap();
+    assert_eq!(absent.web_listen().unwrap(), None);
+
+    // A [web] section without `listen` is still unconfigured.
+    let empty = Config::from_path(&write_config(temp.path(), "[web]\n")).unwrap();
+    assert_eq!(empty.web_listen().unwrap(), None);
+
+    // IPv4 and IPv6 literals both parse, preserving order.
+    let configured = Config::from_path(&write_config(
+        temp.path(),
+        "[web]\nlisten = [\"127.0.0.1\", \"10.144.0.4\", \"::1\", \"2001:db8::1\"]\n",
+    ))
+    .unwrap();
+    assert_eq!(
+        configured.web_listen().unwrap(),
+        Some(vec![
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(10, 144, 0, 4)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            "2001:db8::1".parse::<IpAddr>().unwrap(),
+        ])
+    );
+}
+
+#[test]
+fn web_listen_rejects_empty_non_ip_and_duplicate_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    for (source, expected) in [
+        ("[web]\nlisten = []\n", "must not be an empty list"),
+        ("[web]\nlisten = [\"not-an-ip\"]\n", "is not an IP address"),
+        (
+            "[web]\nlisten = [\"127.0.0.1\", \"127.0.0.1\"]\n",
+            "duplicate",
+        ),
+        (
+            "[web]\nlisten = [\"::1\", \"0:0:0:0:0:0:0:1\"]\n",
+            "duplicate",
+        ),
+        ("[web]\nlisten = [\"localhost\"]\n", "is not an IP address"),
+    ] {
+        let error = Config::from_path(&write_config(temp.path(), source)).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains(expected), "{source}: {text}");
+    }
+
+    // Unknown keys inside [web] are refused, not silently ignored.
+    let error = Config::from_path(&write_config(temp.path(), "[web]\nport = 9000\n")).unwrap_err();
+    assert!(format!("{error:#}").contains("unknown field"), "{error:#}");
+}
+
+#[test]
+fn merged_with_project_web_is_global_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let ws = temp.path().join("ws");
+    std::fs::create_dir_all(ws.join(".e-agent")).unwrap();
+
+    // A project [web] cannot enable listening when the global config has none.
+    let absent = Config::from_path(&write_config(temp.path(), "")).unwrap();
+    std::fs::write(
+        ws.join(".e-agent/config.toml"),
+        "[web]\nlisten = [\"0.0.0.0\"]\n",
+    )
+    .unwrap();
+    let merged = absent.merged_with_project(&ws).unwrap();
+    assert_eq!(
+        merged.web_listen().unwrap(),
+        None,
+        "a workspace [web] section must not enable or widen the server listen list"
+    );
+
+    // A project [web] cannot replace an explicit global list either.
+    let global = Config::from_path(&write_config(
+        temp.path(),
+        "[web]\nlisten = [\"127.0.0.1\"]\n",
+    ))
+    .unwrap();
+    std::fs::write(
+        ws.join(".e-agent/config.toml"),
+        "[web]\nlisten = [\"0.0.0.0\"]\n",
+    )
+    .unwrap();
+    let merged = global.merged_with_project(&ws).unwrap();
+    assert_eq!(
+        merged.web_listen().unwrap(),
+        Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
+        "a workspace [web] section must not override the global listen list"
+    );
+
+    // Unknown keys inside a project [web] are still rejected.
+    std::fs::write(ws.join(".e-agent/config.toml"), "[web]\nport = 9000\n").unwrap();
+    let error = absent.merged_with_project(&ws).unwrap_err();
+    assert!(format!("{error:#}").contains("unknown field"), "{error:#}");
+}
+
+#[test]
 fn project_config_white_lists_global_only_sections() {
-    // `[providers]`, `[web_search]`, `[session]` and `[github]` are legal
-    // TOML sections that a project file must not carry — but they were
+    // `[providers]`, `[web_search]`, `[session]`, `[github]` and `[web]` are
+    // legal TOML sections that a project file must not carry — but they were
     // silently ignored before deny_unknown_fields, so they stay white-listed
     // (parsed, never merged) instead of breaking existing project files.
     let temp = tempfile::tempdir().unwrap();
@@ -2985,6 +3095,8 @@ api_key_file = "key"
 backend = "jsonl"
 [github]
 notifications = false
+[web]
+listen = ["0.0.0.0"]
 "#,
     )
     .unwrap();
@@ -3008,6 +3120,7 @@ notifications = false
         SessionBackend::Sqlite { path: None }
     ));
     assert!(merged.github_notifications_enabled());
+    assert!(merged.web_listen().unwrap().is_none());
 }
 
 #[test]
@@ -3756,6 +3869,26 @@ writable_paths = ["./p"]
         classify_source_edit(
             "project",
             &["github".into(), "notifications".into()],
+            Some(&global),
+            Some(&project),
+            None
+        ),
+        ("shadowed", Some("project compatibility section is ignored"))
+    );
+    assert_eq!(
+        classify_source_edit(
+            "global",
+            &["web".into(), "listen".into()],
+            Some(&global),
+            Some(&project),
+            None
+        ),
+        ("shadowed", Some("setting requires restart"))
+    );
+    assert_eq!(
+        classify_source_edit(
+            "project",
+            &["web".into(), "listen".into()],
             Some(&global),
             Some(&project),
             None
