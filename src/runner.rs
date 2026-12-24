@@ -3921,7 +3921,7 @@ impl SessionRunner {
                 // queued after this removal and may explicitly re-arm.
                 self.pending
                     .retain(|pending| !matches!(pending, PendingCommand::Continue(_)));
-                self.disarm_for_cancel();
+                self.disarm_for_cancel(&[]);
                 self.release_steering()
             }
             SessionCommand::Answer {
@@ -3984,12 +3984,49 @@ impl SessionRunner {
             self.pending_background_delivery && !self.pending_regular_reaction;
     }
 
+    /// Queued user prompts are the only commands that make a Cancel preserve
+    /// an existing continuation: maintenance, direct agent messages, async
+    /// answers and Goal commands are not queued user work. Both the runner
+    /// pending queue and commands buffered before the Cancel (not yet queued)
+    /// are authoritative.
+    fn has_queued_user_prompt(&self, pending_commands: &[SessionCommand]) -> bool {
+        self.pending
+            .iter()
+            .any(|command| matches!(command, PendingCommand::Prompt { .. }))
+            || pending_commands.iter().any(|command| {
+                matches!(
+                    command,
+                    SessionCommand::Prompt(_) | SessionCommand::PromptWithImages { .. }
+                )
+            })
+    }
+
+    /// A Cancel with queued user prompts preempts only the current turn: the
+    /// queue has priority and the existing continuation resumes afterwards
+    /// with its remaining budget. An inactive/terminal goal, an exhausted or
+    /// hard-stopped driver, and non-user queued commands keep the normal
+    /// Cancel disarm.
+    fn cancel_preserves_goal_continuation(&self, pending_commands: &[SessionCommand]) -> bool {
+        self.goal_continuation_armed
+            && self.has_queued_user_prompt(pending_commands)
+            && matches!(
+                self.agent.goal().as_ref().map(|goal| goal.status),
+                Some(GoalStatus::Active)
+            )
+            && !self.goal_continuation_usage_unavailable
+            && !self.goal_continuation_token_exhausted()
+            && !self.goal_continuation_turns_exhausted()
+    }
+
     /// Cancel disarms the live continuation without affecting background work.
     /// The stop reason and last balance stay visible (`stopped: cancelled`);
-    /// an already-stopped/off driver keeps the reason it had. Pure in-memory
-    /// part, shared by the sync command queue and the async operation paths.
-    fn disarm_for_cancel(&mut self) {
-        if self.goal_continuation_armed {
+    /// an already-stopped/off driver keeps the reason it had. With queued
+    /// user prompts the continuation stays armed instead (see
+    /// [`Self::cancel_preserves_goal_continuation`]). Pure in-memory part,
+    /// shared by the sync command queue and the async operation paths.
+    fn disarm_for_cancel(&mut self, pending_commands: &[SessionCommand]) {
+        let preserve_goal_continuation = self.cancel_preserves_goal_continuation(pending_commands);
+        if !preserve_goal_continuation && self.goal_continuation_armed {
             self.shared
                 .lock()
                 .unwrap()
@@ -4013,13 +4050,6 @@ impl SessionRunner {
         self.background_delivery_after_cancel = true;
         // An explicit release is the sole non-request consumption path.
         self.pending_regular_reaction = false;
-    }
-
-    /// Async cancel path: the in-memory disarm plus the one durable stopped
-    /// fact.
-    async fn invalidate_trigger_for_cancel(&mut self) {
-        self.disarm_for_cancel();
-        self.flush_goal_continuation_fact().await;
     }
 
     /// Flush a stopped fact recorded by a sync cancel path at the next async
@@ -4490,7 +4520,8 @@ impl SessionRunner {
                 OperationFlow::Done(steering, false)
             }
             WaitOutcome::Released => {
-                self.invalidate_trigger_for_cancel().await;
+                self.disarm_for_cancel(&waited.pending);
+                self.flush_goal_continuation_fact().await;
                 // The in-flight compaction future was dropped: no entry, no
                 // projection. The release is known (the Cancel was consumed
                 // by wait_for_operation); classify from what is now queued.
@@ -4910,9 +4941,19 @@ impl SessionRunner {
                     }
                 };
                 if !accepted {
-                    // Every item was a rejected image: the durable error was
-                    // recorded and queued placeholders were consumed; do not
-                    // start an empty model turn.
+                    // Every item was rejected: consume the placeholder batch
+                    // without an empty request. If a queued prompt preempted a
+                    // still-eligible active Goal, let the normal idle admission
+                    // mount the next fresh Goal turn.
+                    if self.goal_continuation_armed
+                        && matches!(
+                            self.agent.goal().as_ref().map(|goal| goal.status),
+                            Some(GoalStatus::Active)
+                        )
+                        && self.goal_continuation_can_start_fresh_goal_turn()
+                    {
+                        self.turn_just_ended = true;
+                    }
                     continue;
                 }
             }
@@ -5131,7 +5172,8 @@ impl SessionRunner {
                         break 'turn; // 外层循环自然回 Idle
                     }
                     WaitOutcome::Released => {
-                        self.invalidate_trigger_for_cancel().await;
+                        self.disarm_for_cancel(&waited.pending);
+                        self.flush_goal_continuation_fact().await;
                         // The in-flight model future was dropped (preempted):
                         // its output is never committed. Queued prompts are
                         // consumed by the outer loop; with none queued the
@@ -5539,7 +5581,8 @@ impl SessionRunner {
                             }
                             WaitOutcome::Released => {
                                 self.clear_waiting_input(SessionStatus::Idle);
-                                self.invalidate_trigger_for_cancel().await;
+                                self.disarm_for_cancel(&waited.pending);
+                                self.flush_goal_continuation_fact().await;
                                 self.intake_after_cancel(waited.pending);
                                 self.shared
                                     .lock()
@@ -5737,7 +5780,8 @@ impl SessionRunner {
                     let result = match waited.outcome {
                         WaitOutcome::Completed(result) => result,
                         WaitOutcome::Released => {
-                            self.invalidate_trigger_for_cancel().await;
+                            self.disarm_for_cancel(&waited.pending);
+                            self.flush_goal_continuation_fact().await;
                             // The in-flight tool future was dropped; the
                             // interrupted tool call is never committed (the
                             // next provider context synthesizes an error
