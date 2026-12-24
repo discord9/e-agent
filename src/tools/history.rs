@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::agent::{Message, SessionEntry, Tool, ToolOutput, ToolSpec};
 use crate::output_receipt::FieldId;
 use crate::session_store::{
-    HISTORY_KINDS, HISTORY_SCAN_MAX_ROWS, HistoryEntry, HistoryKind, HistoryQuery,
+    HISTORY_KIND_NAMES, HISTORY_SCAN_MAX_ROWS, HistoryEntry, HistoryKind, HistoryQuery,
     HistoryWindowExhausted, SessionStore, derive_workspace_id, hit_kind,
 };
 
@@ -108,7 +108,7 @@ impl Tool for History {
 /// `kind` also comes from (so the schema, the error text and the filter can
 /// never drift apart).
 fn known_kinds() -> Vec<&'static str> {
-    HISTORY_KINDS.iter().map(|kind| kind.name).collect()
+    HISTORY_KIND_NAMES.to_vec()
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -369,17 +369,16 @@ async fn execute_scoped(
                     if scanned > HISTORY_SCAN_MAX_ROWS {
                         return Err(window_exhausted(scanned));
                     }
+                    // Filtered BEFORE search and page fill, matching the SQL
+                    // backends' filter-before-limit behavior.
+                    if args.kind.is_some_and(|kind| hit_kind(entry) != kind.name) {
+                        continue;
+                    }
                     if args.action == "search"
                         && !searchable_content(entry).is_some_and(|text| {
                             text.contains(args.query.as_deref().expect("search query"))
                         })
                     {
-                        continue;
-                    }
-                    // Filtered BEFORE the page is filled, so a `limit` counts
-                    // matching entries only — the same rule the SQL backends
-                    // apply in their own query.
-                    if args.kind.is_some_and(|kind| hit_kind(entry) != kind.name) {
                         continue;
                     }
                     page.push(HistoryEntry {
@@ -3013,22 +3012,14 @@ mod tests {
     #[test]
     fn kind_is_one_known_lowercase_value_and_read_rejects_it() {
         let listed = History.spec().parameters["properties"]["kind"]["enum"].clone();
-        assert_eq!(
-            listed,
-            json!(
-                HISTORY_KINDS
-                    .iter()
-                    .map(|kind| kind.name)
-                    .collect::<Vec<_>>()
-            )
-        );
-        for kind in HISTORY_KINDS {
-            let list = parse_arguments(&json!({"action": "list", "kind": kind.name})).unwrap();
-            assert_eq!(list.kind, Some(*kind), "{}", kind.name);
+        assert_eq!(listed, json!(HISTORY_KIND_NAMES));
+        for name in HISTORY_KIND_NAMES {
+            let kind = HistoryKind::parse(name).unwrap();
+            let list = parse_arguments(&json!({"action": "list", "kind": name})).unwrap();
+            assert_eq!(list.kind, Some(kind), "{name}");
             let search =
-                parse_arguments(&json!({"action": "search", "query": "x", "kind": kind.name}))
-                    .unwrap();
-            assert_eq!(search.kind, Some(*kind), "{}", kind.name);
+                parse_arguments(&json!({"action": "search", "query": "x", "kind": name})).unwrap();
+            assert_eq!(search.kind, Some(kind), "{name}");
         }
         // A value no hit can report is an explicit error naming the accepted
         // ones — never a silently empty page — and so is another case or
@@ -3043,12 +3034,8 @@ mod tests {
                 error.contains(&format!("unknown history kind `{literal}`")),
                 "{error}"
             );
-            for kind in HISTORY_KINDS {
-                assert!(
-                    error.contains(kind.name),
-                    "`{}` missing: {error}",
-                    kind.name
-                );
+            for name in HISTORY_KIND_NAMES {
+                assert!(error.contains(name), "`{name}` missing: {error}");
             }
         }
         assert!(parse_arguments(&json!({"action": "list", "kind": ""})).is_err());
@@ -3350,10 +3337,13 @@ mod tests {
         let store = SessionStore::connect(&backend, &root, "kinds")
             .await
             .unwrap();
-        store
-            .append(&root, "kinds", &interleaved_kinds(40))
-            .await
-            .unwrap();
+        let mut entries = interleaved_kinds(40);
+        entries.push(SessionEntry::Message {
+            message: Message::System {
+                content: "system role".into(),
+            },
+        });
+        store.append(&root, "kinds", &entries).await.unwrap();
         let other = SessionStore::connect(&backend, &other_root, "kinds")
             .await
             .unwrap();
@@ -3361,6 +3351,25 @@ mod tests {
             .append(&other_root, "kinds", &[user("needle user o0")])
             .await
             .unwrap();
+
+        let invalid = store
+            .query_history(&HistoryQuery {
+                workspace_id: None,
+                session_id: Some("kinds".into()),
+                query: None,
+                kind: HistoryKind::parse("user"),
+                after: None,
+                after_event_time: None,
+                exact_seq: Some(0),
+                limit: 1,
+            })
+            .await;
+        assert!(
+            invalid
+                .unwrap_err()
+                .to_string()
+                .contains("exact_seq and kind")
+        );
 
         let page = run(
             &store,
@@ -3394,9 +3403,14 @@ mod tests {
         );
         assert!(walked.iter().all(|(_, kind)| kind.as_str() == "user"));
 
-        // The role refinement is real: `assistant` and `tool` are both
+        // The role refinement is real: `assistant`, `tool` and `system` are
         // `entry_kind = 'message'` rows, distinguished only by the payload.
-        for (kind, seq) in [("assistant", 37), ("tool", 38), ("notice", 39)] {
+        for (kind, seq) in [
+            ("assistant", 37),
+            ("tool", 38),
+            ("notice", 39),
+            ("system", 40),
+        ] {
             let one = run(
                 &store,
                 &root,
@@ -3508,12 +3522,12 @@ mod tests {
         )
         .await;
         assert!(global_scope.iter().all(|(_, kind)| kind.as_str() == "user"));
-        let mut global_seqs = global_scope.iter().map(|(seq, _)| *seq).collect::<Vec<_>>();
-        assert_eq!(global_seqs.len(), expected.len() + 1);
-        global_seqs.sort_unstable_by(|a, b| b.cmp(a));
+        let mut global_hits = global_scope.iter().map(|(seq, _)| *seq).collect::<Vec<_>>();
+        assert_eq!(global_hits.len(), expected.len() + 1);
+        global_hits.sort_unstable_by(|a, b| b.cmp(a));
         let mut expected_global = expected.clone();
         expected_global.push(0);
         expected_global.sort_unstable_by(|a, b| b.cmp(a));
-        assert_eq!(global_seqs, expected_global);
+        assert_eq!(global_hits, expected_global);
     }
 }

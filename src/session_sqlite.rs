@@ -1012,6 +1012,9 @@ impl SqliteSession {
     /// `(workspace_id, session_id, seq, event_time_us)` primary key makes each
     /// selected winner physical row unique; decoding remains selected-only.
     pub async fn query_history(&self, query: &HistoryQuery) -> Result<Vec<HistoryEntry>, String> {
+        if query.exact_seq.is_some() && query.kind.is_some() {
+            return Err("exact_seq and kind cannot be combined".into());
+        }
         // `concat` keeps every non-empty segment instead of short-circuiting
         // on the first one: an assistant message that carries both text and
         // tool calls must match on either. `json_each` expands the tool_calls

@@ -833,6 +833,9 @@ impl GreptimeSession {
     /// [`HistoryWindowExhausted`], never a short page. Malformed payloads stay
     /// unsearchable; the exact-seq read path keeps its decode error.
     pub async fn query_history(&self, query: &HistoryQuery) -> Result<Vec<HistoryEntry>> {
+        if query.exact_seq.is_some() && query.kind.is_some() {
+            anyhow::bail!("exact_seq and kind cannot be combined");
+        }
         let workspace = query.workspace_id.as_deref();
         let session = query.session_id.as_deref();
         let limit = query.limit as i64;

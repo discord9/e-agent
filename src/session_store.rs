@@ -377,78 +377,53 @@ pub(crate) fn hit_kind(entry: &SessionEntry) -> &'static str {
 /// needs the payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HistoryKind {
-    pub name: &'static str,
-    pub entry_kind: &'static str,
-    pub message_role: Option<&'static str>,
-}
-
-impl HistoryKind {
-    /// The filter for `name`, or `None` for anything that is not a kind a hit
-    /// can report. Lowercased by the caller, never here: the tool layer
-    /// rejects an unknown value outright instead of guessing one.
-    pub fn parse(name: &str) -> Option<Self> {
-        HISTORY_KINDS.iter().copied().find(|kind| kind.name == name)
-    }
+    pub(crate) name: &'static str,
+    pub(crate) entry_kind: &'static str,
+    pub(crate) message_role: Option<&'static str>,
 }
 
 /// Every `kind` a hit can report, and therefore every accepted filter value.
-pub const HISTORY_KINDS: &[HistoryKind] = &[
-    HistoryKind {
-        name: "user",
-        entry_kind: "message",
-        message_role: Some("User"),
-    },
-    HistoryKind {
-        name: "assistant",
-        entry_kind: "message",
-        message_role: Some("Assistant"),
-    },
-    HistoryKind {
-        name: "tool",
-        entry_kind: "message",
-        message_role: Some("Tool"),
-    },
-    HistoryKind {
-        name: "system",
-        entry_kind: "message",
-        message_role: Some("System"),
-    },
-    HistoryKind {
-        name: "notice",
-        entry_kind: "notice",
-        message_role: None,
-    },
-    HistoryKind {
-        name: "compaction",
-        entry_kind: "compaction",
-        message_role: None,
-    },
-    HistoryKind {
-        name: "background_completion",
-        entry_kind: "background_completion",
-        message_role: None,
-    },
-    HistoryKind {
-        name: "forked_from",
-        entry_kind: "forked_from",
-        message_role: None,
-    },
-    HistoryKind {
-        name: "error",
-        entry_kind: "error",
-        message_role: None,
-    },
-    HistoryKind {
-        name: "goal_updated",
-        entry_kind: "goal_updated",
-        message_role: None,
-    },
-    HistoryKind {
-        name: "goal_continuation",
-        entry_kind: "goal_continuation",
-        message_role: None,
-    },
+pub const HISTORY_KIND_NAMES: &[&str] = &[
+    "user",
+    "assistant",
+    "tool",
+    "system",
+    "notice",
+    "compaction",
+    "background_completion",
+    "forked_from",
+    "error",
+    "goal_updated",
+    "goal_continuation",
 ];
+
+impl HistoryKind {
+    /// The filter for `name`, or `None` for anything that is not a kind a hit
+    /// can report. The tool layer rejects an unknown value outright instead
+    /// of guessing one.
+    pub fn parse(name: &str) -> Option<Self> {
+        let name = HISTORY_KIND_NAMES
+            .iter()
+            .copied()
+            .find(|known| *known == name)?;
+        let message_role = match name {
+            "user" => Some("User"),
+            "assistant" => Some("Assistant"),
+            "tool" => Some("Tool"),
+            "system" => Some("System"),
+            _ => None,
+        };
+        Some(Self {
+            name,
+            entry_kind: if message_role.is_some() {
+                "message"
+            } else {
+                name
+            },
+            message_role,
+        })
+    }
+}
 
 /// Whether an entry flags an error condition. Tool errors and harness
 /// errors (persisted `SessionEntry::Error`) both count; the existing
@@ -2628,6 +2603,9 @@ impl SessionStore {
     /// backends. The JSONL fallback is intentionally left to the tool's
     /// existing file traversal.
     pub async fn query_history(&self, query: &HistoryQuery) -> Result<Vec<HistoryEntry>> {
+        if query.exact_seq.is_some() && query.kind.is_some() {
+            anyhow::bail!("exact_seq and kind cannot be combined");
+        }
         match self {
             SessionStore::Jsonl => anyhow::bail!("JSONL history query is unsupported"),
             #[cfg(feature = "greptime")]
@@ -6292,14 +6270,12 @@ mod tests {
         ];
         for sample in &samples {
             let reported = hit_kind(sample);
-            let kind = HISTORY_KINDS
-                .iter()
-                .find(|kind| kind.name == reported)
+            let kind = HistoryKind::parse(reported)
                 .unwrap_or_else(|| panic!("`{reported}` is reported but not filterable"));
             assert_eq!(kind.entry_kind, entry_kind(sample), "{reported}");
-            assert_eq!(HistoryKind::parse(reported), Some(*kind));
         }
-        for kind in HISTORY_KINDS {
+        for name in HISTORY_KIND_NAMES {
+            let kind = HistoryKind::parse(name).unwrap();
             assert!(
                 samples.iter().any(|sample| hit_kind(sample) == kind.name),
                 "`{}` is filterable but no hit can report it",
