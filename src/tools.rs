@@ -637,8 +637,19 @@ impl Tool for GetGoal {
     fn spec(&self) -> ToolSpec {
         goal_spec(
             "get_goal",
-            "Read the session's current goal as a FULL JSON snapshot: id, revision, objective, success_criteria, status, progress, evidence, blocked_reason, plus `continuation` ({state, unit, total, remaining, reason}) for the live /goal continue driver. Goals are created by the user (/goal set …), never by the model.",
-            json!({}),
+            "Read the session's current goal (a living document): id, revision, objective, success criteria, status, progress, blocked reason and the live `continuation` ({state, unit, total, remaining, reason}) driver. Evidence is OMITTED by default: `evidence_total` reports how many items exist and `evidence_hint` explains how to read them. Pass `fields` to select a subset; to read evidence, include `\"evidence\"` and page it in original order with `evidence_offset` / `evidence_limit` (default 20, max 100), following `evidence_next_offset` until it is null. Goals are created by the user (/goal set …), never by the model.",
+            json!({
+                "fields": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": ["id", "revision", "objective", "success_criteria", "status", "progress", "evidence", "evidence_total", "blocked_reason", "continuation"]
+                    },
+                    "description": "subset of goal fields to return; omitted = compact view without evidence contents"
+                },
+                "evidence_offset": {"type": "integer", "minimum": 0, "description": "0-based evidence offset; requires fields including \"evidence\""},
+                "evidence_limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "evidence items per page (default 20); requires fields including \"evidence\""}
+            }),
             &[],
         )
     }
@@ -652,13 +663,29 @@ impl Tool for UpdateGoal {
     fn spec(&self) -> ToolSpec {
         goal_spec(
             "update_goal",
-            "Update the session's goal under an id + revision CAS (revision from get_goal). Actions: progress (set `progress`), pause, resume, block (set `blocked_reason`), complete (requires non-empty `evidence` in the SAME call; pure analysis may use an explicit `unverified: <analysis>` string), clear. `evidence` (string array) appends evidence. Never creates a goal.",
+            "Update the session's goal under an id + revision CAS (revision from get_goal or the previous non-clear update_goal receipt, which returns the committed revision; `clear` returns no revision). Actions: progress (replace the whole `progress` text), edit (exact literal replacement inside `progress`: set `field:\"progress\"` plus either `old`+`new` or `edits:[{old,new}]`, applied in order against one temporary copy; every `old` must match exactly once, `new` may be empty to delete, and any failure leaves no partial edit; the revision bumps once), pause, resume, block (set `blocked_reason`), complete (requires non-empty `evidence` in the SAME call; pure analysis may use an explicit `unverified: <analysis>` string), clear. `evidence` (string array) appends evidence. Never creates a goal.",
             json!({
                 "id": {"type": "string", "description": "goal id from get_goal"},
-                "revision": {"type": "integer", "description": "current revision from get_goal (CAS)"},
-                "action": {"type": "string", "enum": ["progress", "pause", "resume", "block", "complete", "clear"]},
-                "progress": {"type": "string", "description": "required for action=progress"},
-                "blocked_reason": {"type": "string", "description": "required for action=block"},
+                "revision": {"type": "integer", "description": "current revision from get_goal or the previous non-clear update_goal receipt (CAS)"},
+                "action": {"type": "string", "enum": ["progress", "edit", "pause", "resume", "block", "complete", "clear"]},
+                "progress": {"type": "string", "description": "required for action=progress; not accepted for action=edit"},
+                "field": {"type": "string", "enum": ["progress"], "description": "action=edit: document field to edit (only progress)"},
+                "old": {"type": "string", "description": "action=edit: exact existing text, must match exactly once; mutually exclusive with edits"},
+                "new": {"type": "string", "description": "action=edit: replacement text, may be empty to delete; mutually exclusive with edits"},
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "old": {"type": "string"},
+                            "new": {"type": "string"}
+                        },
+                        "required": ["old", "new"],
+                        "additionalProperties": false
+                    },
+                    "description": "action=edit: ordered exact replacements, mutually exclusive with old/new"
+                },
+                "blocked_reason": {"type": "string", "description": "required for action=block; not accepted for action=edit"},
                 "success_criteria": {"type": "array", "items": {"type": "string"}, "description": "replaces the goal's success criteria"},
                 "evidence": {"type": "array", "items": {"type": "string"}, "description": "appends evidence (required non-empty for complete)"}
             }),

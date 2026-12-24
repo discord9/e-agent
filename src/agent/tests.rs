@@ -7575,6 +7575,117 @@ fn goal_transition_patches_criteria_and_appends_evidence() {
     assert_eq!(updated.evidence, vec!["ev1"]);
 }
 
+#[test]
+fn goal_edit_is_exact_ordered_and_rejects_bad_matches() {
+    let mut g = goal_fixture();
+    g.progress = "## 进展\n- [ ] 待办\n".into();
+    // Sequential edits see the same temporary text; newlines and Chinese
+    // Markdown are preserved verbatim and an empty `new` deletes.
+    let edited = transition_goal(
+        Some(&g),
+        &g.id,
+        g.revision,
+        &GoalAction::Edit {
+            edits: vec![
+                GoalEdit {
+                    old: "## 进展\n".into(),
+                    new: "## 进展\n\n".into(),
+                },
+                GoalEdit {
+                    old: "- [ ] 待办\n".into(),
+                    new: String::new(),
+                },
+            ],
+        },
+        None,
+        vec![" ev ".into()],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(edited.progress, "## 进展\n\n");
+    assert_eq!(edited.evidence, vec!["ev"]);
+    assert_eq!(edited.revision, g.revision + 1, "one bump per edit action");
+
+    let edit = |old: &str, new: &str| GoalAction::Edit {
+        edits: vec![GoalEdit {
+            old: old.into(),
+            new: new.into(),
+        }],
+    };
+    let err = transition_goal(
+        Some(&g),
+        &g.id,
+        g.revision,
+        &edit("", "x"),
+        None,
+        Vec::new(),
+    )
+    .unwrap_err();
+    assert!(err.contains("`old` must not be empty"), "{err}");
+    // Exact-once matching without reporting a match count: an absent, a
+    // repeated and an overlapping `old` all fail. `find`/`rfind` reject
+    // overlaps that a non-overlapping count accepts (`aa` in `aaa`).
+    for (progress, old, needle) in [
+        ("## 进展\n- [ ] 待办\n", "missing", "does not appear"),
+        ("第一段 重复 重复", "重复", "matches more than once"),
+        ("aaa", "aa", "matches more than once"),
+        ("哈哈哈", "哈哈", "matches more than once"),
+    ] {
+        g.progress = progress.into();
+        let err = transition_goal(
+            Some(&g),
+            &g.id,
+            g.revision,
+            &edit(old, "唯一"),
+            None,
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(err.contains(needle), "{progress:?} / {old:?}: {err}");
+        assert!(!err.contains("occurrence"), "{progress:?} / {old:?}: {err}");
+    }
+    g.progress = "第一段 重复 重复".into();
+
+    // A later failure rejects the whole action: the immutable snapshot
+    // keeps its original progress (the runner commits nothing).
+    let before = g.progress.clone();
+    let err = transition_goal(
+        Some(&g),
+        &g.id,
+        g.revision,
+        &GoalAction::Edit {
+            edits: vec![
+                GoalEdit {
+                    old: "第一段".into(),
+                    new: "已改".into(),
+                },
+                GoalEdit {
+                    old: "missing".into(),
+                    new: "x".into(),
+                },
+            ],
+        },
+        None,
+        Vec::new(),
+    )
+    .unwrap_err();
+    assert!(err.contains("edit #2"), "{err}");
+    assert_eq!(g.progress, before);
+
+    // Completed is terminal for edit too.
+    g.status = GoalStatus::Completed;
+    let err = transition_goal(
+        Some(&g),
+        &g.id,
+        g.revision,
+        &edit("重复", "唯一"),
+        None,
+        Vec::new(),
+    )
+    .unwrap_err();
+    assert!(err.contains("already completed"), "{err}");
+}
+
 #[tokio::test]
 async fn goal_context_projection_survives_compaction() {
     // The goal projection is prepended to every provider context and

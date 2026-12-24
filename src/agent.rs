@@ -615,11 +615,23 @@ pub struct GoalSnapshot {
     pub blocked_reason: Option<String>,
 }
 
+/// One exact literal replacement inside the goal's `progress` living
+/// document (`update_goal` action `edit`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoalEdit {
+    pub old: String,
+    pub new: String,
+}
+
 /// One goal transition (`update_goal` tool + human `/goal` commands).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GoalAction {
     Progress {
         progress: String,
+    },
+    /// Exact, in-order literal edits against `progress`; all-or-nothing.
+    Edit {
+        edits: Vec<GoalEdit>,
     },
     Pause,
     Resume,
@@ -723,6 +735,42 @@ pub fn transition_goal(
             }
             next.progress = progress.to_owned();
         }
+        GoalAction::Edit { edits } => {
+            if next.status == GoalStatus::Completed {
+                return Err("cannot edit progress: goal is already completed".into());
+            }
+            if edits.is_empty() {
+                return Err("`edit` requires at least one replacement".into());
+            }
+            // `next` is already a temporary copy, so edits mutate it in place
+            // and it is only returned after every edit succeeded: a later
+            // failure leaves no partial document and no revision bump.
+            for (index, edit) in edits.iter().enumerate() {
+                let number = index + 1;
+                if edit.old.is_empty() {
+                    return Err(format!("edit #{number}: `old` must not be empty"));
+                }
+                // First and last match agreeing is the only exact-once
+                // guarantee: a non-overlapping count would accept an
+                // ambiguous `old` such as `aa` inside `aaa`.
+                let Some(first) = next.progress.find(&edit.old) else {
+                    return Err(format!(
+                        "edit #{number}: `old` does not appear in the goal's progress — read it \
+                         with get_goal and copy the exact text verbatim (watch whitespace and \
+                         line breaks)"
+                    ));
+                };
+                if next.progress.rfind(&edit.old) != Some(first) {
+                    return Err(format!(
+                        "edit #{number}: `old` matches more than once in the goal's progress \
+                         (overlapping matches count) — add more surrounding context to `old` \
+                         until it matches exactly once"
+                    ));
+                }
+                next.progress
+                    .replace_range(first..first + edit.old.len(), &edit.new);
+            }
+        }
         GoalAction::Pause => {
             if next.status != GoalStatus::Active {
                 return Err("cannot pause a goal that is not active".into());
@@ -769,9 +817,8 @@ pub fn transition_goal(
 }
 
 /// Short provider-context projection, capped at [`LIMIT`] chars. This is
-/// what the model sees on every call; the full machine-usable snapshot is
-/// [`goal_snapshot_json`] (the `get_goal` tool), and the complete snapshot
-/// lives in history.
+/// what the model sees on every call; the queryable `get_goal` view is
+/// [`goal_query_json`], and the complete snapshot lives in history.
 pub fn goal_projection_text(goal: &GoalSnapshot) -> String {
     const LIMIT: usize = 400;
     let criteria = if goal.success_criteria.is_empty() {
@@ -810,13 +857,31 @@ pub fn goal_projection_text(goal: &GoalSnapshot) -> String {
     preview(&text, LIMIT)
 }
 
-/// Full machine-usable goal snapshot as pretty JSON (`get_goal` tool). Every
-/// field the model needs for a CAS update round trip is present: id,
-/// revision, objective, the FULL success_criteria/evidence arrays, status,
-/// progress and blocked_reason. The short provider projection stays the
-/// domain of [`goal_projection_text`].
+/// Full goal snapshot as pretty JSON for non-model callers that need every
+/// existing field unchanged. The model-facing `get_goal` view is the
+/// compact, field-selectable [`goal_query_json`].
 pub fn goal_snapshot_json(goal: &GoalSnapshot) -> String {
     serde_json::to_string_pretty(goal).unwrap_or_else(|_| goal_projection_text(goal))
+}
+
+/// Every existing snapshot field unchanged, plus the live continuation
+/// projection as one extra `continuation` key. CAS and the no-goal message
+/// semantics are untouched; the model-facing `get_goal` tool uses the
+/// compact [`goal_query_json`] instead.
+pub fn goal_snapshot_with_continuation_json(
+    goal: &GoalSnapshot,
+    continuation: &GoalContinuation,
+) -> String {
+    let mut value = match serde_json::to_value(goal) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => return goal_snapshot_json(goal),
+    };
+    value.insert(
+        "continuation".into(),
+        serde_json::to_value(continuation).unwrap_or(serde_json::Value::Null),
+    );
+    serde_json::to_string_pretty(&serde_json::Value::Object(value))
+        .unwrap_or_else(|_| goal_projection_text(goal))
 }
 
 /// Lifecycle state of the live-only Goal continuation driver. `waiting`
@@ -1009,23 +1074,136 @@ impl GoalContinuationBudget {
     }
 }
 
-/// `get_goal` output: every existing snapshot field unchanged, plus the
-/// live continuation projection as one extra `continuation` key. CAS and
-/// the no-goal message semantics are untouched.
-pub fn goal_snapshot_with_continuation_json(
+/// Fields the compact `get_goal` view returns by default. Evidence is
+/// deliberately absent: only its count and a read hint are included.
+pub const GOAL_DEFAULT_FIELDS: &[&str] = &[
+    "id",
+    "revision",
+    "objective",
+    "success_criteria",
+    "status",
+    "progress",
+    "continuation",
+];
+
+/// Fields a caller may select explicitly. `evidence` pages the stored
+/// evidence array in its original order; `evidence_total` reads only its
+/// length.
+pub const GOAL_QUERY_FIELDS: &[&str] = &[
+    "id",
+    "revision",
+    "objective",
+    "success_criteria",
+    "status",
+    "progress",
+    "evidence",
+    "evidence_total",
+    "blocked_reason",
+    "continuation",
+];
+
+/// Default and maximum number of evidence items per `get_goal` page.
+pub const GOAL_EVIDENCE_PAGE_DEFAULT: usize = 20;
+pub const GOAL_EVIDENCE_PAGE_MAX: usize = 100;
+
+/// `get_goal` output. Without `fields` this is the compact living-document
+/// view: id/revision, objective, status, progress, success criteria, the
+/// blocked reason when set, live continuation, plus an evidence COUNT and
+/// read hint (never the evidence itself). Explicit `fields` selects a subset;
+/// selecting `evidence` pages the stored array in order with
+/// `evidence_next_offset` as the explicit continuation pointer.
+pub fn goal_query_json(
     goal: &GoalSnapshot,
     continuation: &GoalContinuation,
-) -> String {
-    let mut value = match serde_json::to_value(goal) {
-        Ok(serde_json::Value::Object(map)) => map,
-        _ => return goal_snapshot_json(goal),
+    fields: Option<&[String]>,
+    evidence_offset: usize,
+    evidence_limit: usize,
+) -> Result<String, String> {
+    let requested: Vec<&str> = match fields {
+        Some([]) => return Err("`fields` must name at least one goal field".into()),
+        Some(fields) => fields.iter().map(String::as_str).collect(),
+        None => GOAL_DEFAULT_FIELDS.to_vec(),
     };
-    value.insert(
-        "continuation".into(),
-        serde_json::to_value(continuation).unwrap_or(serde_json::Value::Null),
-    );
-    serde_json::to_string_pretty(&serde_json::Value::Object(value))
-        .unwrap_or_else(|_| goal_projection_text(goal))
+    if evidence_limit == 0 {
+        return Err("`evidence_limit` must be a positive integer".into());
+    }
+    if evidence_limit > GOAL_EVIDENCE_PAGE_MAX {
+        return Err(format!(
+            "`evidence_limit` must be at most {GOAL_EVIDENCE_PAGE_MAX}"
+        ));
+    }
+    let mut map = serde_json::Map::new();
+    for field in &requested {
+        if !GOAL_QUERY_FIELDS.contains(field) {
+            return Err(format!(
+                "unknown get_goal field `{field}` (allowed: {})",
+                GOAL_QUERY_FIELDS.join(", ")
+            ));
+        }
+        let value = match *field {
+            "id" => serde_json::json!(goal.id),
+            "revision" => serde_json::json!(goal.revision),
+            "objective" => serde_json::json!(goal.objective),
+            "success_criteria" => serde_json::json!(goal.success_criteria),
+            "status" => serde_json::json!(goal.status),
+            "progress" => serde_json::json!(goal.progress),
+            "blocked_reason" => serde_json::json!(goal.blocked_reason),
+            "continuation" => serde_json::to_value(continuation).unwrap_or(serde_json::Value::Null),
+            "evidence" => {
+                let total = goal.evidence.len();
+                if evidence_offset > total {
+                    return Err(format!(
+                        "`evidence_offset` {evidence_offset} is past the end of the goal's \
+                         {total} evidence item(s)"
+                    ));
+                }
+                let end = evidence_offset.saturating_add(evidence_limit).min(total);
+                map.insert(
+                    "evidence".into(),
+                    serde_json::json!(&goal.evidence[evidence_offset..end]),
+                );
+                map.insert("evidence_total".into(), serde_json::json!(total));
+                let next = (end < total).then_some(end);
+                map.insert("evidence_next_offset".into(), serde_json::json!(next));
+                if let Some(next) = next {
+                    map.insert(
+                        "evidence_hint".into(),
+                        serde_json::json!(format!(
+                            "more evidence remains; call get_goal with fields:[\"evidence\"], \
+                             evidence_offset:{next}"
+                        )),
+                    );
+                }
+                serde_json::Value::Null
+            }
+            "evidence_total" => serde_json::json!(goal.evidence.len()),
+            _ => unreachable!("field list validated above"),
+        };
+        if *field != "evidence" {
+            map.insert((*field).into(), value);
+        }
+    }
+    if fields.is_none() {
+        if let Some(reason) = &goal.blocked_reason {
+            map.insert("blocked_reason".into(), serde_json::json!(reason));
+        }
+        map.insert(
+            "evidence_total".into(),
+            serde_json::json!(goal.evidence.len()),
+        );
+        if !goal.evidence.is_empty() {
+            map.insert(
+                "evidence_hint".into(),
+                serde_json::json!(format!(
+                    "{} evidence item(s) omitted; call get_goal with fields:[\"evidence\"] \
+                     (optionally evidence_offset/evidence_limit) to page them in original order",
+                    goal.evidence.len()
+                )),
+            );
+        }
+    }
+    serde_json::to_string_pretty(&serde_json::Value::Object(map))
+        .map_err(|error| format!("could not serialize goal: {error}"))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2343,6 +2521,12 @@ impl Agent {
     /// Latest goal snapshot folded from the history (`None` = none/cleared).
     pub fn goal(&self) -> Option<GoalSnapshot> {
         self.goal.clone()
+    }
+
+    /// Borrowed form of [`Self::goal`] for read-only callers that must not
+    /// clone the whole evidence array (the goal tool path).
+    pub fn goal_ref(&self) -> Option<&GoalSnapshot> {
+        self.goal.as_ref()
     }
 
     /// Whether the newest goal update was a clear tombstone — distinct from
