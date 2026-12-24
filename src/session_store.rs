@@ -354,6 +354,102 @@ pub(crate) fn entry_kind(entry: &SessionEntry) -> &'static str {
     }
 }
 
+/// The `kind` a history hit reports AND the only values a `kind` filter
+/// accepts: the persisted entry kind, refined to the message ROLE so a hit
+/// list says who said it instead of only "message". One vocabulary, no
+/// aliases — a filter value is always something a hit could have shown.
+pub(crate) fn hit_kind(entry: &SessionEntry) -> &'static str {
+    match entry {
+        SessionEntry::Message { message } => match message {
+            Message::User { .. } => "user",
+            Message::Assistant(_) => "assistant",
+            Message::Tool { .. } => "tool",
+            Message::System { .. } => "system",
+        },
+        other => entry_kind(other),
+    }
+}
+
+/// One accepted `kind` filter value in the form every backend can apply: the
+/// persisted `entry_kind` column value (the superset a SQL backend can select
+/// without decoding payloads) plus, for a message-role kind, the serde key of
+/// that `Message` variant — no column carries the role, so the exact check
+/// needs the payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryKind {
+    pub name: &'static str,
+    pub entry_kind: &'static str,
+    pub message_role: Option<&'static str>,
+}
+
+impl HistoryKind {
+    /// The filter for `name`, or `None` for anything that is not a kind a hit
+    /// can report. Lowercased by the caller, never here: the tool layer
+    /// rejects an unknown value outright instead of guessing one.
+    pub fn parse(name: &str) -> Option<Self> {
+        HISTORY_KINDS.iter().copied().find(|kind| kind.name == name)
+    }
+}
+
+/// Every `kind` a hit can report, and therefore every accepted filter value.
+pub const HISTORY_KINDS: &[HistoryKind] = &[
+    HistoryKind {
+        name: "user",
+        entry_kind: "message",
+        message_role: Some("User"),
+    },
+    HistoryKind {
+        name: "assistant",
+        entry_kind: "message",
+        message_role: Some("Assistant"),
+    },
+    HistoryKind {
+        name: "tool",
+        entry_kind: "message",
+        message_role: Some("Tool"),
+    },
+    HistoryKind {
+        name: "system",
+        entry_kind: "message",
+        message_role: Some("System"),
+    },
+    HistoryKind {
+        name: "notice",
+        entry_kind: "notice",
+        message_role: None,
+    },
+    HistoryKind {
+        name: "compaction",
+        entry_kind: "compaction",
+        message_role: None,
+    },
+    HistoryKind {
+        name: "background_completion",
+        entry_kind: "background_completion",
+        message_role: None,
+    },
+    HistoryKind {
+        name: "forked_from",
+        entry_kind: "forked_from",
+        message_role: None,
+    },
+    HistoryKind {
+        name: "error",
+        entry_kind: "error",
+        message_role: None,
+    },
+    HistoryKind {
+        name: "goal_updated",
+        entry_kind: "goal_updated",
+        message_role: None,
+    },
+    HistoryKind {
+        name: "goal_continuation",
+        entry_kind: "goal_continuation",
+        message_role: None,
+    },
+];
+
 /// Whether an entry flags an error condition. Tool errors and harness
 /// errors (persisted `SessionEntry::Error`) both count; the existing
 /// Greptime/SQLite `is_error` column is reused for both.
@@ -1467,6 +1563,10 @@ pub struct HistoryQuery {
     pub workspace_id: Option<String>,
     pub session_id: Option<String>,
     pub query: Option<String>,
+    /// Restrict the page to one hit kind. Applied by the backend BEFORE
+    /// `limit`, so a filtered page is a full page of matches rather than a
+    /// page that filtering shortened.
+    pub kind: Option<HistoryKind>,
     pub after: Option<(String, String, i64)>,
     pub after_event_time: Option<chrono::NaiveDateTime>,
     pub exact_seq: Option<i64>,
@@ -6121,6 +6221,101 @@ mod shared_helpers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `kind` filter vocabulary can never drift from what a hit reports:
+    /// every table entry both names a real `hit_kind` AND carries the persisted
+    /// `entry_kind` column value a SQL backend filters on, and every entry kind
+    /// a hit can show is in the table (so nothing is listable but unfilterable).
+    #[test]
+    fn history_kind_vocabulary_matches_hit_kind_and_entry_kind() {
+        let assistant = crate::agent::AssistantMessage {
+            content: Some("hi".into()),
+            tool_calls: vec![],
+            reasoning: None,
+        };
+        let samples: Vec<SessionEntry> = vec![
+            SessionEntry::Message {
+                message: Message::User {
+                    content: "hi".into(),
+                    images: vec![],
+                },
+            },
+            SessionEntry::Message {
+                message: Message::Assistant(assistant),
+            },
+            SessionEntry::Message {
+                message: Message::Tool {
+                    call_id: "c".into(),
+                    name: "n".into(),
+                    content: "out".into(),
+                    images: vec![],
+                    is_error: false,
+                    synthetic: false,
+                },
+            },
+            SessionEntry::Message {
+                message: Message::System {
+                    content: "sys".into(),
+                },
+            },
+            SessionEntry::Notice { text: "n".into() },
+            SessionEntry::Compaction {
+                summary: "s".into(),
+                retained: vec![],
+                current_prompt_at: None,
+                no_current_prompt: false,
+            },
+            SessionEntry::BackgroundCompletion {
+                archived_only: false,
+                id: 1,
+                output: "o".into(),
+                label: None,
+                started_at_ms: None,
+                duration_ms: None,
+                exit_code: None,
+                signal: None,
+                status: None,
+                kind: None,
+                cancellation_source: None,
+            },
+            SessionEntry::ForkedFrom {
+                source: "parent".into(),
+                at: Some(1),
+                event_time: None,
+                seq: None,
+            },
+            SessionEntry::Error { text: "e".into() },
+            SessionEntry::GoalUpdated { goal: None },
+            SessionEntry::GoalContinuation {
+                continuation: crate::agent::GoalContinuation::off(),
+            },
+        ];
+        for sample in &samples {
+            let reported = hit_kind(sample);
+            let kind = HISTORY_KINDS
+                .iter()
+                .find(|kind| kind.name == reported)
+                .unwrap_or_else(|| panic!("`{reported}` is reported but not filterable"));
+            assert_eq!(kind.entry_kind, entry_kind(sample), "{reported}");
+            assert_eq!(HistoryKind::parse(reported), Some(*kind));
+        }
+        for kind in HISTORY_KINDS {
+            assert!(
+                samples.iter().any(|sample| hit_kind(sample) == kind.name),
+                "`{}` is filterable but no hit can report it",
+                kind.name
+            );
+            assert!(
+                samples
+                    .iter()
+                    .any(|sample| entry_kind(sample) == kind.entry_kind),
+                "`{}` names no persisted entry_kind",
+                kind.entry_kind
+            );
+        }
+        assert_eq!(HistoryKind::parse("tool_call"), None);
+        assert_eq!(HistoryKind::parse("User"), None);
+    }
 
     /// A `[ref_abbr]` value names a repository ROOT, and the two spellings the
     /// `repo` argument accepts are read exactly the same way — including a

@@ -1058,6 +1058,14 @@ impl SqliteSession {
             .as_ref()
             .map(|_| format!(" AND instr({text}, ?3) > 0"))
             .unwrap_or_default();
+        // The kind filter reads the WINNER row's `entry_kind` column and, for a
+        // message ROLE kind, its payload's `Message` variant key — both applied
+        // BEFORE `LIMIT`, so a filtered page is a full page of matches instead
+        // of one that filtering shortened, and a superseded version's kind can
+        // never decide it. `json_valid` guards the role probe: turso aborts a
+        // whole query on malformed JSON inside `json_type`, and an undecodable
+        // payload is inert everywhere else too.
+        let kind = " AND (?9 IS NULL OR (wr.entry_kind = ?9 AND (?10 IS NULL OR (CASE WHEN json_valid(wr.payload) THEN json_type(wr.payload, ?10) ELSE NULL END) = 'object')))";
         let exact = " AND (?7 IS NULL OR seq = ?7)";
         let cursor = " AND (?4 IS NULL OR workspace_id > ?4 OR (workspace_id = ?4 AND (session_id > ?5 OR (session_id = ?5 AND seq < ?6))))";
         let sql = format!(
@@ -1066,10 +1074,10 @@ impl SqliteSession {
  WHERE (?1 IS NULL OR workspace_id=?1) AND (?2 IS NULL OR session_id=?2){exact}{cursor}
  GROUP BY workspace_id,session_id,seq
 ), winner_rows AS (
- SELECT e.workspace_id,e.session_id,e.seq,e.event_time_us,e.payload FROM session_entries e JOIN latest l
+ SELECT e.workspace_id,e.session_id,e.seq,e.event_time_us,e.payload,e.entry_kind FROM session_entries e JOIN latest l
  ON e.workspace_id=l.workspace_id AND e.session_id=l.session_id AND e.seq=l.seq AND e.event_time_us=l.winner_time
 )
-SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHERE 1=1{predicate}
+SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHERE 1=1{predicate}{kind}
  ORDER BY workspace_id ASC, session_id ASC, seq DESC LIMIT ?8"#
         );
         let mut params = vec![
@@ -1108,6 +1116,15 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
                 .map(turso::Value::Integer)
                 .unwrap_or(turso::Value::Null),
             turso::Value::Integer(query.limit as i64),
+            query
+                .kind
+                .map(|kind| turso::Value::Text(kind.entry_kind.to_owned()))
+                .unwrap_or(turso::Value::Null),
+            query
+                .kind
+                .and_then(|kind| kind.message_role)
+                .map(|role| turso::Value::Text(format!("$.message.{role}")))
+                .unwrap_or(turso::Value::Null),
         ];
         let conn = self.conn.lock().await;
         let mut rows = conn

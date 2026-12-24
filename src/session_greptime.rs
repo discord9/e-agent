@@ -17,7 +17,7 @@ use crate::output_receipt::{
 use crate::session_store::{
     EntryLocation, HISTORY_SCAN_MAX_ROWS, HistoryEntry, HistoryQuery, HistoryWindowExhausted,
     LocatedKey, SessionMeta, UsageRow, datetime_to_us, dedup_finished_rows, dedup_raw_entries,
-    dedup_raw_located, entry_kind, entry_payload_hash, format_conflict_error, is_error,
+    dedup_raw_located, entry_kind, entry_payload_hash, format_conflict_error, hit_kind, is_error,
     next_event_time_us, process_identity, us_to_datetime, workspace_id_fingerprint,
 };
 // Public path preserved for `src/bin/import_jsonl.rs` (was a `pub fn`
@@ -900,13 +900,22 @@ impl GreptimeSession {
             escaped[1..escaped.len() - 1].to_owned()
         });
         // Candidate pages stay bounded (Rust filters them); a plain list keeps
-        // its single fetch because every row is a result.
-        let page = if needle.is_some() {
+        // its single fetch because every row is a result. A kind filter is
+        // exact-filtered in Rust too (the `entry_kind` column is only a
+        // candidate superset: no column carries a message ROLE), so it takes
+        // the same bounded candidate pages and keeps fetching until `limit`
+        // matches or the scan window is exhausted.
+        let page = if needle.is_some() || query.kind.is_some() {
             Self::HISTORY_CANDIDATE_PAGE
         } else {
             limit.max(1)
         };
         let predicate = history_candidate_predicate(candidate.as_deref());
+        // The kind filter's `$9` is the `entry_kind` column of the candidate
+        // row: a candidate superset (a message ROLE lives only in the payload),
+        // with the exact kind decided in Rust below BEFORE a row counts toward
+        // `limit`.
+        let kind_column = query.kind.map(|kind| kind.entry_kind);
         // One keyset SQL for both scopes: the `(event_time, workspace_id,
         // session_id, seq)` order is the page order, and every row that would
         // be returned is then checked against a newer version of its own
@@ -916,6 +925,7 @@ impl GreptimeSession {
         let sql = format!(
             r#"SELECT e.workspace_id,e.session_id,e.seq,e.event_time,e.payload FROM session_entries e
 WHERE ($1::string IS NULL OR e.workspace_id=$1::string) AND ($2::string IS NULL OR e.session_id=$2::string){predicate}
+AND ($9::string IS NULL OR e.entry_kind=$9::string)
 AND ($4::timestamp(9) IS NULL
  OR e.event_time<$4::timestamp(9)
  OR (e.event_time=$4::timestamp(9) AND (e.workspace_id<$5::string
@@ -939,6 +949,7 @@ ORDER BY e.event_time DESC,e.workspace_id DESC,e.session_id DESC,e.seq DESC LIMI
                 &after_session.as_deref(),
                 &after_seq,
                 &page,
+                &kind_column,
             ];
             let rows = self
                 .client
@@ -992,6 +1003,13 @@ ORDER BY e.event_time DESC,e.workspace_id DESC,e.session_id DESC,e.seq DESC LIMI
                 else {
                     continue;
                 };
+                // The exact kind is the LOGICAL WINNER's kind — never a
+                // superseded version's — and it is checked before the row can
+                // count toward `limit`, so a filtered page is a full page of
+                // matches.
+                if query.kind.is_some_and(|kind| hit_kind(&entry) != kind.name) {
+                    continue;
+                }
                 if page_already_emits(&out, &row_workspace, &row_session, row_seq) {
                     continue;
                 }
@@ -3793,6 +3811,7 @@ fn prepped_locations(
 mod tests {
     use super::*;
     use crate::agent::{AssistantMessage, Message};
+    use crate::session_store::HistoryKind;
     use std::path::Path;
 
     #[test]
@@ -5791,6 +5810,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
+                kind: None,
                 limit: 5,
             })
             .await
@@ -5804,6 +5824,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
+                kind: None,
                 limit: 1,
             })
             .await
@@ -5816,6 +5837,7 @@ mod tests {
                 after: Some((wid.clone(), sid.clone(), first[0].seq)),
                 after_event_time: first[0].event_time,
                 exact_seq: None,
+                kind: None,
                 limit: 1,
             })
             .await
@@ -5834,6 +5856,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
+                kind: None,
                 limit: 1,
             })
             .await
@@ -5850,6 +5873,7 @@ mod tests {
                 )),
                 after_event_time: cross_first[0].event_time,
                 exact_seq: None,
+                kind: None,
                 limit: 1,
             })
             .await
@@ -5935,6 +5959,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
+                kind: None,
                 limit: 4,
             })
             .await
@@ -5954,6 +5979,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
+                kind: None,
                 limit: 4,
             })
             .await
@@ -6004,6 +6030,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
+                kind: None,
                 limit: 4,
             })
             .await
@@ -6020,6 +6047,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
+                kind: None,
                 limit: 4,
             })
             .await
@@ -6039,6 +6067,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
+                kind: None,
                 limit: 4,
             })
             .await
@@ -6096,6 +6125,7 @@ mod tests {
                     after: None,
                     after_event_time: None,
                     exact_seq: None,
+                    kind: None,
                     limit: 4,
                 })
                 .await
@@ -6114,6 +6144,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
+                kind: None,
                 limit: 4,
             })
             .await
@@ -6134,6 +6165,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
+                kind: None,
                 limit: 4,
             })
             .await
@@ -6152,6 +6184,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
+                kind: None,
                 limit: 4,
             })
             .await
@@ -6169,11 +6202,170 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: Some(9),
+                kind: None,
                 limit: 1,
             })
             .await
             .unwrap_err();
         assert!(selected_bad.to_string().contains("cannot decode"));
+    }
+
+    /// The kind filter narrows a page BEFORE `limit` on Greptime too: the
+    /// `entry_kind` column is only a candidate superset (no column carries a
+    /// message ROLE), so candidate pages of 64 keep being fetched until `limit`
+    /// matches are found. The fixture puts the only three `user` rows behind
+    /// more than 64 newer rows, so filling a two-hit page has to cross that
+    /// boundary; role kinds are refined from the payload, and the kind-bound
+    /// keyset cursor continues the same walk.
+    #[tokio::test]
+    async fn history_kind_filter_applies_before_the_page_limit() {
+        let conn = conn_str();
+        if conn == "skipped" {
+            eprintln!("skipping: GREPTIME_PG not set");
+            return;
+        }
+        let wid = workspace_id();
+        let sid = format!("test-gt-history-kind-{}", crate::session::new_id());
+        let session = GreptimeSession::connect(&conn, &wid, &sid).await.unwrap();
+        // seq 0..80: the ONLY `user` rows are the three oldest, one tool result
+        // and one notice sit above them, and everything else is `assistant`
+        // noise. Every payload carries the needle, so only the kind separates
+        // them.
+        for seq in 0..80i64 {
+            let (entry, kind) = match seq {
+                0..=2 => (
+                    SessionEntry::Message {
+                        message: Message::User {
+                            content: format!("needle user {seq}"),
+                            images: vec![],
+                        },
+                    },
+                    "message",
+                ),
+                3 => (
+                    SessionEntry::Message {
+                        message: Message::Tool {
+                            call_id: "call".into(),
+                            name: "bash".into(),
+                            content: format!("needle tool {seq}"),
+                            images: vec![],
+                            is_error: false,
+                            synthetic: false,
+                        },
+                    },
+                    "message",
+                ),
+                4 => (
+                    SessionEntry::Notice {
+                        text: format!("needle notice {seq}"),
+                    },
+                    "notice",
+                ),
+                _ => (
+                    SessionEntry::Message {
+                        message: Message::Assistant(AssistantMessage {
+                            content: Some(format!("needle assistant {seq}")),
+                            tool_calls: vec![],
+                            reasoning: None,
+                        }),
+                    },
+                    "message",
+                ),
+            };
+            session
+                .client
+                .execute(
+                    "INSERT INTO session_entries (workspace_id,session_id,seq,event_time,entry_kind,payload,schema_version,is_error) VALUES ($1,$2,$3,$4,$5,$6,1,false)",
+                    &[
+                        &wid,
+                        &sid,
+                        &seq,
+                        &us_to_datetime(next_event_time_us()),
+                        &kind,
+                        &serde_json::to_string(&entry).unwrap(),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        let users = session
+            .query_history(&HistoryQuery {
+                workspace_id: Some(wid.clone()),
+                session_id: Some(sid.clone()),
+                query: None,
+                after: None,
+                after_event_time: None,
+                exact_seq: None,
+                kind: HistoryKind::parse("user"),
+                limit: 2,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            users.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![2, 1],
+            "a full page is reached only after crossing a >64-row candidate page"
+        );
+        let searched = session
+            .query_history(&HistoryQuery {
+                workspace_id: Some(wid.clone()),
+                session_id: Some(sid.clone()),
+                query: Some("needle".into()),
+                after: None,
+                after_event_time: None,
+                exact_seq: None,
+                kind: HistoryKind::parse("user"),
+                limit: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            searched.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![2],
+            "search + kind: the needle matches every row, the kind decides"
+        );
+        let tools = session
+            .query_history(&HistoryQuery {
+                workspace_id: Some(wid.clone()),
+                session_id: Some(sid.clone()),
+                query: None,
+                after: None,
+                after_event_time: None,
+                exact_seq: None,
+                kind: HistoryKind::parse("tool"),
+                limit: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            tools.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![3],
+            "a role kind is refined from the payload, not from entry_kind"
+        );
+        // Kind-bound keyset continuation reaches every user row exactly once.
+        let mut after = None;
+        let mut after_time = None;
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let page = session
+                .query_history(&HistoryQuery {
+                    workspace_id: Some(wid.clone()),
+                    session_id: Some(sid.clone()),
+                    query: None,
+                    after: after.take(),
+                    after_event_time: after_time,
+                    exact_seq: None,
+                    kind: HistoryKind::parse("user"),
+                    limit: 1,
+                })
+                .await
+                .unwrap();
+            let Some(last) = page.last() else { break };
+            after = Some((last.workspace_id.clone(), last.session_id.clone(), last.seq));
+            after_time = last.event_time;
+            seen.extend(page.iter().map(|entry| entry.seq));
+        }
+        assert_eq!(seen, vec![2, 1, 0]);
     }
 
     /// A store-wide exact read must reach the SECOND workspace even when the
@@ -6238,6 +6430,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: Some(0),
+                kind: None,
                 limit: 2,
             })
             .await
@@ -6271,6 +6464,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: Some(0),
+                kind: None,
                 limit: 1,
             })
             .await
@@ -6323,6 +6517,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: Some(0),
+                kind: None,
                 limit: 1,
             })
             .await
@@ -6416,6 +6611,7 @@ mod tests {
                     after: after.clone(),
                     after_event_time: after_time,
                     exact_seq: None,
+                    kind: None,
                     limit: 1,
                 })
                 .await
@@ -6489,6 +6685,7 @@ mod tests {
                     after: after.clone(),
                     after_event_time: after_time,
                     exact_seq: None,
+                    kind: None,
                     limit: 1,
                 })
                 .await
@@ -6514,6 +6711,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
+                kind: None,
                 limit: 2,
             })
             .await
@@ -6587,6 +6785,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
+                kind: None,
                 limit: 4,
             })
             .await
@@ -6635,6 +6834,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: Some(1),
+                kind: None,
                 limit: 1,
             })
             .await
@@ -6652,6 +6852,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: Some(1),
+                kind: None,
                 limit: 2,
             })
             .await
@@ -6714,6 +6915,7 @@ mod tests {
                     after: after.clone(),
                     after_event_time: after_time,
                     exact_seq: None,
+                    kind: None,
                     limit: 4,
                 })
                 .await
@@ -6821,6 +7023,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
+                kind: None,
                 limit: 4,
             })
             .await
@@ -6858,6 +7061,7 @@ mod tests {
                 after: None,
                 after_event_time: None,
                 exact_seq: None,
+                kind: None,
                 limit: 4,
             })
             .await
@@ -6915,6 +7119,7 @@ mod tests {
                     after: None,
                     after_event_time: None,
                     exact_seq: None,
+                    kind: None,
                     limit,
                 })
                 .await
