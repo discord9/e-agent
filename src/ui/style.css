@@ -1295,6 +1295,13 @@
     white-space: normal;
   }
   .notice.delegate-complete .delegate-label { color: var(--base01); }
+  /* 归档后台完成通知（notice.delegate-complete.bg-report）：正文在
+     details.delegate-collapse 里展开，shell pre 不套 notice-output 的 14em
+     高度帽——展开一次就是全文。 */
+  .notice.delegate-complete .delegate-collapse .notice-output {
+    max-height: none;
+    overflow-y: visible;
+  }
 
   /* delegate 长答案折叠（details.delegate-collapse）：两处共用同一形态——
      appendBackgroundCompletion 的 delegate 完成 notice + renderDelegateResult

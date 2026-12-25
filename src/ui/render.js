@@ -1361,15 +1361,15 @@ function appendBackgroundCompletion(id, label, output) {
 }
 
 /* =====================================================================
- * 归档后台完成报告卡（archived_only === true）：默认折叠的 details.tool-card
- * 复用普通工具卡片的折叠样式与普通命令输出的可读性（pre-wrap 正文）：
- *   - summary.tool-head 只放「已有安全字段」：任务标识（#id）、状态、标签、
- *     退出码、耗时、字符数——绝不放报告正文。
- *   - 正文 pre.tool-result 用 textContent 直出**完整** output，不走
- *     maybeTruncateEl 二次截断：点开一次就是全文，可直接选中复制；折叠态
- *     正文不参与 innerText，聊天文本里不会冒出报告内容。
- * 这里只做一次本地 DOM 插入：不发请求、不触发模型 turn。模型上下文、
- * archived_only 语义、批量 Notice 与持久化都不在这里改变。
+ * 归档后台完成通知（archived_only === true）：沿用旧版 appendBackgroundCompletion
+ * 的 notice.delegate-complete + details.delegate-collapse 形态（不是 tool-card）：
+ *   - 头部 .delegate-bg-line 只放已有安全元数据：任务 #id · 状态 · 标签 ·
+ *     退出码 · 耗时 · 字符数——绝不放报告正文。
+ *   - delegate 报告：子代理会话行 + 展开区里用 renderMarkdown 渲染的答案；
+ *     shell 报告（无 delegate kind、也无 subagent session 前缀）：展开区里
+ *     pre 原文直出，不做 Markdown 解析（Shell 原文保留）。
+ *   - details 默认折叠，点开一次即全文（正文无高度帽）；不发请求、不触发
+ *     模型 turn。模型上下文、archived_only 语义、批量 Notice 与持久化不变。
  * 幂等：data-bg-report-key = id + 内容长度 + 内容哈希（只看当前 DOM），
  * 所以 BackgroundCompleted 与落库后的 BackgroundCompletionNotice 各发一次
  * 也只出一张卡；resync / history 重建后 DOM 已清空，卡片自然会重新渲染
@@ -1382,7 +1382,7 @@ function bgReportKey(id, output) {
   return String(id == null ? "?" : id) + ":" + s.length + ":" + hash.toString(36);
 }
 
-/* summary 右上的状态串：状态（无显式 status 时为「完成」）· 标签 · exit ·
+/* summary 的元数据串：状态（无显式 status 时为「完成」）· 标签 · exit ·
    耗时 · 字符数。全部是事件/条目本来就带的元数据，不含报告正文。 */
 function bgReportSummaryState(p, length) {
   const parts = [];
@@ -1396,30 +1396,50 @@ function bgReportSummaryState(p, length) {
 }
 
 /* live（archived_only 的 BackgroundCompleted / BackgroundCompletionNotice）与
-   history（background_completion 条目）共用：两者同形，同一张卡。 */
+   history（background_completion 条目）共用：两者同形。 */
 function appendArchivedBackgroundReport(entry) {
   const p = (entry && typeof entry === "object") ? entry : {};
   const id = p.id == null ? "?" : p.id;
   const output = String(p.output == null ? "" : p.output);
+  const kind = typeof p.kind === "string" ? p.kind : "";
   const key = bgReportKey(id, output);
-  for (const node of els.messages.querySelectorAll("details.bg-report")) {
+  for (const node of els.messages.querySelectorAll(".bg-report")) {
     if (node.getAttribute("data-bg-report-key") === key) return node;   // 同一张卡
   }
-  // 先封口回复边界：卡片长在消息流里，正在流式/已完成的助手气泡到此为止，
-  // 下一条 delta 从卡片之后的新气泡开始（与 notice 同一语义）。
+  // 先封口回复边界：通知长在消息流里，正在流式/已完成的助手气泡到此为止，
+  // 下一条 delta 从通知之后的新气泡开始（与旧 notice 同一语义）。
   freezeAssistant(state.acc);
-  const card = el("details", "tool-card bg-report");
-  card.setAttribute("data-bg-report-key", key);
-  const head = el("summary", "tool-head");
-  head.append(el("span", "tool-name", "⌛ 后台任务 #" + id),
-    el("span", "tool-state", bgReportSummaryState(p, output.length)));
-  const body = el("pre", "tool-result");
-  body.textContent = output;      // 全文直出，不再截断
-  card.append(head, body);
-  els.messages.appendChild(card);
+  const n = el("div", "notice delegate-complete bg-report");
+  n.setAttribute("data-bg-report-key", key);
+  const line = el("div", "delegate-bg-line");
+  line.appendChild(el("span", "delegate-chip", "后台运行"));
+  line.appendChild(el("span", "delegate-label",
+    "⌛ 后台任务 #" + id + " · " + bgReportSummaryState(p, output.length)));
+  n.appendChild(line);
+  // 旧 delegate 完成通知的识别形态（subagent session 首行）；有显式 kind 时
+  // 以 kind 为准——shell 输出保持原文，不当作 Markdown。
+  const m = /^subagent session: ([^\n]+)\n?([\s\S]*)$/.exec(output);
+  const isDelegate = kind === "delegate" || (!kind && !!m);
+  if (isDelegate && m) n.appendChild(el("div", "delegate-session", "子代理会话 " + m[1]));
+  const bodyText = isDelegate && m ? m[2] : output;
+  const det = el("details", "delegate-collapse");
+  det.open = false;                       // 归档默认折叠
+  det.appendChild(el("summary", "",
+    (isDelegate ? "查看完整答案" : "查看完整报告") + "（" + bodyText.length + " 字符）"));
+  if (isDelegate) {
+    const md = el("div", "tool-markdown");
+    md.innerHTML = renderMarkdown(bodyText);
+    det.appendChild(md);
+  } else {
+    const pre = el("pre", "notice-output");
+    pre.textContent = output;             // Shell 原文全文，不再截断
+    det.appendChild(pre);
+  }
+  n.appendChild(det);
+  els.messages.appendChild(n);
   scrollBottom(false);
   pruneMessages();
-  return card;
+  return n;
 }
 /* =====================================================================
  * 排队提示条（queueBar）：固定在输入区上方，不随消息滚动。
@@ -1584,9 +1604,10 @@ function renderEntry(entry, acc, pendingCards) {
     case "display": return appendNotice(entry.text);
     case "error": return appendError(entry.text);
     case "background_completion":
-      // archived_only === true：新 Main 的归档完成报告在聊天里渲染成默认折叠
-      // 的报告卡（与 live 同一张卡；送达摘要仍是普通 Notice 条目，另行渲染）；
-      // 字段缺失/false（旧记录、子代理）照旧走 appendBackgroundCompletion。
+      // archived_only === true：新 Main 的归档完成在聊天里渲染成默认折叠的
+      // notice.delegate-complete + details.delegate-collapse（与 live 同一形；
+      // 送达摘要仍是普通 Notice 条目，另行渲染）；字段缺失/false（旧记录、
+      // 子代理）照旧走 appendBackgroundCompletion。
       if (entry.archived_only === true) return appendArchivedBackgroundReport(entry);
       return appendBackgroundCompletion(entry.id ?? "?", entry.label, entry.output || "");
     case "forked_from":
