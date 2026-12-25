@@ -525,24 +525,8 @@ fn linked_worktree_metadata_requires_authorized_literal_admin_path() {
     }
 }
 
-/// Run `git <args>` in `dir`, failing the test loudly: the fixtures below
-/// prove the accept path against a REAL repository shape, not hand-made
-/// directories.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn git_ok(dir: &Path, args: &[&str]) {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .expect("git must be installed for this linked-worktree test");
-    assert!(
-        output.status.success(),
-        "git {args:?} failed in {}: {}",
-        dir.display(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
+// `git_ok` and `git_repo_with_linked_worktree` are shared test helpers in
+// `super` so the config memory tests do not duplicate the Git fixture.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn linked_worktree_main_checkout_requires_admin_gitdir_and_caller_root() {
@@ -2140,4 +2124,249 @@ fn check_writable_refuses_read_only_workspace_and_policy_file_without_writing() 
         assert!(error.contains("read-only"), "{path}: {error}");
     }
     assert!(!ro_temp.path().join("new.png").exists());
+}
+
+#[test]
+fn memory_project_identity_isolates_non_git_workspaces_by_canonical_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    let canonical = |path: &Path| ProjectIdentity::Workspace {
+        root: crate::strip_verbatim_prefix(&fs::canonicalize(path).unwrap()),
+    };
+
+    let first_identity = project_identity(&first).unwrap();
+    assert_eq!(first_identity, canonical(&first));
+    assert_eq!(project_identity(&first).unwrap(), first_identity);
+    assert_ne!(first_identity, project_identity(&second).unwrap());
+
+    // A directory named `.git` without the standard Git layout is not a
+    // project marker; the workspace stays isolated.
+    fs::create_dir_all(first.join(".git")).unwrap();
+    fs::write(first.join(".git/notes"), "not a repository").unwrap();
+    assert_eq!(project_identity(&first).unwrap(), canonical(&first));
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn memory_project_identity_shares_one_git_common_dir_with_linked_worktrees() {
+    let temp = tempfile::tempdir().unwrap();
+    let (main, linked) = git_repo_with_linked_worktree(temp.path());
+    let common_dir = crate::strip_verbatim_prefix(&fs::canonicalize(main.join(".git")).unwrap());
+    assert!(common_dir.is_dir());
+
+    let main_identity = project_identity(&main).unwrap();
+    assert_eq!(
+        main_identity,
+        ProjectIdentity::Git {
+            common_dir: common_dir.clone()
+        }
+    );
+    // The main checkout and its linked worktree are one project partition.
+    assert_eq!(project_identity(&linked).unwrap(), main_identity);
+    // The worktree path itself is not the identity.
+    assert_ne!(
+        main_identity,
+        ProjectIdentity::Workspace {
+            root: crate::strip_verbatim_prefix(&fs::canonicalize(&linked).unwrap()),
+        }
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn memory_project_identity_isolates_different_repositories() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    for repo in [&first, &second] {
+        fs::create_dir_all(repo).unwrap();
+        git_ok(repo, &["init", "-q"]);
+    }
+
+    let first_identity = project_identity(&first).unwrap();
+    let second_identity = project_identity(&second).unwrap();
+    assert!(matches!(first_identity, ProjectIdentity::Git { .. }));
+    assert!(matches!(second_identity, ProjectIdentity::Git { .. }));
+    assert_ne!(first_identity, second_identity);
+    // A workspace rooted at a `.git` directory is not that repository's
+    // common-dir identity.
+    assert_ne!(
+        project_identity(&first.join(".git")).unwrap(),
+        first_identity
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn memory_project_identity_does_not_trust_unverified_git_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let (main, linked) = git_repo_with_linked_worktree(temp.path());
+    let repository_identity = project_identity(&main).unwrap();
+
+    // A `.git` pointer copied from a real linked worktree: the admin
+    // `gitdir` names the original worktree, not this copy, so the copy must
+    // stay a separate workspace rather than joining the repository.
+    let copied = temp.path().join("copied-worktree");
+    fs::create_dir_all(&copied).unwrap();
+    fs::write(copied.join(".git"), fs::read(linked.join(".git")).unwrap()).unwrap();
+    assert!(matches!(
+        project_identity(&copied).unwrap(),
+        ProjectIdentity::Workspace { .. }
+    ));
+    assert_ne!(project_identity(&copied).unwrap(), repository_identity);
+
+    // A `.git` file pointing straight at a repository's `.git` directory is
+    // a separate-git-dir layout without a back-pointer, not a linked
+    // worktree. It is not accepted as identity evidence.
+    let direct = temp.path().join("direct-pointer");
+    fs::create_dir_all(&direct).unwrap();
+    fs::write(
+        direct.join(".git"),
+        format!("gitdir: {}\n", main.join(".git").display()),
+    )
+    .unwrap();
+    assert!(matches!(
+        project_identity(&direct).unwrap(),
+        ProjectIdentity::Workspace { .. }
+    ));
+    assert_ne!(project_identity(&direct).unwrap(), repository_identity);
+
+    // Malformed, relative and `.`/`..`-containing pointers are not evidence.
+    for (name, text) in [
+        ("garbage", "not a git pointer\n".to_owned()),
+        ("relative", "gitdir: ../repo/.git\n".to_owned()),
+        (
+            "dotdot",
+            format!("gitdir: {}/../repo/.git\n", main.display()),
+        ),
+    ] {
+        let root = temp.path().join(name);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(".git"), text).unwrap();
+        assert!(
+            matches!(
+                project_identity(&root).unwrap(),
+                ProjectIdentity::Workspace { .. }
+            ),
+            "{name}"
+        );
+        assert_ne!(
+            project_identity(&root).unwrap(),
+            repository_identity,
+            "{name}"
+        );
+    }
+}
+
+/// A real linked worktree whose per-worktree metadata is corrupted one way at
+/// a time. Unverifiable metadata is never evidence of sharing: every variant
+/// must keep the workspace isolated. The `commondir` missing/directory/
+/// symlink/oversized variants used to fall back to the admin directory's
+/// grandparent and incorrectly share the repository. One fixture is restored
+/// between variants instead of rebuilding a repository per case.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn memory_project_identity_requires_verifiable_worktree_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let (main, linked) = git_repo_with_linked_worktree(temp.path());
+    let pointer = fs::read_to_string(linked.join(".git")).unwrap();
+    let admin = PathBuf::from(
+        pointer
+            .trim()
+            .strip_prefix("gitdir: ")
+            .expect("linked worktree .git pointer"),
+    );
+    let other = temp.path().join("other");
+    fs::create_dir_all(&other).unwrap();
+    git_ok(&other, &["init", "-q"]);
+
+    let originals = [
+        ("gitdir", fs::read(admin.join("gitdir")).unwrap()),
+        ("commondir", fs::read(admin.join("commondir")).unwrap()),
+    ];
+    let expected = ProjectIdentity::Workspace {
+        root: crate::strip_verbatim_prefix(&fs::canonicalize(&linked).unwrap()),
+    };
+    let repository_identity = project_identity(&main).unwrap();
+    assert_eq!(project_identity(&linked).unwrap(), repository_identity);
+
+    for (file, corruption) in [
+        ("commondir", "missing"),
+        ("commondir", "directory"),
+        ("commondir", "oversized"),
+        ("commondir", "symlink"),
+        ("commondir", "wrong-target"),
+        ("gitdir", "symlink"),
+        ("gitdir", "wrong-target"),
+    ] {
+        let metadata = admin.join(file);
+        match corruption {
+            "missing" => fs::remove_file(&metadata).unwrap(),
+            "directory" => {
+                fs::remove_file(&metadata).unwrap();
+                fs::create_dir(&metadata).unwrap();
+            }
+            "oversized" => {
+                fs::write(&metadata, format!("../..\n{}\n", "x".repeat(5000))).unwrap();
+            }
+            "symlink" => {
+                fs::remove_file(&metadata).unwrap();
+                let target = if file == "gitdir" {
+                    linked.join(".git")
+                } else {
+                    main.join(".git")
+                };
+                std::os::unix::fs::symlink(target, &metadata).unwrap();
+            }
+            "wrong-target" => {
+                fs::write(&metadata, format!("{}\n", other.join(".git").display())).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            project_identity(&linked).unwrap(),
+            expected,
+            "{file}-{corruption} must stay isolated"
+        );
+        let _ = fs::remove_file(&metadata);
+        let _ = fs::remove_dir(&metadata);
+        let (_, original) = originals.iter().find(|(name, _)| *name == file).unwrap();
+        fs::write(&metadata, original).unwrap();
+    }
+    assert_eq!(
+        project_identity(&linked).unwrap(),
+        repository_identity,
+        "the restored fixture shares its repository again"
+    );
+}
+
+/// A workspace at a checkout SUBDIRECTORY is not the repository root: the
+/// resolver only looks for `.git` at the workspace root (no ancestor search),
+/// so a configured project-root summary never attaches to a subdirectory.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn memory_project_identity_does_not_search_ancestors() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &["init", "-q"]);
+    let nested = repo.join("nested/workspace");
+    fs::create_dir_all(&nested).unwrap();
+
+    let repo_identity = project_identity(&repo).unwrap();
+    assert!(matches!(repo_identity, ProjectIdentity::Git { .. }));
+    let nested_identity = project_identity(&nested).unwrap();
+    assert_eq!(
+        nested_identity,
+        ProjectIdentity::Workspace {
+            root: crate::strip_verbatim_prefix(&fs::canonicalize(&nested).unwrap()),
+        }
+    );
+    assert_ne!(
+        nested_identity, repo_identity,
+        "a subdirectory must not adopt its ancestor checkout's identity"
+    );
 }

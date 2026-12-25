@@ -4423,3 +4423,358 @@ model = "codex"
         .to_string();
     assert!(error.contains("unsupported api_format"), "{error}");
 }
+
+/// Render a path as a TOML basic string with the escapes a Windows path
+/// (backslashes) and a quote in a filename need, so the same test parses on
+/// every platform.
+fn toml_path(path: &Path) -> String {
+    format!(
+        "\"{}\"",
+        path.to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+    )
+}
+
+/// A global `[memory]` section (with an optional `[memory.projects]` map).
+fn memory_toml(global: Option<&Path>, projects: &[(&Path, &Path)]) -> String {
+    let mut out = String::new();
+    if let Some(global) = global {
+        out.push_str(&format!(
+            "[memory]\nglobal_summary = {}\n",
+            toml_path(global)
+        ));
+    }
+    if !projects.is_empty() {
+        out.push_str("[memory.projects]\n");
+        for (root, summary) in projects {
+            out.push_str(&format!("{} = {}\n", toml_path(root), toml_path(summary)));
+        }
+    }
+    out
+}
+
+#[test]
+fn memory_config_defaults_off_and_requires_absolute_normal_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = write_config(temp.path(), "");
+    let config = Config::from_path(&path).unwrap();
+    assert!(
+        config.read_memory_summaries(temp.path()).is_none(),
+        "absent [memory] is the default OFF state"
+    );
+    assert!(config.memory().unwrap().is_none());
+
+    let abs = temp.path().join("summary.md");
+    let dotdot = temp.path().join("..").join("escape.md");
+    let cases = [
+        (
+            "relative global_summary",
+            "[memory]\nglobal_summary = \"summary.md\"\n".to_owned(),
+        ),
+        (
+            "relative project key",
+            format!("[memory.projects]\n\"repo\" = {}\n", toml_path(&abs)),
+        ),
+        (
+            "relative project value",
+            format!(
+                "[memory.projects]\n{} = \"summary.md\"\n",
+                toml_path(temp.path())
+            ),
+        ),
+        (
+            "dotdot global_summary",
+            format!("[memory]\nglobal_summary = {}\n", toml_path(&dotdot)),
+        ),
+        (
+            "dotdot project key",
+            format!(
+                "[memory.projects]\n{} = {}\n",
+                toml_path(&temp.path().join("..").join("repo")),
+                toml_path(&abs)
+            ),
+        ),
+        (
+            "dotdot project value",
+            format!(
+                "[memory.projects]\n{} = {}\n",
+                toml_path(temp.path()),
+                toml_path(&dotdot)
+            ),
+        ),
+    ];
+    for (name, body) in cases {
+        let path = write_config(temp.path(), &body);
+        let error = Config::from_path(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("[memory]") || error.contains("cannot use [memory]"),
+            "{name}: {error}"
+        );
+    }
+}
+
+#[test]
+fn memory_project_config_cannot_authorize_or_override_global_memory() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(repo.join(".e-agent")).unwrap();
+    let global_summary = temp.path().join("global.md");
+    let project_summary = temp.path().join("project.md");
+    let forged_global = temp.path().join("forged-global.md");
+    let forged_project = temp.path().join("forged-project.md");
+    std::fs::write(&global_summary, "GLOBAL-GLOBAL").unwrap();
+    std::fs::write(&project_summary, "PROJECT-GLOBAL").unwrap();
+    std::fs::write(&forged_global, "FORGED-GLOBAL").unwrap();
+    std::fs::write(&forged_project, "FORGED-PROJECT").unwrap();
+
+    // A project [memory] alone cannot enable or authorize anything.
+    let global_path = write_config(temp.path(), "");
+    std::fs::write(
+        repo.join(".e-agent/config.toml"),
+        memory_toml(Some(&forged_global), &[(&repo, &forged_project)]),
+    )
+    .unwrap();
+    let merged = Config::from_path(&global_path)
+        .unwrap()
+        .merged_with_project(&repo)
+        .unwrap();
+    assert!(
+        merged.read_memory_summaries(&repo).is_none(),
+        "project [memory] is ignored and authorizes nothing"
+    );
+
+    // With a global section, a project [memory] cannot redirect either level.
+    let global_toml = format!(
+        "default = \"p1/m1\"\n\
+         [providers.p1]\nbase_url = \"http://one\"\napi_key_env = \"PATH\"\n\
+         [models.\"p1/m1\"]\nmodel = \"m1\"\n{}",
+        memory_toml(Some(&global_summary), &[(&repo, &project_summary)])
+    );
+    let global_path = write_config(temp.path(), &global_toml);
+    let merged = Config::from_path(&global_path)
+        .unwrap()
+        .merged_with_project(&repo)
+        .unwrap();
+    let summaries = merged.read_memory_summaries(&repo).unwrap();
+    assert_eq!(summaries.global.as_deref(), Some("GLOBAL-GLOBAL"));
+    assert_eq!(summaries.project.as_deref(), Some("PROJECT-GLOBAL"));
+}
+
+#[test]
+fn memory_reads_two_labeled_reference_levels() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let global = temp.path().join("global.md");
+    let project = temp.path().join("project.md");
+    std::fs::write(&global, "  global reference notes \n").unwrap();
+    std::fs::write(&project, "project reference notes\n").unwrap();
+    let toml = memory_toml(Some(&global), &[(&repo, &project)]);
+    let path = write_config(temp.path(), &toml);
+    let config = Config::from_path(&path).unwrap();
+    let summaries = config.read_memory_summaries(&repo).unwrap();
+    assert_eq!(summaries.global.as_deref(), Some("global reference notes"));
+    assert_eq!(
+        summaries.project.as_deref(),
+        Some("project reference notes")
+    );
+    let rendered = summaries.render_reference();
+    assert!(rendered.contains("NOT instructions"), "{rendered}");
+    assert!(
+        rendered.contains("[reference memory level 1: global (user)]"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("[reference memory level 2: project (repository)]"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("global reference notes"), "{rendered}");
+    assert!(rendered.contains("project reference notes"), "{rendered}");
+
+    // Each level is omitted (and unlabeled) when only the other resolves.
+    std::fs::remove_file(&project).unwrap();
+    let global_only = config.read_memory_summaries(&repo).unwrap();
+    let rendered = global_only.render_reference();
+    assert!(rendered.contains("level 1: global"), "{rendered}");
+    assert!(!rendered.contains("level 2: project"), "{rendered}");
+    std::fs::remove_file(&global).unwrap();
+    std::fs::write(&project, "only project").unwrap();
+    let project_only = config.read_memory_summaries(&repo).unwrap();
+    assert!(project_only.global.is_none());
+    let rendered = project_only.render_reference();
+    assert!(!rendered.contains("level 1: global"), "{rendered}");
+    assert!(rendered.contains("level 2: project"), "{rendered}");
+}
+
+#[test]
+fn memory_skips_missing_deleted_blank_and_unreadable_files_without_content_leaks() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let summary = temp.path().join("summary.md");
+    let toml = memory_toml(Some(&summary), &[]);
+    let path = write_config(temp.path(), &toml);
+    let config = Config::from_path(&path).unwrap();
+
+    // Missing file: skipped, never blocks or fails.
+    assert!(config.read_memory_summaries(&repo).is_none());
+
+    // Blank file: skipped.
+    std::fs::write(&summary, " \n\t\n").unwrap();
+    assert!(config.read_memory_summaries(&repo).is_none());
+
+    // Non-UTF-8 content with a recognizable secret: skipped and the bytes
+    // never reach an error string or debug rendering.
+    std::fs::write(&summary, [0xff, 0xfe, b'S', b'E', b'C', b'R', b'E', b'T']).unwrap();
+    assert!(config.read_memory_summaries(&repo).is_none());
+    assert!(!format!("{config:?}").contains("SECRET"));
+
+    // Oversized file: skipped (bounded read, no partial injection).
+    let oversized = format!(
+        "SECRET-OVERSIZED-{}",
+        "x".repeat(MEMORY_SUMMARY_MAX_BYTES as usize)
+    );
+    std::fs::write(&summary, &oversized).unwrap();
+    assert!(config.read_memory_summaries(&repo).is_none());
+
+    // A directory at the configured path: skipped.
+    std::fs::remove_file(&summary).unwrap();
+    std::fs::create_dir(&summary).unwrap();
+    assert!(config.read_memory_summaries(&repo).is_none());
+    std::fs::remove_dir(&summary).unwrap();
+
+    // A FIFO must neither block nor read content.
+    #[cfg(unix)]
+    {
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            summary.as_path(),
+            rustix::fs::Mode::from_bits(0o600).unwrap(),
+        )
+        .unwrap();
+        assert!(config.read_memory_summaries(&repo).is_none());
+        std::fs::remove_file(&summary).unwrap();
+
+        // A symlink to a readable file is not a regular configured file and
+        // is skipped (no stale or redirected content).
+        let real = temp.path().join("real.md");
+        std::fs::write(&real, "LINKED-SECRET").unwrap();
+        std::os::unix::fs::symlink(&real, &summary).unwrap();
+        assert!(config.read_memory_summaries(&repo).is_none());
+    }
+}
+
+#[test]
+fn memory_rereads_every_build_and_deletion_does_not_resurrect() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let summary = temp.path().join("summary.md");
+    let toml = memory_toml(Some(&summary), &[]);
+    let path = write_config(temp.path(), &toml);
+    let config = Config::from_path(&path).unwrap();
+
+    std::fs::write(&summary, "version one").unwrap();
+    assert_eq!(
+        config
+            .read_memory_summaries(&repo)
+            .unwrap()
+            .global
+            .as_deref(),
+        Some("version one")
+    );
+    std::fs::write(&summary, "corrected version").unwrap();
+    assert_eq!(
+        config
+            .read_memory_summaries(&repo)
+            .unwrap()
+            .global
+            .as_deref(),
+        Some("corrected version"),
+        "every call re-reads the file (no cache)"
+    );
+    std::fs::remove_file(&summary).unwrap();
+    assert!(
+        config.read_memory_summaries(&repo).is_none(),
+        "a deleted summary is absent for the next build, never a stale value"
+    );
+}
+
+#[test]
+fn memory_project_mapping_matches_only_the_registered_workspace_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    let other = temp.path().join("other");
+    let nested = repo.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let summary = temp.path().join("project.md");
+    std::fs::write(&summary, "PROJECT-NOTES").unwrap();
+    let toml = memory_toml(None, &[(&repo, &summary)]);
+    let path = write_config(temp.path(), &toml);
+    let config = Config::from_path(&path).unwrap();
+    assert_eq!(
+        config
+            .read_memory_summaries(&repo)
+            .unwrap()
+            .project
+            .as_deref(),
+        Some("PROJECT-NOTES")
+    );
+    assert!(
+        config.read_memory_summaries(&other).is_none(),
+        "a different workspace/repository shares nothing"
+    );
+    assert!(
+        config.read_memory_summaries(&nested).is_none(),
+        "a subdirectory never inherits an ancestor workspace mapping"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn memory_project_mapping_shares_main_and_linked_worktree_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let (repo, linked) = crate::workspace::git_repo_with_linked_worktree(temp.path());
+    let other = temp.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    crate::workspace::git_ok(&other, &["init", "-q"]);
+
+    let summary = temp.path().join("project.md");
+    std::fs::write(&summary, "REPO-NOTES").unwrap();
+    let toml = memory_toml(None, &[(&repo, &summary)]);
+    let path = write_config(temp.path(), &toml);
+    let config = Config::from_path(&path).unwrap();
+
+    for workspace in [&repo, &linked] {
+        assert_eq!(
+            config
+                .read_memory_summaries(workspace)
+                .unwrap()
+                .project
+                .as_deref(),
+            Some("REPO-NOTES"),
+            "the main checkout and a standard linked worktree share one entry"
+        );
+    }
+    assert!(
+        config.read_memory_summaries(&other).is_none(),
+        "a different repository never shares the mapping"
+    );
+    let nested = repo.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    assert!(
+        config.read_memory_summaries(&nested).is_none(),
+        "a checkout subdirectory is not the project root"
+    );
+    // A copied `.git` pointer is not a verified worktree and stays isolated.
+    let copied = temp.path().join("copied");
+    std::fs::create_dir_all(&copied).unwrap();
+    std::fs::write(
+        copied.join(".git"),
+        std::fs::read(linked.join(".git")).unwrap(),
+    )
+    .unwrap();
+    assert!(config.read_memory_summaries(&copied).is_none());
+}

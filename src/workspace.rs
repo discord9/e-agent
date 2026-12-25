@@ -515,6 +515,33 @@ fn authorized_main_checkout(
     }))
 }
 
+/// True for an absolute path with only normal components: the shared path
+/// rule for Git metadata pointers and user-authorized `[memory]` paths.
+/// It neither reads nor opens `path`.
+pub(crate) fn is_absolute_normal_path(path: &Path) -> bool {
+    path.is_absolute()
+        && !path.as_os_str().is_empty()
+        && path.components().all(|part| {
+            matches!(
+                part,
+                Component::RootDir | Component::Prefix(_) | Component::Normal(_)
+            )
+        })
+}
+
+/// Validate an absolute path with only normal components.
+fn parse_absolute_path(text: &str) -> Option<PathBuf> {
+    let target = text.trim();
+    is_absolute_normal_path(Path::new(target)).then(|| PathBuf::from(target))
+}
+
+/// Validate a worktree admin `gitdir` back-pointer: an absolute path whose
+/// final component is `.git` (the worktree's own `.git` file).
+fn parse_admin_gitdir_path(text: &str) -> Option<PathBuf> {
+    let target = parse_absolute_path(text)?;
+    (target.file_name() == Some(std::ffi::OsStr::new(".git"))).then_some(target)
+}
+
 /// The admin `gitdir` file (written by Git inside
 /// `<main>/.git/worktrees/<name>/`) names the worktree's `.git` path.
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -528,19 +555,10 @@ fn read_admin_gitdir(admin: &Dir) -> Result<Option<PathBuf>, String> {
     let mut text = String::new();
     file.read_to_string(&mut text)
         .map_err(|error| format!("cannot read linked worktree admin gitdir: {error}"))?;
-    let target = Path::new(text.trim());
-    if !target.is_absolute()
-        || target.components().any(|part| {
-            !matches!(
-                part,
-                Component::RootDir | Component::Prefix(_) | Component::Normal(_)
-            )
-        })
-        || target.file_name() != Some(std::ffi::OsStr::new(".git"))
-    {
+    let Some(target) = parse_admin_gitdir_path(&text) else {
         return Err("linked worktree admin gitdir is malformed".into());
-    }
-    Ok(Some(target.to_path_buf()))
+    };
+    Ok(Some(target))
 }
 
 /// Reject a main checkout whose read-only mount would shadow the sandbox's
@@ -575,6 +593,185 @@ pub(crate) fn main_checkout_allowed(path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+// ----------------------------------------------------------------------
+// Project identity and read-only memory summary reading
+// ----------------------------------------------------------------------
+
+/// Upper bound for a `.git`, worktree `gitdir` or `commondir` metadata file.
+const GIT_METADATA_LIMIT: u64 = 4096;
+
+/// A project logical identity: the partition read-only project memory uses.
+///
+/// Every standard linked worktree of one Git repository resolves to the same
+/// [`ProjectIdentity::Git`] (its canonical Git common directory), while a
+/// workspace without a verified checkout resolves to its canonical root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectIdentity {
+    /// A Git checkout: the canonical common directory shared by the main
+    /// checkout and every linked worktree.
+    Git { common_dir: PathBuf },
+    /// A workspace with no verified Git checkout at its root.
+    Workspace { root: PathBuf },
+}
+
+/// Resolve the project identity of `root`, or `None` when `root` cannot be
+/// canonicalized. Only a `.git` entry at `root` is considered (no ancestor
+/// search): a real `.git` directory with the standard layout is the common
+/// directory, and a `.git` file counts only for a verified linked worktree
+/// whose admin `gitdir` back-pointer names this root's `.git` and whose
+/// required `commondir` resolves back to its admin directory. Anything else
+/// (copied/stale/malformed pointers, symlinks, other layouts) stays isolated.
+pub(crate) fn project_identity(root: &Path) -> Option<ProjectIdentity> {
+    let root = crate::strip_verbatim_prefix(&std::fs::canonicalize(root).ok()?);
+    Some(match git_common_dir(&root) {
+        Some(common_dir) => ProjectIdentity::Git { common_dir },
+        None => ProjectIdentity::Workspace { root },
+    })
+}
+
+fn git_common_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    let metadata = std::fs::symlink_metadata(&dot_git).ok()?;
+    if metadata.file_type().is_dir() {
+        let canonical = crate::strip_verbatim_prefix(&std::fs::canonicalize(&dot_git).ok()?);
+        return is_git_dir(&canonical).then_some(canonical);
+    }
+    // Symlinks, FIFOs (a forged `.git` must never block resolution) and
+    // devices are not a verified checkout.
+    if !metadata.file_type().is_file() {
+        return None;
+    }
+    let pointer = read_bounded_text(&dot_git, GIT_METADATA_LIMIT)?;
+    let target = parse_gitdir_pointer(&pointer)?;
+    let target = crate::strip_verbatim_prefix(&std::fs::canonicalize(target).ok()?);
+    let name = target.file_name()?;
+    // A linked worktree's per-worktree admin directory lives at
+    // `<common>/worktrees/<name>`.
+    if target.parent()?.file_name() != Some(std::ffi::OsStr::new("worktrees")) {
+        return None;
+    }
+    // The admin `gitdir` must name THIS workspace's `.git`: a pointer copied
+    // from a real worktree cannot attach an unrelated directory.
+    let backpointer = read_bounded_text(&target.join("gitdir"), GIT_METADATA_LIMIT)?;
+    let backpointer = parse_admin_gitdir_path(&backpointer)?;
+    let backpointer = crate::strip_verbatim_prefix(&std::fs::canonicalize(backpointer).ok()?);
+    let dot_git = crate::strip_verbatim_prefix(&std::fs::canonicalize(&dot_git).ok()?);
+    if backpointer != dot_git {
+        return None;
+    }
+    // `commondir` is required: guessing from the admin directory's
+    // grandparent when it is missing/unreadable/non-regular would let
+    // unverifiable metadata share a repository.
+    let text = read_bounded_text(&target.join("commondir"), GIT_METADATA_LIMIT)?;
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let path = Path::new(text);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        target.join(path)
+    };
+    let common = crate::strip_verbatim_prefix(&std::fs::canonicalize(path).ok()?);
+    // The admin must actually live under the common directory it claims.
+    if !is_git_dir(&common) || common.join("worktrees").join(name) != target {
+        return None;
+    }
+    Some(common)
+}
+
+/// The standard Git directory layout: a valid `HEAD`, an `objects` directory
+/// and a `refs` directory.
+fn is_git_dir(path: &Path) -> bool {
+    path.join("HEAD").is_file() && path.join("objects").is_dir() && path.join("refs").is_dir()
+}
+
+/// Parse a `.git` file's `gitdir: <absolute path>` pointer.
+fn parse_gitdir_pointer(text: &str) -> Option<PathBuf> {
+    parse_absolute_path(
+        text.strip_prefix("gitdir: ")
+            .or_else(|| text.strip_prefix("gitdir:"))?,
+    )
+}
+
+/// Read a regular file of at most `limit` bytes without blocking or following
+/// symlinks. Missing, unreadable, non-regular, oversized and non-UTF-8 files
+/// return `None`, and the contents are never logged. Shared by Git metadata
+/// verification and the user-authorized read-only memory summaries.
+pub(crate) fn read_bounded_text(path: &Path, limit: u64) -> Option<String> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > limit {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+        );
+    }
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return None;
+    }
+    let mut limited = file.take(limit.saturating_add(1));
+    let mut bytes = Vec::new();
+    limited.read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > limit {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Run `git <args>` in `dir`, failing the test loudly: the fixtures below
+/// prove the accept path against a REAL repository shape, not hand-made
+/// directories.
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+pub(crate) fn git_ok(dir: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git must be installed for this linked-worktree test");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Test-only fixture shared by the workspace-identity and config memory
+/// tests: a REAL repository plus one REAL linked worktree inside `temp`.
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+pub(crate) fn git_repo_with_linked_worktree(temp: &Path) -> (PathBuf, PathBuf) {
+    let main = temp.join("repo");
+    let linked = temp.join("linked");
+    std::fs::create_dir_all(&main).unwrap();
+    git_ok(&main, &["init", "-q"]);
+    git_ok(&main, &["config", "user.email", "test@example.invalid"]);
+    git_ok(&main, &["config", "user.name", "test"]);
+    std::fs::write(main.join("tracked"), "base\n").unwrap();
+    git_ok(&main, &["add", "tracked"]);
+    git_ok(&main, &["commit", "-qm", "base"]);
+    git_ok(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            linked.to_str().unwrap(),
+            "-b",
+            "feature",
+        ],
+    );
+    (main, linked)
 }
 
 impl Workspace {
