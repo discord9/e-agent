@@ -7574,11 +7574,12 @@ async function main(){
         && lastNoticeBg.querySelector("details.delegate-collapse") === null,
         "text=" + JSON.stringify(lastNoticeBg.textContent));
 
-    // ---- 归档后台完成报告卡（archived_only === true）----
-    // 新 Main 的完成报告在聊天里是默认折叠的 details.tool-card：summary 只带
-    // 已有安全字段（#id / 状态 / 标签 / 退出码 / 耗时 / 字符数），正文用
-    // textContent 直出完整 output（不再经 maybeTruncateEl 截断）。live 与
-    // history 是同一张卡，按 id + 内容幂等，不发请求也不触发模型 turn。
+    // ---- 归档后台完成通知（archived_only === true）----
+    // 新 Main 的完成在聊天里沿用旧版 notice.delegate-complete + 默认折叠的
+    // details.delegate-collapse：头部只带已有安全元数据（#id / 状态 / 标签 /
+    // 退出码 / 耗时 / 字符数）；delegate 答案走 renderMarkdown，shell 输出用
+    // pre.notice-output 原文直出（不再经 maybeTruncateEl 截断）。live 与
+    // history 同一形，按 id + 内容幂等，不发请求也不触发模型 turn。
     elsById["messages"].innerHTML = "";
     state.acc = newAccumulator();
     const archMid = "ARCH-REPORT-MIDDLE-UNIQUE-MARK";
@@ -7590,12 +7591,13 @@ async function main(){
     const archErrors = [];
     const archGuard = (what, fn) => { try { return fn(); }
       catch (e) { archErrors.push(what + ": " + String(e)); return null; } };
-    const archCards = () => elsById["messages"].querySelectorAll("details.bg-report");
+    const archCards = () => elsById["messages"].querySelectorAll(".bg-report");
+    const archDetails = (card) => card ? card.querySelector("details.delegate-collapse") : null;
     const archNoticeBlock = (name, payload) =>
       "event: " + name + "\ndata: " + JSON.stringify(payload) + "\n\n";
     const archPayload = (id, label, output, opts) => Object.assign({
       type: "background_completion_notice", session_id: state.sessionId, seq: 210,
-      id, label, output, archived_only: true }, opts || {});
+      id, label, output, kind: "bash", archived_only: true }, opts || {});
     const archFetchesBefore = FETCHES.length;
     archGuard("live archived notice", () => handleSSEBlock(
       archNoticeBlock("BackgroundCompletionNotice",
@@ -7604,48 +7606,58 @@ async function main(){
       state.sessionId, state.workspace.id, sessionOpenEpoch));
     await flush();
     const archCard = archCards()[0] || null;
-    chk("archived live notice renders one report card", archCards().length === 1 && archCard !== null,
+    chk("archived live notice renders one report notice", archCards().length === 1 && archCard !== null,
         "n=" + archCards().length + " errs=" + archErrors.join(" | ").slice(0, 300));
-    chk("archived report card is a tool-card folded by default",
-        !!archCard && archCard.classList.contains("tool-card")
-        && archCard.hasAttribute("open") === false,
-        "cls=" + (archCard && archCard.className)
-        + " open=" + (archCard && archCard.hasAttribute("open")));
-    const archSum = archCard && archCard.querySelector("summary");
-    const archStateText = archSum ? archSum.querySelector(".tool-state").textContent : "";
-    chk("archived card summary carries safe metadata only",
-        !!archSum && archSum.classList.contains("tool-head")
-        && archSum.querySelector(".tool-name").textContent === "⌛ 后台任务 #" + archId
-        && archStateText.includes("完成") && archStateText.includes("arch-long")
-        && archStateText.includes("exit 0") && archStateText.includes("1.2s")
-        && archStateText.includes(archOutput.length + " 字符")
+    chk("archived report reuses old delegate-complete notice (not tool-card)",
+        !!archCard && archCard.classList.contains("notice")
+        && archCard.classList.contains("delegate-complete")
+        && !archCard.classList.contains("tool-card"),
+        "cls=" + (archCard && archCard.className));
+    const archDet = archDetails(archCard);
+    chk("archived report is a details.delegate-collapse folded by default",
+        !!archDet && archDet.hasAttribute("open") === false,
+        "det=" + (!!archDet) + " open=" + (archDet && archDet.hasAttribute("open")));
+    const archMetaEl = archCard && archCard.querySelector(".delegate-label");
+    const archHeadText = archMetaEl ? archMetaEl.textContent : "";
+    chk("archived notice header carries safe metadata only",
+        !!archMetaEl && archHeadText.includes("⌛ 后台任务 #" + archId)
+        && archHeadText.includes("完成") && archHeadText.includes("arch-long")
+        && archHeadText.includes("exit 0") && archHeadText.includes("1.2s")
+        && archHeadText.includes(archOutput.length + " 字符")
+        && !archHeadText.includes(archMid)
+        && !archHeadText.includes(archHead),
+        "head=" + JSON.stringify(archHeadText));
+    const archSum = archDet && archDet.querySelector("summary");
+    chk("archived collapse summary stays metadata-only",
+        !!archSum && archSum.textContent.includes("查看完整报告（" + archOutput.length + " 字符）")
         && !archSum.textContent.includes(archMid)
         && !archSum.textContent.includes(archHead),
         "sum=" + JSON.stringify(archSum && archSum.textContent));
-    const archBody = archCard && archCard.querySelector(".tool-result");
-    chk("archived card body is the full untruncated output",
-        !!archBody && String(archBody.tag || archBody.tagName) === "pre"
-        && archBody.textContent === archOutput
+    const archBody = archDet && archDet.querySelector("pre.notice-output");
+    chk("archived shell body is the full untruncated raw output",
+        !!archBody && archBody.textContent === archOutput
         && archBody.textContent.length > 2000
         && archBody.textContent.includes(archMid)
+        && archDet.querySelector(".tool-markdown") === null
         && archBody.querySelector(".expand-preview") === null
         && archBody.querySelector(".expand-full") === null
         && archBody.querySelector(".expand-toggle") === null,
         "len=" + (archBody && archBody.textContent.length));
     // 展开一次即全文：真实浏览器点击 summary 只切 open；这里直接置 open，
-    // 并验证 innerHTML 快照往返回来的卡仍然 open、正文仍是完整全文。
-    archCard.setAttribute("open", "");
+    // 并验证 innerHTML 快照往返回来的通知仍然 open、正文仍是完整全文。
+    archDet.setAttribute("open", "");
     const archSnap = elsById["messages"].innerHTML;
     elsById["messages"].innerHTML = archSnap;
     const archSnapCard = archCards()[0] || null;
-    chk("archived card expanded state + full output survive snapshot round-trip",
-        !!archSnapCard && archSnapCard.hasAttribute("open")
-        && archSnapCard.querySelector(".tool-result").textContent === archOutput
+    const archSnapDet = archDetails(archSnapCard);
+    chk("archived notice expanded state + full output survive snapshot round-trip",
+        !!archSnapCard && !!archSnapDet && archSnapDet.hasAttribute("open")
+        && archSnapDet.querySelector(".notice-output").textContent === archOutput
         && archSnapCard.getAttribute("data-bg-report-key")
           === archCard.getAttribute("data-bg-report-key"),
-        "len=" + (archSnapCard && archSnapCard.querySelector(".tool-result").textContent.length));
+        "len=" + (archSnapDet && archSnapDet.querySelector(".notice-output").textContent.length));
     // 幂等：落库后的 durable Notice 与 transient BackgroundCompleted 可能各发
-    // 一次同一 id+内容 → 仍只有一张卡。
+    // 一次同一 id+内容 → 仍只有一张通知。
     archGuard("duplicate notice", () => handleSSEBlock(
       archNoticeBlock("BackgroundCompletionNotice",
         archPayload(archId, "arch-long", archOutput,
@@ -7654,40 +7666,71 @@ async function main(){
     archGuard("duplicate completed", () => handleSSEBlock(
       archNoticeBlock("BackgroundCompleted", {
         type: "background_completed", session_id: state.sessionId, seq: 211,
-        id: archId, label: "arch-long", output: archOutput, archived_only: true }),
+        id: archId, label: "arch-long", output: archOutput, kind: "bash",
+        archived_only: true }),
       state.sessionId, state.workspace.id, sessionOpenEpoch));
     await flush();
-    chk("archived report card is idempotent per id + content", archCards().length === 1,
+    chk("archived report notice is idempotent per id + content", archCards().length === 1,
         "n=" + archCards().length);
-    // 不同 id（不同内容）才另起一张卡
+    // 不同 id（不同内容）才另起一条
     archGuard("second archived notice", () => handleSSEBlock(
       archNoticeBlock("BackgroundCompletionNotice",
         archPayload(78, "arch-short", "arch-short-report")),
       state.sessionId, state.workspace.id, sessionOpenEpoch));
     await flush();
-    chk("a different archived report adds its own card", archCards().length === 2,
+    chk("a different archived report adds its own notice", archCards().length === 2,
         "n=" + archCards().length);
-    chk("cards render in arrival order and stay folded",
-        archCards()[0].querySelector(".tool-result").textContent === archOutput
-        && archCards()[1].querySelector(".tool-result").textContent === "arch-short-report"
-        && archCards()[1].hasAttribute("open") === false,
+    chk("archived notices render in arrival order and stay folded",
+        archDetails(archCards()[0]).querySelector(".notice-output").textContent === archOutput
+        && archDetails(archCards()[1]).querySelector(".notice-output").textContent === "arch-short-report"
+        && archDetails(archCards()[1]).hasAttribute("open") === false,
         "n=" + archCards().length);
-    // history 回放：background_completion + archived_only:true 与 live 同一张卡
+    // history 回放：background_completion + archived_only:true 与 live 同一形
     elsById["messages"].innerHTML = "";
     state.acc = newAccumulator();
     const archHist = renderEntry({type:"background_completion", id: archId, label:"arch-long",
-      status:"", exit_code: 0, duration_ms: 1234, output: archOutput, archived_only: true},
-      state.acc, new Map());
-    chk("history archived completion renders the same card as live",
-        !!archHist && archHist.classList.contains("bg-report")
-        && archHist.classList.contains("tool-card")
-        && archHist.hasAttribute("open") === false
-        && archHist.querySelector(".tool-name").textContent === "⌛ 后台任务 #" + archId
-        && archHist.querySelector(".tool-state").textContent === archStateText
-        && archHist.querySelector(".tool-result").textContent === archOutput
+      status:"", exit_code: 0, duration_ms: 1234, output: archOutput, kind:"bash",
+      archived_only: true}, state.acc, new Map());
+    const archHistDet = archDetails(archHist);
+    const archHistMeta = archHist && archHist.querySelector(".delegate-label");
+    chk("history archived completion renders the same notice as live",
+        !!archHist && archHist.classList.contains("notice")
+        && archHist.classList.contains("bg-report")
+        && !archHist.classList.contains("tool-card")
+        && !!archHistDet && archHistDet.hasAttribute("open") === false
+        && !!archHistMeta && archHistMeta.textContent === archHeadText
+        && archHistDet.querySelector(".notice-output").textContent === archOutput
         && archCards().length === 1,
-        "sum=" + JSON.stringify(archHist && archHist.querySelector(".tool-state").textContent));
-    // legacy 非 archived（字段缺失/false）保持旧渲染：notice，不是报告卡
+        "head=" + JSON.stringify(archHistMeta && archHistMeta.textContent));
+    // delegate 归档（kind=delegate）：沿用旧 delegate-complete + delegate-collapse，
+    // 展开区实际经 renderMarkdown 渲染成 HTML（不是原文、也不是自研解析）。
+    elsById["messages"].innerHTML = "";
+    state.acc = newAccumulator();
+    const archMdOut = "subagent session: sub-md\n# 报告标题\n\n**加粗结论**\n\n- 列表项";
+    archGuard("delegate archived notice", () => handleSSEBlock(
+      archNoticeBlock("BackgroundCompletionNotice",
+        archPayload(80, "arch-md", archMdOut, {kind: "delegate"})),
+      state.sessionId, state.workspace.id, sessionOpenEpoch));
+    await flush();
+    const archMdNotice = archCards()[0] || null;
+    const archMdDet = archDetails(archMdNotice);
+    const archMdBody = archMdNotice && archMdNotice.querySelector(".tool-markdown");
+    chk("archived delegate notice reuses old delegate-complete + collapse",
+        !!archMdNotice && archMdNotice.classList.contains("notice")
+        && archMdNotice.classList.contains("delegate-complete")
+        && !archMdNotice.classList.contains("tool-card")
+        && archMdNotice.textContent.includes("子代理会话 sub-md")
+        && !!archMdDet && archMdDet.hasAttribute("open") === false
+        && archMdDet.querySelector(".notice-output") === null,
+        "cls=" + (archMdNotice && archMdNotice.className));
+    chk("archived delegate answer shows actual renderMarkdown HTML",
+        !!archMdBody
+        && archMdBody.innerHTML.includes("<h1") && archMdBody.innerHTML.includes("<strong>")
+        && archMdBody.textContent.includes("报告标题")
+        && archMdBody.textContent.includes("加粗结论")
+        && !archMdBody.textContent.includes("**加粗结论**"),
+        "html=" + JSON.stringify(archMdBody && archMdBody.innerHTML.slice(0, 180)));
+    // legacy 非 archived（字段缺失/false）保持旧渲染：普通 notice，不是归档通知
     elsById["messages"].innerHTML = "";
     state.acc = newAccumulator();
     const archLegacy = renderEntry({type:"background_completion", id: 79, label:"legacy",
@@ -7699,8 +7742,8 @@ async function main(){
         && archLegacy.textContent.includes("legacy-report")
         && archCards().length === 0,
         "cls=" + (archLegacy && archLegacy.className));
-    // 流式中收到 archived_only 完成：先 freezeAssistant → 卡片插在旧气泡之后 →
-    // 下一条 delta 从卡片后的新气泡开始（旧气泡一律不被续写）。
+    // 流式中收到 archived_only 完成：先 freezeAssistant → 通知插在旧气泡之后 →
+    // 下一条 delta 从通知后的新气泡开始（旧气泡一律不被续写）。
     elsById["messages"].innerHTML = "";
     state.acc = newAccumulator();
     appendAssistantDelta("流式前正文", state.acc);

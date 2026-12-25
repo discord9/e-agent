@@ -808,15 +808,16 @@ function applyLiveEvent(name, payload, source) {
       const p = (payload && typeof payload === "object") ? payload : {};
       const output = pickText(p, ["output", "text", "content"]) || "";
       // archived_only === true：新 Main 的归档完成在聊天里渲染成默认折叠的
-      // 报告卡（与 history 同形；按 id + 内容幂等，两个事件名各发一次也只出
-      // 一张卡）。卡片只是一次本地 DOM 插入——不发请求、不触发模型 turn；
-      // 任务面板仍由进入本函数前的 pollTasks 刷新。
-      // 字段缺失/false（旧记录、子代理）一律保持旧渲染方式；空闲批量送达是
-      // 普通持久化 Notice，照常走 Notice 分支显示。
+      // notice.delegate-complete + details.delegate-collapse（与 history 同形；
+      // 按 id + 内容幂等，两个事件名各发一次也只出一张）。只做一次本地 DOM
+      // 插入——不发请求、不触发模型 turn；任务面板仍由进入本函数前的
+      // pollTasks 刷新。kind 原样传入，供 delegate Markdown / shell 原文分流；
+      // 字段缺失/false（旧记录、子代理）保持旧渲染方式；空闲批量送达是普通
+      // 持久化 Notice，照常走 Notice 分支显示。
       if (p.archived_only === true) {
         appendArchivedBackgroundReport({
           id: p.id, output, label: p.label, status: p.status,
-          exit_code: p.exit_code, duration_ms: p.duration_ms,
+          exit_code: p.exit_code, duration_ms: p.duration_ms, kind: p.kind,
         });
         break;
       }

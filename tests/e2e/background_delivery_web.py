@@ -11,9 +11,10 @@ behavior only:
      foreground ``sleep`` holds the tool batch). At that safe point the
      ``background_completion`` entry is already persisted (``archived_only:
      true``) and the task panel shows real finished rows. The chat gains one
-     CLOSED report card per completion (``details.bg-report``) whose summary
-     carries only already-safe metadata while the report body stays unreadable
-     in the page text, and the streaming reply stays one unbroken bubble.
+     CLOSED report notice per completion (``.notice.bg-report`` with nested
+     ``details.delegate-collapse``) whose header/summary carries only
+     already-safe metadata while the report body stays unreadable in the page
+     text, and the streaming reply stays one unbroken bubble.
   2. When Main goes idle, one ordinary persisted ``Notice`` (the batch
      summary) appears in the chat automatically; the test detects it by notice
      COUNT and by the persisted ``notice`` entry — it never parses Notice or
@@ -309,12 +310,12 @@ async def chat_text(page):
 
 async def chat_notice_count(page):
     return await page.evaluate(
-        "() => document.querySelectorAll('#messages .notice').length")
+        "() => document.querySelectorAll('#messages .notice:not(.bg-report)').length")
 
 
 async def notice_texts(page):
     return await page.evaluate(
-        "() => [...document.querySelectorAll('#messages .notice')]"
+        "() => [...document.querySelectorAll('#messages .notice:not(.bg-report)')]"
         ".map((node) => node.innerText)")
 
 
@@ -338,11 +339,11 @@ async def install_event_recorder(page):
       const original = applyLiveEvent;
       applyLiveEvent = function (name, payload) {
         if (name === "BackgroundCompleted" || name === "BackgroundCompletionNotice") {
-          const before = document.querySelectorAll("#messages .notice").length;
-          const cardsBefore = document.querySelectorAll("#messages details.bg-report").length;
+          const before = document.querySelectorAll("#messages .notice:not(.bg-report)").length;
+          const cardsBefore = document.querySelectorAll("#messages .notice.bg-report").length;
           const result = original(name, payload);
-          const after = document.querySelectorAll("#messages .notice").length;
-          const cardsAfter = document.querySelectorAll("#messages details.bg-report").length;
+          const after = document.querySelectorAll("#messages .notice:not(.bg-report)").length;
+          const cardsAfter = document.querySelectorAll("#messages .notice.bg-report").length;
           window.__bgEvents.push({
             name: name,
             payload: payload,
@@ -364,15 +365,16 @@ async def recorded_events(page):
 
 
 async def report_cards(page):
-    """Collapsed archived-report cards: key, open state, summary, full body."""
+    """Collapsed archived-report notices: key, open state, summary, full body."""
     return await page.evaluate("""() => [...document.querySelectorAll(
-        '#messages details.bg-report')].map((card) => {
-          const body = card.querySelector('.tool-result');
-          const summary = card.querySelector('summary');
+        '#messages .notice.bg-report')].map((card) => {
+          const det = card.querySelector('details.delegate-collapse');
+          const body = det ? det.querySelector('.tool-markdown, .notice-output') : null;
           return {
             key: card.getAttribute('data-bg-report-key'),
-            open: card.hasAttribute('open'),
-            summary: summary ? summary.innerText : '',
+            open: det ? det.hasAttribute('open') : false,
+            summary: card.innerText,
+            html: body ? body.innerHTML : '',
             body: body ? body.textContent : '',
             body_visible: body ? body.innerText : '',
           };
@@ -454,8 +456,9 @@ async def legacy_completion_cards(page):
     Archived completions must never appear here: they use the report card.
     """
     return await page.evaluate("""() => [...document.querySelectorAll("#messages .notice")]
-        .filter((node) => node.classList.contains("delegate-complete")
-                       || node.querySelector(".notice-output"))
+        .filter((node) => !node.classList.contains("bg-report")
+                       && (node.classList.contains("delegate-complete")
+                           || node.querySelector(".notice-output")))
         .map((node) => node.innerText)""")
 
 
@@ -502,7 +505,7 @@ async def run_real_case(browser, base, token, html, session_id):
         # The start reminder (BACKGROUND_REMINDER) is the only notice that may
         # exist here; wait for it so the baseline is deterministic.
         await page.wait_for_function(
-            "t => [...document.querySelectorAll('#messages .notice')]"
+            "t => [...document.querySelectorAll('#messages .notice:not(.bg-report)')]"
             ".some((node) => node.innerText.includes(t))",
             arg=BACKGROUND_REMINDER_START, timeout=30000)
         baseline_notices = await notice_texts(page)
@@ -596,7 +599,7 @@ async def run_real_case(browser, base, token, html, session_id):
         # 3. Idle: exactly ONE new persisted batch Notice relative to the
         #    safe-point baseline, in the sibling test's BATCH_HEADER shape.
         await page.wait_for_function(
-            "n => document.querySelectorAll('#messages .notice').length > n",
+            "n => document.querySelectorAll('#messages .notice:not(.bg-report)').length > n",
             arg=len(baseline_notices), timeout=60000)
         notices = await notice_texts(page)
         if len(notices) != len(baseline_notices) + 1:
@@ -684,7 +687,8 @@ async def run_real_case(browser, base, token, html, session_id):
         if long_card is None:
             fail(f"no reloaded card carries the long report body: {reload_cards!r}")
         requests_before_expand = len(requests)
-        await page.click("#messages details.bg-report[data-bg-report-key=%s] > summary"
+        await page.click("#messages .notice.bg-report[data-bg-report-key=%s] "
+                         "details.delegate-collapse > summary"
                          % json.dumps(long_card["key"]))
         await page.wait_for_function(
             "m => document.getElementById('messages').innerText.includes(m)",
@@ -727,8 +731,9 @@ COMPAT_HISTORY = {"entries": [
     {"type": "message", "message": {"User": {"content": "compat question", "images": []}}},
     {"type": "background_completion", "id": 41, "output": "compat-old-report",
      "label": "compat-old"},
-    {"type": "background_completion", "id": 42, "output": "compat-archived-report",
-     "label": "compat-archived", "archived_only": True},
+    {"type": "background_completion", "id": 42,
+     "output": "subagent session: sub-compat\ncompat-archived-report\n\n**compat-markdown**",
+     "label": "compat-archived", "kind": "delegate", "archived_only": True},
     {"type": "message", "message": {"Assistant": {
         "content": "compat-answer", "tool_calls": [], "reasoning": None}}},
 ], "next_before_seq": None}
@@ -736,7 +741,7 @@ COMPAT_LIVE = [
     ("BackgroundCompletionNotice", {"id": 43, "output": "compat-live-legacy",
                                     "label": "compat-live-legacy"}),
     ("BackgroundCompletionNotice", {"id": 44, "output": "compat-live-archived",
-                                    "label": "compat-live-archived",
+                                    "label": "compat-live-archived", "kind": "bash",
                                     "archived_only": True}),
 ]
 
@@ -824,6 +829,8 @@ async def run_compat_case(browser, base):
                          if "compat-archived-report" in card["body"]), None)
     if history_card is None or history_card["open"]:
         fail(f"archived_only history entry must render one closed report card: {cards!r}")
+    if "<strong>compat-markdown</strong>" not in history_card["html"]:
+        fail(f"archived delegate report did not render Markdown: {history_card!r}")
     await page.wait_for_function(
         "() => document.getElementById('messages').innerText.includes('compat-live-legacy')",
         timeout=30000)
