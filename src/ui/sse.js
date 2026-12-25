@@ -651,6 +651,9 @@ function handleSSEBlock(block, id, wsId, epoch, connGen) {
     try {
       const payload = JSON.parse(data);
       state.lastStatusPayload[wsId + ":" + id] = payload;
+      // Sidebar badge follows this frame immediately: the poll snapshot can
+      // still carry the previous pending_question_ids for up to one round.
+      noteLivePendingQuestions(wsId, id, payload);
       applyStatus(payload);
     } catch (e) { /* 忽略 */ }
     return;
