@@ -1781,6 +1781,7 @@ fn attached_view_replays_snapshot_and_marks_finished_on_completion() {
     state.push_event(UiEvent {
         session: 0,
         event: AgentEvent::BackgroundCompleted {
+            subagent_session_id: None,
             archived_only: false,
             id: 7,
             output: "done".into(),
@@ -1829,6 +1830,7 @@ fn attached_view_clears_spinner_on_background_completed_from_bridge() {
     state.push_event(UiEvent {
         session: 7,
         event: AgentEvent::BackgroundCompleted {
+            subagent_session_id: None,
             archived_only: false,
             id: 7,
             output: "done".into(),
@@ -1854,6 +1856,7 @@ fn attach_after_completion_marks_finished_from_the_snapshot() {
     let (handle, sink, _source) = crate::runner::session_test_channel();
     sink.emit(AgentEvent::AssistantText("work".into()));
     sink.emit(AgentEvent::BackgroundCompleted {
+        subagent_session_id: None,
         archived_only: false,
         id: 3,
         output: "done".into(),
@@ -1944,6 +1947,7 @@ fn background_completion_notice_populates_finished_task_section() {
     // newest first, capped, trace metadata carried through.
     let mut state = TuiState::default();
     state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        subagent_session_id: None,
         archived_only: false,
         id: 1,
         output: "exit code: 0\nstdout:\nok\n".into(),
@@ -1966,6 +1970,7 @@ fn background_completion_notice_populates_finished_task_section() {
 
     // A second notice lands newest-first.
     state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        subagent_session_id: None,
         archived_only: false,
         id: 2,
         output: "subagent session: sub-1\nanswer".into(),
@@ -1991,6 +1996,7 @@ fn archived_only_completion_updates_the_panel_without_interrupting_chat() {
     // signal. The archive view (persisted-entry replay) still shows it.
     let mut state = TuiState::default();
     state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        subagent_session_id: None,
         archived_only: true,
         id: 3,
         output: "ARCHIVED-REPORT-BODY".into(),
@@ -2016,6 +2022,7 @@ fn archived_only_completion_updates_the_panel_without_interrupting_chat() {
 
     // Persisted replay (the transcript/archive view) still renders the report.
     let replay = super::state::session_entry_to_lines(&SessionEntry::BackgroundCompletion {
+        subagent_session_id: None,
         archived_only: true,
         id: 3,
         output: "ARCHIVED-REPORT-BODY".into(),
@@ -2037,6 +2044,7 @@ fn archived_only_completion_updates_the_panel_without_interrupting_chat() {
 
     // Legacy/subagent notices (unmarked) render inline exactly as before.
     state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        subagent_session_id: None,
         archived_only: false,
         id: 4,
         output: "IMMEDIATE-REPORT-BODY".into(),
@@ -2070,6 +2078,7 @@ fn finished_task_row_format_renders_metadata() {
         exit_code: Some(3),
         signal: None,
         duration_ms: Some(1234),
+        subagent_session_id: None,
         cancellation_source: None,
     };
     let text = format_finished_task(&task, 60);
@@ -2085,10 +2094,263 @@ fn finished_task_row_format_renders_metadata() {
         exit_code: None,
         signal: Some("SIGTERM".into()),
         duration_ms: Some(42),
+        subagent_session_id: None,
         cancellation_source: None,
     };
     let text = format_finished_task(&killed, 60);
     assert_eq!(text, "#8 bash killed signal 42ms", "{text}");
+
+    // Delegate row: the structured child id is shown before the label so a
+    // long label preview cannot truncate it away.
+    let delegate = FinishedTask {
+        id: 9,
+        label: Some("review".into()),
+        kind: Some("delegate".into()),
+        status: Some("completed".into()),
+        exit_code: None,
+        signal: None,
+        duration_ms: Some(900),
+        subagent_session_id: Some("sub-real-9".into()),
+        cancellation_source: None,
+    };
+    let text = format_finished_task(&delegate, 60);
+    // The child session tag and the status are identity: they lead the row
+    // right after the task number, ahead of the redundant delegate kind.
+    assert_eq!(
+        text, "#9 [session: sub-real-9] completed delegate 900ms review",
+        "{text}"
+    );
+}
+
+#[test]
+fn finished_task_row_keeps_child_session_id_and_status_at_sixty_chars() {
+    use crate::tui::render::format_finished_task;
+    // The real delegate id shape: `sub-` plus 32 hex characters (36 chars), so
+    // `#12 [session: <36>] completed` already fills the 60-column row.
+    const LONG_ID: &str = "sub-0123456789abcdef0123456789abcdef";
+    let task = FinishedTask {
+        id: 12,
+        label: Some("audit the finished-task panel layout at eighty columns".into()),
+        kind: Some("delegate".into()),
+        status: Some("completed".into()),
+        exit_code: None,
+        signal: None,
+        duration_ms: Some(1234),
+        subagent_session_id: Some(LONG_ID.into()),
+        cancellation_source: None,
+    };
+    let text = format_finished_task(&task, 60);
+    // Identity and status are never truncated: the redundant kind, duration and
+    // title are what gets dropped once the columns run out.
+    assert_eq!(
+        text,
+        format!("#12 [session: {LONG_ID}] completed"),
+        "{text}"
+    );
+    assert_eq!(text.matches(LONG_ID).count(), 1, "{text}");
+    assert!(!text.contains("delegate"), "{text}");
+    assert!(!text.contains('\u{2026}'), "{text}");
+    assert!(!text.contains("audit"), "{text}");
+}
+
+#[test]
+fn finished_task_row_previews_the_title_after_the_whole_child_id_and_status() {
+    use crate::tui::render::format_finished_task;
+    let task = FinishedTask {
+        id: 3,
+        label: Some("review every hunk of the finished-task panel diff".into()),
+        kind: Some("delegate".into()),
+        status: Some("completed".into()),
+        exit_code: None,
+        signal: None,
+        duration_ms: Some(900),
+        subagent_session_id: Some("sub-real-3".into()),
+        cancellation_source: None,
+    };
+    let text = format_finished_task(&task, 60);
+    // A short id leaves room for the kind, the duration and head/tail of the
+    // title — appended after the whole id and status, never before them.
+    assert!(
+        text.starts_with("#3 [session: sub-real-3] completed delegate 900ms "),
+        "{text}"
+    );
+    assert!(text.chars().count() <= 60, "{text}");
+    assert!(text.contains('\u{2026}'), "{text}");
+    assert!(!text.contains("panel diff"), "{text}");
+}
+
+#[test]
+fn finished_task_row_keeps_identity_and_status_under_a_tiny_budget() {
+    use crate::tui::render::format_finished_task;
+    const LONG_ID: &str = "sub-0123456789abcdef0123456789abcdef";
+    let task = FinishedTask {
+        id: 12,
+        label: Some("audit the finished-task panel layout".into()),
+        kind: Some("delegate".into()),
+        status: Some("completed".into()),
+        exit_code: None,
+        signal: None,
+        duration_ms: Some(1234),
+        subagent_session_id: Some(LONG_ID.into()),
+        cancellation_source: None,
+    };
+    // Narrow screen: `#id [session: …] <status>` outranks the width budget, so
+    // the row is the bare identity rather than an elided one.
+    let text = format_finished_task(&task, 20);
+    assert_eq!(
+        text,
+        format!("#12 [session: {LONG_ID}] completed"),
+        "{text}"
+    );
+}
+
+#[test]
+fn finished_task_panel_shows_full_child_session_id_and_status_at_eighty_columns() {
+    const COMPLETED_ID: &str = "sub-0123456789abcdef0123456789abcdef";
+    const FAILED_ID: &str = "sub-11111111111111111111111111111111";
+    const KILLED_ID: &str = "sub-22222222222222222222222222222222";
+    let mut state = TuiState {
+        show_tasks: true,
+        ..Default::default()
+    };
+    let notices = [
+        (12, COMPLETED_ID, "completed", Some(1234), None, None),
+        (13, FAILED_ID, "failed", Some(2500), Some(1), None),
+        (14, KILLED_ID, "killed", None, None, Some("SIGTERM")),
+    ];
+    for (id, subagent, status, duration_ms, exit_code, signal) in notices {
+        state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+            subagent_session_id: Some(subagent.into()),
+            archived_only: false,
+            id,
+            output: "report body".into(),
+            label: Some("audit the finished-task panel layout at eighty columns".into()),
+            started_at_ms: None,
+            duration_ms,
+            exit_code,
+            signal: signal.map(String::from),
+            status: Some(status.into()),
+            kind: Some("delegate".into()),
+            cancellation_source: None,
+        });
+    }
+    let backend = ratatui::backend::TestBackend::new(80, 12);
+    let mut terminal = Terminal::new(backend).unwrap();
+    draw(&mut terminal, &mut state).unwrap();
+    let buffer = terminal.backend().buffer();
+    // The F2 panel is a full-width bordered block: its interior is 78 columns,
+    // and every finished row must be painted there without right-edge clipping.
+    let interior: Vec<String> = (0..12)
+        .map(|y| {
+            (1..79)
+                .map(|x| buffer[(x, y)].symbol().chars().next().unwrap_or(' '))
+                .collect::<String>()
+        })
+        .collect();
+    for (id, subagent, status, ..) in notices {
+        let row = interior
+            .iter()
+            .find(|line| line.contains(&format!("#{id} [")))
+            .unwrap_or_else(|| panic!("no #{id} row on screen:\n{}", interior.join("\n")))
+            .trim_end();
+        assert!(
+            row.contains(&format!("[session: {subagent}]")),
+            "the F2 panel must paint the whole child session id: {row:?}"
+        );
+        assert!(row.contains(status), "the status stays whole: {row:?}");
+        assert!(row.chars().count() <= 78, "clipped at 78 columns: {row:?}");
+    }
+}
+
+#[test]
+fn finished_task_section_keeps_authoritative_child_session_id() {
+    use crate::tui::render::format_finished_task;
+    let mut state = TuiState::default();
+    state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        subagent_session_id: Some("sub-real-1".into()),
+        archived_only: false,
+        id: 1,
+        output: "subagent session: sub-fake-1\nanswer".into(),
+        label: Some("review".into()),
+        started_at_ms: None,
+        duration_ms: Some(900),
+        exit_code: None,
+        signal: None,
+        status: Some("completed".into()),
+        kind: Some("delegate".into()),
+        cancellation_source: None,
+    });
+    let row = &state.finished_tasks[0];
+    assert_eq!(
+        row.subagent_session_id.as_deref(),
+        Some("sub-real-1"),
+        "structured id wins over the body text"
+    );
+    let rendered = format_finished_task(row, 60);
+    assert!(rendered.contains("[session: sub-real-1]"), "{rendered}");
+    assert!(!rendered.contains("sub-fake-1"), "{rendered}");
+
+    // Explicit non-delegate: a conflicting structured id is rejected.
+    state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        subagent_session_id: Some("sub-stray-2".into()),
+        archived_only: false,
+        id: 2,
+        output: "subagent session: sub-fake-2\nok".into(),
+        label: Some("shell".into()),
+        started_at_ms: None,
+        duration_ms: None,
+        exit_code: Some(0),
+        signal: None,
+        status: Some("completed".into()),
+        kind: Some("bash".into()),
+        cancellation_source: None,
+    });
+    let row = &state.finished_tasks[0];
+    assert_eq!(row.subagent_session_id, None);
+    let rendered = format_finished_task(row, 60);
+    assert!(!rendered.contains("[session:"), "{rendered}");
+    assert!(!rendered.contains("sub-stray-2"), "{rendered}");
+
+    // Legacy delegate without the field: old display, no body parsing.
+    state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        subagent_session_id: None,
+        archived_only: false,
+        id: 3,
+        output: "subagent session: sub-legacy-3\nlegacy answer".into(),
+        label: Some("legacy".into()),
+        started_at_ms: None,
+        duration_ms: None,
+        exit_code: None,
+        signal: None,
+        status: Some("completed".into()),
+        kind: Some("delegate".into()),
+        cancellation_source: None,
+    });
+    let row = &state.finished_tasks[0];
+    assert_eq!(row.subagent_session_id, None);
+    let rendered = format_finished_task(row, 60);
+    assert_eq!(rendered, "#3 delegate completed legacy", "{rendered}");
+    assert!(!rendered.contains("sub-legacy-3"), "{rendered}");
+
+    // Absent kind is not an explicit non-delegate: the structured field is kept.
+    state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        subagent_session_id: Some("sub-kindless-4".into()),
+        archived_only: false,
+        id: 4,
+        output: "body".into(),
+        label: None,
+        started_at_ms: None,
+        duration_ms: None,
+        exit_code: None,
+        signal: None,
+        status: None,
+        kind: None,
+        cancellation_source: None,
+    });
+    assert_eq!(
+        state.finished_tasks[0].subagent_session_id.as_deref(),
+        Some("sub-kindless-4")
+    );
 }
 
 #[test]
@@ -2114,6 +2376,7 @@ fn attached_enter_steers_and_ctrl_c_cancels_through_the_handle() {
     state.push_event(UiEvent {
         session: 0,
         event: AgentEvent::BackgroundCompleted {
+            subagent_session_id: None,
             archived_only: false,
             id: 7,
             output: "done".into(),
@@ -2142,6 +2405,7 @@ fn attached_enter_on_finished_keeps_input_and_sends_nothing() {
     state.push_event(UiEvent {
         session: 0,
         event: AgentEvent::BackgroundCompleted {
+            subagent_session_id: None,
             archived_only: false,
             id: 9,
             output: "done".into(),
@@ -2193,6 +2457,7 @@ fn finish_with_queued_prompts_notes_them_as_unanswered() {
     state.push_event(UiEvent {
         session: 0,
         event: AgentEvent::BackgroundCompleted {
+            subagent_session_id: None,
             archived_only: false,
             id: 11,
             output: "done".into(),
@@ -3018,6 +3283,7 @@ fn attached_title_shows_finished_before_subagent_label() {
     let (_handle, sink, _source) = crate::runner::session_test_channel();
     // Emit a completion so the attach marks the view as finished.
     sink.emit(AgentEvent::BackgroundCompleted {
+        subagent_session_id: None,
         archived_only: false,
         id: 3,
         output: "done".into(),
@@ -3738,6 +4004,7 @@ fn background_completion_ends_stream_lane_so_next_delta_starts_fresh_line() {
     let mut state = TuiState::default();
     state.push_agent_event(AgentEvent::AssistantDelta("```rust\nlet x = 1;".into()));
     state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        subagent_session_id: None,
         archived_only: false,
         id: 7,
         output: "built ok".into(),
@@ -4920,6 +5187,7 @@ fn session_entry_to_lines_maps_persisted_entry_kinds() {
 
     // BackgroundCompletion → header + truncated body, all dim.
     let out = lines(&SessionEntry::BackgroundCompletion {
+        subagent_session_id: None,
         archived_only: false,
         id: 7,
         output: "line1\nline2".into(),
@@ -4940,6 +5208,7 @@ fn session_entry_to_lines_maps_persisted_entry_kinds() {
     // `send_message` target) in the header, untruncated; a bash one does not.
     let child = "sub-0123456789abcdef0123456789abcdef";
     let out = lines(&SessionEntry::BackgroundCompletion {
+        subagent_session_id: None,
         archived_only: false,
         id: 8,
         output: format!("subagent session: {child}\nanswer"),
@@ -4966,6 +5235,89 @@ fn session_entry_to_lines_maps_persisted_entry_kinds() {
     });
     assert_eq!(out[0].text, "forked from abc at entry 3");
     assert_eq!(out[0].kind, LineKind::Dim);
+}
+
+#[test]
+fn background_completion_tui_header_uses_structured_session_id() {
+    // New delegate rows: the structured id is authoritative even when the
+    // output begins with a conflicting fake prefix or has an empty body.
+    let replay = |output: &str, kind: Option<&str>, sid: Option<&str>| {
+        session_entry_to_lines(&SessionEntry::BackgroundCompletion {
+            subagent_session_id: sid.map(str::to_owned),
+            archived_only: false,
+            id: 11,
+            output: output.into(),
+            label: Some("review".into()),
+            started_at_ms: None,
+            duration_ms: None,
+            exit_code: None,
+            signal: None,
+            status: None,
+            kind: kind.map(str::to_owned),
+            cancellation_source: None,
+        })
+    };
+    let out = replay(
+        "subagent session: sub-fake\nanswer",
+        Some("delegate"),
+        Some("sub-real"),
+    );
+    assert_eq!(
+        out[0].text,
+        "[background task 11 completed: review] [session: sub-real]"
+    );
+    assert!(!out[0].text.contains("sub-fake"));
+    assert_eq!(
+        out[1].text, "subagent session: sub-fake",
+        "the report body's first line is never stripped"
+    );
+    // Empty body: the structured id still names the child session.
+    let out = replay("", Some("delegate"), Some("sub-empty-body"));
+    assert_eq!(
+        out[0].text,
+        "[background task 11 completed: review] [session: sub-empty-body]"
+    );
+    assert_eq!(out.len(), 1, "empty body adds no display lines");
+    // Explicit non-delegate kind (not just a shell kind) with a conflicting
+    // structured id and a fake first line never yields a session tag.
+    let out = replay(
+        "subagent session: sub-fake\nbody",
+        Some("custom-tool"),
+        Some("sub-stray"),
+    );
+    assert_eq!(out[0].text, "[background task 11 completed: review]");
+    assert!(!out[0].text.contains("[session:"));
+    // The live event path uses the same structured id (fake prefix in body).
+    let mut state = TuiState::default();
+    state.push_agent_event(AgentEvent::BackgroundCompletionNotice {
+        subagent_session_id: Some("sub-live-real".into()),
+        archived_only: false,
+        id: 12,
+        output: "subagent session: sub-live-fake\nanswer".into(),
+        label: None,
+        started_at_ms: None,
+        duration_ms: None,
+        exit_code: None,
+        signal: None,
+        status: None,
+        kind: Some("delegate".into()),
+        cancellation_source: None,
+    });
+    assert_eq!(
+        state.lines[0].text,
+        "[background task 12 completed] [session: sub-live-real]"
+    );
+    assert!(!state.lines[0].text.contains("sub-live-fake"));
+    // Legacy delegate row without the structured field keeps the isolated
+    // first-line fallback (delegate kind only, matching the old TUI shape).
+    let out = replay("subagent session: sub-legacy\nold", Some("delegate"), None);
+    assert_eq!(
+        out[0].text,
+        "[background task 11 completed: review] [session: sub-legacy]"
+    );
+    // A legacy row with no kind stays untagged, exactly as before.
+    let out = replay("subagent session: sub-old-kind\nold", None, None);
+    assert_eq!(out[0].text, "[background task 11 completed: review]");
 }
 
 #[tokio::test]

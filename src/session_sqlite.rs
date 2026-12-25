@@ -2386,12 +2386,17 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
                 signal,
                 status,
                 kind,
+                subagent_session_id,
                 cancellation_source,
                 ..
             } = entry
             else {
                 continue;
             };
+            let subagent_session_id = crate::session_store::finished_subagent_session_id(
+                kind.as_deref(),
+                subagent_session_id.as_deref(),
+            );
             let int_at = |index: usize, label: &str| {
                 row.get_value(index)
                     .map_err(|e| format!("cannot query finished background tasks: {e}"))?
@@ -2414,6 +2419,7 @@ SELECT workspace_id,session_id,seq,event_time_us,payload FROM winner_rows wr WHE
                 signal,
                 status,
                 kind,
+                subagent_session_id,
                 cancellation_source,
             });
         }

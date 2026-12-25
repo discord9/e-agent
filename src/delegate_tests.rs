@@ -2686,7 +2686,18 @@ async fn omitted_background_defaults_to_one_completion_with_session_id() {
         "exactly one completion is sent"
     );
     match event {
-        AgentEvent::BackgroundCompleted { output, .. } => {
+        AgentEvent::BackgroundCompleted {
+            output,
+            subagent_session_id,
+            kind,
+            ..
+        } => {
+            assert_eq!(
+                subagent_session_id.as_deref(),
+                Some(immediate_session),
+                "the completion must carry the real child session id, not a body-parsed one"
+            );
+            assert_eq!(kind.as_deref(), Some("delegate"));
             let expected = format!(
                 "subagent session: {immediate_session}\n{DELEGATE_COMPLETION_REMINDER}\nfinished answer"
             );
@@ -2763,12 +2774,20 @@ async fn background_delegate_completion_carries_status_and_kind() {
     let mut tool = delegate_with_url(temp.path(), base_url);
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
     tool.set_event_sender(sender);
-    tool.execute(json!({
-        "task": "hello",
-        "workspace": temp.path().to_str().unwrap()
-    }))
-    .await
-    .unwrap();
+    let answer = tool
+        .execute(json!({
+            "task": "hello",
+            "workspace": temp.path().to_str().unwrap()
+        }))
+        .await
+        .unwrap()
+        .content;
+    let session_id = answer
+        .lines()
+        .nth(1)
+        .and_then(|line| line.strip_prefix("subagent session: "))
+        .expect("immediate result contains the subagent session id")
+        .to_owned();
     let event = tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv())
         .await
         .expect("timed out waiting for successful background delegate")
@@ -2780,6 +2799,7 @@ async fn background_delegate_completion_carries_status_and_kind() {
             signal,
             status,
             kind,
+            subagent_session_id,
             started_at_ms,
             duration_ms,
             cancellation_source,
@@ -2788,6 +2808,11 @@ async fn background_delegate_completion_carries_status_and_kind() {
             assert!(
                 output.contains("finished answer"),
                 "successful delegate output, got: {output}"
+            );
+            assert_eq!(
+                subagent_session_id.as_deref(),
+                Some(session_id.as_str()),
+                "delegate completion must carry the real child session id"
             );
             assert_eq!(exit_code, None, "delegates have no process exit code");
             assert_eq!(signal, None);
@@ -2812,12 +2837,20 @@ async fn background_delegate_completion_carries_status_and_kind() {
     let mut tool = delegate(temp.path());
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
     tool.set_event_sender(sender);
-    tool.execute(json!({
-        "task": "hello",
-        "workspace": temp.path().to_str().unwrap()
-    }))
-    .await
-    .unwrap();
+    let answer = tool
+        .execute(json!({
+            "task": "hello",
+            "workspace": temp.path().to_str().unwrap()
+        }))
+        .await
+        .unwrap()
+        .content;
+    let session_id = answer
+        .lines()
+        .nth(1)
+        .and_then(|line| line.strip_prefix("subagent session: "))
+        .expect("immediate result contains the subagent session id")
+        .to_owned();
     let event = tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv())
         .await
         .expect("timed out waiting for failed background delegate")
@@ -2826,12 +2859,18 @@ async fn background_delegate_completion_carries_status_and_kind() {
         AgentEvent::BackgroundCompleted {
             status,
             kind,
+            subagent_session_id,
             exit_code,
             cancellation_source,
             ..
         } => {
             assert_eq!(status.as_deref(), Some("failed"));
             assert_eq!(kind.as_deref(), Some("delegate"));
+            assert_eq!(
+                subagent_session_id.as_deref(),
+                Some(session_id.as_str()),
+                "failed delegate completion must still carry the real child session id"
+            );
             assert_eq!(exit_code, None);
             assert_eq!(
                 cancellation_source, None,
@@ -4745,8 +4784,32 @@ async fn fork_completion_carries_the_child_answer_with_completed_status() {
         }))
         .await
         .expect("the fork spawns");
-    let (status, output) = await_background_status(&mut completions).await;
+    let event = tokio::time::timeout(std::time::Duration::from_secs(10), completions.recv())
+        .await
+        .expect("timed out waiting for the fork completion")
+        .unwrap();
+    let (status, output, subagent_session_id, kind) = match event {
+        AgentEvent::BackgroundCompleted {
+            status,
+            output,
+            subagent_session_id,
+            kind,
+            ..
+        } => (status, output, subagent_session_id, kind),
+        other => panic!("expected BackgroundCompleted, got {other:?}"),
+    };
     assert_eq!(status.as_deref(), Some("completed"));
+    let fork_id = output
+        .strip_prefix("fork session: ")
+        .and_then(|rest| rest.lines().next())
+        .map(str::trim)
+        .expect("the fork completion names its session id");
+    assert_eq!(
+        subagent_session_id.as_deref(),
+        Some(fork_id),
+        "a fork completion must carry the real fork session id"
+    );
+    assert_eq!(kind.as_deref(), Some("delegate"));
     assert!(
         output.contains("fork child answer"),
         "the child's answer must reach the parent, got: {output}"

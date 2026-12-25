@@ -1100,6 +1100,10 @@ pub enum AgentEvent {
         status: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<String>,
+        /// The delegate child's real session id (from `TaskDisplayMeta`),
+        /// carried structurally so no consumer parses it out of `output`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cancellation_source: Option<CancellationSource>,
         /// See [`SessionEntry::BackgroundCompletion::archived_only`]: the
@@ -1129,6 +1133,10 @@ pub enum AgentEvent {
         status: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<String>,
+        /// The delegate child's real session id; see
+        /// [`AgentEvent::BackgroundCompleted::subagent_session_id`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_session_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cancellation_source: Option<CancellationSource>,
         /// See [`SessionEntry::BackgroundCompletion::archived_only`].
@@ -1222,6 +1230,10 @@ pub struct BackgroundTrace {
     pub status: Option<String>,
     /// "bash" | "delegate".
     pub kind: Option<String>,
+    /// The delegate child's real session id (`TaskDisplayMeta`); `None` for
+    /// shell tasks and legacy events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_session_id: Option<String>,
     /// Who explicitly cancelled the task; absent for normal exits, startup
     /// failures, and legacy persisted entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1302,6 +1314,12 @@ pub enum SessionEntry {
         status: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         kind: Option<String>,
+        /// The delegate child's real session id (`TaskDisplayMeta`), never
+        /// parsed from the output body. Absent on legacy rows and bash tasks;
+        /// excluded from serialization when `None` so old rows keep their
+        /// byte shape.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent_session_id: Option<String>,
         /// Who explicitly cancelled the task; absent for normal exits and
         /// entries persisted before cancellation provenance existed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1860,6 +1878,7 @@ impl Agent {
                 output,
                 label,
                 kind,
+                subagent_session_id,
                 archived_only: true,
                 ..
             } = entry
@@ -1874,7 +1893,9 @@ impl Agent {
                         .to_owned(),
                 );
             }
-            let tag = background_session_tag(kind.as_deref(), output).unwrap_or_default();
+            let tag =
+                background_completion_tag(kind.as_deref(), subagent_session_id.as_deref(), output)
+                    .unwrap_or_default();
             let title = match label.as_ref().map(|l| l.trim()).filter(|l| !l.is_empty()) {
                 Some(label) => format!(" #{id} {label}{tag}"),
                 None => format!(" #{id}{tag}"),
@@ -2651,12 +2672,21 @@ impl Agent {
                     output,
                     label,
                     kind,
+                    subagent_session_id,
                     archived_only,
                     ..
                 } => {
                     // Delegate completions also name the child's session id
-                    // (the `send_message` target); bash stays unchanged.
-                    let tag = background_session_tag(kind.as_deref(), output).unwrap_or_default();
+                    // (the `send_message` target); bash stays unchanged. The
+                    // real id comes from the structured field (new rows) or
+                    // the legacy first-line shape (old rows); the output text
+                    // itself is never trimmed or stripped.
+                    let tag = background_completion_tag(
+                        kind.as_deref(),
+                        subagent_session_id.as_deref(),
+                        output,
+                    )
+                    .unwrap_or_default();
                     let header = match label.as_ref().map(|l| l.trim()).filter(|l| !l.is_empty()) {
                         Some(l) => format!("[background task {id} completed: {l}]{tag}"),
                         None => format!("[background task {id} completed]{tag}"),
@@ -3422,6 +3452,7 @@ impl Agent {
                 signal,
                 status,
                 kind,
+                subagent_session_id,
                 cancellation_source,
                 archived_only: _,
             } => {
@@ -3439,6 +3470,7 @@ impl Agent {
                         signal: signal.clone(),
                         status: status.clone(),
                         kind: kind.clone(),
+                        subagent_session_id: subagent_session_id.clone(),
                         cancellation_source,
                         archived_only,
                     });
@@ -3453,6 +3485,7 @@ impl Agent {
                         signal: signal.clone(),
                         status: status.clone(),
                         kind: kind.clone(),
+                        subagent_session_id: subagent_session_id.clone(),
                         cancellation_source,
                         archived_only,
                     });
@@ -3468,6 +3501,7 @@ impl Agent {
                         signal,
                         status,
                         kind,
+                        subagent_session_id,
                         cancellation_source,
                     },
                 ))
@@ -3572,16 +3606,33 @@ fn started_task_id(output: &str) -> Option<u64> {
         .ok()
 }
 
-/// The trailing `[session: <id>]` tag a delegate completion notice carries:
-/// the child subagent's own session id, exactly what `send_message`'s
-/// `target` expects. The id is the one the delegate wrapper already writes on
-/// the completion output's first line (`subagent session: …` on a fresh
-/// spawn/continuation, `fork session: …` on a fork), so no extra event field
-/// has to be threaded through the session schema. `kind` gates the tag to
-/// delegate tasks: bash completions have a shell `kind`, so their notice text
-/// stays byte-identical. The id is returned verbatim (never truncated) — it
-/// must stay copy-pasteable.
-pub(crate) fn background_session_tag(kind: Option<&str>, output: &str) -> Option<String> {
+/// Resolve the child subagent session id a background completion names —
+/// the exact `send_message` target — without guessing from report text for
+/// new records:
+///
+/// - New delegate/fork/btw completions carry `subagent_session_id`
+///   (threaded from `TaskDisplayMeta`); it is authoritative and returned
+///   verbatim (never truncated), independent of what the output body says.
+/// - An explicit non-delegate kind (anything present and not `"delegate"`)
+///   NEVER yields an id, even when a conflicting structured field or a
+///   `subagent session:` first line is present.
+/// - Legacy records without the structured field keep the old isolated
+///   fallback: only `kind == Some("delegate")` rows whose output's first
+///   line is the wrapper's `subagent session: …` / `fork session: …` shape.
+pub(crate) fn background_session_id(
+    kind: Option<&str>,
+    subagent_session_id: Option<&str>,
+    output: &str,
+) -> Option<String> {
+    if kind.is_some_and(|kind| kind != "delegate") {
+        return None;
+    }
+    if let Some(id) = subagent_session_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return Some(id.to_owned());
+    }
     if kind != Some("delegate") {
         return None;
     }
@@ -3590,7 +3641,17 @@ pub(crate) fn background_session_tag(kind: Option<&str>, output: &str) -> Option
         .strip_prefix("subagent session: ")
         .or_else(|| first.strip_prefix("fork session: "))?
         .trim();
-    (!id.is_empty()).then(|| format!(" [session: {id}]"))
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+/// The trailing `[session: <id>]` tag a completion notice / context header
+/// carries, resolved through [`background_session_id`].
+pub(crate) fn background_completion_tag(
+    kind: Option<&str>,
+    subagent_session_id: Option<&str>,
+    output: &str,
+) -> Option<String> {
+    background_session_id(kind, subagent_session_id, output).map(|id| format!(" [session: {id}]"))
 }
 
 /// Bytes of a completion's output shown verbatim in the batched Notice. The

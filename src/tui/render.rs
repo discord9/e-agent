@@ -1157,13 +1157,37 @@ pub(crate) fn format_task_label(
 }
 
 /// One finished-task row for the F2 panel's finished section:
-/// `#id kind status exit_code duration label`.
+/// `#id [session: <child>] status kind exit_code duration label` with a child
+/// id, `#id kind status exit_code duration label` without one.
+///
+/// The child session tag is only the authoritative structured id, so with a
+/// child id it leads the row together with the status — `#id [session: <child>]
+/// <status>` is identity, emitted whole and never spent from the `max_chars`
+/// preview budget. Only what follows (the redundant `delegate` kind, exit /
+/// duration, and the title) is previewed, so a narrow row drops those instead
+/// of mangling the id or the status. Rows without a child id keep the old
+/// layout and the old single preview over the whole text, byte-for-byte.
 pub(crate) fn format_finished_task(task: &FinishedTask, max_chars: usize) -> String {
-    let mut parts = vec![format!("#{}", task.id)];
+    let subagent = task
+        .subagent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let mut head = format!("#{}", task.id);
+    if let Some(subagent) = subagent {
+        head.push_str(&format!(" [session: {subagent}]"));
+        if let Some(status) = &task.status {
+            head.push(' ');
+            head.push_str(status);
+        }
+    }
+    let mut parts = Vec::new();
     if let Some(kind) = &task.kind {
         parts.push(kind.clone());
     }
-    if let Some(status) = &task.status {
+    if subagent.is_none()
+        && let Some(status) = &task.status
+    {
         parts.push(status.clone());
     }
     if let Some(code) = task.exit_code {
@@ -1184,16 +1208,30 @@ pub(crate) fn format_finished_task(task: &FinishedTask, max_chars: usize) -> Str
     if let Some(ms) = task.duration_ms {
         parts.push(format_duration(ms));
     }
-    let mut text = parts.join(" ");
     if let Some(label) = task
         .label
         .as_deref()
         .filter(|label| !label.trim().is_empty())
     {
-        text.push(' ');
-        text.push_str(label);
+        parts.push(label.to_owned());
     }
-    preview(&text, max_chars)
+    let rest = parts.join(" ");
+    if subagent.is_none() {
+        // No child id: the historical row, one preview over the whole text.
+        let mut text = head;
+        if !rest.is_empty() {
+            text.push(' ');
+            text.push_str(&rest);
+        }
+        return preview(&text, max_chars);
+    }
+    // Identity and status stay whole; the preview budget covers the separating
+    // space plus whatever redundant metadata and title still fit.
+    let budget = max_chars.saturating_sub(head.chars().count());
+    if budget < 2 || rest.is_empty() {
+        return head;
+    }
+    format!("{head} {}", preview(&rest, budget - 1))
 }
 
 /// Compact wall duration: "123ms" | "1.23s" | "2m 3s" | "1h 5m".

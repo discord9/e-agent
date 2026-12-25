@@ -84,6 +84,7 @@ fn test_entries() -> Vec<SessionEntry> {
             text: "[background task 1 completed]\nexit: 0".into(),
         },
         SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 2,
             output: "exit code: 0\nstdout:\nbuilt successfully\nstderr:\n".into(),
@@ -98,6 +99,7 @@ fn test_entries() -> Vec<SessionEntry> {
         },
         // Entry with a label to verify serde roundtrip with label.
         SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 3,
             output: "some output".into(),
@@ -1356,6 +1358,7 @@ async fn history_query_finds_background_completion_output_and_label() {
     session
         .append(&[
             SessionEntry::BackgroundCompletion {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 1,
                 output: "child receipt: fixed in history.rs".into(),
@@ -3770,6 +3773,7 @@ async fn finished_tasks_reads_background_completion_entries_newest_first() {
     // id 3（delegate completed）。
     let entries = vec![
         SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 1,
             output: "old".into(),
@@ -3783,6 +3787,7 @@ async fn finished_tasks_reads_background_completion_entries_newest_first() {
             cancellation_source: None,
         },
         SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 2,
             output: "exit code: 3\nstdout:\n\nstderr:\n".into(),
@@ -3796,6 +3801,7 @@ async fn finished_tasks_reads_background_completion_entries_newest_first() {
             cancellation_source: None,
         },
         SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 3,
             output: "subagent session: sub-1\nanswer".into(),
@@ -3848,6 +3854,108 @@ async fn finished_tasks_reads_background_completion_entries_newest_first() {
     assert_eq!(limited.len(), 2);
     assert_eq!(limited[0].id, 3);
     assert_eq!(limited[1].id, 2);
+}
+
+/// finished_tasks 保留权威的结构化 subagent_session_id：delegate / 无 kind
+/// 读取字段；无字段的旧行不解析正文；显式非 delegate 拒绝冲突 ID；父会话
+/// session_id 保持不变。
+#[tokio::test]
+async fn finished_tasks_preserve_structured_subagent_session_id() {
+    let (_dir, session, sid) = fresh_session().await;
+    use crate::agent::SessionEntry;
+
+    let entries = vec![
+        SessionEntry::BackgroundCompletion {
+            subagent_session_id: Some("sub-authoritative".into()),
+            archived_only: false,
+            id: 1,
+            output: "subagent session: sub-fake-1\nanswer".into(),
+            label: Some("delegate structured".into()),
+            started_at_ms: None,
+            duration_ms: Some(900),
+            exit_code: None,
+            signal: None,
+            status: Some("completed".into()),
+            kind: Some("delegate".into()),
+            cancellation_source: None,
+        },
+        SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
+            archived_only: false,
+            id: 2,
+            output: "subagent session: sub-legacy-2\nanswer".into(),
+            label: Some("delegate legacy".into()),
+            started_at_ms: None,
+            duration_ms: None,
+            exit_code: None,
+            signal: None,
+            status: Some("completed".into()),
+            kind: Some("delegate".into()),
+            cancellation_source: None,
+        },
+        SessionEntry::BackgroundCompletion {
+            subagent_session_id: Some("sub-stray-3".into()),
+            archived_only: false,
+            id: 3,
+            output: "subagent session: sub-fake-3\nshell".into(),
+            label: Some("explicit shell".into()),
+            started_at_ms: None,
+            duration_ms: None,
+            exit_code: Some(0),
+            signal: None,
+            status: Some("completed".into()),
+            kind: Some("bash".into()),
+            cancellation_source: None,
+        },
+        SessionEntry::BackgroundCompletion {
+            subagent_session_id: Some("sub-kindless-4".into()),
+            archived_only: false,
+            id: 4,
+            output: "legacy row".into(),
+            label: None,
+            started_at_ms: None,
+            duration_ms: None,
+            exit_code: None,
+            signal: None,
+            status: None,
+            kind: None,
+            cancellation_source: None,
+        },
+    ];
+    session
+        .append_located(&entries)
+        .await
+        .expect("append completion entries");
+
+    let finished = session
+        .finished_tasks(&workspace_id(), 100)
+        .await
+        .expect("finished tasks query");
+    assert_eq!(finished.len(), 4);
+    // Newest first: id 4, 3, 2, 1 (append order is event_time order).
+    assert_eq!(finished[0].id, 4);
+    assert_eq!(finished[3].id, 1);
+    for task in &finished {
+        assert_eq!(task.session_id, sid, "parent session stays unchanged");
+    }
+    assert_eq!(
+        finished[3].subagent_session_id.as_deref(),
+        Some("sub-authoritative"),
+        "delegate keeps the structured id, not the fake body id"
+    );
+    assert_eq!(
+        finished[2].subagent_session_id, None,
+        "legacy delegate has no structured field and the body is never parsed"
+    );
+    assert_eq!(
+        finished[1].subagent_session_id, None,
+        "explicit non-delegate rejects the conflicting structured id"
+    );
+    assert_eq!(
+        finished[0].subagent_session_id.as_deref(),
+        Some("sub-kindless-4"),
+        "absent kind is not an explicit non-delegate"
+    );
 }
 
 // ----------------------------------------------------------------------

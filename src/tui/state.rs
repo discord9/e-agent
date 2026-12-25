@@ -131,6 +131,10 @@ pub(crate) struct FinishedTask {
     pub(crate) exit_code: Option<i32>,
     pub(crate) signal: Option<String>,
     pub(crate) duration_ms: Option<u64>,
+    /// Authoritative delegate child session id from the structured notice
+    /// field; `None` for shell/legacy rows and explicit non-delegate kinds.
+    /// Never parsed from the output body.
+    pub(crate) subagent_session_id: Option<String>,
     pub(crate) cancellation_source: Option<crate::agent::CancellationSource>,
 }
 
@@ -719,9 +723,10 @@ impl TuiState {
         output: &str,
         label: Option<&str>,
         kind: Option<&str>,
+        subagent_session_id: Option<&str>,
     ) {
         self.push_line(
-            background_completion_header(id, label, kind, output),
+            background_completion_header(id, label, kind, subagent_session_id, output),
             LineKind::Dim,
         );
         let truncated = truncate_background_output(output);
@@ -2073,6 +2078,7 @@ impl TuiState {
                 signal,
                 status,
                 kind,
+                subagent_session_id,
                 cancellation_source,
                 archived_only,
                 ..
@@ -2088,11 +2094,22 @@ impl TuiState {
                 // Notice when the session is idle instead. Legacy and
                 // subagent events (`false`) render exactly as before.
                 if !archived_only {
-                    self.push_background_completion(id, &output, label.as_deref(), kind.as_deref());
+                    self.push_background_completion(
+                        id,
+                        &output,
+                        label.as_deref(),
+                        kind.as_deref(),
+                        subagent_session_id.as_deref(),
+                    );
                 }
                 // Finished section: newest first, capped. The notice fires
                 // only after the durable entry is committed, so this is a
                 // projection of `session_entries`, not a second store.
+                let finished_subagent_session_id =
+                    crate::session_store::finished_subagent_session_id(
+                        kind.as_deref(),
+                        subagent_session_id.as_deref(),
+                    );
                 self.finished_tasks.insert(
                     0,
                     FinishedTask {
@@ -2103,6 +2120,7 @@ impl TuiState {
                         exit_code,
                         signal: signal.clone(),
                         duration_ms,
+                        subagent_session_id: finished_subagent_session_id,
                         cancellation_source,
                     },
                 );
@@ -2240,9 +2258,11 @@ fn background_completion_header(
     id: u64,
     label: Option<&str>,
     kind: Option<&str>,
+    subagent_session_id: Option<&str>,
     output: &str,
 ) -> String {
-    let tag = crate::agent::background_session_tag(kind, output).unwrap_or_default();
+    let tag = crate::agent::background_completion_tag(kind, subagent_session_id, output)
+        .unwrap_or_default();
     match label.filter(|l| !l.trim().is_empty()) {
         Some(l) => {
             let previewed = crate::agent::preview(l, 60);
@@ -2320,10 +2340,17 @@ pub(crate) fn session_entry_to_lines(entry: &SessionEntry) -> Vec<DisplayLine> {
             output,
             label,
             kind,
+            subagent_session_id,
             ..
         } => {
             let mut lines = vec![DisplayLine {
-                text: background_completion_header(*id, label.as_deref(), kind.as_deref(), output),
+                text: background_completion_header(
+                    *id,
+                    label.as_deref(),
+                    kind.as_deref(),
+                    subagent_session_id.as_deref(),
+                    output,
+                ),
                 kind: LineKind::Dim,
                 collapsed_summary: None,
             }];

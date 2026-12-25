@@ -192,6 +192,16 @@ function clickHasSelectionIn(row, ev) {
     && (row.contains(selection.anchorNode) || row.contains(selection.focusNode)));
 }
 
+/* 已完成行的权威子会话 ID：只看结构化的 subagent_session_id，绝不解析
+   正文；显式 kind 且不是 "delegate" 时拒绝冲突的 ID（与服务端投影、
+   TUI 同一规则）。无字段返回 null → 保持旧显示。 */
+function finishedSubagentSessionId(t) {
+  if (!t || isExplicitNonDelegateKind(t.kind)) return null;
+  const sid = typeof t.subagent_session_id === "string"
+    ? t.subagent_session_id.trim() : "";
+  return sid || null;
+}
+
 /* 已完成任务行签名（finished 小节去重用） */
 function finishedKeySig(t) {
   return JSON.stringify([
@@ -200,6 +210,7 @@ function finishedKeySig(t) {
     t.output != null ? t.output : "",
     t.exit_code != null ? t.exit_code : "", t.signal || "",
     t.cancellation_source || "", t.duration_ms != null ? t.duration_ms : "",
+    finishedSubagentSessionId(t) || "",
   ]);
 }
 
@@ -229,6 +240,14 @@ function buildFinishedRow(t) {
   }
   const label = (t.kind === "delegate" ? (t.label || "子代理任务") : (t.label || ""));
   if (String(label).trim() !== "") line.appendChild(el("span", "task-label", truncate(String(label), 60)));
+  // 权威子会话标识（结构化字段；显式非 delegate 拒绝冲突 ID）。父会话
+  // 标签保留在下方，绝不拿子会话 ID 替换 session_id。
+  const childSessionId = finishedSubagentSessionId(t);
+  if (childSessionId) {
+    const child = el("span", "task-meta tsid", "子代理会话 " + childSessionId);
+    child.title = "subagent_session_id: " + childSessionId;
+    line.appendChild(child);
+  }
   if (t.session_id) {
     const sid = el("span", "task-meta tsid", "会话 " + t.session_id);
     sid.title = "session_id: " + t.session_id + "（seq " + (t.seq != null ? t.seq : "?") + "，用于与 session_entries 行重建回合）";

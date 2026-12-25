@@ -1722,6 +1722,7 @@ mod tests {
             }
             .into(),
             SessionEntry::BackgroundCompletion {
+                subagent_session_id: None,
                 archived_only: false,
                 id: 1,
                 output: "big-output".into(),
@@ -1952,6 +1953,7 @@ mod tests {
         // rebuild byte-exactly (UTF-8 seams never split chars).
         let output = format!("{}{}{}", "α".repeat(1000), "MIDDLE", "€".repeat(500));
         let entry = SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 2,
             output: output.clone(),
@@ -2066,6 +2068,7 @@ mod tests {
         let dir_b = tempfile::tempdir().unwrap();
         let session = "sess";
         let entry = SessionEntry::BackgroundCompletion {
+            subagent_session_id: None,
             archived_only: false,
             id: 1,
             output: "out".into(),

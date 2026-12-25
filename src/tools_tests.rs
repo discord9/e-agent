@@ -3065,7 +3065,20 @@ async fn foreground_adoption_then_cancel_kills_its_process_group() {
             .is_some()
     );
     let event = receiver.recv().await.unwrap();
-    assert!(matches!(event, AgentEvent::BackgroundCompleted { .. }));
+    match event {
+        AgentEvent::BackgroundCompleted {
+            kind,
+            subagent_session_id,
+            ..
+        } => {
+            assert_eq!(kind.as_deref(), Some("bash"));
+            assert_eq!(
+                subagent_session_id, None,
+                "foreground-adopted shell completion must not gain a subagent id"
+            );
+        }
+        other => panic!("expected BackgroundCompleted, got {other:?}"),
+    }
     let pid = std::fs::read_to_string(pid_file).unwrap();
     let pid = pid.trim().parse::<u32>().expect("child PID is numeric");
     assert!(pid > 0, "child PID must be nonzero");
@@ -8098,6 +8111,139 @@ async fn background_bash_completion_carries_exit_trace() {
     }
 }
 
+/// Delegate completion trace: the structured `TaskDisplayMeta.subagent_session_id`
+/// reaches the completion event with kind "delegate"; identity is never parsed
+/// out of the output body, and a cancelled delegate wrapper keeps its real id.
+#[tokio::test]
+async fn background_delegate_completion_carries_structured_subagent_session_id() {
+    let mut background = BackgroundTasks::new(None, SandboxPolicy::fixed(None));
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    background.set_event_sender(sender);
+    background
+        .spawn_with_id(
+            "delegate task".into(),
+            Some("coder".into()),
+            None,
+            Some(TaskDisplayMeta {
+                background: true,
+                workspace: None,
+                subagent_session_id: Some("sub-real".into()),
+                resume: None,
+            }),
+            new_exit_slot(),
+            |_| {},
+            || async { "subagent session: sub-fake\nanswer".into() },
+        )
+        .unwrap();
+    let event = tokio::time::timeout(BACKGROUND_EVENT_BOUND, receiver.recv())
+        .await
+        .expect("timed out waiting for the delegate completion")
+        .unwrap();
+    match event {
+        AgentEvent::BackgroundCompleted {
+            output,
+            kind,
+            subagent_session_id,
+            ..
+        } => {
+            assert_eq!(kind.as_deref(), Some("delegate"));
+            assert_eq!(subagent_session_id.as_deref(), Some("sub-real"));
+            assert_eq!(
+                output, "subagent session: sub-fake\nanswer",
+                "output body must stay verbatim (no parsing, no stripping)"
+            );
+        }
+        other => panic!("expected BackgroundCompleted, got {other:?}"),
+    }
+
+    // Cancelling a delegate wrapper completes through the manual cancel
+    // trace: the structured id must travel there too.
+    background
+        .spawn_with_id(
+            "delegate cancelled".into(),
+            None,
+            None,
+            Some(TaskDisplayMeta {
+                background: true,
+                workspace: None,
+                subagent_session_id: Some("sub-cancelled".into()),
+                resume: None,
+            }),
+            new_exit_slot(),
+            |_| {},
+            || async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                "never".into()
+            },
+        )
+        .unwrap();
+    let id = background
+        .running()
+        .into_iter()
+        .find(|task| task.label == "delegate cancelled")
+        .map(|task| task.id)
+        .expect("cancelled delegate registered");
+    assert!(
+        background
+            .cancel_with_source(id, crate::agent::CancellationSource::User)
+            .is_some()
+    );
+    let event = tokio::time::timeout(BACKGROUND_EVENT_BOUND, receiver.recv())
+        .await
+        .expect("timed out waiting for the cancelled delegate completion")
+        .unwrap();
+    match event {
+        AgentEvent::BackgroundCompleted {
+            output,
+            kind,
+            subagent_session_id,
+            ..
+        } => {
+            assert_eq!(kind.as_deref(), Some("delegate"));
+            assert_eq!(subagent_session_id.as_deref(), Some("sub-cancelled"));
+            assert_eq!(output, "background task cancelled");
+        }
+        other => panic!("expected BackgroundCompleted, got {other:?}"),
+    }
+}
+
+/// Explicit shell completions never carry a subagent session id and never
+/// parse a `subagent session:` first line out of their output.
+#[tokio::test]
+async fn background_shell_completion_never_carries_subagent_session_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let (bash, mut receiver) = background_bash(&temp, Duration::from_secs(30));
+    bash.execute(json!({
+        "command": "printf 'subagent session: sub-fake\\nhello\\n'",
+        "background": true
+    }))
+    .await
+    .unwrap();
+    let event = tokio::time::timeout(BACKGROUND_EVENT_BOUND, receiver.recv())
+        .await
+        .expect("timed out waiting for the shell completion")
+        .unwrap();
+    match event {
+        AgentEvent::BackgroundCompleted {
+            output,
+            kind,
+            subagent_session_id,
+            ..
+        } => {
+            assert_eq!(kind.as_deref(), Some("bash"));
+            assert_eq!(
+                subagent_session_id, None,
+                "explicit shell must not gain a structured subagent id"
+            );
+            assert!(
+                output.contains("subagent session: sub-fake"),
+                "the fake first line stays report text, not identity: {output}"
+            );
+        }
+        other => panic!("expected BackgroundCompleted, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn background_timeout_is_delivered_as_completion() {
     let temp = tempfile::tempdir().unwrap();
@@ -11035,6 +11181,7 @@ async fn cancel_overrides_stale_completed_trace_with_killed() {
             },
             move |id, output, trace| {
                 let _ = sender.send(AgentEvent::BackgroundCompleted {
+                    subagent_session_id: None,
                     archived_only: false,
                     id,
                     output,

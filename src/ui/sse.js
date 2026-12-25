@@ -817,12 +817,16 @@ function applyLiveEvent(name, payload, source) {
         appendArchivedBackgroundReport({
           id: p.id, output, label: p.label, status: p.status,
           exit_code: p.exit_code, duration_ms: p.duration_ms,
+          kind: p.kind, subagent_session_id: p.subagent_session_id,
         });
         break;
       }
-      // delegate 后台完成（output 以 "subagent session: " 开头）走专门渲染，
-      // 其余（bash 等）保持 appendNoticeLong 路径
-      appendBackgroundCompletion(p.id ?? "?", p.label, output);
+      // delegate 后台完成（结构化 subagent_session_id / 旧行隔离回退）走专门渲染，
+      // 其余（bash 等）保持 appendNoticeLong 路径；显式 shell 不按正文误判
+      appendBackgroundCompletion({
+        id: p.id, label: p.label, output, kind: p.kind,
+        subagent_session_id: p.subagent_session_id,
+      });
       break;
     }
     case "Usage":

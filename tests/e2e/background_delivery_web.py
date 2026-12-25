@@ -426,6 +426,13 @@ async def visible_live_rows(page):
         ".map((row) => row.textContent)")
 
 
+async def finished_row_lines(page):
+    return await page.evaluate(
+        "() => [...document.querySelectorAll("
+        "'#composerTasks .tasks-finished-body .task-row-finished')]"
+        ".map((row) => ((row.querySelector('.task-line') || {}).textContent || ''))")
+
+
 async def open_task_panel(page):
     await page.wait_for_selector("#tasksToggleBar:not([hidden])", timeout=30000)
     await page.click("#tasksToggleBar")
@@ -498,6 +505,8 @@ async def run_real_case(browser, base, token, html, session_id):
             entry = completions_with(entries, mark)[-1]
             if entry.get("archived_only") is not True:
                 fail(f"new Main completion lacks archived_only:true: {entry!r}")
+            if entry.get("subagent_session_id") is not None:
+                fail(f"bash completion gained a structured subagent id: {entry!r}")
 
         # The start reminder (BACKGROUND_REMINDER) is the only notice that may
         # exist here; wait for it so the baseline is deterministic.
@@ -564,6 +573,23 @@ async def run_real_case(browser, base, token, html, session_id):
         # Real finished rows at the tool continuation (not just running rows).
         for title in QUICK_TITLES:
             await wait_finished_row(page, title, timeout=30000)
+        # The finished API keeps the parent session and carries no structured
+        # child id for bash rows; the rendered rows show no child identity.
+        status, finished_api = request(base, token, "GET", "/api/tasks/finished")
+        if status != 200 or not isinstance(finished_api, list):
+            fail(f"/api/tasks/finished failed: HTTP {status}, {finished_api!r}")
+        for title in QUICK_TITLES:
+            api_row = next((row for row in finished_api
+                            if (row.get("label") or "") == title), None)
+            if api_row is None:
+                fail(f"/api/tasks/finished lacks {title!r}: {finished_api!r}")
+            if api_row.get("session_id") != session_id:
+                fail(f"finished row lost its parent session id: {api_row!r}")
+            if api_row.get("subagent_session_id") is not None:
+                fail(f"bash finished row gained a subagent_session_id: {api_row!r}")
+        for line in await finished_row_lines(page):
+            if "子代理会话" in line:
+                fail(f"bash finished row rendered a child session identity: {line!r}")
         rows = await visible_live_rows(page)
         if len(rows) != 1 or KEEPER_COMMAND not in (rows[0] or ""):
             fail(f"live panel should keep only the keeper task: {rows!r}")
@@ -729,15 +755,57 @@ COMPAT_HISTORY = {"entries": [
      "label": "compat-old"},
     {"type": "background_completion", "id": 42, "output": "compat-archived-report",
      "label": "compat-archived", "archived_only": True},
+    # New structured delegate row: real id wins over the fake body first line,
+    # and the full output (including that first line) stays untrimmed.
+    {"type": "background_completion", "id": 45, "label": "compat-delegate-new",
+     "kind": "delegate", "subagent_session_id": "sub-real-45",
+     "output": "subagent session: sub-fake-45\ncompat-delegate-body"},
+    {"type": "background_completion", "id": 46, "label": "compat-fork-new",
+     "kind": "delegate", "subagent_session_id": "fork-real-46",
+     "output": "fork session: fork-fake-46\ncompat-fork-body"},
+    # Legacy delegate row (no structured field) keeps the old rendering.
+    {"type": "background_completion", "id": 47, "label": "compat-delegate-legacy",
+     "kind": "delegate", "output": "subagent session: sub-legacy-47\ncompat-legacy-body"},
+    # Explicit shell row whose body starts like a delegate: never misread.
+    {"type": "background_completion", "id": 48, "label": "compat-shell",
+     "kind": "bash", "output": "subagent session: sub-fake-48\ncompat-shell-body"},
     {"type": "message", "message": {"Assistant": {
         "content": "compat-answer", "tool_calls": [], "reasoning": None}}},
 ], "next_before_seq": None}
+# Finished-panel rows: the same authoritative-id rules as the running panel
+# (and the durable projection), rendered from GET /api/tasks/finished.
+COMPAT_FINISHED = [
+    {"session_id": COMPAT_SESSION, "seq": 910, "id": 61,
+     "label": "finished-delegate", "kind": "delegate", "status": "completed",
+     "exit_code": 0, "duration_ms": 123,
+     "subagent_session_id": "sub-finished-61",
+     "output": "subagent session: sub-fake-61\nfinished-delegate-body"},
+    {"session_id": COMPAT_SESSION, "seq": 911, "id": 62,
+     "label": "finished-legacy", "kind": "delegate", "status": "completed",
+     "output": "subagent session: sub-legacy-62\nfinished-legacy-body"},
+    {"session_id": COMPAT_SESSION, "seq": 912, "id": 63,
+     "label": "finished-shell", "kind": "bash", "status": "completed",
+     "exit_code": 0, "subagent_session_id": "sub-stray-63",
+     "output": "subagent session: sub-fake-63\nfinished-shell-body"},
+]
+# One running task keeps the task panel visible; it is never expanded/clicked.
+COMPAT_LIVE_TASKS = [
+    {"session_id": COMPAT_SESSION, "id": 70, "kind": "bash",
+     "label": "compat-keeper", "full_command": "sleep 300", "output": ""},
+]
 COMPAT_LIVE = [
     ("BackgroundCompletionNotice", {"id": 43, "output": "compat-live-legacy",
                                     "label": "compat-live-legacy"}),
     ("BackgroundCompletionNotice", {"id": 44, "output": "compat-live-archived",
                                     "label": "compat-live-archived",
                                     "archived_only": True}),
+    ("BackgroundCompletionNotice", {
+        "id": 49, "label": "compat-live-delegate", "kind": "delegate",
+        "subagent_session_id": "sub-live-49",
+        "output": "subagent session: sub-fake-49\ncompat-live-delegate-body"}),
+    ("BackgroundCompletionNotice", {
+        "id": 50, "label": "compat-live-shell", "kind": "bash",
+        "output": "subagent session: sub-fake-50\ncompat-live-shell-body"}),
 ]
 
 
@@ -763,8 +831,10 @@ class CompatHandler(BaseHTTPRequestHandler):
             return self.reply(200, json.dumps(COMPAT_HISTORY))
         if path.endswith("/events"):
             return self.sse()
-        if path in ("/api/tasks", "/api/tasks/finished"):
-            return self.reply(200, "[]")
+        if path == "/api/tasks":
+            return self.reply(200, json.dumps(COMPAT_LIVE_TASKS))
+        if path == "/api/tasks/finished":
+            return self.reply(200, json.dumps(COMPAT_FINISHED))
         return self.reply(200, "{}")
 
     def do_POST(self):
@@ -834,6 +904,99 @@ async def run_compat_case(browser, base):
     live_card = next((card for card in cards if "compat-live-archived" in card["body"]), None)
     if live_card is None or live_card["open"]:
         fail(f"archived_only live notice must render one closed report card: {cards!r}")
+    # New structured completions (history + live) identify the delegate from
+    # the real field, never from the body, and keep the output's first line.
+    await page.wait_for_function(
+        "() => document.getElementById('messages').innerText.includes('compat-live-shell-body')"
+        " && document.getElementById('messages').innerText.includes('compat-live-delegate-body')",
+        timeout=30000)
+    notices = await page.evaluate("""() => [...document.querySelectorAll("#messages .notice.delegate-complete")]
+        .map((node) => ({
+          session: (node.querySelector('.delegate-session') || {}).textContent || '',
+          body: (node.querySelector('.tool-markdown') || {}).textContent || '',
+          text: node.innerText,
+        }))""")
+    by_body = {}
+    for notice in notices:
+        for mark in ("compat-delegate-body", "compat-fork-body", "compat-legacy-body",
+                     "compat-live-delegate-body"):
+            if mark in notice["body"]:
+                by_body[mark] = notice
+    expected_sessions = {
+        "compat-delegate-body": "子代理会话 sub-real-45",
+        "compat-fork-body": "子代理会话 fork-real-46",
+        "compat-legacy-body": "子代理会话 sub-legacy-47",
+        "compat-live-delegate-body": "子代理会话 sub-live-49",
+    }
+    for mark, session in expected_sessions.items():
+        notice = by_body.get(mark)
+        if notice is None:
+            fail(f"structured/legacy delegate completion {mark} rendered as notice: {notices!r}")
+        if notice["session"] != session:
+            fail(f"delegate identity for {mark} came from the wrong place: "
+                 f"{notice!r}, expected {session!r}")
+    # New records must not strip the first output line; legacy records keep
+    # the old first-line-stripped rendering.
+    new_del = by_body["compat-delegate-body"]["body"]
+    if "subagent session: sub-fake-45" not in new_del or "compat-delegate-body" not in new_del:
+        fail(f"new delegate completion stripped its output: {new_del!r}")
+    fork_body = by_body["compat-fork-body"]["body"]
+    if "fork session: fork-fake-46" not in fork_body or "compat-fork-body" not in fork_body:
+        fail(f"new fork completion stripped its output: {fork_body!r}")
+    live_body = by_body["compat-live-delegate-body"]["body"]
+    if "subagent session: sub-fake-49" not in live_body:
+        fail(f"live delegate completion stripped its output: {live_body!r}")
+    legacy_body = by_body["compat-legacy-body"]["body"]
+    if "subagent session: sub-legacy-47" in legacy_body:
+        fail(f"legacy delegate row lost its old first-line-stripped rendering: {legacy_body!r}")
+    # No fake body id may become an identity chip.
+    all_sessions = await page.evaluate(
+        "() => [...document.querySelectorAll('#messages .delegate-session')]"
+        ".map((node) => node.textContent)")
+    for fake in ("sub-fake-45", "fork-fake-46", "sub-fake-49", "sub-fake-48", "sub-fake-50"):
+        if any(fake in session for session in all_sessions):
+            fail(f"fake body id {fake!r} became a delegate identity: {all_sessions!r}")
+    # Explicit shell rows (history + live) with a fake delegate first line stay
+    # plain bash notices.
+    chat = await chat_text(page)
+    for expected in ("compat-shell-body", "compat-live-shell-body",
+                     "subagent session: sub-fake-48", "subagent session: sub-fake-50"):
+        if expected not in chat:
+            fail(f"explicit shell completion lost its report text {expected!r}: {chat!r}")
+    for mark in ("compat-shell-body", "compat-live-shell-body"):
+        for notice in notices:
+            if mark in notice["body"] or mark in notice["text"]:
+                fail(f"explicit shell completion {mark} was misread as a delegate: {notice!r}")
+    # Finished panel rows: delegate rows display the authoritative structured
+    # child id while keeping the original parent session; a legacy delegate
+    # keeps the old display (body never parsed); an explicit non-delegate
+    # rejects its conflicting structured id.
+    await page.evaluate("() => pollTasks()")
+    await open_task_panel(page)
+    await wait_finished_row(page, "finished-delegate")
+    finished_rows = await page.evaluate("""() => [...document.querySelectorAll(
+        '#composerTasks .tasks-finished-body .task-row-finished')].map((row) => ({
+          id: (row.querySelector('.tid') || {}).textContent || '',
+          line: (row.querySelector('.task-line') || {}).textContent || '',
+        }))""")
+    finished_by_id = {row["id"]: row["line"] for row in finished_rows}
+    parent_tag = "会话 " + COMPAT_SESSION
+    delegate_line = finished_by_id.get("#61", "")
+    if ("子代理会话 sub-finished-61" not in delegate_line
+            or parent_tag not in delegate_line
+            or "sub-fake-61" in delegate_line):
+        fail(f"finished delegate row lost its authoritative child/parent ids: "
+             f"{delegate_line!r} / {finished_rows!r}")
+    legacy_line = finished_by_id.get("#62", "")
+    if ("子代理会话" in legacy_line or "sub-legacy-62" in legacy_line
+            or parent_tag not in legacy_line):
+        fail(f"finished legacy delegate row must keep the old display: "
+             f"{legacy_line!r}")
+    shell_line = finished_by_id.get("#63", "")
+    if ("子代理会话" in shell_line or "sub-stray-63" in shell_line
+            or parent_tag not in shell_line):
+        fail(f"finished explicit non-delegate row must hide the conflicting id: "
+             f"{shell_line!r}")
     # Rendering the cards must not fetch any report/task-detail endpoint: the
     # body comes from the event/history entry that was already in hand.
     unexpected = [path for path in CompatHandler.paths
