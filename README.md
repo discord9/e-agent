@@ -298,8 +298,12 @@ Accepted budgets are:
 - omitted — unlimited.
 
 Arming again **replaces** the budget (never adds to it). `/goal pause`, `/goal clear`, goal completion,
-Cancel, provider failure and limit exhaustion stop it and keep the readable stop reason. An ordinary user
-prompt or successful compaction never cancels it.
+Cancel with no queued user prompt, provider failure and limit exhaustion stop it and keep the readable
+stop reason. An ordinary user prompt or successful compaction never cancels it. A Cancel pressed while
+user prompts are queued only preempts the current turn: the queued prompts keep their order, the
+continuation stays armed with its remaining budget, and it resumes automatically once the queue is
+empty. Queued non-user Notices and explicit pause/clear commands do not count as queued user prompts,
+and an inactive/terminal or exhausted goal still follows the plain Cancel stop.
 
 Turn budgets count only the FIRST actual provider request of each new automatic Goal turn: a tool loop
 inside that turn, a user/background turn, and a same-turn maintenance resume are free, and the last
@@ -413,7 +417,7 @@ The `/api` surface (JSON except SSE):
 | POST | `/api/sessions/{id}/btw` | fork into a persistent subagent |
 | GET | `/api/sessions/{id}/fork-candidates` | turn boundaries to fork at |
 | POST | `/api/sessions/{id}/fork` | fork at a turn boundary into a `fork-…` session |
-| POST | `/api/sessions/{id}/cancel` | release: preempt the in-flight turn without ending the session (with no queued messages, a waiting session returns to idle and stays usable) |
+| POST | `/api/sessions/{id}/cancel` | release: preempt the in-flight turn without ending the session (with no queued messages, a waiting session returns to idle and stays usable; queued user prompts run in order, and an armed goal continuation keeps its remaining budget and resumes after the queue empties) |
 | POST | `/api/sessions/{id}/compact` | request compaction |
 | GET | `/api/sessions/{id}/goal` | committed goal snapshot (or `null`) beside live `continuation` `{state, unit, total, remaining, reason}` |
 | POST | `/api/sessions/{id}/goal` | `set` / `pause` / `resume` / `clear`, or `continue` with positive `budget` (tokens) or `turns` (mutually exclusive; neither = unlimited) |

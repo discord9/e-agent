@@ -16775,6 +16775,399 @@ async fn goal_continue_inflight_cancel_discards_transferred_continue_and_fresh_c
     task.join().await.unwrap();
 }
 
+async fn blocked_armed_goal(
+    temp: &tempfile::TempDir,
+    session: &str,
+    replies: Vec<AssistantMessage>,
+    budget: impl Into<crate::agent::GoalContinuationBudget>,
+) -> (Arc<Mutex<Vec<Vec<Message>>>>, SessionHandle, SessionTask) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let entered = Arc::new(Notify::new());
+    let agent = Agent::new(
+        Box::new(BlockingContextCaptureModel {
+            replies: replies.into(),
+            block_call: 1,
+            entered: entered.clone(),
+            release: Arc::new(Notify::new()),
+            dropped: None,
+            calls: calls.clone(),
+            call_count: 0,
+        }),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    let (runner, handle) = SessionRunner::new_with_bootstrap(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        session.into(),
+        IdlePolicy::WaitForInput,
+        SessionBootstrap {
+            recovery_tasks: vec![],
+            legacy: false,
+            initial_entries: vec![test_goal_entry()],
+        },
+    )
+    .await
+    .unwrap();
+    let task = runner.start(None);
+    handle.continue_goal(budget);
+    wait_for_notify(&entered, "armed goal turn entry").await;
+    (calls, handle, task)
+}
+
+#[tokio::test]
+async fn goal_continuation_survives_cancel_with_queued_user_prompts() {
+    // A Cancel with queued user prompts preempts only the current turn: the
+    // queued prompts keep their order, the armed continuation keeps its
+    // remaining budget, and the next Goal turn starts once the queue drains.
+    let temp = tempfile::tempdir().unwrap();
+    let (calls, handle, task) = blocked_armed_goal(
+        &temp,
+        "goal-cancel-queued-prompts",
+        vec![
+            assistant_reply("interrupted goal turn"),
+            assistant_reply("queued batch answer"),
+            assistant_reply("goal after queue"),
+        ],
+        crate::agent::GoalContinuationBudget::Turns(2),
+    )
+    .await;
+    let armed = handle.goal_continuation();
+    assert_eq!(armed.state, crate::agent::GoalContinuationState::Armed);
+    assert_eq!(armed.total, Some(2));
+    assert_eq!(
+        armed.remaining,
+        Some(1),
+        "the in-flight Goal turn was charged"
+    );
+    handle.prompt("first queued");
+    handle.prompt("second queued");
+    handle.cancel();
+    let stopped = wait_for_continuation(&handle, |c| {
+        c.state == crate::agent::GoalContinuationState::Stopped
+    })
+    .await;
+    assert_eq!(
+        stopped.reason.as_deref(),
+        Some("turn limit reached"),
+        "the preserved continuation must spend its remaining budget: {stopped:?}"
+    );
+    assert_eq!(stopped.total, Some(2), "the budget must not be reset");
+    assert_eq!(stopped.remaining, Some(0));
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::AssistantText(text) if text == "queued batch answer"),
+    )
+    .await;
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::AssistantText(text) if text == "goal after queue"),
+    )
+    .await;
+    assert!(
+        !handle.snapshot().iter().any(|event| matches!(
+            event,
+            AgentEvent::Display(text) if text == "goal continuation cancelled"
+        )),
+        "a queued user prompt must not disarm the continuation"
+    );
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        3,
+        "interrupted Goal call, queued user batch, resumed Goal turn"
+    );
+    {
+        let calls = calls.lock().unwrap();
+        let queued_user = calls[1]
+            .iter()
+            .find_map(|message| match message {
+                Message::User { content, .. } if content.contains("first queued") => {
+                    Some(content.as_str())
+                }
+                _ => None,
+            })
+            .expect("the queued batch must reach the provider");
+        assert_eq!(
+            queued_user, "first queued\n\nsecond queued",
+            "a pure-text queued batch keeps its original order"
+        );
+    }
+    let entries = SessionStore::Jsonl
+        .load(temp.path(), "goal-cancel-queued-prompts")
+        .await
+        .unwrap()
+        .entries;
+    let persisted: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            SessionEntry::Message {
+                message: Message::User { content, .. },
+            } => Some(content.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(persisted, vec!["first queued\n\nsecond queued"]);
+    let snapshot = handle.snapshot();
+    let first = snapshot
+        .iter()
+        .position(
+            |event| matches!(event, AgentEvent::UserPrompt { text, .. } if text == "first queued"),
+        )
+        .expect("first queued Prompt event");
+    let second = snapshot
+        .iter()
+        .position(
+            |event| matches!(event, AgentEvent::UserPrompt { text, .. } if text == "second queued"),
+        )
+        .expect("second queued Prompt event");
+    assert!(first < second, "queued user prompt events keep their order");
+    drop(handle);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn goal_continuation_survives_boundary_cancel_with_queued_user_prompt() {
+    // The same rule on the sync command-queue path (Cancel drained at the
+    // Goal boundary with the prompt already in runner pending state).
+    let temp = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(ScriptedContextCaptureModel {
+            replies: vec![
+                (
+                    AssistantMessage {
+                        content: Some("queued boundary answer".into()),
+                        tool_calls: vec![],
+                        reasoning: None,
+                    },
+                    None,
+                ),
+                (
+                    AssistantMessage {
+                        content: Some("goal after boundary cancel".into()),
+                        tool_calls: vec![],
+                        reasoning: None,
+                    },
+                    None,
+                ),
+            ]
+            .into(),
+            calls: calls.clone(),
+        }),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    let (mut runner, handle) = SessionRunner::new_with_bootstrap(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "goal-boundary-cancel-queue".into(),
+        IdlePolicy::WaitForInput,
+        SessionBootstrap {
+            recovery_tasks: vec![],
+            legacy: false,
+            initial_entries: vec![test_goal_entry()],
+        },
+    )
+    .await
+    .unwrap();
+    let hook_handle = handle.clone();
+    runner.before_goal_notice_drain = Some(Box::new(move || {
+        hook_handle.prompt("queued at boundary");
+        hook_handle.cancel();
+    }));
+    let task = runner.start(None);
+    handle.continue_goal(crate::agent::GoalContinuationBudget::Turns(1));
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::AssistantText(text) if text == "goal after boundary cancel"),
+    )
+    .await;
+    let stopped = wait_for_continuation(&handle, |c| {
+        c.state == crate::agent::GoalContinuationState::Stopped
+    })
+    .await;
+    assert_eq!(stopped.reason.as_deref(), Some("turn limit reached"));
+    assert_eq!(stopped.total, Some(1));
+    assert_eq!(stopped.remaining, Some(0));
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        2,
+        "queued user turn then the preserved Goal turn"
+    );
+    {
+        let calls = calls.lock().unwrap();
+        assert!(calls[0].iter().any(|message| matches!(
+            message,
+            Message::User { content, .. } if content == "queued at boundary"
+        )));
+        assert!(calls[1].iter().any(|message| matches!(
+            message,
+            Message::User { content, .. } if content == "queued at boundary"
+        )));
+    }
+    drop(handle);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_without_queued_user_prompt_still_stops_goal_continuation() {
+    // Contrast: the pre-existing no-queue Cancel behavior is unchanged.
+    let temp = tempfile::tempdir().unwrap();
+    let (calls, handle, task) = blocked_armed_goal(
+        &temp,
+        "goal-cancel-no-queue",
+        vec![assistant_reply("interrupted goal turn")],
+        crate::agent::GoalContinuationBudget::Turns(2),
+    )
+    .await;
+    handle.cancel();
+    let stopped = wait_for_continuation(&handle, |c| {
+        c.state == crate::agent::GoalContinuationState::Stopped
+    })
+    .await;
+    assert_eq!(stopped.reason.as_deref(), Some("cancelled"));
+    assert_eq!(stopped.total, Some(2));
+    assert_eq!(stopped.remaining, Some(1));
+    assert_eq!(calls.lock().unwrap().len(), 1, "no follow-up Goal call");
+    assert!(handle.snapshot().iter().any(|event| matches!(
+        event,
+        AgentEvent::Display(text) if text == "goal continuation cancelled"
+    )));
+    wait_for_status(&mut handle.status(), |status| {
+        matches!(status, SessionStatus::Idle)
+    })
+    .await;
+    drop(handle);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_with_queued_non_user_notice_still_stops_goal_continuation() {
+    // A queued agent message is committed as a Notice, not a user prompt: it
+    // must not qualify as queued user work for preserving the driver.
+    let temp = tempfile::tempdir().unwrap();
+    let (calls, handle, task) = blocked_armed_goal(
+        &temp,
+        "goal-cancel-notice",
+        vec![
+            assistant_reply("interrupted goal turn"),
+            assistant_reply("notice reaction"),
+        ],
+        crate::agent::GoalContinuationBudget::Turns(2),
+    )
+    .await;
+    assert!(
+        handle
+            .send_agent_message("child".into(), "progress".into())
+            .is_ok()
+    );
+    handle.cancel();
+    let stopped = wait_for_continuation(&handle, |c| {
+        c.state == crate::agent::GoalContinuationState::Stopped
+    })
+    .await;
+    assert_eq!(stopped.reason.as_deref(), Some("cancelled"));
+    assert_eq!(stopped.remaining, Some(1));
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::AssistantText(text) if text == "notice reaction"),
+    )
+    .await;
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        2,
+        "interrupted Goal call plus the Notice reaction only"
+    );
+    assert!(handle.snapshot().iter().any(|event| matches!(
+        event,
+        AgentEvent::Notice(text) if text.contains("[agent message from child]")
+    )));
+    drop(handle);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_goal_pause_stops_continuation_even_with_queued_prompt_and_cancel() {
+    // An explicit pause command is not a queued user prompt and must still
+    // stop the continuation before any automatic Goal turn runs.
+    let temp = tempfile::tempdir().unwrap();
+    let (calls, handle, task) = blocked_armed_goal(
+        &temp,
+        "goal-cancel-pause-prompt",
+        vec![
+            assistant_reply("interrupted goal turn"),
+            assistant_reply("prompt after pause"),
+        ],
+        crate::agent::GoalContinuationBudget::Turns(2),
+    )
+    .await;
+    assert!(handle.goal_command(GoalCommand::Action(crate::agent::GoalAction::Pause)));
+    handle.prompt("prompt after pause");
+    handle.cancel();
+    let stopped = wait_for_continuation(&handle, |c| {
+        c.state == crate::agent::GoalContinuationState::Stopped
+    })
+    .await;
+    assert_eq!(stopped.reason.as_deref(), Some("goal is not active"));
+    assert_eq!(stopped.remaining, Some(1));
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::AssistantText(text) if text == "prompt after pause"),
+    )
+    .await;
+    wait_for_goal(&handle, |goal| {
+        goal.map(|goal| goal.status) == Some(GoalStatus::Paused)
+    })
+    .await;
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        2,
+        "interrupted Goal call and the queued user prompt only"
+    );
+    drop(handle);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn exhausted_budget_does_not_qualify_for_cancel_queued_prompt_preservation() {
+    // The in-flight Goal turn already spent the only turn: canceled queued
+    // work lands on the ordinary no-queue cancel path instead of pretending
+    // an exhausted driver can continue.
+    let temp = tempfile::tempdir().unwrap();
+    let (calls, handle, task) = blocked_armed_goal(
+        &temp,
+        "goal-cancel-exhausted",
+        vec![
+            assistant_reply("interrupted goal turn"),
+            assistant_reply("prompt after exhaustion"),
+        ],
+        crate::agent::GoalContinuationBudget::Turns(1),
+    )
+    .await;
+    assert_eq!(handle.goal_continuation().remaining, Some(0));
+    handle.prompt("prompt after exhaustion");
+    handle.cancel();
+    let stopped = wait_for_continuation(&handle, |c| {
+        c.state == crate::agent::GoalContinuationState::Stopped
+    })
+    .await;
+    assert_eq!(stopped.reason.as_deref(), Some("cancelled"));
+    assert_eq!(stopped.total, Some(1));
+    assert_eq!(stopped.remaining, Some(0));
+    wait_for_log_event(
+        &handle,
+        |event| matches!(event, AgentEvent::AssistantText(text) if text == "prompt after exhaustion"),
+    )
+    .await;
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        2,
+        "interrupted Goal call and the queued user prompt only"
+    );
+    drop(handle);
+    task.join().await.unwrap();
+}
+
 #[tokio::test]
 async fn goal_continue_capped_missing_usage_commits_tools_without_another_provider_call() {
     let temp = tempfile::tempdir().unwrap();
@@ -18092,7 +18485,7 @@ async fn oracle_followup_goal_maintenance_keeps_goal_turn_state_and_human_resets
     .await
     .unwrap();
     let task = runner.start(None);
-    handle.continue_goal(None);
+    handle.continue_goal(crate::agent::GoalContinuationBudget::Turns(1));
     wait_for_notify(&tool_entered, "blocked tool entry").await;
     handle.goal_command(GoalCommand::Action(crate::agent::GoalAction::Resume));
     release_tool.notify_one();
@@ -25576,6 +25969,112 @@ async fn oracle127_ordinary_requested_compaction_continue_answers_then_runs_goal
         1,
         "exactly one durable Goal turn notice is written"
     );
+    drop(handle);
+    task.join().await.unwrap();
+}
+
+#[tokio::test]
+async fn queued_rejected_image_after_cancel_keeps_goal_armed_and_runs_next_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let agent = Agent::new(
+        Box::new(BlockingContextCaptureModel {
+            replies: vec![
+                assistant_reply("interrupted"),
+                assistant_reply("goal continued"),
+            ]
+            .into(),
+            block_call: 1,
+            entered: entered.clone(),
+            release,
+            dropped: None,
+            calls: calls.clone(),
+            call_count: 0,
+        }),
+        vec![],
+    );
+    let (runner, handle) = SessionRunner::new_with_bootstrap(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "rejected-queued-image".into(),
+        IdlePolicy::WaitForInput,
+        SessionBootstrap {
+            recovery_tasks: vec![],
+            legacy: false,
+            initial_entries: vec![test_goal_entry()],
+        },
+    )
+    .await
+    .unwrap();
+    let task = runner.start(None);
+    handle.continue_goal(crate::agent::GoalContinuationBudget::Turns(2));
+    wait_for_notify(&entered, "initial Goal call").await;
+    handle.prompt_with_image("queued picture", image_part("rejected-picture"));
+    let nonvision = GateScriptedModel {
+        replies: vec![(assistant_reply("goal continued"), None)].into(),
+        calls: calls.clone(),
+        vision: false,
+        error_on_images: false,
+    };
+    handle.switch_model("non-vision", Box::new(nonvision), None);
+    handle.cancel();
+    let stopped = wait_for_continuation(&handle, |c| {
+        c.state == crate::agent::GoalContinuationState::Stopped
+    })
+    .await;
+    assert_eq!(stopped.reason.as_deref(), Some("turn limit reached"));
+    assert_eq!(stopped.remaining, Some(0));
+    wait_for_log_event(
+        &handle,
+        |e| matches!(e, AgentEvent::AssistantText(t) if t == "goal continued"),
+    )
+    .await;
+    let snapshot = handle.snapshot();
+    assert!(
+        snapshot
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Error(s) if s.contains("图片"))),
+        "rejection error must be visible"
+    );
+    assert!(
+        snapshot
+            .iter()
+            .any(|e| matches!(e, AgentEvent::PromptConsumed)),
+        "the rejected queued prompt placeholder must be consumed"
+    );
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            2,
+            "rejected batch must not issue an empty/user provider request"
+        );
+        assert!(
+            notices_in_request(&calls[1]) >= 1,
+            "the actual follow-up request must carry a Goal turn notice"
+        );
+        assert!(
+            !calls[1].iter().any(|message| matches!(
+                message,
+                Message::User { content, .. } if content == "queued picture"
+            )),
+            "the rejected prompt must not enter model context"
+        );
+    }
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "rejected-queued-image")
+        .await
+        .unwrap();
+    assert!(
+        loaded
+            .entries
+            .iter()
+            .any(|e| matches!(e, SessionEntry::Error { text } if text.contains("图片")))
+    );
+    assert!(loaded.entries.iter().any(|e| matches!(e, SessionEntry::GoalContinuation { continuation } if continuation.reason.as_deref() == Some("turn limit reached") && continuation.remaining == Some(0))));
     drop(handle);
     task.join().await.unwrap();
 }
