@@ -93,9 +93,58 @@ reasoning_effort = "high"
 | `[bash].timeout_secs`, `[background].timeout_secs` | command timeouts |
 | `[github].notifications` | GitHub notifications switch: `POST`/`PUT /api/github/notifications` and the automatic linked-session notices (default true; global-only; server restart required) |
 | `[web].listen` | headless server listen IP literals (IPv4/IPv6; replaces the default `127.0.0.1`; global-only; server restart required; explicit `--host` overrides) |
+| `[memory].global_summary`, `[memory.projects]` | optional absolute paths to read-only reference summaries (default off; global-only; one repo entry at its checkout root) — see [Read-only memory summaries](#read-only-memory-summaries) |
 
 A workspace `.e-agent/config.toml` may add or override models, roles, MCP servers, `[bash]`, and `[background]`; it cannot define
-providers, the session backend, `[github]`, or `[web]` (a project `[github]`/`[web]` section is ignored). `--model`, `--base-url`, `--profile` override for one run.
+providers, the session backend, `[github]`, `[web]`, or `[memory]` (a project `[memory]` section is parsed but ignored, so it can never authorize or redirect a summary read). `--model`, `--base-url`, `--profile` override for one run.
+
+## Read-only memory summaries
+
+Off by default. In the **global** config (`$XDG_CONFIG_HOME/e-agent/config.toml`, fallback
+`~/.config/e-agent/config.toml`) you may point at up to two user-maintained Markdown summaries:
+
+```toml
+[memory]
+global_summary = "/abs/path/to/global-summary.md"   # optional user/global level
+
+[memory.projects]
+"/abs/path/to/main/checkout" = "/abs/path/to/project-summary.md"  # optional project level, one entry per repository
+```
+
+All paths must be absolute and free of `..` components (an interior `.` is normalized away by the path
+parser and accepted); a relative path, or any `[memory]` section in a project `.e-agent/config.toml`, is
+not accepted as authorization. There are no default project files: a
+workspace without an explicit global-config mapping loads no project summary (a configured global
+summary still loads). Each repository is registered once at its
+checkout root: the main checkout and its standard linked worktrees share one mapping through the verified Git
+common directory, while other repositories, unrelated workspaces, checkout subdirectories (no ancestor search),
+and unverified/copied `.git` pointers never share it. Summary paths are NOT added to workspace file-tool
+capabilities, external roots, or the sandbox.
+
+Each ordinary main-session build re-reads the configured files (no cache): an edit or deletion applies to
+new sessions (and to resuming an ordinary main session) and never resurrects a deleted/edited summary. Missing, unreadable, non-regular, symlinked, oversized (over
+16 KiB) or non-UTF-8 files are skipped silently without blocking or failing an ordinary session, and summary
+content is never logged or written into config/TOML diagnostics. Loaded levels are sent as one separate
+system message labeled as two reference levels (`global` then `project`), marked reference material — NOT
+instructions — after the static context prefix and the existing session goal; the static prefix and goal
+semantics are unchanged. It is carried on the first and every subsequent ordinary main-session request. It is
+not put into the static context prefix, forked children, compaction requests/summaries, retained tails, or
+persisted history. Subagents (spawned or resumed by their session id) get no summaries: a build is excluded
+when the session's stored metadata row carries a `parent_session_id` or a `parent_task_id`, or when the
+session id itself starts with `sub-` or `btw-` (case-insensitive) — the same conservative id rule the Web UI
+uses to decide a main session. The id rule is checked on every build (both the first and any later restore of
+the same id), because the spawn-time metadata write is best-effort and a restore can backfill a parentless
+metadata row. This is a conservative exclusion, not a guarantee: a user-chosen session id with that prefix
+also receives no summaries, and a session with no metadata row and no such prefix carries nothing to infer a
+subagent origin from, so it is treated as an ordinary main session and loads them.
+
+**Warning:** enabling this sends the summary text with requests to the model provider; the model may repeat it
+in output or tool calls, and on a shared Web service any token-bearing user may see content rendered from it.
+Do not store secrets or anything you would not send to the provider. Global-config authorization to load a file
+is not a project secrecy boundary. Deleting a summary stops future new sessions from loading it, but does not
+erase existing conversations, compaction summaries, or model replies; an explicit fork still inherits its
+source session's history as before. This slice is read-only: no automatic learning, persistent write,
+retrieval/UI, protocol, sandbox, or permission changes.
 
 ## Safety boundaries
 
@@ -820,4 +869,10 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
   row order of a wider scope.
 - Web image input has no separate upload endpoint, no base64/bytes in session persistence, no
   client-supplied hash trust, and no image-bearing answers (`call_id`/`answers`).
+- Read-only memory summaries are opt-in, user-global-config-authorized reference files only: no in-project
+  default file, no project-config authorization, no ancestor discovery, no automatic learning, no persistent
+  writes, no detailed retrieval, no UI, no protocol/wire change, no workspace tool/sandbox grant, no copying
+  into subagents/forks/compaction/history, no absolute guarantee that a metadata-less subagent is recognized
+  (exclusion is the stored parent link plus the `sub-`/`btw-` id prefix only), and no secret-storage guarantee
+  (contents are sent to the provider).
 - Windows support is narrower than Linux (see [Safety boundaries](#safety-boundaries)).

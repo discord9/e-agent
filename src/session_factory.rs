@@ -183,6 +183,17 @@ impl Drop for LocalSessionPermit {
     }
 }
 
+/// Conservative id-only subagent hint, mirroring the web UI's `isMainSession`
+/// (`/^(sub|btw)-/i` in `src/ui/sessions.js`): the generated `sub-`/`btw-`
+/// session ids. Used ONLY to withhold the OPTIONAL memory summaries, never to
+/// classify a session anywhere else. It over-matches on purpose: a user-chosen
+/// id with the same prefix also loses the summaries, and a session with no
+/// metadata row and no such prefix gives nothing to infer a subagent from.
+fn subagent_id_prefix(session: &str) -> bool {
+    let id = session.to_ascii_lowercase();
+    id.starts_with("sub-") || id.starts_with("btw-")
+}
+
 /// Everything resolved once at startup and shared by every built session.
 #[derive(Clone)]
 pub struct SessionFactory {
@@ -998,6 +1009,9 @@ impl SessionFactory {
         fork_target: Option<&str>,
     ) -> anyhow::Result<SessionBuild> {
         let mut session = id.to_owned();
+        // A fresh (CLI/Web) fork is known here, before the fork branch
+        // consumes `fork_from`; it must never get read-only memory injected.
+        let fresh_fork = fork_from.is_some();
         // The admission rejection is propagated UNWRAPPED: a typed
         // [`SessionAlreadyLive`] must stay downcastable for the HTTP layer,
         // so no `anyhow!`/`.context()` is put on top of it (its `Display`
@@ -1270,6 +1284,47 @@ impl SessionFactory {
         context.extend(mcp_instructions);
         if !context.is_empty() {
             agent.set_context_prefix(context.join("\n\n"));
+        }
+        // Read-only user memory summaries (global config only): re-read from
+        // disk on EVERY ordinary main-session build, never cached, so
+        // edits/deletions apply to the next build and never resurrect.
+        // Global/project memory is injected ONLY into an ordinary main
+        // session: a fresh CLI/Web fork is skipped here, a resumed fork
+        // (including one that compacted on its own, whose loaded head has no
+        // `ForkedFrom` row) asks the session's STORED rows through
+        // `is_fork_session`, never the loaded head, and a resumed non-fork
+        // SUBAGENT is excluded through its persisted metadata row: the
+        // spawning delegate records `parent_session_id`/`parent_task_id`
+        // there. That row is written fire-and-forget at spawn and a resume may
+        // backfill a PARENTLESS one, so a generated `sub-`/`btw-` session id is
+        // conservatively excluded on every build too (`subagent_id_prefix`,
+        // the web UI's `isMainSession` rule) — both the metadata-less first
+        // restore and the parentless-row second restore stay excluded. Both
+        // store probes run only after a summary actually resolved, so the
+        // default OFF feature adds no storage read. On a probe failure
+        // (including an unreadable/damaged metadata snapshot) fail closed (no
+        // memory); a session with NO metadata row, no generated-subagent
+        // prefix, and no fork rows is a new or ordinary main session and loads.
+        if !fresh_fork
+            && !subagent_id_prefix(&session)
+            && let Some(summaries) = config
+                .as_ref()
+                .and_then(|config| config.read_memory_summaries(&self.root))
+            && !store
+                .is_fork_session(&self.root, &session)
+                .await
+                .unwrap_or(true)
+            && store
+                .meta_snapshot(&self.root, &session)
+                .await
+                .map(|meta| {
+                    meta.is_none_or(|meta| {
+                        meta.parent_session_id.is_none() && meta.parent_task_id.is_none()
+                    })
+                })
+                .unwrap_or(false)
+        {
+            agent.set_reference_memory(summaries.render_reference());
         }
         if let Some(rounds) = max_rounds {
             agent = agent.max_tool_rounds(rounds);
@@ -5227,5 +5282,482 @@ mod admission_conflict_tests {
             )
             .await
             .expect("the released id can be built again");
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+    use crate::agent::AssistantMessage;
+    use crate::agent::Message;
+    use crate::session::Session;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A TOML basic string for a path, escaping the backslashes/quote a
+    /// Windows path or filename may contain.
+    fn toml_path(path: &Path) -> String {
+        format!(
+            "\"{}\"",
+            path.to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+        )
+    }
+
+    fn user(text: &str) -> SessionEntry {
+        Message::User {
+            content: text.to_owned(),
+            images: vec![],
+        }
+        .into()
+    }
+
+    fn assistant(text: &str) -> SessionEntry {
+        Message::Assistant(AssistantMessage {
+            content: Some(text.to_owned()),
+            tool_calls: vec![],
+            reasoning: None,
+        })
+        .into()
+    }
+
+    fn compaction(summary: &str) -> SessionEntry {
+        SessionEntry::Compaction {
+            summary: summary.to_owned(),
+            retained: vec![],
+            current_prompt_at: None,
+            no_current_prompt: false,
+        }
+    }
+
+    /// A local OpenAI-compatible provider that captures the wire request body
+    /// of `count` requests and answers each with a one-chunk SSE completion.
+    async fn capturing_provider(count: usize) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let sink = bodies.clone();
+        tokio::spawn(async move {
+            for _ in 0..count {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let header_end = loop {
+                    let mut chunk = [0u8; 1024];
+                    let read = stream.read(&mut chunk).await.unwrap();
+                    assert_ne!(read, 0, "provider closed before the request headers");
+                    request.extend_from_slice(&chunk[..read]);
+                    if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]).to_string();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .expect("request carries content-length");
+                let received = request.len() - header_end;
+                if received < content_length {
+                    let mut rest = vec![0u8; content_length - received];
+                    stream.read_exact(&mut rest).await.unwrap();
+                    request.extend_from_slice(&rest);
+                }
+                sink.lock()
+                    .unwrap()
+                    .push(request[header_end..header_end + content_length].to_vec());
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        (format!("http://{address}"), bodies)
+    }
+
+    fn memory_factory(root: PathBuf, config: Config, url: String) -> SessionFactory {
+        let mut factory = SessionFactory::test_factory_with_config(root, Some(config));
+        factory.main_model = ConfiguredModel::chat(
+            OpenAiModel::new(url, "test-key".into(), "test-model".into(), None)
+                .expect("test model"),
+        );
+        factory
+    }
+
+    /// Build and run one main session with an initial prompt, returning the
+    /// effective session id (a fresh `fork-…` id on the legacy fork path).
+    async fn run_to_request(
+        factory: &SessionFactory,
+        id: &str,
+        fork_from: Option<(String, Option<usize>)>,
+        prompt: &str,
+    ) -> String {
+        let SessionBuild {
+            runner,
+            handle,
+            local_permit,
+            session,
+            ..
+        } = factory
+            .build(
+                id,
+                fork_from,
+                None,
+                IdlePolicy::FinishWhenIdle,
+                UnfinishedPolicy::Preserve,
+            )
+            .await
+            .expect("the session builds");
+        let task = runner.start(Some(prompt.to_owned()));
+        tokio::time::timeout(std::time::Duration::from_secs(10), task.join())
+            .await
+            .expect("the session runner did not finish")
+            .expect("the session runner task");
+        drop(handle);
+        drop(local_permit);
+        session
+    }
+
+    fn body_text(bodies: &Arc<Mutex<Vec<Vec<u8>>>>, index: usize) -> String {
+        let bodies = bodies.lock().unwrap();
+        String::from_utf8(bodies[index].clone()).expect("the request body is UTF-8 JSON")
+    }
+
+    fn memory_config(global: &Path, root: &Path, project: &Path) -> Config {
+        toml::from_str(&format!(
+            "[memory]\nglobal_summary = {}\n[memory.projects]\n{} = {}\n",
+            toml_path(global),
+            toml_path(root),
+            toml_path(project)
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn memory_main_session_rebuilds_reflect_edit_and_deletion() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let global = temp.path().join("global.md");
+        let project = temp.path().join("project.md");
+        std::fs::write(&global, "GLOBAL-NOTES-V1").unwrap();
+        std::fs::write(&project, "PROJECT-NOTES-V1").unwrap();
+        let config = memory_config(&global, &root, &project);
+
+        let (url, bodies) = capturing_provider(3).await;
+        let factory = memory_factory(root.clone(), config, url);
+
+        // 1. A brand-new ordinary main session carries both labeled levels in
+        // its actual provider request.
+        let session = run_to_request(&factory, "main-memory", None, "first turn").await;
+        let body = body_text(&bodies, 0);
+        assert!(body.contains("NOT instructions"), "{body}");
+        assert!(body.contains("GLOBAL-NOTES-V1"), "{body}");
+        assert!(body.contains("PROJECT-NOTES-V1"), "{body}");
+
+        // 2. The SAME factory rebuilds the session after both summaries are
+        // edited: the next request carries the new text, not the old one.
+        std::fs::write(&global, "GLOBAL-NOTES-V2").unwrap();
+        std::fs::write(&project, "PROJECT-NOTES-V2").unwrap();
+        let rebuilt = run_to_request(&factory, &session, None, "second turn").await;
+        assert_eq!(rebuilt, session);
+        let body = body_text(&bodies, 1);
+        assert!(body.contains("GLOBAL-NOTES-V2"), "{body}");
+        assert!(body.contains("PROJECT-NOTES-V2"), "{body}");
+        assert!(!body.contains("GLOBAL-NOTES-V1"), "{body}");
+        assert!(!body.contains("PROJECT-NOTES-V1"), "{body}");
+
+        // 3. Deleting both summaries leaves the next rebuild with no memory
+        // at all: nothing resurrects from the earlier builds.
+        std::fs::remove_file(&global).unwrap();
+        std::fs::remove_file(&project).unwrap();
+        let rebuilt = run_to_request(&factory, &session, None, "third turn").await;
+        assert_eq!(rebuilt, session);
+        let body = body_text(&bodies, 2);
+        assert!(!body.contains("NOT instructions"), "{body}");
+        assert!(!body.contains("GLOBAL-NOTES-V"), "{body}");
+        assert!(!body.contains("PROJECT-NOTES-V"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn memory_is_not_injected_into_explicit_or_resumed_forks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let global = temp.path().join("global.md");
+        let project = temp.path().join("project.md");
+        std::fs::write(&global, "GLOBAL-FORK-NOTES").unwrap();
+        std::fs::write(&project, "PROJECT-FORK-NOTES").unwrap();
+        let config = memory_config(&global, &root, &project);
+
+        Session::append(
+            &root,
+            "parent-src",
+            &[user("parent question"), assistant("parent answer")],
+        )
+        .unwrap();
+        // A stored fork that already compacted on its own: its loaded head
+        // starts at the compaction, so it has NO `ForkedFrom` row there; only
+        // its stored rows still prove it is a fork.
+        Session::append(&root, "grand", &[user("grand q"), assistant("grand a")]).unwrap();
+        Session::append(
+            &root,
+            "fork-compacted",
+            &[
+                SessionEntry::ForkedFrom {
+                    source: "grand".into(),
+                    at: None,
+                    event_time: None,
+                    seq: Some(1),
+                },
+                user("child q"),
+                assistant("child a"),
+                compaction("child summary"),
+                user("child q2"),
+                assistant("child a2"),
+            ],
+        )
+        .unwrap();
+
+        let (url, bodies) = capturing_provider(3).await;
+        let factory = memory_factory(root.clone(), config, url);
+
+        // 1. An explicit CLI/Web fork (fork_from) inherits its source history
+        // but never receives global/project memory.
+        let fork_id = run_to_request(
+            &factory,
+            "fork-target",
+            Some(("parent-src".into(), None)),
+            "fork turn",
+        )
+        .await;
+        assert_ne!(
+            fork_id, "fork-target",
+            "the legacy fork path mints a new id"
+        );
+        let body = body_text(&bodies, 0);
+        assert!(body.contains("parent question"), "{body}");
+        assert!(body.contains("fork turn"), "{body}");
+        assert!(!body.contains("GLOBAL-FORK-NOTES"), "{body}");
+        assert!(!body.contains("PROJECT-FORK-NOTES"), "{body}");
+
+        // 2. Resuming that fork (no new marker written) still injects none.
+        let resumed = run_to_request(&factory, &fork_id, None, "resume fork").await;
+        assert_eq!(resumed, fork_id);
+        let body = body_text(&bodies, 1);
+        assert!(body.contains("parent question"), "{body}");
+        assert!(body.contains("resume fork"), "{body}");
+        assert!(!body.contains("GLOBAL-FORK-NOTES"), "{body}");
+        assert!(!body.contains("PROJECT-FORK-NOTES"), "{body}");
+
+        // 3. Resuming a fork that compacted on its own: the marker is not in
+        // the loaded head, but the stored rows still exclude memory.
+        let resumed = run_to_request(&factory, "fork-compacted", None, "compacted turn").await;
+        assert_eq!(resumed, "fork-compacted");
+        let body = body_text(&bodies, 2);
+        assert!(body.contains("child q2"), "{body}");
+        assert!(body.contains("compacted turn"), "{body}");
+        assert!(!body.contains("GLOBAL-FORK-NOTES"), "{body}");
+        assert!(!body.contains("PROJECT-FORK-NOTES"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn memory_is_not_injected_into_a_resumed_subagent_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let global = temp.path().join("global.md");
+        let project = temp.path().join("project.md");
+        std::fs::write(&global, "GLOBAL-SUBAGENT-NOTES").unwrap();
+        std::fs::write(&project, "PROJECT-SUBAGENT-NOTES").unwrap();
+        let config = memory_config(&global, &root, &project);
+
+        let (url, bodies) = capturing_provider(5).await;
+        let factory = memory_factory(root.clone(), config, url);
+        let backend = factory.backend.clone();
+
+        // A real-store subagent session: a plain transcript with NO fork
+        // marker and a persisted metadata row linking it to its spawning
+        // session, exactly as `spawn_subagent_meta_create` records. The id
+        // deliberately carries no `sub-`/`btw-` prefix, so the exclusion can
+        // only come from the stored metadata, never from a name heuristic.
+        Session::append(
+            &root,
+            "delegated-child",
+            &[user("child question"), assistant("child answer")],
+        )
+        .unwrap();
+        SessionStore::connect(&backend, &root, "delegated-child")
+            .await
+            .unwrap()
+            .create_meta(
+                &root,
+                "delegated-child",
+                Some("test-model"),
+                Some("subagent"),
+                Some("main-parent"),
+                Some(1),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Control: an ordinary main session with a parentless metadata row.
+        Session::append(
+            &root,
+            "ordinary-main",
+            &[user("main question"), assistant("main answer")],
+        )
+        .unwrap();
+        SessionStore::connect(&backend, &root, "ordinary-main")
+            .await
+            .unwrap()
+            .create_meta(
+                &root,
+                "ordinary-main",
+                Some("test-model"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // An existing generated-id child whose spawn-time metadata write
+        // failed: real history, NO metadata row at all.
+        Session::append(
+            &root,
+            "sub-20260729-0001",
+            &[user("orphan question"), assistant("orphan answer")],
+        )
+        .unwrap();
+
+        // Control: a non-prefix id whose ONLY parent link is
+        // `parent_task_id` (no `parent_session_id`).
+        Session::append(
+            &root,
+            "task-linked-child",
+            &[user("task child question"), assistant("task child answer")],
+        )
+        .unwrap();
+        SessionStore::connect(&backend, &root, "task-linked-child")
+            .await
+            .unwrap()
+            .create_meta(
+                &root,
+                "task-linked-child",
+                Some("test-model"),
+                Some("subagent"),
+                None,
+                Some(7),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // 1. Resuming the subagent session by ID restores its history but
+        // injects no reference memory — not even the two-level labels.
+        let resumed = run_to_request(&factory, "delegated-child", None, "resume child").await;
+        assert_eq!(resumed, "delegated-child");
+        let body = body_text(&bodies, 0);
+        assert!(body.contains("child question"), "{body}");
+        assert!(body.contains("child answer"), "{body}");
+        assert!(body.contains("resume child"), "{body}");
+        assert!(!body.contains("reference memory"), "{body}");
+        assert!(!body.contains("level 1: global"), "{body}");
+        assert!(!body.contains("level 2: project"), "{body}");
+        assert!(!body.contains("GLOBAL-SUBAGENT-NOTES"), "{body}");
+        assert!(!body.contains("PROJECT-SUBAGENT-NOTES"), "{body}");
+
+        // 2. The ordinary main-session resume still gets both levels.
+        let resumed = run_to_request(&factory, "ordinary-main", None, "resume main").await;
+        assert_eq!(resumed, "ordinary-main");
+        let body = body_text(&bodies, 1);
+        assert!(body.contains("main question"), "{body}");
+        assert!(body.contains("resume main"), "{body}");
+        assert!(body.contains("GLOBAL-SUBAGENT-NOTES"), "{body}");
+        assert!(body.contains("PROJECT-SUBAGENT-NOTES"), "{body}");
+
+        // 3. First restore of the metadata-less generated child id: there is
+        // NO metadata row yet, so only the conservative `sub-` prefix keeps
+        // memory out — and its history still restores.
+        let resumed = run_to_request(&factory, "sub-20260729-0001", None, "resume orphan 1").await;
+        assert_eq!(resumed, "sub-20260729-0001");
+        let body = body_text(&bodies, 2);
+        assert!(body.contains("orphan question"), "{body}");
+        assert!(body.contains("orphan answer"), "{body}");
+        assert!(body.contains("resume orphan 1"), "{body}");
+        assert!(!body.contains("reference memory"), "{body}");
+        assert!(!body.contains("GLOBAL-SUBAGENT-NOTES"), "{body}");
+        assert!(!body.contains("PROJECT-SUBAGENT-NOTES"), "{body}");
+
+        // The rebuild backfilled a PARENTLESS metadata row (create_meta on a
+        // missing row); prove the state the second restore actually sees.
+        let meta = SessionStore::connect(&backend, &root, "sub-20260729-0001")
+            .await
+            .unwrap()
+            .meta_snapshot(&root, "sub-20260729-0001")
+            .await
+            .unwrap()
+            .expect("the first restore backfilled a metadata row");
+        assert!(meta.parent_session_id.is_none(), "{meta:?}");
+        assert!(meta.parent_task_id.is_none(), "{meta:?}");
+
+        // 4. Second restore by ID: the row now exists and looks like a main
+        // session's, the `sub-` prefix still keeps memory out.
+        let resumed = run_to_request(&factory, "sub-20260729-0001", None, "resume orphan 2").await;
+        assert_eq!(resumed, "sub-20260729-0001");
+        let body = body_text(&bodies, 3);
+        assert!(body.contains("orphan question"), "{body}");
+        assert!(body.contains("resume orphan 1"), "{body}");
+        assert!(body.contains("resume orphan 2"), "{body}");
+        assert!(!body.contains("reference memory"), "{body}");
+        assert!(!body.contains("GLOBAL-SUBAGENT-NOTES"), "{body}");
+        assert!(!body.contains("PROJECT-SUBAGENT-NOTES"), "{body}");
+
+        // 5. The parent_task_id-only control (no `sub-`/`btw-` prefix, no
+        // `parent_session_id`): its task link alone excludes memory.
+        let resumed =
+            run_to_request(&factory, "task-linked-child", None, "resume task child").await;
+        assert_eq!(resumed, "task-linked-child");
+        let body = body_text(&bodies, 4);
+        assert!(body.contains("task child question"), "{body}");
+        assert!(body.contains("task child answer"), "{body}");
+        assert!(body.contains("resume task child"), "{body}");
+        assert!(!body.contains("reference memory"), "{body}");
+        assert!(!body.contains("GLOBAL-SUBAGENT-NOTES"), "{body}");
+        assert!(!body.contains("PROJECT-SUBAGENT-NOTES"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn memory_missing_summary_does_not_block_main_session_build() {
+        let temp = tempfile::tempdir().unwrap();
+        let config: Config = toml::from_str(&format!(
+            "[memory]\nglobal_summary = {}\n[memory.projects]\n{} = {}\n",
+            toml_path(&temp.path().join("missing-global.md")),
+            toml_path(temp.path()),
+            toml_path(&temp.path().join("missing-project.md"))
+        ))
+        .unwrap();
+        let factory =
+            SessionFactory::test_factory_with_config(temp.path().to_path_buf(), Some(config));
+        let build = factory
+            .build(
+                "memory-missing-summary",
+                None,
+                None,
+                IdlePolicy::FinishWhenIdle,
+                UnfinishedPolicy::Preserve,
+            )
+            .await
+            .expect("a missing summary must never block an ordinary session build");
+        drop(build);
     }
 }
