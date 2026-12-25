@@ -515,9 +515,11 @@ function maybeHandleDeepLink() {
         resumeSession(ws.id, target, claimed, DEEP_LINK_HISTORY_TIMEOUT_MS);
       } else {
         // The probe already initialized this session and its history returned
-        // 404.  Fresh active evidence is authoritative: enter the existing
-        // live SSE/snapshot path without issuing history a second time.
-        openWith(target, false, undefined, ws.id, sessionOpenEpoch);
+        // 404. Fresh active evidence is authoritative: enter the live web
+        // attach path directly. withHistory=true still resolves "web" (not
+        // loadHistory) because the fresh list marks it live, so no second
+        // history read happens and the stream carries refs-status events.
+        openWith(target, true, undefined, ws.id, sessionOpenEpoch);
       }
     } else {
       state.deepLink.handled = true;
@@ -592,6 +594,24 @@ function wsChipClass(ws) {
   return i < 0 ? "" : "ws-chip-" + (i % WS_CHIP_PALETTE);
 }
 
+/* POST 201 是恢复后会话已 live 的证据：把缓存列表里的旧行标回 active:true，
+   否则 openWith 会按旧列表 active:false 走历史路径（裸 /events 而非
+   live ?view=web）。只改已有行，真正历史会话路径不变。 */
+function markSessionLive(wsId, id) {
+  const ws = (state.workspaces || []).find((w) => w.id === wsId) || state.workspace;
+  const detailKey = ws ? workspaceIdentityKey(ws, workspaceToken(ws)) : null;
+  const lists = [
+    state.workspaceLists && state.workspaceLists[wsId],
+    state.lastList,
+    detailKey ? workspaceDetailLists.get(detailKey) : null,
+  ];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    const row = list.find((r) => r && r.id === id);
+    if (row) row.active = true;
+  }
+}
+
 /* 恢复（resume）一个历史会话：POST /api/sessions {id} 建回活跃会话后打开。
    wsId 是发起恢复的服务器（调用方在发起时捕获，不能是 POST await 期间的
    实时激活服务器）；POST 成功后必须重新校验 epoch 与 wsId 才打开——否则
@@ -610,8 +630,12 @@ async function resumeSession(wsId, id, epoch, timeoutMs) {
     const s = await res.json();
     if (claimed !== sessionOpenEpoch) return;    // 期间有更新的打开/切换：过期恢复丢弃
     if (state.workspace.id !== wsId) return;     // 发起恢复的服务器已不是激活的：不在这里打开
-    // timeoutMs（深链恢复路径传入）透传给恢复后打开的 history：深链的
-    // 有界超时覆盖整个恢复生命周期；普通恢复不传 → 无超时，语义不变。
+    // 恢复成功即新的 live 证据：先同步缓存行，openWith 才会走 live web
+    // attach（#142）；epoch/workspace 守卫仍在其上，陈旧恢复不会改缓存。
+    markSessionLive(wsId, s.id);
+    // timeoutMs（深链恢复路径传入）仍透传给 openSession：恢复后的 live
+    // web attach 不读 /history；历史路径的有界超时语义不变（普通恢复不传
+    // → 无超时）。
     openSession(s.id, undefined, claimed, timeoutMs);
   } catch (e) {
     setBanner("⚠ 恢复会话失败：" + e.message);
@@ -1121,9 +1145,35 @@ function chatRefStatusRace(st) {
       manualAllDone: 0,      // 最近落地的全量刷新的完成序号
       cacheAllStart: 0,      // 最近落地的整表缓存读取的发射序号
       manualUrls: new Map(), // url -> { start, done }：最近落地的单条刷新
+      pendingCache: false,   // 手动刷新期间收到的 cache-only 补读（结束后发一次）
     };
   }
   return st.chatRefRace;
+}
+
+/* refs-status / SSE 建连的 cache-only 补读入口：手动刷新在途时不并发读取
+   （手动请求可能已读完 A 的旧值还在等 B），只记待补标记；等所有在途手动
+   请求（含交错的单条重试）结束——成功或失败——后合并结果再发一次
+   cache-only，校正中途变更过的链接。无定时器，仅一次。 */
+function requestChatRefStatusCatchUp(id) {
+  const st = state.sessionRefs;
+  if (!st || st.id !== id || st.supported !== true) return;
+  if (st.id !== state.sessionId || st.wsId !== state.workspace.id) return;
+  const race = chatRefStatusRace(st);
+  if (st.refreshing || st.retrying) {
+    race.pendingCache = true;
+    return;
+  }
+  void fetchChatRefStatuses(id);
+}
+
+function flushPendingChatRefStatusCatchUp(st) {
+  if (!st || state.sessionRefs !== st
+      || st.id !== state.sessionId || st.wsId !== state.workspace.id) return;
+  const race = chatRefStatusRace(st);
+  if (!race.pendingCache || st.refreshing || st.retrying) return;
+  race.pendingCache = false;
+  void fetchChatRefStatuses(st.id);
 }
 
 async function fetchChatRefStatuses(id, opts) {
@@ -1263,6 +1313,7 @@ async function refreshChatRefStatus(ref) {
     if (state.sessionRefs === st) {
       st.retrying = "";
       applyChatRefStatus(st, ref.url);
+      flushPendingChatRefStatusCatchUp(st);
     }
   }
 }
@@ -1280,43 +1331,56 @@ async function refreshAllChatRefStatuses() {
     if (state.sessionRefs === st) {
       st.refreshing = false;
       renderChatRefs();
+      flushPendingChatRefStatusCatchUp(st);
     }
   }
 }
 
-/* 👁 手动发起一次变更检查。服务端负责发送变更通知，前端不轮询结果。 */
+/* 👁 等待这次检查的回执；受理不等于完成，不轮询或重复唤醒。 */
 async function wakeChatRefWatch() {
   const st = state.sessionRefs;
   if (!st || st.supported !== true || st.checking) return;
-  const id = st.id;
+  const current = () => state.sessionRefs === st && st.id === state.sessionId
+    && st.wsId === state.workspace.id;
+  if (!current()) return;
   st.checking = true;
   renderChatRefs();
   try {
-    const res = await api("/api/sessions/" + encodeURIComponent(id) + "/refs/watch", {
+    const res = await api("/api/sessions/" + encodeURIComponent(st.id) + "/refs/watch?wait=1", {
       method: "POST",
     });
     const text = await res.text();
-    let data = {};
-    try { data = text ? JSON.parse(text) : {}; } catch (_e) { data = {}; }
+    if (!current()) return;
+    let data;
+    try { data = JSON.parse(text); } catch (_e) { data = {}; }
     if (!res.ok) throw new Error(data.error || text || ("HTTP " + res.status));
+    if (data.state === "pending" || data.state === "woken") {
+      setBanner("检查已受理，尚未收到完成结果");
+      return;
+    }
+    if (data.state === "nothing") {
+      setBanner("当前没有可检查的链接，已停止监视的链接可手动刷新后重试");
+      return;
+    }
+    const parts = [];
+    if (data.checked) parts.push("已检查 " + data.checked + " 项");
+    if (data.baselines) parts.push("建立基线 " + data.baselines + " 项");
+    if (data.changed) parts.push("检测到变更，已将变更通知加入队列");
+    else if (data.checked > data.baselines) parts.push("未发现新变更");
+    if (data.failed) parts.push(data.failed + " 项检查失败");
     if (data.state === "rate-limited") {
       const until = data.until ? new Date(data.until * 1000).toLocaleTimeString() : "";
-      setBanner("检查已限流" + (until ? "，到 " + until + " 后请手动重试" : "，请稍后手动重试"), true);
-    } else if (data.state === "nothing") {
-      setBanner("这个会话没有可检查的 PR / issue");
-    } else {
-      setBanner("已请求检查一次 PR / issue 变更");
+      parts.push("检查已限流" + (until ? "，到 " + until + " 后请手动重试" : "，请稍后手动重试"));
+    } else if (!["completed", "partial", "failed"].includes(data.state) || !parts.length) {
+      throw new Error("未收到有效的检查结果");
     }
+    setBanner(parts.join("；"), data.state !== "completed");
+    if (data.checked || data.failed) requestChatRefStatusCatchUp(st.id);
   } catch (e) {
-    // 409 这类「没有监视器可叫醒」走同一条瞬时提示，绝不弹 alert。
-    setBanner("立即检查失败：" + ((e && e.message) || e), true);
+    if (current()) setBanner("立即检查失败：" + ((e && e.message) || e), true);
   } finally {
-    if (state.sessionRefs === st) {
-      st.checking = false;
-      renderChatRefs();
-      // 只读一次当前缓存，不再发起另一次 GitHub 查询。
-      fetchChatRefStatuses(id);
-    }
+    st.checking = false;
+    if (current()) renderChatRefs();
   }
 }
 
@@ -2252,7 +2316,7 @@ function renderChatRefs() {
   // 👁 检查变更，↻ 刷新状态。
   const watch = el("button", "chat-ref-watch", st.checking ? "…" : "👁");
   watch.type = "button";
-  watch.title = "立即检查一次 PR / issue 变更（不会自动轮询）";
+  watch.title = "立即检查一次 PR / issue 变更（首次建立基线，发现变化时通知 agent）";
   watch.setAttribute("aria-label", "立即检查");
   watch.disabled = !!st.checking;
   watch.addEventListener("click", () => wakeChatRefWatch());

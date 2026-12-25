@@ -1474,6 +1474,50 @@ async function main(){
             && (host.querySelector(".chat-ref-watch")||{}).disabled===false,
             "banner="+elsById["bannerText"].textContent);
 
+          // `state:nothing`：没有可检查的链接（含已停止监视的链接）时给出
+          // 现在该做什么，而不是一句只说没有 PR / issue 的旧提示。
+          globalThis.fetch=(url, opts={})=>{
+            const text=String(url);
+            if (text.includes("/refs/watch")) {
+              return resp(200, JSON.stringify({state:"nothing"}), opts.signal);
+            }
+            if (text.includes("/refs/status")) {
+              return resp(200, JSON.stringify({supported:true, statuses:{[prUrl]:ready}}), opts.signal);
+            }
+            return beforeFetch(url, opts);
+          };
+          elsById["bannerText"].textContent="";
+          host.querySelector(".chat-ref-watch")._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
+          await flush();
+          focusedChk("state nothing explains no checkable links and the manual refresh retry",
+            elsById["bannerText"].textContent==="当前没有可检查的链接，已停止监视的链接可手动刷新后重试"
+            && (host.querySelector(".chat-ref-watch")||{}).disabled===false,
+            "banner="+elsById["bannerText"].textContent);
+
+          // 变更回执只说「已将变更通知加入队列」：变更通知排队而不是同步
+          // 声称 agent 已收到；部分失败照旧单独列出、不掩盖排队的变更。
+          globalThis.fetch=(url, opts={})=>{
+            const text=String(url);
+            if (text.includes("/refs/watch")) {
+              return resp(200, JSON.stringify({state:"completed", checked:2, baselines:0,
+                failed:1, changed:true}), opts.signal);
+            }
+            if (text.includes("/refs/status")) {
+              return resp(200, JSON.stringify({supported:true, statuses:{[prUrl]:ready}}), opts.signal);
+            }
+            return beforeFetch(url, opts);
+          };
+          elsById["bannerText"].textContent="";
+          host.querySelector(".chat-ref-watch")._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
+          await flush();
+          const changedBanner=elsById["bannerText"].textContent;
+          focusedChk("a change receipt queues the notification and keeps partial failures visible",
+            changedBanner.includes("1 项检查失败")
+            && changedBanner.includes("已将变更通知加入队列")
+            && !changedBanner.includes("已通知 agent")
+            && (host.querySelector(".chat-ref-watch")||{}).disabled===false,
+            "banner="+changedBanner);
+
           // `↻` 的含义不变：仍然是「刷新全部链接状态」，仍然只发一次带
           // refresh=1 的状态读取，和唤醒监视器没有任何关系。
           let refreshes=[];
@@ -3780,63 +3824,98 @@ async function main(){
           .every((f) => f.cache === "no-store"),
         "caches=" + JSON.stringify([...new Set(FETCH_OPTS.map((f) => f.cache))]));
     if (MODE === 'refresh-deep-link') {
-      const refreshReset = (list, failure) => {
+      const dlWs = { id: "ws1", name: "默认", url: "", token: "t" };
+      const staleHist = [{ id: "refresh-race", status: "Busy", active: false, entry_count: 1 }];
+      const refreshReset = (list, stale) => {
         sessionsData = list;
-        sessionsAListFailure = failure || null;
+        sessionsAListFailure = null;
         sessionsDelayed = false;
         sessionsResolve = null;
         refreshDeepLinkHistory = null;
-        state.workspace = state.workspaces[0];
+        state.workspaces = [dlWs];
+        state.workspace = dlWs;
+        state.globalToken = "t";
+        state.token = "t";
         state.workspaceLists = {};
         state.workspaceErrors = {};
         state.workspaceListPending = {};
-        state.lastList = [];
+        state.lastList = stale ? stale.slice() : [];
         state.sessionId = null;
-        state.deepLink = {pending: "refresh-race", handled: false, probing: false,
-          attemptEpoch: -1, waitingForList: false};
+        state.sidebar.open = true;
+        elsById["sidebar"].hidden = false;
+        state.deepLink = { pending: "refresh-race", handled: false, probing: false,
+          attemptEpoch: -1, waitingForList: false };
+        stopSSE();
+        attachById.delete("refresh-race");
+        sseOkIds.delete("refresh-race");
         elsById["banner"].hidden = true;
         elsById["bannerText"].textContent = "";
         location.search = "?session=refresh-race";
       };
-      // Every history request returns 404 while the initial list is delayed.
-      refreshReset([{id:"refresh-race", status:"Busy", active:true}], null);
+      // A stale historical row + in-flight fresh list: the probe's history
+      // 404 waits for the list instead of concluding gone.
+      refreshReset([{ id: "refresh-race", status: "Busy", active: true, entry_count: 1 }],
+        staleHist);
       sessionsDelayed = true;
       refreshDeepLinkHistory = 99;
-      sseOkIds.add("refresh-race");
+      attachById.set("refresh-race", {
+        entries: [{ type: "message", message: { User: { content: "深链恢复", images: [] } } }],
+        replay: [], next_before_seq: null,
+      });
       init();
-      await flush();
+      await flush(); await flush();
       chk("refresh deep link 404 stays pending before list",
           state.deepLink.pending === "refresh-race"
+          && state.deepLink.waitingForList === true
+          && FETCHES.filter((u) => u.includes("/api/sessions/refresh-race/history")).length === 1
+          && !FETCHES.some((u) => u.includes("/api/sessions/refresh-race/events"))
           && !elsById["bannerText"].textContent.includes("不存在"),
-          "pending=" + state.deepLink.pending);
+          "pending=" + state.deepLink.pending
+          + " waiting=" + state.deepLink.waitingForList);
       sessionsResolve(resp(200, sessionsData));
-      await flush(); await flush(); await flush(); await flush(); await flush();
+      await flush(); await flush(); await flush(); await flush();
       const _raceHistory = FETCHES.filter((u) => u.includes("/api/sessions/refresh-race/history")).length;
-      const _raceEvents = FETCHES.filter((u) => u === "/api/sessions/refresh-race/events").length;
+      const _raceWeb = "/api/sessions/refresh-race/events?view=web";
       chk("refresh deep link fresh active list opens SSE automatically",
           state.sessionId === "refresh-race"
           && _raceHistory === 1
-          && _raceEvents === 1
-          && FETCHES.indexOf("/api/sessions/refresh-race/events") > FETCHES.findIndex((u) => u.includes("/api/sessions/refresh-race/history"))
+          && FETCHES.filter((u) => u === _raceWeb).length === 1
+          && !FETCHES.includes("/api/sessions/refresh-race/events")
+          && FETCHES.indexOf(_raceWeb) > FETCHES.findIndex((u) => u.includes("/api/sessions/refresh-race/history"))
+          && elsById["messages"].textContent.includes("深链恢复")
           && !elsById["bannerText"].textContent.includes("不存在"),
-          "history=" + _raceHistory + " events=" + _raceEvents);
-      sseOkIds.delete("refresh-race");
+          "history=" + _raceHistory + " web=" + FETCHES.filter((u) => u === _raceWeb).length);
       // A fresh successful list that omits the target is authoritative.
-      refreshReset([], null);
-      refreshDeepLinkHistory = 1;
-      await pollSessions(); await flush(); await flush();
-      chk("refresh deep link fresh absence shows gone",
-          state.deepLink.pending === null
-          && elsById["bannerText"].textContent.includes("不存在"));
-      // A failed list remains retryable and must not classify the target gone.
-      refreshReset([], "http500");
-      refreshDeepLinkHistory = 1;
+      refreshReset([], staleHist);
       sessionsDelayed = true;
+      refreshDeepLinkHistory = 99;
       init();
       await flush(); await flush();
+      sessionsResolve(resp(200, []));
+      await flush(); await flush(); await flush(); await flush();
+      chk("refresh deep link fresh absence shows gone",
+          state.deepLink.pending === null
+          && elsById["bannerText"].textContent.includes("不存在"),
+          "pending=" + state.deepLink.pending + " banner="
+          + JSON.stringify(elsById["bannerText"].textContent));
+      // A failed (http500) list remains retryable and never shows gone.
+      refreshReset([], staleHist);
+      sessionsDelayed = true;
+      refreshDeepLinkHistory = 99;
+      init();
+      await flush(); await flush();
+      sessionsResolve(resp(500, {}, undefined));
+      await flush(); await flush(); await flush();
       chk("refresh deep link list failure stays pending",
           state.deepLink.pending === "refresh-race"
-          && !elsById["bannerText"].textContent.includes("不存在"));
+          && state.deepLink.waitingForList === true
+          && !elsById["bannerText"].textContent.includes("不存在"),
+          "pending=" + state.deepLink.pending + " banner="
+          + JSON.stringify(elsById["bannerText"].textContent));
+      stopSSE();
+      sessionsAListFailure = null;
+      sessionsDelayed = false;
+      location.search = "";
       console.log(fail===0 ? "ALL PASS" : fail+" FAILURES");
       imports.system.exit(0);
     }
@@ -12556,17 +12635,26 @@ async function main(){
     await flush(); await flush();
     attachById.delete("dl2");
 
-    // (3) fresh 列表命中 inactive → 仍调用 resume，不退化成只读 history
+    // (3) fresh 列表命中 inactive → 仍调用 resume，且恢复后进入 live web
+    //     attach（#142：旧列表 active:false 不能把刚恢复的会话带回历史路径）
     _dlReset("dl-hist", "t");
     state.workspaceErrors = { ws1: null };    // fresh（成功轮询过）
     state.lastList = [{ id: "dl-hist", status: "Idle", entry_count: 2, busy: false, active: false }];
+    state.workspaceLists["ws1"] = state.lastList;
     sessionsPostCustom = { id: "dl-hist", status: "Idle", active: true };
+    attachById.set("dl-hist", _bootstrap("恢复的深链会话"));
+    const _f3 = FETCHES.length;
     maybeHandleDeepLink();
     await flush(); await flush();
-    chk("deeplink: fresh inactive hit resumes (POST issued + session opened)",
+    chk("deeplink: fresh inactive hit resumes into live web attach",
         _postedIds().includes("dl-hist")
-        && state.sessionId === "dl-hist",
-        "sid=" + state.sessionId + " posted=" + JSON.stringify(_postedIds()));
+        && state.sessionId === "dl-hist"
+        && elsById["messages"].textContent.includes("恢复的深链会话")
+        && FETCHES.slice(_f3).includes("/api/sessions/dl-hist/events?view=web")
+        && !FETCHES.slice(_f3).some((u) => u.includes("dl-hist/history")),
+        "sid=" + state.sessionId + " posted=" + JSON.stringify(_postedIds())
+        + " web=" + FETCHES.slice(_f3).includes("/api/sessions/dl-hist/events?view=web"));
+    attachById.delete("dl-hist");
     sessionsPostCustom = null;
 
     // (4) 列表失败 + 缓存判定历史 + history 200 + SSE 404 → 深链专属恢复
@@ -12776,36 +12864,30 @@ async function main(){
     attachById.delete("dl8");
 
     // =====================================================================
-    // 9) 缺口 1（oracle 复审）：fresh inactive 深链经 resumeSession 后，
-    //    恢复的 history 必须仍带深链有界超时——resume 后拉 history 挂起，
-    //    10s 超时触发 → 不卡死 → SSE 404 → 持久错误 + 自动重试
+    // 9) #142：fresh inactive 深链经 resumeSession 后，旧列表仍标
+    //    active:false 也不能退回历史会话路径（loadHistory + 裸 /events）；
+    //    POST 201 是新的 live 证据 → 直接进入 live ?view=web attach，
+    //    bootstrap 送达 transcript（恢复后不再有 /history 可挂起）。
     // =====================================================================
     _dlReset("dl-hist-t", "t");
     state.workspaceErrors = { ws1: null };        // fresh（成功轮询过）
     state.lastList = [{ id: "dl-hist-t", status: "Idle", entry_count: 2, busy: false, active: false }];
+    state.workspaceLists["ws1"] = state.lastList;
     sessionsPostCustom = { id: "dl-hist-t", status: "Idle", active: true };
-    historyOverrides.set("dl-hist-t", { hang: true });   // resume 后的 history 永久挂起
-    sse404Ids.add("dl-hist-t");
-    const _t9 = scheduledTimeouts.length;
-    maybeHandleDeepLink();                        // fresh inactive → resume → openSession → loadHistory
+    attachById.set("dl-hist-t", _bootstrap("resume 后走 web attach"));
+    const _f9 = FETCHES.length;
+    maybeHandleDeepLink();                        // fresh inactive → resume → openSession → web attach
     await flush(); await flush();
-    let _abort9 = null;
-    for (let i = _t9; i < scheduledTimeouts.length; i++) {
-      if (scheduledTimeouts[i]) { _abort9 = scheduledTimeouts[i]; break; }
-    }
-    chk("deeplink gap1: resume issued + history bounded-timeout timer armed",
+    chk("deeplink gap1: fresh inactive resume enters live web attach (#142)",
         _postedIds().includes("dl-hist-t")
         && state.sessionId === "dl-hist-t"
-        && _abort9 !== null,
+        && elsById["messages"].textContent.includes("resume 后走 web attach")
+        && FETCHES.slice(_f9).includes("/api/sessions/dl-hist-t/events?view=web")
+        && !FETCHES.slice(_f9).some((u) => u.includes("dl-hist-t/history"))
+        && state.lastList.some((x) => x.id === "dl-hist-t" && x.active === true),
         "posted=" + JSON.stringify(_postedIds()) + " sid=" + state.sessionId
-        + " abortTimer=" + (_abort9 !== null));
-    _abort9();                                    // 触发 10s 有界超时 → AbortError → "fail" → SSE
-    await flush(); await flush();
-    chk("deeplink gap1: bounded timeout does not hang; SSE + persistent retry",
-        FETCHES.some((u) => u === "/api/sessions/dl-hist-t/events")
-        && elsById["bannerText"].textContent.includes("自动重试"),
-        "banner=" + JSON.stringify(elsById["bannerText"].textContent));
-    sse404Ids.delete("dl-hist-t"); historyOverrides.delete("dl-hist-t"); sessionsPostCustom = null;
+        + " fetches=" + JSON.stringify(FETCHES.slice(_f9)));
+    attachById.delete("dl-hist-t"); sessionsPostCustom = null;
 
     // =====================================================================
     // 10) 缺口 2（oracle 复审）：深链 history 失败 → SSE 404 →

@@ -3304,9 +3304,13 @@ async fn session_link_statuses(
             .as_deref()
             .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     let now = std::time::Instant::now();
-    // One fetch per distinct stored URL, even if a backend ever returns the
-    // same identity twice. A per-link retry only looks at that URL.
+    // ONE pass over the stored links: dedupe by stored URL, apply an optional
+    // `url` filter, then route each link to cache-only, single detailed read
+    // (the per-link retry and every stack's whole-stack REST read), or the
+    // mixed PR/issue batch collected for the end.
     let mut seen = std::collections::HashSet::new();
+    let single_only = query.url.is_some();
+    let mut batch: Vec<(String, crate::link_status::Target)> = Vec::new();
     for link in &refs {
         if query.url.as_deref().is_some_and(|url| url != link.url) {
             continue;
@@ -3344,6 +3348,12 @@ async fn session_link_statuses(
             continue;
         }
         match crate::link_status::target(&link.kind, &link.url) {
+            Some(target)
+                if !single_only
+                    && (target.is_pr() || target.kind == crate::link_status::Kind::Issue) =>
+            {
+                batch.push((link.url.clone(), target));
+            }
             Some(target) => {
                 let status =
                     crate::link_status::refresh(crate::link_status::cache(), &target, now).await;
@@ -3355,6 +3365,15 @@ async fn session_link_statuses(
                 statuses.insert(link.url.clone(), crate::link_status::LinkStatus::unknown());
             }
             None => {}
+        }
+    }
+    if !batch.is_empty() {
+        let targets: Vec<crate::link_status::Target> =
+            batch.iter().map(|(_, target)| target.clone()).collect();
+        let refreshed =
+            crate::link_status::refresh_batch(crate::link_status::cache(), &targets, now).await;
+        for ((url, _), status) in batch.into_iter().zip(refreshed) {
+            statuses.insert(url, status);
         }
     }
     Ok(Json(SessionLinkStatusView {
@@ -3532,12 +3551,20 @@ struct RefWatchWakeView {
     until: Option<i64>,
 }
 
-/// `POST /api/sessions/{id}/refs/watch` requests one manual PR/issue check.
-/// It never bypasses a rate limit:
-/// while a `403`/`429` window is in force the watcher issues no request and
-/// reports the reset instead. 202 with what the wake did, 409 when the session
-/// is not live or has no watcher to wake (a subagent, a closed session).
-async fn wake_session_refs(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+#[derive(Deserialize)]
+struct RefWatchQuery {
+    wait: Option<String>,
+}
+
+/// Default callers get the original 202 admission. `wait=1` also waits for
+/// this check's result, never a later poll or a model turn.
+async fn wake_session_refs(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<RefWatchQuery>,
+) -> Response {
+    let (completion, result) = tokio::sync::oneshot::channel();
+    let wait = query.wait.as_deref() == Some("1");
     // The wake is served at the runner's next intake point, so a session in a
     // long turn may take a while to answer. Never hang the request on it.
     const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -3549,10 +3576,12 @@ async fn wake_session_refs(State(state): State<Arc<AppState>>, Path(id): Path<St
             .into_response()
     };
     let answer = match live(&state, &id) {
-        Ok(SessionRef::Live(session)) => match session.handle.watch_refs_now() {
-            Ok(answer) => answer,
-            Err(_) => return conflict(format!("session {id} is not live")),
-        },
+        Ok(SessionRef::Live(session)) => {
+            match session.handle.request_ref_check(wait.then_some(completion)) {
+                Ok(answer) => answer,
+                Err(_) => return conflict(format!("session {id} is not live")),
+            }
+        }
         // Only the main session starts a watcher: a live subagent has nothing
         // to wake, and saying so is better than a hollow 202.
         Ok(SessionRef::Subagent { .. }) => {
@@ -3568,6 +3597,44 @@ async fn wake_session_refs(State(state): State<Arc<AppState>>, Path(id): Path<St
         return conflict(format!("session {id} has no ref watcher"));
     };
     let view = match wake {
+        crate::ref_watch::Wake::ListFailed => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "无法读取会话链接，未执行检查" })),
+            )
+                .into_response();
+        }
+        crate::ref_watch::Wake::Polled if wait => {
+            // Once admitted, dropping this receiver must NOT cancel the poll.
+            let result =
+                match tokio::time::timeout(std::time::Duration::from_secs(120), result).await {
+                    Err(_) => {
+                        return (
+                            StatusCode::ACCEPTED,
+                            Json(serde_json::json!({"state":"pending"})),
+                        )
+                            .into_response();
+                    }
+                    Ok(Err(_)) => return conflict("会话检查已中断，未收到结果".into()),
+                    Ok(Ok(result)) => result,
+                };
+            let state = if result.until.is_some() {
+                "rate-limited"
+            } else if result.failed > 0 {
+                if result.checked > 0 {
+                    "partial"
+                } else {
+                    "failed"
+                }
+            } else if result.checked == 0 {
+                "nothing"
+            } else {
+                "completed"
+            };
+            let mut view = serde_json::json!(result);
+            view["state"] = state.into();
+            return Json(view).into_response();
+        }
         crate::ref_watch::Wake::Polled => RefWatchWakeView {
             state: "woken",
             until: None,
@@ -5142,13 +5209,21 @@ async fn session_usage(
 /// behind the broadcast buffer, a fresh `event: resync` with the recent
 /// event array is re-sent (the frontend force-replaces its transcript) and
 /// the stream continues.
+///
+/// The `?view=web` stream also carries `event: refs-status` (`data: {}`): this
+/// session's PR chips were refreshed and should be re-read (cache-only `GET
+/// /api/sessions/{id}/refs/status`). Only a web stream whose own id was in
+/// the refreshed set gets the frame; a lagging subscriber gets one extra.
 async fn session_events(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(params): Query<EventsParams>,
 ) -> Result<Response, (StatusCode, String)> {
-    let session = live(&state, &id)?;
     let web = params.view.as_deref() == Some("web");
+    // Subscribed before the attach so a refresh landing during the bootstrap
+    // read is not missed; the plain non-web stream gets no receiver at all.
+    let refs = web.then(|| state.github_notifications.subscribe_ref_updates());
+    let session = live(&state, &id)?;
     let (initial, live, status) = if web {
         let attach = session
             .handle()
@@ -5180,7 +5255,7 @@ async fn session_events(
     let (tx, rx) = mpsc::channel::<Result<Event, Error>>(SSE_CHANNEL_CAPACITY);
     let shutdown = state.shutdown.subscribe();
     tokio::spawn(forward_events(
-        state, id, initial, live, status, pending, shutdown, tx, web,
+        state, id, initial, live, status, pending, shutdown, tx, web, refs,
     ));
     let mut response = Sse::new(SseReceiver(rx)).into_response();
     response.headers_mut().insert(
@@ -5212,6 +5287,7 @@ async fn forward_events(
     mut shutdown: watch::Receiver<()>,
     tx: mpsc::Sender<Result<Event, Error>>,
     web: bool,
+    mut refs: Option<broadcast::Receiver<Arc<HashSet<String>>>>,
 ) {
     // Bounded queue: a full queue means the client is too slow to keep up —
     // drop the connection instead of buffering without bound (the frontend
@@ -5285,6 +5361,22 @@ async fn forward_events(
                 // Broadcast sender dropped: the runner exited.
                 Err(RecvError::Closed) => return,
             },
+            // PR chip refresh: forwarded only when the set names this session.
+            refs_update = next_ref_update(&mut refs) => match refs_update {
+                Ok(ids) => {
+                    if ids.contains(&id) && !send(refs_status_event()) {
+                        return;
+                    }
+                }
+                // Lagged: the dropped batch may have named this session.
+                Err(RecvError::Lagged(_)) => {
+                    if !send(refs_status_event()) {
+                        return;
+                    }
+                }
+                // Closed: drop the receiver or select re-polls it forever.
+                Err(RecvError::Closed) => refs = None,
+            },
             _ = tick.tick() => {
                 if !send(Ok(Event::default().comment("ping"))) {
                     return;
@@ -5292,6 +5384,23 @@ async fn forward_events(
             }
         }
     }
+}
+
+/// One PR-chip refresh broadcast, or never when the stream has no such
+/// receiver (the plain non-web SSE stream passes `None`).
+async fn next_ref_update(
+    refs: &mut Option<broadcast::Receiver<Arc<HashSet<String>>>>,
+) -> Result<Arc<HashSet<String>>, RecvError> {
+    match refs {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// `event: refs-status` — this session's PR chips changed; the bare frame
+/// (`data: {}`) is the signal, the frontend re-reads them.
+fn refs_status_event() -> Result<Event, Error> {
+    Ok(Event::default().event("refs-status").data("{}"))
 }
 
 fn snapshot_event(events: &[AgentEvent]) -> Result<Event, Error> {
@@ -10163,6 +10272,232 @@ model = "deepseek-chat"
         assert_eq!(seen["state_line"], "可合", "the line is unchanged: {seen}");
     }
 
+    /// A whole-table manual refresh batches its PRs and issues into ONE
+    /// mixed GraphQL call (stacks keep their single whole-stack REST read,
+    /// plain links stay statusless), while `?url=` keeps the detailed
+    /// single-link retry path.
+    #[cfg(all(feature = "sqlite", unix))]
+    #[tokio::test]
+    async fn refs_status_full_refresh_batches_mixed_prs_and_issues() {
+        use tower::util::ServiceExt;
+        let temp = tempfile::tempdir().unwrap();
+        let state = sqlite_app_state("sekrit", temp.path()).await;
+        let store = SessionStore::connect_meta(state.factory.backend(), state.factory.root())
+            .await
+            .unwrap();
+        store
+            .create_meta(
+                state.factory.root(),
+                "batched-status",
+                Some("m"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let pr_url = "https://github.com/manual-server/widget/pull/1";
+        let issue_url = "https://github.com/manual-server/widget/issues/2";
+        let stack_url = "https://github.com/manual-server/widget/stack/3";
+        let plain_url = "https://example.org/docs/x";
+        for (kind, url) in [
+            ("pr", pr_url),
+            ("issue", issue_url),
+            ("stack", stack_url),
+            ("link", plain_url),
+        ] {
+            store
+                .add_ref(state.factory.root(), "batched-status", kind, url)
+                .await
+                .unwrap();
+        }
+        let flat = serde_json::json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "mergedAt": null,
+            "title": "Batch me",
+            "reviewDecision": null,
+            "mergeStateStatus": "CLEAN",
+            "headRefOid": "255e5c0deadbeefcafe",
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"__typename": "StatusContext", "state": "SUCCESS"}
+            ],
+            "additions": 1,
+            "deletions": 0,
+            "changedFiles": 1
+        });
+        let pr_node = serde_json::json!({
+            "state": "OPEN",
+            "isDraft": false,
+            "mergedAt": null,
+            "title": "Batch me",
+            "reviewDecision": null,
+            "mergeStateStatus": "CLEAN",
+            "headRefOid": "255e5c0deadbeefcafe",
+            "additions": 1,
+            "deletions": 0,
+            "changedFiles": 1,
+            "reviewThreads": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": []
+            },
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+                "pageInfo": {"hasNextPage": false},
+                "nodes": [
+                    {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                    {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                    {"__typename": "StatusContext", "context": "ci/unit", "state": "SUCCESS"}
+                ]
+            }}}}]}
+        });
+        let batch_doc = serde_json::json!({"data": {
+            "p0": {"pullRequest": pr_node},
+            "p1": {"issue": {"state": "CLOSED", "title": "Issue title"}}
+        }});
+        let stack_doc = serde_json::json!({
+            "number": 3,
+            "open": true,
+            "pull_requests": [{
+                "number": 3,
+                "state": "open",
+                "draft": false,
+                "merged_at": null,
+                "head": {"ref": "fix/3"}
+            }]
+        });
+        let thread_doc = serde_json::json!({"data": {"repository": {"pullRequest": {
+            "reviewThreads": {
+                "pageInfo": {"hasNextPage": false, "endCursor": null},
+                "nodes": []
+            }
+        }}}});
+        let log = temp.path().join("gh.log");
+        let script = temp.path().join("gh");
+        let body = format!(
+            "printf '%s\\n' \"$*\" >> '{log}'\ncase \"$*\" in\n  *stacks/3*) cat <<'EOF'\n{stack_doc}\nEOF\n    ;;\n  *\"pr view\"*) cat <<'EOF'\n{flat}\nEOF\n    ;;\n  *RefThreads*) printf 'HTTP/2.0 200 OK\\r\\n\\r\\n%s' '{thread_doc}'\n    ;;\n  *) cat <<'EOF'\n{batch_doc}\nEOF\n    ;;\nesac",
+            log = log.display(),
+        );
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _gh = crate::link_status::GhProgramGuard::arm(&script.display().to_string());
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions/batched-status/refs/status?refresh=1")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let statuses = view["statuses"].as_object().expect("statuses object");
+        assert_eq!(statuses.len(), 3, "plain link has no status entry: {view}");
+        assert_eq!(view["statuses"][pr_url]["state"], crate::link_status::READY);
+        assert_eq!(view["statuses"][pr_url]["additions"], 1);
+        assert_eq!(
+            view["statuses"][issue_url]["state"],
+            crate::link_status::CLOSED
+        );
+        assert_eq!(view["statuses"][issue_url]["title"], "Issue title");
+        assert_eq!(
+            view["statuses"][stack_url]["state"],
+            crate::link_status::OPEN
+        );
+        let args = std::fs::read_to_string(&log).unwrap();
+        let calls: Vec<&str> = args.lines().collect();
+        assert_eq!(calls.len(), 2, "one stack read and one mixed batch call");
+        assert!(
+            calls.iter().any(|line| line.contains("stacks/3")),
+            "{calls:?}"
+        );
+        let batch = calls
+            .iter()
+            .find(|line| line.contains("StatusBatchRefresh"))
+            .unwrap_or_else(|| panic!("no mixed batch call: {calls:?}"));
+        // One mixed batch call carries both link variables; the GraphQL
+        // field spelling itself is covered by link_status's batch tests.
+        for expected in ["owner0=manual-server", "owner1=manual-server"] {
+            assert!(batch.contains(expected), "missing {expected} in {batch}");
+        }
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|line| line.contains("StatusBatchRefresh"))
+                .count(),
+            1,
+            "PR and issue share one batch call"
+        );
+
+        // The per-link retry still uses the old detailed single-PR path and
+        // touches only the requested URL.
+        std::fs::write(&log, "").unwrap();
+        let encoded: String = pr_url
+            .chars()
+            .map(|c| match c {
+                ':' => "%3A".to_owned(),
+                '/' => "%2F".to_owned(),
+                _ => c.to_string(),
+            })
+            .collect();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/sessions/batched-status/refs/status?refresh=1&url={encoded}"
+                    ))
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let view: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            view["statuses"].as_object().map(|rows| rows.len()),
+            Some(1),
+            "a per-link retry answers only that URL: {view}"
+        );
+        assert_eq!(view["statuses"][pr_url]["state"], crate::link_status::READY);
+        let args = std::fs::read_to_string(&log).unwrap();
+        let calls: Vec<&str> = args.lines().collect();
+        assert_eq!(
+            calls.len(),
+            2,
+            "detailed PR view + one thread page: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|line| line.contains("pr view")),
+            "single retry reads the detailed PR view: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|line| line.contains("RefThreads")),
+            "single retry walks review threads: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|line| !line.contains("StatusBatchRefresh")),
+            "a per-link retry is never sent through the batch: {calls:?}"
+        );
+    }
+
     /// A STACK link answers with its layers: `refs[]` (the sidebar's list) has
     /// no room for them and no use for them, so the chip's `/refs/status` is
     /// the ONE read that carries them, in the stack's own order (bottom → top).
@@ -14828,6 +15163,7 @@ model = "deepseek-chat"
             state.shutdown.subscribe(),
             tx,
             false,
+            None,
         ));
 
         // Frame order: snapshot + status first, then the lag resync + a
@@ -14888,6 +15224,7 @@ model = "deepseek-chat"
             shutdown,
             tx,
             false,
+            None,
         ));
         tokio::time::timeout(std::time::Duration::from_secs(2), task)
             .await
@@ -14919,6 +15256,7 @@ model = "deepseek-chat"
             shutdown_rx,
             tx,
             false,
+            None,
         ));
 
         // 流活着：初始 snapshot + status 两帧先到（session_events 的既定
@@ -14941,6 +15279,74 @@ model = "deepseek-chat"
             rx.recv().await.is_none(),
             "SSE stream must be closed after shutdown"
         );
+    }
+
+    /// `refs-status` goes only to the web stream whose own id is in the
+    /// refreshed set, is re-sent once when lagging, and a closed refs sender
+    /// is dropped instead of spinning.
+    #[tokio::test]
+    async fn forward_events_emits_refs_status_for_this_session_only() {
+        let (handle, emitter, _commands) = crate::runner::session_test_channel();
+        let id = "web-refs".to_owned();
+        let session = live_session_with_handle(handle.clone());
+        let state = test_app_state("sekrit");
+        state.registry.insert(id.clone(), session.clone());
+        let (snapshot, live, status) = handle.attach();
+
+        let (refs_tx, refs_rx) = broadcast::channel::<Arc<HashSet<String>>>(4);
+        let (tx, mut rx) = mpsc::channel::<Result<Event, Error>>(16);
+        let task = tokio::spawn(forward_events(
+            state.clone(),
+            id.clone(),
+            snapshot_event(&tail_snapshot(snapshot)).unwrap(),
+            live,
+            status,
+            handle.downgrade(),
+            state.shutdown.subscribe(),
+            tx,
+            true,
+            Some(refs_rx),
+        ));
+        // Frame order: snapshot, then status.
+        let first = event_to_text(rx.recv().await.unwrap().unwrap()).await;
+        assert!(first.contains("event: snapshot"), "{first}");
+        let second = event_to_text(rx.recv().await.unwrap().unwrap()).await;
+        assert!(second.contains("event: status"), "{second}");
+
+        let others: Arc<HashSet<String>> = Arc::new(HashSet::from(["other".to_owned()]));
+        // Another session's refresh emits nothing, so the next frame is this
+        // session's.
+        refs_tx.send(others.clone()).unwrap();
+        refs_tx.send(Arc::new(HashSet::from([id.clone()]))).unwrap();
+        let third = event_to_text(rx.recv().await.unwrap().unwrap()).await;
+        assert!(third.contains("event: refs-status"), "{third}");
+        assert!(third.contains("data: {}"), "{third}");
+
+        // Capacity 4 and 8 sends with no recv in between: Lagged re-sends once.
+        for _ in 0..8 {
+            refs_tx.send(others.clone()).unwrap();
+        }
+        let fourth = event_to_text(rx.recv().await.unwrap().unwrap()).await;
+        assert!(
+            fourth.contains("event: refs-status"),
+            "lag must re-send once:\n{fourth}"
+        );
+
+        // Closed refs sender: dropped, and the stream keeps serving.
+        drop(refs_tx);
+        emitter.emit(AgentEvent::Notice("after-close".into()));
+        let fifth = event_to_text(rx.recv().await.unwrap().unwrap()).await;
+        assert!(fifth.contains("event: Notice"), "{fifth}");
+
+        drop(rx);
+        state.registry.remove(&id);
+        drop(session);
+        drop(handle);
+        drop(emitter);
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("forward_events must exit once the session is gone")
+            .expect("forward_events task must not panic");
     }
 
     /// M5 contract (frontend): each live SSE frame must pair the CamelCase
@@ -16277,7 +16683,7 @@ model = "deepseek-chat"
             if let Some(crate::runner::SessionCommand::WatchRefs { reply }) = commands.recv().await
             {
                 // A failed send just means the endpoint hung up.
-                let _ = reply.send(answer);
+                let _ = reply.reply.send(answer);
             }
         });
         state
@@ -16301,11 +16707,19 @@ model = "deepseek-chat"
     }
 
     async fn wake_refs(state: Arc<AppState>, id: &str) -> (StatusCode, serde_json::Value) {
+        wake_refs_query(state, id, "").await
+    }
+
+    async fn wake_refs_query(
+        state: Arc<AppState>,
+        id: &str,
+        query: &str,
+    ) -> (StatusCode, serde_json::Value) {
         use tower::util::ServiceExt;
         let response = router(state)
             .oneshot(
                 Request::builder()
-                    .uri(format!("/api/sessions/{id}/refs/watch"))
+                    .uri(format!("/api/sessions/{id}/refs/watch{query}"))
                     .method("POST")
                     .header(header::AUTHORIZATION, "Bearer sekrit")
                     .body(Body::empty())
@@ -16390,6 +16804,48 @@ model = "deepseek-chat"
         assert_eq!(
             view,
             serde_json::json!({ "state": "rate-limited", "until": 1_800_000_000 })
+        );
+    }
+
+    #[tokio::test]
+    async fn refs_watch_wait_distinguishes_failure_and_partial_completion() {
+        use crate::ref_watch::{CheckResult, Wake};
+        let state = jsonl_app_state("sekrit");
+        live_session_answering(&state, "storage", Some(Wake::ListFailed));
+        let (status, view) = wake_refs_query(state.clone(), "storage", "?wait=1").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(view["error"].as_str().unwrap().contains("未执行检查"));
+
+        let (handle, _emitter, mut commands) = crate::runner::session_test_channel();
+        state
+            .registry
+            .insert("waiting".into(), live_session_with_handle(handle));
+        let request =
+            tokio::spawn(async move { wake_refs_query(state, "waiting", "?wait=1").await });
+        let Some(crate::runner::SessionCommand::WatchRefs { reply }) = commands.recv().await else {
+            panic!("missing check command");
+        };
+        reply.reply.send(Some(Wake::Polled)).unwrap();
+        tokio::task::yield_now().await;
+        assert!(!request.is_finished(), "admission is not completion");
+        reply
+            .completion
+            .unwrap()
+            .send(CheckResult {
+                checked: 2,
+                baselines: 1,
+                failed: 1,
+                changed: true,
+                until: None,
+            })
+            .unwrap();
+        let (status, view) = request.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            view,
+            serde_json::json!({
+                "state": "partial", "checked": 2, "baselines": 1, "failed": 1, "changed": true,
+            })
         );
     }
 

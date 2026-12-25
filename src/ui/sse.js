@@ -212,6 +212,10 @@ function connectSSE(id, wsId, epoch, webAttach) {
     // 深链 attempt 已完成（live 流建立）：清标记
     state.deepLink.probing = false;
     state.deepLink.attemptEpoch = -1;
+    // Web SSE 已订阅服务端刷新信号：补读一次 cache-only，覆盖首开缓存读早于
+    // 订阅、断线重连/restartTransport 不调 fetchChatRefs 漏掉的 refs-status；
+    // refs 未加载则由原 fetchChatRefs 读，手动刷新在途则由入口合并等待结束。
+    void requestChatRefStatusCatchUp(id);
     return readSSEStream(res.body.getReader(), id, wsId, epoch, ctrl, connGen);
   }).then(() => {
     // 正常结束（后端关闭流）→ 按断线处理
@@ -656,6 +660,13 @@ function handleSSEBlock(block, id, wsId, epoch, connGen) {
     return;
   }
   if (id !== state.sessionId) return;  // 已切换会话
+  if (eventName === "refs-status") {
+    // 缓存刷新信号（data `{}` 仅作提示，不按 Notice 解析）：只对当前会话的
+    // 当前 workspace 读缓存；不 refresh=1、不唤醒 watch、不轮询，手动刷新
+    // 在途时由入口合并到刷新结束后补读。
+    void requestChatRefStatusCatchUp(id);
+    return;
+  }
   if (eventName === "resync") {
     // Lag 追平：后端重发完整事件日志（AgentEvent 数组，{type,data} 形状）。
     // 与 snapshot 不同，无论初始渲染来源都强制整体替换 transcript。

@@ -24651,87 +24651,9 @@ async fn aborting_the_session_aborts_its_pr_watcher() {
 #[tokio::test]
 async fn a_watched_pr_transition_starts_exactly_one_automatic_turn() {
     use crate::ref_watch::{DISCLAIMER, HEADER};
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    // The fake GitHub CLI: one PR (#27) with two checks. The mode file is
-    // flipped by the test after the baseline poll; a request carrying the
-    // current ETag answers 304 so later polls stay silent.
-    let script = root.join("gh-fake");
-    std::fs::write(
-        &script,
-        format!(
-            r#"#!/bin/sh
-dir='{root}'
-path=''
-etag=''
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -H)
-      shift
-      case "$1" in
-        If-None-Match:*) etag=$(printf '%s' "$1" | sed 's/^If-None-Match: *//') ;;
-      esac
-      ;;
-    -f)
-      # The one GraphQL read: its body is the query, so the endpoint that
-      # follows it names the request.
-      shift
-      ;;
-    api|-i|--hostname|github.com|--method|GET) ;;
-    *) path="$1" ;;
-  esac
-  shift
-done
-printf '%s\n' "$path" >> "$dir/requests"
-mode=$(cat "$dir/mode")
-case "$path" in
-  repos/acme/widget/pulls/27)
-    case "$mode" in red) current=pr-red ;; *) current=pr-green ;; esac
-    body='{{"state":"OPEN","merged":false,"head":{{"sha":"abc123"}}}}'
-    ;;
-  repos/acme/widget/commits/abc123/check-runs*)
-    case "$mode" in
-      red) current=checks-red; body='{{"check_runs":[{{"name":"build","status":"COMPLETED","conclusion":"FAILURE"}},{{"name":"test","status":"COMPLETED","conclusion":"FAILURE"}}]}}' ;;
-      *) current=checks-green; body='{{"check_runs":[{{"name":"build","status":"COMPLETED","conclusion":"SUCCESS"}},{{"name":"test","status":"COMPLETED","conclusion":"SUCCESS"}}]}}' ;;
-    esac
-    ;;
-  repos/acme/widget/commits/abc123/status*)
-    current=status
-    body='{{"statuses":[]}}'
-    ;;
-  repos/acme/widget/pulls/27/reviews*)
-    current=reviews
-    body='[]'
-    ;;
-  repos/acme/widget/issues/27/comments*|repos/acme/widget/pulls/27/comments*)
-    current=comments
-    body='[]'
-    ;;
-  graphql)
-    # The aggregate review decision, which GitHub publishes only here. It has
-    # no validator, so the request never carries an ETag.
-    current=decision
-    body='{{"data":{{"repository":{{"pullRequest":{{"reviewDecision":null}}}}}}}}'
-    ;;
-  *)
-    printf 'HTTP/2.0 404 Not Found\r\n\r\n'
-    exit 1
-    ;;
-esac
-if [ "$etag" = "$current" ]; then
-  printf 'HTTP/2.0 304 Not Modified\r\n\r\n'
-  exit 1
-fi
-printf 'HTTP/2.0 200 OK\r\nEtag: %s\r\n\r\n%s' "$current" "$body"
-"#,
-            root = root.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::write(root.join("mode"), "green").unwrap();
+    let script = check_now_gh_with(root, &["build", "test"]);
 
     let session = std::sync::Arc::new(tokio::sync::Mutex::new(
         crate::session_sqlite::SqliteSession::connect(":memory:", "workspace", "watch-e2e")
@@ -24787,23 +24709,22 @@ printf 'HTTP/2.0 200 OK\r\nEtag: %s\r\n\r\n%s' "$current" "$body"
     let (_, mut events, _status) = handle.attach();
     let mut task = runner.start(None);
 
-    manual_check(&handle).await;
-    // Baseline: the main document, the aggregate decision, and the PR's
-    // reviews.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let requests = || {
-        std::fs::read_to_string(root.join("requests"))
-            .unwrap_or_default()
-            .lines()
-            .count()
-    };
-    while requests() < 5 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the watcher never completed its baseline poll"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    // Wait for the actual baseline, not just admission or a shell log line.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let wake = handle.request_ref_check(Some(tx)).unwrap().await.unwrap();
+    assert_eq!(wake, Some(crate::ref_watch::Wake::Polled));
+    let baseline = tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (baseline.checked, baseline.baselines, baseline.failed),
+        (1, 1, 0)
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("requests")).unwrap(),
+        "graphql\n"
+    );
     std::fs::write(root.join("mode"), "red").unwrap();
     manual_check(&handle).await;
 
@@ -24869,15 +24790,37 @@ printf 'HTTP/2.0 200 OK\r\nEtag: %s\r\n\r\n%s' "$current" "$body"
     task.abort();
 }
 
-/// The fake `gh` behind the "check now" tests: one PR (#27) whose single check
-/// is green while `<root>/mode` says `green` and red when it says `red`, with
-/// the ETag revalidation every poll depends on. Each invocation appends its
-/// path to `<root>/requests`, which is what these tests count.
+/// The one grouped read includes the head, checks, reviews and threads.
+/// Later comment requests independently revalidate their own ETags.
 #[cfg(all(unix, feature = "sqlite"))]
 fn check_now_gh(root: &std::path::Path) -> std::path::PathBuf {
+    check_now_gh_with(root, &["build"])
+}
+
+#[cfg(all(unix, feature = "sqlite"))]
+fn check_now_gh_with(root: &std::path::Path, checks: &[&str]) -> std::path::PathBuf {
+    use serde_json::json;
     use std::os::unix::fs::PermissionsExt;
 
     let script = root.join("gh-check-now");
+    for (mode, conclusion) in [("green", "SUCCESS"), ("red", "FAILURE")] {
+        let nodes: Vec<_> = checks.iter().map(|name| json!({
+            "__typename":"CheckRun", "name":name, "status":"COMPLETED", "conclusion":conclusion
+        })).collect();
+        let empty = json!({"pageInfo":{"hasNextPage":false}, "nodes":[]});
+        let pr = json!({
+            "state":"OPEN", "headRefOid":"abc123", "reviewDecision":null,
+            "reviews":empty, "reviewThreads":empty,
+            "commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{
+                "pageInfo":{"hasNextPage":false},"nodes":nodes
+            }}}}]}
+        });
+        std::fs::write(
+            root.join(mode),
+            json!({"data":{"p0":{"pullRequest":pr}}}).to_string(),
+        )
+        .unwrap();
+    }
     std::fs::write(
         &script,
         format!(
@@ -24899,26 +24842,14 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-printf '%s\n' "$path" >> "$dir/requests"
 mode=$(cat "$dir/mode")
+printf '%s\n' "$path" >> "$dir/requests"
 case "$path" in
-  repos/acme/widget/pulls/27)
-    case "$mode" in red) current=pr-red ;; *) current=pr-green ;; esac
-    body='{{"state":"OPEN","merged":false,"head":{{"sha":"abc123"}}}}'
-    ;;
-  repos/acme/widget/commits/abc123/check-runs*)
-    case "$mode" in
-      red) current=checks-red; body='{{"check_runs":[{{"name":"build","status":"COMPLETED","conclusion":"FAILURE"}}]}}' ;;
-      *) current=checks-green; body='{{"check_runs":[{{"name":"build","status":"COMPLETED","conclusion":"SUCCESS"}}]}}' ;;
-    esac
-    ;;
-  repos/acme/widget/commits/abc123/status*) current=status; body='{{"statuses":[]}}' ;;
-  repos/acme/widget/pulls/27/reviews*) current=reviews; body='[]' ;;
   repos/acme/widget/issues/27/comments*|repos/acme/widget/pulls/27/comments*)
     current=comments; body='[]' ;;
   graphql)
     current=decision
-    body='{{"data":{{"repository":{{"pullRequest":{{"reviewDecision":null}}}}}}}}'
+    body=$(cat "$dir/$mode")
     ;;
   *)
     printf 'HTTP/2.0 404 Not Found\r\n\r\n'
@@ -25130,7 +25061,11 @@ async fn a_dropped_check_reply_does_not_start_gh() {
     let store = check_now_store(&session, root).await;
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let (reply, expired) = tokio::sync::oneshot::channel();
-    tx.send(reply).unwrap();
+    tx.send(crate::ref_watch::WatchRequest {
+        reply,
+        completion: None,
+    })
+    .unwrap();
     drop(expired);
     drop(tx);
     crate::ref_watch::watch(

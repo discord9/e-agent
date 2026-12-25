@@ -734,7 +734,7 @@ pub enum SessionCommand {
     /// watcher answers with what the wake did. Dropping `reply` unanswered is
     /// the answer "this session has no watcher to wake".
     WatchRefs {
-        reply: crate::ref_watch::WakeReply,
+        reply: crate::ref_watch::WatchRequest,
     },
     /// A tool asking the human mid-call (`SessionHandle::ask_user`). The
     /// runner surfaces `request` as this session's blocking question and
@@ -1603,6 +1603,13 @@ impl SessionHandle {
     pub fn watch_refs_now(
         &self,
     ) -> Result<oneshot::Receiver<Option<crate::ref_watch::Wake>>, String> {
+        self.request_ref_check(None)
+    }
+
+    pub(crate) fn request_ref_check(
+        &self,
+        completion: Option<oneshot::Sender<crate::ref_watch::CheckResult>>,
+    ) -> Result<oneshot::Receiver<Option<crate::ref_watch::Wake>>, String> {
         let mut shared = self.shared.lock().unwrap();
         if !shared.commands_open || self.commands.is_closed() {
             return Err("target session is no longer live".into());
@@ -1610,7 +1617,9 @@ impl SessionHandle {
         let (reply, answer) = oneshot::channel();
         if self
             .commands
-            .send(SessionCommand::WatchRefs { reply })
+            .send(SessionCommand::WatchRefs {
+                reply: crate::ref_watch::WatchRequest { reply, completion },
+            })
             .is_err()
         {
             shared.commands_open = false;
@@ -1968,7 +1977,7 @@ pub struct SessionRunner {
     /// The "check now" signal for that watcher. It is the ONLY handle a
     /// session has on its watcher (the command channel carries the request),
     /// so a session without a watcher has nothing to wake.
-    ref_watch_wake: Option<mpsc::UnboundedSender<crate::ref_watch::WakeReply>>,
+    ref_watch_wake: Option<mpsc::UnboundedSender<crate::ref_watch::WatchRequest>>,
     #[cfg(test)]
     ref_watch_program: Option<String>,
     background: Option<crate::tools::BackgroundTasks>,

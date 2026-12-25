@@ -50,9 +50,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-#[cfg(test)]
 use std::future::Future;
-#[cfg(test)]
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -60,7 +58,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::time::Instant;
 
 /// The GitHub notifications inbox: every link fallback, and the entry point
@@ -96,6 +94,11 @@ const SINCE_OVERLAP: chrono::TimeDelta = chrono::TimeDelta::seconds(10);
 /// The exact closing line of an automatic notifications Notice.
 const NOTICE_DISCLAIMER: &str =
     "——本消息由 GitHub 通知自动生成，不是用户发言；请据此判断并采取必要行动。";
+
+/// Bounded per-subscriber buffer of completed PR-link status refreshes. A
+/// slow SSE subscriber that lags misses at most whole batches and re-reads
+/// the cache-only status endpoint; production never buffers without bound.
+const REF_UPDATES_CAPACITY: usize = 16;
 
 /// First failure backoff; doubles per consecutive failure up to the cap.
 const BASE_ERROR_BACKOFF: Duration = Duration::from_secs(60);
@@ -219,6 +222,12 @@ pub type FetchFuture = Pin<Box<dyn Future<Output = GhReply> + Send + 'static>>;
 #[cfg(test)]
 pub type Fetcher = Arc<dyn Fn(String) -> FetchFuture + Send + Sync>;
 
+/// One batched link-status refresh future: answers the URLs written to cache.
+pub(crate) type RefreshFuture = Pin<Box<dyn Future<Output = Vec<String>> + Send>>;
+
+#[cfg(test)]
+pub(crate) type PrRefresher = Arc<dyn Fn(Vec<String>) -> RefreshFuture + Send + Sync>;
+
 /// Latest state of one notification thread (keyed by the raw thread id).
 struct ThreadEntry {
     item: NotificationItem,
@@ -312,10 +321,16 @@ impl Inner {
 pub struct GithubNotifications {
     enabled: bool,
     inner: Mutex<Inner>,
+    /// One batch per completed notification-driven PR status refresh: the
+    /// session ids whose delivered PR links were successfully cache-written.
+    /// Subscribed by the web SSE stream for `event: refs-status` signals.
+    ref_updates: broadcast::Sender<Arc<HashSet<String>>>,
     #[cfg(test)]
     fetcher: Option<Fetcher>,
     #[cfg(test)]
     mark_read_fetcher: Option<Fetcher>,
+    #[cfg(test)]
+    refresher: Mutex<Option<PrRefresher>>,
 }
 
 impl Default for GithubNotifications {
@@ -349,10 +364,13 @@ impl GithubNotifications {
                 delivery: None,
                 done: watch::channel(()).0,
             }),
+            ref_updates: broadcast::channel(REF_UPDATES_CAPACITY).0,
             #[cfg(test)]
             fetcher: None,
             #[cfg(test)]
             mark_read_fetcher: None,
+            #[cfg(test)]
+            refresher: Mutex::new(None),
         }
     }
 
@@ -368,6 +386,13 @@ impl GithubNotifications {
     /// combined with the released environment override).
     pub(crate) fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Subscribe to one batch per completed notification-driven PR link
+    /// status refresh. The batch carries exactly the session ids whose
+    /// delivered PR links were successfully written to the status cache.
+    pub(super) fn subscribe_ref_updates(&self) -> broadcast::Receiver<Arc<HashSet<String>>> {
+        self.ref_updates.subscribe()
     }
 
     /// Install the server-owned sink that receives one batch of new automatic
@@ -441,6 +466,24 @@ impl GithubNotifications {
     #[cfg(not(test))]
     async fn fetch_mark_read(&self, last_read_at: String) -> GhReply {
         fetch_gh_mark_read(last_read_at).await
+    }
+
+    /// One batched link-status refresh for the canonical PR URLs a delivery
+    /// pass accepted; answers the URLs whose status was written to the cache.
+    async fn refresh_prs(&self, urls: Vec<String>) -> Vec<String> {
+        #[cfg(test)]
+        {
+            let refresher = self.refresher.lock().unwrap().clone();
+            match refresher {
+                Some(refresher) => refresher(urls).await,
+                // Unit tests without a fixture never run the real command.
+                None => Vec::new(),
+            }
+        }
+        #[cfg(not(test))]
+        {
+            crate::link_status::refresh_notification_prs(&urls).await
+        }
     }
 
     /// Answer one `POST` (or `GET`) `/api/github/notifications`.
@@ -1262,12 +1305,17 @@ struct PendingSession {
 }
 
 /// Retained events for live, admitting main sessions whose `list_refs` failed
-/// during a delivery pass. Owned by the delivery task for its lifetime (never
-/// static or thread-local), keyed by session id and cleared on resolution,
-/// session exit/replacement, shutdown, or client-channel close.
+/// during a delivery pass, plus delivered PR links awaiting a status refresh.
+/// Owned by the delivery task for its lifetime (never static or thread-local),
+/// keyed by session id and cleared on resolution, session exit/replacement,
+/// shutdown, or client-channel close.
 #[derive(Default)]
 pub(crate) struct PendingDeliveries {
     sessions: HashMap<String, PendingSession>,
+    /// Canonical PR URL -> every live main session that accepted a notice
+    /// naming it. Accumulates (map/set dedupe) while a refresh is in flight and
+    /// is taken when the next refresh starts.
+    refresh_prs: HashMap<String, HashSet<String>>,
 }
 
 impl PendingDeliveries {
@@ -1277,6 +1325,7 @@ impl PendingDeliveries {
 
     fn clear(&mut self) {
         self.sessions.clear();
+        self.refresh_prs.clear();
     }
 
     /// Remove and return retained events for the SAME live instance. An
@@ -1335,6 +1384,29 @@ fn matched_events<'a>(
         return Vec::new();
     }
     events.filter(|event| keys.contains(&event.link)).collect()
+}
+
+/// Record the canonical PR links a live main session just accepted a notice
+/// for, mapping each URL to every session that received it in this pass.
+/// Issues (and non-PR links) have no PR status to refresh and are skipped.
+fn collect_refresh_prs(
+    pending: &mut PendingDeliveries,
+    session_id: &str,
+    matched: &[&AutomaticEvent],
+) {
+    for event in matched {
+        let Some((kind, url)) = normalized_pr_issue(&event.link) else {
+            continue;
+        };
+        if kind != "pr" {
+            continue;
+        }
+        pending
+            .refresh_prs
+            .entry(url)
+            .or_default()
+            .insert(session_id.to_owned());
+    }
 }
 
 /// Deliver one fresh snapshot's new automatic events to every currently live,
@@ -1404,6 +1476,7 @@ pub(crate) async fn deliver_batch(
         let text = render_notice(&matched);
         if session.handle.submit_automatic_notice(text) {
             delivered += 1;
+            collect_refresh_prs(pending, &session_id, &matched);
             for event in &matched {
                 delivered_pairs.push((event.id.clone(), event.version.clone()));
             }
@@ -1455,7 +1528,7 @@ pub(crate) async fn retry_pending(
     let mut delivered_pairs: Vec<(String, String)> = Vec::new();
     for (session_id, entry) in entries {
         if shutdown.has_changed().unwrap_or(true) {
-            pending.sessions.clear();
+            pending.clear();
             return;
         }
         let Some(current) = state.registry.get(&session_id) else {
@@ -1473,7 +1546,7 @@ pub(crate) async fn retry_pending(
         }
         let links_result = current.store.list_refs(root, &session_id).await;
         if shutdown.has_changed().unwrap_or(true) {
-            pending.sessions.clear();
+            pending.clear();
             return;
         }
         let still_active = state
@@ -1495,11 +1568,12 @@ pub(crate) async fn retry_pending(
             continue; // the link was removed (or never present): no backfill
         }
         if shutdown.has_changed().unwrap_or(true) {
-            pending.sessions.clear();
+            pending.clear();
             return;
         }
         let text = render_notice(&matched);
         if current.handle.submit_automatic_notice(text) {
+            collect_refresh_prs(pending, &session_id, &matched);
             for event in &matched {
                 delivered_pairs.push((event.id.clone(), event.version.clone()));
             }
@@ -1512,6 +1586,14 @@ pub(crate) async fn retry_pending(
     pending.sessions = keep;
 }
 
+/// The single in-flight notification PR status refresh owned by the delivery
+/// task: its future is polled by `run_delivery`'s select (no spawned task) and
+/// dropped with the task on shutdown.
+struct InFlightRefresh {
+    matched: HashMap<String, HashSet<String>>,
+    future: RefreshFuture,
+}
+
 /// Server-owned delivery task: drains fresh-snapshot batches into live
 /// sessions, retries sessions whose refs read failed, and exits (cancelling an
 /// in-progress scan/delivery) with the shutdown watch received BEFORE spawn.
@@ -1521,13 +1603,27 @@ pub(crate) async fn run_delivery(
     mut shutdown: watch::Receiver<()>,
 ) {
     let mut pending = PendingDeliveries::default();
+    let mut refresh: Option<InFlightRefresh> = None;
     let mut retry_at: Option<tokio::time::Instant> = None;
     enum Wake {
         Batch(Vec<AutomaticEvent>),
         Retry,
+        Refreshed(Vec<String>),
         Shutdown,
     }
     loop {
+        // Start a batched refresh only when none is in flight; while a query
+        // is unfinished, later deliveries keep accumulating (deduped) in
+        // `pending.refresh_prs` for the following batch.
+        if refresh.is_none() && !pending.refresh_prs.is_empty() {
+            let matched = std::mem::take(&mut pending.refresh_prs);
+            let urls: Vec<String> = matched.keys().cloned().collect();
+            let notifications = state.github_notifications.clone();
+            refresh = Some(InFlightRefresh {
+                matched,
+                future: Box::pin(async move { notifications.refresh_prs(urls).await }),
+            });
+        }
         if pending.is_empty() {
             retry_at = None;
         } else if retry_at.is_none() {
@@ -1537,6 +1633,12 @@ pub(crate) async fn run_delivery(
         let wake = tokio::select! {
             biased;
             _ = shutdown.changed() => Wake::Shutdown,
+            refreshed = async {
+                match refresh.as_mut() {
+                    Some(job) => job.future.as_mut().await,
+                    None => std::future::pending::<Vec<String>>().await,
+                }
+            } => Wake::Refreshed(refreshed),
             batch = batches.recv() => match batch {
                 Some(batch) => Wake::Batch(batch),
                 None => Wake::Shutdown,
@@ -1550,8 +1652,25 @@ pub(crate) async fn run_delivery(
         };
         match wake {
             Wake::Shutdown => {
+                // Dropping `refresh` cancels the in-flight refresh future.
                 pending.clear();
                 break;
+            }
+            Wake::Refreshed(refreshed) => {
+                if let Some(job) = refresh.take() {
+                    let mut sessions = HashSet::new();
+                    for url in &refreshed {
+                        if let Some(ids) = job.matched.get(url) {
+                            sessions.extend(ids.iter().cloned());
+                        }
+                    }
+                    if !sessions.is_empty() {
+                        let _ = state
+                            .github_notifications
+                            .ref_updates
+                            .send(Arc::new(sessions));
+                    }
+                }
             }
             Wake::Batch(batch) => {
                 let work_shutdown = shutdown.clone();
@@ -4082,5 +4201,289 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         notifications.query().await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn link_event(id: &str, link: &str) -> AutomaticEvent {
+        AutomaticEvent {
+            id: id.to_owned(),
+            version: "2099-05-01T00:00:00Z".to_owned(),
+            link: link.to_owned(),
+            subject: format!("PR acme/widget {id}"),
+            reason: "被提及",
+            updated_at: "2099-05-01T00:00:00Z".to_owned(),
+        }
+    }
+
+    #[test]
+    fn refresh_collection_maps_only_canonical_pr_links_to_delivering_sessions() {
+        let mut pending = PendingDeliveries::default();
+        let pr = link_event("five", "https://github.com/Acme/Widget/pulls/5");
+        let other_pr = link_event("six", "https://github.com/acme/widget/pull/6");
+        let issue = link_event("seven", "https://github.com/acme/widget/issues/7");
+        collect_refresh_prs(&mut pending, "s1", &[&pr, &issue]);
+        collect_refresh_prs(&mut pending, "s2", &[&pr]);
+        collect_refresh_prs(&mut pending, "s3", &[&other_pr]);
+        collect_refresh_prs(&mut pending, "s2", &[&pr]);
+        assert_eq!(
+            pending
+                .refresh_prs
+                .get("https://github.com/acme/widget/pull/5"),
+            Some(&HashSet::from(["s1".to_owned(), "s2".to_owned()]))
+        );
+        assert_eq!(
+            pending
+                .refresh_prs
+                .get("https://github.com/acme/widget/pull/6"),
+            Some(&HashSet::from(["s3".to_owned()]))
+        );
+        assert_eq!(
+            pending.refresh_prs.len(),
+            2,
+            "canonical PR URLs only: the issue has no PR status to refresh"
+        );
+        pending.clear();
+        assert!(
+            pending.refresh_prs.is_empty(),
+            "clearing pending work drops unrefreshed PR links too"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn thread_item(id: &str, link: &str) -> NotificationItem {
+        NotificationItem {
+            id: id.to_owned(),
+            repo: "acme/widget".to_owned(),
+            title: "Title".to_owned(),
+            reason: "mention".to_owned(),
+            kind: "PullRequest".to_owned(),
+            url: link.to_owned(),
+            updated_at: "2099-05-01T00:00:00Z".to_owned(),
+            delivered: false,
+            delivery_pending: false,
+            raw: Value::Null,
+        }
+    }
+
+    /// Notifications cache whose tracked threads let `record_delivery_attempt`
+    /// mark each event as delivered, so a test can observe delivery progress.
+    #[cfg(feature = "sqlite")]
+    fn notifications_tracking(entries: &[(&str, &str)]) -> Arc<GithubNotifications> {
+        let notifications = Arc::new(GithubNotifications::default());
+        let mut inner = notifications.inner.lock().unwrap();
+        for &(id, link) in entries {
+            inner
+                .threads
+                .insert(id.to_owned(), ThreadEntry::new(thread_item(id, link), true));
+        }
+        drop(inner);
+        notifications
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn thread_delivered(notifications: &GithubNotifications, id: &str) -> bool {
+        notifications
+            .inner
+            .lock()
+            .unwrap()
+            .threads
+            .get(id)
+            .is_some_and(|entry| entry.delivered)
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn delivery_state(
+        root: &std::path::Path,
+        notifications: Arc<GithubNotifications>,
+        links: &[&str],
+    ) -> (
+        Arc<crate::server::AppState>,
+        crate::runner::TestSessionEmitter,
+        mpsc::UnboundedReceiver<crate::runner::SessionCommand>,
+    ) {
+        let backend = crate::config::SessionBackend::Sqlite {
+            path: Some(root.join("sessions.db").display().to_string()),
+        };
+        let store = crate::session_store::SessionStore::connect(&backend, root, "notify-session")
+            .await
+            .unwrap();
+        for link in links {
+            store
+                .add_ref(root, "notify-session", "pr", link)
+                .await
+                .unwrap();
+        }
+        let (handle, emitter, commands) = crate::runner::session_test_channel();
+        let workspace = crate::workspace::Workspace::new(root).unwrap();
+        let (_tools, background) = crate::tools::builtins(
+            workspace,
+            crate::config::SandboxPolicy::fixed(None),
+            false,
+            None,
+        );
+        let session = Arc::new(crate::server::LiveSession {
+            handle,
+            task: crate::runner::SessionTask::from_join_handle(tokio::spawn(async {})),
+            store,
+            background,
+            sessions: crate::delegate::Sessions::default(),
+            model_name: Mutex::new("test-model".into()),
+            role_name: None,
+            created_at: chrono::Utc::now(),
+            local_permit: None,
+        });
+        let factory = crate::session_factory::SessionFactory::test_factory_with_backend(
+            root.to_path_buf(),
+            backend,
+        );
+        let state = Arc::new(crate::server::AppState {
+            factory,
+            registry: Arc::new(crate::server::SessionRegistry::default()),
+            token: "sekrit".to_owned(),
+            meta_store: crate::session_store::SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(crate::server::SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: notifications,
+            list_read_store: tokio::sync::OnceCell::new(),
+            shutdown: watch::channel(()).0,
+        });
+        state.registry.insert("notify-session".into(), session);
+        (state, emitter, commands)
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn an_unfinished_refresh_does_not_block_later_deliveries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let pr5 = "https://github.com/acme/widget/pull/5";
+        let pr6 = "https://github.com/acme/widget/pull/6";
+        let notifications =
+            notifications_tracking(&[("five", pr5), ("six", pr6), ("six-again", pr6)]);
+        let calls = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let refresh_started = Arc::new(tokio::sync::Notify::new());
+        let release_refresh = Arc::new(tokio::sync::Notify::new());
+        let refresher: PrRefresher = {
+            let calls = calls.clone();
+            let refresh_started = refresh_started.clone();
+            let release_refresh = release_refresh.clone();
+            Arc::new(move |urls: Vec<String>| {
+                let calls = calls.clone();
+                let refresh_started = refresh_started.clone();
+                let release_refresh = release_refresh.clone();
+                Box::pin(async move {
+                    let first = {
+                        let mut calls = calls.lock().unwrap();
+                        calls.push(urls.clone());
+                        calls.len() == 1
+                    };
+                    if first {
+                        refresh_started.notify_one();
+                        release_refresh.notified().await;
+                    }
+                    urls
+                })
+            })
+        };
+        *notifications.refresher.lock().unwrap() = Some(refresher);
+        let mut updates = notifications.subscribe_ref_updates();
+        let (state, _emitter, _commands) =
+            delivery_state(root, notifications.clone(), &[pr5, pr6]).await;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let delivery = spawn_delivery(state.clone(), rx);
+
+        tx.send(vec![link_event("five", pr5)]).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), refresh_started.notified())
+            .await
+            .expect("the first refresh started");
+        assert!(thread_delivered(&notifications, "five"));
+
+        tx.send(vec![link_event("six", pr6), link_event("six-again", pr6)])
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !thread_delivered(&notifications, "six")
+                || !thread_delivered(&notifications, "six-again")
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a later notice is delivered while the refresh is unfinished");
+        assert_eq!(calls.lock().unwrap().len(), 1, "one refresh in flight");
+        assert!(updates.try_recv().is_err(), "nothing broadcast yet");
+
+        release_refresh.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let started = calls.lock().unwrap().len();
+                if started >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the accumulated PR links start the next refresh");
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls[0], vec![pr5.to_owned()]);
+            assert_eq!(
+                calls[1],
+                vec![pr6.to_owned()],
+                "links delivered during the query are deduped into one batch"
+            );
+        }
+        for _ in 0..2 {
+            let ids = tokio::time::timeout(Duration::from_secs(2), updates.recv())
+                .await
+                .expect("a completed refresh broadcasts its session ids")
+                .unwrap();
+            assert!(ids.contains("notify-session"));
+        }
+
+        let _ = state.shutdown.send(());
+        tokio::time::timeout(Duration::from_secs(2), delivery)
+            .await
+            .expect("the delivery task exits on shutdown")
+            .unwrap();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn shutdown_drops_an_in_flight_refresh_future() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let pr = "https://github.com/acme/widget/pull/5";
+        let notifications = notifications_tracking(&[("five", pr)]);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(tokio::sync::Notify::new());
+        let refresher: PrRefresher = {
+            let started = started.clone();
+            let dropped = dropped.clone();
+            Arc::new(move |_urls: Vec<String>| {
+                let started = started.clone();
+                let dropped = dropped.clone();
+                Box::pin(async move {
+                    let _probe = CancelProbe(dropped);
+                    started.notify_one();
+                    std::future::pending::<Vec<String>>().await
+                })
+            })
+        };
+        *notifications.refresher.lock().unwrap() = Some(refresher);
+        let (state, _emitter, _commands) = delivery_state(root, notifications, &[pr]).await;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let delivery = spawn_delivery(state.clone(), rx);
+        tx.send(vec![link_event("five", pr)]).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("refresh started");
+        let _ = state.shutdown.send(());
+        tokio::time::timeout(Duration::from_secs(2), dropped.notified())
+            .await
+            .expect("shutdown drops the in-flight refresh future");
+        tokio::time::timeout(Duration::from_secs(2), delivery)
+            .await
+            .expect("the delivery task exits on shutdown")
+            .unwrap();
     }
 }
