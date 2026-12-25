@@ -277,8 +277,12 @@ Use `/compact` in the TUI or `--repl` to manually summarize earlier history. The
 before a bounded tail of the most recent messages and appends a compaction entry (summary plus that
 retained tail) to the append-only session log; earlier messages stay persisted and visible in the
 TUI. The cut never splits a tool batch; in a fork, parent messages are only ever summarized.
-Subsequent model calls use the latest summary plus everything after it. With a configured model
-profile's context window, the agent also compacts automatically at 80% usage.
+Subsequent model calls use the latest summary plus everything after it. Compacting again keeps the
+earlier summary in context once and asks the model for a complete, standalone update covering that
+summary plus the newer messages, not a diff or a concatenation, retaining still-valid goals,
+constraints, decisions, file paths, verification results and unfinished work and correcting outdated
+facts. With a configured model profile's context window, the agent also compacts automatically at
+80% usage.
 
 ## Session goals
 
