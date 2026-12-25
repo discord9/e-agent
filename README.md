@@ -287,6 +287,23 @@ live continuation state (armed / waiting for background work / stopped: reason),
 and unit. The goal itself is durable; continuation is a separate, live-only driver and never changes the
 goal revision.
 
+Model-side the goal is a living document. `update_goal` can replace the whole progress text
+(`action: "progress"`) or edit it in place (`action: "edit"`, `field: "progress"`): either one exact
+`old`/`new` pair or an ordered `edits` array of exact literal replacements. Each `old` must match exactly
+once (overlapping occurrences count, so `aa` inside `aaa` is ambiguous), `new` may be empty to delete,
+and the edits are applied in order to one temporary copy, so a failed edit leaves the document and
+revision untouched. An edit bumps the revision once, and every successful non-`clear` update receipt
+returns the committed revision for the next check; `clear` commits the tombstone and returns no revision.
+
+`get_goal` is compact by default: id/revision, objective, status, progress, success criteria, the
+blocked reason when set, and continuation, plus an evidence count and a read hint — never the evidence
+history. `fields`
+selects a subset; evidence is paged in original order by including `"evidence"` with
+`evidence_offset`/`evidence_limit` (default 20, max 100) and following the explicit
+`evidence_next_offset`. The web `GET /api/sessions/{id}/goal` returns the committed snapshot; the CLI
+`/goal` line and the TUI goal bar are compact summaries (status, objective preview, revision,
+continuation), not a full snapshot display, and the complete snapshot lives in history.
+
 `/goal continue [BUDGET]` arms continuation for an ACTIVE goal only. An inactive or invalid command is
 never silent: queuing is not applying, so the runner answers at its next safe point with a real error.
 Accepted budgets are:
@@ -324,7 +341,7 @@ arming/stopping (never in model context, never per request, never inherited by a
 the state reads `stopped: interrupted by restart` and nothing is re-executed. State, remaining balance and
 stop reason are queryable through the shared session handle (REPL, TUI including attached subagents), the
 web `GET /api/sessions/{id}/goal` (`continuation` beside `goal`), SSE `GoalContinuation` frames (payload
-is the same object) and the model's `get_goal` tool (`continuation` beside the unchanged snapshot
+is the same object) and the model's `get_goal` tool (`continuation` is one of its default/selectable
 fields). The web UI goal bar stays one compact line; click it (or focus it and press Enter / Space) to
 expand the whole goal — objective, the latest progress, the blocked reason, every success criterion, the
 evidence collected so far — and click it again to collapse.
@@ -746,6 +763,8 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
   task.
 - Cancellation is a release, not a termination.
 - No idle-runner GC, shell-command classifier, or forced turn ending for background waits.
+- Goal editing is literal `progress` text only: no structured task tree/subtasks, no dedicated goal-editing
+  UI/HTTP surface, and no goal scheduler; the model's `get_goal`/`update_goal` contract is the editing path.
 - Background completion delivery has no options (no per-task subscription, priority, unread
   badge/count, inbox table/file, delivery ledger, scheduler or webhook/push). Main-session reports
   are archive/panel material; the model gets one batched notice with `read_output` pointers; restart does not

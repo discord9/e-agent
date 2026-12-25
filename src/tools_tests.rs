@@ -10859,6 +10859,12 @@ fn goal_specs_are_closed_and_generic_specs_stay_open() {
         serde_json::Value::Bool(false),
         "get_goal schema must be closed"
     );
+    for key in ["fields", "evidence_offset", "evidence_limit"] {
+        assert!(
+            get.parameters["properties"].get(key).is_some(),
+            "get_goal schema must keep `{key}`"
+        );
+    }
     let update = UpdateGoal.spec();
     assert_eq!(
         update.parameters["additionalProperties"],
@@ -10870,6 +10876,10 @@ fn goal_specs_are_closed_and_generic_specs_stay_open() {
         "revision",
         "action",
         "progress",
+        "field",
+        "old",
+        "new",
+        "edits",
         "blocked_reason",
         "success_criteria",
         "evidence",

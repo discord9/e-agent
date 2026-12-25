@@ -3178,20 +3178,17 @@ impl SessionRunner {
                 objective,
                 success_criteria,
             } => {
-                let goal = crate::agent::create_goal(
-                    self.agent.goal().as_ref(),
-                    objective,
-                    success_criteria,
-                )?;
+                let goal =
+                    crate::agent::create_goal(self.agent.goal_ref(), objective, success_criteria)?;
                 SessionEntry::GoalUpdated { goal: Some(goal) }
             }
             GoalCommand::Action(action) => {
-                let current = self.agent.goal();
-                let Some(goal) = &current else {
+                let current = self.agent.goal_ref();
+                let Some(goal) = current else {
                     return Err("no goal is set for this session".into());
                 };
                 let next = crate::agent::transition_goal(
-                    current.as_ref(),
+                    current,
                     &goal.id,
                     goal.revision,
                     &action,
@@ -3262,18 +3259,79 @@ impl SessionRunner {
                     .join(", ")
             ))
         }
+        // Strict string-array validation: a present but non-array (or
+        // non-string-item) value is a plain tool error, never silently
+        // filtered. Shared by `get_goal` fields and the update arrays.
+        fn string_array(
+            object: &serde_json::Map<String, serde_json::Value>,
+            key: &str,
+        ) -> Result<Option<Vec<String>>, String> {
+            match object.get(key) {
+                None => Ok(None),
+                Some(serde_json::Value::Array(items)) => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        match item.as_str() {
+                            Some(text) => out.push(text.to_owned()),
+                            None => {
+                                return Err(format!("`{key}` must be an array of strings"));
+                            }
+                        }
+                    }
+                    Ok(Some(out))
+                }
+                Some(_) => Err(format!("`{key}` must be an array of strings")),
+            }
+        }
+
+        fn optional_usize(
+            object: &serde_json::Map<String, serde_json::Value>,
+            key: &str,
+        ) -> Result<Option<usize>, String> {
+            match object.get(key) {
+                None => Ok(None),
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|value| usize::try_from(value).ok())
+                    .map(Some)
+                    .ok_or_else(|| format!("`{key}` must be a non-negative integer")),
+            }
+        }
+
         match call.name.as_str() {
             "get_goal" => {
-                // get_goal is a read: only the empty object is accepted.
                 let object = arguments
                     .as_object()
                     .ok_or("get_goal arguments must be a JSON object")?;
-                reject_unknown_goal_fields(object, &[], "get_goal")?;
-                Ok(ToolOutput::text(match self.agent.goal() {
-                    Some(goal) => crate::agent::goal_snapshot_with_continuation_json(
-                        &goal,
+                reject_unknown_goal_fields(
+                    object,
+                    &["fields", "evidence_offset", "evidence_limit"],
+                    "get_goal",
+                )?;
+                let fields = string_array(object, "fields")?;
+                let evidence_offset = optional_usize(object, "evidence_offset")?.unwrap_or(0);
+                let evidence_limit = optional_usize(object, "evidence_limit")?
+                    .unwrap_or(crate::agent::GOAL_EVIDENCE_PAGE_DEFAULT);
+                let paging_requested =
+                    object.contains_key("evidence_offset") || object.contains_key("evidence_limit");
+                let evidence_selected = fields
+                    .as_ref()
+                    .is_some_and(|fields| fields.iter().any(|field| field == "evidence"));
+                if paging_requested && !evidence_selected {
+                    return Err(
+                        "`evidence_offset`/`evidence_limit` are only accepted when `fields` \
+                         includes \"evidence\""
+                            .into(),
+                    );
+                }
+                Ok(ToolOutput::text(match self.agent.goal_ref() {
+                    Some(goal) => crate::agent::goal_query_json(
+                        goal,
                         &self.goal_continuation_view(),
-                    ),
+                        fields.as_deref(),
+                        evidence_offset,
+                        evidence_limit,
+                    )?,
                     None => "No goal is set for this session. Goals are created by the user \
                              (/goal set …); you can update an existing one with update_goal."
                         .into(),
@@ -3293,6 +3351,10 @@ impl SessionRunner {
                         "blocked_reason",
                         "success_criteria",
                         "evidence",
+                        "field",
+                        "old",
+                        "new",
+                        "edits",
                     ],
                     "update_goal",
                 )?;
@@ -3313,6 +3375,97 @@ impl SessionRunner {
                             .ok_or("action `progress` requires `progress`")?
                             .to_owned(),
                     },
+                    Some("edit") => {
+                        let field = object
+                            .get("field")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or("action `edit` requires `field` (supported: \"progress\")")?;
+                        if field != "progress" {
+                            return Err(format!(
+                                "unsupported edit field `{field}` (supported: \"progress\")"
+                            ));
+                        }
+                        for key in ["progress", "blocked_reason"] {
+                            if object.contains_key(key) {
+                                return Err(format!(
+                                    "action `edit` does not accept `{key}`; edit `progress` with \
+                                     `old`/`new` or `edits`"
+                                ));
+                            }
+                        }
+                        let single = object.contains_key("old") || object.contains_key("new");
+                        if single && object.contains_key("edits") {
+                            return Err("`edits` is mutually exclusive with `old`/`new`".into());
+                        }
+                        let edits = if single {
+                            let old = object
+                                .get("old")
+                                .and_then(serde_json::Value::as_str)
+                                .ok_or("action `edit` with `new` also requires `old` (a string)")?;
+                            let new = object
+                                .get("new")
+                                .and_then(serde_json::Value::as_str)
+                                .ok_or("action `edit` with `old` also requires `new` (a string)")?;
+                            vec![crate::agent::GoalEdit {
+                                old: old.to_owned(),
+                                new: new.to_owned(),
+                            }]
+                        } else if let Some(value) = object.get("edits") {
+                            let items = value.as_array().ok_or(
+                                "`edits` must be an array of objects with `old` and `new`",
+                            )?;
+                            if items.is_empty() {
+                                return Err("`edits` must contain at least one replacement".into());
+                            }
+                            items
+                                .iter()
+                                .enumerate()
+                                .map(|(index, item)| -> Result<_, String> {
+                                    let item = item.as_object().ok_or_else(|| {
+                                        format!(
+                                            "`edits[{index}]` must be an object with `old` and `new`"
+                                        )
+                                    })?;
+                                    let unknown: Vec<&str> = item
+                                        .keys()
+                                        .filter(|key| key.as_str() != "old" && key.as_str() != "new")
+                                        .map(String::as_str)
+                                        .collect();
+                                    if !unknown.is_empty() {
+                                        return Err(format!(
+                                            "`edits[{index}]` received unknown field(s): {}",
+                                            unknown
+                                                .iter()
+                                                .map(|key| format!("`{key}`"))
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        ));
+                                    }
+                                    let old = item
+                                        .get("old")
+                                        .and_then(serde_json::Value::as_str)
+                                        .ok_or_else(|| {
+                                            format!("`edits[{index}]` requires `old` (a string)")
+                                        })?;
+                                    let new = item
+                                        .get("new")
+                                        .and_then(serde_json::Value::as_str)
+                                        .ok_or_else(|| {
+                                            format!("`edits[{index}]` requires `new` (a string)")
+                                        })?;
+                                    Ok(crate::agent::GoalEdit {
+                                        old: old.to_owned(),
+                                        new: new.to_owned(),
+                                    })
+                                })
+                                .collect::<Result<Vec<_>, String>>()?
+                        } else {
+                            return Err(
+                                "action `edit` requires `old`+`new` or non-empty `edits`".into()
+                            );
+                        };
+                        crate::agent::GoalAction::Edit { edits }
+                    }
                     Some("pause") => crate::agent::GoalAction::Pause,
                     Some("resume") => crate::agent::GoalAction::Resume,
                     Some("block") => crate::agent::GoalAction::Block {
@@ -3326,40 +3479,23 @@ impl SessionRunner {
                     Some("clear") => crate::agent::GoalAction::Clear,
                     other => {
                         return Err(format!(
-                            "unknown update_goal action `{}` (known: progress, pause, resume, \
-                             block, complete, clear)",
+                            "unknown update_goal action `{}` (known: progress, edit, pause, \
+                             resume, block, complete, clear)",
                             other.unwrap_or("")
                         ));
                     }
                 };
-                // Strict string-array validation: a present but non-array
-                // (or non-string-item) `success_criteria` / `evidence` is a
-                // plain tool error, never silently filtered.
-                fn string_array(
-                    object: &serde_json::Map<String, serde_json::Value>,
-                    key: &str,
-                ) -> Result<Option<Vec<String>>, String> {
-                    match object.get(key) {
-                        None => Ok(None),
-                        Some(serde_json::Value::Array(items)) => {
-                            let mut out = Vec::with_capacity(items.len());
-                            for item in items {
-                                match item.as_str() {
-                                    Some(text) => out.push(text.to_owned()),
-                                    None => {
-                                        return Err(format!("`{key}` must be an array of strings"));
-                                    }
-                                }
-                            }
-                            Ok(Some(out))
+                if !matches!(&action, crate::agent::GoalAction::Edit { .. }) {
+                    for key in ["field", "old", "new", "edits"] {
+                        if object.contains_key(key) {
+                            return Err(format!("`{key}` is only accepted with action `edit`"));
                         }
-                        Some(_) => Err(format!("`{key}` must be an array of strings")),
                     }
                 }
                 let success_criteria = string_array(object, "success_criteria")?;
                 let evidence = string_array(object, "evidence")?.unwrap_or_default();
                 let next = crate::agent::transition_goal(
-                    self.agent.goal().as_ref(),
+                    self.agent.goal_ref(),
                     &id,
                     revision,
                     &action,
@@ -3396,8 +3532,9 @@ impl SessionRunner {
                 }
                 match next {
                     Some(goal) => Ok(ToolOutput::text(format!(
-                        "goal updated:\n{}",
-                        crate::agent::goal_projection_text(&goal)
+                        "goal updated:\n{}\nrevision: {}",
+                        crate::agent::goal_projection_text(&goal),
+                        goal.revision
                     ))),
                     None => Ok(ToolOutput::text("goal cleared.")),
                 }

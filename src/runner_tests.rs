@@ -13583,7 +13583,13 @@ impl Model for GoalRoundTripModel {
                     tool_calls: vec![ToolCall {
                         id: "c1".into(),
                         name: "get_goal".into(),
-                        arguments: "{}".into(),
+                        arguments: serde_json::json!({
+                            "fields": [
+                                "id", "revision", "objective", "success_criteria", "status",
+                                "progress", "evidence", "blocked_reason"
+                            ]
+                        })
+                        .to_string(),
                     }],
                     reasoning: None,
                 },
@@ -13945,6 +13951,519 @@ async fn update_goal_rejects_unknown_fields_without_commit() {
             .any(|e| e.contains("`bogus`") && e.contains("`extra`")),
         "error must name all extra fields: {errors:?}"
     );
+}
+
+/// The committed revision is appended to every non-clear `update_goal`
+/// success receipt, so a model can chain a second exact edit without a
+/// `get_goal` round trip.
+fn goal_receipt_revision(content: &str) -> Option<u64> {
+    content
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("revision: "))
+        .and_then(|value| value.trim().parse().ok())
+}
+
+fn goal_tool_content<'a>(messages: &'a [Message], name: &str) -> Option<&'a str> {
+    messages.iter().rev().find_map(|message| match message {
+        Message::Tool {
+            name: tool,
+            content,
+            is_error: false,
+            ..
+        } if tool == name => Some(content.as_str()),
+        _ => None,
+    })
+}
+
+/// Real tool loop for the living-document edit path: every edit revision is
+/// parsed out of the PREVIOUS update_goal receipt, never the fixture.
+struct GoalEditReceiptModel {
+    calls: usize,
+    default_snapshot: Arc<Mutex<Option<serde_json::Value>>>,
+    receipt_revisions: Arc<Mutex<Vec<u64>>>,
+    stale_error: Arc<Mutex<Option<String>>>,
+}
+
+#[async_trait]
+impl Model for GoalEditReceiptModel {
+    async fn complete(
+        &mut self,
+        messages: &[Message],
+        _: &[ToolSpec],
+        _: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        self.calls += 1;
+        let receipt = goal_tool_content(messages, "update_goal");
+        let reply = |id: &str, arguments: serde_json::Value| AssistantMessage {
+            content: None,
+            tool_calls: vec![ToolCall {
+                id: id.into(),
+                name: "update_goal".into(),
+                arguments: arguments.to_string(),
+            }],
+            reasoning: None,
+        };
+        let message = match self.calls {
+            1 => AssistantMessage {
+                content: None,
+                tool_calls: vec![ToolCall {
+                    id: "get".into(),
+                    name: "get_goal".into(),
+                    arguments: "{}".into(),
+                }],
+                reasoning: None,
+            },
+            2 => {
+                let snapshot: serde_json::Value = serde_json::from_str(
+                    goal_tool_content(messages, "get_goal").expect("default get_goal result"),
+                )
+                .expect("default get_goal must be JSON");
+                *self.default_snapshot.lock().unwrap() = Some(snapshot.clone());
+                reply(
+                    "progress",
+                    serde_json::json!({
+                        "id": snapshot["id"].as_str().unwrap(),
+                        "revision": snapshot["revision"].as_u64().unwrap(),
+                        "action": "progress",
+                        "progress": "## 进展\n\n- [x] 已完成：解析器\n- [ ] 待办：**测试**"
+                    }),
+                )
+            }
+            3 => {
+                let revision =
+                    goal_receipt_revision(receipt.expect("progress receipt")).expect("revision");
+                self.receipt_revisions.lock().unwrap().push(revision);
+                reply(
+                    "edit-one",
+                    serde_json::json!({
+                        "id": "goal-receipt", "revision": revision,
+                        "action": "edit", "field": "progress",
+                        "old": "- [ ] 待办：**测试**",
+                        "new": "- [x] 已完成：**测试**"
+                    }),
+                )
+            }
+            4 => {
+                let revision =
+                    goal_receipt_revision(receipt.expect("single edit receipt")).expect("revision");
+                self.receipt_revisions.lock().unwrap().push(revision);
+                reply(
+                    "edit-many",
+                    serde_json::json!({
+                        "id": "goal-receipt", "revision": revision,
+                        "action": "edit", "field": "progress",
+                        "edits": [
+                            {"old": "- [x] 已完成：**测试**",
+                             "new": "- [x] 已完成：**测试**\n- [ ] 待办：文档"},
+                            {"old": "- [ ] 待办：文档", "new": "- [x] 已完成：文档"}
+                        ]
+                    }),
+                )
+            }
+            5 => {
+                let revision =
+                    goal_receipt_revision(receipt.expect("multi edit receipt")).expect("revision");
+                self.receipt_revisions.lock().unwrap().push(revision);
+                reply(
+                    "stale",
+                    serde_json::json!({
+                        "id": "goal-receipt", "revision": 2,
+                        "action": "edit", "field": "progress",
+                        "old": "## 进展", "new": "stale overwrite"
+                    }),
+                )
+            }
+            _ => {
+                let error = messages.iter().rev().find_map(|message| match message {
+                    Message::Tool {
+                        name,
+                        content,
+                        is_error: true,
+                        ..
+                    } if name == "update_goal" => Some(content.clone()),
+                    _ => None,
+                });
+                *self.stale_error.lock().unwrap() = error;
+                AssistantMessage {
+                    content: Some("done".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                }
+            }
+        };
+        Ok((message, None))
+    }
+}
+
+#[tokio::test]
+async fn update_goal_edit_round_trip_uses_receipt_revision_and_rejects_stale() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut goal = crate::agent::create_goal(None, "living document".into(), vec![]).unwrap();
+    goal.id = "goal-receipt".into();
+    let default_snapshot = Arc::new(Mutex::new(None));
+    let receipt_revisions = Arc::new(Mutex::new(Vec::new()));
+    let stale_error = Arc::new(Mutex::new(None));
+    let model = GoalEditReceiptModel {
+        calls: 0,
+        default_snapshot: default_snapshot.clone(),
+        receipt_revisions: receipt_revisions.clone(),
+        stale_error: stale_error.clone(),
+    };
+    let mut agent = Agent::new(
+        Box::new(model),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    agent.restore_history(vec![SessionEntry::GoalUpdated {
+        goal: Some(goal.clone()),
+    }]);
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "goal-edit-receipt".into(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    let _task = runner.start(Some("edit the goal".into()));
+    let mut status = handle.status();
+    wait_for_status(&mut status, |s| matches!(s, SessionStatus::Finished(_))).await;
+
+    // The default get_goal view is compact: no evidence history, but the
+    // count/hint and every living-document field are present.
+    let snapshot = default_snapshot.lock().unwrap().clone().unwrap();
+    assert!(snapshot.get("evidence").is_none(), "{snapshot}");
+    assert_eq!(snapshot["evidence_total"], 0);
+    assert_eq!(snapshot["id"], "goal-receipt");
+    assert_eq!(snapshot["status"], "active");
+    assert_eq!(snapshot["continuation"]["state"], "off");
+
+    // Both edits used the revision returned by the PREVIOUS receipt (2, 3,
+    // 4); the stale edit used 2 after revision 4 and failed.
+    assert_eq!(*receipt_revisions.lock().unwrap(), vec![2, 3, 4]);
+    let stale = stale_error.lock().unwrap().clone().expect("stale error");
+    assert!(stale.contains("revision mismatch"), "{stale}");
+
+    let final_goal = handle.goal().unwrap();
+    assert_eq!(final_goal.revision, 4, "one bump per successful action");
+    assert_eq!(
+        final_goal.progress,
+        "## 进展\n\n- [x] 已完成：解析器\n- [x] 已完成：**测试**\n- [x] 已完成：文档",
+        "Markdown/Chinese/newlines preserved, edits applied to one temporary text"
+    );
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "goal-edit-receipt")
+        .await
+        .unwrap();
+    assert_eq!(
+        loaded
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry, SessionEntry::GoalUpdated { .. }))
+            .count(),
+        3,
+        "progress + two edits committed; the stale edit did not"
+    );
+}
+
+#[tokio::test]
+async fn update_goal_edit_failure_leaves_no_partial_document() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut goal = crate::agent::create_goal(None, "living document".into(), vec![]).unwrap();
+    goal.id = "goal-edit-fail".into();
+    goal.status = crate::agent::GoalStatus::Paused;
+    goal.progress = "第一段\n重复 重复\n哈哈哈\naaa".into();
+    goal.success_criteria = vec!["标准一".into()];
+    goal.evidence = vec!["旧凭证".into()];
+    let id = goal.id.clone();
+    let rev = goal.revision;
+    // Each call reuses the SAME revision on purpose: a wrongly-successful
+    // edit would be caught as a CAS mismatch instead of a schema error.
+    let calls = [
+        (
+            "partial",
+            serde_json::json!({
+                "edits": [
+                    {"old": "第一段", "new": "第一段（已改）"},
+                    {"old": "不存在的段落", "new": "x"}
+                ]
+            }),
+            "edit #2: `old` does not appear",
+        ),
+        (
+            "overlap-batch",
+            serde_json::json!({
+                "edits": [
+                    {"old": "第一段", "new": "第一段（已改）"},
+                    {"old": "哈哈", "new": "哈"}
+                ],
+                "evidence": ["不应写入的凭证"],
+                "success_criteria": ["不应写入的标准"]
+            }),
+            "edit #2: `old` matches more than once",
+        ),
+        (
+            "overlap-ascii",
+            serde_json::json!({"old": "aa", "new": "b"}),
+            "`old` matches more than once",
+        ),
+        (
+            "repeat",
+            serde_json::json!({"old": "重复", "new": "唯一"}),
+            "`old` matches more than once",
+        ),
+        (
+            "empty-old",
+            serde_json::json!({"old": "", "new": "x"}),
+            "`old` must not be empty",
+        ),
+        (
+            "missing-new",
+            serde_json::json!({"old": "第一段"}),
+            "with `old` also requires `new`",
+        ),
+        (
+            "missing-old",
+            serde_json::json!({"new": "x"}),
+            "with `new` also requires `old`",
+        ),
+    ];
+    let edit = |call: &str, extra: serde_json::Value| {
+        let mut arguments = serde_json::json!({
+            "id": id, "revision": rev, "action": "edit", "field": "progress"
+        });
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        AssistantMessage {
+            content: None,
+            tool_calls: vec![ToolCall {
+                id: call.into(),
+                name: "update_goal".into(),
+                arguments: arguments.to_string(),
+            }],
+            reasoning: None,
+        }
+    };
+    let mut replies: VecDeque<AssistantMessage> = calls
+        .iter()
+        .map(|(call, extra, _)| edit(call, extra.clone()))
+        .collect();
+    replies.push_back(AssistantMessage {
+        content: Some("done".into()),
+        tool_calls: vec![],
+        reasoning: None,
+    });
+    let model = ScriptedAssistantModel { replies };
+    let mut agent = Agent::new(
+        Box::new(model),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    agent.restore_history(vec![SessionEntry::GoalUpdated {
+        goal: Some(goal.clone()),
+    }]);
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "goal-edit-fail".into(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    let _task = runner.start(Some("try edits".into()));
+    let mut status = handle.status();
+    wait_for_status(&mut status, |s| matches!(s, SessionStatus::Finished(_))).await;
+
+    // Every failure leaves the COMPLETE snapshot identical: progress, the
+    // revision, the accumulated evidence and the success criteria of the
+    // rejected batch are never partially applied.
+    assert_eq!(
+        handle.goal().unwrap(),
+        goal,
+        "a failed edit must leave the whole snapshot unchanged"
+    );
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "goal-edit-fail")
+        .await
+        .unwrap();
+    assert_eq!(
+        loaded
+            .entries
+            .iter()
+            .filter(|entry| matches!(entry, SessionEntry::GoalUpdated { .. }))
+            .count(),
+        0,
+        "failed edits append no GoalUpdated entry"
+    );
+    let errors: Vec<&str> = tool_entries(&loaded.entries)
+        .into_iter()
+        .filter_map(|message| match message {
+            Message::Tool {
+                name,
+                content,
+                is_error: true,
+                ..
+            } if name == "update_goal" => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), calls.len(), "{errors:?}");
+    for (error, (call, _, needle)) in errors.iter().zip(calls) {
+        assert!(error.contains(needle), "{call}: {error}");
+        assert!(!error.contains("occurrence"), "{call}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn get_goal_default_fields_selection_and_evidence_pages() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut goal = crate::agent::create_goal(None, "evidence pages".into(), vec![]).unwrap();
+    goal.id = "goal-pages".into();
+    goal.progress = "## 进展\n\n- [x] 完成".into();
+    goal.evidence = vec![
+        "证据一\n第一行".into(),
+        "证据二".into(),
+        "证据三：**完成**".into(),
+        "证据四".into(),
+        "证据五\n最后".into(),
+    ];
+    let get = |call: &str, arguments: serde_json::Value| AssistantMessage {
+        content: None,
+        tool_calls: vec![ToolCall {
+            id: call.into(),
+            name: "get_goal".into(),
+            arguments: arguments.to_string(),
+        }],
+        reasoning: None,
+    };
+    let page = |offset: usize| {
+        serde_json::json!({
+            "fields": ["evidence"], "evidence_offset": offset, "evidence_limit": 2
+        })
+    };
+    let mut replies: VecDeque<AssistantMessage> = VecDeque::from(vec![
+        get("default", serde_json::json!({})),
+        get("page1", page(0)),
+        get("page2", page(2)),
+        get("last-page", page(4)),
+        get(
+            "selected",
+            serde_json::json!({"fields": ["revision", "progress", "success_criteria"]}),
+        ),
+        get("unknown", serde_json::json!({"fields": ["bogus"]})),
+        get(
+            "paging-without-evidence",
+            serde_json::json!({"evidence_offset": 1}),
+        ),
+    ]);
+    replies.push_back(AssistantMessage {
+        content: Some("done".into()),
+        tool_calls: vec![],
+        reasoning: None,
+    });
+    let mut agent = Agent::new(
+        Box::new(ScriptedAssistantModel { replies }),
+        vec![Box::new(KeepAliveTool { sender: None })],
+    );
+    agent.restore_history(vec![SessionEntry::GoalUpdated {
+        goal: Some(goal.clone()),
+    }]);
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "goal-pages".into(),
+        IdlePolicy::FinishWhenIdle,
+    );
+    let _task = runner.start(Some("page evidence".into()));
+    let mut status = handle.status();
+    wait_for_status(&mut status, |s| matches!(s, SessionStatus::Finished(_))).await;
+
+    let loaded = SessionStore::Jsonl
+        .load(temp.path(), "goal-pages")
+        .await
+        .unwrap();
+    let mut outputs = Vec::new();
+    let mut errors = Vec::new();
+    for message in tool_entries(&loaded.entries) {
+        if let Message::Tool {
+            name,
+            content,
+            is_error,
+            ..
+        } = message
+            && name == "get_goal"
+        {
+            if *is_error {
+                errors.push(content.as_str());
+            } else {
+                outputs.push(serde_json::from_str::<serde_json::Value>(content).unwrap());
+            }
+        }
+    }
+
+    // The default view is the compact living document: no evidence contents,
+    // only its count plus the read hint.
+    assert_eq!(outputs.len(), 5, "default + three pages + selection");
+    let default = &outputs[0];
+    assert!(default.get("evidence").is_none(), "{default}");
+    assert_eq!(default["evidence_total"], goal.evidence.len());
+    assert_eq!(default["progress"], goal.progress);
+    assert_eq!(default["revision"], goal.revision);
+    assert_eq!(default["continuation"]["state"], "off");
+    assert!(
+        default["evidence_hint"]
+            .as_str()
+            .unwrap()
+            .contains("fields:[\"evidence\"]"),
+        "{default}"
+    );
+
+    // Pages follow the stored order, concatenate back to it, and the last
+    // page finishes with an explicit null pointer plus no hint.
+    let mut paged = Vec::new();
+    for page in &outputs[1..=3] {
+        paged.extend(
+            page["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item.as_str().unwrap().to_owned()),
+        );
+    }
+    assert_eq!(paged, goal.evidence);
+    assert_eq!(outputs[1]["evidence_next_offset"], 2);
+    assert_eq!(outputs[3]["evidence_next_offset"], serde_json::Value::Null);
+    assert!(
+        outputs[3].get("evidence_next_offset").is_some(),
+        "completion is explicit: the pointer is present and null, never omitted"
+    );
+    assert!(outputs[3].get("evidence_hint").is_none());
+
+    // An explicit selection returns exactly the requested keys.
+    let selected = &outputs[4];
+    let mut keys: Vec<&str> = selected
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["progress", "revision", "success_criteria"]);
+    assert_eq!(selected["progress"], goal.progress);
+
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors.iter().any(|error| error.contains("bogus")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("only accepted when `fields` includes")),
+        "{errors:?}"
+    );
+    // get_goal never mutates.
+    assert_eq!(handle.goal().unwrap(), goal);
 }
 
 #[tokio::test]
@@ -16000,7 +16519,13 @@ async fn goal_continuation_get_goal_snapshot_includes_continuation_state() {
                 tool_calls: vec![ToolCall {
                     id: "get".into(),
                     name: "get_goal".into(),
-                    arguments: "{}".into(),
+                    arguments: serde_json::json!({
+                        "fields": [
+                            "id", "revision", "objective", "success_criteria", "status",
+                            "progress", "evidence", "blocked_reason", "continuation"
+                        ]
+                    })
+                    .to_string(),
                 }],
                 reasoning: None,
             },
