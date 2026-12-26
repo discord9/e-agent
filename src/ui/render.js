@@ -707,11 +707,55 @@ function renderToolArgs(name, parsed, rawText) {
 }
 /* =====================================================================
  * Markdown 渲染：marked + KaTeX（内嵌，单 HTML 自包含）。
- * marked 配置在启动时注册一次：括号公式走扩展，$ 公式沿用摘取与还原。
+ * marked 配置在启动时注册一次：公式走扩展，代码由 marked 原样处理。
  * ===================================================================*/
 marked.setOptions({ gfm: true, breaks: true });
+function renderMath(token) {
+  if (token.literal) return escapeHtml(token.text);
+  try {
+    return katex.renderToString(token.text, { displayMode: token.display, throwOnError: false });
+  } catch (e) {
+    return "<code>" + escapeHtml(token.text) + "</code>";
+  }
+}
+function bareMath(body, after) {
+  if (/^\n[ \t]*(?:\[[^\]\n]*\]|\()/.test(after)
+      || !/(?:\\[A-Za-z]+|[_^]\{[^{}\n]+\})/.test(body)
+      || /`|(?:^|\n)[ \t]*(?:["']|~{3,}|\/\/|#)|,|\[[^\]\n]+\]\([^\n)]*\)/.test(body)) return false;
+  try { katex.renderToString(body, { displayMode: true, throwOnError: true }); }
+  catch (e) { return false; }
+  return true;
+}
+function blockMath(src) {
+  const match = /^ {0,3}(?:\$\$([^`]*?)\$\$|\\\[([^`]*?)\\\]|\[[ \t]*\n([^`]*?)\n {0,3}\][ \t]*(?=\n|$))/.exec(src);
+  if (!match) return;
+  const body = match[1] ?? match[2] ?? match[3];
+  // 不跨反引号、代码围栏或缩进代码；裸括号仍要求明显且可解析的 TeX。
+  if (/(?:^|\n)(?: {0,3}~{3,}| {4,}\S)/.test(body)) return;
+  if (match[3] !== undefined && !bareMath(body, src.slice(match[0].length))) return;
+  return { type: "blockMath", raw: match[0], text: body, display: true };
+}
 marked.use({
   extensions: [{
+    name: "blockMath",
+    level: "block",
+    start(src) {
+      // 只在公式正文含会截断段落的块边界时中断；普通跨行代码留给 inline。
+      // 只匹配已闭合候选，且不跨过下一同类开定界符；未闭合长串不反复扫描。
+      const candidate = /\n(?= {0,3}(?:\$\$[^`]*?\$\$|\\\[(?:(?!\\\[)[^`])*?\\\]|\[[ \t]*\n(?! {0,3}\[[ \t]*\n)(?:(?!\n {0,3}\[[ \t]*\n)[^`])*?\n {0,3}\][ \t]*(?=\n|$)))/g;
+      let match;
+      while ((match = candidate.exec(src))) {
+        const start = match.index + 1;
+        const token = blockMath(src.slice(start));
+        if (!token) continue;
+        if (/\n[ \t]*\n|\n {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]+/.test(token.text)) return start;
+        candidate.lastIndex = start + token.raw.length;
+      }
+      return -1;
+    },
+    tokenizer: blockMath,
+    renderer: renderMath,
+  }, {
     name: "displayMath",
     level: "inline",
     start(src) {
@@ -721,28 +765,33 @@ marked.use({
     },
     tokenizer(src, tokens) {
       if (this.lexer.state.inLink || this.lexer.state.inRawBlock) return;
-      let match = /^\\\[([\s\S]+?)\\\]/.exec(src);
+      let match = /^\\\[([^`]+?)\\\]/.exec(src);
       if (!match) {
         // 裸括号只接受独占行的定界符和明显、可被 KaTeX 解析的 TeX。
         match = /^(?:\n)? {0,3}\[[ \t]*\n([\s\S]+?)\n {0,3}\][ \t]*(?=\n|$)/.exec(src);
         if (!match || (src[0] !== "\n" && tokens.length)
-            || !/(?:\\[A-Za-z]+|[_^]\{[^{}\n]+\})/.test(match[1])
-            || /`|(?:^|\n)[ \t]*(?:["']|~{3,}|\/\/|#)|,|\[[^\]\n]+\]\([^\n)]*\)/.test(match[1])) return;
-        try {
-          katex.renderToString(match[1], { displayMode: true, throwOnError: true });
-        } catch (e) {
-          return;
-        }
+            || !bareMath(match[1], src.slice(match[0].length))) return;
       }
-      return { type: "displayMath", raw: match[0], text: match[1] };
+      return { type: "displayMath", raw: match[0], text: match[1], display: true };
     },
-    renderer(token) {
-      try {
-        return katex.renderToString(token.text, { displayMode: true, throwOnError: false });
-      } catch (e) {
-        return "<code>" + escapeHtml(token.text) + "</code>";
+    renderer: renderMath,
+  }, {
+    name: "dollarMath",
+    level: "inline",
+    start(src) { return src.indexOf("$"); },
+    tokenizer(src) {
+      if (this.lexer.state.inRawBlock || src[0] !== "$") return;
+      const display = src.startsWith("$$");
+      // 遇到反引号交给 marked 处理，避免未闭合公式吞掉代码中的定界符。
+      const match = display ? /^\$\$([^`]+?)\$\$/.exec(src) : /^\$([^\n$`]+?)\$/.exec(src);
+      if (!match) {
+        // 只消费未闭合定界符，让 marked 继续解析后面的 Markdown。
+        if (display) return { type: "dollarMath", raw: "$$", text: "$$", literal: true };
+        return;
       }
+      return { type: "dollarMath", raw: match[0], text: match[1], display };
     },
+    renderer: renderMath,
   }],
   renderer: {
     // Marked treats tag-shaped placeholders as HTML. Escape that token once
@@ -762,36 +811,12 @@ marked.use({
 });
 
 function renderMarkdown(text) {
-  // GFM 全开，单换行 <br>（breaks）。LaTeX 用 $...$ / $$...$$
-  // 先摘出，避免被 marked 的转义/斜体干扰；渲染完再还原为 KaTeX HTML。
-  const math = [];
-  let s = String(text == null ? "" : text).replace(/\r\n?/g, "\n");
-  s = s
-    .replace(/\$\$([\s\S]+?)\$\$/g, (m, body) => {
-      math.push({ display: true, body });
-      return "\u0000M" + (math.length - 1) + "\u0000";
-    })
-    .replace(/\$([^\n$]+?)\$/g, (m, body) => {
-      math.push({ display: false, body });
-      return "\u0000M" + (math.length - 1) + "\u0000";
-    });
-  let html;
+  const s = String(text == null ? "" : text).replace(/\r\n?/g, "\n");
   try {
-    html = marked.parse(s);
+    return marked.parse(s);
   } catch (e) {
     return escapeHtml(s);   // 解析失败兜底：纯文本
   }
-  // 还原 LaTeX（KaTeX 渲染失败则显示原文）
-  html = html.replace(/\u0000M(\d+)\u0000/g, (m, i) => {
-    const item = math[+i];
-    if (!item) return "";
-    try {
-      return katex.renderToString(item.body, { displayMode: item.display, throwOnError: false });
-    } catch (e) {
-      return "<code>" + escapeHtml(item.body) + "</code>";
-    }
-  });
-  return html;
 }
 /* =====================================================================
  * 消息渲染

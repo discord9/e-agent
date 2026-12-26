@@ -3864,10 +3864,79 @@ async function main(){
         ["standard multiline LaTeX", "\\[\n" + tex + "\n\\]", tex],
         ["standard after text", "before \\[x^2\\] after", "x^2"],
         ["dollar display", "$$x^2$$", "x^2"],
+        ["dollar multiline minus", "$$\nx\n- y\n$$", "x\n- y"],
+        ["dollar multiline plus", "$$\nx\n+ y\n$$", "x\n+ y"],
+        ["dollar multiline blank and plus", "$$\nx\n\n+ y\n$$", "x\n\n+ y"],
+        ["dollar start same line", "$$x\n- y$$", "x\n- y"],
+        ["dollar close same line", "$$\nx\n- y$$", "x\n- y"],
+        ["dollar same line with blank", "$$x\n\n+ y$$", "x\n\n+ y"],
+        ["slash start same line", "\\[x\n- y\\]", "x\n- y"],
+        ["slash close same line", "\\[\nx\n- y\\]", "x\n- y"],
+        ["slash same line with blank", "\\[x\n\n+ y\\]", "x\n\n+ y"],
+        ["slash multiline minus", "\\[\nx\n- y\n\\]", "x\n- y"],
+        ["slash multiline blank and plus", "\\[\nx\n\n+ y\n\\]", "x\n\n+ y"],
+        ["bare multiline minus", "[\n\\alpha\n- y\n]", "\\alpha\n- y"],
+        ["bare multiline blank and plus", "[\n\\alpha\n\n+ y\n]", "\\alpha\n\n+ y"],
+        ["dollar block following paragraph", "intro\n$$\nx\n+ y\n$$\noutro", "x\n+ y"],
+        ["slash block following paragraph", "intro\n\\[\nx\n+ y\n\\]\noutro", "x\n+ y"],
+        ["bare block following paragraph", "intro\n[\n\\alpha\n+ y\n]\noutro", "\\alpha\n+ y"],
       ]) {
         const node = display(source);
         chk("markdown display " + name, isMath(node, expected));
       }
+      const successive = display("前文\n$$x$$\n$$\nx\n+ y\n$$\n后文");
+      chk("markdown later block after short display is not hidden",
+          successive.querySelectorAll(".katex-display").length === 2
+          && successive.querySelector("ul") === null
+          && successive.textContent.includes("前文") && successive.textContent.includes("后文"));
+      const afterLink = display("前文\n[链接](https://example.org)\n$$\nx\n+ y\n$$\n后文");
+      chk("markdown block after ordinary link is not hidden",
+          afterLink.querySelectorAll(".katex-display").length === 1
+          && afterLink.querySelector("ul") === null && afterLink.querySelector("a") !== null
+          && afterLink.querySelector("a").getAttribute("href") === "https://example.org");
+      // Rejected bare candidates must not hide a later block-level formula.
+      for (const [name, prefix, preserved] of [
+        ["array", "intro\n[\n1,\n2\n]", "[\n1,\n2\n]"],
+        ["unclosed bare opener", "intro\n[\nno close", "[\nno close"],
+        ["several rejected arrays", "intro\n[\n1,\n2\n]\n[\n3,\n4\n]", "[\n3,\n4\n]"],
+      ]) {
+        for (const [kind, source] of [
+          ["dollar", "$$x\n\n+ y$$"],
+          ["standard backslash", "\\[x\n\n+ y\\]"],
+        ]) {
+          for (const suffix of ["", "\noutro"]) {
+            const node = display(prefix + "\n" + source + suffix);
+            const annotations = node.querySelectorAll("annotation");
+            const paragraph = node.querySelector("p");
+            const ok = paragraph !== null
+              && paragraph.textContent.includes(preserved.replace(/\n/g, ""))
+              && node.textContent.includes("intro") && (!suffix || node.textContent.includes("outro"))
+              && node.querySelectorAll(".katex-display").length === 1
+              && annotations.length === 1 && annotations[0].textContent === "x\n\n+ y"
+              && node.querySelector("ul") === null && node.querySelector("ol") === null;
+            chk("markdown " + kind + " after " + name + (suffix ? " with trailing text" : " at end")
+                + " retains text and formula, no list", ok, ok ? "" : "html=" + node.innerHTML);
+          }
+        }
+      }
+      const afterUnclosedBare = display("intro\n[\nno close\n[\n\\alpha\n\n+ y\n]\noutro");
+      chk("markdown bare display after unclosed bare opener is not swallowed",
+          afterUnclosedBare.textContent.includes("[no close")
+          && afterUnclosedBare.textContent.includes("outro")
+          && afterUnclosedBare.querySelectorAll(".katex-display").length === 1
+          && afterUnclosedBare.querySelector("annotation").textContent === "\\alpha\n\n+ y"
+          && afterUnclosedBare.querySelector("ul") === null,
+          "html=" + afterUnclosedBare.innerHTML);
+      const beforeLinkStress = katex.renderToString;
+      let linkOnlyCalls = 0;
+      let manyLinks;
+      try {
+        katex.renderToString = (...args) => { linkOnlyCalls++; return beforeLinkStress(...args); };
+        manyLinks = display("before\n" + Array.from({length: 200}, (_, i) =>
+          "[label" + i + "](https://example.test/" + i + ")").join("\n"));
+      } finally { katex.renderToString = beforeLinkStress; }
+      chk("markdown ordinary link lines do not invoke KaTeX",
+          linkOnlyCalls === 0 && manyLinks.querySelectorAll("a").length === 200);
       const adjacent = display("before\n" + bare + "\nafter");
       chk("markdown display keeps surrounding text", adjacent.textContent.includes("before")
           && adjacent.textContent.includes("after"));
@@ -3884,6 +3953,8 @@ async function main(){
         ["ordinary link", "[label](https://example.test/)"],
         ["link containing newlines", "[\n\\alpha\n](https://example.test/)"],
         ["reference link", "[\n\\alpha\n][id]\n\n[id]: https://example.test/"],
+        ["reference link after close", "[\n\\alpha\n]\n[id]\n\n[id]: https://example.test/"],
+        ["reference link title", "[\n\\alpha\n]\n[id]: https://example.test/"],
         ["body contains markdown link", "[\n[link](https://example.test/) \\alpha\n]"],
         ["opening not alone", "prefix [\n\\alpha\n]"],
         ["closing not alone", "[\n\\alpha\n] suffix"],
@@ -3905,6 +3976,157 @@ async function main(){
       chk("markdown code fence keeps original bracket text",
           escapedFence.querySelector("code") !== null
           && escapedFence.querySelector("code").textContent.includes(bare));
+
+      const fencedRaw = bare + "\n\\[\n" + tex + "\n\\]\n$$\n" + tex + "\n$$";
+      const inlineRaw = "[" + tex + "] \\[" + tex + "\\] $" + tex + "$ $$" + tex + "$$";
+      const mixedSource = [
+        "inline $a^2$ and display $$b^2$$",
+        "\n$$\n" + tex + "\n$$",
+        "\n" + bare,
+        "\n\\[\n" + tex + "\n\\]",
+        "\n```text\n" + fencedRaw + "\n```",
+        "\ninline code `" + inlineRaw + "`",
+        "\n    $indented$ $$still_code$$",
+        "\n[safe](https://example.test/) [bad](javascript:alert(1))",
+        "\n<script>alert(1)</script>",
+      ].join("\n");
+      const mixed = display(mixedSource);
+      const mixedCode = mixed.querySelectorAll("code");
+      chk("markdown mixed fixture renders five outside formulas",
+          mixed.querySelectorAll(".katex").length === 5
+          && mixed.querySelectorAll(".katex-display").length === 4);
+      chk("markdown mixed fence preserves dollar and bracket source",
+          mixedCode.length === 3 && mixedCode[0].textContent === fencedRaw + "\n"
+          && mixedCode[0].querySelector(".katex") === null);
+      chk("markdown mixed inline and indented code preserve dollars",
+          mixedCode.length === 3 && mixedCode[1].textContent === inlineRaw
+          && mixedCode[2].textContent === "$indented$ $$still_code$$\n"
+          && mixedCode[1].querySelector(".katex") === null
+          && mixedCode[2].querySelector(".katex") === null);
+      chk("markdown mixed links and HTML remain safe",
+          mixed.querySelectorAll("a").length === 1
+          && mixed.querySelector("a").getAttribute("href") === "https://example.test/"
+          && mixed.querySelector("script") === null);
+      const savedAcc = state.acc, liveAcc = newAccumulator();
+      state.acc = liveAcc;
+      appendAssistantDelta("stream $$x^2", liveAcc);
+      chk("markdown live incomplete display is literal",
+          liveAcc.assistantBody !== null && liveAcc.assistantBody.querySelector(".katex") === null);
+      appendAssistantDelta("$$\n\n" + mixedSource, liveAcc);
+      flushStreamRender(liveAcc);
+      chk("markdown live re-render completes display and keeps mixed code literal",
+          liveAcc.assistantBody.querySelectorAll(".katex").length === 6
+          && liveAcc.assistantBody.querySelectorAll("code").length === 3
+          && liveAcc.assistantBody.querySelectorAll("code")[0].textContent === fencedRaw + "\n"
+          && liveAcc.assistantBody.querySelectorAll("code")[1].textContent === inlineRaw
+          && liveAcc.assistantBody.querySelectorAll("code")[2].textContent === "$indented$ $$still_code$$\n"
+          && liveAcc.assistantBody.querySelectorAll("code").every(code => code.querySelector(".katex") === null));
+      const liveEl = liveAcc.assistantEl;
+      freezeAssistant(liveAcc);
+      if (liveEl) liveEl.remove();
+      state.acc = savedAcc;
+      for (const [name, source, expected] of [
+        ["fenced", "```\n$a$ and $$b$$\n```", "$a$ and $$b$$\n"],
+        ["tilde fenced", "~~~\n$$\na\n$$\n~~~", "$$\na\n$$\n"],
+        ["indented", "    $a$ and $$b$$", "$a$ and $$b$$\n"],
+        ["inline", "`$a$ $$b$$`", "$a$ $$b$$"],
+        ["double-backtick inline", "`` `$a$` $$b$$ ``", "`$a$` $$b$$"],
+        ["open streaming fence", "```\n$a$ and $$b$$", "$a$ and $$b$$\n"],
+      ]) {
+        const node = display(source), code = node.querySelector("code");
+        chk("markdown dollar code literal " + name,
+            code !== null && code.textContent === expected && node.querySelector(".katex") === null);
+      }
+      const crossCode = display("$before `inside$` after$");
+      chk("markdown dollar delimiter cannot consume code span",
+          crossCode.querySelector("code") !== null
+          && crossCode.querySelector("code").textContent === "inside$"
+          && crossCode.querySelector(".katex") === null);
+      for (const [name, source, expected] of [
+        ["multiline bare brackets", "`before\n[\n\\alpha\n]\nafter`", "before [ \\alpha ] after"],
+        ["multiline slash brackets", "`before\n\\[\n\\alpha\n\\]\nafter`", "before \\[ \\alpha \\] after"],
+        ["multiline dollars", "`before\n$$\nx\n$$\nafter`", "before $$ x $$ after"],
+        ["slash before code delimiter", "\\[before `inside\\]` after", "inside\\]"],
+        ["slash surrounds code span", "\\[\n`x`\n\\]", "x"],
+      ]) {
+        const node = display(source), code = node.querySelector("code");
+        chk("markdown formula does not split or swallow " + name,
+            code !== null && code.textContent === expected && node.querySelector(".katex") === null,
+            "html=" + node.innerHTML);
+      }
+      const crossFence = display("$$before\n\n```\ninside$$\n```");
+      chk("markdown dollar delimiter cannot consume code fence",
+          crossFence.querySelector("code") !== null
+          && crossFence.querySelector("code").textContent === "inside$$\n"
+          && crossFence.querySelector(".katex") === null);
+      for (const [name, source, expected] of [
+        ["dollar fenced", "$$\n```\n$x$\n```\n$$", "$x$\n"],
+        ["slash fenced", "\\[\n```\n$x$\n```\n\\]", "$x$\n"],
+        ["bare fenced", "[\n\\alpha\n```\n$x$\n```\n]", "$x$\n"],
+        ["dollar tilde fenced", "$$\n~~~\n$x$\n~~~\n$$", "$x$\n"],
+        ["slash tilde fenced", "\\[\n~~~\n$x$\n~~~\n\\]", "$x$\n"],
+        ["bare tilde fenced", "[\n\\alpha\n~~~\n$x$\n~~~\n]", "$x$\n"],
+        ["dollar indented", "$$\n\n    $x$\n\n$$", "$x$\n"],
+        ["dollar five-space indented", "$$\nx\n\n     $code$\n\n$$", " $code$\n"],
+        ["dollar six-space indented", "$$\nx\n\n      $code$\n\n$$", "  $code$\n"],
+        ["slash indented", "\\[\n\n    $x$\n\n\\]", "$x$\n"],
+        ["bare indented", "[\n\\alpha\n\n    $x$\n\n]", "$x$\n"],
+      ]) {
+        const node = display(source), code = node.querySelector("code");
+        chk("markdown block formula does not consume " + name,
+            code !== null && code.textContent === expected && code.querySelector(".katex") === null
+            && node.querySelector(".katex-display") === null);
+      }
+      for (const [name, source] of [
+        ["dollar", "$$ incomplete **bold**"],
+        ["dollar isolated line", "$$\n**bold**"],
+        ["slash", "\\[\n**bold**"],
+        ["bare", "[\n**bold**"],
+      ]) {
+        const node = display(source);
+        chk("markdown incomplete " + name + " leaves following bold intact",
+            node.querySelector("strong") !== null && node.querySelector("strong").textContent === "bold"
+            && node.querySelector(".katex-display") === null);
+      }
+      for (const [name, source] of [
+        ["open inline", "value $x^2"],
+        ["open display", "value $$x^2"],
+        ["open multiline display", "value\n$$\nx^2"],
+      ]) {
+        const node = display(source);
+        chk("markdown streaming " + name + " stays literal",
+            node.querySelector(".katex") === null && node.textContent.includes("$"));
+      }
+      const completed = display("value\n$$\nx^2\n$$");
+      chk("markdown streaming complete display renders", isMath(completed, "x^2"));
+      const mathLink = display("[value $x^2$](https://example.test/)");
+      chk("markdown link text can contain math without changing href",
+          mathLink.querySelector("a") !== null
+          && mathLink.querySelector("a").getAttribute("href") === "https://example.test/"
+          && mathLink.querySelector("a").querySelector(".katex") !== null);
+      const hrefDollars = display("[price](https://example.test/$a$)");
+      chk("markdown dollars inside link destination stay literal",
+          hrefDollars.querySelector("a") !== null
+          && hrefDollars.querySelector("a").getAttribute("href") === "https://example.test/$a$"
+          && hrefDollars.querySelector(".katex") === null);
+      const htmlDollars = display('<span title="$a$">ok</span>');
+      chk("markdown dollars inside raw HTML remain inert",
+          htmlDollars.querySelector("span") === null
+          && htmlDollars.querySelector(".katex") === null
+          && htmlDollars.textContent.includes('title="$a$"'));
+      const streamingSingleInside = display("$$start $x$ unfinished");
+      chk("markdown incomplete display resumes following inline math",
+          streamingSingleInside.querySelector(".katex") !== null
+          && streamingSingleInside.textContent.includes("$$start"));
+      const streamingDisplayCode = display("$$start `$x$` unfinished");
+      chk("markdown incomplete display leaves code span intact",
+          streamingDisplayCode.querySelector("code") !== null
+          && streamingDisplayCode.querySelector("code").textContent === "$x$"
+          && streamingDisplayCode.querySelector(".katex") === null);
+      const unsafeOpenDisplay = display("$$<img src=x onerror=alert(1)> $x$");
+      chk("markdown incomplete display still escapes HTML",
+          unsafeOpenDisplay.querySelector("img") === null
+          && unsafeOpenDisplay.textContent.includes("<img"));
     }
     if (MODE === 'markdown') {
       const markdown = [
