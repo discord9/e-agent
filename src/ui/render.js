@@ -707,11 +707,43 @@ function renderToolArgs(name, parsed, rawText) {
 }
 /* =====================================================================
  * Markdown 渲染：marked + KaTeX（内嵌，单 HTML 自包含）。
- * marked 配置在启动时注册一次；renderMarkdown 只做摘公式 → 解析 →
- * 还原，避免每条消息重复 setOptions/use（开销虽小但纯属浪费）。
+ * marked 配置在启动时注册一次：括号公式走扩展，$ 公式沿用摘取与还原。
  * ===================================================================*/
 marked.setOptions({ gfm: true, breaks: true });
 marked.use({
+  extensions: [{
+    name: "displayMath",
+    level: "inline",
+    start(src) {
+      const latex = src.indexOf("\\[");
+      const bare = src.search(/\n(?= {0,3}\[[ \t]*\n)/);
+      return latex < 0 ? bare : bare < 0 ? latex : Math.min(latex, bare);
+    },
+    tokenizer(src, tokens) {
+      if (this.lexer.state.inLink || this.lexer.state.inRawBlock) return;
+      let match = /^\\\[([\s\S]+?)\\\]/.exec(src);
+      if (!match) {
+        // 裸括号只接受独占行的定界符和明显、可被 KaTeX 解析的 TeX。
+        match = /^(?:\n)? {0,3}\[[ \t]*\n([\s\S]+?)\n {0,3}\][ \t]*(?=\n|$)/.exec(src);
+        if (!match || (src[0] !== "\n" && tokens.length)
+            || !/(?:\\[A-Za-z]+|[_^]\{[^{}\n]+\})/.test(match[1])
+            || /`|(?:^|\n)[ \t]*(?:["']|~{3,}|\/\/|#)|,|\[[^\]\n]+\]\([^\n)]*\)/.test(match[1])) return;
+        try {
+          katex.renderToString(match[1], { displayMode: true, throwOnError: true });
+        } catch (e) {
+          return;
+        }
+      }
+      return { type: "displayMath", raw: match[0], text: match[1] };
+    },
+    renderer(token) {
+      try {
+        return katex.renderToString(token.text, { displayMode: true, throwOnError: false });
+      } catch (e) {
+        return "<code>" + escapeHtml(token.text) + "</code>";
+      }
+    },
+  }],
   renderer: {
     // Marked treats tag-shaped placeholders as HTML. Escape that token once
     // here: assigning the result to innerHTML then creates a text node, while

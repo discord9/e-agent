@@ -3841,6 +3841,71 @@ async function main(){
       imports.system.exit(0);
     }
 
+    // 默认全量和 markdown 专项都验证同一 renderMarkdown；其他专项不受影响。
+    if (MODE === 'markdown' || MODE === 'open') {
+      const tex = "E_{\\text{fracture}} \\approx G_c A_{\\text{crack}}";
+      const bare = "[\n" + tex + "\n]";
+      const display = source => {
+        const node = el("div", "msg-body");
+        node.innerHTML = renderMarkdown(source);
+        return node;
+      };
+      const isMath = (node, text) => node.querySelector(".katex-display") !== null
+        && node.querySelector("annotation") !== null
+        && node.querySelector("annotation").textContent.includes(text);
+      const exact = display(bare);
+      chk("markdown bare bracket user example renders display TeX", isMath(exact, tex));
+      for (const [name, source, expected] of [
+        ["windows newlines and whitespace", "  [  \r\n" + tex + "\r\n ]  ", tex],
+        ["adjacent paragraphs", "before\n" + bare + "\nafter", tex],
+        ["after hard line break", "before  \n" + bare, tex],
+        ["multiline body", "[\n\\frac{1}{2} +\n  x_{i}\n]", "\\frac{1}{2} +\n  x_{i}"],
+        ["standard same-line LaTeX", "\\[x^2 + y^2\\]", "x^2 + y^2"],
+        ["standard multiline LaTeX", "\\[\n" + tex + "\n\\]", tex],
+        ["standard after text", "before \\[x^2\\] after", "x^2"],
+        ["dollar display", "$$x^2$$", "x^2"],
+      ]) {
+        const node = display(source);
+        chk("markdown display " + name, isMath(node, expected));
+      }
+      const adjacent = display("before\n" + bare + "\nafter");
+      chk("markdown display keeps surrounding text", adjacent.textContent.includes("before")
+          && adjacent.textContent.includes("after"));
+      const dollarInline = display("$x^2$");
+      chk("markdown dollar inline remains inline", dollarInline.querySelector(".katex") !== null
+          && dollarInline.querySelector(".katex-display") === null);
+      const negatives = [
+        ["ordinary prose", "[\nordinary words\n]"],
+        ["simple array", "[\n1,\n2\n]"],
+        ["comma array with TeX", "[\n\\alpha, \\beta\n]"],
+        ["array with generic escape", "[\n\\usr\\bin\n]"],
+        ["quoted array with TeX", "[\n\"\\alpha\",\n\"\\beta\"\n]"],
+        ["array with subscript keys", "[\nuser_{id},\nother_{id}\n]"],
+        ["ordinary link", "[label](https://example.test/)"],
+        ["link containing newlines", "[\n\\alpha\n](https://example.test/)"],
+        ["reference link", "[\n\\alpha\n][id]\n\n[id]: https://example.test/"],
+        ["body contains markdown link", "[\n[link](https://example.test/) \\alpha\n]"],
+        ["opening not alone", "prefix [\n\\alpha\n]"],
+        ["closing not alone", "[\n\\alpha\n] suffix"],
+        ["inline brackets", "[\\alpha]"],
+        ["unclosed", "[\n\\alpha"],
+        ["fenced code bare", "```text\n" + bare + "\n```"],
+        ["fenced code latex", "```text\n\\[x^2\\]\n```"],
+        ["indented code", "    [\n    \\alpha\n    ]"],
+        ["code span bare", "`" + bare + "`"],
+        ["code span latex", "`\\[x^2\\]`"],
+        ["escaped LaTeX opener", "\\\\[x^2\\]"],
+      ];
+      for (const [name, source] of negatives) {
+        const node = display(source);
+        chk("markdown no false display math in " + name,
+            node.querySelector(".katex-display") === null, "html=" + node.innerHTML);
+      }
+      const escapedFence = display("```\n" + bare + "\n```");
+      chk("markdown code fence keeps original bracket text",
+          escapedFence.querySelector("code") !== null
+          && escapedFence.querySelector("code").textContent.includes(bare));
+    }
     if (MODE === 'markdown') {
       const markdown = [
         "`<workspace>/.e-agent/agents/*.md`",
@@ -14214,6 +14279,7 @@ main();
    .replace("MODE === 'usage-dashboard'", 'true' if MODE == 'usage-dashboard' else 'false') \
    .replace("MODE === 'composer-history'", 'true' if MODE == 'composer-history' else 'false') \
    .replace("MODE === 'markdown'", 'true' if MODE == 'markdown' else 'false') \
+   .replace("MODE === 'open'", 'true' if MODE == 'open' else 'false') \
    .replace("MODE === 'waiting-input'", 'true' if MODE == 'waiting-input' else 'false') \
    .replace("MODE === 'refresh-deep-link'", 'true' if MODE == 'refresh-deep-link' else 'false') \
    .replace("MODE === 'fragment'", 'true' if MODE == 'fragment' else 'false') \
