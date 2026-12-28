@@ -614,6 +614,17 @@ struct ModelProfile {
     deepseek_compat: Option<bool>,
 }
 
+/// One provider's wire settings after applying the shared provider rules
+/// (`auth`, `base_url`, `api_format`, credential source). The credential is
+/// carried only for the caller that needs it; it is never formatted into an
+/// error or diagnostic.
+struct ResolvedProvider {
+    base_url: String,
+    api_key: String,
+    auth: AuthMode,
+    api_format: ApiFormat,
+}
+
 #[derive(Debug)]
 pub struct ResolvedModel {
     pub base_url: String,
@@ -1282,6 +1293,121 @@ impl Config {
         let provider = self.providers.get(provider_name).ok_or_else(|| {
             anyhow!("provider `{provider_name}` for profile `{profile}` is not defined")
         })?;
+        let provider = self.resolve_provider(provider_name, provider)?;
+        Ok(ResolvedModel {
+            base_url: provider.base_url,
+            api_key: provider.api_key,
+            model,
+            reasoning_effort,
+            thinking,
+            deepseek_compat: model_profile.deepseek_compat.unwrap_or(false),
+            auth: provider.auth,
+            api_format: provider.api_format,
+            display: profile.to_owned(),
+            context_window: model_profile.context_window,
+            vision: model_profile.vision.unwrap_or(true),
+        })
+    }
+
+    /// Resolve a model selected at runtime by provider name plus a RAW wire
+    /// model id (the web model picker's "temporary" selection).
+    ///
+    /// Unlike [`Self::resolve_profile`] this never looks at `[models]`: a
+    /// raw id that happens to be a configured profile name (`p/org/model`)
+    /// does not inherit that profile's `model`, effort, thinking, vision or
+    /// context-window settings. The provider is still resolved with the
+    /// normal rules (configured provider only, `auth = "chatgpt"`, exactly
+    /// one credential source or none for an anonymous local endpoint), and
+    /// `display` stays the UI-friendly `provider/model`.
+    pub fn resolve_temporary_model(
+        &self,
+        provider_name: &str,
+        wire_model: &str,
+        context_window: Option<u64>,
+    ) -> anyhow::Result<ResolvedModel> {
+        let provider_name = provider_name.trim();
+        if provider_name.is_empty() {
+            bail!("provider must not be empty");
+        }
+        let wire_model = wire_model.trim();
+        if wire_model.is_empty() {
+            bail!("model must not be empty");
+        }
+        let provider = self
+            .providers
+            .get(provider_name)
+            .ok_or_else(|| anyhow!("provider `{provider_name}` is not defined"))?;
+        let provider = self.resolve_provider(provider_name, provider)?;
+        Ok(ResolvedModel {
+            base_url: provider.base_url,
+            api_key: provider.api_key,
+            model: wire_model.to_owned(),
+            reasoning_effort: None,
+            thinking: false,
+            deepseek_compat: false,
+            auth: provider.auth,
+            api_format: provider.api_format,
+            display: format!("{provider_name}/{wire_model}"),
+            context_window,
+            vision: true,
+        })
+    }
+
+    /// Resolve exactly ONE configured provider for on-demand model
+    /// discovery. The returned [`ProviderAccount`] carries the resolved
+    /// credential for the server's internal discovery request only: callers
+    /// must not serialize it into an API response or log it. Only this
+    /// provider's `api_key_file` / `api_key_env` is read (never another
+    /// provider's), and an unresolvable credential is an error instead of
+    /// the empty-key card [`Self::provider_accounts`] returns.
+    pub fn discovery_provider(&self, provider_name: &str) -> anyhow::Result<ProviderAccount> {
+        let provider_name = provider_name.trim();
+        if provider_name.is_empty() {
+            bail!("provider must not be empty");
+        }
+        let provider = self
+            .providers
+            .get(provider_name)
+            .ok_or_else(|| anyhow!("provider `{provider_name}` is not defined"))?;
+        let resolved = self.resolve_provider(provider_name, provider)?;
+        Ok(ProviderAccount {
+            name: provider_name.to_owned(),
+            base_url: provider.base_url.clone(),
+            auth: provider.auth.clone(),
+            api_key: resolved.api_key,
+        })
+    }
+
+    /// Configured provider names plus whether each supports model discovery.
+    /// Reads no credential: a ChatGPT subscription provider has no models
+    /// endpoint (manual model ids only), and a provider without a usable
+    /// `base_url` cannot be probed. Sorted for a stable UI order.
+    pub fn discovery_providers(&self) -> Vec<(String, bool)> {
+        let mut names: Vec<&String> = self.providers.keys().collect();
+        names.sort();
+        names
+            .into_iter()
+            .map(|name| {
+                let provider = &self.providers[name];
+                let discoverable = provider.auth.is_none()
+                    && provider
+                        .base_url
+                        .as_deref()
+                        .is_some_and(|url| !url.trim().is_empty())
+                    && ApiFormat::parse(name, provider.api_format.as_deref()).is_ok();
+                (name.clone(), discoverable)
+            })
+            .collect()
+    }
+
+    /// Resolve one provider's wire settings with the shared validation
+    /// rules. Errors name the provider/field only; credential values are
+    /// never formatted into them.
+    fn resolve_provider(
+        &self,
+        provider_name: &str,
+        provider: &Provider,
+    ) -> anyhow::Result<ResolvedProvider> {
         let api_format = ApiFormat::parse(provider_name, provider.api_format.as_deref())?;
         if let Some(auth) = provider.auth.as_deref() {
             if auth != "chatgpt" {
@@ -1303,18 +1429,11 @@ impl Config {
                     "provider `{provider_name}` with auth = `chatgpt` always uses api_format = `responses`; `chat_completions` conflicts with the subscription backend"
                 );
             }
-            return Ok(ResolvedModel {
+            return Ok(ResolvedProvider {
                 base_url: String::new(),
                 api_key: String::new(),
-                model,
-                reasoning_effort,
-                thinking,
-                deepseek_compat: model_profile.deepseek_compat.unwrap_or(false),
                 auth: AuthMode::ChatGpt,
                 api_format: ApiFormat::Responses,
-                display: profile.to_owned(),
-                context_window: model_profile.context_window,
-                vision: model_profile.vision.unwrap_or(true),
             });
         }
         let base_url = provider
@@ -1344,18 +1463,11 @@ impl Config {
         if configured && api_key.is_empty() {
             bail!("credential for provider `{provider_name}` is empty");
         }
-        Ok(ResolvedModel {
+        Ok(ResolvedProvider {
             base_url,
             api_key,
-            model,
-            reasoning_effort,
-            thinking,
-            deepseek_compat: model_profile.deepseek_compat.unwrap_or(false),
             auth: AuthMode::ApiKey,
             api_format,
-            display: profile.to_owned(),
-            context_window: model_profile.context_window,
-            vision: model_profile.vision.unwrap_or(true),
         })
     }
 

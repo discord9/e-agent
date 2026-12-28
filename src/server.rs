@@ -19,9 +19,11 @@
 //! | POST   | `/api/sessions/{id}/cancel`       | cancel the in-flight turn          |
 //! | POST   | `/api/sessions/{id}/compact`      | request compaction                 |
 //! | GET    | `/api/models`                     | switchable model profile names (web `/model` autocomplete) |
+//! | GET    | `/api/providers`                  | configured providers + `discoverable` (no credentials) |
+//! | GET    | `/api/providers/{name}/models`    | one explicit `{base_url}/models` discovery (fixed notes, no redirects) |
 //! | GET    | `/api/pet/config`                 | live desktop pet sprite settings |
 //! | GET    | `/api/pet/sprite`                 | configured local sprite-sheet bytes |
-//! | POST   | `/api/sessions/{id}/model`         | switch the session's model at runtime |
+//! | POST   | `/api/sessions/{id}/model`        | switch model: `{profile,...}` or temporary `{provider,model,...}` |
 //! | POST   | `/api/sessions/{id}/undo`         | undo the most recent file operation |
 //! | GET    | `/api/sessions/{id}/goal`         | current goal snapshot (or null)     |
 //! | POST   | `/api/sessions/{id}/goal`         | create / pause / resume / clear / continue the goal |
@@ -86,6 +88,7 @@ use crate::session_store::{
 use crate::tools::{BackgroundTaskInfo, BackgroundTasks};
 
 pub(crate) mod github_notifications;
+mod provider_models;
 
 /// Heartbeat interval for SSE connections (comment line `: ping`).
 const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -525,6 +528,8 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/sessions/{id}/cancel", post(session_cancel))
         .route("/api/sessions/{id}/compact", post(session_compact))
         .route("/api/models", get(list_models))
+        .route("/api/providers", get(list_providers))
+        .route("/api/providers/{name}/models", get(list_provider_models))
         .route("/api/provider-quotas", get(provider_quotas))
         .route("/api/pet/config", get(pet_config))
         .route("/api/pet/sprite", get(serve_pet_sprite))
@@ -747,6 +752,18 @@ async fn require_auth(
 // Session registry
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+/// How the session's current model was selected. `Profile` names a
+/// configured `[models]` / `[roles]` profile; `Temporary` is a provider/model
+/// pair bound to this one session by `POST /api/sessions/{id}/model` without
+/// writing config.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelKind {
+    #[default]
+    Profile,
+    Temporary,
+}
+
 /// One live web session: the runner handle + task and everything the frontend
 /// needs to render metadata. The registry key (the session id) is the source
 /// of truth for the id; it is not duplicated here.
@@ -760,20 +777,19 @@ pub struct LiveSession {
     pub background: BackgroundTasks,
     /// Live subagent session registry (background delegates).
     pub sessions: Sessions,
-    /// Display model name; mutable so a runtime `/model` switch is
-    /// reflected in `GET /api/sessions` without rebuilding the session.
-    model_name: Mutex<String>,
+    /// Startup display model installed at build time. Runtime switches are
+    /// NOT mirrored here: the runner's `handle.admitted_model()` is the one
+    /// source of truth shared by the session list and the POST handlers.
+    model_name: String,
     pub role_name: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl LiveSession {
+    /// Startup display name only (the build-time model), used as the list
+    /// fallback until a runtime switch is admitted by the runner.
     pub fn model_name(&self) -> String {
-        self.model_name.lock().unwrap().clone()
-    }
-
-    pub fn set_model_name(&self, name: String) {
-        *self.model_name.lock().unwrap() = name;
+        self.model_name.clone()
     }
 }
 
@@ -899,6 +915,13 @@ fn status_json(
 pub struct SessionMeta {
     pub id: String,
     pub model: String,
+    /// How `model` was selected: `"profile"` (configured `[models]` /
+    /// `[roles]`) or `"temporary"` (a provider/model bound by
+    /// `POST /api/sessions/{id}/model` without writing config). Historical
+    /// rows default to `"profile"`: their persisted name is the creation
+    /// profile, and a temporary binding is deliberately not persisted.
+    #[serde(default)]
+    pub model_kind: ModelKind,
     pub role: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// Last activity time (session start / last tool call / last message);
@@ -1018,6 +1041,26 @@ pub struct SessionRefRow {
     pub state_age_secs: Option<u64>,
 }
 
+/// The list-visible model identity for one handle. The runner's
+/// `admitted_model()` (updated in the same lock as a successful
+/// `try_switch_model`) is the single source of truth; without a runtime
+/// switch the build-time name is shown as a configured profile. POST handlers
+/// never mirror a switch into server state, so a rejected enqueue cannot make
+/// the list claim a model the runner never admitted.
+fn list_model_state(handle: &SessionHandle, startup_model: String) -> (String, ModelKind) {
+    match handle.admitted_model() {
+        Some((name, temporary)) => (
+            name,
+            if temporary {
+                ModelKind::Temporary
+            } else {
+                ModelKind::Profile
+            },
+        ),
+        None => (startup_model, ModelKind::Profile),
+    }
+}
+
 async fn session_meta(id: &str, session: &LiveSession, root: &std::path::Path) -> SessionMeta {
     // Entry count WITHOUT loading/parsing the whole transcript: JSONL
     // line-counts the file on a blocking thread (a full `load` per live
@@ -1030,9 +1073,14 @@ async fn session_meta(id: &str, session: &LiveSession, root: &std::path::Path) -
         .map(|count| count.max(0) as usize)
         .unwrap_or(0);
     let (status, pending_question) = session.handle.status_with_pending_question();
+    // The runner's admitted switch is ONE snapshot; the startup name is the
+    // no-switch fallback. `model` and `model_kind` therefore always describe
+    // the same admitted switch.
+    let (model, model_kind) = list_model_state(&session.handle, session.model_name());
     SessionMeta {
         id: id.to_owned(),
-        model: session.model_name(),
+        model,
+        model_kind,
         role: session.role_name.clone(),
         created_at: session.created_at,
         // Registry sessions are live right now, so "last active" is the
@@ -1188,6 +1236,10 @@ fn merge_session_metas(
                 vacant.insert(SessionMeta {
                     id: meta.session_id,
                     model: meta.model.unwrap_or_default(),
+                    // Persisted metadata stores a profile name only; a
+                    // temporary binding is never persisted, so a historical
+                    // row's kind is always the creation profile.
+                    model_kind: ModelKind::Profile,
                     role: meta.role,
                     created_at: chrono::DateTime::from_naive_utc_and_offset(
                         meta.created_at,
@@ -1987,31 +2039,32 @@ async fn list_sessions(
     let phase_start = std::time::Instant::now();
     // Live subagent handles live in their parent session's `Sessions`
     // registry, not the main registry, so `session_meta` never sees their
-    // real status. Snapshot them AFTER the async label queries so every
-    // entry sees the same view: subagent session id → current handle
-    // status. A subagent id can hold several handles (resume re-registers);
-    // any Busy/Compacting handle wins — an Idle handle must not mask a
-    // sibling that is still working. Only the main registry reports an
-    // unanswered question: delegated/forked/btw runners never install
-    // `user_input_allowed`, so `request_user_input` fails back to their
-    // model instead of parking a question nobody can answer.
-    let mut subagent_status: std::collections::HashMap<String, SessionStatus> =
-        std::collections::HashMap::new();
+    // real status/model. Snapshot them AFTER the async label queries so
+    // every entry sees the same view: subagent session id → the ONE effective
+    // handle chosen by the same rule as `live()` (Busy/Compacting first, then
+    // newest task id). Resolving that handle's list model state (admitted
+    // first, real startup model fallback) keeps the listed `model`/`model_kind`
+    // and a POST switch on the same handle.
+    // Only the main registry reports an unanswered question:
+    // delegated/forked/btw runners never install `user_input_allowed`, so
+    // `request_user_input` fails back to their model instead of parking a
+    // question nobody can answer.
+    let mut subagent_live: std::collections::HashMap<
+        String,
+        (u64, SessionStatus, String, ModelKind),
+    > = std::collections::HashMap::new();
     for (_, session) in state.registry.list() {
-        for (_, entry) in session.sessions.list() {
+        for (task_id, entry) in session.sessions.list() {
             let status = entry.handle.status().borrow().clone();
-            let running = matches!(status, SessionStatus::Busy | SessionStatus::Compacting);
-            let overwrite = match subagent_status.get(&entry.session_id) {
-                None => true,
-                Some(existing) => !matches!(
-                    existing,
-                    SessionStatus::Busy
-                        | SessionStatus::WaitingInput(_)
-                        | SessionStatus::Compacting
-                ),
-            };
-            if running || overwrite {
-                subagent_status.insert(entry.session_id.clone(), status);
+            let current = subagent_live
+                .get(&entry.session_id)
+                .map(|(task_id, status, _, _)| (*task_id, status.clone()));
+            if better_subagent_candidate(current.as_ref(), task_id, &status) {
+                let (model, model_kind) = list_model_state(&entry.handle, entry.model.clone());
+                subagent_live.insert(
+                    entry.session_id.clone(),
+                    (task_id, status, model, model_kind),
+                );
             }
         }
     }
@@ -2031,11 +2084,13 @@ async fn list_sessions(
         // stale same-id child handle must not overwrite it (test 7 in
         // `list_sessions_subagent_liveness_matrix` covers that).
         if !main_registry_ids.contains(&meta.id)
-            && let Some(status) = subagent_status.get(&meta.id)
+            && let Some((_task_id, status, model, model_kind)) = subagent_live.get(&meta.id)
         {
             meta.status = status_string(status).to_owned();
             meta.busy = matches!(status, SessionStatus::Busy | SessionStatus::Compacting);
             meta.active = true;
+            meta.model = model.clone();
+            meta.model_kind = *model_kind;
         }
         if let Some(label) = labels.get(&meta.id) {
             apply_subagent_label(meta, label.clone());
@@ -2239,7 +2294,7 @@ async fn create_session(
         // The live display is the model actually in use: `build` always
         // installs the factory's current config model, even when resuming a
         // row whose persisted (append-only) metadata carries a stale name.
-        model_name: Mutex::new(built.model_name),
+        model_name: built.model_name,
         role_name: built.role_name,
         created_at: chrono::Utc::now(),
         local_permit: Some(built.local_permit),
@@ -2290,6 +2345,64 @@ fn session_status(e: &anyhow::Error) -> StatusCode {
     }
 }
 
+/// Priority of a live subagent handle for one session id. `Busy` /
+/// `Compacting` outrank `WaitingInput`, which outranks idle/finished, so a
+/// resumed sibling can never hide work that is still running (the historical
+/// "Busy wins" list rule).
+fn subagent_status_rank(status: &SessionStatus) -> u8 {
+    match status {
+        SessionStatus::Busy | SessionStatus::Compacting => 2,
+        SessionStatus::WaitingInput(_) => 1,
+        SessionStatus::Idle | SessionStatus::Finished(_) => 0,
+    }
+}
+
+/// `(task_id, status)` selection rule shared by the session list and
+/// `live()`: higher status rank wins; equal ranks pick the newest task id
+/// (resume re-registers under a higher id). Deterministic, so the row's
+/// `model`/`model_kind` and a POST model switch always resolve to the SAME
+/// effective handle.
+fn better_subagent_candidate(
+    current: Option<&(u64, SessionStatus)>,
+    task_id: u64,
+    status: &SessionStatus,
+) -> bool {
+    match current {
+        None => true,
+        Some((best_task, best_status)) => {
+            let rank = subagent_status_rank(status);
+            let best_rank = subagent_status_rank(best_status);
+            rank > best_rank || (rank == best_rank && task_id > *best_task)
+        }
+    }
+}
+
+/// The one effective live handle for a subagent session id, chosen by
+/// [`better_subagent_candidate`]. Main-registry ids never reach this scan:
+/// [`live`] checks the main registry first and the list skips their
+/// child-handle backfill, preserving main-registry authority.
+fn effective_subagent_entry(
+    state: &AppState,
+    id: &str,
+) -> Option<Arc<crate::delegate::SessionEntry>> {
+    let mut best: Option<(u64, SessionStatus, Arc<crate::delegate::SessionEntry>)> = None;
+    for (_parent_id, session) in state.registry.list() {
+        for (task_id, entry) in session.sessions.list() {
+            if entry.session_id != id {
+                continue;
+            }
+            let status = entry.handle.status().borrow().clone();
+            let current = best
+                .as_ref()
+                .map(|(task_id, status, _)| (*task_id, status.clone()));
+            if better_subagent_candidate(current.as_ref(), task_id, &status) {
+                best = Some((task_id, status, entry));
+            }
+        }
+    }
+    best.map(|(_, _, entry)| entry)
+}
+
 /// Resolve a session id to something the web can attach to: the main
 /// registry first, then every live session's subagent registry (a subagent
 /// is addressable by its session id exactly like the TUI attaches to it).
@@ -2299,12 +2412,8 @@ fn live(state: &AppState, id: &str) -> Result<SessionRef, (StatusCode, String)> 
     if let Some(session) = state.registry.get(id) {
         return Ok(SessionRef::Live(session));
     }
-    for (_session_id, session) in state.registry.list() {
-        for (_task_id, entry) in session.sessions.list() {
-            if entry.session_id == id {
-                return Ok(SessionRef::Subagent { entry });
-            }
-        }
+    if let Some(entry) = effective_subagent_entry(state, id) {
+        return Ok(SessionRef::Subagent { entry });
     }
     Err(error(
         StatusCode::NOT_FOUND,
@@ -2734,8 +2843,47 @@ async fn session_compact(
 
 #[derive(Deserialize)]
 struct ModelBody {
-    profile: String,
+    /// Configured profile form (`{"profile": "provider/model"}`). Mutually
+    /// exclusive with the temporary `provider`/`model` form.
+    #[serde(default)]
+    profile: Option<String>,
+    /// Temporary form: an explicit provider name + wire model id, resolved
+    /// without writing config and bound to this session only.
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
     effort: Option<String>,
+    /// Temporary form only: explicit context window for the ad-hoc model.
+    #[serde(default)]
+    context_window: Option<u64>,
+}
+
+/// Parse the shared `effort` field (`default` / `omit` / one literal token).
+fn parse_model_effort(value: Option<&str>) -> Result<Option<EffortOverride>, (StatusCode, String)> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    let mut tokens = trimmed.split_whitespace();
+    let Some(token) = tokens.next() else {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "effort must be a non-empty token",
+        ));
+    };
+    if tokens.next().is_some() || token != trimmed {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "effort must be exactly one whitespace-delimited token",
+        ));
+    }
+    Ok(Some(match token {
+        "default" => EffortOverride::Default,
+        "omit" => EffortOverride::Omit,
+        value => EffortOverride::Literal(value.to_string()),
+    }))
 }
 
 /// `GET /api/models` — every switchable model profile name (`[models]` keys
@@ -2744,6 +2892,106 @@ struct ModelBody {
 /// strings; `[]` when there is no config.
 async fn list_models(State(state): State<Arc<AppState>>) -> Json<Vec<String>> {
     Json(state.factory.model_profiles())
+}
+
+/// `GET /api/providers` — configured providers and whether this server may
+/// probe their `/models` endpoint. Names only (plus the boolean): no
+/// credentials, base URLs, or keys ever reach the wire. Sorted by name so
+/// the browser list is stable.
+async fn list_providers(
+    State(state): State<Arc<AppState>>,
+) -> Json<Vec<provider_models::ProviderListEntry>> {
+    let providers: Vec<provider_models::ProviderListEntry> = state
+        .factory
+        .discovery_providers()
+        .into_iter()
+        .map(|(name, discoverable)| provider_models::ProviderListEntry { name, discoverable })
+        .collect();
+    Json(providers)
+}
+
+/// `GET /api/providers/{name}/models` — ONE explicit discovery request for
+/// one configured provider. `200 {provider, ids}` on success; an empty
+/// catalog is `200 {provider, ids: [], note}`; failures are non-2xx with the
+/// same fixed-note shape, so the browser can tell "no models" apart from
+/// "could not ask". The note is always one of the fixed strings in
+/// [`provider_models`] — never an upstream body, URL, or key. `auth =
+/// "chatgpt"` providers are never probed (they are listed with
+/// `discoverable: false`).
+async fn list_provider_models(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> (StatusCode, Json<provider_models::ProviderModelsResponse>) {
+    use provider_models::{
+        NOTE_BAD_CONFIG, NOTE_EMPTY, NOTE_FAILED, NOTE_UNKNOWN, NOTE_UNSUPPORTED,
+        ProviderModelsResponse,
+    };
+
+    let account = match state.factory.discovery_provider(&name) {
+        Ok(account) => account,
+        Err(_) => {
+            // A configured provider whose credential/config cannot be
+            // resolved is NOT an unknown provider: report it separately
+            // (fixed note, no error chain/path) so the picker can tell the
+            // user to fix the config instead of hiding the provider.
+            let configured = state
+                .factory
+                .discovery_providers()
+                .iter()
+                .any(|(provider, _)| provider == &name);
+            return if configured {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(ProviderModelsResponse::new(
+                        name,
+                        Vec::new(),
+                        Some(NOTE_BAD_CONFIG),
+                    )),
+                )
+            } else {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(ProviderModelsResponse::new(
+                        name,
+                        Vec::new(),
+                        Some(NOTE_UNKNOWN),
+                    )),
+                )
+            };
+        }
+    };
+    if account.auth.as_deref() == Some("chatgpt") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ProviderModelsResponse::new(
+                name,
+                Vec::new(),
+                Some(NOTE_UNSUPPORTED),
+            )),
+        );
+    }
+    // A successfully resolved API-key provider always has a non-empty
+    // base_url (config validation); an empty fallback simply fails the
+    // bounded request below instead of inventing another wire note.
+    let base_url = account.base_url.as_deref().unwrap_or_default();
+    match provider_models::fetch_model_ids(base_url, &account.api_key).await {
+        Some(ids) if ids.is_empty() => (
+            StatusCode::OK,
+            Json(ProviderModelsResponse::new(name, ids, Some(NOTE_EMPTY))),
+        ),
+        Some(ids) => (
+            StatusCode::OK,
+            Json(ProviderModelsResponse::new(name, ids, None)),
+        ),
+        None => (
+            StatusCode::BAD_GATEWAY,
+            Json(ProviderModelsResponse::new(
+                name,
+                Vec::new(),
+                Some(NOTE_FAILED),
+            )),
+        ),
+    }
 }
 
 /// `GET`/`POST /api/github/notifications` — GitHub account notifications.
@@ -2862,72 +3110,131 @@ async fn pet_config(State(state): State<Arc<AppState>>) -> Json<PetRuntimeConfig
     })
 }
 
-/// `POST /api/sessions/{id}/model` — switch the session's model at runtime
-/// (web `/model <profile>`). Body `{"profile": "provider/model"}`; the
-/// profile is resolved against the same config the factory was built with
-/// (honoring `--base-url`/`--model` overrides), then installed on the live
-/// runner's agent — the session keeps its history and continues with the
-/// new model. 200 + `{"ok": true, "model": "<profile key>"}` on success;
-/// 400 for an unknown profile / no config; 404 for an unknown session.
+/// `POST /api/sessions/{id}/model` — switch the session's model at runtime.
+///
+/// Two mutually exclusive body shapes:
+/// - `{"profile": "provider/model", "effort"?: "..."}` — an existing
+///   configured profile (the web `/model <profile>` path), resolved against
+///   the live config and installed on the runner. `kind` is `"profile"` and
+///   the returned `model` is the profile key.
+/// - `{"provider": "...", "model": "...", "effort"?: "...",
+///   "context_window"?: N}` — a temporary provider/model binding resolved
+///   without writing config. `kind` is `"temporary"` and the returned `model`
+///   is `provider/model`.
+///
+/// 200 + `{"ok": true, "model": "...", "kind": "profile"|"temporary"}` on
+/// success; 400 for invalid/unknown input; 404 for an unknown session; 409
+/// when the session's steering channel is closed (the runner did not admit
+/// the switch — no list metadata changes in that case).
 async fn session_model(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(body): Json<ModelBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let session = live(&state, &id)?;
-    let profile = body.profile.trim();
-    if profile.is_empty() {
+    let effort = parse_model_effort(body.effort.as_deref())?;
+    let temporary_requested =
+        body.provider.is_some() || body.model.is_some() || body.context_window.is_some();
+
+    if body.profile.is_some() {
+        if temporary_requested {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "profile and provider/model are mutually exclusive",
+            ));
+        }
+        let profile = body.profile.as_deref().unwrap_or_default().trim();
+        if profile.is_empty() {
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "model profile must be provider/model (e.g. chatgpt/sol)",
+            ));
+        }
+        let (configured, context_window) =
+            state
+                .factory
+                .resolve_profile(profile, effort)
+                .map_err(|e| {
+                    error(
+                        StatusCode::BAD_REQUEST,
+                        format!("unknown model profile `{profile}`: {e:#}"),
+                    )
+                })?;
+        let name = configured.profile_key();
+        if !session
+            .handle()
+            .try_switch_model(&name, Box::new(configured), context_window, false)
+        {
+            return Err(error(
+                StatusCode::CONFLICT,
+                "session is no longer live; cannot switch model",
+            ));
+        }
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "model": name,
+            "kind": "profile"
+        })));
+    }
+
+    if !temporary_requested {
         return Err(error(
             StatusCode::BAD_REQUEST,
-            "model profile must be provider/model (e.g. chatgpt/sol)",
+            "model profile or provider/model is required",
         ));
     }
-    let effort = match body.effort.as_deref() {
-        None => None,
-        Some(value) => {
-            let trimmed = value.trim();
-            let mut tokens = trimmed.split_whitespace();
-            let Some(token) = tokens.next() else {
-                return Err(error(
-                    StatusCode::BAD_REQUEST,
-                    "effort must be a non-empty token",
-                ));
-            };
-            if tokens.next().is_some() || token != trimmed {
-                return Err(error(
-                    StatusCode::BAD_REQUEST,
-                    "effort must be exactly one whitespace-delimited token",
-                ));
-            }
-            match token {
-                "default" => Some(EffortOverride::Default),
-                "omit" => Some(EffortOverride::Omit),
-                value => Some(EffortOverride::Literal(value.to_string())),
-            }
-        }
-    };
-    let (configured, context_window) =
-        state
-            .factory
-            .resolve_profile(profile, effort)
-            .map_err(|e| {
-                error(
-                    StatusCode::BAD_REQUEST,
-                    format!("unknown model profile `{profile}`: {e:#}"),
-                )
-            })?;
-    let name = configured.profile_key();
-    session
-        .handle()
-        .switch_model(&name, Box::new(configured), context_window);
-    // Mirror the new model into the registry metadata so `GET /api/sessions`
-    // (sidebar / composer meta) reflects the switch immediately. Subagent
-    // sessions keep their spawn-time display name (the delegate entry is
-    // immutable); the switch itself still applies to their runner.
-    if let SessionRef::Live(session) = &session {
-        session.set_model_name(name.clone());
+    let provider = body
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+        .ok_or_else(|| {
+            error(
+                StatusCode::BAD_REQUEST,
+                "provider must be a non-empty provider name",
+            )
+        })?;
+    let model_id = body
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .ok_or_else(|| {
+            error(
+                StatusCode::BAD_REQUEST,
+                "model must be a non-empty model id",
+            )
+        })?;
+    if body.context_window == Some(0) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "context_window must be a positive token count",
+        ));
     }
-    Ok(Json(serde_json::json!({ "ok": true, "model": name })))
+    let (configured, context_window) = state
+        .factory
+        .resolve_temporary_model(provider, model_id, effort, body.context_window)
+        .map_err(|_| {
+            error(
+                StatusCode::BAD_REQUEST,
+                "cannot resolve the temporary model",
+            )
+        })?;
+    let display = configured.profile_key();
+    if !session
+        .handle()
+        .try_switch_model(&display, Box::new(configured), context_window, true)
+    {
+        return Err(error(
+            StatusCode::CONFLICT,
+            "session is no longer live; cannot switch model",
+        ));
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "model": display,
+        "kind": "temporary"
+    })))
 }
 
 /// `POST /api/sessions/{id}/undo` — undo the most recent file operation
@@ -4421,7 +4728,7 @@ async fn session_fork(
         store: built.store,
         background: built.background,
         sessions: built.sessions,
-        model_name: Mutex::new(built.model_name),
+        model_name: built.model_name,
         role_name: built.role_name,
         created_at: chrono::Utc::now(),
         local_permit: Some(built.local_permit),
@@ -5550,10 +5857,19 @@ fn assemble(read: impl Fn(&str) -> Result<String, String>) -> Result<String, Str
         let pet_html = read("pet.html")?;
         // app.js 已按功能域拆为多文件：同一 <script> 内按序拼接（顶层声明跨
         // 文件全局可见，函数互调无需 export/import；事件绑定与 init 在最后一个
-        // 文件 sse.js 尾部执行）。顺序即依赖：核心 → 渲染 → 会话 → 任务 → SSE；
+        // 文件 sse.js 尾部执行）。顺序即依赖：核心 → 渲染 → 会话 → 模型选择器
+        // → 任务 → SSE；models.js 必须排在 sessions.js 之后、sse.js 之前（sse
+        // 的 init 会经 sessions.js 的 updateComposerMeta 调 syncModelPicker）。
         // 任一文件读失败都会走 `?` 冒泡 → 500（与原来单文件读取一致）。
         let mut app_js = String::new();
-        for name in ["app.js", "render.js", "sessions.js", "tasks.js", "sse.js"] {
+        for name in [
+            "app.js",
+            "render.js",
+            "sessions.js",
+            "models.js",
+            "tasks.js",
+            "sse.js",
+        ] {
             app_js.push_str(&read(name)?);
             app_js.push('\n');
         }
@@ -5569,7 +5885,7 @@ fn assemble(read: impl Fn(&str) -> Result<String, String>) -> Result<String, Str
     })
 }
 
-/// Release compile-time asset reader: the ten UI files are baked into the
+/// Release compile-time asset reader: the UI files are baked into the
 /// binary with `include_str!`, so the server keeps serving the UI after the
 /// source tree (and its `src/ui` directory) is deleted. gated to release +
 /// tests only — a plain debug build must keep the on-disk read (missing
@@ -5590,6 +5906,7 @@ fn read_embedded_ui(name: &str) -> Result<String, String> {
         "app.js" => include_str!("ui/app.js"),
         "render.js" => include_str!("ui/render.js"),
         "sessions.js" => include_str!("ui/sessions.js"),
+        "models.js" => include_str!("ui/models.js"),
         "tasks.js" => include_str!("ui/tasks.js"),
         "sse.js" => include_str!("ui/sse.js"),
         _ => return Err(format!("unknown embedded UI asset: {name}")),
@@ -5680,7 +5997,7 @@ async fn serve_font(Path(name): Path<String>) -> Result<impl IntoResponse, Statu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::Tool;
+    use crate::agent::{Model, Tool};
     use crate::config::SandboxPolicy;
     use crate::runner::SessionCommand;
     use crate::session_store::{RefReadCounts, take_ref_read_counts};
@@ -5703,6 +6020,7 @@ mod tests {
         SessionMeta {
             id: id.to_owned(),
             model: "m".to_owned(),
+            model_kind: ModelKind::Profile,
             role: None,
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
@@ -7743,7 +8061,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
         // Live session without a cached summary -> 404 (pet falls back).
-        let (id, session) = live_session("web-abc");
+        let (id, session, _commands) = live_session("web-abc");
         state.registry.insert(id.clone(), session.clone());
         let response = app
             .clone()
@@ -7954,7 +8272,7 @@ mod tests {
 
         // A live parent session in the main registry holding two live
         // subagents: one Busy (delegate-style), one Idle (btw-style).
-        let (parent_id, parent) = live_session("web-parent");
+        let (parent_id, parent, _commands) = live_session("web-parent");
         state.registry.insert(parent_id, parent.clone());
         for (task_id, (sid, status)) in [
             (1u64, ("sub-busy", SessionStatus::Busy)),
@@ -8412,11 +8730,10 @@ subagent = "deepseek/high"
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// `POST /api/sessions/{id}/model` — 200 + updated registry metadata for
-    /// a valid profile (the live runner gets the switch via its handle; the
-    /// registry display name is mirrored so `GET /api/sessions` reflects the
-    /// new model), 400 for an unknown/empty profile, 404 for an unknown
-    /// session.
+    /// `POST /api/sessions/{id}/model` — 200 + the admitted switch for a
+    /// valid profile (the live runner gets it via `try_switch_model` and
+    /// `GET /api/sessions` reads the same handle's `admitted_model`), 400 for
+    /// an unknown/empty profile, 404 for an unknown session.
     #[tokio::test]
     async fn session_model_switches_and_reports_unknown_profile() {
         use axum::body::Body;
@@ -8445,7 +8762,7 @@ model = "deepseek-chat"
         ))
         .unwrap();
         let registry = SessionRegistry::default();
-        let (id, session) = live_session("web-model");
+        let (id, session, mut commands) = live_session("web-model");
         registry.insert(id.clone(), session.clone());
         let state = Arc::new(AppState {
             factory: crate::session_factory::SessionFactory::test_factory_with_config(
@@ -8492,8 +8809,16 @@ model = "deepseek-chat"
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["ok"], true);
         assert_eq!(value["model"], "deepseek/flash", "full profile key");
-        // The registry metadata mirrors the switch for `GET /api/sessions`.
-        assert_eq!(session.model_name(), "deepseek/flash");
+        assert_eq!(value["kind"], "profile", "profile switch kind");
+        // The runner admitted the exact identity the list will read.
+        assert_eq!(
+            session.handle.admitted_model(),
+            Some(("deepseek/flash".to_owned(), false))
+        );
+        let (profile, wire_model, window) = take_switch_command(&mut commands);
+        assert_eq!(profile, "deepseek/flash");
+        assert_eq!(wire_model, "deepseek-chat");
+        assert_eq!(window, None);
 
         // Explicit omit is accepted by the handler; the factory-level test
         // separately asserts the constructed model has no effort value.
@@ -8503,6 +8828,10 @@ model = "deepseek-chat"
         )
         .await;
         assert_eq!(omitted.status(), StatusCode::OK);
+        let (profile, wire_model, window) = take_switch_command(&mut commands);
+        assert_eq!(profile, "deepseek/flash");
+        assert_eq!(wire_model, "deepseek-chat");
+        assert_eq!(window, None);
 
         let unknown = request(
             format!("/api/sessions/{id}/model"),
@@ -8524,6 +8853,897 @@ model = "deepseek-chat"
         )
         .await;
         assert_eq!(ghost.status(), StatusCode::NOT_FOUND, "unknown session");
+    }
+
+    /// `POST /api/sessions/{id}/model` — temporary form: `{provider,model}`
+    /// (plus optional `effort`/`context_window`) switches without writing
+    /// config, reports `kind:"temporary"`, and `GET /api/sessions` shows the
+    /// SAME switch in `model` + `model_kind` (one registry lock). Switching
+    /// back to a profile restores `kind:"profile"`; malformed mixed bodies
+    /// are 400.
+    #[tokio::test]
+    async fn session_model_temporary_switch_updates_model_and_kind_together() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let key = temp.path().join("key");
+        std::fs::write(&key, "test-key").unwrap();
+        let config: crate::config::Config = toml::from_str(&format!(
+            r#"
+default = "deepseek/flash"
+[providers.deepseek]
+base_url = "https://test.test/v1"
+api_key_file = "{}"
+[models."deepseek/flash"]
+model = "deepseek-chat"
+[models."kimi/k3"]
+model = "k3"
+[providers.kimi]
+base_url = "https://test.test/v1"
+api_key_file = "{}"
+"#,
+            key.display(),
+            key.display(),
+        ))
+        .unwrap();
+        let registry = SessionRegistry::default();
+        let (id, session, mut commands) = live_session("web-temp-model");
+        registry.insert(id.clone(), session.clone());
+        let state = Arc::new(AppState {
+            factory: crate::session_factory::SessionFactory::test_factory_with_config(
+                temp.path().to_path_buf(),
+                Some(config),
+            ),
+            registry: Arc::new(registry),
+            token: "sekrit".to_owned(),
+            meta_store: SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
+            shutdown: watch::channel(()).0,
+        });
+        let app = router(state);
+        let request = |uri: String, body: String| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .method("POST")
+                        .header(header::AUTHORIZATION, "Bearer sekrit")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let switched = request(
+            format!("/api/sessions/{id}/model"),
+            r#"{"provider":"deepseek","model":"deepseek-chat","effort":"high","context_window":131072}"#
+                .to_owned(),
+        )
+        .await;
+        assert_eq!(switched.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(switched.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["model"], "deepseek/deepseek-chat");
+        assert_eq!(value["kind"], "temporary");
+        assert_eq!(
+            session.handle.admitted_model(),
+            Some(("deepseek/deepseek-chat".to_owned(), true))
+        );
+        let (profile, wire_model, window) = take_switch_command(&mut commands);
+        assert_eq!(profile, "deepseek/deepseek-chat");
+        assert_eq!(wire_model, "deepseek-chat");
+        assert_eq!(window, Some(131072));
+
+        // The list reads both fields from the same snapshot: a poll can never
+        // pair a new model name with the previous kind.
+        let listed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id.as_str())
+            .expect("live session listed");
+        assert_eq!(row["model"], "deepseek/deepseek-chat");
+        assert_eq!(row["model_kind"], "temporary");
+
+        // Switching back to a configured profile flips BOTH fields.
+        let back = request(
+            format!("/api/sessions/{id}/model"),
+            r#"{"profile":"kimi/k3"}"#.to_owned(),
+        )
+        .await;
+        assert_eq!(back.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(back.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["kind"], "profile");
+        assert_eq!(value["model"], "kimi/k3");
+        assert_eq!(
+            session.handle.admitted_model(),
+            Some(("kimi/k3".to_owned(), false))
+        );
+        let (profile, wire_model, window) = take_switch_command(&mut commands);
+        assert_eq!(profile, "kimi/k3");
+        assert_eq!(wire_model, "k3");
+        assert_eq!(window, None);
+
+        for body in [
+            r#"{"profile":"kimi/k3","provider":"deepseek","model":"x"}"#,
+            r#"{"profile":"kimi/k3","context_window":1}"#,
+            r#"{"provider":"deepseek"}"#,
+            r#"{"model":"x"}"#,
+            r#"{"provider":"deepseek","model":"x","context_window":0}"#,
+        ] {
+            let response = request(format!("/api/sessions/{id}/model"), body.to_owned()).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "body {body}");
+        }
+        let unknown = request(
+            format!("/api/sessions/{id}/model"),
+            r#"{"provider":"nope","model":"x"}"#.to_owned(),
+        )
+        .await;
+        assert_eq!(
+            unknown.status(),
+            StatusCode::BAD_REQUEST,
+            "unknown provider"
+        );
+        assert!(
+            commands.try_recv().is_err(),
+            "rejected bodies must not enqueue a model switch"
+        );
+    }
+
+    /// A dead steering channel must reject BOTH POST forms with 409 and leave
+    /// the list on the startup model/kind: no server-side mirror may claim a
+    /// switch the runner never admitted.
+    #[tokio::test]
+    async fn session_model_switch_rejects_dead_handle_without_metadata_change() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let key = temp.path().join("key");
+        std::fs::write(&key, "test-key").unwrap();
+        let config: crate::config::Config = toml::from_str(&format!(
+            r#"
+default = "deepseek/flash"
+[providers.deepseek]
+base_url = "https://test.test/v1"
+api_key_file = "{}"
+[models."deepseek/flash"]
+model = "deepseek-chat"
+"#,
+            key.display(),
+        ))
+        .unwrap();
+        let registry = SessionRegistry::default();
+        let (id, session) = live_session_without_commands("web-dead-model");
+        registry.insert(id.clone(), session.clone());
+        let state = Arc::new(AppState {
+            factory: crate::session_factory::SessionFactory::test_factory_with_config(
+                temp.path().to_path_buf(),
+                Some(config),
+            ),
+            registry: Arc::new(registry),
+            token: "sekrit".to_owned(),
+            meta_store: SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
+            shutdown: watch::channel(()).0,
+        });
+        let app = router(state);
+        let request_app = app.clone();
+        let model_uri = format!("/api/sessions/{id}/model");
+        let request = move |body: String| {
+            let app = request_app.clone();
+            let uri = model_uri.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .method("POST")
+                        .header(header::AUTHORIZATION, "Bearer sekrit")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        for body in [
+            r#"{"profile":"deepseek/flash"}"#,
+            r#"{"provider":"deepseek","model":"deepseek-chat"}"#,
+        ] {
+            let response = request(body.to_owned()).await;
+            assert_eq!(response.status(), StatusCode::CONFLICT, "body {body}");
+            assert_eq!(
+                session.handle.admitted_model(),
+                None,
+                "a rejected switch must never be admitted"
+            );
+        }
+
+        let listed = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sessions")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(listed.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id.as_str())
+            .expect("live session listed");
+        assert_eq!(row["model"], "test-model", "startup display survives");
+        assert_eq!(row["model_kind"], "profile");
+    }
+
+    /// Parent-registry subagent regression: a temporary POST, then the list,
+    /// then a profile POST all resolve the SAME effective handle. The Busy
+    /// sibling outranks a newer Idle resume, so both the command and the row
+    /// model follow the Busy handle.
+    #[tokio::test]
+    async fn subagent_model_switch_uses_the_same_effective_handle_as_the_list() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let sessions_dir = temp.path().join(".e-agent/sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+        let key = temp.path().join("key");
+        std::fs::write(&key, "test-key").unwrap();
+        let config: crate::config::Config = toml::from_str(&format!(
+            r#"
+default = "deepseek/flash"
+[providers.deepseek]
+base_url = "https://test.test/v1"
+api_key_file = "{}"
+[models."deepseek/flash"]
+model = "deepseek-chat"
+[models."kimi/k3"]
+model = "k3"
+[providers.kimi]
+base_url = "https://test.test/v1"
+api_key_file = "{}"
+"#,
+            key.display(),
+            key.display(),
+        ))
+        .unwrap();
+        let naive = |secs: i64| {
+            chrono::DateTime::from_timestamp(secs, 0)
+                .unwrap()
+                .naive_utc()
+        };
+        let history = crate::session_store::SessionMeta {
+            session_id: "sub-live-model".into(),
+            created_at: naive(1_700_000_000),
+            last_active_at: naive(1_700_000_000),
+            model: Some("sub/historical".into()),
+            role: None,
+            entry_count: 1,
+            parent_session_id: Some("web-parent".into()),
+            parent_task_id: None,
+            title: None,
+            pinned: None,
+            archived: None,
+            acp_session_id: None,
+            writer: None,
+            label: None,
+        };
+        let mut line = serde_json::to_vec(&history).unwrap();
+        line.push(b'\n');
+        std::fs::write(sessions_dir.join("sub-live-model.meta.jsonl"), line).unwrap();
+
+        let state = Arc::new(AppState {
+            factory: crate::session_factory::SessionFactory::test_factory_with_config(
+                temp.path().to_path_buf(),
+                Some(config),
+            ),
+            registry: Arc::new(SessionRegistry::default()),
+            token: "sekrit".to_owned(),
+            meta_store: SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
+            shutdown: watch::channel(()).0,
+        });
+        let (parent_id, parent, _parent_commands) = live_session("web-parent");
+        state.registry.insert(parent_id, parent.clone());
+        let child = |handle, model: &str| crate::delegate::SessionEntry {
+            handle,
+            model: model.to_owned(),
+            role: None,
+            cwd: "/tmp".into(),
+            session_id: "sub-live-model".into(),
+            context_window: None,
+            store: SessionStore::Jsonl,
+            local_permit: None,
+        };
+        // Busy handle task 1, Idle handle task 2 (newer). Busy must win both
+        // the row status/model and the POST target.
+        let (busy_handle, busy_emitter, mut busy_commands) = crate::runner::session_test_channel();
+        busy_emitter.set_status(SessionStatus::Busy);
+        let busy_admitted = busy_handle.clone();
+        parent
+            .sessions
+            .insert(1, Arc::new(child(busy_handle, "sub/start")));
+        let (idle_handle, idle_emitter, mut idle_commands) = crate::runner::session_test_channel();
+        idle_emitter.set_status(SessionStatus::Idle);
+        let idle_admitted = idle_handle.clone();
+        parent
+            .sessions
+            .insert(2, Arc::new(child(idle_handle, "sub/start")));
+
+        let app = router(state);
+        let request_app = app.clone();
+        let request = move |body: String| {
+            let app = request_app.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .uri("/api/sessions/sub-live-model/model")
+                        .method("POST")
+                        .header(header::AUTHORIZATION, "Bearer sekrit")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let list = |app: Router| async move {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/sessions")
+                        .header(header::AUTHORIZATION, "Bearer sekrit")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let rows: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == "sub-live-model")
+                .cloned()
+                .expect("parent-registry subagent listed")
+        };
+
+        // Before any switch the list must show the handle's real startup
+        // model, not the historical sidecar row's stored name.
+        let row = list(app.clone()).await;
+        assert_eq!(row["model"], "sub/start");
+        assert_eq!(row["model_kind"], "profile");
+        assert_eq!(row["status"], "Busy");
+
+        let temporary = request(
+            r#"{"provider":"deepseek","model":"deepseek-chat","context_window":4096}"#.to_owned(),
+        )
+        .await;
+        assert_eq!(temporary.status(), StatusCode::OK);
+        assert_eq!(
+            busy_admitted.admitted_model(),
+            Some(("deepseek/deepseek-chat".to_owned(), true))
+        );
+        assert!(idle_admitted.admitted_model().is_none());
+        let (profile, wire_model, window) = take_switch_command(&mut busy_commands);
+        assert_eq!(profile, "deepseek/deepseek-chat");
+        assert_eq!(wire_model, "deepseek-chat");
+        assert_eq!(window, Some(4096));
+        assert!(
+            idle_commands.try_recv().is_err(),
+            "the Idle sibling must not receive the switch"
+        );
+        let row = list(app.clone()).await;
+        assert_eq!(row["status"], "Busy");
+        assert_eq!(row["busy"], true);
+        assert_eq!(row["model"], "deepseek/deepseek-chat");
+        assert_eq!(row["model_kind"], "temporary");
+
+        let back = request(r#"{"profile":"kimi/k3"}"#.to_owned()).await;
+        assert_eq!(back.status(), StatusCode::OK);
+        assert_eq!(
+            busy_admitted.admitted_model(),
+            Some(("kimi/k3".to_owned(), false))
+        );
+        let (profile, wire_model, window) = take_switch_command(&mut busy_commands);
+        assert_eq!(profile, "kimi/k3");
+        assert_eq!(wire_model, "k3");
+        assert_eq!(window, None);
+        assert!(idle_commands.try_recv().is_err());
+        let row = list(app).await;
+        assert_eq!(row["status"], "Busy");
+        assert_eq!(row["model"], "kimi/k3");
+        assert_eq!(row["model_kind"], "profile");
+    }
+
+    /// A local provider mock for the discovery handler tests: it answers
+    /// `GET /v1/models` with one fixed response and records each request's
+    /// Authorization header (None = anonymous). Dropping it aborts the
+    /// server task.
+    struct MockProvider {
+        base_url: String,
+        requests: Arc<Mutex<Vec<Option<String>>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockProvider {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn mock_provider(
+        status: StatusCode,
+        response_headers: Vec<(header::HeaderName, header::HeaderValue)>,
+        body: String,
+    ) -> MockProvider {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = Router::new().route(
+            "/v1/models",
+            get(move |headers: HeaderMap| {
+                let seen = seen.clone();
+                let body = body.clone();
+                let response_headers = response_headers.clone();
+                async move {
+                    seen.lock().unwrap().push(
+                        headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned),
+                    );
+                    let mut response = HeaderMap::new();
+                    for (name, value) in response_headers {
+                        response.insert(name, value);
+                    }
+                    (status, response, body)
+                }
+            }),
+        );
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        MockProvider {
+            base_url: format!("http://{address}/v1"),
+            requests,
+            task,
+        }
+    }
+
+    fn discovery_config(provider: &str, base_url: &str) -> crate::config::Config {
+        toml::from_str(&format!(
+            r#"
+default = "{provider}/m"
+[providers.{provider}]
+base_url = "{base_url}"
+[models."{provider}/m"]
+model = "m"
+"#
+        ))
+        .unwrap()
+    }
+
+    async fn discover_models(provider: &str, base_url: &str) -> (StatusCode, serde_json::Value) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState {
+            factory: crate::session_factory::SessionFactory::test_factory_with_config(
+                temp.path().to_path_buf(),
+                Some(discovery_config(provider, base_url)),
+            ),
+            registry: Arc::new(SessionRegistry::default()),
+            token: "sekrit".to_owned(),
+            meta_store: SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
+            shutdown: watch::channel(()).0,
+        });
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/providers/{provider}/models"))
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    /// `GET /api/providers` — sorted names + `discoverable` (chatgpt is
+    /// listed but never probed), no credentials; auth still applies.
+    #[tokio::test]
+    async fn providers_endpoint_lists_names_and_discoverability() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let key = temp.path().join("key");
+        std::fs::write(&key, "test-key").unwrap();
+        let config: crate::config::Config = toml::from_str(&format!(
+            r#"
+default = "alpha/m"
+[providers.alpha]
+base_url = "http://127.0.0.1:9/v1"
+api_key_file = "{}"
+[providers.chatgpt]
+auth = "chatgpt"
+[models."alpha/m"]
+model = "m"
+[models."chatgpt/x"]
+model = "x"
+"#,
+            key.display(),
+        ))
+        .unwrap();
+        let app = router(Arc::new(AppState {
+            factory: crate::session_factory::SessionFactory::test_factory_with_config(
+                temp.path().to_path_buf(),
+                Some(config),
+            ),
+            registry: Arc::new(SessionRegistry::default()),
+            token: "sekrit".to_owned(),
+            meta_store: SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
+            shutdown: watch::channel(()).0,
+        }));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/providers")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!([
+                {"name": "alpha", "discoverable": true},
+                {"name": "chatgpt", "discoverable": false}
+            ]),
+            "sorted names, chatgpt not discoverable, no credentials"
+        );
+        let unauthorized = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/providers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        // No config → empty catalog.
+        let empty = router(test_app_state("sekrit"))
+            .oneshot(
+                Request::builder()
+                    .uri("/api/providers")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(empty.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"[]");
+    }
+
+    /// OpenAI `data[].id` parsing, dedupe, and anonymous local access: no
+    /// configured key means no `Authorization` header.
+    #[tokio::test]
+    async fn provider_models_returns_ids_anonymously() {
+        let mock = mock_provider(
+            StatusCode::OK,
+            Vec::new(),
+            r#"{"data":[{"id":"m1"},{"id":"m2"},{"id":"m1"},{"other":1},{"id":"   "}]}"#.to_owned(),
+        )
+        .await;
+        let (status, value) = discover_models("local", &mock.base_url).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            value,
+            serde_json::json!({"provider": "local", "ids": ["m1", "m2"]}),
+            "ids only, upstream order, deduped, no note on success"
+        );
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "one discovery request");
+        assert!(
+            requests[0].is_none(),
+            "anonymous local provider must send no Authorization header"
+        );
+    }
+
+    /// Empty catalog vs failure: both return `{provider, ids: []}`, but the
+    /// status and fixed note differ, and no upstream body/URL/key leaks.
+    #[tokio::test]
+    async fn provider_models_distinguishes_empty_from_failure() {
+        use provider_models::{NOTE_EMPTY, NOTE_FAILED};
+
+        let empty = mock_provider(StatusCode::OK, Vec::new(), r#"{"data":[]}"#.to_owned()).await;
+        let (status, value) = discover_models("empty", &empty.base_url).await;
+        assert_eq!(status, StatusCode::OK, "empty catalog is a success");
+        assert_eq!(
+            value,
+            serde_json::json!({"provider": "empty", "ids": [], "note": NOTE_EMPTY})
+        );
+
+        let secret = "UPSTREAM-SECRET sk-live-123 https://internal.example/v1";
+        let failing = mock_provider(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Vec::new(),
+            format!(r#"{{"error":"{secret}"}}"#),
+        )
+        .await;
+        let (status, value) = discover_models("failing", &failing.base_url).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            value,
+            serde_json::json!({"provider": "failing", "ids": [], "note": NOTE_FAILED})
+        );
+        let text = value.to_string();
+        for leak in ["UPSTREAM-SECRET", "sk-live-123", "internal.example"] {
+            assert!(!text.contains(leak), "upstream detail leaked: {leak}");
+        }
+
+        let malformed = mock_provider(
+            StatusCode::OK,
+            Vec::new(),
+            "<html>not a model list</html>".to_owned(),
+        )
+        .await;
+        let (status, value) = discover_models("malformed", &malformed.base_url).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(value["note"], NOTE_FAILED);
+    }
+
+    /// Redirects are not followed (the target is never contacted) and an
+    /// oversized body is a failure, not a partial list.
+    #[tokio::test]
+    async fn provider_models_does_not_follow_redirects_or_read_unbounded_bodies() {
+        use provider_models::NOTE_FAILED;
+
+        let target = mock_provider(
+            StatusCode::OK,
+            Vec::new(),
+            r#"{"data":[{"id":"redirected"}]}"#.to_owned(),
+        )
+        .await;
+        let redirect = mock_provider(
+            StatusCode::FOUND,
+            vec![(
+                header::LOCATION,
+                format!("{}/models", target.base_url).parse().unwrap(),
+            )],
+            String::new(),
+        )
+        .await;
+        let (status, value) = discover_models("redirect", &redirect.base_url).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "3xx is not success");
+        assert_eq!(value["note"], NOTE_FAILED);
+        assert!(
+            target.requests.lock().unwrap().is_empty(),
+            "redirect target must never be contacted"
+        );
+
+        let oversized_body = format!(r#"{{"data":[{{"id":"{}"}}]}}"#, "x".repeat(2 * 1024 * 1024));
+        let oversized = mock_provider(StatusCode::OK, Vec::new(), oversized_body).await;
+        let (status, value) = discover_models("oversized", &oversized.base_url).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(value["note"], NOTE_FAILED);
+    }
+
+    /// Non-discoverable chatgpt and unknown providers answer the fixed
+    /// `{provider, ids: [], note}` shape without any network request.
+    #[tokio::test]
+    async fn provider_models_refuses_chatgpt_and_unknown_providers() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let config: crate::config::Config = toml::from_str(
+            r#"
+default = "chatgpt/x"
+[providers.chatgpt]
+auth = "chatgpt"
+[models."chatgpt/x"]
+model = "x"
+"#,
+        )
+        .unwrap();
+        let state = Arc::new(AppState {
+            factory: crate::session_factory::SessionFactory::test_factory_with_config(
+                temp.path().to_path_buf(),
+                Some(config),
+            ),
+            registry: Arc::new(SessionRegistry::default()),
+            token: "sekrit".to_owned(),
+            meta_store: SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
+            shutdown: watch::channel(()).0,
+        });
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/providers/chatgpt/models")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["ids"], serde_json::json!([]));
+        assert_eq!(value["note"], provider_models::NOTE_UNSUPPORTED);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/providers/ghost/models")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["note"], provider_models::NOTE_UNKNOWN);
+    }
+
+    /// A provider that IS configured but whose credential cannot be resolved
+    /// is 400 + its own fixed note, not the unknown-provider 404: the picker
+    /// can point the user at the config instead of hiding the provider.
+    #[tokio::test]
+    async fn provider_models_reports_unreadable_credentials_separately() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::util::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let missing_key = temp.path().join("missing-key");
+        let config: crate::config::Config = toml::from_str(&format!(
+            r#"
+default = "bad/m"
+[providers.bad]
+base_url = "http://127.0.0.1:9/v1"
+api_key_file = "{}"
+[models."bad/m"]
+model = "m"
+"#,
+            missing_key.display(),
+        ))
+        .unwrap();
+        let state = Arc::new(AppState {
+            factory: crate::session_factory::SessionFactory::test_factory_with_config(
+                temp.path().to_path_buf(),
+                Some(config),
+            ),
+            registry: Arc::new(SessionRegistry::default()),
+            token: "sekrit".to_owned(),
+            meta_store: SessionStore::Jsonl,
+            summaries: Arc::new(Mutex::new(HashMap::new())),
+            summary_pending: Arc::new(SummaryPending(Mutex::new(HashSet::new()))),
+            github_notifications: Arc::default(),
+            #[cfg(feature = "sqlite")]
+            list_read_store: tokio::sync::OnceCell::new(),
+            shutdown: watch::channel(()).0,
+        });
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/api/providers/bad/models")
+                    .header(header::AUTHORIZATION, "Bearer sekrit")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["ids"], serde_json::json!([]));
+        assert_eq!(value["note"], provider_models::NOTE_BAD_CONFIG);
     }
 
     /// `POST /api/sessions/{id}/undo` — 404 for an unknown session, 409
@@ -8559,7 +9779,7 @@ model = "deepseek-chat"
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
         // Live session but nothing recorded -> 409 with a clear message.
-        let (id, session) = live_session("web-undo");
+        let (id, session, _commands) = live_session("web-undo");
         state.registry.insert(id.clone(), session.clone());
         let response = app
             .clone()
@@ -8753,7 +9973,7 @@ model = "deepseek-chat"
                 store: SessionStore::Jsonl,
                 background,
                 sessions: Sessions::default(),
-                model_name: Mutex::new("test-model".into()),
+                model_name: "test-model".into(),
                 role_name: None,
                 created_at: chrono::Utc::now(),
                 local_permit: None,
@@ -9043,7 +10263,7 @@ model = "deepseek-chat"
                 store: SessionStore::Jsonl,
                 background,
                 sessions: Sessions::default(),
-                model_name: Mutex::new("test-model".into()),
+                model_name: "test-model".into(),
                 role_name: None,
                 created_at: chrono::Utc::now(),
                 local_permit: None,
@@ -9212,7 +10432,7 @@ model = "deepseek-chat"
                 store: SessionStore::Jsonl,
                 background,
                 sessions: Sessions::default(),
-                model_name: Mutex::new("test-model".into()),
+                model_name: "test-model".into(),
                 role_name: None,
                 created_at: chrono::Utc::now(),
                 local_permit: None,
@@ -9354,7 +10574,7 @@ model = "deepseek-chat"
                 store: SessionStore::Jsonl,
                 background,
                 sessions: Sessions::default(),
-                model_name: Mutex::new("test-model".into()),
+                model_name: "test-model".into(),
                 role_name: None,
                 created_at: chrono::Utc::now(),
                 local_permit: None,
@@ -9501,7 +10721,7 @@ model = "deepseek-chat"
     }
 
     /// The release UI path (include_str! table) must assemble exactly like
-    /// the dev disk path: all ten assets present, all five placeholders
+    /// the dev disk path: every asset present, every placeholder
     /// replaced, and the key frontend entry points inlined.
     #[cfg(web_ui)]
     #[test]
@@ -9526,6 +10746,21 @@ model = "deepseek-chat"
         assert!(html.contains("marked.setOptions"));
         assert!(html.contains("uPlot") && html.contains("gridjs"));
         assert!(html.contains("usageDashboardGet"));
+        // models.js is concatenated into the SAME app script, between
+        // sessions.js and tasks.js: sse.js's tail `init()` calls
+        // `syncModelPicker` (via sessions.js), so the definition must exist
+        // before init runs — a separate later <script> would be too late.
+        let sessions_js = read_embedded_ui("sessions.js").unwrap();
+        let models_js = read_embedded_ui("models.js").unwrap();
+        let tasks_js = read_embedded_ui("tasks.js").unwrap();
+        assert!(!models_js.trim().is_empty(), "models.js must not be empty");
+        let sessions_at = html.find(&sessions_js).expect("sessions.js inlined");
+        let models_at = html.find(&models_js).expect("models.js inlined");
+        let tasks_at = html.find(&tasks_js).expect("tasks.js inlined");
+        assert!(
+            sessions_at < models_at && models_at < tasks_at,
+            "models.js must sit between sessions.js and tasks.js"
+        );
         for (name, expected) in [
             (
                 "vendor/uPlot.iife.min.js",
@@ -9736,7 +10971,7 @@ model = "deepseek-chat"
             list_read_store: tokio::sync::OnceCell::new(),
             shutdown: watch::channel(()).0,
         });
-        let (id, session) = live_session("jsonl-refs");
+        let (id, session, _commands) = live_session("jsonl-refs");
         state.registry.insert(id, session);
         let app = router(state);
         let response = app
@@ -10835,7 +12070,7 @@ model = "deepseek-chat"
                 store: live_store,
                 background,
                 sessions: Sessions::default(),
-                model_name: Mutex::new("test-model".into()),
+                model_name: "test-model".into(),
                 role_name: None,
                 created_at: chrono::Utc::now(),
                 local_permit: None,
@@ -11493,9 +12728,40 @@ model = "deepseek-chat"
         assert_eq!(view["statuses"], serde_json::json!({}));
     }
 
-    fn live_session(id: &str) -> (String, Arc<LiveSession>) {
-        let (handle, _emitter, _commands) = crate::runner::session_test_channel();
+    fn live_session(
+        id: &str,
+    ) -> (
+        String,
+        Arc<LiveSession>,
+        tokio::sync::mpsc::UnboundedReceiver<SessionCommand>,
+    ) {
+        let (handle, _emitter, commands) = crate::runner::session_test_channel();
+        (id.to_owned(), live_session_with_handle(handle), commands)
+    }
+
+    /// Same startup as [`live_session`], but with the steering receiver
+    /// already dropped: every runtime switch must be refused, not enqueued.
+    fn live_session_without_commands(id: &str) -> (String, Arc<LiveSession>) {
+        let (handle, _emitter, commands) = crate::runner::session_test_channel();
+        drop(commands);
         (id.to_owned(), live_session_with_handle(handle))
+    }
+
+    /// Take the next queued runtime model switch and return
+    /// `(profile, wire_model_name, context_window)`; panics on any other
+    /// command so a test cannot silently observe the wrong steering.
+    fn take_switch_command(
+        commands: &mut tokio::sync::mpsc::UnboundedReceiver<SessionCommand>,
+    ) -> (String, String, Option<u64>) {
+        match commands.try_recv().expect("switch command queued") {
+            SessionCommand::SwitchModel {
+                profile,
+                model,
+                context_window,
+                ..
+            } => (profile, model.name().to_owned(), context_window),
+            _ => panic!("expected SessionCommand::SwitchModel"),
+        }
     }
 
     /// A `LiveSession` sharing the given test handle (the caller keeps the
@@ -11510,7 +12776,7 @@ model = "deepseek-chat"
             store: SessionStore::Jsonl,
             background,
             sessions: Sessions::default(),
-            model_name: Mutex::new("test-model".into()),
+            model_name: "test-model".into(),
             role_name: None,
             created_at: chrono::Utc::now(),
             local_permit: None,
@@ -11544,7 +12810,7 @@ model = "deepseek-chat"
                 store: SessionStore::Jsonl,
                 background,
                 sessions: Sessions::default(),
-                model_name: Mutex::new("test-model".into()),
+                model_name: "test-model".into(),
                 role_name: None,
                 created_at: chrono::Utc::now(),
                 local_permit: None,
@@ -12172,7 +13438,7 @@ model = "deepseek-chat"
     async fn registry_insert_get_list_remove() {
         let registry = SessionRegistry::default();
         assert!(registry.list().is_empty());
-        let (id, session) = live_session("web-abc");
+        let (id, session, _commands) = live_session("web-abc");
         registry.insert(id.clone(), session.clone());
         assert_eq!(registry.get(&id).unwrap().model_name(), "test-model");
         assert_eq!(registry.list().len(), 1);
@@ -12211,12 +13477,13 @@ model = "deepseek-chat"
     /// `s.parent_session_id`).
     #[tokio::test]
     async fn session_meta_has_frontend_fields() {
-        let (id, session) = live_session("web-abc");
+        let (id, session, _commands) = live_session("web-abc");
         let meta = session_meta(&id, &session, &std::env::temp_dir()).await;
         let value = serde_json::to_value(&meta).unwrap();
         for key in [
             "id",
             "model",
+            "model_kind",
             "role",
             "created_at",
             "last_active_at",
@@ -12253,6 +13520,7 @@ model = "deepseek-chat"
         let wire = |id: &str, created: i64| SessionMeta {
             id: id.to_owned(),
             model: "web-model".into(),
+            model_kind: ModelKind::Profile,
             role: None,
             created_at: dt(created),
             last_active_at: dt(created),
@@ -12381,6 +13649,7 @@ model = "deepseek-chat"
         let wire = |id: &str, created: i64| SessionMeta {
             id: id.to_owned(),
             model: "web-model".into(),
+            model_kind: ModelKind::Profile,
             role: None,
             created_at: dt(created),
             last_active_at: dt(created),
@@ -12472,6 +13741,7 @@ model = "deepseek-chat"
         let meta = |active: bool| SessionMeta {
             id: "sub-1".into(),
             model: "m".into(),
+            model_kind: ModelKind::Profile,
             role: None,
             created_at: dt(0),
             last_active_at: dt(0),
@@ -12789,6 +14059,7 @@ model = "deepseek-chat"
                     active: bool| SessionMeta {
             id: "test-session".to_owned(),
             model: "test-model".to_owned(),
+            model_kind: ModelKind::Profile,
             role: None,
             created_at: chrono::Utc::now(),
             last_active_at: chrono::Utc::now(),
@@ -13659,7 +14930,7 @@ model = "deepseek-chat"
             )
             .await
             .unwrap();
-        let (live_id, session) = live_session("main-archived");
+        let (live_id, session, _commands) = live_session("main-archived");
         state.registry.insert(live_id, session);
         store
             .set_archived(&root, "main-archived", true)
@@ -13875,7 +15146,7 @@ model = "deepseek-chat"
     #[tokio::test]
     async fn live_falls_back_to_parent_subagent_registry() {
         let state = test_app_state("sekrit");
-        let (parent_id, parent) = live_session("web-parent");
+        let (parent_id, parent, _commands) = live_session("web-parent");
         let (handle, _emitter, _commands) = crate::runner::session_test_channel();
         let entry = Arc::new(crate::delegate::SessionEntry {
             handle,
@@ -13996,7 +15267,7 @@ model = "deepseek-chat"
             store: SessionStore::Jsonl,
             background,
             sessions: Sessions::default(),
-            model_name: Mutex::new("test-model".into()),
+            model_name: "test-model".into(),
             role_name: None,
             created_at: chrono::Utc::now(),
             local_permit: None,
@@ -15026,7 +16297,7 @@ model = "deepseek-chat"
         use tower::util::ServiceExt;
 
         let state = test_app_state("sekrit");
-        let (id, session) = live_session("web-paged");
+        let (id, session, _commands) = live_session("web-paged");
         state.registry.insert(id.clone(), session);
         let app = router(state);
 
@@ -15151,7 +16422,7 @@ model = "deepseek-chat"
     #[tokio::test]
     async fn forward_events_disconnects_when_queue_is_full() {
         let (handle, _emitter, _commands) = crate::runner::session_test_channel();
-        let (id, session) = live_session("web-full");
+        let (id, session, _commands) = live_session("web-full");
         let state = test_app_state("sekrit");
         state.registry.insert(id.clone(), session.clone());
         let (snapshot, live, status) = handle.attach();
@@ -15185,7 +16456,7 @@ model = "deepseek-chat"
     #[tokio::test]
     async fn forward_events_ends_stream_on_shutdown() {
         let (handle, _emitter, _commands) = crate::runner::session_test_channel();
-        let (id, session) = live_session("web-shutdown");
+        let (id, session, _commands) = live_session("web-shutdown");
         let state = test_app_state("sekrit");
         state.registry.insert(id.clone(), session.clone());
         let (snapshot, live, status) = handle.attach();
@@ -15492,7 +16763,7 @@ model = "deepseek-chat"
 
         let state = test_app_state("sekrit");
         // One live session, no running tasks.
-        let (id, session) = live_session("web-idle");
+        let (id, session, _commands) = live_session("web-idle");
         state.registry.insert(id, session);
         let app = router(state);
         let response = app
@@ -15528,7 +16799,7 @@ model = "deepseek-chat"
         use tower::util::ServiceExt;
 
         let state = test_app_state("sekrit");
-        let (id, session) = live_session("web-idle");
+        let (id, session, _commands) = live_session("web-idle");
         state.registry.insert(id, session);
         let app = router(state);
         let response = app
@@ -15574,7 +16845,7 @@ model = "deepseek-chat"
         use tower::util::ServiceExt;
 
         let state = test_app_state("sekrit");
-        let (id, session) = live_session("web-cancel");
+        let (id, session, _commands) = live_session("web-cancel");
         state.registry.insert(id.clone(), session);
         let app = router(state);
         let status = |uri: String| async {
@@ -17623,7 +18894,7 @@ model = "deepseek-chat"
                 store,
                 background,
                 sessions: Sessions::default(),
-                model_name: Mutex::new("test-model".into()),
+                model_name: "test-model".into(),
                 role_name: None,
                 created_at: chrono::Utc::now(),
                 local_permit: None,
@@ -17999,7 +19270,7 @@ model = "deepseek-chat"
             store,
             background,
             sessions: Sessions::default(),
-            model_name: Mutex::new("test-model".into()),
+            model_name: "test-model".into(),
             role_name: None,
             created_at: chrono::Utc::now(),
             local_permit: None,

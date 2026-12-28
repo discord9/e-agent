@@ -1741,6 +1741,17 @@ pub trait Model: Send {
     fn wire_request_images(&self, messages: &[Message]) -> Vec<ImagePart> {
         ordered_request_images(messages)
     }
+
+    /// A clone of the concrete configured model behind this object, when it
+    /// is one (see `crate::model::ConfiguredModel`). A runtime `/model`
+    /// switch publishes it as the session's live model so a `fork` installs
+    /// exactly the model that was installed, instead of re-resolving the
+    /// profile name — which config hot-reload may have changed under it.
+    /// Default `None`: models that are not configured profiles (scripted or
+    /// test models) keep the profile-resolution fallback.
+    fn configured_snapshot(&self) -> Option<crate::model::ConfiguredModel> {
+        None
+    }
 }
 
 #[async_trait]

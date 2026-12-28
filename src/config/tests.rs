@@ -4423,3 +4423,169 @@ model = "codex"
         .to_string();
     assert!(error.contains("unsupported api_format"), "{error}");
 }
+
+#[test]
+fn temporary_model_uses_raw_id_and_ignores_a_same_named_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = write_config(
+        temp.path(),
+        r#"
+[providers.local]
+base_url = "http://127.0.0.1:8000/v1"
+[models."local/org/model"]
+model = "profile-wire"
+reasoning_effort = "max"
+context_window = 999
+thinking = true
+[models."local/plain"]
+model = "plain"
+"#,
+    );
+    let config = Config::from_path(&path).unwrap();
+    let resolved = config
+        .resolve_temporary_model("local", "org/model", Some(64000))
+        .unwrap();
+    assert_eq!(resolved.model, "org/model");
+    assert_eq!(resolved.base_url, "http://127.0.0.1:8000/v1");
+    assert!(resolved.api_key.is_empty());
+    assert_eq!(resolved.auth, AuthMode::ApiKey);
+    assert_eq!(resolved.api_format, ApiFormat::ChatCompletions);
+    assert_eq!(resolved.display, "local/org/model");
+    assert_eq!(resolved.context_window, Some(64000));
+    assert_eq!(resolved.reasoning_effort, None);
+    assert!(!resolved.thinking);
+    assert!(!resolved.deepseek_compat);
+    assert!(resolved.vision);
+
+    // The stored profile itself still resolves through the profile path.
+    assert_eq!(
+        config.resolve_profile("local/org/model").unwrap().model,
+        "profile-wire"
+    );
+}
+
+#[test]
+fn temporary_model_supports_chatgpt_and_keyless_local_providers() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = write_config(
+        temp.path(),
+        r#"
+[providers.local]
+base_url = "http://127.0.0.1:8000/v1"
+[providers.chatgpt]
+auth = "chatgpt"
+"#,
+    );
+    let config = Config::from_path(&path).unwrap();
+
+    let local = config
+        .resolve_temporary_model("local", "raw/model/id", None)
+        .unwrap();
+    assert_eq!(local.model, "raw/model/id");
+    assert!(local.api_key.is_empty());
+    assert_eq!(local.auth, AuthMode::ApiKey);
+    assert_eq!(local.context_window, None);
+
+    let chatgpt = config
+        .resolve_temporary_model("chatgpt", "manual-model", None)
+        .unwrap();
+    assert_eq!(chatgpt.model, "manual-model");
+    assert_eq!(chatgpt.auth, AuthMode::ChatGpt);
+    assert_eq!(chatgpt.api_format, ApiFormat::Responses);
+    assert!(chatgpt.base_url.is_empty());
+    assert!(chatgpt.api_key.is_empty());
+}
+
+#[test]
+fn temporary_model_rejects_unknown_or_blank_providers_without_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("secret-key"), "TOP-SECRET-CREDENTIAL").unwrap();
+    let path = write_config(
+        temp.path(),
+        r#"
+[providers.local]
+api_key_file = "secret-key"
+"#,
+    );
+    let config = Config::from_path(&path).unwrap();
+    let missing_base_url = config
+        .resolve_temporary_model("local", "m", None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        missing_base_url.contains("requires `base_url`"),
+        "{missing_base_url}"
+    );
+    assert!(
+        !missing_base_url.contains("TOP-SECRET-CREDENTIAL"),
+        "{missing_base_url}"
+    );
+
+    let unknown = config
+        .resolve_temporary_model("nope", "m", None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        unknown.contains("provider `nope` is not defined"),
+        "{unknown}"
+    );
+    assert!(!unknown.contains("TOP-SECRET-CREDENTIAL"), "{unknown}");
+    assert!(config.resolve_temporary_model("local", " ", None).is_err());
+}
+
+#[test]
+fn discovery_provider_reads_only_its_own_provider_and_never_lists_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("key"), "local-key").unwrap();
+    let path = write_config(
+        temp.path(),
+        r#"
+[providers.local]
+base_url = "http://127.0.0.1:8000/v1"
+api_key_file = "key"
+[providers.bad]
+base_url = "http://127.0.0.1:9000/v1"
+api_key_env = "E_AGENT_TEST_DISCOVERY_PROVIDER_KEY_UNSET"
+[providers.chatgpt]
+auth = "chatgpt"
+[providers.responses]
+base_url = "https://responses.test/v1"
+api_format = "responses"
+"#,
+    );
+    assert!(std::env::var("E_AGENT_TEST_DISCOVERY_PROVIDER_KEY_UNSET").is_err());
+    let config = Config::from_path(&path).unwrap();
+
+    let local = config.discovery_provider("local").unwrap();
+    assert_eq!(local.name, "local");
+    assert_eq!(local.base_url.as_deref(), Some("http://127.0.0.1:8000/v1"));
+    assert_eq!(local.auth, None);
+    assert_eq!(local.api_key, "local-key");
+
+    // Listing never resolves credentials, so the bad provider is still
+    // listed rather than failing the whole list.
+    assert_eq!(
+        config.discovery_providers(),
+        vec![
+            ("bad".to_string(), true),
+            ("chatgpt".to_string(), false),
+            ("local".to_string(), true),
+            ("responses".to_string(), true),
+        ]
+    );
+    let bad = config.discovery_provider("bad").unwrap_err().to_string();
+    assert!(bad.contains("is not set"), "{bad}");
+    assert!(!bad.contains("local-key"), "{bad}");
+
+    let chatgpt = config.discovery_provider("chatgpt").unwrap();
+    assert_eq!(chatgpt.auth.as_deref(), Some("chatgpt"));
+    assert!(chatgpt.api_key.is_empty());
+    assert_eq!(chatgpt.base_url, None);
+    assert!(
+        config
+            .discovery_provider("nope")
+            .unwrap_err()
+            .to_string()
+            .contains("provider `nope` is not defined")
+    );
+}

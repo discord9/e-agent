@@ -13,7 +13,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # index.html 的 <script> 是构建期占位符（/*__JS_APP__*/ 等由 server.rs 替换），
 # 直接读拆分后的 JS 文件清单（与 server.rs 拼接顺序一致，同一 <script> 内
 # 顶层声明全局可见）+ vendor/marked.min.js，等价于 server 组装的单文件。
-JS_FILES = ['app.js', 'render.js', 'sessions.js', 'tasks.js', 'sse.js']
+# models.js 由 server.rs 拼进同一个 app <script>：sessions.js 之后、tasks.js/
+# sse.js 之前（sse.js 尾部的 init() 会经 updateComposerMeta 调 syncModelPicker）。
+JS_FILES = ['app.js', 'render.js', 'sessions.js', 'models.js', 'tasks.js', 'sse.js']
 js = "\n".join(open(os.path.join(HERE, f), encoding='utf-8').read() for f in JS_FILES)
 vendor_js = open(os.path.join(HERE, 'vendor', 'marked.min.js'), encoding='utf-8').read()
 usage_dashboard_js = open(os.path.join(HERE, 'usage-dashboard.js'), encoding='utf-8').read()
@@ -303,7 +305,16 @@ for(const id of ["topActions","backParentBtn","connState","banner","bannerText",
   "quotaRefreshBtn","quotaPopover","quotaPopoverBtn","quotaPopoverClose","quotaUpdatedAt","quotaCardsRow",
   "usageRefreshBtn","usageCloseBtn","usageFilters","usageFrom","usageTo","usageRootSession",
   "usageModel","usageRole","usageKind","usageBucket","usageResetBtn","usageStatus","usageContent","usageKpis",
-  "usageTrendChart","usageModelChart","usageCompositionChart","usageTable","usageTableNote"]) elsById[id]=new El(id);
+  "usageTrendChart","usageModelChart","usageCompositionChart","usageTable","usageTableNote",
+  "modelPickBtn","modelPickLabel","modelPickBadge","modelBackdrop","modelPanel",
+  "modelPanelTitle","modelBackBtn","modelCloseBtn","modelStatus","modelPanelBody"]) elsById[id]=new El(id);
+/* index.html 的静态初始态：模型入口与浮层/状态行默认 hidden（stub 不解析 HTML）。 */
+elsById["modelPickBtn"].hidden = true;
+elsById["modelPickBadge"].hidden = true;
+elsById["modelBackdrop"].hidden = true;
+elsById["modelPanel"].hidden = true;
+elsById["modelStatus"].hidden = true;
+elsById["modelBackBtn"].hidden = true;
 elsById["waitingInputPanel"].setAttribute("role", "status");
 elsById["waitingInputPanel"].setAttribute("aria-live", "polite");
 elsById["waitingInputError"].setAttribute("role", "alert");
@@ -638,6 +649,19 @@ let goalPostBody = {};
 let goalPostDeferred = false;
 let goalPostResolveDeferred = null;
 let GOAL_POSTS = [];
+// 模型选择器（models.js）端点桩：默认按后端契约返回；plan 数组让单个测试
+// 控制状态码/body/延迟（乱序、错误、安全文本），defer 的响应由测试手动
+// resolve（modelXxxResolvers），从而验证“迟到响应被序校验丢弃”。
+let MODEL_POSTS = [];
+let MODEL_POST_PLAN = [];
+let modelPostResolvers = [];
+let MODEL_PROVIDERS_PLAN = [];
+let modelProvidersResolvers = [];
+let MODEL_PROVIDER_MODELS_PLAN = [];
+let modelProviderModelsResolvers = [];
+let MODEL_PROFILES_PLAN = [];
+let modelProfilesResolvers = [];
+const MODEL_PROFILE_NAMES = ["chatgpt/sol","chatgpt/terra","deepseek/flash","deepseek/high","deepseek/fast","kimi/k3"];
 let usageDashboardDelayed = false;
 let usageDashboardResolve = null;
 const usageDashboardBody = {
@@ -827,8 +851,56 @@ globalThis.fetch=(url,opts={})=>{
     if (forkPostDelayed) return new Promise((resolve) => { forkPostResolve = resolve; });
     return forkPostResp;
   }
-  if(url==="/api/models") return resp(200, ["chatgpt/sol","chatgpt/terra","deepseek/flash","deepseek/high","deepseek/fast","kimi/k3"], signal);
-  if(url.startsWith("/api/sessions/")&&url.endsWith("/model")&&m==="POST") return resp(200,{ok:true,model:"sol"},signal);
+  if(url==="/api/models") {
+    if (MODEL_PROFILES_PLAN.length) {
+      const plan = MODEL_PROFILES_PLAN.shift();
+      if (plan.defer) return abortable(new Promise((resolve) => {
+        modelProfilesResolvers.push(() => resolve(resp(plan.status || 200, plan.body, signal)));
+      }), signal);
+      return resp(plan.status || 200, plan.body, signal);
+    }
+    return resp(200, MODEL_PROFILE_NAMES, signal);
+  }
+  if(url==="/api/providers"&&m==="GET") {
+    if (MODEL_PROVIDERS_PLAN.length) {
+      const plan = MODEL_PROVIDERS_PLAN.shift();
+      if (plan.defer) return abortable(new Promise((resolve) => {
+        modelProvidersResolvers.push(() => resolve(resp(plan.status || 200, plan.body, signal)));
+      }), signal);
+      return resp(plan.status || 200, plan.body, signal);
+    }
+    return resp(200, [
+      {name:"OpenAI", discoverable:true},
+      {name:"DeepSeek", discoverable:true},
+      {name:"团队 网关", discoverable:false},
+      {name:"Team 网关", discoverable:true},
+    ], signal);
+  }
+  {
+    const provModels = /^\/api\/providers\/([^/]+)\/models$/.exec(url);
+    if (provModels && m==="GET") {
+      const provider = decodeURIComponent(provModels[1]);
+      if (MODEL_PROVIDER_MODELS_PLAN.length) {
+        const plan = MODEL_PROVIDER_MODELS_PLAN.shift();
+        if (plan.defer) return abortable(new Promise((resolve) => {
+          modelProviderModelsResolvers.push(() => resolve(resp(plan.status || 200, plan.body, signal)));
+        }), signal);
+        return resp(plan.status || 200, plan.body, signal);
+      }
+      return resp(200, {provider:provider, ids:["gpt-5.2","gpt-5.2-codex","gpt-5-mini"]}, signal);
+    }
+  }
+  if(url.startsWith("/api/sessions/")&&url.endsWith("/model")&&m==="POST") {
+    MODEL_POSTS.push({url:url, body:opts.body});
+    if (MODEL_POST_PLAN.length) {
+      const plan = MODEL_POST_PLAN.shift();
+      if (plan.defer) return abortable(new Promise((resolve) => {
+        modelPostResolvers.push(() => resolve(resp(plan.status || 200, plan.body, signal)));
+      }), signal);
+      return resp(plan.status || 200, plan.body, signal);
+    }
+    return resp(200,{ok:true,model:"sol",kind:"temporary"},signal);
+  }
   if(url.startsWith("/api/sessions/")&&url.endsWith("/goal")) {
     if (m === "GET") {
       if (goalGetPlan.length) {
@@ -5505,6 +5577,573 @@ async function main(){
     openSession("s1");
     await flush();
     await flush();
+
+    if (MODE === 'models') {
+      /* ---- 模型选择器（src/ui/models.js）--------------------------------
+         覆盖：composer 入口、当前会话与已配置列表、浏览供应商（显式加载/
+         刷新）、搜索与手填含斜杠 ID、可选 effort/context_window、在本会话
+         使用、切换供应商/无法确认供应商时的历史传输确认、取消不发请求、
+         乱序响应、切会话不发/不画、安全文本、/model 命令保留。 */
+      const mp = elsById;
+      const mpBody = mp["modelPanelBody"];
+      const mpAll = (sel) => mpBody.querySelectorAll(sel);
+      const mpFirst = (sel) => mpAll(sel)[0] || null;
+      const mpBtn = (text) => mpAll("button").find((b) => b.textContent === text) || null;
+      const mpClick = (node) => { for (const fn of (node && node._listeners.click) || []) {
+        fn({ target: node, preventDefault(){}, stopPropagation(){} }); } };
+      const mpInputByType = (type) => mpAll("input").find((i) => i.type === type) || null;
+      const mpRowName = (row) => {
+        const n = row && row.querySelector("span.model-row-name");
+        return n ? n.textContent : (row ? row.textContent : "");
+      };
+      const mpRowFor = (name) => mpAll(".model-row").find((r) => mpRowName(r) === name) || null;
+      const mpFire = (node, type) => { for (const fn of (node && node._listeners[type]) || []) fn({ target: node }); };
+      const mpKey = (key) => { for (const fn of mp["modelPanel"]._listeners.keydown || []) {
+        fn({ key: key, preventDefault(){}, stopPropagation(){} }); } };
+      const countRe = (re) => FETCHES.filter((u) => re.test(u)).length;
+      const posts = () => MODEL_POSTS.slice();
+      const providerModelReqs = () => countRe(/^\/api\/providers\/[^/]+\/models$/);
+      const closeAll = () => { closeModelPicker(false); };
+      const reopen = async () => { mpClick(mp["modelPickBtn"]); await flush(); };
+
+      chk("model entry shows the current session model",
+          mp["modelPickBtn"].hidden === false
+          && mp["modelPickLabel"].textContent.includes("kimi")
+          && mp["modelPickBadge"].hidden === true,
+          mp["modelPickLabel"].textContent);
+
+      MODEL_PROFILES_PLAN.push({ status: 404, body: {} });
+      await reopen();
+      chk("old server without /api/models reports the unsupported list",
+          mpBody.textContent.includes("需要新版服务") && !!mpBtn("重试"),
+          mpBody.textContent.slice(0, 120));
+      closeAll();
+
+      const modelsReqBefore = countRe(/^\/api\/models$/);
+      await reopen();
+      chk("model panel opens (panel + backdrop) and lists configured profiles",
+          mp["modelPanel"].hidden === false && mp["modelBackdrop"].hidden === false
+          && mpBody.textContent.includes("已配置模型")
+          && mpAll(".model-row").length === MODEL_PROFILE_NAMES.length
+          && countRe(/^\/api\/models$/) === modelsReqBefore + 1,
+          mpBody.textContent.slice(0, 120));
+
+      const search = mpInputByType("search");
+      search.value = "deepseek";
+      mpFire(search, "input");
+      chk("profile search filters the configured list",
+          mpAll(".model-row").length === 3
+          && !mpBody.textContent.includes("chatgpt/sol")
+          && mpBody.textContent.includes("deepseek/flash"));
+
+      mpClick(mpRowFor("deepseek/flash"));
+      chk("profile candidate names the full profile and requires confirmation",
+          mpBody.textContent.includes("配置项 deepseek/flash")
+          && mpBody.textContent.includes("下一次模型调用会把本会话历史和新消息发送给")
+          && mpBody.textContent.includes("我明白，按上面的目标继续")
+          && mpBtn("在本会话使用") && mpBtn("在本会话使用").disabled === true);
+      const postsBeforeCancel = posts().length;
+      mpClick(mpBtn("取消"));
+      await flush();
+      chk("cancel returns to the list without any request",
+          posts().length === postsBeforeCancel && mp["modelPanel"].hidden === false
+          && mpBody.textContent.includes("已配置模型"));
+      mpKey("Escape");
+      chk("Escape closes the picker without a request",
+          mp["modelPanel"].hidden === true && mp["modelBackdrop"].hidden === true
+          && posts().length === postsBeforeCancel);
+
+      await reopen();
+      mpClick(mpBtn("浏览供应商"));
+      await flush();
+      const providerSelect = mpFirst("select");
+      const loadReqs0 = providerModelReqs();
+      chk("browse lists providers and does not auto-load model ids",
+          !!providerSelect && mpBody.textContent.includes("OpenAI")
+          && mpBody.textContent.includes("团队 网关")
+          && providerModelReqs() === loadReqs0);
+      chk("non-discoverable provider disables listing", (() => {
+        providerSelect.value = "团队 网关";
+        mpFire(providerSelect, "change");
+        const b = mpBtn("无法列出");
+        return !!b && b.disabled === true
+          && mpBody.textContent.includes("请手填完整模型 ID");
+      })());
+
+      providerSelect.value = "OpenAI";
+      mpFire(providerSelect, "change");
+      mpClick(mpBtn("加载列表"));
+      await flush();
+      chk("explicit load fetches the selected provider's ids",
+          providerModelReqs() === loadReqs0 + 1
+          && mpAll(".model-row").some((r) => mpRowName(r) === "gpt-5-mini")
+          && !!mpBtn("刷新列表"));
+
+      providerSelect.value = "DeepSeek";
+      mpFire(providerSelect, "change");
+      chk("provider change clears the id list and does not auto-load ids",
+          providerModelReqs() === loadReqs0 + 1
+          && mpAll(".model-row").length === 0
+          && mpBody.textContent.includes("尚未加载模型列表"));
+
+      const browseSearch = mpInputByType("search");
+      browseSearch.value = "deepseek/deepseek-chat";
+      mpFire(browseSearch, "input");
+      const manualRow = mpAll(".model-row").find((r) => r.classList.contains("manual"));
+      chk("manual model id keeps its slashes and is offered verbatim",
+          !!manualRow && mpRowName(manualRow) === "使用输入的 ID：deepseek/deepseek-chat");
+      mpClick(manualRow);
+      chk("manual candidate keeps provider + full id in the detail view",
+          mpBody.textContent.includes("DeepSeek")
+          && mpBody.textContent.includes("deepseek/deepseek-chat"));
+      mpClick(mpBtn("取消"));
+      await flush();
+
+      // 安全文本：供应商名/模型 ID 里的标签只能按文本出现，不能生成 DOM。
+      MODEL_PROVIDERS_PLAN.push({ status: 200, body: [
+        { name: "<img src=x onerror=alert(1)>", discoverable: true },
+      ] });
+      closeAll();
+      await reopen();
+      mpClick(mpBtn("浏览供应商"));
+      await flush();
+      chk("picker has no dead management/save buttons",
+          !mpAll("button").some((b) => /保存|管理/.test(b.textContent)),
+          mpAll("button").map((b) => b.textContent).join(" | "));
+      chk("provider names render as text (no markup injection)",
+          !mpBody.innerHTML.includes("<img")
+          && mpBody.textContent.includes("<img src=x onerror=alert(1)>"),
+          mpBody.innerHTML.slice(0, 160));
+      // 回到默认供应商清单（关闭重开会让数据回到 idle 再按默认桩读取）。
+      closeAll();
+      await reopen();
+      mpClick(mpBtn("浏览供应商"));
+      await flush();
+
+      // 乱序：先发的列表请求后返回，后发的先返回 → 只认最后一次。
+      MODEL_PROVIDER_MODELS_PLAN.push(
+        { defer: true, body: { provider: "OpenAI", ids: ["openai-old"] } },
+        { defer: true, body: { provider: "DeepSeek", ids: ["deepseek/new"] } });
+      const provSel2 = mpFirst("select");
+      provSel2.value = "OpenAI";
+      mpFire(provSel2, "change");
+      mpClick(mpBtn("加载列表"));
+      await flush();
+      provSel2.value = "DeepSeek";
+      mpFire(provSel2, "change");
+      mpClick(mpBtn("加载列表"));
+      await flush();
+      chk("two provider id requests are in flight", modelProviderModelsResolvers.length === 2,
+          "n=" + modelProviderModelsResolvers.length);
+      modelProviderModelsResolvers[1]();     // 后发先到
+      await flush();
+      modelProviderModelsResolvers[0]();     // 先发后到（必须丢弃）
+      await flush();
+      chk("out-of-order provider id responses cannot overwrite the latest one",
+          mpBody.textContent.includes("deepseek/new")
+          && !mpBody.textContent.includes("openai-old")
+          && !mpBody.textContent.includes("gpt-5.2"));
+
+      MODEL_PROVIDER_MODELS_PLAN.push({ status: 500, body: {} });
+      mpClick(mpBtn("刷新列表"));
+      await flush();
+      chk("provider id load failure is reported in place",
+          mpBody.textContent.includes("HTTP 500") && !!mpBtn("重试加载"));
+
+      // ---- 全量可搜/可选：第 501 个以后的 ID、第 201 个以后的供应商都不截断 ----
+      const bigIds = [];
+      for (let i = 0; i < 520; i++) bigIds.push("deepseek/id-" + i);
+      MODEL_PROVIDER_MODELS_PLAN.push({ status: 200, body: { provider: "DeepSeek", ids: bigIds } });
+      mpClick(mpBtn("加载列表"));
+      await flush();
+      chk("long provider id lists render in batches, not truncated",
+          mpAll(".model-row").length === 50
+          && !!mpBtn("显示更多（还有 470 项）"),
+          "rows=" + mpAll(".model-row").length);
+      const bigSearch = mpInputByType("search");
+      bigSearch.value = "id-501";
+      mpFire(bigSearch, "input");
+      chk("an id past the 500th is still searchable and selectable",
+          mpAll(".model-row").some((r) => mpRowName(r) === "deepseek/id-501"),
+          mpAll(".model-row").map(mpRowName).join(" | "));
+      mpClick(mpRowFor("deepseek/id-501"));
+      chk("the id past the 500th opens the detail view",
+          mpBody.textContent.includes("deepseek/id-501")
+          && !!mpInputByType("checkbox"));
+      mpClick(mpBtn("取消"));
+      bigSearch.value = "";
+      mpFire(bigSearch, "input");
+      mpClick(mpBtn("显示更多（还有 470 项）"));
+      chk("show more appends the next batch of ids",
+          mpAll(".model-row").length === 100,
+          "rows=" + mpAll(".model-row").length);
+
+      const bigProviders = [];
+      for (let i = 0; i < 205; i++) {
+        bigProviders.push({ name: "供应商-" + i, discoverable: i === 200 });
+      }
+      MODEL_PROVIDERS_PLAN.push({ status: 200, body: bigProviders });
+      closeAll();
+      await reopen();
+      mpClick(mpBtn("浏览供应商"));
+      await flush();
+      const bigSelect = mpFirst("select");
+      const bigOptions = bigSelect ? bigSelect._children.filter((o) => o.tag === "option") : [];
+      chk("every provider is selectable (no 200-item truncation)",
+          bigOptions.length === 205
+          && bigSelect.textContent.includes("供应商-200")
+          && bigSelect.textContent.includes("供应商-204"),
+          "options=" + bigOptions.length);
+      bigSelect.value = "供应商-200";
+      mpFire(bigSelect, "change");
+      mpClick(mpBtn("加载列表"));
+      await flush();
+      chk("the provider past the 200th is usable (encoded id request)",
+          FETCHES.includes("/api/providers/" + encodeURIComponent("供应商-200") + "/models"));
+      // 回到默认供应商清单；后续用例按 DeepSeek 继续。
+      closeAll();
+      await reopen();
+      mpClick(mpBtn("浏览供应商"));
+      await flush();
+      const restoreProv = mpFirst("select");
+      restoreProv.value = "DeepSeek";
+      mpFire(restoreProv, "change");
+
+      // 选模型 → effort/context → 必须确认历史传输 → 提交到捕获的会话。
+      MODEL_PROVIDER_MODELS_PLAN.push({ status: 200, body: { provider: "DeepSeek", ids: ["deepseek/new"] } });
+      mpClick(mpBtn("加载列表"));
+      await flush();
+      mpClick(mpRowFor("deepseek/new"));
+      const effortInput = mpInputByType("text");
+      const cwInput = mpInputByType("number");
+      chk("model detail exposes optional effort + context_window",
+          !!effortInput && !!cwInput && cwInput.min === "1");
+      effortInput.value = "high";
+      mpFire(effortInput, "input");
+      cwInput.value = "128000";
+      mpFire(cwInput, "input");
+      const ack = mpInputByType("checkbox");
+      chk("submit stays disabled until the transport change is acknowledged",
+          !!ack && ack.checked === false && mpBtn("在本会话使用").disabled === true);
+      mpClick(mpBtn("在本会话使用"));
+      chk("acknowledgement gates the POST", posts().length === 0);
+      ack.checked = true;
+      mpFire(ack, "change");
+      chk("checking the acknowledgement enables submit",
+          mpBtn("在本会话使用").disabled === false);
+      // 服务端列表随后反映新模型（避免轮询把断言打回旧值）。
+      const sessionsBeforeModel = sessionsData;
+      sessionsData = sessionsData.map((s) => Object.assign({}, s, { model: "sol", model_kind: "temporary" }));
+      mpClick(mpBtn("在本会话使用"));
+      await flush();
+      const lastPost = posts()[posts().length - 1];
+      const lastBody = lastPost ? JSON.parse(lastPost.body) : {};
+      chk("model POST targets the captured session with provider/model/effort/context",
+          !!lastPost && lastPost.url === "/api/sessions/s1/model"
+          && lastBody.provider === "DeepSeek" && lastBody.model === "deepseek/new"
+          && lastBody.effort === "high" && lastBody.context_window === 128000,
+          JSON.stringify(lastPost));
+      chk("temporary switch updates the row, badge and explains restart",
+          (state.lastList.find((s) => s.id === "s1") || {}).model === "sol"
+          && (state.lastList.find((s) => s.id === "s1") || {}).model_kind === "temporary"
+          && mp["modelPickBadge"].hidden === false
+          && mp["modelPanel"].hidden === true
+          && elsById["bannerText"].textContent.includes("临时")
+          && elsById["bannerText"].textContent.includes("重启"),
+          elsById["bannerText"].textContent);
+      chk("the composer entry shows the model only (provider is never inferred)",
+          mp["modelPickLabel"].textContent === "模型 · sol"
+          && !mp["modelPickLabel"].textContent.includes("/"),
+          mp["modelPickLabel"].textContent);
+      renderSidebarTree(true);
+      chk("session list model_kind marks the temporary row in its tooltip",
+          mp["sidebarTree"].querySelectorAll(".tree-row")
+            .some((r) => String(r.title || "").includes("（临时）")),
+          mp["sidebarTree"].querySelectorAll(".tree-row")
+            .map((r) => String(r.title || "")).join(" | ").slice(0, 120));
+
+      // ---- 失败不得改显示：2xx 无效回执 / 空 model / ok:false / 404 ----
+      setBanner("");
+      const failRow = () => state.lastList.find((s) => s.id === "s1") || {};
+      const rowSnap = Object.assign({}, failRow());
+      const failLabel = mp["modelPickLabel"].textContent;
+      const failBadge = mp["modelPickBadge"].hidden;
+      const displayKept = () => failRow().model === rowSnap.model
+        && failRow().model_kind === rowSnap.model_kind
+        && mp["modelPickLabel"].textContent === failLabel
+        && mp["modelPickBadge"].hidden === failBadge
+        && elsById["bannerText"].textContent === "";
+      await reopen();
+      mpClick(mpBtn("浏览供应商"));
+      await flush();
+      mpClick(mpBtn("加载列表"));
+      await flush();
+      mpClick(mpRowFor("gpt-5-mini"));
+      const ackFail = mpInputByType("checkbox");
+      if (ackFail) { ackFail.checked = true; mpFire(ackFail, "change"); }
+
+      MODEL_POST_PLAN.push({ status: 200, body: "not json" });
+      mpClick(mpBtn("在本会话使用"));
+      await flush();
+      chk("2xx with an unparsable body is a failure, not a success",
+          displayKept() && mp["modelPanel"].hidden === false
+          && mp["modelStatus"].textContent.includes("无法确认切换结果")
+          && !mp["modelStatus"].textContent.includes("未切换"),
+          mp["modelStatus"].textContent + " | " + elsById["bannerText"].textContent);
+
+      MODEL_POST_PLAN.push({ status: 200, body: { ok: true, model: "" } });
+      mpClick(mpBtn("在本会话使用"));
+      await flush();
+      chk("2xx without a non-empty model is a failure, not a success",
+          displayKept() && mp["modelPanel"].hidden === false
+          && mp["modelStatus"].textContent.includes("无法确认切换结果"));
+
+      MODEL_POST_PLAN.push({ status: 200, body: { ok: false, model: "x", kind: "temporary" } });
+      mpClick(mpBtn("在本会话使用"));
+      await flush();
+      chk("2xx with ok:false is a failure, not a success",
+          displayKept() && mp["modelPanel"].hidden === false);
+
+      MODEL_POST_PLAN.push({ status: 404, body: "session not found" });
+      mpClick(mpBtn("在本会话使用"));
+      await flush();
+      chk("404 is reported as a closed/unknown session, never as an old server",
+          displayKept() && mp["modelStatus"].textContent.includes("会话")
+          && !mp["modelStatus"].textContent.includes("需要新版"),
+          mp["modelStatus"].textContent);
+
+      // ---- 旧版无 kind：profile 按 profile 显示，provider/model 按临时显示 ----
+      mpClick(mpBtn("取消"));
+      await flush();
+      mpClick(mpBtn("返回"));
+      const profileRow = mpRowFor("kimi/k3");
+      chk("profile row available for the no-kind regression", !!profileRow);
+      mpClick(profileRow);
+      const ackProfile = mpInputByType("checkbox");
+      if (ackProfile) { ackProfile.checked = true; mpFire(ackProfile, "change"); }
+      const sessionsBeforeNoKind = sessionsData;
+      sessionsData = sessionsData.map((s) => Object.assign({}, s,
+        { model: "kimi/k3", model_kind: "profile" }));
+      MODEL_POST_PLAN.push({ status: 200, body: { ok: true, model: "kimi/k3" } });
+      mpClick(mpBtn("在本会话使用"));
+      await flush();
+      chk("a profile switch without kind stays a profile (no temp badge)",
+          (state.lastList.find((s) => s.id === "s1") || {}).model === "kimi/k3"
+          && (state.lastList.find((s) => s.id === "s1") || {}).model_kind === "profile"
+          && mp["modelPickBadge"].hidden === true
+          && elsById["bannerText"].textContent.includes("配置模型"),
+          elsById["bannerText"].textContent);
+
+      await reopen();
+      mpClick(mpBtn("浏览供应商"));
+      await flush();
+      mpClick(mpBtn("加载列表"));
+      await flush();
+      mpClick(mpRowFor("gpt-5-mini"));
+      const ackNoKind = mpInputByType("checkbox");
+      if (ackNoKind) { ackNoKind.checked = true; mpFire(ackNoKind, "change"); }
+      sessionsData = sessionsData.map((s) => Object.assign({}, s,
+        { model: "gpt-5-mini", model_kind: "temporary" }));
+      MODEL_POST_PLAN.push({ status: 200, body: { ok: true, model: "gpt-5-mini" } });
+      mpClick(mpBtn("在本会话使用"));
+      await flush();
+      chk("a provider/model switch without kind is shown as temporary",
+          (state.lastList.find((s) => s.id === "s1") || {}).model_kind === "temporary"
+          && mp["modelPickBadge"].hidden === false
+          && elsById["bannerText"].textContent.includes("临时"),
+          elsById["bannerText"].textContent);
+      sessionsData = sessionsBeforeNoKind;
+
+      // ---- 同 ID 不同 workspace：过期 POST 不得写错行 ----
+      setBanner("");
+      MODEL_POST_PLAN.push({ defer: true, body: { ok: true, model: "wrong-ws", kind: "temporary" } });
+      await reopen();
+      mpClick(mpBtn("浏览供应商"));
+      await flush();
+      mpClick(mpBtn("加载列表"));
+      await flush();
+      mpClick(mpRowFor("gpt-5.2"));
+      const ackWs = mpInputByType("checkbox");
+      if (ackWs) { ackWs.checked = true; mpFire(ackWs, "change"); }
+      mpClick(mpBtn("在本会话使用"));
+      await flush();
+      chk("cross-workspace regression has one deferred POST",
+          modelPostResolvers.length === 1);
+      const savedWs = state.workspace;
+      const savedList = state.lastList;
+      state.workspace = { id: "ws-other", url: "", token: "test-token" };
+      state.lastList = [{ id: "s1", title: "别的服务器", model: "other-model",
+        model_kind: "profile", status: "Idle", busy: false, active: true }];
+      modelPostResolvers.pop()();
+      await flush();
+      chk("a stale POST cannot write a same-id row in another workspace",
+          state.lastList[0].model === "other-model"
+          && state.lastList[0].model_kind === "profile"
+          && elsById["bannerText"].textContent === "",
+          state.lastList[0].model + " | " + elsById["bannerText"].textContent);
+      state.workspace = savedWs;
+      state.lastList = savedList;
+      closeModelPicker(false);
+      updateComposerMeta();
+
+      // 旧列表同名仍需确认：本页缓存可能是过期的（/model 在 TUI 或另一个
+      // 标签把会话切到了别家、外部改动后列表还没刷新），因此不按本地同名
+      // 行免确认——只有每次都确认，才不会把历史发给用户没预期的供应商。
+      await reopen();
+      mpClick(mpBtn("浏览供应商"));
+      await flush();
+      mpClick(mpBtn("加载列表"));
+      await flush();
+      mpClick(mpRowFor("gpt-5-mini"));
+      chk("a same-named stale list row still requires transport confirmation",
+          (state.lastList.find((s) => s.id === "s1") || {}).model === "gpt-5-mini"
+          && !!mpInputByType("checkbox")
+          && mpBtn("在本会话使用").disabled === true
+          && mpBody.textContent.includes("供应商 OpenAI")
+          && mpBody.textContent.includes("模型 gpt-5-mini"));
+      mpClick(mpBtn("取消"));
+      // 换到另一个供应商同样必须确认，且文案点名目标供应商与模型。
+      const provSel3 = mpFirst("select");
+      provSel3.value = "DeepSeek";
+      mpFire(provSel3, "change");
+      mpClick(mpBtn("加载列表"));
+      await flush();
+      mpClick(mpRowFor("gpt-5.2"));
+      chk("every provider switch names the target and demands confirmation",
+          !!mpInputByType("checkbox")
+          && mpBtn("在本会话使用").disabled === true
+          && mpBody.textContent.includes("供应商 DeepSeek")
+          && mpBody.textContent.includes("模型 gpt-5.2"));
+      mpClick(mpBtn("取消"));
+      await flush();
+
+      // 切会话：面板关闭，不发请求。
+      const postsBeforeSwitch = posts().length;
+      state.sessionId = "s2";
+      syncModelPicker();
+      chk("session switch closes the picker without a request",
+          mp["modelPanel"].hidden === true && posts().length === postsBeforeSwitch);
+      state.sessionId = "s1";
+      updateComposerMeta();
+
+      // 在途 POST 期间切会话：迟到响应不得改当前会话/弹 banner。
+      setBanner("");
+      MODEL_POST_PLAN.push({ defer: true, body: { ok: true, model: "stale-model", kind: "temporary" } });
+      await reopen();
+      mpClick(mpBtn("浏览供应商"));
+      await flush();
+      mpClick(mpBtn("加载列表"));
+      await flush();
+      mpClick(mpRowFor("gpt-5-mini"));
+      const ack2 = mpInputByType("checkbox");
+      if (ack2) { ack2.checked = true; mpFire(ack2, "change"); }
+      mpClick(mpBtn("在本会话使用"));
+      await flush();
+      chk("in-flight model POST recorded", posts().length === postsBeforeSwitch + 1,
+          "posts=" + posts().length);
+      state.sessionId = "other-session";
+      syncModelPicker();
+      modelPostResolvers.pop()();
+      await flush();
+      chk("a stale POST response cannot repaint the switched session",
+          elsById["bannerText"].textContent === ""
+          && (state.lastList.find((s) => s.id === "s1") || {}).model !== "stale-model"
+          && !mp["modelPickLabel"].textContent.includes("stale-model"),
+          elsById["bannerText"].textContent + " | " + mp["modelPickLabel"].textContent);
+      state.sessionId = "s1";
+      updateComposerMeta();
+
+      // 无会话：入口隐藏。
+      state.sessionId = null;
+      syncModelPicker();
+      chk("no session hides the model entry", mp["modelPickBtn"].hidden === true);
+      state.sessionId = "s1";
+      updateComposerMeta();
+
+      // ---- 旧 POST 在新请求飞行时返回：不得解开新请求的提交锁 ----
+      setBanner("");
+      MODEL_POST_PLAN.push({ defer: true, body: { ok: true, model: "old-result", kind: "temporary" } });
+      await reopen();
+      mpClick(mpBtn("浏览供应商"));
+      await flush();
+      mpClick(mpBtn("加载列表"));
+      await flush();
+      mpClick(mpRowFor("gpt-5-mini"));
+      const ackOld = mpInputByType("checkbox");
+      if (ackOld) { ackOld.checked = true; mpFire(ackOld, "change"); }
+      mpClick(mpBtn("在本会话使用"));
+      await flush();
+      chk("old-request regression has one deferred POST", modelPostResolvers.length === 1,
+          "n=" + modelPostResolvers.length);
+      closeModelPicker(false);
+      MODEL_POST_PLAN.push({ defer: true, body: { ok: true, model: "new-result", kind: "temporary" } });
+      await reopen();
+      mpClick(mpBtn("浏览供应商"));
+      await flush();
+      mpClick(mpBtn("加载列表"));
+      await flush();
+      mpClick(mpRowFor("gpt-5-mini"));
+      const ackNew = mpInputByType("checkbox");
+      if (ackNew) { ackNew.checked = true; mpFire(ackNew, "change"); }
+      mpClick(mpBtn("在本会话使用"));
+      await flush();
+      chk("new-request regression has two deferred POSTs", modelPostResolvers.length === 2,
+          "n=" + modelPostResolvers.length);
+      const resolveOld = modelPostResolvers[0];
+      const resolveNew = modelPostResolvers[1];
+      const rowBeforeOld = Object.assign({}, state.lastList.find((s) => s.id === "s1") || {});
+      const postsBeforeOld = posts().length;
+      resolveOld();
+      await flush();
+      // 在飞期间再点一次提交：提交锁必须还在（旧响应不得解锁新请求）。
+      const pendingSubmit = mpBtn("切换中…");
+      mpClick(pendingSubmit);
+      await flush();
+      chk("a stale POST cannot release the newer request's submit lock",
+          modelPicker.submitting === true
+          && !!pendingSubmit && pendingSubmit.disabled === true
+          && posts().length === postsBeforeOld
+          && mp["modelPanel"].hidden === false
+          && elsById["bannerText"].textContent === ""
+          && (state.lastList.find((s) => s.id === "s1") || {}).model === rowBeforeOld.model,
+          (pendingSubmit ? pendingSubmit.textContent : "no-btn") + " | posts=" + posts().length
+            + " | " + elsById["bannerText"].textContent);
+      resolveNew();
+      await flush();
+      chk("the newer request still completes after the stale one resolves",
+          elsById["bannerText"].textContent.includes("new-result")
+          && mp["modelPanel"].hidden === true,
+          elsById["bannerText"].textContent);
+
+      // /model 斜杠命令保留：同端点、同语义。
+      const pin = elsById["promptInput"];
+      const postsBeforeSlash = posts().length;
+      pin.value = "/model chatgpt/sol";
+      await sendPrompt();
+      await flush();
+      chk("/model command still switches models via the same endpoint",
+          posts().length === postsBeforeSlash + 1
+          && JSON.parse(posts()[posts().length - 1].body).profile === "chatgpt/sol"
+          && elsById["bannerText"].textContent.includes("已切换到 sol"),
+          elsById["bannerText"].textContent);
+
+      // 还原 harness 状态（不影响后续检查）
+      closeAll();
+      sessionsData = sessionsBeforeModel;
+      MODEL_POSTS.length = 0;
+      MODEL_POST_PLAN.length = 0;
+      modelPostResolvers.length = 0;
+      MODEL_PROVIDERS_PLAN.length = 0;
+      modelProvidersResolvers.length = 0;
+      MODEL_PROVIDER_MODELS_PLAN.length = 0;
+      modelProviderModelsResolvers.length = 0;
+      MODEL_PROFILES_PLAN.length = 0;
+      modelProfilesResolvers.length = 0;
+      setBanner("");
+
+      console.log(fail===0 ? "ALL PASS" : fail+" FAILURES");
+      imports.system.exit(0);
+    }
 
     if (MODE === 'composer-history') {
       const pin = elsById["promptInput"];
@@ -15374,7 +16013,8 @@ main();
    .replace("MODE === 'refresh-deep-link'", 'true' if MODE == 'refresh-deep-link' else 'false') \
    .replace("MODE === 'fragment'", 'true' if MODE == 'fragment' else 'false') \
    .replace("MODE === 'read-image'", 'true' if MODE == 'read-image' else 'false') \
-   .replace("MODE === 'refs'", 'true' if MODE == 'refs' else 'false')
+   .replace("MODE === 'refs'", 'true' if MODE == 'refs' else 'false') \
+   .replace("MODE === 'models'", 'true' if MODE == 'models' else 'false')
 
 # DEEP_LINK env → location.search 注入（init() 启动时 URL 解析入口）
 HARNESS = HARNESS.replace('globalThis.location={ pathname:', 'globalThis.__fragmentHarness=' + ('true' if MODE == 'fragment' else 'false') + '; globalThis.location={ pathname:')
@@ -15963,8 +16603,58 @@ _goal_cont_css_ok = bool(
     and '.goal-bar' not in _media_blocks(_css))
 print(("PASS" if _goal_cont_css_ok else "FAIL")
       + " goal bar is one nowrap line: objective ellipsis + trailing continuation icon/budget badge")
+# 模型选择器（models.js）：DOM 桩无布局，这里静态断言 style.css / index.html
+# 的结构与窄屏规则（真实像素由浏览器确认）。
+_model_panel_rule = re.search(r'\n  \.model-panel \{([^}]*)\}', _css)
+_model_body_rule = re.search(r'\n  \.model-panel-body \{([^}]*)\}', _css)
+_model_pick_rule = re.search(r'\n  \.model-pick \{([^}]*)\}', _css)
+_model_pick_label_rule = re.search(r'\n  \.model-pick-label \{([^}]*)\}', _css)
+_model_name_rule = re.search(r'\n  \.model-row-name \{([^}]*)\}', _css)
+_model_hide_rule = re.search(
+    r'#chatView\.no-session \.model-backdrop,\s*\n\s*#chatView\.no-session \.model-panel \{([^}]*)\}', _css)
+_model_narrow_rule = re.search(
+    r'@media \(max-width: 640px\) \{([\s\S]*?)\n  \}\n', _css[_css.find('.model-pick'):])
+_models_css_ok = bool(
+    _model_panel_rule and _model_body_rule and _model_pick_rule and _model_name_rule
+    and _model_hide_rule and _model_narrow_rule
+    # 浮层：固定定位、可滚动面板、限高（窄屏不顶出视口）
+    and 'position: fixed' in _model_panel_rule.group(1)
+    and 'flex-direction: column' in _model_panel_rule.group(1)
+    and 'max-height' in _model_panel_rule.group(1)
+    and 'overflow-y: auto' in _model_body_rule.group(1)
+    # 入口：可收缩 + 省略号（长 model 不挤掉取消/发送）
+    and 'min-width: 0' in _model_pick_rule.group(1)
+    and _model_pick_label_rule
+    and 'text-overflow: ellipsis' in _model_pick_label_rule.group(1)
+    and 'max-width' in _model_pick_rule.group(1)
+    # 含斜杠的长模型 ID：只换行，不溢出不裁切
+    and 'overflow-wrap: anywhere' in _model_name_rule.group(1)
+    and 'display: none' in _model_hide_rule.group(1)
+    # 窄屏：贴底整宽、输入 16px 防 iOS 缩放
+    and 'bottom: 0' in _model_narrow_rule.group(1)
+    and 'width: 100%' in _model_narrow_rule.group(1)
+    and 'font-size: 16px' in _model_narrow_rule.group(1))
+print(("PASS" if _models_css_ok else "FAIL")
+      + " model picker: fixed scrollable panel, ellipsis entry, narrow bottom sheet")
+
+_models_html = open(os.path.join(HERE, 'index.html'), encoding='utf-8').read()
+_models_html_ok = bool(
+    # models.js 拼进同一个 app <script>（server.rs 的 app_js 清单）：index.html
+    # 不再有自己的占位，两侧清单顺序也必须一致（sessions 之后 / tasks 之前）。
+    '/*__JS_MODELS__*/' not in _models_html
+    and '<script>/*__JS_APP__*/</script>' in _models_html
+    and JS_FILES.index('models.js') == JS_FILES.index('sessions.js') + 1
+    and JS_FILES.index('models.js') < JS_FILES.index('tasks.js')
+    and all(marker in _models_html for marker in [
+        'id="modelPickBtn"', 'id="modelPanel"', 'id="modelBackdrop"',
+        'id="modelPanelBody"', 'id="modelCloseBtn"',
+        'aria-haspopup="dialog"', 'aria-modal="true"',
+    ]))
+print(("PASS" if _models_html_ok else "FAIL")
+      + " models.js in the app bundle after sessions.js + picker entry/panel markup in index.html")
+
 if not (_usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok
-        and _refs_strip_css_ok and _goal_cont_css_ok):
+        and _refs_strip_css_ok and _goal_cont_css_ok and _models_css_ok and _models_html_ok):
     sys.exit(1)
 
 
@@ -15972,4 +16662,6 @@ if MODE == 'connector':
     sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _task_card_indent_ok and _task_connector_ok else 1)
 if MODE == 'header':
     sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _header_busy_ok else 1)
+if MODE == 'models':
+    sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _models_css_ok and _models_html_ok else 1)
 sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _refs_watch_ok and _refs_strip_css_ok and _css_ok and _spin_ok and _status_rules_ok and _status_contrast_ok and _status_scope_ok and _header_busy_ok and _marker_ok and _empty_ok and _diagram_font_ok and _usage_mobile_ok and _chip_ok and _diff_rules_ok and _args_expand_css_ok and _txt_ok and _contrast_ok and _viewport_ok and _zoom_guard_ok and _icon_ok and _usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok and _goal_cont_css_ok else 1)
