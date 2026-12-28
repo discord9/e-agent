@@ -1030,6 +1030,10 @@ async function loadOlder() {
       if (state.nextBeforeSeq === null) state.olderDone = true;
     }
     if (freshEntries.length) {
+      // 补页前的阅读锚点：折叠体里的行也算消息列表里的行（折叠只移动节点，
+      // 不删除）。锚点落在折叠内时若找不到，就只能退回整块高度补偿——浏览器
+      // scroll anchoring 也补偿过，重复补偿 = 阅读位置跳到底部。
+      const anchor = captureReadingAnchor();
       if (gap) {
         // Insert between retained old pages and the current head, rather
         // than prepending it ahead of the true oldest page.
@@ -1038,14 +1042,11 @@ async function loadOlder() {
         // page, tracked explicitly rather than inferred from all old pages.
         const gapKey = state.webGapAnchor && JSON.stringify(state.webGapAnchor);
         const headKeys = new Set((state.webHeadLocations || []).filter(Boolean).map(JSON.stringify));
-        const boundary = [...els.messages.children]
+        // 边界行可能已经折叠：按 tree order 找行本身（含折叠体内），插到它的
+        // 位置——折叠体内则插进折叠体，边界找不到就整页塞最前面才是错序。
+        const boundary = messageRows()
           .find((node) => (gapKey && node.dataset.entryLocation === gapKey)
             || (!gapKey && headKeys.has(node.dataset.entryLocation)));
-        const oldTop = els.messages.scrollTop;
-        const anchor = [...els.messages.children]
-          .find((node) => node.offsetTop >= oldTop && node.dataset.entryLocation);
-        const anchorKey = anchor && anchor.dataset.entryLocation;
-        const anchorOffset = anchor ? anchor.offsetTop - oldTop : 0;
         renderEntries(freshEntries, true, freshLocations, boundary);
         // Store pages in the same chronological order as the DOM. Each next
         // gap page is older than the page identified by webGapAnchor.
@@ -1054,22 +1055,22 @@ async function loadOlder() {
           JSON.stringify((old.locations || []).find(Boolean)) === gapKey) : -1;
         state.webOlderPages.splice(anchorIndex < 0 ? state.webOlderPages.length : anchorIndex, 0, page);
         state.webGapAnchor = freshLocations.find(Boolean) || state.webGapAnchor;
-        const replacement = anchorKey && [...els.messages.children]
-          .find((node) => node.dataset.entryLocation === anchorKey);
-        if (replacement) els.messages.scrollTop = replacement.offsetTop - anchorOffset;
       } else {
-        renderEntries(freshEntries, true, freshLocations);               // 前置插入
+        // 前置插入：更早的页落在占位折叠块之前（占位里的行比新页更晚），这是
+        // 它唯一正确的位置。
+        renderEntries(freshEntries, true, freshLocations);
         state.webOlderPages.unshift({ entries: freshEntries, locations: freshLocations });
       }
-        if (!gap) {
-          // 占位折叠块保持在最顶部：更早条目插到它前面后，把它移回最前，
-          // 保证后续 prune 折叠的仍是「最早」的块（占位内展开顺序不乱）。
-          const ph = [...els.messages.children].find((c) => c.classList && c.classList.contains("older-collapse"));
-          if (ph) els.messages.insertBefore(ph, els.messages.firstChild);
-          // 保持滚动位置：内容在顶部增高，scrollTop 相应下移
-          els.messages.scrollTop += els.messages.scrollHeight - prevHeight;
-        }
+      // 占位折叠块留在原位，不再搬回最顶部：搬回会把折叠段越过更早的页
+      // （折叠体内的行反在更早的页之前 = 物理倒序、可见大段被藏）。锚点按
+      // 绝对位置还原，幂等：浏览器 scroll anchoring 补偿过也只落到同一处。
+      if (!restoreReadingAnchor(anchor)) {
+        els.messages.scrollTop += els.messages.scrollHeight - prevHeight;   // 无布局兜底
       }
+      // 「加载更早历史」入口跟着新游标刷新（本页把游标走到头时就该隐藏）。
+      const holder = els.messages.querySelector(".older-collapse");
+      if (holder) refreshOlderHolder(holder);
+    }
   } catch (e) {
     // 静默失败，下次滚动重试
   } finally {

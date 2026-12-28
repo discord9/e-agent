@@ -397,9 +397,8 @@ function handleSSEBlock(block, id, wsId, epoch, connGen) {
     const oldOlderDone = state.olderDone;
     const oldOlderSession = state.nextOlderSession;
     const wasAtBottom = oldHeight - oldTop - els.messages.clientHeight <= 4;
-    const anchor = [...els.messages.children].find((node) => node.offsetTop >= oldTop && node.dataset.entryLocation);
-    const anchorKey = anchor && anchor.dataset.entryLocation;
-    const anchorOffset = anchor ? anchor.offsetTop - oldTop : 0;
+    // 折叠体内的行同样算阅读锚点（折叠只移动节点，不删除）。
+    const anchor = captureReadingAnchor();
     // Expansion is restored per entry, not per detail: `renderEntries` stamps
     // `data-entry-location` on each direct child of the message list, so a
     // thinking block or tool card is its own host. Number every detail in
@@ -502,6 +501,13 @@ function handleSSEBlock(block, id, wsId, epoch, connGen) {
       : (retained.length ? oldOlderSession : headOlderSession);
     state.olderDone = retained.length ? oldOlderDone : state.nextBeforeSeq === null;
     state.initSource = "history";
+    // 折叠条上的「加载更早历史」入口：bootstrap 先 renderHistory（prune 时游标还是
+    // 旧值/null），游标在上面才赋值 —— 这里按新游标刷新一次，否则入口要等到下一次
+    // 底部追加触发 prune 才可见。
+    {
+      const holder = els.messages.querySelector(".older-collapse");
+      if (holder) refreshOlderHolder(holder);
+    }
     if (bootstrap.usage && bootstrap.usage.data !== undefined) {
       state.usagePreCompaction = bootstrap.usage_pre_compaction === true;
       state.compactionUsagePending = false;
@@ -521,11 +527,10 @@ function handleSSEBlock(block, id, wsId, epoch, connGen) {
     if (!wasAtBottom) {
       // Same physical older pages were reinserted above the refreshed head;
       // preserve the reader's visual anchor rather than jumping to its end.
-      const replacement = anchorKey && [...els.messages.children]
-        .find((node) => node.dataset.entryLocation === anchorKey);
-      els.messages.scrollTop = replacement
-        ? replacement.offsetTop - anchorOffset
-        : oldTop + (els.messages.scrollHeight - oldHeight);
+      // 绝对位置还原是幂等的（浏览器 scroll anchoring 已补偿过也只落到同一处）。
+      if (!restoreReadingAnchor(anchor)) {
+        els.messages.scrollTop = oldTop + (els.messages.scrollHeight - oldHeight);
+      }
       userScrolled = true;
       els.jumpBottomBtn.hidden = false;
     }

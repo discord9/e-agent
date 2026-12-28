@@ -18,7 +18,7 @@ js = "\n".join(open(os.path.join(HERE, f), encoding='utf-8').read() for f in JS_
 vendor_js = open(os.path.join(HERE, 'vendor', 'marked.min.js'), encoding='utf-8').read()
 usage_dashboard_js = open(os.path.join(HERE, 'usage-dashboard.js'), encoding='utf-8').read()
 
-MODE = os.environ.get('MODE', 'open')   # 'open' = full suite; 'markdown' = focused DOM-safety/rendering checks; 'composer-history' = focused ArrowUp checks
+MODE = os.environ.get('MODE', 'open')   # 'open' = full suite; 'markdown' = focused DOM-safety/rendering checks; 'composer-history' = focused ArrowUp checks; 'older-order' = focused older-page paging order/anchor checks
 DEEP_LINK = os.environ.get('DEEP_LINK', '')
 CROSS_PAYLOAD = os.environ.get('CROSS_PAYLOAD', '')   # 注入 ?session=<id> 到 location.search（init 启动时解析）
 TRACE = os.environ.get('TRACE') == '1'
@@ -257,6 +257,10 @@ class El {
   /* 真实 DOM 语义：连在「文档」上才算 connected。桩里各 elsById 元素就是根
      （相当于已挂载），而 cloneNode 出来的离屏容器（resync 的 temp）不是。 */
   get isConnected(){ let n=this; while(n._parent) n=n._parent; return !n._detached; }
+  /* 真实 DOM 元素 nodeType=1、注释=8：页面用 `node.nodeType === 1` 过滤元素
+     （renderEntries 只给元素写 data-entry-location），桩缺这个属性会让所有
+     行都拿不到位置标记。 */
+  get nodeType(){ return this.tag === "#comment" ? 8 : 1; }
   insertBefore(n, ref){ const p=n._parent; if(p){ const j=p._children.indexOf(n); if(j>=0) p._children.splice(j,1); }
     const i=this._children.indexOf(ref);
     if(i<0) this._children.push(n); else this._children.splice(i,0,n);
@@ -5663,6 +5667,261 @@ async function main(){
       state.sessionId = "s1"; state.workspace = staleWs;
       promptPostDeferred = false;
 
+      console.log(fail===0 ? "ALL PASS" : fail+" FAILURES");
+      imports.system.exit(0);
+    }
+
+    if (MODE === 'older-order') {
+      // ---- 回归：真实折叠 + 向上加载更早页 + 阅读/回底两条真实跟随路径 ----
+      // A：head 320 行（prune 自动折叠）→ 向上加载两页 → 阅读中追加 → 回底追加。
+      // B（oracle）：已有占位时加载含真实用户图片行的旧页 → 回底追加后上限恢复、
+      //    消息与图片仍是一个有序整体。
+      // C（oracle）：初始 200 条无占位 → 加载 200 条 → 阅读旧页时追加不得藏掉最早
+      //    101 条 → 回底后折叠恢复。
+      // 全部走真实 scroll 监听（触顶加载 / 上滑阅读 / 回底跟随）；断言只读 DOM，
+      // 折叠按 HTML details[open] 语义判断（不绑死折叠节点身份），行带
+      // EntryLocation；不模拟布局，真实像素由浏览器验收。
+      const msgEl = elsById["messages"];
+      const wsId = state.workspace.id;
+      const loc = (n) => ({ backend: "jsonl", key: { Jsonl: { ordinal: n } }, session: "older-order" });
+      const rowOf = (n) => ({ type: "notice", text: "ROW" + n });
+      // 真实用户图片行形状：一条 User 消息 + 每张图一个 <a><img>（appendUserImages）
+      const userImages = (label, hashes) => ({ type: "message", message: { User: {
+        content: label, images: hashes.map((h) => ({ hash: h, mime: "image/png" })) } } });
+      let headEntries = [], headLocations = [], headNext = null, pages = {};
+      const pageRequests = [];
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (url, opts = {}) => {
+        if (typeof url === "string" && url.startsWith("/api/sessions/older-order/history")) {
+          const mBefore = /[?&]before_seq=(\d+)/.exec(url);
+          if (!mBefore) return resp(200, { entries: headEntries, locations: headLocations,
+            next_before_seq: headNext }, opts.signal);
+          const before = parseInt(mBefore[1], 10);
+          pageRequests.push(before);
+          const page = pages[before] || { entries: [], locations: [] };
+          return resp(200, { entries: page.entries, locations: page.locations,
+            next_before_seq: page.next !== undefined ? page.next : null }, opts.signal);
+        }
+        return realFetch(url, opts);
+      };
+      const rowNo = (node) => {
+        const m = /^ROW(\d+)$/.exec((node.textContent || "").trim());
+        return m ? parseInt(m[1], 10) : null;
+      };
+      /* 文档顺序（tree order）：折叠只是把行移进 details.body，阅读位置仍由
+         tree order 决定。 */
+      const docRows = () => {
+        const out = [];
+        const visit = (node) => {
+          if (node.classList && node.classList.contains("notice")) out.push(node);
+          for (const c of node._children || []) if (c instanceof El) visit(c);
+        };
+        for (const c of msgEl.children) visit(c);
+        return out;
+      };
+      const docOrder = () => docRows().map(rowNo);
+      const inClosedFold = (node) => {
+        for (let n = node._parent; n; n = n._parent) {
+          if (n.tag === "details" && !n.hasAttribute("open")) return true;
+        }
+        return false;
+      };
+      const readableNos = () => docRows().filter((n) => !inClosedFold(n)).map(rowNo);
+      const foldedNos = () => docRows().filter(inClosedFold).map(rowNo);
+      const range = (a, b) => { const out = []; for (let i = a; i <= b; i++) out.push(i); return out; };
+      const mismatch = (got, want) => {
+        for (let i = 0; i < Math.max(got.length, want.length); i++) {
+          if (got[i] !== want[i]) return "ROW" + got[i - 1] + "→ROW" + got[i] + "(want " + want[i] + ")";
+        }
+        return "none";
+      };
+      const same = (got, want) => mismatch(got, want) === "none";
+      const fireScroll = (top) => {
+        msgEl.scrollTop = top;
+        for (const fn of (msgEl._listeners["scroll"] || [])) fn({ isTrusted: true });
+      };
+      /* 文档顺序 token：编号行 / 用户行 / 图片链接（图片行 = 一条消息 + 各自 <a>）。 */
+      const imgHash = (link) => {
+        const img = link.querySelector("img");
+        const m = /\/api\/images\/([^?]+)/.exec(img ? String(img.getAttribute("src") || "") : "");
+        return m ? decodeURIComponent(m[1]) : "?";
+      };
+      const docTokens = () => {
+        const out = [];
+        const visit = (node) => {
+          if (!node.classList) return;
+          if (node.classList.contains("notice")) out.push("ROW" + rowNo(node));
+          else if (node.classList.contains("msg-user")) out.push("USER");
+          else if (node.classList.contains("attached-image-link")) out.push("IMG:" + imgHash(node));
+          for (const c of node._children || []) if (c instanceof El) visit(c);
+        };
+        for (const c of msgEl.children) visit(c);
+        return out;
+      };
+      const heads = (from, to) => {
+        const entries = [], locations = [];
+        for (let i = from; i <= to; i++) { entries.push(rowOf(i)); locations.push(loc(i)); }
+        return { entries, locations };
+      };
+      const pageOf = (from, to, extra) => {
+        const entries = [], locations = [];
+        for (let i = from; i <= to; i++) {
+          entries.push(rowOf(i)); locations.push(loc(i));
+          if (extra && extra.after === i) { entries.push(extra.entry); locations.push(extra.location); }
+        }
+        return { entries, locations };
+      };
+      const startSession = async (head, next, map) => {
+        headEntries = head.entries; headLocations = head.locations; headNext = next; pages = map;
+        pageRequests.length = 0;
+        msgEl.innerHTML = "";
+        state.acc = newAccumulator();
+        state.sessionId = "older-order";
+        state.initSource = null;
+        state.nextBeforeSeq = null; state.nextOlderSession = null;
+        state.olderDone = false; state.loadingOlder = false;
+        state.webOlderPages = []; state.webHeadEntries = []; state.webHeadLocations = [];
+        state.webGapCursor = null; state.webGapAnchor = null;
+        userScrolled = false;
+        msgEl.scrollHeight = 1000; msgEl.clientHeight = 400; msgEl.scrollTop = 0;
+        const res = await loadHistory("older-order", wsId, sessionOpenEpoch);
+        await flush();
+        return res;
+      };
+      try {
+        // ---- A：已有占位 + 两页更早历史 + 阅读/回底 ----
+        const loaded = await startSession(heads(500, 819), 500,
+          { 500: Object.assign(pageOf(300, 499), { next: 300 }), 300: pageOf(100, 299) });
+        const located = new Set(docRows().map((n) => n.dataset.entryLocation));
+        chk("older-order: head renders through the real history path",
+            loaded === "ok" && state.nextBeforeSeq === 500 && state.olderDone === false
+            && docRows().length === 320 && located.size === 320
+            && docRows().every((n) => typeof n.dataset.entryLocation === "string"),
+            "res=" + loaded + " next=" + state.nextBeforeSeq + " located=" + located.size);
+        chk("older-order: head is chronological and already folded",
+            same(docOrder(), range(500, 819)) && foldedNos().length > 0
+            && Math.max(...foldedNos()) < Math.min(...readableNos()),
+            "first=" + mismatch(docOrder(), range(500, 819))
+            + " folded=" + foldedNos().length);
+
+        // ① 真实滚动路径向上加载：scrollTop < 30 → loadOlder
+        fireScroll(12);
+        await flush(); await flush();
+        chk("older-order: scrolling up requests the next older page",
+            pageRequests.length === 1 && pageRequests[0] === 500,
+            "reqs=" + JSON.stringify(pageRequests));
+        chk("older-order: older page reads in document order incl. folded rows",
+            same(docOrder(), range(300, 819)),
+            "first=" + mismatch(docOrder(), range(300, 819)) + " n=" + docOrder().length);
+        chk("older-order: newly loaded page is not folded away",
+            readableNos().filter((n) => n >= 300 && n <= 499).length === 200,
+            "readable300_499=" + readableNos().filter((n) => n >= 300 && n <= 499).length
+            + " folded=" + foldedNos().length);
+        fireScroll(12);
+        await flush(); await flush();
+        chk("older-order: a second older page keeps document order",
+            pageRequests.join(",") === "500,300" && same(docOrder(), range(100, 819)),
+            "reqs=" + JSON.stringify(pageRequests)
+            + " first=" + mismatch(docOrder(), range(100, 819)) + " n=" + docOrder().length);
+
+        // ② 阅读中（不在底部）到达新消息：不得隐藏正在读的页
+        fireScroll(300);                    // 1000-400 之上 → 离开跟随
+        chk("older-order: scrolling up stops auto-follow",
+            userScrolled === true && elsById["jumpBottomBtn"].hidden === false,
+            "userScrolled=" + userScrolled + " jump=" + elsById["jumpBottomBtn"].hidden);
+        const readableBefore = readableNos();
+        appendNotice("ROW0820");
+        await flush();
+        const stillReadable = new Set(readableNos());
+        const hidden = readableBefore.filter((n) => !stillReadable.has(n));
+        chk("older-order: a new message while reading hides no page being read",
+            hidden.length === 0, "hidden=" + hidden.length + " first=" + hidden.slice(0, 8));
+        chk("older-order: reading-time append keeps document order",
+            same(docOrder(), range(100, 820)),
+            "first=" + mismatch(docOrder(), range(100, 820)) + " n=" + docOrder().length);
+
+        // ③ 回到真实底部（自动跟随恢复）→ 追加应恢复折叠上限、最新行仍可见
+        fireScroll(600);                    // scrollHeight - clientHeight = 精确到底
+        chk("older-order: reaching the bottom restores auto-follow",
+            userScrolled === false && elsById["jumpBottomBtn"].hidden === true,
+            "userScrolled=" + userScrolled + " jump=" + elsById["jumpBottomBtn"].hidden);
+        appendNotice("ROW0821");
+        appendNotice("ROW0822");
+        await flush();
+        chk("older-order: bottom appends restore the folded cap",
+            msgEl.children.length <= MAX_MESSAGE_BLOCKS + 1,
+            "children=" + msgEl.children.length + " cap=" + MAX_MESSAGE_BLOCKS);
+        const newest = readableNos().filter((n) => n >= 820);
+        chk("older-order: refolding folds the earliest rows only (newest stay visible)",
+            newest.length === 3 && Math.max(...foldedNos()) < Math.min(...readableNos()),
+            "newest=" + newest.join(",") + " folded=" + foldedNos().length
+            + " maxFolded=" + Math.max(...foldedNos()) + " minReadable=" + Math.min(...readableNos()));
+        chk("older-order: refolding keeps every row once in document order",
+            same(docOrder(), range(100, 822)),
+            "first=" + mismatch(docOrder(), range(100, 822)) + " n=" + docOrder().length);
+
+        // ---- B（oracle）：已有占位时加载含真实用户图片行的旧页 ----
+        const imgPage = pageOf(300, 499, { after: 400,
+          entry: userImages("带图用户行", ["img-a", "img-b"]), location: loc(9001) });
+        await startSession(heads(500, 819), 500, { 500: imgPage });
+        fireScroll(12);
+        await flush(); await flush();
+        chk("older-order: older page with user images loads in order",
+            same(docOrder(), range(300, 819))
+            && docTokens().filter((t) => t === "USER").length === 1
+            && docTokens().filter((t) => t.indexOf("IMG:") === 0).join(",") === "IMG:img-a,IMG:img-b",
+            "first=" + mismatch(docOrder(), range(300, 819))
+            + " imgs=" + docTokens().filter((t) => t.indexOf("IMG:") === 0).join(","));
+        fireScroll(600);                    // 回到底部 → 追加
+        appendNotice("ROW0820");
+        await flush();
+        const imgToks = docTokens();
+        const userAt = imgToks.indexOf("USER");
+        chk("older-order: message and its images stay one ordered unit after refold",
+            msgEl.querySelectorAll("img.attached-image").length === 2
+            && userAt >= 0 && imgToks[userAt + 1] === "IMG:img-a"
+            && imgToks[userAt + 2] === "IMG:img-b" && imgToks[userAt + 3] === "ROW401",
+            "at=" + userAt + " toks=" + imgToks.slice(Math.max(0, userAt - 1), userAt + 4).join(","));
+        chk("older-order: bottom appends restore the cap with user images in the fold range",
+            msgEl.children.length <= MAX_MESSAGE_BLOCKS + 1,
+            "children=" + msgEl.children.length + " cap=" + MAX_MESSAGE_BLOCKS
+            + " folded=" + foldedNos().length);
+
+        // ---- C（oracle）：初始 200 条无占位 + 加载 200 条 + 阅读/回底 ----
+        await startSession(heads(600, 799), 600, { 600: pageOf(400, 599) });
+        chk("older-order: 200-row head needs no placeholder",
+            foldedNos().length === 0 && same(docOrder(), range(600, 799)),
+            "folded=" + foldedNos().length + " first=" + mismatch(docOrder(), range(600, 799)));
+        fireScroll(12);
+        await flush(); await flush();
+        chk("older-order: 200-row older page loads in order without placeholder",
+            same(docOrder(), range(400, 799)) && foldedNos().length === 0,
+            "first=" + mismatch(docOrder(), range(400, 799)) + " n=" + docOrder().length);
+        fireScroll(300);                    // 阅读旧页（不在底部）
+        const oldest = readableNos().filter((n) => n <= 500);   // 最早 101 条
+        appendNotice("ROW0800");
+        await flush();
+        const readableNow = new Set(readableNos());
+        const buried = oldest.filter((n) => !readableNow.has(n));
+        chk("older-order: reading-time append must not hide the oldest 101 rows",
+            oldest.length === 101 && buried.length === 0,
+            "oldest=" + oldest.length + " buried=" + buried.length
+            + " first=" + buried.slice(0, 6));
+        fireScroll(600);                    // 回到底部
+        appendNotice("ROW0801");
+        await flush();
+        chk("older-order: bottom appends fold again on a placeholder-free view",
+            msgEl.children.length <= MAX_MESSAGE_BLOCKS + 1 && foldedNos().length > 0
+            && Math.max(...foldedNos()) < Math.min(...readableNos()),
+            "children=" + msgEl.children.length + " folded=" + foldedNos().length
+            + " maxFolded=" + Math.max(...foldedNos()) + " minReadable=" + Math.min(...readableNos()));
+        chk("older-order: oracle fold keeps every row once in document order",
+            same(docOrder(), range(400, 801)),
+            "first=" + mismatch(docOrder(), range(400, 801)) + " n=" + docOrder().length);
+      } finally {
+        globalThis.fetch = realFetch;
+        state.sessionId = "s1";
+      }
       console.log(fail===0 ? "ALL PASS" : fail+" FAILURES");
       imports.system.exit(0);
     }
@@ -15368,6 +15627,7 @@ main();
    .replace("MODE === 'connector'", 'true' if MODE == 'connector' else 'false') \
    .replace("MODE === 'usage-dashboard'", 'true' if MODE == 'usage-dashboard' else 'false') \
    .replace("MODE === 'composer-history'", 'true' if MODE == 'composer-history' else 'false') \
+   .replace("MODE === 'older-order'", 'true' if MODE == 'older-order' else 'false') \
    .replace("MODE === 'markdown'", 'true' if MODE == 'markdown' else 'false') \
    .replace("MODE === 'open'", 'true' if MODE == 'open' else 'false') \
    .replace("MODE === 'waiting-input'", 'true' if MODE == 'waiting-input' else 'false') \
@@ -15968,6 +16228,8 @@ if not (_usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_r
     sys.exit(1)
 
 
+if MODE == 'older-order':
+    sys.exit(0 if "ALL PASS" in r.stdout + r.stderr else 1)
 if MODE == 'connector':
     sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _task_card_indent_ok and _task_connector_ok else 1)
 if MODE == 'header':

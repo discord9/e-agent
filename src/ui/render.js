@@ -1869,16 +1869,24 @@ function renderEntries(entries, prepend, locations, before, presentationAt) {
     if (prepend) state.acc = prevAcc;
   }
   if (prepend && sentinel) {
-    const firstOld = els.messages.firstChild;   // 旧内容第一个节点（或哨兵自身）
+    // Gap pages belong immediately before the refreshed head; ordinary
+    // pagination remains a true prepend. 边界行可能已被折叠（折叠只移动节点，
+    // 不删除）：那时插到它所在的父节点里，跟住它的时间序位置，而不是硬塞进
+    // 消息列表顶层。
+    const host = (before && before.parentNode) || els.messages;
+    const at = before || els.messages.firstChild;   // 旧内容第一个节点（或哨兵自身）
     let n = sentinel.nextSibling;
     while (n) {
       const next = n.nextSibling;
-      // Gap pages belong immediately before the refreshed head; ordinary
-      // pagination remains a true prepend.
-      els.messages.insertBefore(n, before || firstOld);
+      host.insertBefore(n, at);
       n = next;
     }
     sentinel.remove();
+    if (host !== els.messages) {
+      // 插进折叠体：条数标签必须跟着刷新，入口可见性不变。
+      const holder = host.closest && host.closest(".older-collapse");
+      if (holder) refreshOlderHolder(holder);
+    }
   }
   // 初始/整体渲染（非前置插入）：超限时折叠最早的已完成块。前置插入
   // （loadOlder）不 prune——刚加载的更早历史不立即折叠，等下一个底部新块。
@@ -1887,9 +1895,12 @@ function renderEntries(entries, prepend, locations, before, presentationAt) {
 
 /* =====================================================================
  * 消息列表上限（MAX_MESSAGE_BLOCKS）：新增块后 pruneMessages 维护上限。
- * 超过上限时把最早的一批「已完成」块（用户/助手/系统消息、思考块、
- * 工具卡片、notice/错误/压缩线/分叉行）移进顶部占位
- * details.older-collapse：折叠 = 移入占位容器，展开 = 原位显示。
+ * 超过上限时把一批「已完成」块（用户/助手/系统消息、思考块、工具卡片、
+ * notice/错误/压缩线/分叉行）移进占位 details.older-collapse：折叠 =
+ * 移入占位容器，展开 = 原位显示。补页会把更早的页插到占位前面，所以占位不在
+ * 最顶部时，占位之前的那一段要整段折进 body 头部、占位跟着挪到最早期块的
+ * 位置（折叠体始终连续且顺序递增）；读者正在这段历史里、或前段跨不过去时本轮
+ * 不折叠，等回到跟随底部再收拢。
  * 移动不销毁元素——expand 按钮（事件委托）、innerHTML 快照（会话缓存/
  * 恢复）都不受影响，快照反而更小（折叠进 details 后内容仍是完整的）。
  * 进行中（流式）的块绝不折叠：流式助手（state.acc.assistantEl）、流式
@@ -1912,7 +1923,86 @@ function isFoldableBlock(k) {
   return k.classList.contains("msg") || k.classList.contains("notice")
     || k.classList.contains("msg-error") || k.classList.contains("compaction")
     || k.classList.contains("forked") || k.classList.contains("thinking")
-    || k.classList.contains("tool-card");
+    || k.classList.contains("tool-card")
+    // 独立图片块（appendUserImages 直接挂在消息列表里的 a.attached-image-link）
+    // 是它那条用户消息的一部分：必须能跟着消息按顺序折叠，否则它就是折叠段里
+    // 跨不过去的块（占位之前有它 → 本轮永久不折叠）。
+    || k.classList.contains("attached-image-link");
+}
+
+/* 消息列表里的「行」按文档顺序：直接子块，加上被折叠进 details.older-collapse
+   的行——折叠只是把块移进占位，不删除，行的阅读位置仍由 tree order 决定。
+   补页边界、阅读锚点都必须能找到折叠内的行，否则折叠内的位置会被当成「找不
+   到」，退回整块高度补偿（浏览器 scroll anchoring 也补偿过 = 重复补偿）。 */
+function messageRows() {
+  const rows = [];
+  for (const node of els.messages.children) {
+    if (!node.classList) continue;
+    if (node.classList.contains("older-collapse")) {
+      const body = node.querySelector(".older-body");
+      if (!body) continue;
+      for (const inner of body.children) {
+        if (inner.dataset && inner.dataset.entryLocation) rows.push(inner);
+      }
+      continue;
+    }
+    if (node.dataset && node.dataset.entryLocation) rows.push(node);
+  }
+  return rows;
+}
+
+/* 闭合折叠体内的行没有布局（offsetTop 恒 0）：它们不是可见行，绝不能当阅读
+   锚点。展开的折叠体里的行有真实布局，照常参与。 */
+function rowHiddenInFold(row) {
+  const holder = row.closest && row.closest(".older-collapse");
+  if (!holder) return false;
+  return !(holder.open || (holder.hasAttribute && holder.hasAttribute("open")));
+}
+
+function inMessageList(node) {
+  for (let n = node; n; n = n.parentNode) if (n === els.messages) return true;
+  return false;
+}
+
+/* 阅读锚点：消息区顶端（scrollTop）之下第一条真实布局的行 + 它在视口里的偏移。
+   闭合折叠体内的行没有布局（offsetTop 恒 0），不算可见行。 */
+function captureReadingAnchor() {
+  const top = els.messages.scrollTop;
+  for (const row of messageRows()) {
+    const at = row.offsetTop;
+    if (typeof at !== "number" || at < top || rowHiddenInFold(row)) continue;
+    return { node: row, key: row.dataset.entryLocation, offset: at - top };
+  }
+  return null;
+}
+
+/* 按锚点的绝对位置还原 scrollTop：幂等——即使浏览器 scroll anchoring 已经
+   补偿过，也落到同一个位置，不会把高度差加两遍（= 阅读位置跳到底部）。
+   优先用原节点实测（普通补页只往它上面插行，节点不变，同一 location 的多块也
+   不会认错行）；节点被整体重建（重连 bootstrap / 缓存恢复）时按 location 找回
+   可见的那一块。找不到可定位的行（无布局桩、锚点行已被折走）时返回 false，
+   调用方退回高度差补偿。 */
+function restoreReadingAnchor(anchor) {
+  if (!anchor) return false;
+  let row = anchor.node && inMessageList(anchor.node) ? anchor.node : null;
+  if (!row) {
+    const same = messageRows().filter((node) => node.dataset.entryLocation === anchor.key);
+    row = same.find((node) => !rowHiddenInFold(node)) || same[0] || null;
+  }
+  if (!row || typeof row.offsetTop !== "number" || rowHiddenInFold(row)) return false;
+  els.messages.scrollTop = row.offsetTop - anchor.offset;
+  return true;
+}
+
+/* 占位折叠块的摘要刷新：条数标签 + 「加载更早历史」入口可见性（后端还有更早
+   历史时可见，点击走 loadOlder）。补页把行插进折叠体后条数同样要跟着变。 */
+function refreshOlderHolder(holder) {
+  const body = holder.querySelector(".older-body");
+  const n = body ? body.children.length : 0;
+  const lbl = holder.querySelector(".older-label");
+  if (lbl) lbl.textContent = "⬆ 更早的 " + n + " 条消息";
+  const link = holder.querySelector(".older-load");
+  if (link) link.hidden = !(state.nextBeforeSeq !== null && !state.olderDone);
 }
 
 /* 选择保护：移动/重建已渲染节点会打断进行中的文本选择，所以移动节点前先检查
@@ -1928,15 +2018,42 @@ function pruneMessages() {
       && m.contains(selection.anchorNode) && m.contains(selection.focusNode)) return;
   const kids = [...m.children];
   if (kids.length <= MAX_MESSAGE_BLOCKS) return;
+  // 读者停在历史里（已离开底部自动跟随）时本轮不折叠：折叠总是从最早的块开始，
+  // 正好是刚补页加载、他正在读的那一段——有占位时是占位之前那段，没有占位时
+  // （初始渲染不足上限 + 上方补了几页）更是直接折走正在读的整页。回到跟随底部
+  // 后（userScrolled 变回 false）下一次追加自然把上限重新收拢。初始渲染/回底后
+  // 的正常折叠不受影响。
+  if (userScrolled) return;
   let holder = null;
   for (const k of kids) {
     if (k.classList && k.classList.contains("older-collapse")) { holder = k; break; }
   }
   let body = holder ? holder.querySelector(".older-body") : null;
   if (holder && !body) holder = null;   // 结构异常时按无占位处理
+  const holderIndex = holder ? kids.indexOf(holder) : -1;
+  // 补页会把更早的页插到占位之前（占位里的行比新页更晚），占位不再是最顶部的
+  // 块。这些块必须整段折进 body 头部并把占位挪到最早期块的位置，折叠体才保持
+  // 「连续且顺序递增」。前段跨不过去（进行中/非折叠块）时本轮干脆不折叠，否则
+  // 只能把更晚的块追加进旧 body 尾部，折叠体内顺序反转。
+  const earlier = [];
+  if (holderIndex > 0) {
+    for (let i = 0; i < holderIndex; i++) {
+      const k = kids[i];
+      if (!k.classList) continue;                            // 注释等非块节点跳过
+      if (isInflightBlock(k) || !isFoldableBlock(k)) return;  // 不跨越：本轮不动
+      earlier.push(k);
+    }
+  }
   let folded = 0;
-  for (const k of kids) {
-    if (k === holder || !k.classList) continue;
+  if (earlier.length) {
+    m.insertBefore(holder, earlier[0]);                     // 占位挪到最早期块的位置
+    for (let i = earlier.length - 1; i >= 0; i--) body.insertBefore(earlier[i], body.firstChild);
+    folded = earlier.length;
+  }
+  for (let i = 0; i < kids.length; i++) {
+    if (folded > 0 && kids.length - folded <= MAX_MESSAGE_BLOCKS) break;
+    const k = kids[i];
+    if (k === holder || !k.classList || i < holderIndex) continue;   // 占位之前已折进 body 头部
     if (isInflightBlock(k)) break;      // 进行中绝不折叠：从最早开始，遇到即停
     if (!isFoldableBlock(k)) continue;  // 注释等非块节点跳过
     if (!holder) {
@@ -1951,16 +2068,8 @@ function pruneMessages() {
     }
     body.appendChild(k);                // 移入（不销毁：轮询/缓存/展开绑定仍在）
     folded++;
-    if (kids.length - folded <= MAX_MESSAGE_BLOCKS) break;
   }
-  if (holder && folded > 0) {
-    const n = body.children.length;
-    const lbl = holder.querySelector(".older-label");
-    if (lbl) lbl.textContent = "⬆ 更早的 " + n + " 条消息";
-    // 「加载更早历史」：后端还有更早历史时可见（点击走 loadOlder）
-    const link = holder.querySelector(".older-load");
-    if (link) link.hidden = !(state.nextBeforeSeq !== null && !state.olderDone);
-  }
+  if (holder && folded > 0) refreshOlderHolder(holder);
 }
 
 function renderHistory(entries, locations, presentationAt) {
