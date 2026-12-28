@@ -3761,6 +3761,874 @@ async function main(){
     }
     renderSidebarTree(true);
     chk("sidebar rows rendered", elsById["sidebarTree"].querySelector(".tree-row") !== null);
+    // 列表元数据只增加异步待答徽标，不改变 Busy/Idle 点；用真实树入口的
+    // 非强制重绘切换同身份快照的 pending ID，覆盖签名去重和子行渲染。
+    {
+      const saved = {
+        workspaces: state.workspaces, workspace: state.workspace,
+        lists: state.workspaceLists, errors: state.workspaceErrors, lastList: state.lastList,
+        sessionId: state.sessionId, filter: state.sidebar.filter,
+        expanded: state.sidebar.expanded, showAll: state.sidebar.showAllWs,
+        draggingPin: state.sidebar.draggingPin, renameActive: state.renameActive,
+        tasks: state.tasks.list, tasksByWorkspace: state.tasks.byWorkspace,
+      };
+      const ws = {id:"pending-question-ws", name:"Pending questions", url:"", token:""};
+      const rows = [
+        {id:"pending-busy-root", status:"Busy", busy:true, active:true},
+        {id:"pending-idle-root", status:"Idle", busy:false, active:true},
+        {id:"pending-busy-child", parent_session_id:"pending-busy-root", status:"Busy", busy:true, active:true},
+        {id:"pending-idle-child", parent_session_id:"pending-idle-root", status:"Idle", busy:false, active:true},
+        {id:"pending-inactive-root", status:"Idle", busy:false, active:false, pending_question:true},
+        {id:"pending-inactive-child", parent_session_id:"pending-idle-root", status:"Idle", busy:false, active:false, pending_question:true},
+        {id:"pending-sync-root", status:"WaitingInput", busy:false, active:true},
+        {id:"pending-sync-child", parent_session_id:"pending-sync-root", status:"WaitingInput", busy:false, active:true},
+      ];
+      const tree = elsById["sidebarTree"];
+      // 只通过树中的真实行及其后代查找，不推导或重建生产代码的徽标逻辑。
+      const rowFor = (id) => [...tree.querySelectorAll(".tree-row")].find((row) => {
+        const title = row.querySelector(".tree-id");
+        return title && title.textContent === id;
+      });
+      const visible = (node) => {
+        for (let n = node; n; n = n.parentNode) {
+          if (n.hidden || n.classList.contains("hidden")) return false;
+          if (n === tree) return true;
+        }
+        return false;
+      };
+      const checkRow = (id, child, badgeExpected, dotState, aria, phase) => {
+        const row = rowFor(id);
+        const badge = row && row.querySelector(".tree-status.waiting");
+        const waitText = row && [...row.querySelectorAll(".tree-status")]
+          .some((b) => b.textContent === "等待回答");
+        chk("pending sidebar " + id + " " + phase + " badge",
+          !!row && visible(row) && row.classList.contains("tree-row-child") === child
+          && (badgeExpected ? !!badge && visible(badge) && badge.textContent === "等待回答"
+            : !badge && !waitText));
+        const dot = row && row.querySelector(child ? ".busy-dot" : ".main-dot");
+        const labelled = child ? dot : row && row.querySelector(".busy-dot-wrap");
+        const states = ["busy", "busy-dot-green", "waiting", "inactive", "error"];
+        const label = labelled && labelled.getAttribute("aria-label");
+        chk("pending sidebar " + id + " " + phase + " status dot",
+          !!dot && !dot.hidden && !!labelled && visible(labelled)
+          && (label === aria || (label && label.startsWith(aria + "，")))
+          && states.every((s) => dot.classList.contains(s) === (s === dotState)));
+      };
+      const pendingKey = workspaceIdentityKey(ws, workspaceToken(ws));
+      try {
+        state.workspaces = [ws]; state.workspace = ws;
+        state.workspaceLists = {}; state.workspaceErrors = {}; state.lastList = rows;
+        const pendingSnap = {partial:true, sessions:rows, totals:null, child_counts:{},
+          summaries:{}, pending_question_ids:[]};
+        workspaceSidebarSnapshots.set(pendingKey, pendingSnap);
+        state.sessionId = null; state.sidebar.filter = "";
+        state.sidebar.expanded = new Set([
+          ws.id + ":pending-busy-root", ws.id + ":pending-idle-root",
+          ws.id + ":pending-sync-root", ws.id + ":hist:pending-idle-root",
+        ]);
+        state.sidebar.showAllWs = new Set(); state.sidebar.draggingPin = false;
+        state.renameActive = false; state.tasks.list = []; state.tasks.byWorkspace = {};
+        renderSidebarTree();
+        const liveCases = [
+          ["pending-busy-root", false, "busy", "会话处理中"],
+          ["pending-idle-root", false, null, "会话空闲"],
+          ["pending-busy-child", true, "busy", "会话处理中"],
+          ["pending-idle-child", true, "busy-dot-green", "会话空闲"],
+        ];
+        for (const [id, child, dotState, aria] of liveCases) {
+          checkRow(id, child, false, dotState, aria, "missing");
+          for (const [phase, value] of [["true", true], ["false", false], ["removed", undefined]]) {
+            // 待答只由同身份快照的完整 ID 数组驱动；行字段不再是徽标来源。
+            if (value === true && !pendingSnap.pending_question_ids.includes(id)) {
+              pendingSnap.pending_question_ids.push(id);
+            } else if (value !== true) {
+              pendingSnap.pending_question_ids = pendingSnap.pending_question_ids.filter((x) => x !== id);
+            }
+            renderSidebarTree();
+            checkRow(id, child, value === true, dotState, aria, phase);
+          }
+        }
+        for (const [id, child] of [["pending-inactive-root", false], ["pending-inactive-child", true]]) {
+          const data = rows.find((row) => row.id === id);
+          checkRow(id, child, false, "inactive", "会话已结束", "true");
+          for (const [phase, value] of [["false", false], ["missing", undefined]]) {
+            if (value === undefined) delete data.pending_question;
+            else data.pending_question = value;
+            renderSidebarTree();
+            checkRow(id, child, false, "inactive", "会话已结束", phase);
+          }
+        }
+        for (const [id, child] of [["pending-sync-root", false], ["pending-sync-child", true]]) {
+          const data = rows.find((row) => row.id === id);
+          checkRow(id, child, true, "waiting", "会话等待回答", "missing");
+          for (const [phase, value] of [["true", true], ["false", false]]) {
+            data.pending_question = value;
+            renderSidebarTree();
+            checkRow(id, child, true, "waiting", "会话等待回答", phase);
+          }
+        }
+      } finally {
+        workspaceSidebarSnapshots.delete(pendingKey);
+        state.workspaces = saved.workspaces; state.workspace = saved.workspace;
+        state.workspaceLists = saved.lists; state.workspaceErrors = saved.errors; state.lastList = saved.lastList;
+        state.sessionId = saved.sessionId; state.sidebar.filter = saved.filter;
+        state.sidebar.expanded = saved.expanded; state.sidebar.showAllWs = saved.showAll;
+        state.sidebar.draggingPin = saved.draggingPin; state.renameActive = saved.renameActive;
+        state.tasks.list = saved.tasks; state.tasks.byWorkspace = saved.tasksByWorkspace;
+        renderSidebarTree();
+      }
+      // 旧服务端（无 pending_question_ids）：窗口行显式 pending_question 仍覆盖
+      // 详情底本，窗外行保持自己的值；合并本身不再特判缺失字段。
+      const legacyMerged = mergePolledSessions([
+        {id:"legacy-answered", pending_question:true, title:"retained"},
+        {id:"legacy-outside", pending_question:true, title:"retained"},
+      ], [{id:"legacy-answered", pending_question:false}]);
+      const legacyAnswered = legacyMerged.find((s) => s.id === "legacy-answered");
+      const legacyOutside = legacyMerged.find((s) => s.id === "legacy-outside");
+      chk("old-server window merge keeps explicit pending_question and retains outside rows",
+        !!legacyAnswered && legacyAnswered.pending_question === false
+        && legacyAnswered.title === "retained"
+        && !!legacyOutside && legacyOutside.pending_question === true);
+    }
+    // 侧栏待答走真实网络路径：status 帧与列表轮询（紧凑/全量）都写同一份
+    // 快照 pending_question_ids；切走/断流后快照接管，旧的在途响应不能反转。
+    {
+      const saved = {
+        workspaces: state.workspaces, workspace: state.workspace,
+        lists: state.workspaceLists, errors: state.workspaceErrors, lastList: state.lastList,
+        sessionId: state.sessionId, filter: state.sidebar.filter,
+        expanded: state.sidebar.expanded, showAll: state.sidebar.showAllWs,
+        draggingPin: state.sidebar.draggingPin, renameActive: state.renameActive,
+        tasks: state.tasks.list, tasksByWorkspace: state.tasks.byWorkspace,
+        token: state.token, status: state.status,
+        sseStopped: state.sse.stopped, sseGen: state.sse.gen,
+        sseCtrl: state.sse.ctrl, sseRetryTimer: state.sse.retryTimer,
+        goalGetSeq: state.goalGetSeq,
+        usagePre: state.usagePreCompaction, compactionUsage: state.compactionUsagePending,
+      };
+      const ws = {id:"pending-net-ws", name:"Pending net", url:"", token:""};
+      const sid = "pending-net-17";
+      const identity = {url: ws.url, token: workspaceToken(ws)};
+      const key = workspaceIdentityKey(ws, identity.token);
+      const row = (id, extra) => Object.assign({id, status:"Idle", busy:false, active:true,
+        last_active_at:"2026-01-01T00:00:00Z", pending_question:false}, extra || {});
+      const rows = [];
+      for (let i = 0; i < 17; i++) {
+        rows.push(row(i === 16 ? sid : "pending-net-" + i, {
+          active: i !== 16,
+          last_active_at: "2026-01-01T00:00:" + String(59 - i).padStart(2, "0") + "Z",
+        }));
+      }
+      const child = "pending-net-child";
+      rows.push(row(child, {parent_session_id:sid, active:false,
+        last_active_at:"2026-01-01T00:00:00Z"}));
+      const compact = (pending) => ({partial:true, sessions:rows.slice(0, 16),
+        totals:{roots:17, archived:0, historical_children:1, all:18}, child_counts:{},
+        summaries:{}, pending_question_ids:pending});
+      const tree = elsById["sidebarTree"];
+      const rowEl = (id) => [...tree.querySelectorAll(".tree-row")].find((r) => {
+        const title = r.querySelector(".tree-id");
+        return title && title.textContent === id;
+      });
+      const badge = (id) => { const r = rowEl(id); return r ? r.querySelector(".tree-status.waiting") : null; };
+      const statusFrame = (payload) => handleSSEBlock(
+        "event: status\ndata: " + JSON.stringify(payload) + "\n\n", sid, ws.id, sessionOpenEpoch);
+      const q = (callId) => ({call_id: callId, questions:[{id:"ok", prompt:"继续？"}]});
+      const beforeFetch = globalThis.fetch;
+      let listResponses = [];
+      let fullResponses = [];
+      let delayedResolve = null;
+      globalThis.fetch = (url, opts = {}) => {
+        const u = String(url);
+        if (u === POLL_LIST_URL) {
+          const next = listResponses.shift();
+          if (next && next.delayed) {
+            return new Promise((resolve) => {
+              delayedResolve = () => resolve(resp(200, next.body));
+            });
+          }
+          return next ? resp(200, next) : beforeFetch(url, opts);
+        }
+        if (u === "/api/sessions") {
+          const next = fullResponses.shift();
+          return next ? resp(200, next) : beforeFetch(url, opts);
+        }
+        return beforeFetch(url, opts);
+      };
+      try {
+        state.workspaces = [ws]; state.workspace = ws; state.token = "";
+        state.workspaceLists = {}; state.workspaceErrors = {}; state.lastList = [];
+        state.sessionId = null; state.sidebar.filter = "";
+        state.sidebar.expanded = new Set([ws.id + ":" + sid]);
+        state.sidebar.showAllWs = new Set([ws.id]); state.sidebar.draggingPin = false;
+        state.renameActive = false; state.tasks.list = []; state.tasks.byWorkspace = {};
+        state.sse.stopped = true; state.sse.gen = 0; state.sse.ctrl = null;
+        state.sse.retryTimer = null;
+        workspaceSidebarSnapshots.delete(key); workspaceDetailLists.delete(key);
+        workspaceDetailsLoaded.delete(key); workspaceDetailsStale.delete(key);
+        workspaceDetailErrors.delete(key);
+        if (state.workspaceListPending) delete state.workspaceListPending[ws.id];
+        delete state.lastStatusPayload[ws.id + ":" + sid];
+
+        listResponses = [rows.slice()];
+        await pollWorkspaceSessionsNow(ws, identity);
+        renderSidebarTree(true);
+        chk("net pending baseline: the 17th inactive root has no badge",
+          rowEl(sid) !== null && !badge(sid));
+        // 紧凑快照的完整 pending_question_ids 是权威：窗外第 17 行即使缓存
+        // active:false 也要恢复徽标。
+        listResponses = [compact([sid])];
+        await pollWorkspaceSessionsNow(ws, identity);   // afterPollRound 的非强制重绘
+        chk("compact snapshot restores pending on a cached active:false root outside the window",
+          rowEl(sid) !== null
+          && rowEl(sid).querySelector(".main-dot").classList.contains("inactive")
+          && !!badge(sid));
+        listResponses = [compact([sid, child])];
+        await pollWorkspaceSessionsNow(ws, identity);
+        chk("the same snapshot authority reaches a cached active:false child row",
+          rowEl(child) !== null
+          && rowEl(child).querySelector(".busy-dot").classList.contains("inactive")
+          && !!badge(child));
+        // 当前有效 SSE 同样优先于 active:false 行缓存。
+        listResponses = [compact([])];
+        await pollWorkspaceSessionsNow(ws, identity);
+        chk("empty compact snapshot clears the root and child badges",
+          !badge(sid) && !badge(child));
+        state.sessionId = sid; state.sse.stopped = false;
+        statusFrame({status:"Idle", pending_questions:[q("q1")]});
+        renderSidebarTree();
+        chk("a live status frame shows pending on the active:false row",
+          !!badge(sid) && elsById["pendingQuestionsPanel"].hidden === false);
+        // Finished 可能仍带非空 pending_questions：卡片保留且禁用，侧栏不待答。
+        statusFrame({status:"Finished", pending_questions:[q("q1")]});
+        const card = elsById["pendingQuestionsList"].querySelector(".pending-question-card");
+        chk("Finished keeps the card disabled but clears the sidebar pending",
+          !!card && card.querySelector(".pending-question-input").disabled === true
+          && !badge(sid));
+        stopSSE(); state.sessionId = "pending-net-other"; renderSidebarTree(true);
+        chk("terminal pending stays cleared after switching away", !badge(sid));
+
+        // 反方向：新问题确认后切走，快照保留徽标。
+        state.sessionId = sid; state.sse.stopped = false;
+        statusFrame({status:"Idle", pending_questions:[q("q2")]});
+        chk("new question badge appears live", !!badge(sid));
+        stopSSE(); state.sessionId = "pending-net-other"; renderSidebarTree(true);
+        chk("confirmed pending survives switching away (snapshot synced)", !!badge(sid));
+
+        // 断流到重连间隙：真实旧流 bootstrap-required 块调度重试，快照仍
+        // 显示；后续新轮询接管。
+        state.sessionId = sid; state.sse.stopped = false;
+        statusFrame({status:"Idle", pending_questions:[q("q3")]});
+        const genAtDisconnect = state.sse.gen;
+        handleSSEBlock("event: bootstrap-required\ndata: {}\n\n",
+          sid, ws.id, sessionOpenEpoch, genAtDisconnect);
+        renderSidebarTree();
+        chk("disconnect gap keeps the last confirmed pending from the snapshot", !!badge(sid));
+        listResponses = [compact([])];
+        await pollWorkspaceSessionsNow(ws, identity);   // 新轮询的非强制重绘
+        chk("a new poll supersedes the pending after disconnect", !badge(sid));
+        // 新连接后，旧代的流块在 handleSSEBlock 入口就被丢弃：不排重试，
+        // 也不能改动新连接的待答徽标。
+        statusFrame({status:"Idle", pending_questions:[q("q4")]});
+        const timersBeforeStale = scheduledTimeouts.length;
+        state.sse.gen = genAtDisconnect + 1;
+        handleSSEBlock("event: bootstrap-required\ndata: {}\n\n",
+          sid, ws.id, sessionOpenEpoch, genAtDisconnect);
+        chk("a stale stream block cannot schedule reconnect or clear the new badge",
+          scheduledTimeouts.length === timersBeforeStale && !!badge(sid));
+
+        // 新全量压过旧紧凑数组（加上/清除两个方向），更早的在途紧凑响应
+        // 晚到也不得反转；之后开始的轮询重新接管。
+        stopSSE(); state.sessionId = "pending-net-other";
+        listResponses = [compact([sid])];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        chk("compact pending baseline", !!badge(sid));
+        fullResponses = [[row(sid, {pending_question:false})]];
+        await fetchAllSessionsNow(ws, identity); renderSidebarTree(true);
+        chk("a new full list clears an old compact pending id", !!rowEl(sid) && !badge(sid));
+        fullResponses = [[row(sid, {pending_question:true})]];
+        await fetchAllSessionsNow(ws, identity); renderSidebarTree(true);
+        chk("a new full list adds a pending missing from the old compact ids", !!badge(sid));
+        listResponses = [{delayed:true, body:compact([sid])}];
+        const stalePoll = pollWorkspaceSessionsNow(ws, identity);
+        await flush();
+        fullResponses = [[row(sid, {pending_question:false})]];
+        await fetchAllSessionsNow(ws, identity); renderSidebarTree(true);
+        chk("full result clears before the stale compact response", !badge(sid));
+        delayedResolve(); await stalePoll; renderSidebarTree(true);
+        chk("an in-flight older compact response cannot revive the cleared badge", !badge(sid));
+        listResponses = [compact([sid])];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        chk("a request started after the full result takes over", !!badge(sid));
+      } finally {
+        globalThis.fetch = beforeFetch;
+        if (state.sse.retryTimer) clearTimeout(state.sse.retryTimer);
+        workspaceSidebarSnapshots.delete(key);
+        workspaceDetailLists.delete(key);
+        workspaceDetailsLoaded.delete(key);
+        workspaceDetailsStale.delete(key);
+        workspaceDetailErrors.delete(key);
+        if (state.workspaceListPending) delete state.workspaceListPending[ws.id];
+        delete state.lastStatusPayload[ws.id + ":" + sid];
+        state.workspaces = saved.workspaces; state.workspace = saved.workspace;
+        state.token = saved.token;
+        state.workspaceLists = saved.lists; state.workspaceErrors = saved.errors;
+        state.lastList = saved.lastList; state.sessionId = saved.sessionId;
+        state.sidebar.filter = saved.filter; state.sidebar.expanded = saved.expanded;
+        state.sidebar.showAllWs = saved.showAll;
+        state.sidebar.draggingPin = saved.draggingPin; state.renameActive = saved.renameActive;
+        state.tasks.list = saved.tasks; state.tasks.byWorkspace = saved.tasksByWorkspace;
+        state.sse.stopped = saved.sseStopped; state.sse.gen = saved.sseGen;
+        state.sse.ctrl = saved.sseCtrl; state.sse.retryTimer = saved.sseRetryTimer;
+        state.goalGetSeq = saved.goalGetSeq;
+        state.usagePreCompaction = saved.usagePre;
+        state.compactionUsagePending = saved.compactionUsage;
+        applyStatus({status: saved.status || "Idle", pending_questions: []});
+        renderSidebarTree();
+      }
+    }
+    // 待答权威的请求局部性：A 的重复 Idle 不能丢掉同一响应里 B 的变化；
+    // 列表间只按请求新旧排序，缺 snapshot 时全量/SSE 先到也不能被旧列表吞掉
+    // 或经行字段回退复活。
+    {
+      const saved = {
+        workspaces: state.workspaces, workspace: state.workspace,
+        lists: state.workspaceLists, errors: state.workspaceErrors, lastList: state.lastList,
+        sessionId: state.sessionId, filter: state.sidebar.filter,
+        expanded: state.sidebar.expanded, showAll: state.sidebar.showAllWs,
+        draggingPin: state.sidebar.draggingPin, renameActive: state.renameActive,
+        tasks: state.tasks.list, tasksByWorkspace: state.tasks.byWorkspace,
+        token: state.token, globalToken: state.globalToken, status: state.status,
+        sseStopped: state.sse.stopped, sseGen: state.sse.gen,
+        sseCtrl: state.sse.ctrl, sseRetryTimer: state.sse.retryTimer,
+      };
+      const ws = {id:"pending-race-ws", name:"Pending race", url:"", token:""};
+      const a = "race-a", b = "race-b";
+      const identity = {url: "", token: workspaceToken(ws)};
+      const key = workspaceIdentityKey(ws, identity.token);
+      const r = (id, extra) => Object.assign({id, status:"Idle", busy:false, active:true,
+        pending_question:false, last_active_at:"2026-01-01T00:00:00Z"}, extra || {});
+      const rows = () => [r(a), r(b)];
+      // 旧服务端：没有 pending_question_ids，也没有行 pending_question 布尔。
+      const legacyRow = (id, extra) => Object.assign({id, status:"Idle", busy:false,
+        active:true, last_active_at:"2026-01-01T00:00:00Z"}, extra || {});
+      const legacyList = (list) => ({partial:true, sessions:list,
+        totals:{roots:2, archived:0, historical_children:0, all:2}, child_counts:{},
+        summaries:{}});
+      const compact = (pending, rowPending = pending) => {
+        const pendingSet = new Set(pending), rowSet = new Set(rowPending);
+        return {partial:true, sessions:[r(a, {pending_question:rowSet.has(a)}),
+          r(b, {pending_question:rowSet.has(b)})],
+          totals:{roots:2, archived:0, historical_children:0, all:2}, child_counts:{},
+          summaries:{}, pending_question_ids:pending};
+      };
+      const tree = elsById["sidebarTree"];
+      const rowEl = (id) => [...tree.querySelectorAll(".tree-row")].find((row) => {
+        const title = row.querySelector(".tree-id");
+        return title && title.textContent === id;
+      });
+      const badge = (id) => { const row = rowEl(id); return row ? row.querySelector(".tree-status.waiting") : null; };
+      const q = (callId) => ({call_id: callId, questions:[{id:"ok", prompt:"继续？"}]});
+      const frame = (sid, payload) => handleSSEBlock(
+        "event: status\ndata: " + JSON.stringify(payload) + "\n\n", sid, ws.id, sessionOpenEpoch);
+      const idleA = () => frame(a, {status:"Idle", pending_questions:[]});
+      const beforeFetch = globalThis.fetch;
+      let compactQueue = [], fullQueue = [], postQueue = [];
+      let resolveCompact = null, resolveFull = null;
+      globalThis.fetch = (url, opts = {}) => {
+        const u = String(url);
+        if (u === "/api/sessions" && opts.method === "POST") {
+          const next = postQueue.shift();
+          if (next && next.fail) return resp(next.fail, {});
+          if (next) return resp(next.status || 201, next.body);
+          return beforeFetch(url, opts);
+        }
+        if (u.indexOf("/api/sessions/") === 0 && u.indexOf("/events") >= 0) {
+          return resp(200, streamEmpty(), opts.signal);
+        }
+        if (u === POLL_LIST_URL) {
+          const next = compactQueue.shift();
+          if (next && next.fail) return resp(next.fail, {});
+          if (next && next.netFail) return Promise.reject(new TypeError("network error"));
+          if (next && next.delayed) {
+            return new Promise((resolve) => {
+              resolveCompact = () => resolve(resp(200, next.body));
+            });
+          }
+          return next ? resp(200, next.body) : beforeFetch(url, opts);
+        }
+        if (u === "/api/sessions") {
+          const next = fullQueue.shift();
+          if (next && next.fail) return resp(next.fail, {});
+          if (next && next.netFail) return Promise.reject(new TypeError("network error"));
+          if (next && next.delayed) {
+            return new Promise((resolve) => {
+              resolveFull = () => resolve(resp(200, next.body));
+            });
+          }
+          return next ? resp(200, next.body) : beforeFetch(url, opts);
+        }
+        return beforeFetch(url, opts);
+      };
+      const resetNoSnapshot = () => {
+        workspaceSidebarSnapshots.delete(key);
+        workspaceDetailLists.delete(key);
+        workspaceDetailsLoaded.delete(key);
+        workspaceDetailsStale.delete(key);
+        workspaceDetailErrors.delete(key);
+        state.workspaceLists = {}; state.workspaceErrors = {}; state.lastList = [];
+        state.sessionId = null; state.sse.stopped = true; state.sse.gen = 0;
+        delete state.lastStatusPayload[ws.id + ":" + a];
+        delete state.lastStatusPayload[ws.id + ":" + b];
+      };
+      try {
+        state.workspaces = [ws]; state.workspace = ws; state.token = "";
+        state.workspaceLists = {}; state.workspaceErrors = {}; state.lastList = [];
+        state.sessionId = null; state.sidebar.filter = ""; state.sidebar.expanded = new Set();
+        state.sidebar.showAllWs = new Set([ws.id]); state.sidebar.draggingPin = false;
+        state.renameActive = false; state.tasks.list = []; state.tasks.byWorkspace = {};
+        state.sse.stopped = true; state.sse.gen = 0; state.sse.ctrl = null;
+        state.sse.retryTimer = null;
+        resetNoSnapshot();
+
+        compactQueue = [{body: rows()}];
+        await pollWorkspaceSessionsNow(ws, identity);
+        renderSidebarTree(true);
+        compactQueue = [{body: compact([b])}];
+        await pollWorkspaceSessionsNow(ws, identity);
+        renderSidebarTree(true);
+        chk("race seed: B pending from the compact snapshot", !!badge(b));
+
+        // A 持续重复 Idle：同一紧凑请求里 B 的清除必须生效。
+        compactQueue = [{body: compact([]), delayed: true}];
+        const compactClear = pollWorkspaceSessionsNow(ws, identity);
+        await flush();
+        state.sessionId = a; state.sse.stopped = false;
+        idleA(); idleA();
+        resolveCompact(); await compactClear; renderSidebarTree(true);
+        chk("in-flight compact clears B despite repeated A Idle", !badge(b));
+
+        compactQueue = [{body: compact([b])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        // A 持续重复 Idle：同一全量请求里 B 的清除必须生效。
+        fullQueue = [{body: [r(a), r(b)], delayed: true}];
+        const fullClear = fetchAllSessionsNow(ws, identity);
+        await flush();
+        state.sessionId = a; state.sse.stopped = false;
+        idleA(); idleA();
+        resolveFull(); await fullClear; renderSidebarTree(true);
+        chk("in-flight full clears B despite repeated A Idle", !badge(b));
+
+        // 同一全量请求里 B 的新增也必须生效（先清掉 B 的旧结论）。
+        compactQueue = [{body: compact([])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        fullQueue = [{body: [r(a), r(b, {pending_question:true})], delayed: true}];
+        const fullAdd = fetchAllSessionsNow(ws, identity);
+        await flush();
+        state.sessionId = a; state.sse.stopped = false;
+        idleA(); idleA();
+        resolveFull(); await fullAdd; renderSidebarTree(true);
+        chk("in-flight full adds B despite repeated A Idle", !!badge(b));
+
+        // 无 snapshot：新全量先成功，旧紧凑晚到不能吞掉 B。
+        resetNoSnapshot();
+        compactQueue = [{body: compact([]), delayed: true}];
+        const oldCompact = pollWorkspaceSessionsNow(ws, identity);
+        await flush();
+        fullQueue = [{body: [r(a), r(b, {pending_question:true})]}];
+        await fetchAllSessionsNow(ws, identity); renderSidebarTree(true);
+        resolveCompact(); await oldCompact; renderSidebarTree(true);
+        chk("a new full list wins over an older compact response", !!badge(b));
+
+        // 无 snapshot：SSE 先新增 B，切走后旧紧凑晚到不能吞掉提示。
+        resetNoSnapshot();
+        compactQueue = [{body: compact([]), delayed: true}];
+        const oldAfterAdd = pollWorkspaceSessionsNow(ws, identity);
+        await flush();
+        state.sessionId = b; state.sse.stopped = false;
+        frame(b, {status:"Idle", pending_questions:[q("b1")]});
+        stopSSE(); state.sessionId = "race-other";
+        resolveCompact(); await oldAfterAdd; renderSidebarTree(true);
+        chk("SSE-confirmed pending survives switch and an old list late", !!badge(b));
+
+        // 无 snapshot：SSE 先清除 B，切走后旧紧凑晚到不能经行字段回退复活。
+        resetNoSnapshot();
+        compactQueue = [{body: compact([b]), delayed: true}];
+        const oldAfterClear = pollWorkspaceSessionsNow(ws, identity);
+        await flush();
+        state.sessionId = b; state.sse.stopped = false;
+        frame(b, {status:"Idle", pending_questions:[]});
+        stopSSE(); state.sessionId = "race-other";
+        resolveCompact(); await oldAfterClear; renderSidebarTree(true);
+        chk("an old compact cannot revive a cleared pending via row fallback", !badge(b));
+
+        // 首次紧凑在途且无 snapshot：A 的 Idle 不能丢掉同响应里 B 的新增
+        // （行字段故意不同步，只有快照的完整 ID 数组能给出提示）。
+        resetNoSnapshot();
+        compactQueue = [{body: compact([b], []), delayed: true}];
+        const firstCompact = pollWorkspaceSessionsNow(ws, identity);
+        await flush();
+        state.sessionId = a; state.sse.stopped = false;
+        idleA(); idleA();
+        resolveCompact(); await firstCompact; renderSidebarTree(true);
+        chk("the first compact applies B despite repeated A Idle", !!badge(b));
+
+        // 新请求失败不否决更早请求的成功结果（两个方向）。
+        compactQueue = [{body: compact([])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        compactQueue = [{body: compact([b]), delayed: true}];
+        const olderCompact = pollWorkspaceSessionsNow(ws, identity);
+        await flush();
+        fullQueue = [{fail: 500}];
+        await fetchAllSessionsNow(ws, identity); renderSidebarTree(true);
+        resolveCompact(); await olderCompact; renderSidebarTree(true);
+        chk("a failed newer full does not veto an older compact success", !!badge(b));
+
+        compactQueue = [{body: compact([])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        fullQueue = [{body: [r(a), r(b, {pending_question:true})], delayed: true}];
+        const olderFull = fetchAllSessionsNow(ws, identity);
+        await flush();
+        compactQueue = [{fail: 500}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        resolveFull(); await olderFull; renderSidebarTree(true);
+        chk("a failed newer compact does not veto an older full success", !!badge(b));
+
+        // Oracle 1：A 的 Idle 已缓存，但 resume 同工作区历史 B 失败 500 后
+        // sessionOpenEpoch 已变，旧 A 流不再有效；后续 A 轮询不能被旧状态永久遮蔽。
+        resetNoSnapshot();
+        compactQueue = [{body: compact([])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        state.sessionId = a; state.sse.stopped = false;
+        idleA();
+        postQueue = [{fail: 500}];
+        await resumeSessionIn(ws.id, "race-history-b");
+        compactQueue = [{body: compact([a])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        chk("a failed resume does not mask a later A poll badge", !!badge(a));
+        compactQueue = [{body: compact([])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        chk("a failed resume does not mask a later A poll clear", !badge(a));
+
+        // Oracle 2：首次列表持续失败，createSessionIn+SSE 正常；A 获问题后
+        // 切到 B，A 的可见行仍要保留徽标（身份快照而不是 lastStatusPayload）。
+        resetNoSnapshot();
+        compactQueue = [{fail: 500}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        sseOkIds.add(a);
+        postQueue = [{status: 201, body: r(a)}];
+        await createSessionIn(ws);
+        await flush();
+        state.sse.stopped = false;
+        frame(a, {status:"Idle", pending_questions:[q("first-a")]});
+        stopSSE(); state.sessionId = b; renderSidebarTree(true);
+        chk("SSE pending survives switching away while the first list keeps failing",
+          !!badge(a));
+        sseOkIds.delete(a);
+
+        // Oracle 3：token 切换后，旧身份 lastList 的行字段不能冒充新身份。
+        resetNoSnapshot();
+        state.globalToken = "old-token";
+        fullQueue = [{body:[r(a, {pending_question:true})]}];
+        await fetchAllSessionsNow(ws, {url:"", token:"old-token"});
+        state.globalToken = "new-token";
+        renderSidebarTree(true);
+        chk("old identity row pending cannot impersonate a new token", !badge(a));
+        state.globalToken = saved.globalToken;
+
+        // 旧服务端缺字段：SSE B=true 经在途请求落到合并后的可见行，随后
+        // B=false 切走，再收缺字段轮询不能复活。
+        resetNoSnapshot();
+        compactQueue = [{body: legacyList([legacyRow(a)])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        compactQueue = [{body: legacyList([legacyRow(a), legacyRow(b)]), delayed:true}];
+        const legacyPoll = pollWorkspaceSessionsNow(ws, identity);
+        await flush();
+        state.sessionId = b; state.sse.stopped = false;
+        frame(b, {status:"Idle", pending_questions:[q("legacy-b")]});
+        resolveCompact(); await legacyPoll; renderSidebarTree(true);
+        chk("old-server SSE pending lands on the merged visible row", !!badge(b));
+        stopSSE(); state.sessionId = "race-other";
+        const legacyFullRows = [legacyRow(a, {title:"legacy-full-applied"}), legacyRow(b)];
+        fullQueue = [{body: legacyFullRows}];
+        const legacyFullApplied = await fetchAllSessionsNow(ws, identity);
+        renderSidebarTree(true);
+        chk("a full without fields keeps the confirmed old-server badge",
+          legacyFullApplied === legacyFullRows && !!badge(b)
+          && elsById["sidebarTree"].textContent.includes("legacy-full-applied"),
+          "applied=" + (legacyFullApplied === legacyFullRows));
+        state.sessionId = b; state.sse.stopped = false;
+        frame(b, {status:"Idle", pending_questions:[]});
+        stopSSE(); state.sessionId = "race-other"; renderSidebarTree(true);
+        chk("old-server cleared pending stays cleared after switching away", !badge(b));
+        compactQueue = [{body: legacyList([legacyRow(a), legacyRow(b)])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        chk("missing-field poll cannot revive the old-server badge", !badge(b));
+        // 晚到的全量（在途时 B 仍有待答，返回时已被 SSE 清除）必须真正延迟
+        // 到达，并且响应确实成功应用到行（独特标题），不能靠请求被拒假绿。
+        const lateLegacyRows = [legacyRow(a, {title:"legacy-late-applied"}), legacyRow(b)];
+        fullQueue = [{body: lateLegacyRows, delayed:true}];
+        const lateLegacyFull = fetchAllSessionsNow(ws, identity);
+        await flush();
+        state.sessionId = b; state.sse.stopped = false;
+        frame(b, {status:"Idle", pending_questions:[q("legacy-late-seed")]});
+        frame(b, {status:"Idle", pending_questions:[]});
+        stopSSE(); state.sessionId = "race-other";
+        resolveFull(); const lateLegacyApplied = await lateLegacyFull;
+        renderSidebarTree(true);
+        chk("a late full without fields cannot revive the old-server badge",
+          lateLegacyApplied === lateLegacyRows && !!rowEl(b) && !badge(b)
+          && elsById["sidebarTree"].textContent.includes("legacy-late-applied"),
+          "applied=" + (lateLegacyApplied === lateLegacyRows));
+
+        // Oracle 1：深链先于首次列表（sessionId/SSE 已就绪、列表仍为空）时，
+        // 首次紧凑失败后 status 帧仍按身份建立待答快照；切走后旧服务端
+        // 缺字段列表恢复时徽标可见。
+        resetNoSnapshot();
+        compactQueue = [{fail: 500}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        state.sessionId = a; state.sse.stopped = false;
+        frame(a, {status:"Idle", pending_questions:[q("deep-compact")]});
+        stopSSE(); state.sessionId = "race-other";
+        compactQueue = [{body: legacyList([legacyRow(a), legacyRow(b)])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        chk("a deep link before the first failed compact keeps SSE pending on the recovered list",
+          !!rowEl(a) && !!badge(a));
+
+        // 首次全量失败同样不能挡掉 SSE；全量恢复是裸行数组。
+        resetNoSnapshot();
+        fullQueue = [{fail: 500}];
+        await fetchAllSessionsNow(ws, identity); renderSidebarTree(true);
+        state.sessionId = b; state.sse.stopped = false;
+        frame(b, {status:"Idle", pending_questions:[q("deep-full")]});
+        stopSSE(); state.sessionId = "race-other";
+        fullQueue = [{body:[legacyRow(a), legacyRow(b)]}];
+        await fetchAllSessionsNow(ws, identity); renderSidebarTree(true);
+        chk("a deep link before the first failed full keeps SSE pending on the recovered list",
+          !!rowEl(b) && !!badge(b));
+
+        // Oracle 2：旧服务端行没有 pending 字段，明确 Finished 终态仍是权威
+        // 清空；全量与紧凑共用同一判定。缓存 active:false 不否决清空。
+        resetNoSnapshot();
+        compactQueue = [{body: legacyList([legacyRow(a), legacyRow(b)])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        state.sessionId = b; state.sse.stopped = false;
+        frame(b, {status:"Idle", pending_questions:[q("terminal-compact")]});
+        stopSSE(); state.sessionId = "race-other"; renderSidebarTree(true);
+        chk("terminal clear seed: old-server SSE pending", !!badge(b));
+        compactQueue = [{body: legacyList([legacyRow(a),
+          legacyRow(b, {active:false, status:"Finished"})])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        chk("a fresh compact Finished row clears the old-server pending id",
+          !!rowEl(b) && !badge(b));
+        state.sessionId = b; state.sse.stopped = false;
+        frame(b, {status:"Idle", pending_questions:[q("terminal-full")]});
+        stopSSE(); state.sessionId = "race-other"; renderSidebarTree(true);
+        chk("terminal full seed: old-server SSE pending", !!badge(b));
+        fullQueue = [{body:[legacyRow(a),
+          legacyRow(b, {active:false, status:"Finished"})]}];
+        const terminalFull = await fetchAllSessionsNow(ws, identity);
+        renderSidebarTree(true);
+        chk("a fresh full Finished row clears the old-server pending id",
+          terminalFull !== null && !!rowEl(b) && !badge(b));
+
+        // 先处理响应终态，再叠加本请求在途期间确认的 SSE：Finished 清空
+        // 之后，在途 Idle+pending 帧仍把该 ID 加回来。
+        resetNoSnapshot();
+        compactQueue = [{body: legacyList([legacyRow(a)])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        compactQueue = [{body: legacyList([legacyRow(a),
+          legacyRow(b, {status:"Finished"})]), delayed:true}];
+        const inFlightTerminal = pollWorkspaceSessionsNow(ws, identity);
+        await flush();
+        state.sessionId = b; state.sse.stopped = false;
+        frame(b, {status:"Idle", pending_questions:[q("terminal-during")]});
+        stopSSE(); state.sessionId = "race-other";
+        resolveCompact(); await inFlightTerminal; renderSidebarTree(true);
+        chk("response Finished clears before the in-flight SSE overlay re-adds pending",
+          !!badge(b));
+
+        // 过期响应不得清除更新请求已确认的待答（紧凑与全量两个入口）。
+        compactQueue = [{body: legacyList([legacyRow(a),
+          legacyRow(b, {status:"Finished"})]), delayed:true}];
+        const staleTerminal = pollWorkspaceSessionsNow(ws, identity);
+        await flush();
+        compactQueue = [{body: compact([b])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        chk("newer compact re-confirms pending before the late Finished arrives", !!badge(b));
+        resolveCompact(); await staleTerminal; renderSidebarTree(true);
+        chk("an older Finished compact cannot clear the newer pending", !!badge(b));
+        fullQueue = [{body:[legacyRow(a), legacyRow(b, {status:"Finished"})], delayed:true}];
+        const staleTerminalFull = fetchAllSessionsNow(ws, identity);
+        await flush();
+        compactQueue = [{body: compact([b])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        chk("newer compact re-confirms pending before the late Finished full arrives", !!badge(b));
+        resolveFull(); await staleTerminalFull; renderSidebarTree(true);
+        chk("an older Finished full cannot clear the newer pending", !!badge(b));
+
+        // 历史会话恢复后行仍 active:false：SSE 确认的待答由快照 ID 生效，
+        // 不再被行回退的 active 判定否决。
+        resetNoSnapshot();
+        compactQueue = [{body: legacyList([legacyRow(a, {active:false}), legacyRow(b)])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        state.sessionId = a; state.sse.stopped = false;
+        frame(a, {status:"Idle", pending_questions:[q("hist-a")]});
+        renderSidebarTree(true);
+        chk("SSE pending shows on an active:false historical row", !!badge(a));
+        frame(a, {status:"Idle", pending_questions:[]});
+        renderSidebarTree(true);
+        chk("SSE clear removes the active:false historical row badge", !badge(a));
+
+        // 同根身份回归：初始列表为空，旧身份紧凑 A=true，改 token 并 prune 后
+        // 新身份缺字段紧凑成功合并 A，不能沿用旧徽标。
+        resetNoSnapshot();
+        compactQueue = [{body: compact([a])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        chk("identity seed: old compact A pending", !!badge(a));
+        state.globalToken = "new-token";
+        pruneWorkspaceSessionCaches();
+        compactQueue = [{body: legacyList([
+          legacyRow(a, {title:"identity-new-row"}), legacyRow(b)])}];
+        await pollWorkspaceSessionsNow(ws, {url:"", token:"new-token"});
+        renderSidebarTree(true);
+        const identityRow = [...tree.querySelectorAll(".tree-row")].find((r) => {
+          const line = r.querySelector(".tree-idline");
+          return line && line.textContent === a;
+        });
+        chk("new identity missing-field compact cannot reuse the old badge",
+          !!identityRow
+          && elsById["sidebarTree"].textContent.includes("identity-new-row")
+          && !identityRow.querySelector(".tree-status.waiting"));
+        state.globalToken = saved.globalToken;
+
+        // 过期全量响应即使显式 true 也不能反转新请求写下的空快照。
+        resetNoSnapshot();
+        fullQueue = [{body:[r(a, {pending_question:true})], delayed:true}];
+        const lateFull = fetchAllSessionsNow(ws, identity);
+        await flush();
+        compactQueue = [{body: compact([])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        resolveFull(); await lateFull; renderSidebarTree(true);
+        chk("an older full explicit true cannot reverse the newer empty snapshot", !badge(a));
+
+        // Oracle 1 回归：旧服 B 已由 SSE 确认待答，切走后 B 归档在紧凑窗口外；
+        // 较早发出的全量稍后明确 B Finished。较新的缺字段紧凑没有 B 的结论，
+        // 不能整体作废更早的全量，否则 B 永久待答。
+        resetNoSnapshot();
+        compactQueue = [{body: legacyList([legacyRow(a), legacyRow(b)])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        state.sessionId = b; state.sse.stopped = false;
+        frame(b, {status:"Idle", pending_questions:[q("oracle-b")]});
+        stopSSE(); state.sessionId = "race-other"; renderSidebarTree(true);
+        chk("oracle seed: B pending from SSE", !!badge(b));
+        fullQueue = [{body:[legacyRow(a, {title:"oracle-full"}),
+          legacyRow(b, {status:"Finished", active:false})], delayed:true}];
+        const oracleFull = fetchAllSessionsNow(ws, identity);
+        await flush();
+        compactQueue = [{body: legacyList([legacyRow(a)])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        chk("oracle newer missing-field compact keeps B pending without a conclusion",
+          !!badge(b));
+        resolveFull(); const oracleApplied = await oracleFull;
+        renderSidebarTree(true);
+        chk("oracle late full Finished clears B and keeps other sessions",
+          oracleApplied !== null && !badge(b)
+          && elsById["sidebarTree"].textContent.includes("oracle-full")
+          && elsById["sidebarTree"].textContent.includes(a)
+          && elsById["sidebarTree"].textContent.includes(b),
+          "applied=" + (oracleApplied !== null) + " badge=" + !!badge(b)
+          + " text=" + elsById["sidebarTree"].textContent);
+
+        // 过期全量即使完整到达，也不能覆盖更新请求已经确认的待答结论：
+        // 新紧凑行显式 B=true 先到，旧全量稍后 B=false 必须被在途结论压住。
+        resetNoSnapshot();
+        compactQueue = [{body: legacyList([legacyRow(a), legacyRow(b)])}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        fullQueue = [{body:[r(a), r(b)], delayed:true}];
+        const outdatedFull = fetchAllSessionsNow(ws, identity);
+        await flush();
+        compactQueue = [{body:{partial:true,
+          sessions:[r(a, {pending_question:false}), r(b, {pending_question:true})],
+          totals:{roots:2, archived:0, historical_children:0, all:2}, child_counts:{},
+          summaries:{}}}];
+        await pollWorkspaceSessionsNow(ws, identity); renderSidebarTree(true);
+        chk("a newer partial response confirms B pending", !!badge(b));
+        resolveFull(); await outdatedFull; renderSidebarTree(true);
+        chk("an expired complete full cannot overwrite the newer pending conclusion",
+          !!badge(b));
+
+        // Oracle 2 回归：首次列表失败 + 深链 SSE 只留下 ID 快照时，强制重绘
+        // 必须按「有没有真正的列表数据/totals」判断，不能被快照存在本身骗去
+        // 显示「暂无会话」，也不能丢掉原来的网络/认证错误提示。
+        resetNoSnapshot();
+        compactQueue = [{netFail:true}];
+        await pollWorkspaceSessionsNow(ws, identity);
+        state.sessionId = a; state.sse.stopped = false;
+        frame(a, {status:"Idle", pending_questions:[]});
+        stopSSE(); renderSidebarTree(true);
+        chk("deep link network failure + Idle keeps the original error",
+          elsById["sidebarTree"].textContent.includes("正在连接，重试中…")
+          && !elsById["sidebarTree"].textContent.includes("暂无会话"),
+          "tree=" + elsById["sidebarTree"].textContent);
+        frame(a, {status:"Idle", pending_questions:[q("error-pending")]});
+        renderSidebarTree(true);
+        chk("deep link network failure + pending keeps the original error",
+          elsById["sidebarTree"].textContent.includes("正在连接，重试中…")
+          && !elsById["sidebarTree"].textContent.includes("暂无会话")
+          && !rowEl(a),
+          "tree=" + elsById["sidebarTree"].textContent);
+
+        resetNoSnapshot();
+        compactQueue = [{fail:401}];
+        await pollWorkspaceSessionsNow(ws, identity);
+        state.sessionId = a; state.sse.stopped = false;
+        frame(a, {status:"Idle", pending_questions:[]});
+        stopSSE(); renderSidebarTree(true);
+        chk("deep link auth failure + Idle keeps the original auth error",
+          elsById["sidebarTree"].textContent.includes("认证失败，请检查 Token。")
+          && !elsById["sidebarTree"].textContent.includes("暂无会话"),
+          "tree=" + elsById["sidebarTree"].textContent);
+
+        // 成功空列表保持原有行为：没有错误、显示「暂无会话」。
+        resetNoSnapshot();
+        fullQueue = [{body:[]}];
+        await fetchAllSessionsNow(ws, identity);
+        renderSidebarTree(true);
+        chk("successful empty list keeps its original empty-state text",
+          elsById["sidebarTree"].textContent.includes("暂无会话")
+          && !elsById["sidebarTree"].textContent.includes("无法连接，等待重试…")
+          && !elsById["sidebarTree"].textContent.includes("正在连接，重试中…"),
+          "tree=" + elsById["sidebarTree"].textContent);
+
+        chk("list request overlays are cleaned after success and failure",
+          !workspaceListRequests.has(key));
+      } finally {
+        globalThis.fetch = beforeFetch;
+        if (state.sse.retryTimer) clearTimeout(state.sse.retryTimer);
+        workspaceSidebarSnapshots.delete(key);
+        workspaceDetailLists.delete(key);
+        workspaceDetailsLoaded.delete(key);
+        workspaceDetailsStale.delete(key);
+        workspaceDetailErrors.delete(key);
+        if (state.workspaceListPending) delete state.workspaceListPending[ws.id];
+        delete state.lastStatusPayload[ws.id + ":" + a];
+        delete state.lastStatusPayload[ws.id + ":" + b];
+        state.workspaces = saved.workspaces; state.workspace = saved.workspace;
+        state.token = saved.token;
+        state.globalToken = saved.globalToken;
+        state.workspaceLists = saved.lists; state.workspaceErrors = saved.errors;
+        state.lastList = saved.lastList; state.sessionId = saved.sessionId;
+        state.sidebar.filter = saved.filter; state.sidebar.expanded = saved.expanded;
+        state.sidebar.showAllWs = saved.showAll;
+        state.sidebar.draggingPin = saved.draggingPin; state.renameActive = saved.renameActive;
+        state.tasks.list = saved.tasks; state.tasks.byWorkspace = saved.tasksByWorkspace;
+        state.sse.stopped = saved.sseStopped; state.sse.gen = saved.sseGen;
+        state.sse.ctrl = saved.sseCtrl; state.sse.retryTimer = saved.sseRetryTimer;
+        applyStatus({status: saved.status || "Idle", pending_questions: []});
+        renderSidebarTree();
+      }
+    }
     // 会话操作全部迁入树行：置顶 / 归档 / 删除均可从唯一导航完成。
     const firstTreeRow = elsById["sidebarTree"].querySelector(".tree-row");
     const firstPin = firstTreeRow && firstTreeRow.querySelector(".pin-btn");
