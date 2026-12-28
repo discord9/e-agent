@@ -937,6 +937,9 @@ async function loadHistory(id, wsId, epoch, timeoutMs) {
     const entries = Array.isArray(data) ? data : (data.entries || []);
     state.webOlderPages = [];
     state.webHeadLocations = data.locations || [];
+    // head 的 entries 与 locations 必须成对记录：之后的重连用这一对做保留页
+    // 去重/裁剪，只用旧 entries 配新 locations 会错删或重复。
+    state.webHeadEntries = entries;
     state.webGapCursor = null;
     state.webGapAnchor = null;
     state.nextBeforeSeq = (data.next_before_seq !== undefined ? data.next_before_seq : null);
@@ -978,6 +981,19 @@ async function loadHistory(id, wsId, epoch, timeoutMs) {
   }
 }
 
+/* 续补入口：单批上限到时仍有待补区间，就在消息顶端放一个原生「加载更早历史」按钮
+   （复用 .older-load 事件委托）。没有占位折叠块时它是唯一可见入口；补完或再次开补
+   就移除，避免缓存/重连残留（整表渲染本身会重建消息区）。 */
+function syncOlderContinueEntry(pending) {
+  const entry = [...els.messages.children]
+    .find((node) => node.classList && node.classList.contains("older-load-entry"));
+  if (!pending) { if (entry) entry.remove(); return; }
+  if (entry) return;
+  const btn = el("button", "older-load older-load-entry", "加载更早历史");
+  btn.type = "button";
+  els.messages.insertBefore(btn, els.messages.firstChild);
+}
+
 /* 滚动到顶部时加载更早历史（分页：一次一个 compaction 段） */
 async function loadOlder() {
   // A reconnect can advance the bounded head past already-loaded oldest
@@ -994,83 +1010,164 @@ async function loadOlder() {
   const sid = state.sessionId;
   state.loadingOlder = true;
   const prevHeight = els.messages.scrollHeight;   // 插入前高度
+  // 换代令牌：bootstrap / loadHistory 都把 head entries 换成新数组。响应回来时若
+  // 已经换代（重连重建过 DOM / 游标链被重开），整个响应作废——不插行、不动游标和
+  // 页表；同 cursor 但重建过也一样作废。
+  const genRef = state.webHeadEntries;
+  const MAX_HOPS = 32;          // 单批上限（游标严格下降，正常链远小于这个数）
+  let cappedOut = false;        // 单批上限到：finally 里给可见续补入口
+  syncOlderContinueEntry(false);   // 开始补页：收起上一次留下的入口
   try {
-    const res = await api("/api/sessions/" + encodeURIComponent(sid)
-      + "/history?before_seq=" + cursor + "&limit=" + HISTORY_PAGE
-      + (olderSession ? "&before_session=" + encodeURIComponent(olderSession) : ""));
-    if (epoch !== sessionOpenEpoch || state.workspace.id !== wsId || state.sessionId !== sid) return;
-    if (res.status === 401 || res.status === 403) { setBanner("⚠ 认证失败：请检查 Token。"); return; }
-    if (!res.ok) return;                          // 静默失败，下次滚动重试
-    const data = await res.json();
-    if (epoch !== sessionOpenEpoch || state.workspace.id !== wsId || state.sessionId !== sid) return;
-    const entries = Array.isArray(data) ? data : (data.entries || []);
-    const locations = data.locations || [];
-    // Pagination may touch an already-retained physical page at the gap's
-    // lower boundary. Reconcile only exact EntryLocation keys.
-    const present = new Set([...els.messages.querySelectorAll("[data-entry-location]")]
-      .map((node) => node.dataset.entryLocation));
-    const freshEntries = [], freshLocations = [];
-    for (let i = 0; i < entries.length; i++) {
-      const location = locations[i];
-      const key = location ? JSON.stringify(location) : null;
-      if (!key || !present.has(key)) {
-        freshEntries.push(entries[i]);
-        freshLocations.push(location);
+    let cursorNow = cursor;
+    let gapNow = gap;
+    let olderSessionNow = olderSession;
+    // 每批最多 MAX_HOPS 次请求：在循环首部计数，天然不会多要一次。
+    for (let hops = 0; hops < MAX_HOPS; hops++) {
+      const res = await api("/api/sessions/" + encodeURIComponent(sid)
+        + "/history?before_seq=" + cursorNow + "&limit=" + HISTORY_PAGE
+        + (olderSessionNow ? "&before_session=" + encodeURIComponent(olderSessionNow) : ""));
+      if (epoch !== sessionOpenEpoch || state.workspace.id !== wsId || state.sessionId !== sid) return;
+      if (res.status === 401 || res.status === 403) { setBanner("⚠ 认证失败：请检查 Token。"); return; }
+      if (!res.ok) return;                          // 静默失败，下次滚动重试
+      const data = await res.json();
+      if (epoch !== sessionOpenEpoch || state.workspace.id !== wsId || state.sessionId !== sid) return;
+      if (state.webHeadEntries !== genRef) return;   // 期间重建过：整个响应作废
+      const entries = Array.isArray(data) ? data : (data.entries || []);
+      const locations = data.locations || [];
+      // 已知键只认作品自己的账（head + 已读页位置表），不靠 DOM 重扫：配对条目
+      // （例如工具结果）没有独立节点，DOM 里找不到不等于没读过。
+      const knownKeys = new Set();
+      for (const loc of (state.webHeadLocations || [])) if (loc) knownKeys.add(JSON.stringify(loc));
+      for (const page of (state.webOlderPages || [])) {
+        for (const loc of (page.locations || [])) if (loc) knownKeys.add(JSON.stringify(loc));
       }
-    }
-    const next = (data.next_before_seq !== undefined ? data.next_before_seq : null);
-    // The owner of the NEXT cursor: another page in the same owner keeps it,
-    // and only a finished chain clears it.
-    const nextOlderSession = (data.next_older_session !== undefined ? data.next_older_session : null);
-    if (gap) {
-      state.webGapCursor = freshEntries.length ? next : null;
-    } else {
-      state.nextBeforeSeq = next;
-      state.nextOlderSession = next === null ? null : nextOlderSession;
-      if (state.nextBeforeSeq === null) state.olderDone = true;
-    }
-    if (freshEntries.length) {
-      // 补页前的阅读锚点：折叠体里的行也算消息列表里的行（折叠只移动节点，
-      // 不删除）。锚点落在折叠内时若找不到，就只能退回整块高度补偿——浏览器
-      // scroll anchoring 也补偿过，重复补偿 = 阅读位置跳到底部。
-      const anchor = captureReadingAnchor();
-      if (gap) {
-        // Insert between retained old pages and the current head, rather
-        // than prepending it ahead of the true oldest page.
-        // First gap page goes after retained oldest pages and before the
-        // refreshed head. Each later page goes before the earliest prior gap
-        // page, tracked explicitly rather than inferred from all old pages.
-        const gapKey = state.webGapAnchor && JSON.stringify(state.webGapAnchor);
+      const knownAt = (i) => !!locations[i] && knownKeys.has(JSON.stringify(locations[i]));
+      // 已知行可能落在页首、页尾甚至中间：按「新行连续段」切开，逐段定位插入。
+      const runs = [];
+      for (let i = 0; i < entries.length; i++) {
+        if (knownAt(i)) continue;
+        const last = runs[runs.length - 1];
+        if (last && last.end === i - 1) last.end = i;
+        else runs.push({ start: i, end: i });
+      }
+      const next = (data.next_before_seq !== undefined ? data.next_before_seq : null);
+      // 服务端显式回本会话 id 等价于 null（本会话自己那条链）；别的 owner 是祖先链。
+      const ownerRaw = (data.next_older_session !== undefined ? data.next_older_session : null);
+      const owner = ownerRaw && ownerRaw !== sid ? ownerRaw : null;
+      if (!gapNow) {
+        state.nextBeforeSeq = next;
+        state.nextOlderSession = next === null ? null : owner;
+        if (state.nextBeforeSeq === null) state.olderDone = true;
+      }
+      if (runs.length) {
+        const anchor = captureReadingAnchor();
         const headKeys = new Set((state.webHeadLocations || []).filter(Boolean).map(JSON.stringify));
-        // 边界行可能已经折叠：按 tree order 找行本身（含折叠体内），插到它的
-        // 位置——折叠体内则插进折叠体，边界找不到就整页塞最前面才是错序。
-        const boundary = messageRows()
-          .find((node) => (gapKey && node.dataset.entryLocation === gapKey)
-            || (!gapKey && headKeys.has(node.dataset.entryLocation)));
-        renderEntries(freshEntries, true, freshLocations, boundary);
-        // Store pages in the same chronological order as the DOM. Each next
-        // gap page is older than the page identified by webGapAnchor.
-        const page = { entries: freshEntries, locations: freshLocations };
-        const anchorIndex = gapKey ? state.webOlderPages.findIndex((old) =>
-          JSON.stringify((old.locations || []).find(Boolean)) === gapKey) : -1;
-        state.webOlderPages.splice(anchorIndex < 0 ? state.webOlderPages.length : anchorIndex, 0, page);
-        state.webGapAnchor = freshLocations.find(Boolean) || state.webGapAnchor;
-      } else {
-        // 前置插入：更早的页落在占位折叠块之前（占位里的行比新页更晚），这是
-        // 它唯一正确的位置。
-        renderEntries(freshEntries, true, freshLocations);
-        state.webOlderPages.unshift({ entries: freshEntries, locations: freshLocations });
+        for (const run of runs) {
+          const runEntries = entries.slice(run.start, run.end + 1);
+          const runLocations = locations.slice(run.start, run.end + 1);
+          if (!gapNow) {
+            // 常规补页：更早的页落在占位折叠块之前（占位里的行比新页更晚），页表
+            // 与 DOM 同序，所以记在最前。
+            renderEntries(runEntries, true, runLocations);
+            state.webOlderPages.unshift({ entries: runEntries, locations: runLocations });
+            continue;
+          }
+          // 参照行：段后最近的、真能定位的已知行 → 否则段前最近的（插在它之后）→
+          // 否则 gap 锚点行 / 新 head 首行。配对条目没有独立节点时按本页向外找到
+          // 最近的可用参照，DOM 只用来定位。
+          const rows = messageRows();
+          const rowOf = (i) => {
+            const loc = locations[i];
+            if (!loc) return null;
+            const key = JSON.stringify(loc);
+            return rows.find((node) => node.dataset.entryLocation === key) || null;
+          };
+          let before = null, sentinel = null, refLoc = null, afterKnown = false;
+          for (let i = run.end + 1; i < entries.length && !before; i++) {
+            const row = rowOf(i);
+            if (row) { before = row; refLoc = locations[i]; }
+          }
+          if (!before) {
+            for (let i = run.start - 1; i >= 0 && !sentinel; i--) {
+              const row = rowOf(i);
+              if (!row) continue;
+              refLoc = locations[i];
+              // 已知行之后：用稳定哨兵占住「紧随其后」的位置（不能直接追加到容器
+              // 末尾——那可能落在整份历史的最后）。
+              const key = JSON.stringify(locations[i]);
+              const same = rows.filter((node) => node.dataset.entryLocation === key);
+              const lastRow = same.length ? same[same.length - 1] : row;
+              sentinel = document.createComment("older-after");
+              lastRow.parentNode.insertBefore(sentinel, lastRow.nextSibling);
+              afterKnown = true;
+            }
+          }
+          if (!before && !sentinel) {
+            // 参照 = gap 锚点（上一页首行）→ 否则新 head 首行。锚点行也要记进
+            // refLoc，页表才知道该插在哪一页前面（否则只能追加到末尾=顺序反了）。
+            const gapKey = state.webGapAnchor ? JSON.stringify(state.webGapAnchor) : null;
+            const gapRow = gapKey ? rows.find((node) => node.dataset.entryLocation === gapKey) : null;
+            if (gapRow) { before = gapRow; refLoc = state.webGapAnchor; }
+            else before = rows.find((node) => headKeys.has(node.dataset.entryLocation)) || null;
+          }
+          renderEntries(runEntries, true, runLocations, sentinel || before);
+          if (sentinel) sentinel.remove();
+          // 已知页表与 DOM 同序：新段落在参照行所属页之前（或之后）。
+          const refKey = refLoc ? JSON.stringify(refLoc) : null;
+          const refIdx = refKey ? state.webOlderPages.findIndex((old) => (old.locations || [])
+            .some((l) => l && JSON.stringify(l) === refKey)) : -1;
+          state.webOlderPages.splice(refIdx < 0 ? state.webOlderPages.length
+            : (afterKnown ? refIdx + 1 : refIdx), 0,
+            { entries: runEntries, locations: runLocations });
+        }
+        // 占位折叠块留在原位：搬回最顶部会让折叠段越过更早的页（物理倒序）。锚点
+        // 按绝对位置还原，幂等：浏览器 scroll anchoring 补偿过也只落到同一处。
+        if (!restoreReadingAnchor(anchor)) {
+          els.messages.scrollTop += els.messages.scrollHeight - prevHeight;   // 无布局兜底
+        }
       }
-      // 占位折叠块留在原位，不再搬回最顶部：搬回会把折叠段越过更早的页
-      // （折叠体内的行反在更早的页之前 = 物理倒序、可见大段被藏）。锚点按
-      // 绝对位置还原，幂等：浏览器 scroll anchoring 补偿过也只落到同一处。
-      if (!restoreReadingAnchor(anchor)) {
-        els.messages.scrollTop += els.messages.scrollHeight - prevHeight;   // 无布局兜底
+      if (gapNow) {
+        // 整页已知（重复页）只说明这段区间已经在别处加载过，不代表它下面没有未请求
+        // 的区间：沿服务端游标继续下降（800→600→400→200）。收尾只认四种情况：
+        // next 为 null、游标没下降（没进展，防回环）、gap 页给出别的 owner（祖先边界）、
+        // 或撞上本会话自己那条常规最老游标（crossOldest）。绝不拿祖先的数字当 child
+        // 游标，也不跨 owner 比大小。
+        const descends = (typeof next === "number" && typeof cursorNow === "number")
+          ? next < cursorNow : next !== cursorNow;
+        // 缓存/loadHistory 可能把本会话 id 存成 owner：那等价于 null（自己那条链）。
+        const regularOwner = state.nextOlderSession === sid ? null : state.nextOlderSession;
+        const crossOldest = !owner && regularOwner === null
+          && typeof next === "number" && typeof state.nextBeforeSeq === "number"
+          && next <= state.nextBeforeSeq;
+        // gap 页给出别的 owner = 本会话 child 侧就到这里（正常耗尽），不再沿 gap 链要；
+        // 绝不把那个祖先数字当 child 游标用。
+        state.webGapCursor = (next !== null && descends && !owner && !crossOldest) ? next : null;
+        // 下一段更早的区间紧贴这一页的最早一行（整页已知时它就是下一段的边界）。
+        state.webGapAnchor = locations.find(Boolean) || state.webGapAnchor;
       }
-      // 「加载更早历史」入口跟着新游标刷新（本页把游标走到头时就该隐藏）。
-      const holder = els.messages.querySelector(".older-collapse");
-      if (holder) refreshOlderHolder(holder);
+      // 「加载更早历史」入口跟着游标刷新：本页把游标走到头、gap 也补完时才隐藏。
+      {
+        const holder = els.messages.querySelector(".older-collapse");
+        if (holder) refreshOlderHolder(holder);
+      }
+      // 读者还在顶部时继续补：往阅读位置下方插入的页不会让浏览器产生新的 scroll
+      // 事件（scrollTop 仍是 0），靠重复滚轮会停住。插入若已把视图滚出顶部，就停下
+      // 交还真实输入驱动。
+      if (els.messages.scrollTop >= 30) return;
+      if (state.webGapCursor !== null) {
+        gapNow = true;
+        olderSessionNow = null;             // gap 请求永远是本会话自己的物理区间
+        cursorNow = state.webGapCursor;
+        continue;
+      }
+      // gap 补完（含「gap 页给出外来 owner = child 正常耗尽」）：用常规链自己的
+      // 游标与它自己的 owner 再取一页，然后结束这一批；常规页自己开批时也是一页即止。
+      if (!gapNow || state.olderDone || state.nextBeforeSeq === null) return;
+      gapNow = false;
+      olderSessionNow = state.nextOlderSession;
+      cursorNow = state.nextBeforeSeq;
     }
+    cappedOut = true;     // 32 次都没走完：本批到上限，需要给可见续补入口
   } catch (e) {
     // 静默失败，下次滚动重试
   } finally {
@@ -1079,6 +1176,14 @@ async function loadOlder() {
     // 卡 true，后续滚动直接 return）。新会话接管时 openSession/clearCurrent
     // Session 本就会复位，无条件复位不会影响新会话的 loadOlder。
     state.loadingOlder = false;
+    // 过期批次（期间切了会话 / 换代）不能碰新会话的入口，否则会把它的可见续补入口
+    // 清掉。只有本批上下文仍然有效时才维护。
+    if (epoch === sessionOpenEpoch && state.workspace.id === wsId && state.sessionId === sid) {
+      // 单批上限到、却还有待补（gap 区间或常规最老游标）时，在消息顶端留一个可见的
+      // 原生入口：顶部没有 scroll 事件可触发，没有占位折叠块时它是唯一的继续方式。
+      syncOlderContinueEntry(cappedOut && (state.webGapCursor !== null
+        || (!state.olderDone && state.nextBeforeSeq !== null)));
+    }
   }
 }
 
@@ -2689,12 +2794,16 @@ function updateComposerMeta() {
    同款约定）：跨 workspace 同名 sessionId 互不串用各自的缓存槽。 */
 function saveSessionState() {
   if (!state.sessionId) return;
+  syncOlderContinueEntry(false);   // 续补入口是临时 UI，不进缓存快照
   if (state.waitingInput && !state.waitingInput.multi) {
     state.waitingDrafts[waitingDraftKey(state.waitingInput.callId)] = els.promptInput.value;
   }
   state.sessionStates[state.workspace.id + ":" + state.sessionId] = {
     html: els.messages.innerHTML,
     scrollTop: els.messages.scrollTop,
+    // 缓存自己的「当时是否贴着底部」：恢复时据此决定要不要折叠/自动跟随，
+    // 不能沿用上一个会话的 userScrolled。
+    wasAtBottom: els.messages.scrollHeight - els.messages.scrollTop - els.messages.clientHeight <= 4,
     // 在途助手正文的原文：流式中 DOM 是 markdown 投影 + 尾巴，textContent 取不
     // 回 ** / 竖线 / 围栏等标记；切回续写要靠它把同一气泡写回原文。
     streamText: inFlightAssistantText(state.acc),
@@ -2834,9 +2943,13 @@ function openSession(id, onReady, epoch, timeoutMs) {
     state.webGapAnchor = cached.webGapAnchor || null;
     state.acc = newAccumulator();
     els.messages.innerHTML = cached.html;
+    syncOlderContinueEntry(false);   // 旧快照里可能残留临时入口
     reattachInFlight(state.acc, cached.streamText);   // 重新绑定缓存里「进行中」的思考/助手/工具卡片，
                                    // 使增量续写而不是新建（防止重复出现多个块）
-    pruneMessages();               // 缓存快照也可能超上限（功能上线前的旧快照）：维持有界
+    // 缓存快照也可能超上限（功能上线前的旧快照）：按这份缓存自己的滚动位置判定
+    // 能不能折叠——读者停在历史里时不折，别把正在读的锚点藏走。
+    userScrolled = cached.wasAtBottom === false;
+    pruneMessages();
     els.messages.scrollTop = cached.scrollTop;
     els.promptInput.value = cached.draft || "";
     state.composerImages = Array.isArray(cached.images) ? cached.images.slice() : [];

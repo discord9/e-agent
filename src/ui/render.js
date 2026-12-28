@@ -1994,15 +1994,19 @@ function restoreReadingAnchor(anchor) {
   return true;
 }
 
-/* 占位折叠块的摘要刷新：条数标签 + 「加载更早历史」入口可见性（后端还有更早
-   历史时可见，点击走 loadOlder）。补页把行插进折叠体后条数同样要跟着变。 */
+/* 占位折叠块的摘要刷新：条数标签 + 「加载更早历史」入口可见性（还有更早的
+   正常游标，或还有一段待补的 gap 区间时可见，点击走 loadOlder）。补页把行插进
+   折叠体后条数同样要跟着变。 */
 function refreshOlderHolder(holder) {
   const body = holder.querySelector(".older-body");
   const n = body ? body.children.length : 0;
   const lbl = holder.querySelector(".older-label");
   if (lbl) lbl.textContent = "⬆ 更早的 " + n + " 条消息";
   const link = holder.querySelector(".older-load");
-  if (link) link.hidden = !(state.nextBeforeSeq !== null && !state.olderDone);
+  if (link) {
+    link.hidden = !((state.nextBeforeSeq !== null && !state.olderDone)
+      || state.webGapCursor !== null);
+  }
 }
 
 /* 选择保护：移动/重建已渲染节点会打断进行中的文本选择，所以移动节点前先检查
@@ -2018,11 +2022,9 @@ function pruneMessages() {
       && m.contains(selection.anchorNode) && m.contains(selection.focusNode)) return;
   const kids = [...m.children];
   if (kids.length <= MAX_MESSAGE_BLOCKS) return;
-  // 读者停在历史里（已离开底部自动跟随）时本轮不折叠：折叠总是从最早的块开始，
-  // 正好是刚补页加载、他正在读的那一段——有占位时是占位之前那段，没有占位时
-  // （初始渲染不足上限 + 上方补了几页）更是直接折走正在读的整页。回到跟随底部
-  // 后（userScrolled 变回 false）下一次追加自然把上限重新收拢。初始渲染/回底后
-  // 的正常折叠不受影响。
+  // 读者停在历史里（已离开底部自动跟随）就不折叠：折叠总是从最早的块开始，正好是
+  // 刚补页加载 / 重连重建 / 缓存恢复后他正在读的那一段——重建也一样不能把正在读的
+  // 锚点藏走。回到跟随底部后（userScrolled 变回 false）下一次追加自然把上限收拢。
   if (userScrolled) return;
   let holder = null;
   for (const k of kids) {
@@ -2040,6 +2042,7 @@ function pruneMessages() {
     for (let i = 0; i < holderIndex; i++) {
       const k = kids[i];
       if (!k.classList) continue;                            // 注释等非块节点跳过
+      if (k.classList.contains("older-load")) continue;       // 顶部续补入口：不是内容块
       if (isInflightBlock(k) || !isFoldableBlock(k)) return;  // 不跨越：本轮不动
       earlier.push(k);
     }
@@ -2054,6 +2057,7 @@ function pruneMessages() {
     if (folded > 0 && kids.length - folded <= MAX_MESSAGE_BLOCKS) break;
     const k = kids[i];
     if (k === holder || !k.classList || i < holderIndex) continue;   // 占位之前已折进 body 头部
+    if (k.classList.contains("older-load")) continue;   // 顶部续补入口：留在消息顶端
     if (isInflightBlock(k)) break;      // 进行中绝不折叠：从最早开始，遇到即停
     if (!isFoldableBlock(k)) continue;  // 注释等非块节点跳过
     if (!holder) {
