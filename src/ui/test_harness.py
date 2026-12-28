@@ -18,7 +18,7 @@ js = "\n".join(open(os.path.join(HERE, f), encoding='utf-8').read() for f in JS_
 vendor_js = open(os.path.join(HERE, 'vendor', 'marked.min.js'), encoding='utf-8').read()
 usage_dashboard_js = open(os.path.join(HERE, 'usage-dashboard.js'), encoding='utf-8').read()
 
-MODE = os.environ.get('MODE', 'open')   # 'open' = full suite; 'markdown' = focused DOM-safety/rendering checks; 'composer-history' = focused ArrowUp checks
+MODE = os.environ.get('MODE', 'open')   # 'open' = full suite; 'markdown' = focused DOM-safety/rendering checks; 'composer-history' = focused ArrowUp checks; 'older-order' = focused older-page paging order/anchor checks; 'reconnect-gap' = disconnected-reconnect gap drain checks
 DEEP_LINK = os.environ.get('DEEP_LINK', '')
 CROSS_PAYLOAD = os.environ.get('CROSS_PAYLOAD', '')   # 注入 ?session=<id> 到 location.search（init 启动时解析）
 TRACE = os.environ.get('TRACE') == '1'
@@ -151,7 +151,16 @@ function matchSel(el, sel){
     }
     return true;
   }
-  const parts = String(sel).split(".");
+  // 属性选择器（只补产品用到的存在性语义）：`[data-entry-location]` 用来挑
+  // 「已渲染的行」（基线 loadOlder 的去重集合、sse 的折叠展开还原）。桩不认它
+  // 会静默漏行：present 恒空 → 补页把已加载页重复渲染（GJS 400 行重复，浏览器
+  // 没有），属假阳性。dataset 与 hasAttribute 同源，不需要额外同步。
+  let base = raw.trim();
+  const attrRe = /\[([a-zA-Z0-9_:-]+)\]/g;
+  let am;
+  while ((am = attrRe.exec(base))) if (!el.hasAttribute(am[1])) return false;
+  base = base.replace(attrRe, "");
+  const parts = base.split(".");
   let tag = parts[0];
   const classes = parts.slice(1).filter(Boolean);
   if (tag === "*") tag = "";
@@ -257,6 +266,10 @@ class El {
   /* 真实 DOM 语义：连在「文档」上才算 connected。桩里各 elsById 元素就是根
      （相当于已挂载），而 cloneNode 出来的离屏容器（resync 的 temp）不是。 */
   get isConnected(){ let n=this; while(n._parent) n=n._parent; return !n._detached; }
+  /* 真实 DOM 元素 nodeType=1、注释=8：页面用 `node.nodeType === 1` 过滤元素
+     （renderEntries 只给元素写 data-entry-location），桩缺这个属性会让所有
+     行都拿不到位置标记。 */
+  get nodeType(){ return this.tag === "#comment" ? 8 : 1; }
   insertBefore(n, ref){ const p=n._parent; if(p){ const j=p._children.indexOf(n); if(j>=0) p._children.splice(j,1); }
     const i=this._children.indexOf(ref);
     if(i<0) this._children.push(n); else this._children.splice(i,0,n);
@@ -886,6 +899,47 @@ async function flush(){ for(let i=0;i<200;i++) await Promise.resolve(); }
 async function main(){
   let fail=0;
   const chk=(name, ok, extra)=>{ if(!ok) fail++; console.log((ok?"PASS":"FAIL")+" "+name+(extra?"  "+extra:"")); };
+  /* ROWnnnn 行工具（older-order / reconnect-gap 共用）：文档顺序 = tree order，
+     折叠只是把行移进 details.body，不改变阅读位置；折叠可见性只按 HTML
+     details[open] 语义判断，不绑死产品的折叠节点/类名。 */
+  const rowNo = (node) => {
+    const m = /^ROW(\d+)$/.exec((node.textContent || "").trim());
+    return m ? parseInt(m[1], 10) : null;
+  };
+  const docRows = () => {
+    const out = [];
+    const visit = (node) => {
+      if (node.classList && node.classList.contains("notice")) out.push(node);
+      for (const c of node._children || []) if (c instanceof El) visit(c);
+    };
+    for (const c of elsById["messages"].children) visit(c);
+    return out;
+  };
+  const docOrder = () => docRows().map(rowNo);
+  const inClosedFold = (node) => {
+    for (let n = node._parent; n; n = n._parent) {
+      if (n.tag === "details" && !n.hasAttribute("open")) return true;
+    }
+    return false;
+  };
+  const readableNos = () => docRows().filter((n) => !inClosedFold(n)).map(rowNo);
+  const foldedNos = () => docRows().filter(inClosedFold).map(rowNo);
+  const range = (a, b) => { const out = []; for (let i = a; i <= b; i++) out.push(i); return out; };
+  const mismatch = (got, want) => {
+    for (let i = 0; i < Math.max(got.length, want.length); i++) {
+      if (got[i] !== want[i]) {
+        return i === 0 ? "start=ROW" + got[0] + "(want ROW" + want[0] + ")"
+          : "ROW" + got[i - 1] + "→ROW" + got[i] + "(want ROW" + want[i] + ")";
+      }
+    }
+    return "none";
+  };
+  const same = (got, want) => mismatch(got, want) === "none";
+  /* 真实滚动入口：只有 isTrusted 的 scroll 事件才驱动 loadOlder / 跟随状态。 */
+  const fireScroll = (top) => {
+    elsById["messages"].scrollTop = top;
+    for (const fn of (elsById["messages"]._listeners["scroll"] || [])) fn({ isTrusted: true });
+  };
   if (MODE === 'fragment') {
     const crossPayload = "__CROSS_PAYLOAD__";
     const payload = {version:1, source:"http://127.0.0.1:19001", primary:"a", workspaces:[
@@ -5663,6 +5717,511 @@ async function main(){
       state.sessionId = "s1"; state.workspace = staleWs;
       promptPostDeferred = false;
 
+      console.log(fail===0 ? "ALL PASS" : fail+" FAILURES");
+      imports.system.exit(0);
+    }
+
+    if (MODE === 'older-order') {
+      // ---- 回归：真实折叠 + 向上加载更早页 + 阅读/回底两条真实跟随路径 ----
+      // A：head 320 行（prune 自动折叠）→ 向上加载两页 → 阅读中追加 → 回底追加。
+      // B（oracle）：已有占位时加载含真实用户图片行的旧页 → 回底追加后上限恢复、
+      //    消息与图片仍是一个有序整体。
+      // C（oracle）：初始 200 条无占位 → 加载 200 条 → 阅读旧页时追加不得藏掉最早
+      //    101 条 → 回底后折叠恢复。
+      // 全部走真实 scroll 监听（触顶加载 / 上滑阅读 / 回底跟随）；断言只读 DOM，
+      // 折叠按 HTML details[open] 语义判断（不绑死折叠节点身份），行带
+      // EntryLocation；不模拟布局，真实像素由浏览器验收。
+      const msgEl = elsById["messages"];
+      const wsId = state.workspace.id;
+      const loc = (n) => ({ backend: "jsonl", key: { Jsonl: { ordinal: n } }, session: "older-order" });
+      const rowOf = (n) => ({ type: "notice", text: "ROW" + n });
+      // 真实用户图片行形状：一条 User 消息 + 每张图一个 <a><img>（appendUserImages）
+      const userImages = (label, hashes) => ({ type: "message", message: { User: {
+        content: label, images: hashes.map((h) => ({ hash: h, mime: "image/png" })) } } });
+      let headEntries = [], headLocations = [], headNext = null, pages = {};
+      const pageRequests = [];
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (url, opts = {}) => {
+        if (typeof url === "string" && url.startsWith("/api/sessions/older-order/history")) {
+          const mBefore = /[?&]before_seq=(\d+)/.exec(url);
+          if (!mBefore) return resp(200, { entries: headEntries, locations: headLocations,
+            next_before_seq: headNext }, opts.signal);
+          const before = parseInt(mBefore[1], 10);
+          pageRequests.push(before);
+          const page = pages[before] || { entries: [], locations: [] };
+          return resp(200, { entries: page.entries, locations: page.locations,
+            next_before_seq: page.next !== undefined ? page.next : null }, opts.signal);
+        }
+        return realFetch(url, opts);
+      };
+      /* 文档顺序 token：编号行 / 用户行 / 图片链接（图片行 = 一条消息 + 各自 <a>）。 */
+      const imgHash = (link) => {
+        const img = link.querySelector("img");
+        const m = /\/api\/images\/([^?]+)/.exec(img ? String(img.getAttribute("src") || "") : "");
+        return m ? decodeURIComponent(m[1]) : "?";
+      };
+      const docTokens = () => {
+        const out = [];
+        const visit = (node) => {
+          if (!node.classList) return;
+          if (node.classList.contains("notice")) out.push("ROW" + rowNo(node));
+          else if (node.classList.contains("msg-user")) out.push("USER");
+          else if (node.classList.contains("attached-image-link")) out.push("IMG:" + imgHash(node));
+          for (const c of node._children || []) if (c instanceof El) visit(c);
+        };
+        for (const c of msgEl.children) visit(c);
+        return out;
+      };
+      const heads = (from, to) => {
+        const entries = [], locations = [];
+        for (let i = from; i <= to; i++) { entries.push(rowOf(i)); locations.push(loc(i)); }
+        return { entries, locations };
+      };
+      const pageOf = (from, to, extra) => {
+        const entries = [], locations = [];
+        for (let i = from; i <= to; i++) {
+          entries.push(rowOf(i)); locations.push(loc(i));
+          if (extra && extra.after === i) { entries.push(extra.entry); locations.push(extra.location); }
+        }
+        return { entries, locations };
+      };
+      const startSession = async (head, next, map) => {
+        headEntries = head.entries; headLocations = head.locations; headNext = next; pages = map;
+        pageRequests.length = 0;
+        msgEl.innerHTML = "";
+        state.acc = newAccumulator();
+        state.sessionId = "older-order";
+        state.initSource = null;
+        state.nextBeforeSeq = null; state.nextOlderSession = null;
+        state.olderDone = false; state.loadingOlder = false;
+        state.webOlderPages = []; state.webHeadEntries = []; state.webHeadLocations = [];
+        state.webGapCursor = null; state.webGapAnchor = null;
+        userScrolled = false;
+        msgEl.scrollHeight = 1000; msgEl.clientHeight = 400; msgEl.scrollTop = 0;
+        const res = await loadHistory("older-order", wsId, sessionOpenEpoch);
+        await flush();
+        return res;
+      };
+      try {
+        // ---- A：已有占位 + 两页更早历史 + 阅读/回底 ----
+        const loaded = await startSession(heads(500, 819), 500,
+          { 500: Object.assign(pageOf(300, 499), { next: 300 }), 300: pageOf(100, 299) });
+        const located = new Set(docRows().map((n) => n.dataset.entryLocation));
+        chk("older-order: head renders through the real history path",
+            loaded === "ok" && state.nextBeforeSeq === 500 && state.olderDone === false
+            && docRows().length === 320 && located.size === 320
+            && docRows().every((n) => typeof n.dataset.entryLocation === "string"),
+            "res=" + loaded + " next=" + state.nextBeforeSeq + " located=" + located.size);
+        chk("older-order: head is chronological and already folded",
+            same(docOrder(), range(500, 819)) && foldedNos().length > 0
+            && Math.max(...foldedNos()) < Math.min(...readableNos()),
+            "first=" + mismatch(docOrder(), range(500, 819))
+            + " folded=" + foldedNos().length);
+
+        // ① 真实滚动路径向上加载：scrollTop < 30 → loadOlder
+        fireScroll(12);
+        await flush(); await flush();
+        chk("older-order: scrolling up requests the next older page",
+            pageRequests.length === 1 && pageRequests[0] === 500,
+            "reqs=" + JSON.stringify(pageRequests));
+        chk("older-order: older page reads in document order incl. folded rows",
+            same(docOrder(), range(300, 819)),
+            "first=" + mismatch(docOrder(), range(300, 819)) + " n=" + docOrder().length);
+        chk("older-order: newly loaded page is not folded away",
+            readableNos().filter((n) => n >= 300 && n <= 499).length === 200,
+            "readable300_499=" + readableNos().filter((n) => n >= 300 && n <= 499).length
+            + " folded=" + foldedNos().length);
+        fireScroll(12);
+        await flush(); await flush();
+        chk("older-order: a second older page keeps document order",
+            pageRequests.join(",") === "500,300" && same(docOrder(), range(100, 819)),
+            "reqs=" + JSON.stringify(pageRequests)
+            + " first=" + mismatch(docOrder(), range(100, 819)) + " n=" + docOrder().length);
+
+        // ② 阅读中（不在底部）到达新消息：不得隐藏正在读的页
+        fireScroll(300);                    // 1000-400 之上 → 离开跟随
+        chk("older-order: scrolling up stops auto-follow",
+            userScrolled === true && elsById["jumpBottomBtn"].hidden === false,
+            "userScrolled=" + userScrolled + " jump=" + elsById["jumpBottomBtn"].hidden);
+        const readableBefore = readableNos();
+        appendNotice("ROW0820");
+        await flush();
+        const stillReadable = new Set(readableNos());
+        const hidden = readableBefore.filter((n) => !stillReadable.has(n));
+        chk("older-order: a new message while reading hides no page being read",
+            hidden.length === 0, "hidden=" + hidden.length + " first=" + hidden.slice(0, 8));
+        chk("older-order: reading-time append keeps document order",
+            same(docOrder(), range(100, 820)),
+            "first=" + mismatch(docOrder(), range(100, 820)) + " n=" + docOrder().length);
+
+        // ③ 回到真实底部（自动跟随恢复）→ 追加应恢复折叠上限、最新行仍可见
+        fireScroll(600);                    // scrollHeight - clientHeight = 精确到底
+        chk("older-order: reaching the bottom restores auto-follow",
+            userScrolled === false && elsById["jumpBottomBtn"].hidden === true,
+            "userScrolled=" + userScrolled + " jump=" + elsById["jumpBottomBtn"].hidden);
+        appendNotice("ROW0821");
+        appendNotice("ROW0822");
+        await flush();
+        chk("older-order: bottom appends restore the folded cap",
+            msgEl.children.length <= MAX_MESSAGE_BLOCKS + 1,
+            "children=" + msgEl.children.length + " cap=" + MAX_MESSAGE_BLOCKS);
+        const newest = readableNos().filter((n) => n >= 820);
+        chk("older-order: refolding folds the earliest rows only (newest stay visible)",
+            newest.length === 3 && Math.max(...foldedNos()) < Math.min(...readableNos()),
+            "newest=" + newest.join(",") + " folded=" + foldedNos().length
+            + " maxFolded=" + Math.max(...foldedNos()) + " minReadable=" + Math.min(...readableNos()));
+        chk("older-order: refolding keeps every row once in document order",
+            same(docOrder(), range(100, 822)),
+            "first=" + mismatch(docOrder(), range(100, 822)) + " n=" + docOrder().length);
+
+        // ---- B（oracle）：已有占位时加载含真实用户图片行的旧页 ----
+        const imgPage = pageOf(300, 499, { after: 400,
+          entry: userImages("带图用户行", ["img-a", "img-b"]), location: loc(9001) });
+        await startSession(heads(500, 819), 500, { 500: imgPage });
+        fireScroll(12);
+        await flush(); await flush();
+        chk("older-order: older page with user images loads in order",
+            same(docOrder(), range(300, 819))
+            && docTokens().filter((t) => t === "USER").length === 1
+            && docTokens().filter((t) => t.indexOf("IMG:") === 0).join(",") === "IMG:img-a,IMG:img-b",
+            "first=" + mismatch(docOrder(), range(300, 819))
+            + " imgs=" + docTokens().filter((t) => t.indexOf("IMG:") === 0).join(","));
+        fireScroll(600);                    // 回到底部 → 追加
+        appendNotice("ROW0820");
+        await flush();
+        const imgToks = docTokens();
+        const userAt = imgToks.indexOf("USER");
+        chk("older-order: message and its images stay one ordered unit after refold",
+            msgEl.querySelectorAll("img.attached-image").length === 2
+            && userAt >= 0 && imgToks[userAt + 1] === "IMG:img-a"
+            && imgToks[userAt + 2] === "IMG:img-b" && imgToks[userAt + 3] === "ROW401",
+            "at=" + userAt + " toks=" + imgToks.slice(Math.max(0, userAt - 1), userAt + 4).join(","));
+        chk("older-order: bottom appends restore the cap with user images in the fold range",
+            msgEl.children.length <= MAX_MESSAGE_BLOCKS + 1,
+            "children=" + msgEl.children.length + " cap=" + MAX_MESSAGE_BLOCKS
+            + " folded=" + foldedNos().length);
+
+        // ---- C（oracle）：初始 200 条无占位 + 加载 200 条 + 阅读/回底 ----
+        await startSession(heads(600, 799), 600, { 600: pageOf(400, 599) });
+        chk("older-order: 200-row head needs no placeholder",
+            foldedNos().length === 0 && same(docOrder(), range(600, 799)),
+            "folded=" + foldedNos().length + " first=" + mismatch(docOrder(), range(600, 799)));
+        fireScroll(12);
+        await flush(); await flush();
+        chk("older-order: 200-row older page loads in order without placeholder",
+            same(docOrder(), range(400, 799)) && foldedNos().length === 0,
+            "first=" + mismatch(docOrder(), range(400, 799)) + " n=" + docOrder().length);
+        fireScroll(300);                    // 阅读旧页（不在底部）
+        const oldest = readableNos().filter((n) => n <= 500);   // 最早 101 条
+        appendNotice("ROW0800");
+        await flush();
+        const readableNow = new Set(readableNos());
+        const buried = oldest.filter((n) => !readableNow.has(n));
+        chk("older-order: reading-time append must not hide the oldest 101 rows",
+            oldest.length === 101 && buried.length === 0,
+            "oldest=" + oldest.length + " buried=" + buried.length
+            + " first=" + buried.slice(0, 6));
+        fireScroll(600);                    // 回到底部
+        appendNotice("ROW0801");
+        await flush();
+        chk("older-order: bottom appends fold again on a placeholder-free view",
+            msgEl.children.length <= MAX_MESSAGE_BLOCKS + 1 && foldedNos().length > 0
+            && Math.max(...foldedNos()) < Math.min(...readableNos()),
+            "children=" + msgEl.children.length + " folded=" + foldedNos().length
+            + " maxFolded=" + Math.max(...foldedNos()) + " minReadable=" + Math.min(...readableNos()));
+        chk("older-order: oracle fold keeps every row once in document order",
+            same(docOrder(), range(400, 801)),
+            "first=" + mismatch(docOrder(), range(400, 801)) + " n=" + docOrder().length);
+      } finally {
+        globalThis.fetch = realFetch;
+        state.sessionId = "s1";
+      }
+      console.log(fail===0 ? "ALL PASS" : fail+" FAILURES");
+      imports.system.exit(0);
+    }
+
+    if (MODE === 'reconnect-gap') {
+      // ---- 回归：不相邻多次重连（中间不补页）→ 滚轮补页至游标耗尽 ----
+      // 1）heads 0..199 → 400..599 → 800..999（两次重连，中间不请求任何页）：
+      //    两个不相邻缺口各有自己的游标；补页不能在「下一页整页已存在」处停住，
+      //    否则更早的缺口 200..399 永不请求、游标却假装到底。
+      // 2）heads 0..149 → 349..548 → 800..999：页窗口与已知页非 200 对齐，强制
+      //    部分覆盖（150..199、549..599）插入到正确的时序位置。
+      // 3）0..199 → 800..999：只重连一次但头跨 600 行，一次顶部 scrollTop=0 要
+      //    自己续补到底；4）普通页 + 重连；5/6）真实 next_older_session owner 语义；
+      //    7）工具调用+配对结果在重复页/再次重连下只有一张卡。
+      // 断言只看最终 DOM/游标与 owner：完整、有序、唯一；不绑死请求次数/顺序，
+      // 允许跳过整页已知重叠；不另建假后端，只按 before_seq 折页。
+      const msgEl = elsById["messages"];
+      const LAST = 1000;                    // 后端行 0..999 + 一条 live 追加行
+      let pageRows = 200, seqStep = 1;      // 每页行数 / 稀疏 seq 步长（第 9 例：1 行、步长 3）
+      const gapLoc = (n) => ({ backend: "jsonl", key: { Jsonl: { ordinal: n } }, session: "gap-session" });
+      const gapReqs = [], gapUrls = [];
+      let histTail = [600, 799];     // 普通 history 尾部（无 before_seq 时返回）
+      let pairRows = {};             // 行号 → 顶替该行 notice 的条目（调用/结果对）
+      /* 真实 wire（session_store.rs load_fork_older_located）：next 存在时
+         next_older_session 显式是「这页的 owner」= 本会话 id，不是 null；跨 fork
+         才换成祖先 + 祖先游标。ownerByCursor/nextByCursor 只给需要祖先语义的
+         用例做定向覆盖。 */
+      let ownerByCursor = {}, nextByCursor = {};
+      const pageOwner = (cursor, next) => ownerByCursor[cursor] !== undefined
+        ? ownerByCursor[cursor] : (next === null ? null : "gap-session");
+      const realFetch = globalThis.fetch;
+      globalThis.fetch = (url, opts = {}) => {
+        if (typeof url === "string" && url.startsWith("/api/sessions/gap-session/history")) {
+          const mB = /[?&]before_seq=(\d+)/.exec(url);
+          if (!mB) {
+            const entries = [], locations = [];
+            for (let i = histTail[0]; i <= histTail[1]; i++) {
+              entries.push({ type: "notice", text: "ROW" + i });
+              locations.push(gapLoc(i));
+            }
+            return resp(200, { entries, locations, next_before_seq: histTail[0],
+              next_older_session: pageOwner("head", histTail[0]) }, opts.signal);
+          }
+          const before = parseInt(mB[1], 10);
+          gapReqs.push(before);
+          gapUrls.push(url);
+          const firstSeq = Math.floor((before - 1) / seqStep) * seqStep;   // 本页最新一行
+          const from = Math.max(0, firstSeq - (pageRows - 1) * seqStep);    // 本页最老一行
+          const page = rowPage(from, Math.min(firstSeq, LAST));
+          const entries = page.entries, locations = page.locations;
+          const next = nextByCursor[before] !== undefined ? nextByCursor[before]
+            : (from > 0 ? from : null);
+          return resp(200, { entries, locations, next_before_seq: next,
+            next_older_session: pageOwner(before, next) }, opts.signal);
+        }
+        return realFetch(url, opts);
+      };
+      /* head 与「复读页」共用同一份行数据：pairRows[i] 用调用/结果条目顶掉该行的
+         notice（配对条目只有一个 DOM 节点，正好检验「整页已知」的去重）。 */
+      const rowPage = (from, to) => {
+        const entries = [], locations = [];
+        for (let i = from; i <= to; i += seqStep) {
+          entries.push(pairRows[i] || { type: "notice", text: "ROW" + i });
+          locations.push(gapLoc(i));
+        }
+        return { entries, locations };
+      };
+      const head = (from, to, next) => {          // 一次重连的 bootstrap head（真实形状）
+        const page = rowPage(from, to), entries = page.entries, locations = page.locations;
+        handleSSEBlock("event: bootstrap\ndata: " + JSON.stringify({ entries, locations,
+          replay: [], next_before_seq: next, next_older_session: null }) + "\n\n",
+          state.sessionId, state.workspace.id, sessionOpenEpoch);
+      };
+      const setup = () => {
+        gapReqs.length = 0; gapUrls.length = 0;
+        ownerByCursor = {}; nextByCursor = {}; pairRows = {};
+        pageRows = 200; seqStep = 1;
+        msgEl.innerHTML = "";
+        state.acc = newAccumulator();
+        state.sessionId = "gap-session";
+        state.initSource = null;
+        state.nextBeforeSeq = null; state.nextOlderSession = null;
+        state.olderDone = false; state.loadingOlder = false;
+        state.webOlderPages = []; state.webHeadEntries = []; state.webHeadLocations = [];
+        state.webGapCursor = null; state.webGapAnchor = null;
+        userScrolled = false;
+        msgEl.scrollHeight = 1000; msgEl.clientHeight = 400; msgEl.scrollTop = 0;
+      };
+      const missing = (from, to) => {
+        const have = new Set(docOrder());
+        return range(from, to).filter((n) => !have.has(n));
+      };
+      const report = (want) => {
+        const order = docOrder(), target = want || range(0, LAST);
+        const miss = target.filter((n) => order.indexOf(n) < 0);
+        return "missing=" + miss.length + (miss.length ? " first=" + miss.slice(0, 4) : "")
+          + " n=" + order.length + " break=" + mismatch(order, target)
+          + " firstRows=" + order.slice(0, 4).join(",") + " reqs=" + gapReqs.join(",");
+      };
+      // 真实用户动作：顶部只派发一次 scrollTop=0（此刻上方没有内容，浏览器不会
+      // 再给第二个 scroll），后面的 gap 必须由产品自己续补完。
+      const oneTopScroll = async () => { fireScroll(0); await flush(); await flush(); };
+      const settleBottom = async () => {         // 回到底部（恢复跟随）+ 一条 live 追加
+        fireScroll(600);
+        appendNotice("ROW" + LAST);
+        await flush();
+      };
+      const drain = async (rounds) => {          // 普通分页：一页一次用户滚动
+        for (let i = 0; i < rounds; i++) { fireScroll(12); await flush(); }
+        await settleBottom();
+      };
+      try {
+        setup();
+        head(0, 199, null); await flush();
+        head(400, 599, 400); await flush();
+        head(800, 999, 800); await flush();
+        chk("reconnect-gap: disconnected heads render before any page load",
+            missing(0, 199).length === 0 && missing(400, 599).length === 0
+            && missing(800, 999).length === 0
+            && missing(200, 399).length === 200 && missing(600, 799).length === 200,
+            "missing200_399=" + missing(200, 399).length
+            + " missing600_799=" + missing(600, 799).length);
+        await oneTopScroll();
+        await settleBottom();
+        chk("reconnect-gap: one top scroll drains both disjoint gaps by itself",
+            same(docOrder(), range(0, LAST)), report());
+        chk("reconnect-gap: final document covers folded rows",
+            foldedNos().length > 0,
+            "folded=" + foldedNos().length + " readable=" + readableNos().length);
+
+        setup();
+        head(0, 149, null); await flush();
+        head(349, 548, 349); await flush();
+        head(800, 999, 800); await flush();
+        await drain(10);
+        chk("reconnect-gap: partially overlapping pages land in chronological position",
+            same(docOrder(), range(0, LAST)), report());
+
+        // ---- 3）只重连一次但头跨 600 行：补一页后相邻却不连续，最终必须完整 ----
+        setup();
+        head(0, 199, null); await flush();
+        head(800, 999, 800); await flush();
+        await oneTopScroll();                   // 一次 scrollTop=0，不得靠反复派发
+        await settleBottom();
+        chk("reconnect-gap: a single 600-row jump drains to a complete document from one scroll",
+            same(docOrder(), range(0, LAST)), report());
+
+        // ---- 4）普通 history 尾部 + 两页 → 重连：已加载的普通页不得反序/重复 ----
+        setup();
+        histTail = [600, 799];
+        const histLoaded = await loadHistory("gap-session", state.workspace.id, sessionOpenEpoch);
+        await flush();
+        fireScroll(12); await flush();          // 400..599
+        fireScroll(12); await flush();          // 200..399
+        const twoPages = docOrder();
+        head(800, 999, 800); await flush();
+        const tail = (v) => v.filter((n) => n >= 200);   // 顶部一次滚动可能多补 0..199
+        chk("reconnect-gap: ordinary pages keep their order across a reconnect",
+            histLoaded === "ok" && same(tail(twoPages), range(200, 799))
+            && same(tail(docOrder()), range(200, 999)),
+            "pre=" + mismatch(tail(twoPages), range(200, 799))
+            + " post=" + mismatch(tail(docOrder()), range(200, 999)) + " n=" + docOrder().length);
+
+        // ---- 5）gap 页点名祖先 owner 且 next 更小：不得以子会话续请求该游标，
+        //        原来的常规祖先游标必须原样保留 ----
+        setup();
+        histTail = [600, 799];
+        await loadHistory("gap-session", state.workspace.id, sessionOpenEpoch);
+        await flush();
+        ownerByCursor[600] = "ancestor-x";       // 普通页：更早的行在祖先里
+        fireScroll(12); await flush();           // 400..599 → next=400 owner=ancestor-x
+        head(800, 999, 800); await flush();      // 子会话自己的 head → 形成 gap
+        ownerByCursor[800] = "ancestor-y";       // gap 页改口：更早的在另一个祖先
+        nextByCursor[800] = 300;                 // 该游标数值明显小于当前 gap 游标
+        // 只给一次输入（顶部 scrollTop=0）：gap 页与随后的祖先交接都必须在这一轮完成，
+        // 再补一次 scroll 会把「第一次交接就停住」的缺陷掩盖掉。
+        fireScroll(0); await flush(); await flush();
+        chk("reconnect-gap: a gap page naming an ancestor never becomes a child request",
+            state.webGapCursor === null && gapReqs.indexOf(300) < 0,
+            "gap=" + state.webGapCursor + " reqs=" + gapReqs.join(","));
+        const brief = gapUrls.map((u) => u.replace("/api/sessions/gap-session/history?", ""));
+        chk("reconnect-gap: the handover asks for 400 as before_session=ancestor-x",
+            brief.some((u) => u.indexOf("before_seq=400") >= 0
+              && u.indexOf("before_session=ancestor-x") >= 0)
+            && !brief.some((u) => u.indexOf("before_seq=300") >= 0
+              || u.indexOf("before_session=ancestor-y") >= 0),
+            "urls=" + brief.join(" | "));
+
+        // ---- 6）真实 wire 的显式 own sid 等同 null：常规最老边界及时交还分页 ----
+        setup();
+        histTail = [600, 799];
+        await loadHistory("gap-session", state.workspace.id, sessionOpenEpoch);
+        await flush();
+        fireScroll(12); await flush();           // 400..599（owner 显式 = 本会话 id）
+        chk("reconnect-gap: an explicit own-sid owner behaves like null",
+            state.nextBeforeSeq === 400 && state.nextOlderSession === null,
+            "next=" + state.nextBeforeSeq + " owner=" + state.nextOlderSession);
+        fireScroll(12); await flush();           // 200..399
+        fireScroll(12); await flush();           // 0..199 → 最老（next=null）
+        chk("reconnect-gap: the oldest boundary hands paging back with no owner",
+            state.nextBeforeSeq === null && state.nextOlderSession === null
+            && state.olderDone === true,
+            "next=" + state.nextBeforeSeq + " owner=" + state.nextOlderSession
+            + " done=" + state.olderDone + " n=" + docOrder().length);
+
+        // ---- 7）工具调用 + 配对结果就在 400..599 这一页里（500/501 顶掉 notice）：
+        //        该页随后作为「整页已知」被再请求一次，仍只有一张含结果的卡 ----
+        setup();
+        pairRows[500] = { type: "message", message: { Assistant: { content: "",
+          reasoning: null, tool_calls: [{ id: "call-7", name: "bash",
+            arguments: '{"command":"ls"}' }] } } };
+        pairRows[501] = { type: "message", message: { Tool: { call_id: "call-7",
+          name: "bash", content: "file1", is_error: false, synthetic: false } } };
+        head(400, 599, 400); await flush();       // head 里就有调用+结果
+        head(800, 999, 800); await flush();       // 重连：400..599 变成「已知页」
+        await drain(10);                          // 补页时这一页会被再要一次
+        const cards = () => msgEl.querySelectorAll("details.tool-card").length;
+        const cardEl = () => msgEl.querySelector("details.tool-card");
+        const expect7 = range(0, LAST).filter((n) => n !== 500 && n !== 501);
+        chk("reconnect-gap: a re-requested page keeps one card that carries its result",
+            gapReqs.indexOf(600) >= 0 && cards() === 1
+            && !!cardEl() && cardEl().textContent.includes("file1")
+            && same(docOrder(), expect7),
+            "cards=" + cards() + " req600=" + (gapReqs.indexOf(600) >= 0) + " " + report(expect7));
+        head(800, 999, 800); await flush();       // 再重连一次（head 重建，live 行不在其中）
+        const expect7b = range(0, 999).filter((n) => n !== 500 && n !== 501);
+        chk("reconnect-gap: another reconnect does not duplicate the paired tool card",
+            cards() === 1 && !!cardEl() && cardEl().textContent.includes("file1")
+            && same(docOrder(), expect7b),
+            "cards=" + cards() + " " + report(expect7b));
+
+        // ---- 8）gap 补完后仍在顶部：同一次顶部滚动要交还普通链（常规一页 200..399） ----
+        setup();
+        head(400, 599, 400); await flush();
+        head(800, 999, 800); await flush();       // 重连：400..599 成了已知页，gap=800
+        await oneTopScroll();                     // 只派发一次 scrollTop=0
+        const atLeast = docOrder().filter((n) => n >= 200);
+        chk("reconnect-gap: gap completion hands back to the ordinary chain at the top",
+            missing(200, 999).length === 0,
+            "missing200_999=" + missing(200, 999).length
+            + " break=" + mismatch(atLeast, range(200, 999))
+            + " n=" + docOrder().length + " reqs=" + gapReqs.join(","));
+
+        // ---- 9）33 页单行稀疏 seq：一次顶部滚动撞 MAX_HOPS 后，可见入口把链补完 ----
+        setup();
+        pageRows = 1; seqStep = 3;                // 每页 1 行、seq 0,3,6,…（40 页一链）
+        const sparse = range(0, 120).filter((n) => n % 3 === 0);
+        const left = () => sparse.filter((n) => docOrder().indexOf(n) < 0).length;
+        head(0, 0, null); await flush();          // 常规最老就是第 0 行
+        head(120, 120, 120); await flush();       // gap 从 120 起 → 40 页（> 32 跳上限）
+        await oneTopScroll();
+        const entry = msgEl.querySelector(".older-load");
+        chk("reconnect-gap: one top scroll stops at the 32-request cap with a visible entry",
+            !!entry && entry.hidden === false && state.webGapCursor !== null && left() > 0
+            && gapReqs.length <= 32,
+            "entry=" + (entry ? entry.hidden : "missing") + " gap=" + state.webGapCursor
+            + " left=" + left() + " pages=" + gapReqs.length);
+        for (let i = 0; i < 3 && left(); i++) {
+          for (const fn of (msgEl._listeners["click"] || [])) {
+            fn({ target: msgEl.querySelector(".older-load"), preventDefault(){}, stopPropagation(){} });
+          }
+          await flush(); await flush();
+        }
+        chk("reconnect-gap: the continue entry finishes the sparse chain",
+            same(docOrder(), sparse) && gapReqs.length >= 40,
+            "left=" + left() + " n=" + docOrder().length
+            + " pages=" + gapReqs.length + " break=" + mismatch(docOrder(), sparse));
+
+        // ---- 10）显式 self sid 的 gap 页不得越过常规最老游标（crossOldest） ----
+        setup();
+        histTail = [600, 799];
+        await loadHistory("gap-session", state.workspace.id, sessionOpenEpoch);
+        await flush();
+        fireScroll(12); await flush();            // 400..599：own sid → 归一 null，常规游标 400
+        head(800, 999, 800); await flush();       // gap=800
+        nextByCursor[800] = 300;                  // gap 页的 next 落到常规游标之下
+        fireScroll(12); await flush();            // gap 页 600..799（owner=本会话 id）
+        fireScroll(0); await flush(); await flush();
+        chk("reconnect-gap: a self-owned gap page never crosses the ordinary oldest cursor",
+            gapReqs.indexOf(300) < 0 && gapReqs.indexOf(400) >= 0,
+            "reqs=" + gapReqs.join(",") + " next=" + state.nextBeforeSeq
+            + " owner=" + state.nextOlderSession);
+      } finally {
+        globalThis.fetch = realFetch;
+        state.sessionId = "s1";
+      }
       console.log(fail===0 ? "ALL PASS" : fail+" FAILURES");
       imports.system.exit(0);
     }
@@ -15368,6 +15927,8 @@ main();
    .replace("MODE === 'connector'", 'true' if MODE == 'connector' else 'false') \
    .replace("MODE === 'usage-dashboard'", 'true' if MODE == 'usage-dashboard' else 'false') \
    .replace("MODE === 'composer-history'", 'true' if MODE == 'composer-history' else 'false') \
+   .replace("MODE === 'older-order'", 'true' if MODE == 'older-order' else 'false') \
+   .replace("MODE === 'reconnect-gap'", 'true' if MODE == 'reconnect-gap' else 'false') \
    .replace("MODE === 'markdown'", 'true' if MODE == 'markdown' else 'false') \
    .replace("MODE === 'open'", 'true' if MODE == 'open' else 'false') \
    .replace("MODE === 'waiting-input'", 'true' if MODE == 'waiting-input' else 'false') \
@@ -15968,6 +16529,10 @@ if not (_usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_r
     sys.exit(1)
 
 
+if MODE == 'older-order':
+    sys.exit(0 if "ALL PASS" in r.stdout + r.stderr else 1)
+if MODE == 'reconnect-gap':
+    sys.exit(0 if "ALL PASS" in r.stdout + r.stderr else 1)
 if MODE == 'connector':
     sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _task_card_indent_ok and _task_connector_ok else 1)
 if MODE == 'header':
