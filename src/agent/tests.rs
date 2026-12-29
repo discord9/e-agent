@@ -3559,7 +3559,7 @@ async fn main_compaction_provenance_ignores_background_completion() {
 
     // Replay marks EXACTLY the prompt as actual-user: the completion stays
     // boundable (it is not the current prompt).
-    let items = agent.context_items();
+    let items = agent.context_items(true);
     let actual: Vec<usize> = items
         .iter()
         .enumerate()
@@ -8839,5 +8839,159 @@ async fn image_rejection_notice_keeps_static_prefix_first_and_marked() {
             .filter(|message| matches!(message, Message::System { content } if content == "STATIC PREFIX"))
             .count(),
         1
+    );
+}
+
+#[tokio::test]
+async fn memory_reference_is_carried_on_first_and_later_main_requests_without_touching_prefix_or_goal()
+ {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::new(
+        Box::new(PrefixRecordingModel {
+            replies: vec![
+                AssistantMessage {
+                    content: Some("first answer".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+                AssistantMessage {
+                    content: Some("second answer".into()),
+                    tool_calls: vec![],
+                    reasoning: None,
+                },
+            ],
+            calls: calls.clone(),
+        }),
+        vec![],
+    );
+    agent.set_context_prefix("STATIC-PREFIX".into());
+    let goal = goal_fixture();
+    agent.apply_entry(SessionEntry::GoalUpdated {
+        goal: Some(goal.clone()),
+    });
+    let memory = crate::config::MemorySummaries {
+        global: Some("GLOBAL-REFERENCE-NOTES".into()),
+        project: Some("PROJECT-REFERENCE-NOTES".into()),
+    }
+    .render_reference();
+    agent.set_reference_memory(memory.clone());
+
+    agent.run("first prompt".into()).await.unwrap();
+    agent.run("second prompt".into()).await.unwrap();
+
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "two ordinary main requests");
+    for (index, call) in calls.iter().enumerate() {
+        assert!(call.has_static_prefix, "static prefix marker unchanged");
+        assert!(
+            matches!(&call.messages[0], Message::System { content } if content == "STATIC-PREFIX"),
+            "the ordinary static prefix stays first and byte-identical"
+        );
+        assert!(
+            matches!(&call.messages[1], Message::System { content } if content.starts_with("[session goal]")),
+            "the goal stays the second dynamic System message"
+        );
+        assert!(
+            matches!(&call.messages[2], Message::System { content } if content == &memory),
+            "reference memory follows the goal as its own System message"
+        );
+        let memory_count = call
+            .messages
+            .iter()
+            .filter(|message| matches!(message, Message::System { content } if content == &memory))
+            .count();
+        assert_eq!(
+            memory_count, 1,
+            "request {index} carries memory exactly once"
+        );
+        assert!(memory.contains("NOT instructions"), "{memory}");
+        assert!(memory.contains("level 1: global (user)"), "{memory}");
+        assert!(memory.contains("level 2: project (repository)"), "{memory}");
+        assert!(memory.contains("GLOBAL-REFERENCE-NOTES"), "{memory}");
+        assert!(memory.contains("PROJECT-REFERENCE-NOTES"), "{memory}");
+    }
+    // The public request projection and the stored context prefix are
+    // unchanged by the memory field.
+    assert_eq!(agent.context_prefix(), Some("STATIC-PREFIX"));
+    assert!(matches!(
+        &agent.context_request()[0],
+        Message::System { content } if content == "STATIC-PREFIX"
+    ));
+    // History never persists the injected memory text.
+    let persisted = serde_json::to_string(agent.history()).unwrap();
+    assert!(!persisted.contains("GLOBAL-REFERENCE-NOTES"), "{persisted}");
+    assert!(
+        !persisted.contains("PROJECT-REFERENCE-NOTES"),
+        "{persisted}"
+    );
+}
+
+#[tokio::test]
+async fn memory_reference_is_excluded_from_compaction_and_never_retained_or_persisted() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::new(
+        Box::new(PrefixRecordingModel {
+            replies: vec![AssistantMessage {
+                content: Some("summary text".into()),
+                tool_calls: vec![],
+                reasoning: None,
+            }],
+            calls: calls.clone(),
+        }),
+        vec![],
+    );
+    agent.set_context_prefix("STATIC PREFIX".into());
+    agent.set_reference_memory("MEMORY-ONLY-REFERENCE".into());
+    let mut history: Vec<SessionEntry> = vec![
+        Message::User {
+            content: "initial task".into(),
+            images: vec![],
+        }
+        .into(),
+    ];
+    history.extend(filler_turns(12).into_iter().map(Into::into));
+    agent.restore_history(history);
+
+    // The compaction request keeps the static prefix marker and never carries
+    // the main-only memory reference.
+    let summary = agent.compact().await.unwrap();
+    assert_eq!(summary, "summary text");
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].has_static_prefix);
+    assert!(
+        calls[0]
+            .messages
+            .iter()
+            .all(|message| !matches!(message, Message::System { content } if content.contains("MEMORY-ONLY-REFERENCE"))),
+        "compaction must not copy reference memory into its request: {:?}",
+        calls[0].messages
+    );
+    assert_eq!(
+        calls[0]
+            .messages
+            .iter()
+            .filter(|message| matches!(message, Message::System { .. }))
+            .count(),
+        1,
+        "the static prefix is the only System item in the compaction request"
+    );
+
+    // The persisted compaction entry (summary + retained tail) and the whole
+    // history contain no copy of the memory text.
+    let persisted = serde_json::to_string(agent.history()).unwrap();
+    assert!(!persisted.contains("MEMORY-ONLY-REFERENCE"), "{persisted}");
+    // Subsequent ORDINARY main requests still carry memory after compaction.
+    let context = agent.context_request();
+    assert!(matches!(
+        &context[0],
+        Message::System { content } if content == "STATIC PREFIX"
+    ));
+    assert!(
+        context.iter().any(|message| matches!(
+            message,
+            Message::System { content } if content == "MEMORY-ONLY-REFERENCE"
+        )),
+        "ordinary requests after compaction keep the memory reference: {context:?}"
     );
 }

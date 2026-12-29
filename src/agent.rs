@@ -1895,6 +1895,13 @@ pub struct Agent {
     /// Workspace and server instructions prepended to every model call.
     /// Not persisted in sessions.
     context_prefix: Option<String>,
+    /// Read-only user memory summaries for the MAIN session (already labeled
+    /// by level, reference material not instructions). Projected into every
+    /// ordinary provider request as its own system message after the context
+    /// prefix and goal, never into compaction requests/summaries and never
+    /// persisted. Not part of `context_prefix` or `RequestHead`, so subagents
+    /// and forks never inherit it by construction.
+    reference_memory: Option<String>,
     /// Role-derived directive injected into compacted summary projections.
     /// Not persisted in sessions.
     compaction_reminder: Option<String>,
@@ -1988,6 +1995,7 @@ impl Agent {
             context_window: None,
             auto_compacted: false,
             context_prefix: None,
+            reference_memory: None,
             compaction_reminder: None,
             goal: None,
             goal_cleared: false,
@@ -2114,6 +2122,12 @@ impl Agent {
 
     pub(crate) fn context_prefix(&self) -> Option<&str> {
         self.context_prefix.as_deref()
+    }
+
+    /// Extra system reference material for this agent's ordinary provider
+    /// requests (see the field docs). Not persisted in sessions.
+    pub(crate) fn set_reference_memory(&mut self, text: String) {
+        self.reference_memory = Some(text);
     }
 
     pub(crate) fn compaction_reminder_text(&self) -> Option<&str> {
@@ -2632,7 +2646,7 @@ impl Agent {
     /// [`Self::context_request`]; `prepare_compaction` keeps this full view
     /// for its retained tail and slices the bounded copy for the request.
     pub fn context(&self) -> Vec<Message> {
-        self.repaired_items()
+        self.repaired_items(true)
             .into_iter()
             .map(|item| item.message)
             .collect()
@@ -2651,7 +2665,7 @@ impl Agent {
     /// prompt gets no exemption: it is bounded like any other located field
     /// (the full text stays durable and retrievable via `read_output`).
     pub fn context_request(&self) -> Vec<Message> {
-        self.repaired_items()
+        self.repaired_items(true)
             .into_iter()
             // An undelivered completion is persisted and displayed, but the
             // provider request must not contain it before its batch turn.
@@ -2662,16 +2676,19 @@ impl Agent {
 
     /// [`Self::context_items`] with tool-call pairing repaired (the same
     /// `repair_tool_pairs` pass, item-aware so the located metadata stays
-    /// aligned with the surviving messages).
-    fn repaired_items(&self) -> Vec<ContextItem> {
-        repair_item_pairs(self.context_items())
+    /// aligned with the surviving messages). `include_memory` is false only
+    /// for the compaction request projection: read-only reference memory is
+    /// carried on ordinary main requests, never summarized/copied into a
+    /// compaction entry or retained tail.
+    fn repaired_items(&self, include_memory: bool) -> Vec<ContextItem> {
+        repair_item_pairs(self.context_items(include_memory))
     }
 
     /// One item per provider message, in context order, carrying the
     /// located key of the source entry (when one exists), the eligible
     /// field, the never-bounded message prefix, and the actual-user flag
     /// that marks real user prompts (compaction provenance).
-    fn context_items(&self) -> Vec<ContextItem> {
+    fn context_items(&self, include_memory: bool) -> Vec<ContextItem> {
         let mut items = Vec::new();
         if let Some(prefix) = &self.context_prefix {
             items.push(ContextItem::system(Message::System {
@@ -2690,6 +2707,15 @@ impl Agent {
         } else if self.goal_cleared {
             items.push(ContextItem::system(Message::System {
                 content: "[session goal]\nnone (cleared)".into(),
+            }));
+        }
+        // Reference memory follows the static prefix and goal as its own
+        // system message, so neither the ordinary static-prefix marker nor
+        // the goal projection changes. It is request-layer only: never part
+        // of history and excluded from the compaction projection below.
+        if include_memory && let Some(memory) = &self.reference_memory {
+            items.push(ContextItem::system(Message::System {
+                content: memory.clone(),
             }));
         }
         items.extend(Self::history_items(
@@ -3085,7 +3111,7 @@ impl Agent {
         // after it) and delivered later by their own batch turn. Compaction
         // is never blocked by a pending report.
         let items: Vec<ContextItem> = self
-            .repaired_items()
+            .repaired_items(false)
             .into_iter()
             .filter(|item| item.model_visible)
             .collect();
