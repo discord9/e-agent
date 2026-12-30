@@ -187,6 +187,13 @@
     <textarea id="promptInput" rows="1" aria-labelledby="promptLabel" placeholder="输入消息：Enter 发送，Shift+Enter 换行…" title="支持斜杠命令：/compact 压缩上下文；/rename &lt;标题&gt; 重命名（留空可清除）；/btw &lt;问题&gt; 旁路子代理；/goal set &lt;目标&gt; 设置 goal；/goal continue [10R|10r|100T|100000t|100000|10k|500m|2b]（r/R 回合，t/T/数字 token，k/m/b 千/百万/十亿 token，大小写兼容，空 不限；token 为净新增 Token 预算（估算），不重复扣历史上下文、不是 API 账单）"></textarea>
     <input id="imageInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
     <div class="composer-foot">
+      <!-- 模型入口：当前会话的模型（+ 本页面运行期已知的供应商/临时标记）。
+           点开选择器；临时选择只改运行中的会话，重启/恢复后回到配置模型。 -->
+      <button id="modelPickBtn" class="model-pick" type="button" aria-haspopup="dialog"
+              aria-controls="modelPanel" aria-expanded="false" title="切换当前会话的模型" hidden>
+        <span id="modelPickLabel" class="model-pick-label">模型</span>
+        <span id="modelPickBadge" class="model-badge" hidden>临时</span>
+      </button>
       <div id="composerMeta" class="composer-meta" hidden></div>
       <div class="composer-actions">
         <button id="imageBtn" type="button" title="添加图片（支持多选和粘贴截图）" aria-label="添加图片">＋图片</button>
@@ -195,6 +202,20 @@
       </div>
     </div>
   </div>
+  <!-- 模型选择器浮层（models.js）：当前会话 + 已配置模型列表、浏览供应商（显式
+       加载/刷新，可手填含斜杠的模型 ID）、可选 effort/context_window、在本会话
+       使用。切换供应商或无法确认当前供应商时先确认历史传输；取消/关闭不发请求。 -->
+  <div id="modelBackdrop" class="model-backdrop" hidden></div>
+  <section id="modelPanel" class="model-panel" role="dialog" aria-modal="true"
+           aria-labelledby="modelPanelTitle" tabindex="-1" hidden>
+    <header class="model-panel-head">
+      <button id="modelBackBtn" class="model-icon-btn" type="button" aria-label="返回" title="返回" hidden>←</button>
+      <h2 id="modelPanelTitle" class="model-panel-title" tabindex="-1">选择模型</h2>
+      <button id="modelCloseBtn" class="model-icon-btn" type="button" aria-label="关闭（Esc）" title="关闭（Esc）">×</button>
+    </header>
+    <div id="modelStatus" class="model-status" role="status" aria-live="polite" hidden></div>
+    <div id="modelPanelBody" class="model-panel-body"></div>
+  </section>
 </main>
 
 <!-- ============ 用量仪表盘（独立视图，不改变聊天会话状态） ============ -->

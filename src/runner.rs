@@ -7,7 +7,7 @@ use crate::{
         ToolCall, ToolOutput, ToolSpec, is_poll_guard_terminate, poll_guard_fired,
         tool_error_content,
     },
-    model::{ImageRejection, image_rejection},
+    model::{ConfiguredModel, ImageRejection, image_rejection},
     poll_score::{Notice, PollWatch},
     session_store::{LocatedKey, SessionStore},
 };
@@ -695,9 +695,10 @@ pub enum SessionCommand {
     Cancel,
     Compact,
     /// Runtime model switch (web/TUI `/model <profile>`): the caller
-    /// resolves the profile to a concrete model and its context window;
-    /// the runner installs both on the agent together and remembers the
-    /// profile as the session's live routing identity.
+    /// resolves the profile to a concrete model and its context window.
+    /// Admission (`SessionHandle::try_switch_model`) publishes the routing
+    /// identity; the runner installs the model and window together, plus a
+    /// clone snapshot of the installed model for `fork`.
     SwitchModel {
         profile: String,
         model: Box<dyn Model>,
@@ -827,6 +828,21 @@ pub struct WebReplayEvent {
     pub head_boundary: Option<usize>,
 }
 
+/// A runtime `/model` switch as INSTALLED on this session: a clone snapshot
+/// of the concrete model that was actually installed plus its context window.
+/// The snapshot is authoritative — a fork re-installs it and never rebuilds
+/// the model from a profile name, which config hot-reload may have changed
+/// (same name, different provider/wire). The admitted identity lives
+/// separately in `Shared::admitted_model`.
+#[derive(Clone)]
+pub struct LiveModel {
+    pub context_window: Option<u64>,
+    /// The installed configured model, when it could be snapshotted. `None`
+    /// for scripted/test models: a fork after such a switch fails closed
+    /// (there is nothing to re-install).
+    pub snapshot: Option<ConfiguredModel>,
+}
+
 struct Shared {
     log: Vec<LogEvent>,
     history_boundary: usize,
@@ -875,11 +891,18 @@ struct Shared {
     /// Live Goal continuation projection mirrored from the runner. Pure
     /// process-local state; never part of the goal revision or model context.
     goal_continuation: crate::agent::GoalContinuation,
-    /// The session's live routing identity — `(profile key, context window)`
-    /// installed by a runtime `/model` switch — or `None` while the startup
-    /// model still applies. Fork admission reads it so a forked child never
-    /// inherits the model captured when the parent was built.
-    live_model: Option<(String, Option<u64>)>,
+    /// The session's installed model — snapshot plus context window —
+    /// published by the last APPLIED runtime `/model` switch, or `None` while
+    /// the startup model still applies. A `fork` delegate reads it so the
+    /// child re-installs the parent's CURRENT model, never the one captured
+    /// when the parent was built.
+    live_model: Option<LiveModel>,
+    /// The identity admitted by the LAST successfully enqueued runtime
+    /// `/model` switch — `(profile key, temporary)` — or `None` while the
+    /// startup model applies. Written only when the command was accepted, so
+    /// a closed session never records a switch the runner will not apply;
+    /// the web session list reads it instead of keeping its own lock.
+    admitted_model: Option<(String, bool)>,
     /// Goal-admission state only: ids of this session's own live
     /// `delegate`/btw children whose completion is not durably committed yet.
     /// Registered at spawn (before the wrapper's work runs) and released only
@@ -1131,12 +1154,12 @@ impl WeakSessionHandle {
         true
     }
 
-    /// The session's live model identity — `(profile key, context window)`
-    /// installed by the last runtime `/model` switch — or `None` while the
-    /// startup model still applies. A `fork` delegate reads it so the child
-    /// runs and reports the parent's CURRENT model, never the one captured
-    /// when the parent was built.
-    pub fn live_model(&self) -> Option<(String, Option<u64>)> {
+    /// The session's installed model — a clone snapshot of the concrete
+    /// configured model plus its context window — or `None` while the startup
+    /// model still applies. A `fork` delegate reads it so the child runs on
+    /// the parent's CURRENT model, never the one captured when the parent was
+    /// built.
+    pub fn live_model(&self) -> Option<LiveModel> {
         self.shared.upgrade()?.lock().unwrap().live_model.clone()
     }
 
@@ -1570,30 +1593,56 @@ impl SessionHandle {
             shared.commands_open = false;
         }
     }
-    /// Switch the session's model and context window at runtime. The caller
-    /// resolves the profile (web/TUI `/model`); the runner installs both from
-    /// its next call on.
-    pub fn switch_model(&self, profile: &str, model: Box<dyn Model>, context_window: Option<u64>) {
+    /// Admit a runtime model switch on the command channel, returning
+    /// whether the command was accepted. ONLY an admitted switch updates the
+    /// session's admitted identity and image-admission capability, under the
+    /// same lock that ordered the send; a failed send leaves both untouched.
+    /// `temporary` marks a temporary provider/model selection (as opposed to
+    /// a configured `[models]` profile) for the web session list.
+    pub(crate) fn try_switch_model(
+        &self,
+        profile: &str,
+        model: Box<dyn Model>,
+        context_window: Option<u64>,
+        temporary: bool,
+    ) -> bool {
+        let profile = profile.to_owned();
         let supports_vision = model.supports_vision();
         let mut shared = self.shared.lock().unwrap();
-        if shared.commands_open
+        let admitted = shared.commands_open
             && !self.commands.is_closed()
             && self
                 .commands
                 .send(SessionCommand::SwitchModel {
-                    profile: profile.to_owned(),
+                    profile: profile.clone(),
                     model,
                     context_window,
                 })
-                .is_ok()
-        {
+                .is_ok();
+        if admitted {
             // Admission sees the new model's vision capability before the
             // runner processes the switch (same FIFO channel ordering keeps
             // a following image prompt behind it).
+            shared.admitted_model = Some((profile, temporary));
             shared.supports_vision = supports_vision;
         } else if shared.commands_open {
             shared.commands_open = false;
         }
+        admitted
+    }
+
+    /// The routing identity admitted by the last successfully enqueued
+    /// `/model` switch — `(profile key, temporary)` — or `None` while the
+    /// startup model applies. Read by the web session list.
+    pub(crate) fn admitted_model(&self) -> Option<(String, bool)> {
+        self.shared.lock().unwrap().admitted_model.clone()
+    }
+
+    /// Switch the session's model and context window at runtime. The caller
+    /// resolves the profile (web/TUI `/model`); the runner installs both from
+    /// its next call on.
+    pub fn switch_model(&self, profile: &str, model: Box<dyn Model>, context_window: Option<u64>) {
+        self.try_switch_model(profile, model, context_window, false);
     }
     /// Wake this session's PR/issue watcher for one ORDINARY poll ("check
     /// now"). The request rides the existing steering command channel; the
@@ -1810,6 +1859,7 @@ pub(crate) fn session_test_channel() -> (
         goal: None,
         goal_continuation: crate::agent::GoalContinuation::off(),
         live_model: None,
+        admitted_model: None,
         goal_children: std::collections::HashSet::new(),
         // Test channel has no model; admit image prompts so HTTP/queue tests
         // exercise their transport without a real runner.
@@ -2350,6 +2400,7 @@ impl SessionRunner {
             goal,
             goal_continuation: crate::agent::GoalContinuation::off(),
             live_model: None,
+            admitted_model: None,
             goal_children: std::collections::HashSet::new(),
             supports_vision: agent.supports_vision(),
         }));
@@ -4042,25 +4093,33 @@ impl SessionRunner {
                 Steering::None
             }
             SessionCommand::SwitchModel {
-                profile,
                 model,
                 context_window,
+                ..
             } => {
+                // Snapshot BEFORE installing: the exact configured model this
+                // command carries is what a fork must re-install later. The
+                // command's profile name is not enough — config hot-reload
+                // can re-point it at another provider/wire.
+                let snapshot = model.configured_snapshot();
                 // Instant, not queued: the new model applies to the next
                 // model call (a call already in flight keeps its model).
                 self.agent.set_model(model, context_window);
                 // A different model sees a different context: the rounds the
                 // wait detectors were citing no longer exist for it.
                 self.poll_watch.invalidate();
-                // The live routing identity a fork child must inherit; the
-                // request head captured at build time is stale from here on.
+                // The installed model a fork child must inherit; the request
+                // head captured at build time is stale from here on.
                 // `shared.supports_vision` is deliberately NOT written here:
                 // every entry updates it when the switch is successfully
                 // enqueued, and applying an older command must never
                 // overwrite a newer enqueued model's capability. Admission /
                 // consumption checks use that latest enqueued value, while
                 // the commit gate checks the actually installed model.
-                self.shared.lock().unwrap().live_model = Some((profile, context_window));
+                self.shared.lock().unwrap().live_model = Some(LiveModel {
+                    context_window,
+                    snapshot,
+                });
                 Steering::None
             }
             SessionCommand::Cancel => {
@@ -4401,10 +4460,14 @@ impl SessionRunner {
         for command in pending {
             match command {
                 SessionCommand::SwitchModel {
-                    profile,
                     model,
                     context_window,
+                    ..
                 } => {
+                    // Same snapshot-before-install rule as the idle intake
+                    // path: the fork must re-install this exact configured
+                    // model, not its re-resolved profile name.
+                    let snapshot = model.configured_snapshot();
                     self.agent.set_model(model, context_window);
                     // A different model sees a different context: the rounds
                     // the detectors were citing no longer exist for it, so
@@ -4413,7 +4476,10 @@ impl SessionRunner {
                     // already tracks the newest successfully enqueued switch
                     // and an older buffered command must not overwrite it.
                     self.poll_watch.invalidate();
-                    self.shared.lock().unwrap().live_model = Some((profile, context_window));
+                    self.shared.lock().unwrap().live_model = Some(LiveModel {
+                        context_window,
+                        snapshot,
+                    });
                 }
                 other => deferred.push(other),
             }

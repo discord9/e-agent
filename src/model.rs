@@ -100,6 +100,12 @@ impl Model for ConfiguredModel {
         }
     }
 
+    /// The smallest representable snapshot: a clone of this configured model
+    /// (wire, effort, flags). Window is not part of the model.
+    fn configured_snapshot(&self) -> Option<Self> {
+        Some(self.clone())
+    }
+
     async fn complete(
         &mut self,
         messages: &[Message],

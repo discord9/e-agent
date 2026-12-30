@@ -694,20 +694,73 @@ impl SessionFactory {
         )
     }
 
-    /// Resolve a model profile by name at FORK time — the `fork` delegate's
-    /// child runs on the parent's current model, so a parent `/model <profile>`
-    /// switch (which only updates the live agent) must not leave the child on
-    /// the build-time model. `None` when the profile cannot be resolved (no
-    /// config, unknown profile); the fork then fails closed instead of
-    /// silently using the stale model. The effort level is the profile's own
-    /// configured default: the live identity carries the profile name only.
-    pub fn fork_model_resolver(&self) -> crate::delegate::ForkModelSource {
-        let reloadable = self.reloadable.clone();
-        let base_url = self.base_url.clone();
-        let model = self.model.clone();
-        Arc::new(move |profile: &str| {
-            resolve_profile_from(&reloadable, base_url.clone(), model.clone(), profile, None).ok()
-        })
+    /// Resolve a temporary model for the web model picker from a provider
+    /// name plus a RAW wire model id (which may contain `/`).
+    ///
+    /// This never applies the process's `--base-url`/`--model` overrides and
+    /// never looks at `[models]`: a raw id equal to a configured profile key
+    /// keeps its own wire model instead of inheriting that profile. The
+    /// provider still has to be configured globally and follows the normal
+    /// credential rules ([`Config::resolve_temporary_model`]), so startup,
+    /// `/model` profile switching and role routing keep their existing
+    /// validation.
+    pub fn resolve_temporary_model(
+        &self,
+        provider: &str,
+        model: &str,
+        effort: Option<EffortOverride>,
+        context_window: Option<u64>,
+    ) -> anyhow::Result<(ConfiguredModel, Option<u64>)> {
+        let config = self
+            .reloadable
+            .read()
+            .unwrap()
+            .config
+            .clone()
+            .ok_or_else(|| anyhow!("no config file; cannot resolve a temporary model"))?;
+        let mut resolved = config.resolve_temporary_model(provider, model, context_window)?;
+        if let Some(effort) = effort {
+            resolved.reasoning_effort = match effort {
+                EffortOverride::Default => resolved.reasoning_effort,
+                EffortOverride::Omit => None,
+                EffortOverride::Literal(value) => Some(value),
+            };
+        }
+        let context_window = resolved.context_window;
+        let model = configured_model(resolved, AuthSource::Lazy(&self.reloadable), None, None)?;
+        Ok((model, context_window))
+    }
+
+    /// Resolve exactly one configured provider for on-demand model
+    /// discovery (`GET /models` probing). Only this provider's credential
+    /// source is read; the returned [`crate::config::ProviderAccount`] is
+    /// for the server's internal request and must not be serialized or
+    /// logged.
+    pub fn discovery_provider(
+        &self,
+        provider: &str,
+    ) -> anyhow::Result<crate::config::ProviderAccount> {
+        let config = self
+            .reloadable
+            .read()
+            .unwrap()
+            .config
+            .clone()
+            .ok_or_else(|| anyhow!("no config file; cannot resolve provider `{provider}`"))?;
+        config.discovery_provider(provider)
+    }
+
+    /// Configured provider names plus whether each supports model discovery,
+    /// for the web picker. Reads no credential (see
+    /// [`crate::config::Config::discovery_providers`]).
+    pub fn discovery_providers(&self) -> Vec<(String, bool)> {
+        self.reloadable
+            .read()
+            .unwrap()
+            .config
+            .as_ref()
+            .map(crate::config::Config::discovery_providers)
+            .unwrap_or_default()
     }
 
     /// Every switchable model profile name (`[models]` keys + `[roles]`
@@ -1233,8 +1286,7 @@ impl SessionFactory {
         }));
         // A forked child runs on the parent's CURRENT model: after a runtime
         // `/model` switch the request head above is stale, so the fork asks
-        // the runner for its live identity and re-resolves that profile here.
-        delegate = delegate.with_fork_model_source(self.fork_model_resolver());
+        // the runner for its installed snapshot.
         let subagent_sessions = delegate.sessions();
         tools.push(Box::new(crate::delegate::SendMessage::parent(
             subagent_sessions.clone(),

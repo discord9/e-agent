@@ -3372,3 +3372,230 @@
     .notify-popover-head { flex-wrap: wrap; }
     .notify-updated { margin-left: 0; }
   }
+
+  /* ============ 模型选择器（composer 模型入口 + 浮层） ============ */
+  /* 入口：模型 · <model> [/ <provider>] + 临时徽标；过长时只省略入口文字，
+     完整的 model/供应商在 title 里。 */
+  .model-pick {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 45%;
+    min-height: 24px;
+    padding: 1px 6px;
+    font-size: 11px;
+    line-height: 1.5;
+    color: var(--base01);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 4px;
+  }
+  .model-pick:hover:not(:disabled) {
+    color: var(--base02);
+    background: var(--base2);
+    border-color: var(--base1);
+  }
+  .model-pick-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .model-badge {
+    flex: 0 0 auto;
+    padding: 0 4px;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.5;
+    color: var(--status-yellow);
+    background: rgba(181, 137, 0, 0.14);
+    border-radius: 3px;
+  }
+
+  /* 浮层：桌面贴在 composer 上方（左下），窄屏贴底整宽（见下面的媒体查询）。
+     面板自身纵向滚动，浮层外的消息区不跟着滚。 */
+  .model-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 90;
+    background: rgba(0, 43, 54, 0.22);
+  }
+  .model-panel {
+    position: fixed;
+    left: 14px;
+    right: auto;
+    bottom: 84px;
+    z-index: 91;
+    display: flex;
+    flex-direction: column;
+    width: min(460px, calc(100vw - 28px));
+    max-height: min(72vh, calc(100dvh - 104px));
+    background: var(--base3);
+    border: 1px solid var(--base1);
+    border-radius: 6px;
+    box-shadow: 0 6px 24px rgba(0, 43, 54, 0.22);
+  }
+  /* 没有会话时 composer 自己也隐藏：浮层一起消失，切 workspace 后不会残留。 */
+  #chatView.no-session .model-backdrop,
+  #chatView.no-session .model-panel { display: none !important; }
+  .model-panel-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 0 0 auto;
+    padding: 6px 8px;
+    background: var(--base2);
+    border-bottom: 1px solid var(--base1);
+  }
+  .model-panel-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--base02);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .model-icon-btn {
+    flex: 0 0 auto;
+    min-width: 26px;
+    min-height: 26px;
+    padding: 0 6px;
+    font-size: 14px;
+    line-height: 1;
+    background: transparent;
+    border-color: transparent;
+  }
+  .model-status {
+    flex: 0 0 auto;
+    padding: 5px 10px;
+    font-size: 12px;
+    color: var(--base01);
+    background: var(--base2);
+    border-bottom: 1px solid var(--base1);
+    overflow-wrap: anywhere;
+  }
+  .model-status.error { color: var(--status-red); }
+  .model-panel-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 10px;
+    overflow-y: auto;
+  }
+  .model-current {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding-left: 8px;
+    border-left: 3px solid var(--cyan);
+  }
+  .model-current-label { font-size: 11px; color: var(--base01); }
+  .model-current-line {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--base02);
+    overflow-wrap: anywhere;
+  }
+  .model-current-provider { font-size: 11px; font-weight: 400; color: var(--base01); }
+  .model-input {
+    width: 100%;
+    min-height: 30px;
+    padding: 4px 8px;
+    font-family: inherit;
+    font-size: 13px;
+    color: var(--base02);
+    background: var(--base3);
+    border: 1px solid var(--base1);
+    border-radius: 4px;
+  }
+  .model-input:focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+  .model-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .model-field-label { font-size: 11px; color: var(--base01); }
+  .model-field-row, .model-two { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
+  .model-field-row > .model-field { flex: 1 1 140px; }
+  .model-two > .model-field { flex: 1 1 120px; }
+  .model-section-title { margin: 2px 0 0; font-size: 12px; font-weight: 600; color: var(--base01); }
+  .model-hint { margin: 0; font-size: 11px; line-height: 1.5; color: var(--base01); overflow-wrap: anywhere; }
+  .model-hint.error { color: var(--status-red); }
+  .model-rows, .model-manual {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--base1);
+    border-radius: 4px;
+  }
+  .model-rows:empty, .model-manual:empty { display: none; }
+  .model-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 36px;
+    padding: 5px 8px;
+    font-size: 13px;
+    text-align: left;
+    color: var(--base02);
+    background: transparent;
+    border: 0;
+    border-bottom: 1px solid var(--base1);
+    border-radius: 0;
+  }
+  .model-rows > .model-row:last-child,
+  .model-manual > .model-row:last-child { border-bottom: 0; }
+  .model-row:hover:not(:disabled), .model-row:focus-visible {
+    color: var(--base02);
+    background: var(--base2);
+  }
+  .model-row.current { background: rgba(38, 139, 210, 0.10); }
+  .model-row-main { display: flex; flex-direction: column; gap: 1px; flex: 1 1 auto; min-width: 0; }
+  /* 模型 ID / 配置名可能很长且含斜杠：任意位置换行，不省略、不裁切。 */
+  .model-row-name { font-weight: 600; overflow-wrap: anywhere; }
+  .model-row-sub { font-size: 11px; font-weight: 400; color: var(--base01); overflow-wrap: anywhere; }
+  .model-row-flag { flex: 0 0 auto; font-size: 12px; color: var(--base01); }
+  .model-row.manual .model-row-name { color: var(--blue); }
+  .model-actions {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    margin-top: auto;
+  }
+  .model-btn { min-height: 32px; padding: 4px 10px; font-size: 12px; }
+  .model-warn {
+    padding: 6px 8px;
+    border-left: 3px solid var(--status-yellow);
+    background: rgba(181, 137, 0, 0.12);
+    font-size: 12px;
+    color: var(--base02);
+  }
+  .model-warn-text { margin: 0 0 6px; overflow-wrap: anywhere; }
+  .model-ack { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; }
+  .model-ack input { flex: 0 0 auto; width: auto; margin: 2px 0 0; }
+
+  @media (max-width: 640px) {
+    /* 窄屏：贴底整宽面板；输入框 ≥16px 防 iOS 聚焦缩放；安全区内边距。 */
+    .model-backdrop { background: rgba(0, 43, 54, 0.32); }
+    .model-panel {
+      left: 0;
+      right: 0;
+      bottom: 0;
+      width: 100%;
+      max-width: 100%;
+      max-height: 88dvh;
+      border-radius: 12px 12px 0 0;
+    }
+    .model-panel-body { padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+    .model-input { font-size: 16px; }
+    .model-pick { max-width: 50%; }
+    .model-actions > .model-btn { flex: 1 1 auto; min-height: 40px; }
+  }

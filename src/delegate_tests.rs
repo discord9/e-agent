@@ -535,10 +535,22 @@ async fn successful_model_n(answer: &str, requests: usize) -> String {
 /// Like `successful_model`, but also captures the full HTTP request body so
 /// tests can assert on the wire `tools` array and the system prompt.
 async fn capturing_model() -> (String, Arc<Mutex<Vec<u8>>>) {
+    let (url, captured, release) = gated_capturing_model().await;
+    // The permit is stored even before the server awaits `notified()`.
+    release.notify_one();
+    (url, captured)
+}
+
+/// Like [`capturing_model`], but the reply waits for `release`: the caller
+/// can inspect the live child session (its window/model metadata) while the
+/// fork is still in flight instead of racing the completion cleanup.
+async fn gated_capturing_model() -> (String, Arc<Mutex<Vec<u8>>>, Arc<Notify>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let captured = Arc::new(Mutex::new(Vec::new()));
+    let release = Arc::new(Notify::new());
     let captured_clone = captured.clone();
+    let release_clone = release.clone();
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
@@ -564,6 +576,7 @@ async fn capturing_model() -> (String, Arc<Mutex<Vec<u8>>>) {
         stream.read_exact(&mut rest).await.unwrap();
         request.extend_from_slice(&rest);
         *captured_clone.lock().unwrap() = request;
+        release_clone.notified().await;
 
         let body = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
             .to_string();
@@ -573,7 +586,7 @@ async fn capturing_model() -> (String, Arc<Mutex<Vec<u8>>>) {
         );
         stream.write_all(response.as_bytes()).await.unwrap();
     });
-    (format!("http://{address}"), captured)
+    (format!("http://{address}"), captured, release)
 }
 
 /// Like [`capturing_model`], and it also snapshots how many tasks the shared
@@ -5113,11 +5126,7 @@ async fn fork_runs_on_the_parents_live_model_after_a_switch() {
     let head = chat_model("http://127.0.0.1:1".into(), "stale-model");
     let (live_url, captured) = capturing_model().await;
     let live_model = chat_model(live_url, "test-model-2");
-    let resolved = live_model.clone();
-    let mut delegate = forking_delegate(&root, &fork_record(&root, "parent"), head)
-        .with_fork_model_source(Arc::new(move |profile: &str| {
-            (profile == "live-profile").then(|| (resolved.clone(), Some(64_000)))
-        }));
+    let mut delegate = forking_delegate(&root, &fork_record(&root, "parent"), head);
     let (sender, mut completions) = tokio::sync::mpsc::unbounded_channel();
     delegate.set_event_sender(sender);
     let (handle, parent_task) = parent_endpoint(&root, "parent");
@@ -5163,6 +5172,111 @@ async fn fork_runs_on_the_parents_live_model_after_a_switch() {
     drop(parent_task);
 }
 
+/// A model that is NOT a configured profile: nothing to snapshot, so a fork
+/// after a switch to it fails closed (there is nothing to re-install).
+struct OpaqueModel;
+
+#[async_trait]
+impl Model for OpaqueModel {
+    async fn complete(
+        &mut self,
+        _: &[Message],
+        _: &[ToolSpec],
+        _: Option<&mut (dyn for<'a> FnMut(ModelDeltaKind, &'a str) + Send)>,
+    ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        unreachable!("an opaque model is never called by a failing fork")
+    }
+}
+
+#[tokio::test]
+async fn fork_installs_the_parents_model_snapshot_not_a_reloaded_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    seed_fork_parent(&root, "parent");
+    // The head was built from the SAME profile name as the later switch, so
+    // only the installed snapshot — not the stale head, not a re-resolved
+    // profile — can supply the real wire model.
+    let mut head = chat_model("http://127.0.0.1:1".into(), "org/stale-wire");
+    head.display = Some("shared/profile".into());
+    // The parent switches to a temporary selection; the server holds the
+    // reply so the live child session can be inspected before it finishes.
+    let (live_url, captured, release) = gated_capturing_model().await;
+    let mut installed = chat_model(live_url, "org/installed-wire");
+    installed.display = Some("shared/profile".into());
+    match &mut installed.kind {
+        crate::model::ConfiguredModelKind::Chat(model) => {
+            model.reasoning_effort = Some("low".into())
+        }
+        crate::model::ConfiguredModelKind::Codex(_) => panic!("expected the chat wire"),
+    }
+    let mut delegate = forking_delegate(&root, &fork_record(&root, "parent"), head);
+    let (sender, mut completions) = tokio::sync::mpsc::unbounded_channel();
+    delegate.set_event_sender(sender);
+    let (handle, parent_task) = parent_endpoint(&root, "parent");
+    delegate.set_session_handle("parent", handle.clone());
+    handle.switch_model("shared/profile", Box::new(installed), Some(64_000));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while handle.downgrade().live_model().is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the parent runner never installed the live model"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    delegate
+        .execute(json!({
+            "task": "snapshot model work",
+            "fork": true,
+            "workspace": root.display().to_string()
+        }))
+        .await
+        .expect("the fork spawns");
+    // The registry metadata is written at spawn: the child must carry the
+    // switched WINDOW and the installed model's display identity.
+    let entry = loop {
+        if let Some((_, entry)) = delegate.sessions().list().first() {
+            break entry.clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the fork never registered a live session"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        entry.context_window,
+        Some(64_000),
+        "the fork must install the switched context window"
+    );
+    assert_eq!(
+        entry.model, "profile",
+        "the fork must report the installed model's display name"
+    );
+    release.notify_one();
+    let (status, output) = await_background_status(&mut completions).await;
+    assert_eq!(status.as_deref(), Some("completed"));
+    assert!(output.contains("done"), "child answered, got: {output}");
+    let request = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+    let body = request
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_owned())
+        .unwrap_or_else(|| request.clone());
+    assert!(
+        body.contains("\"model\":\"org/installed-wire\""),
+        "the fork must run on the installed wire model, got: {body}"
+    );
+    assert!(
+        !body.contains("org/stale-wire"),
+        "the fork must not run on the same-profile head, got: {body}"
+    );
+    assert!(
+        body.contains("\"reasoning_effort\":\"low\""),
+        "the fork must keep the installed effort, got: {body}"
+    );
+    drop(parent_task);
+}
+
 #[tokio::test]
 async fn fork_fails_closed_when_the_live_model_cannot_be_represented() {
     let temp = tempfile::tempdir().unwrap();
@@ -5174,11 +5288,7 @@ async fn fork_fails_closed_when_the_live_model_cannot_be_represented() {
     delegate.set_event_sender(sender);
     let (handle, parent_task) = parent_endpoint(&root, "parent");
     delegate.set_session_handle("parent", handle.clone());
-    handle.switch_model(
-        "unresolvable-profile",
-        Box::new(chat_model("http://127.0.0.1:1".into(), "other-model")),
-        None,
-    );
+    handle.switch_model("unresolvable-profile", Box::new(OpaqueModel), None);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while handle.downgrade().live_model().is_none() {
         assert!(

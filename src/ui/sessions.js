@@ -2754,6 +2754,11 @@ function renderChatSessionId(id) {
 }
 
 function updateComposerMeta() {
+  // composer 模型入口（models.js）：与 model·role 同源刷新——会话切换、
+  // workspace 切换、列表轮询都在这里同步。models.js 由 server.rs 拼在本文件
+  // 之后、sse.js 之前（与 test_harness.py 同一清单），调用时已定义；typeof
+  // 守卫只防御裁剪/旧拼接顺序，不承担加载时序。
+  if (typeof syncModelPicker === "function") syncModelPicker();
   const meta = els.composerMeta;
   if (!meta) return;
   const s = (state.lastList || []).find((x) => x.id === state.sessionId);
@@ -5354,7 +5359,7 @@ function sidebarTreeSig() {
       + JSON.stringify(list.map((s) => [
         s.id, s.title || "", s.label || "", s.status, s.busy ? 1 : 0, s.active === false ? 0 : 1,
         sidebarPending(snapshot, s) ? 1 : 0, s.entry_count ?? null, s.parent_session_id || "", s.pinned === true ? 1 : 0,
-        s.archived === true ? 1 : 0, s.model || "",
+        s.archived === true ? 1 : 0, s.model || "", s.model_kind || "",
         // PR/issue 行：url 是链接的身份（仓库 A 的 #47 换成仓库 B 的 #47 必须
         // 重绘，编号相同不等于同一条），kind 决定画不画。
         // 年龄和 tooltip **不进签名**：年龄是每一轮都在变的（观测时刻 + 现算），
@@ -6164,7 +6169,8 @@ function buildTreeRoot(s, kids, wsId) {
   row.append(toggle, dot, main);
   if (statusBadge) row.append(statusBadge);
   row.append(pin, archive);
-  row.title = (s.title || s.id) + " · " + countHint + (s.model ? " · " + s.model : "")
+  row.title = (s.title || s.id) + " · " + countHint
+    + (s.model ? " · " + s.model + (s.model_kind === "temporary" ? "（临时）" : "") : "")
     + (s.status === "WaitingInput" ? "（等待回答）" : s.busy ? "（处理中）" : "")
     + (hasRunningKids ? "（任务处理中）" : "");
   row.addEventListener("click", (ev) => {

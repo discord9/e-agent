@@ -26,8 +26,8 @@ use crate::agent::{Agent, AgentEvent, CompactionMode, Tool, ToolOutput, ToolSpec
 use crate::config::SessionBackend;
 use crate::model::ConfiguredModel;
 use crate::runner::{
-    IdlePolicy, SessionBootstrap, SessionHandle, SessionResult, SessionRunner, SessionStatus,
-    WeakSessionHandle,
+    IdlePolicy, LiveModel, SessionBootstrap, SessionHandle, SessionResult, SessionRunner,
+    SessionStatus, WeakSessionHandle,
 };
 use crate::session_store::SessionStore;
 use crate::tools::{BackgroundTasks, TaskExit, new_exit_slot};
@@ -479,12 +479,6 @@ pub type SubagentModelSource =
 pub type RoleModelSource =
     Arc<dyn Fn(&str) -> Option<(ConfiguredModel, Option<u64>)> + Send + Sync>;
 
-/// Live model resolver used by `fork`: resolves the parent's current model
-/// profile name to a concrete model plus context window, or `None` when the
-/// profile cannot be resolved (the fork then fails closed).
-pub type ForkModelSource =
-    Arc<dyn Fn(&str) -> Option<(ConfiguredModel, Option<u64>)> + Send + Sync>;
-
 /// Direct, live-only parent/child agent messaging. Endpoints are bound by a
 /// runner at construction time and are deliberately never reconstructed.
 pub struct SendMessage {
@@ -663,12 +657,6 @@ pub struct Delegate {
     /// Current live parent runner endpoint, installed after runner creation.
     parent_endpoint: Option<WeakSessionHandle>,
     fork_head: Option<Arc<dyn Fn() -> crate::session_factory::RequestHead + Send + Sync>>,
-    /// Live model resolver installed by the session factory: resolves a model
-    /// profile name at fork time, so a forked child runs on the parent's
-    /// CURRENT model after a runtime `/model` switch. `None` (a Delegate
-    /// constructed directly, e.g. in tests) can only fork on the request
-    /// head's model and fails closed otherwise.
-    fork_model_source: Option<ForkModelSource>,
     /// This tool's OWN background-completion sink (the pattern `Bash` uses):
     /// both delegate spawn paths deliver through it, so a fork's child
     /// delegate can never overwrite the parent's registered sender.
@@ -864,7 +852,6 @@ impl Delegate {
             persist_backend: self.persist_backend.clone(),
             parent_endpoint: self.parent_endpoint.clone(),
             fork_head: self.fork_head.clone(),
-            fork_model_source: self.fork_model_source.clone(),
             // Inherited, never re-registered: the child delegate is inert
             // (`fork_child` rejects delegation) and its already-set sink is
             // what keeps `Agent::new` from installing one over the parent's.
@@ -978,7 +965,6 @@ impl Delegate {
             persist_backend: SessionBackend::default(),
             parent_endpoint: None,
             fork_head: None,
-            fork_model_source: None,
             sender: None,
             fork_child: false,
             #[cfg(test)]
@@ -1126,13 +1112,6 @@ impl Delegate {
         head: Arc<dyn Fn() -> crate::session_factory::RequestHead + Send + Sync>,
     ) -> Self {
         self.fork_head = Some(head);
-        self
-    }
-
-    /// Resolve the fork's model from the parent's LIVE routing identity at
-    /// fork time (see [`ForkModelSource`]).
-    pub(crate) fn with_fork_model_source(mut self, source: ForkModelSource) -> Self {
-        self.fork_model_source = Some(source);
         self
     }
 
@@ -1313,16 +1292,17 @@ impl Delegate {
         Ok((handle, runner_task))
     }
 
-    /// The fork's model: the parent's CURRENT routing identity, not the
+    /// The fork's model: the parent's CURRENT installed model, not the
     /// request head captured when the parent was built. A runtime `/model`
-    /// switch installs a new model on the parent's live agent only, so the
-    /// head's model is stale from then on. Resolution fails closed rather
-    /// than silently forking on the stale model.
+    /// switch publishes a clone snapshot of the exact configured model it
+    /// installed; a fork re-installs that snapshot as-is. After a switch that
+    /// has no snapshot (a scripted/test model) it fails closed instead of
+    /// falling back to the stale head or re-resolving a hot-reloaded profile.
     fn fork_model(
         &self,
         head: &crate::session_factory::RequestHead,
     ) -> Result<(ConfiguredModel, Option<u64>), String> {
-        let Some((profile, context_window)) = self
+        let Some(live) = self
             .parent_endpoint
             .as_ref()
             .and_then(WeakSessionHandle::live_model)
@@ -1330,14 +1310,12 @@ impl Delegate {
             // No runtime switch: the head still describes the live model.
             return Ok((head.model.clone(), head.context_window));
         };
-        if profile == head.model.profile_key() {
-            // Same profile: the head's model object was built from it; only
-            // the context window may have been re-declared by the switch.
-            return Ok((head.model.clone(), context_window));
-        }
-        self.fork_model_source
-            .as_ref()
-            .and_then(|source| source(&profile))
+        let LiveModel {
+            context_window,
+            snapshot,
+        } = live;
+        snapshot
+            .map(|snapshot| (snapshot, context_window))
             .ok_or_else(|| "fork requires the parent's current model".to_string())
     }
 

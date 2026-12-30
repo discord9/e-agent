@@ -15453,6 +15453,73 @@ fn switch_model_command_carries_context_window() {
     ));
 }
 
+/// Admission is the only writer of the live routing identity: only a
+/// successfully enqueued switch records `(profile, temporary)` and the new
+/// model's image capability, under the same lock that ordered the send.
+#[test]
+fn try_switch_model_records_only_an_admitted_identity() {
+    let (handle, _emitter, mut commands) = session_test_channel();
+    assert_eq!(handle.admitted_model(), None);
+
+    let scripted = |vision: bool| -> Box<dyn Model> {
+        Box::new(GateScriptedModel {
+            replies: VecDeque::new(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            vision,
+            error_on_images: false,
+        })
+    };
+    let admitted = handle.try_switch_model("temporary/identity", scripted(true), Some(9_000), true);
+    assert!(admitted);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(SessionCommand::SwitchModel {
+            profile,
+            context_window: Some(9_000),
+            ..
+        }) if profile == "temporary/identity"
+    ));
+    assert_eq!(
+        handle.admitted_model(),
+        Some(("temporary/identity".to_owned(), true))
+    );
+    assert!(handle.shared.lock().unwrap().supports_vision);
+
+    // The legacy signature is the configured-profile (non-temporary) form.
+    handle.switch_model("stored/profile", scripted(false), None);
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(SessionCommand::SwitchModel { .. })
+    ));
+    assert_eq!(
+        handle.admitted_model(),
+        Some(("stored/profile".to_owned(), false))
+    );
+    assert!(!handle.shared.lock().unwrap().supports_vision);
+}
+
+/// A failed send admits nothing: the identity and image capability keep the
+/// last admitted values instead of recording a switch the runner never queued.
+#[test]
+fn try_switch_model_failure_records_nothing() {
+    let (handle, _emitter, commands) = session_test_channel();
+    drop(commands);
+    assert!(!handle.try_switch_model(
+        "never/admitted",
+        Box::new(NamedRecordingModel {
+            name: "never".into(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }),
+        Some(1_000),
+        true,
+    ));
+    assert_eq!(handle.admitted_model(), None);
+    assert!(
+        handle.shared.lock().unwrap().supports_vision,
+        "a failed admission must leave the previous image capability alone"
+    );
+}
+
 #[test]
 fn switch_model_enqueue_tracks_latest_vision_and_stale_apply_never_overwrites_it() {
     let vision_model = || GateScriptedModel {
@@ -15537,6 +15604,130 @@ fn switch_model_enqueue_tracks_latest_vision_and_stale_apply_never_overwrites_it
     assert!(
         runner.shared.lock().unwrap().supports_vision,
         "stale intake must not overwrite the newer enqueued vision capability"
+    );
+}
+
+/// A live `/model` switch publishes a clone snapshot of the concrete
+/// `ConfiguredModel` it INSTALLED next to its context window. A `fork` then
+/// re-installs that snapshot instead of rebuilding a same-named profile from
+/// config hot-reloaded after the switch (which may carry another wire,
+/// effort, or window). Both apply paths — idle intake and buffered while an
+/// operation is in flight — record it.
+#[test]
+fn switch_model_publishes_the_installed_configured_snapshot_on_both_apply_paths() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent = Agent::new(
+        Box::new(NamedRecordingModel {
+            name: "startup".into(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }),
+        vec![],
+    );
+    let (mut runner, _handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "switch-snapshot".into(),
+        IdlePolicy::WaitForInput,
+    );
+    let installed = |wire: &str, effort: &str| {
+        let mut model = ConfiguredModel::chat(
+            crate::model::OpenAiModel::new(
+                "http://127.0.0.1:1".into(),
+                "test-key".into(),
+                wire.into(),
+                Some(effort.into()),
+            )
+            .unwrap(),
+        );
+        model.display = Some("provider/profile".into());
+        model
+    };
+    let live_model = |runner: &SessionRunner| {
+        let shared = runner.shared.lock().unwrap();
+        let Some(live) = shared.live_model.clone() else {
+            panic!("the switch must publish the live model");
+        };
+        live
+    };
+    let effort_of = |model: &ConfiguredModel| match &model.kind {
+        crate::model::ConfiguredModelKind::Chat(model) => model.reasoning_effort.clone(),
+        crate::model::ConfiguredModelKind::Codex(_) => panic!("expected the chat wire"),
+    };
+
+    // Idle intake: `queue` applies the switch immediately.
+    assert!(matches!(
+        runner.queue(SessionCommand::SwitchModel {
+            profile: "provider/profile".into(),
+            model: Box::new(installed("installed-wire", "low")),
+            context_window: Some(64_000),
+        }),
+        Steering::None
+    ));
+    let live = live_model(&runner);
+    assert_eq!(live.context_window, Some(64_000));
+    let Some(snapshot) = live.snapshot else {
+        panic!("a ConfiguredModel must be snapshotable");
+    };
+    assert_eq!(snapshot.name(), "installed-wire");
+    assert_eq!(snapshot.display_name(), "profile");
+    assert_eq!(effort_of(&snapshot).as_deref(), Some("low"));
+
+    // Buffered while busy: `apply_pending_model_switches` applies it too.
+    let deferred = runner.apply_pending_model_switches(vec![SessionCommand::SwitchModel {
+        profile: "provider/profile".into(),
+        model: Box::new(installed("newer-wire", "max")),
+        context_window: Some(128_000),
+    }]);
+    assert!(deferred.is_empty());
+    let live = live_model(&runner);
+    assert_eq!(live.context_window, Some(128_000));
+    let Some(snapshot) = live.snapshot else {
+        panic!("a ConfiguredModel must be snapshotable");
+    };
+    assert_eq!(snapshot.name(), "newer-wire");
+    assert_eq!(effort_of(&snapshot).as_deref(), Some("max"));
+}
+
+/// The snapshot is optional in the installed state: a model that is not a
+/// configured profile (scripted/test) still publishes its context window
+/// with no snapshot; a fork after such a switch fails closed.
+#[test]
+fn switch_model_without_a_configured_snapshot_publishes_no_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let agent = Agent::new(
+        Box::new(NamedRecordingModel {
+            name: "startup".into(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }),
+        vec![],
+    );
+    let (mut runner, _handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        "switch-opaque".into(),
+        IdlePolicy::WaitForInput,
+    );
+    assert!(matches!(
+        runner.queue(SessionCommand::SwitchModel {
+            profile: "scripted-profile".into(),
+            model: Box::new(NamedRecordingModel {
+                name: "scripted".into(),
+                calls: Arc::new(Mutex::new(Vec::new())),
+            }),
+            context_window: Some(1_000),
+        }),
+        Steering::None
+    ));
+    let shared = runner.shared.lock().unwrap();
+    let Some(live) = shared.live_model.clone() else {
+        panic!("the switch must publish the live model");
+    };
+    assert_eq!(live.context_window, Some(1_000));
+    assert!(
+        live.snapshot.is_none(),
+        "a non-ConfiguredModel has nothing to snapshot"
     );
 }
 

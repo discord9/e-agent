@@ -82,7 +82,7 @@ reasoning_effort = "high"
 | `[models."<p>/<n>"].model` | wire model name |
 | `reasoning_effort` | optional pass-through (`low`/`high`/`max` are common; `none` disables thinking on DeepSeek Chat) |
 | `thinking` | force provider thinking mode on where supported (DeepSeek thinks by default) |
-| `context_window` | token budget used for compaction |
+| `context_window` | token budget used for auto-compaction (absent = no automatic budget; never inferred) |
 | `vision` | allow image input (default true; a text-only model sets false) |
 | `deepseek_compat` | DeepSeek Chat reasoning-replay and `content: ""` wire contract |
 | `[sandbox].enabled` | run bash inside bubblewrap |
@@ -443,10 +443,12 @@ The `/api` surface (JSON except SSE):
 | POST | `/api/sessions/{id}/compact` | request compaction |
 | GET | `/api/sessions/{id}/goal` | committed goal snapshot (or `null`) beside live `continuation` `{state, unit, total, remaining, reason}` |
 | POST | `/api/sessions/{id}/goal` | `set` / `pause` / `resume` / `clear`, or `continue` with positive `budget` (tokens) or `turns` (mutually exclusive; neither = unlimited) |
-| GET | `/api/models` | switchable model profile names |
+| GET | `/api/models` | switchable model profile names (`[models]` keys plus `[roles]` values) |
+| GET | `/api/providers` | configured providers as `[{name, discoverable}]`; no credentials or base URLs |
+| GET | `/api/providers/{name}/models` | one explicit OpenAI-shaped `{base_url}/models` read for that provider: `{provider, ids, note?}`; redirects are not followed |
+| POST | `/api/sessions/{id}/model` | switch a live session: `{profile, effort?}` or temporary `{provider, model, effort?, context_window?}`; `200 {ok, model, kind}` with `kind`/session `model_kind` = `"profile"` or `"temporary"` |
 | GET | `/api/pet/config` | live desktop pet sprite settings |
 | GET | `/api/pet/sprite` | configured local sprite-sheet bytes |
-| POST | `/api/sessions/{id}/model` | switch the session's model at runtime |
 | POST | `/api/sessions/{id}/undo` | undo the most recent file operation |
 | PUT | `/api/sessions/{id}/title` | rename a session |
 | PUT | `/api/sessions/{id}/pin` | pin a session |
@@ -469,6 +471,56 @@ ask up to 8 questions, each its own card, submitted at once (missing/repeated/in
 `call_id`. `request_user_input` options are suggestions (the human may answer freely); an ACP permission answer must be
 exactly one offered id. TUI and `--repl` answer one question at a time (TUI title `(2/3)`, REPL prompt `(1/2)`)
 and submit after the last.
+
+### Model picker
+
+The composer's model button (`模型 · …`) shows the current session's model and marks a temporary kind.
+It never infers or displays a provider: the session list carries no provider, and a locally cached row
+can be stale. Its panel lists the configured profiles from `GET /api/models` (`[models]` keys plus
+`[roles]` values); choosing one applies that profile's model, effort, vision flag, and context window,
+and a profile resolved here keeps the server's `--base-url`/`--model` overrides. There is no separate
+web model store: the TOML config (see [Run](#run)) remains the only source of profiles.
+
+The browse view lists configured providers from `GET /api/providers`; its list button (`加载列表`)
+makes one explicit `GET /api/providers/{name}/models` request, reading that provider's OpenAI-shaped
+`{base_url}/models` (`data[].id`); opening the panel, switching providers, or polling never scans
+catalogs. Redirects are not followed, and an empty or failed read returns a fixed short `note` instead
+of upstream text. `auth = "chatgpt"` providers are listed as not discoverable, so their model ID must
+be typed; a provider without a usable `base_url` is listed as not discoverable too. With a provider
+selected, the manual field accepts any model ID, including IDs containing `/`, and sends it as the wire
+model ID without adding a provider prefix. Every provider is selectable and the whole configured-profile
+and model-ID lists are searchable; the DOM renders one batch of the filtered result at a time and a
+`显示更多` button appends the next batch, so entries beyond the first page stay reachable.
+
+Switching providers changes who receives the whole session history, so every switch made in the picker
+requires an explicit confirmation that names the target — the provider plus the wire model, or the full
+configured profile when one is chosen — and states that the next model call sends this session's history
+and the new message there. The checkbox wording is deliberately neutral: it does not claim the provider
+actually changes (the server may resolve the same one), and it does not rely on the cached session row
+matching the target, because a `/model` switch in the TUI or another tab can leave that row stale.
+Cancelling or closing the panel before submitting sends no switch request.
+
+A manual provider + model pick does not apply the server's `--model`/`--base-url` overrides (those are
+CLI replacements for configured profiles); it uses the provider's configured base URL and the typed wire
+model ID as-is.
+
+A provider + model pick is temporary: it writes no config, applies only to the current live session, and
+is not persisted or restored after a server restart or session resume (the session then uses its
+configured model again). `GET /api/sessions` rows report `model` and `model_kind` (`"profile"` or
+`"temporary"`), and the UI marks the temporary kind.
+
+`POST /api/sessions/{id}/model` takes either `{profile, effort?}` or `{provider, model, effort?,
+context_window?}` (mutually exclusive) and answers `{ok, model, kind}`. Optional `effort` is one token:
+`default` leaves the resolved effort unchanged, `omit` sends none, and anything else overrides. The
+temporary form's optional `context_window` is a positive token count used for auto-compaction; omitting
+it sets no automatic compaction budget, which is never inferred from the model ID, and the UI says so.
+A profile switch uses the context window resolved from that profile. The switch applies from the next
+model call; a call already in flight keeps its previous model. An unknown session id is `404`; a closed
+session cannot apply a switch and answers `409`, leaving its previous model untouched.
+
+The `/model` slash command is unchanged: `/model <profile> [effort|default|omit]` switches a configured
+profile (the web composer autocompletes profiles and effort values), and in the TUI bare `/model` also
+prints the current model and effort.
 
 ### GitHub notifications
 
@@ -751,8 +803,9 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
 
 - No daemon, JSONL protocol, subagent/permission/plugin/provider/auth frameworks, parallel tool
   executor, task scheduler, priorities, or concurrency pool.
-- No provider/model catalog fetching, config generation, metadata caching, or context-window
-  inference; TOML profiles are static local settings.
+- No automatic provider/model scanning or config generation/management (model selection never writes
+  config), metadata caching, or context-window inference; discovery is one explicit user-triggered
+  `/models` read on one provider, and TOML profiles stay static local settings.
 - `api_format` is one two-value enum with one adapter each, not a protocol framework: no sniffing, protocol
   catalog, third wire, or per-format auth; API-key `responses` has no OAuth login/token refresh (401
   reported, not retried).
