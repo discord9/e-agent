@@ -24,9 +24,6 @@ cargo run -- --workspace /path/to/workspace web                                 
 
 With no prompt, `cargo run -- --workspace /path/to/workspace` opens the terminal UI when stdout is a terminal.
 
-The toolchain is pinned in `rust-toolchain.toml` (1.99.0); an inherited `RUSTUP_TOOLCHAIN` overrides it, so unset it if the build
-picks the wrong compiler.
-
 ## Run
 
 Create `$XDG_CONFIG_HOME/e-agent/config.toml` (fallback `~/.config/e-agent/config.toml`):
