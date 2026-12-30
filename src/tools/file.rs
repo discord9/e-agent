@@ -77,31 +77,66 @@ impl Tool for ReadFile {
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         let total = lines.len();
-        let page: Vec<&str> = lines.iter().skip(offset - 1).take(limit).copied().collect();
-        let mut output = page.join("\n");
-        if output.len() > READ_LIMIT {
-            // Back off to the nearest UTF-8 char boundary: a raw
-            // `truncate(READ_LIMIT)` panics when the byte limit lands inside
-            // a multi-byte character (e.g. CJK).
-            let mut end = READ_LIMIT;
-            while end > 0 && !output.is_char_boundary(end) {
-                end -= 1;
-            }
-            output.truncate(end);
-            output.push_str("\n...[truncated]");
-        }
         if offset > total && offset > 1 {
-            output = format!("[offset {offset} is past end of file ({total} lines)]");
+            return Ok(ToolOutput::text(format!(
+                "[offset {offset} is past end of file ({total} lines)]"
+            )));
+        }
+        let start = offset - 1;
+        // Page by whole lines only: cutting inside a line would make the
+        // continuation hint skip that line's unread remainder (and on the
+        // last page the cut tail would simply be lost).
+        let mut end = start;
+        let mut used = 0;
+        while end < total && end - start < limit {
+            let mut extra = lines[end].len();
+            if end > start {
+                extra += 1; // the "\n" joining it to the previous line
+            }
+            if used + extra > READ_LIMIT {
+                break;
+            }
+            used += extra;
+            end += 1;
+        }
+        let mut output;
+        let mut overlong = None;
+        if end == start && start < total {
+            // One line alone is bigger than the whole per-call byte budget,
+            // so no complete line fits: return the longest UTF-8 prefix and
+            // say plainly that this line has no line-offset continuation.
+            let line = lines[start];
+            let mut cut = READ_LIMIT;
+            // Back off to the nearest UTF-8 char boundary: cutting at a raw
+            // byte index can split a multi-byte character (e.g. CJK).
+            while !line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            output = line[..cut].to_owned();
+            overlong = Some((start + 1, cut));
         } else {
-            let end = offset - 1 + page.len();
-            if end < total {
+            output = lines[start..end].join("\n");
+        }
+        if let Some((number, cut)) = overlong {
+            output.push_str(&format!(
+                "\n...[line {number} is longer than the {READ_LIMIT}-byte per-read limit; only its first {cut} bytes are returned and the rest of this line cannot be read through a line `offset`]"
+            ));
+            if number < total {
                 output.push_str(&format!(
-                    "\n[showing lines {offset}-{end} of {total}; use offset {} to continue]",
-                    end + 1
+                    "\n[use offset {} to continue with line {}]",
+                    number + 1,
+                    number + 1
                 ));
             }
+        } else if end < total {
+            output.push_str(&format!(
+                "\n[showing lines {offset}-{end} of {total}; use offset {} to continue]",
+                end + 1
+            ));
         }
-        if output.is_empty() {
+        // Only a zero-line file is empty. A page that happens to consist of
+        // one empty line has empty content, not an empty file.
+        if total == 0 {
             output = "[empty file]".into();
         }
         Ok(ToolOutput::text(output))

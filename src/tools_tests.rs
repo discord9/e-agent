@@ -2231,40 +2231,143 @@ async fn read_reports_offset_past_end_and_empty_files() {
 }
 
 #[tokio::test]
-async fn read_truncates_long_lines_to_the_byte_limit() {
+async fn read_empty_last_line_is_not_reported_as_an_empty_file() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("blank.txt"), "a\n\n").unwrap();
+    // Line 2 exists but is empty: its page content is empty, while
+    // "[empty file]" belongs only to a file with no lines at all.
+    assert_eq!(
+        read(&temp, json!({"path": "blank.txt", "offset": 2}))
+            .await
+            .unwrap()
+            .content,
+        ""
+    );
+    std::fs::write(temp.path().join("empty.txt"), "").unwrap();
+    assert_eq!(
+        read(&temp, json!({"path": "empty.txt"}))
+            .await
+            .unwrap()
+            .content,
+        "[empty file]"
+    );
+}
+
+#[tokio::test]
+async fn read_overlong_line_returns_only_a_prefix_and_states_the_limit() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(temp.path().join("file.txt"), "x".repeat(READ_LIMIT + 1)).unwrap();
     let output = read(&temp, json!({"path": "file.txt"}))
         .await
         .unwrap()
         .content;
-    assert!(output.ends_with("\n...[truncated]"));
-    assert_eq!(output.len(), READ_LIMIT + "\n...[truncated]".len());
+    // The whole byte budget goes to the line's prefix. The note names the
+    // limit and the missing line-offset continuation, without pointing the
+    // model at a workaround outside the tool.
+    assert!(output.starts_with(&"x".repeat(READ_LIMIT)));
+    assert!(output.contains("line 1 is longer than the 65536-byte per-read limit"));
+    assert!(output.contains("only its first 65536 bytes are returned"));
+    assert!(output.contains("cannot be read through a line `offset`"));
+    assert!(!output.contains("bash"));
+    assert!(!output.contains("tail -c"));
+    assert!(output.len() < READ_LIMIT + 1024);
+    assert!(!output.contains("use offset 2"));
 }
 
 #[tokio::test]
-async fn read_truncates_multibyte_lines_at_a_char_boundary() {
+async fn read_cuts_an_overlong_line_at_a_utf8_char_boundary() {
     let temp = tempfile::tempdir().unwrap();
-    // "测" is 3 bytes in UTF-8 and READ_LIMIT % 3 == 1, so byte READ_LIMIT
-    // always lands inside a character. The old `output.truncate(READ_LIMIT)`
-    // panicked here (`assertion failed: self.is_char_boundary`); the fixed
-    // version must back off to the nearest char boundary.
+    // "测" is 3 bytes in UTF-8 and READ_LIMIT % 3 == 1, so the byte limit
+    // always lands inside a character. A raw byte cut would either panic or
+    // split the character; the cut must back off to 65535.
     let content = "测".repeat(READ_LIMIT / 3 + 10);
     std::fs::write(temp.path().join("cjk.txt"), &content).unwrap();
     let output = read(&temp, json!({"path": "cjk.txt"}))
         .await
         .unwrap()
         .content;
-    assert!(output.ends_with("\n...[truncated]"));
-    // Valid UTF-8 throughout: the truncation point is a char boundary.
     assert!(std::str::from_utf8(output.as_bytes()).is_ok());
-    // Truncated at READ_LIMIT rounded down to a char boundary (65535), plus
-    // the marker on top (same budget semantics as the ASCII case above).
-    assert_eq!(
-        output.len(),
-        (READ_LIMIT / 3) * 3 + "\n...[truncated]".len()
-    );
     assert!(output.starts_with(&"测".repeat(READ_LIMIT / 3)));
+    assert!(output.contains("line 1 is longer than the 65536-byte per-read limit"));
+    assert!(output.contains("only its first 65535 bytes are returned"));
+    assert!(!output.contains("bash"));
+}
+
+#[tokio::test]
+async fn read_pages_a_multiline_file_by_whole_lines_without_losing_the_tail() {
+    let temp = tempfile::tempdir().unwrap();
+    // 700 lines × 100 bytes ≈ 70 KiB: the old byte cut fell inside a line
+    // and, on this last page, printed no hint at all — silently dropping
+    // everything past 64 KiB.
+    let lines: Vec<String> = (1..=700)
+        .map(|i| format!("{i:03} {}", "x".repeat(96)))
+        .collect();
+    let full = lines.join("\n");
+    assert!(full.len() > READ_LIMIT);
+    std::fs::write(temp.path().join("big.txt"), &full).unwrap();
+
+    let mut seen = Vec::new();
+    let mut offset = 1;
+    let mut pages = 0;
+    loop {
+        let page = read(&temp, json!({"path": "big.txt", "offset": offset}))
+            .await
+            .unwrap()
+            .content;
+        pages += 1;
+        let (body, footer) = match page.rfind("\n[showing lines ") {
+            Some(i) => (&page[..i], Some(&page[i + 1..])),
+            None => (page.as_str(), None),
+        };
+        // Only whole lines: the body is an exact line-aligned prefix and
+        // never exceeds the byte budget.
+        assert!(body.len() <= READ_LIMIT);
+        let count = body.lines().count();
+        assert!(count > 0);
+        seen.extend(body.lines().map(str::to_owned));
+        let Some(footer) = footer else { break };
+        // The hinted next offset counts the lines actually returned.
+        let expected = format!(
+            "[showing lines {offset}-{} of 700; use offset {} to continue]",
+            offset + count - 1,
+            offset + count
+        );
+        assert_eq!(footer, expected.as_str());
+        offset += count;
+    }
+    assert!(pages > 1);
+    assert_eq!(seen.len(), 700);
+    assert_eq!(seen.join("\n"), full);
+}
+
+#[tokio::test]
+async fn read_overlong_line_in_the_middle_keeps_later_lines_reachable() {
+    let temp = tempfile::tempdir().unwrap();
+    let long = "y".repeat(READ_LIMIT * 2 + 7);
+    std::fs::write(
+        temp.path().join("mixed.txt"),
+        format!("head\n{long}\ntail\n"),
+    )
+    .unwrap();
+
+    let page = read(&temp, json!({"path": "mixed.txt", "offset": 2}))
+        .await
+        .unwrap()
+        .content;
+    assert!(page.starts_with(&long[..READ_LIMIT]));
+    assert!(page.contains("line 2 is longer than the 65536-byte per-read limit"));
+    assert!(page.contains("only its first 65536 bytes are returned"));
+    assert!(!page.contains("bash"));
+    // The rest of line 2 has no line-offset path, but the lines after it
+    // still do.
+    assert!(page.contains("use offset 3 to continue with line 3"));
+    assert_eq!(
+        read(&temp, json!({"path": "mixed.txt", "offset": 3}))
+            .await
+            .unwrap()
+            .content,
+        "tail"
+    );
 }
 
 #[tokio::test]

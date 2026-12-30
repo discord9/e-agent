@@ -1775,6 +1775,38 @@ async function main(){
       delete state.sessionRefs.statuses[layerUrl(10812)];
       state.sessionRefs.refs=refsBeforeDrop;
       applyChatRefStatuses(state.sessionRefs);
+      /* 两条 stack 共享同一层：同 URL 的两颗 chip 必须一起就地刷新；打开第二颗的
+         浮层时，它仍是同一个节点，内容同步成新答案。 */
+      const sharedUrl="https://github.com/acme/widget/stack/10812";
+      const sharedRef={kind:"stack",url:sharedUrl,label:"acme/widget⧉10812",short:"⧉10812"};
+      const sharedRefs=state.sessionRefs.refs, sharedStatuses=state.sessionRefs.statuses;
+      state.sessionRefs.refs=sharedRefs.concat([sharedRef]);
+      state.sessionRefs.statuses=Object.assign({}, sharedStatuses, {
+        [sharedUrl]:{state:"draft",state_line:"草稿 · 共享层",layers:[{number:10804,state:"draft"}]},
+        [layerUrl(10804)]:{state:"draft",state_line:"草稿",title:"第二层：复用那个缓存"},
+      });
+      renderChatRefs();
+      let sharedChips=[...host.querySelectorAll(".chat-ref-chip")]
+        .filter((c)=>c.getAttribute("data-ref-url")===layerUrl(10804));
+      focusedChk("a layer shared by two stacks is drawn once per stack",
+        sharedChips.length===2);
+      const secondShared=sharedChips[1], secondPop=secondShared.querySelector(".chat-ref-popover");
+      for (const fn of secondShared._listeners["focusin"]||[]) fn({type:"focusin"});
+      const secondWasOpen=secondPop.hidden===false;
+      state.sessionRefs.statuses[layerUrl(10804)]={state:"merged",state_line:"已合并",title:"第二层：复用那个缓存"};
+      applyChatRefStatus(state.sessionRefs, layerUrl(10804));
+      sharedChips=[...host.querySelectorAll(".chat-ref-chip")]
+        .filter((c)=>c.getAttribute("data-ref-url")===layerUrl(10804));
+      focusedChk("updating a shared layer repaints BOTH chips and keeps the second popover open",
+        secondWasOpen && sharedChips.length===2
+        && sharedChips.every((c)=>(c.querySelector(".chat-ref-dot")||{}).className==="chat-ref-dot merged")
+        && sharedChips[1]===secondShared && secondPop.hidden===false
+        && /已合并/.test(secondPop.textContent),
+        "n="+sharedChips.length+" open="+secondWasOpen+" pop="+secondPop.textContent);
+      closeChatRefPopover();
+      state.sessionRefs.refs=sharedRefs;
+      state.sessionRefs.statuses=sharedStatuses;
+      renderChatRefs();
       /* 层进 refs：读到一条 stack 的 `layers` 之后，前端把每一层关联进这个会话的
          `refs` —— 一层一次 `POST /api/sessions/{id}/refs`（和 `+ 链接` 同一个端点：
          服务端自己规范化 URL，响应里就是新的链接表）。已经在 `refs` 里的（同一条
@@ -3305,7 +3337,8 @@ async function main(){
             focusedChk("session-switch dot memo assertions", false, String(e && e.stack || e));
           }
 
-          /* 列表轮询不会读取链接状态。显式读取缓存时仍应就地更新，不打断焦点。 */
+          /* 列表轮询只在侧栏行与当前胶囊不一致时合并触发一次 cache_only 读取
+             （反向同步）；显式读取缓存时仍应就地更新，不打断焦点。 */
           try {
             const liveUrl = "https://github.com/acme/widget/pull/47";
             const liveWs = { id: "refs-live-ws", name: "Live", url: "", token: "" };
@@ -3391,8 +3424,17 @@ async function main(){
               pollRound();
               await flush();
               await flush();
-              focusedChk("sidebar tick reads neither status nor watch", listCalls.length > 0
-                && statusCalls.length === 0 && liveDot() === "chat-ref-dot ready");
+              // 列表带回了与当前胶囊不同的简略状态（别的窗口刷新过）：这一拍
+              // 只合并触发一次 cache_only 读取，不查询 GitHub、不碰 watch。
+              focusedChk("a sidebar tick follows a changed row with one cache_only read",
+                listCalls.length > 0 && statusCalls.length === 1
+                && statusCalls[0].includes("cache_only=1")
+                && statusCalls[0].includes("refresh=1") === false
+                && liveDot() === "chat-ref-dot open blocked",
+                "list=" + listCalls.length + " calls=" + JSON.stringify(statusCalls)
+                + " dot=" + liveDot());
+              // 显式缓存读取的行为仍单独覆盖（上面那拍自动读已经落地）。
+              statusCalls.length = 0;
               await fetchChatRefStatuses(state.sessionId);
               await flush();
               await flush();
@@ -3847,6 +3889,196 @@ async function main(){
             renderChatRefs();
           } catch (e) {
             focusedChk("slow cache read vs manual refresh regression", false, String(e && e.stack || e));
+          }
+
+          /* ---- 手动刷新共享；旧 compact/full 不回滚；反向仅差异读缓存 ---- */
+          try {
+            const ws = { id: "refs-sync-ws", name: "Sync", url: "", token: "" };
+            const url = "https://github.com/acme/widget/pull/801";
+            const other = "https://github.com/acme/widget/pull/802";
+            const ref = { kind: "pr", url, label: "acme/widget#801", short: "#801" };
+            const otherRef = { kind: "pr", url: other, label: "acme/widget#802", short: "#802" };
+            const row = (s, b, k, a) => ({ id: "refs-sync", title: "状态同步", model: "kimi", status: "Idle", busy: false, active: true,
+              created_at: "2024-01-01T00:00:00Z", last_active_at: "2024-01-01T00:00:00Z", entry_count: 3,
+              refs: [{ ...ref, state: s, blocked: b, blockers: k || [], state_age_secs: a }, { ...otherRef, state: "ready", state_age_secs: 77 }] });
+            const keptRow = Object.assign(row("ready", false, [], 1), { id: "refs-sync-other", title: "保留行", refs: [] });
+            const key = workspaceIdentityKey(ws, workspaceToken(ws));
+            const saved = { state: { workspaces: state.workspaces, workspace: state.workspace, token: state.token,
+                sessionId: state.sessionId, sessionRefs: state.sessionRefs, lastList: state.lastList,
+                workspaceLists: state.workspaceLists, workspaceErrors: state.workspaceErrors,
+                workspaceListPending: state.workspaceListPending },
+              open: state.sidebar.open, showAll: new Set(state.sidebar.showAllWs),
+              hidden: elsById["sidebar"].hidden, sig: lastTreeSig, fetch: globalThis.fetch };
+            const oldFull = { state: "ready", state_line: "READY · merge clean", detail: "READY · merge clean · Old title", title: "Old title", state_age_secs: 90 };
+            const openFull = { state: "open", blocked: true, detail: "进行中 · 合并冲突 · 检查失败 build · New title",
+              state_line: "进行中 · 合并冲突 · 检查失败 build", title: "New title", failing: ["build"],
+              unresolved: 2, additions: 7, deletions: 3, changed_files: 2 };
+            const mergedFull = { state: "merged", detail: "已合并 · Merged title", state_line: "已合并", title: "Merged title", unresolved: 4 };
+            const seed = (s, b, k, a, top) => {
+              Object.assign(state, { workspaces: [ws], workspace: ws, token: "", workspaceErrors: {}, workspaceListPending: {},
+                sessionId: "refs-sync", lastList: [row(s, b, k, a)], workspaceLists: { [ws.id]: [row(s, b, k, a)] } });
+              workspaceDetailLists.set(key, [row(s, b, k, a)]); workspaceSidebarSnapshots.delete(key);
+              state.sidebar.open = true; state.sidebar.showAllWs = new Set([ws.id]); elsById["sidebar"].hidden = false;
+              state.sessionRefs = { id: "refs-sync", wsId: ws.id, supported: true, refs: [ref], statuses: { [url]: top },
+                editorOpen: false, expanded: false, draft: "", error: "", busy: false, retrying: "", refreshing: false, checking: false };
+              renderChatRefs(); renderSidebarTree(true);
+            };
+            const dataUrl = elsById["chatRefs"];
+            const chipDot = () => {
+              const c = [...dataUrl.querySelectorAll(".chat-ref-chip")].find((x) => x.getAttribute("data-ref-url") === url);
+              const d = c && c.querySelector(".chat-ref-dot"); return d ? String(d.className) : null;
+            };
+            const treeItem = () => [...elsById["sidebarTree"].querySelectorAll(".tree-ref")].find((x) => x.__refUrl === url) || null;
+            const treeDot = () => { const d = treeItem() && treeItem().querySelector(".chat-ref-dot"); return d ? String(d.className) : null; };
+            const refIn = (list) => { const r = (list || []).find((x) => x && x.id === "refs-sync"); return r ? r.refs.find((x) => x.url === url) : null; };
+            const listRef = () => refIn(state.workspaceLists[ws.id]);
+            const detailRef = () => refIn(workspaceDetailLists.get(key));
+            let status = openFull, single = null, holdList = false, holdFull = false, releaseList = null, releaseFull = null;
+            let rowBlockers = null, failStatus = false;
+            const calls = [];
+            const listBody = (r) => ({ partial: true, totals: { roots: 1, archived: 0, historical_children: 0, all: 1 }, child_counts: {}, summaries: {}, sessions: [r] });
+            const stub = (u, opts = {}) => {
+              const text = String(u);
+              if (text.indexOf("/api/sessions?mode=sidebar") >= 0) {
+                calls.push("list");
+                if (holdList) return new Promise((resolve) => { releaseList = () => resolve(resp(200, listBody(row("ready", false, [], 95)), opts.signal)); });
+                return resp(200, listBody(row(status.state, !!status.blocked,
+                  rowBlockers || (status.blocked ? ["合并冲突", "检查失败"] : []), status.state_age_secs || 1)), opts.signal);
+              }
+              if (/\/api\/sessions$/.test(text)) {
+                calls.push("full");
+                if (holdFull) return new Promise((resolve) => { releaseFull = () => resolve(resp(200, [row("ready", false, [], 95), keptRow], opts.signal)); });
+                return resp(200, [row("open", true, ["合并冲突", "检查失败"], 1)], opts.signal);
+              }
+              if (text.indexOf("/refs/status") >= 0) { calls.push(text);
+                if (failStatus) return resp(500, "boom", opts.signal);
+                return resp(200, JSON.stringify({ supported: true, statuses: { [url]: single || status } }), opts.signal); }
+              return saved.fetch(u, opts);
+            };
+            const manual = async (one) => {
+              try { globalThis.fetch = stub; if (one) await refreshChatRefStatus({ url }); else await refreshAllChatRefStatuses(); await flush(); }
+              finally { globalThis.fetch = saved.fetch; }
+            };
+            const poll = async () => {
+              try { globalThis.fetch = stub; await pollWorkspaceSessionsNow(ws, { url: ws.url, token: workspaceToken(ws) }); await flush(); await flush(); }
+              finally { globalThis.fetch = saved.fetch; }
+            };
+
+            seed("ready", false, [], 90, oldFull);
+            const otherAgeKey = sidebarRefObsKey(ws.id, "refs-sync", other); sidebarRefObservedAt.set(otherAgeKey, 123);
+            status = openFull; await manual(false);
+            focusedChk("manual refresh writes one observation into both sidebar caches",
+              listRef().state === "open" && listRef().blocked === true && listRef().blockers.join("|") === "合并冲突|检查失败" && detailRef().state === "open",
+              "list=" + JSON.stringify(listRef()) + " detail=" + JSON.stringify(detailRef()));
+            focusedChk("…tree/chip agree; full detail stays on the chip; other link age survives",
+              treeDot() === "tree-ref-dot chat-ref-dot open blocked" && /合并冲突/.test(String(treeItem() && treeItem().title))
+              && chipDot() === "chat-ref-dot open blocked" && state.sessionRefs.statuses[url].title === "New title"
+              && state.sessionRefs.statuses[url].failing.join("|") === "build" && listRef().title === undefined
+              && sidebarRefObservedAt.get(otherAgeKey) === 123, "tree=" + treeDot() + " chip=" + chipDot());
+            status = mergedFull; await manual(true);
+            focusedChk("a single manual refresh shares the same result",
+              listRef().state === "merged" && detailRef().state === "merged" && treeDot() === "tree-ref-dot chat-ref-dot merged"
+              && state.sessionRefs.statuses[url].title === "Merged title");
+
+            const race = async (full) => {
+              seed("ready", false, [], 90, oldFull);
+              if (full) holdFull = true; else holdList = true;
+              let released = false;
+              try {
+                globalThis.fetch = stub;
+                const held = full ? fetchAllSessionsNow(ws, { url: ws.url, token: workspaceToken(ws) })
+                  : pollWorkspaceSessionsNow(ws, { url: ws.url, token: workspaceToken(ws) });
+                await flush(); status = openFull; await refreshAllChatRefStatuses(); await flush();
+                released = full ? !!releaseFull : !!releaseList;
+                if (full) { holdFull = false; if (releaseFull) releaseFull(); } else { holdList = false; if (releaseList) releaseList(); }
+                await held; await flush();
+              } finally { holdFull = false; holdList = false; globalThis.fetch = saved.fetch; }
+              return released;
+            };
+            const compactReleased = await race(false), fullReleased = await race(true);
+            focusedChk("an old compact or full list cannot roll the refreshed status back",
+              compactReleased && fullReleased && listRef().state === "open" && detailRef().state === "open" && chipDot() === "chat-ref-dot open blocked",
+              "compact=" + compactReleased + " full=" + fullReleased + " list=" + JSON.stringify(listRef()));
+
+            // 新 compact 先返回、旧 full 后到：旧请求应用时复用较新 refs 覆盖，
+            // 只改同 URL 状态，full 的其它完整行保留下来。
+            seed("open", true, ["合并冲突", "检查失败"], 1, openFull);
+            holdFull = true; releaseFull = null;
+            let olderFullReleased = false;
+            try {
+              globalThis.fetch = stub;
+              const olderFull = fetchAllSessionsNow(ws, { url: ws.url, token: workspaceToken(ws) });
+              await flush();
+              await pollWorkspaceSessionsNow(ws, { url: ws.url, token: workspaceToken(ws) });
+              await flush();
+              holdFull = false; olderFullReleased = !!releaseFull;
+              if (releaseFull) releaseFull();
+              await olderFull; await flush();
+            } finally { holdFull = false; globalThis.fetch = saved.fetch; }
+            focusedChk("a late older full response keeps newer same-URL refs and its other rows",
+              olderFullReleased && listRef().state === "open" && detailRef().state === "open"
+              && (state.workspaceLists[ws.id] || []).some((s) => s.id === "refs-sync-other"),
+              "list=" + JSON.stringify(listRef()) + " ids=" + (state.workspaceLists[ws.id] || []).map((s) => s.id).join("|"));
+
+            const originalLink = linkChatRefStackLayers;
+            let linkCalls = 0;
+            linkChatRefStackLayers = () => { linkCalls++; };
+            seed("merged", false, [], 5, oldFull); status = mergedFull; calls.length = 0; await poll();
+            const reads = calls.filter((u) => u.indexOf("/refs/status") >= 0);
+            focusedChk("a sidebar-only change gets one cache_only read (no stack-link POST) and full detail",
+              reads.length === 1 && reads[0].indexOf("cache_only=1") >= 0 && reads[0].indexOf("refresh=1") < 0
+              && linkCalls === 0 && state.sessionRefs.statuses[url].title === "Merged title"
+              && state.sessionRefs.statuses[url].unresolved === 4 && listRef().title === undefined,
+              "calls=" + JSON.stringify(reads) + " link=" + linkCalls);
+            calls.length = 0; await poll();
+            focusedChk("the same unchanged row asks no second read",
+              calls.filter((u) => u.indexOf("/refs/status") >= 0).length === 0, "calls=" + JSON.stringify(calls));
+            // 状态/blocked 不变、只有原因词变了，也要补一次完整状态。
+            state.sessionRefs.statuses[url] = { state: "open", blocked: true,
+              state_line: "进行中 · 检查失败", detail: "进行中 · 检查失败", title: "reason A" };
+            status = { state: "open", blocked: true, state_line: "进行中 · 合并冲突",
+              detail: "进行中 · 合并冲突", title: "reason B" };
+            rowBlockers = ["合并冲突"];
+            calls.length = 0; await poll();
+            const reasonReads = calls.filter((u) => u.indexOf("/refs/status") >= 0);
+            focusedChk("a blockers-only row change gets one cache_only read",
+              reasonReads.length === 1 && state.sessionRefs.statuses[url].title === "reason B"
+              && /合并冲突/.test(state.sessionRefs.statuses[url].state_line),
+              "calls=" + JSON.stringify(reasonReads));
+            calls.length = 0; await poll();
+            focusedChk("…then the same row is steady", calls.filter((u) => u.indexOf("/refs/status") >= 0).length === 0);
+            rowBlockers = null;
+            // 失败的差异只试一次（同一差异不每轮重问）。
+            state.sessionRefs.statuses[url] = { state: "ready", state_line: "READY", detail: "READY" };
+            failStatus = true; calls.length = 0; await poll(); await poll();
+            focusedChk("a failed difference is not retried every poll",
+              calls.filter((u) => u.indexOf("/refs/status") >= 0).length === 1
+              && state.sessionRefs.statuses[url].state === "ready", "calls=" + JSON.stringify(calls));
+            failStatus = false;
+            // stopped 不无条件忽略：新观测（state 变了）仍要读一次；读后回到稳态。
+            status = mergedFull;
+            state.sessionRefs.statuses[url] = { state: "ready", blocked: true, watching: "stopped",
+              reason: "列表超过可读取上限", state_line: "READY · merge clean", detail: "READY · merge clean" };
+            calls.length = 0; await poll();
+            focusedChk("a stopped top still follows a newer observation and recovers",
+              calls.filter((u) => u.indexOf("/refs/status") >= 0).length === 1
+              && state.sessionRefs.statuses[url].state === "merged"
+              && state.sessionRefs.statuses[url].watching !== "stopped",
+              "calls=" + JSON.stringify(calls) + " top=" + JSON.stringify(state.sessionRefs.statuses[url]));
+            calls.length = 0; await poll();
+            focusedChk("…then it is steady too",
+              calls.filter((u) => u.indexOf("/refs/status") >= 0).length === 0);
+            linkChatRefStackLayers = originalLink;
+
+            for (const k of [...sidebarRefObservedAt.keys()]) if (k.split(String.fromCharCode(0))[0] === ws.id) sidebarRefObservedAt.delete(k);
+            Object.assign(state, saved.state);
+            state.sidebar.open = saved.open; state.sidebar.showAllWs = saved.showAll;
+            elsById["sidebar"].hidden = saved.hidden; lastTreeSig = saved.sig;
+            workspaceDetailLists.delete(key); workspaceSidebarSnapshots.delete(key);
+            workspaceDetailsLoaded.delete(key); workspaceDetailsStale.delete(key); workspaceDetailErrors.delete(key);
+            renderChatRefs();
+          } catch (e) {
+            focusedChk("PR status sidebar/chip sync regression", false, String(e && e.stack || e));
           }
           console.log(focusedFail===0 ? "ALL PASS" : focusedFail+" FAILURES");
           imports.system.exit(0);

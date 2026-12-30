@@ -1797,14 +1797,20 @@ pub(crate) async fn status(cache: &StatusCache, target: &Target, now: Instant) -
 /// refreshes for the same link coalesce on the same gate: a caller that
 /// waited for another fetch returns that just-stored answer instead of
 /// issuing a second `gh` call.
-pub(crate) async fn refresh(cache: &StatusCache, target: &Target, now: Instant) -> LinkStatus {
+///
+/// There is no caller clock: the entry is stamped with the instant its answer
+/// LANDED (see [`status_force`]). A whole-table refresh hands every link to
+/// this one function at once, so an instant captured before the request is
+/// older than the `begun` of any refresh that waits on the same link's gate —
+/// and a waiter that compared against that stamp asked `gh` a second time.
+pub(crate) async fn refresh(cache: &StatusCache, target: &Target) -> LinkStatus {
     // A manual refresh is the ONE retry a stopped link gets. It leaves the
     // request where that session's watcher picks it up on its next poll: the
     // watch clears its stopped state, reads the link again, and a still
     // incomplete answer resumes the count at one instead of firing a second
     // notice. This does not wake the watcher; only a manual check does.
     crate::ref_watch::resume(target.key());
-    status_force(cache, target, now, || gh_status(target)).await
+    status_force(cache, target, || gh_status(target)).await
 }
 
 /// Capture one add-time baseline: reuse an observation that landed AT OR
@@ -1826,7 +1832,7 @@ where
     let key = target.key().to_owned();
     let status = match cache().stamped(&key) {
         Some((stored_at, status)) if stored_at >= added => status,
-        _ => status_force(cache(), target, Instant::now(), fetch).await,
+        _ => status_force(cache(), target, fetch).await,
     };
     if let Some(slot) = slot {
         let _ = slot.send(Some(status.clone()));
@@ -1872,12 +1878,7 @@ where
     status
 }
 
-async fn status_force<F, Fut>(
-    cache: &StatusCache,
-    target: &Target,
-    now: Instant,
-    fetch: F,
-) -> LinkStatus
+async fn status_force<F, Fut>(cache: &StatusCache, target: &Target, fetch: F) -> LinkStatus
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = LinkStatus>,
@@ -1901,7 +1902,14 @@ where
         return status;
     }
     let status = fetch().await;
-    cache.store(&key, now, status.clone());
+    // Stamped with the instant the answer LANDED, never with an instant the
+    // caller captured before entering here. The comparison above asks "did
+    // another refresh store after I started?", so the stamp has to be the
+    // write instant: with an older one, a refresh that waited on this gate
+    // judged the answer it was looking at as "warm from before" and asked
+    // `gh` again for the same link. The readers' ages are measured from this
+    // stamp too, so it is also the only truthful "how old is this" instant.
+    cache.store(&key, Instant::now(), status.clone());
     cache.in_flight.lock().await.remove(&key);
     status
 }
@@ -4048,7 +4056,7 @@ mod tests {
 
         // A manual refresh (or an add from another session) stores the CHIP
         // value only: this session's baseline still says green.
-        status_force(cache(), &target, Instant::now(), || async {
+        status_force(cache(), &target, || async {
             status_for_test(OPEN, None, vec!["build".into()], None)
         })
         .await;
@@ -4064,7 +4072,7 @@ mod tests {
         // A hit that landed AFTER the add is a real add-time observation and
         // is reused, so an immediate re-add does not spend a second `gh` call.
         let added = Instant::now();
-        let refreshed = status_force(cache(), &target, Instant::now(), || async {
+        let refreshed = status_force(cache(), &target, || async {
             status_for_test(APPROVED, None, Vec::new(), None)
         })
         .await;
@@ -4294,6 +4302,54 @@ mod tests {
         assert_eq!(first.state, READY);
         assert_eq!(second.state, READY);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "one link, one gh call");
+    }
+
+    /// A FORCED refresh never reads the window, so its coalescing is decided
+    /// entirely by the gate: "did another refresh store its answer after I
+    /// started?". That is answerable only when the entry carries the instant
+    /// the answer LANDED: a whole-table refresh hands every link one shared
+    /// instant captured before the request, so a caller-time stamp is OLDER
+    /// than the `begun` of a refresh waiting on the same gate, and the waiter
+    /// took the entry it was waiting for as "warm from before" and issued the
+    /// whole refresh again. One link, one refresh however the two overlap —
+    /// and a refresh that arrives AFTER the answer landed is asked again.
+    #[tokio::test]
+    async fn an_overlapping_refresh_asks_gh_once_and_a_later_one_asks_again() {
+        let cache = StatusCache::default();
+        let target = target_of("pr", "https://github.com/overlap-probe/widget/pull/91");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ready = status_for_test(READY, None, Vec::new(), None);
+        let fetch = |calls: Arc<AtomicUsize>, ready: LinkStatus| async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            // Long enough that the second refresh really waits on the gate
+            // instead of arriving after the first one has finished.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            ready
+        };
+        let (first, second) = tokio::join!(
+            status_force(&cache, &target, || fetch(calls.clone(), ready.clone())),
+            status_force(&cache, &target, || fetch(calls.clone(), ready.clone())),
+        );
+        assert_eq!(first.state, READY);
+        assert_eq!(
+            second.state, READY,
+            "the waiter returns the answer it waited for"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "two overlapping refreshes of one link, one refresh"
+        );
+
+        // The gate is not a cache: a refresh that starts once that answer is
+        // already in the cache still asks.
+        let later = status_force(&cache, &target, || fetch(calls.clone(), ready.clone())).await;
+        assert_eq!(later.state, READY);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "a later user refresh bypasses the warm entry"
+        );
     }
 
     /// Blocker 8: `gh pr view --json state` reports GitHub's three PR
