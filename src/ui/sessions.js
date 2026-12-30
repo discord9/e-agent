@@ -244,7 +244,11 @@ const workspaceListRequests = new Map(); // identityKey -> [request]
 
 function beginWorkspaceListRequest(ws, identity) {
   const key = workspaceIdentityKey(ws, identity.token);
-  const request = {key, pending:new Map(), obsolete:false};
+  // refs：本请求在途期间用户手动刷新过的链接状态。列表响应是刷新前发出的
+  // 旧快照，成功应用时把这份**已落地**的观测盖回去（键 = URL，同一
+  // workspace 内状态本来就是按 URL 共享的），避免旧 poll/full list 回滚胶囊
+  // 与侧栏刚同步的结果。只记在现有请求上，不引入全局水位线。
+  const request = {key, pending:new Map(), refs:new Map(), obsolete:false};
   const list = workspaceListRequests.get(key);
   if (list) list.push(request);
   else workspaceListRequests.set(key, [request]);
@@ -265,6 +269,56 @@ function markEarlierListRequestsObsolete(request) {
   const list = workspaceListRequests.get(request.key) || [];
   const at = list.indexOf(request);
   for (let i = 0; i < at; i++) list[i].obsolete = true;
+}
+
+/* 手动刷新成功后，把简略投影记进**所有仍在途**的同身份列表请求：它们
+   可能带着刷新前的旧行回来，应用时按 URL 覆盖（见 applyRequestRefOverlay）。
+   已经落地/移除的请求不在 workspaceListRequests 里，天然不会重复。 */
+function noteRequestLiveRefStatus(ws, url, brief) {
+  const list = workspaceListRequests.get(workspaceIdentityKey(ws, workspaceToken(ws)));
+  if (!list) return;
+  for (const request of list) request.refs.set(url, brief);
+}
+
+/* 把在途请求记录的刷新覆盖写回它自己的响应行：只改已有的 ref，绝不新增
+   链接（刷新期间被删掉的链接仍保持删除）。 */
+function applyRequestRefOverlay(request, rows) {
+  if (!request || !request.refs.size) return;
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || !Array.isArray(row.refs)) continue;
+    for (const ref of row.refs) {
+      const brief = ref && request.refs.get(ref.url);
+      if (brief) applySidebarRefBrief(ref, brief);
+    }
+  }
+}
+
+/* 新响应先落地、更早发出的列表后到时，把新响应里每条链接的简略状态记进
+   那些更早的在途请求：复用同一个 request.refs 覆盖层，旧响应应用时只改
+   同一 URL 的 refs 行，列表的其它完整行仍按它自己的快照保留。当前请求已经
+   obsolete 就不往下游传（它本身就是旧答案）。 */
+function noteEarlierRequestRefStatuses(request, rows) {
+  const list = workspaceListRequests.get(request && request.key) || [];
+  const at = list.indexOf(request);
+  if (at <= 0 || request.obsolete) return;
+  const briefs = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || !Array.isArray(row.refs)) continue;
+    for (const ref of row.refs) {
+      if (!ref || typeof ref.state !== "string" || !ref.state) continue;
+      const age = Number(ref.state_age_secs);
+      briefs.set(ref.url, {
+        state: ref.state,
+        blocked: !!ref.blocked,
+        blockers: Array.isArray(ref.blockers) ? ref.blockers.slice() : [],
+        state_age_secs: Number.isFinite(age) ? Math.max(0, age) : 0,
+      });
+    }
+  }
+  if (!briefs.size) return;
+  for (let i = 0; i < at; i++) {
+    for (const [url, brief] of briefs) list[i].refs.set(url, brief);
+  }
 }
 
 function noteRequestLivePending(ws, sid, pending) {
@@ -425,6 +479,7 @@ async function pollWorkspaceSessionsNow(ws, identity) {
   state.workspaceListPending[ws.id] = true;
   let list = null;
   let err = null;
+  let lastObservedRows = null;
   const fullKey = workspaceIdentityKey(ws, identity.token);
   // 只有实际在途的请求记录自己期间的实时变更；成功应用时才作废旧请求。
   const request = beginWorkspaceListRequest(ws, identity);
@@ -446,6 +501,10 @@ async function pollWorkspaceSessionsNow(ws, identity) {
       const data = response.json;
       const previousPending = (workspaceSidebarSnapshots.get(fullKey) || {}).pending_question_ids;
       const responseRows = Array.isArray(data) ? data : data.sessions;
+      lastObservedRows = responseRows;
+      // 刷新覆盖先落到响应行上，再参与观测时刻/合并/缓存写入。
+      applyRequestRefOverlay(request, responseRows);
+      noteEarlierRequestRefStatuses(request, responseRows);
       // 缺失字段保留上一份快照值（缺字段不是清空）；本请求在途期间确认的
       // 结论再叠加一次；完整结论才作废更早请求。两个列表入口共用同一处。
       const pendingIds = resolveListPending(request, data, responseRows, previousPending);
@@ -511,6 +570,9 @@ async function pollWorkspaceSessionsNow(ws, identity) {
   }
   state.workspaceListPending[ws.id] = false;
   if (ws === state.workspace) state.lastList = state.workspaceLists[ws.id];
+  // 反向同步只在响应真正带回当前会话的行时比较；compact 窗口没带的行
+  // 保持现状（不是「状态没变」，也不是「状态被删」）。
+  if (list && !request.obsolete) maybeSyncSidebarRefStatusesFromList(ws, lastObservedRows);
   afterPollRound();
 }
 
@@ -637,6 +699,8 @@ async function fetchAllSessionsNow(ws, identity) {
     if (!workspaceRequestCurrent(ws, identity)) return null;
     const stale = request.obsolete;
     const full = response.json;
+    applyRequestRefOverlay(request, full);
+    noteEarlierRequestRefStatuses(request, full);
     // 全量行：每条的观测时刻都是新的；这次没出现的会话，其观测时刻随之清掉
     // （清理只认「会话消失了」，不按年龄）。
     noteSidebarRefObservations(ws.id, full);
@@ -647,6 +711,7 @@ async function fetchAllSessionsNow(ws, identity) {
     workspaceDetailsLoaded.add(key);
     state.workspaceLists[ws.id] = full;
     if (ws === state.workspace) state.lastList = full;
+    if (!stale) maybeSyncSidebarRefStatusesFromList(ws, full);
     // 全量行是权威基线：与紧凑响应共用同一判定（完整 ID 数组/统一布尔
     // 全量；显式布尔/明确 Finished 给出逐行结论）；字段缺失时保留上一份
     // 快照值（缺字段不是清空），在途 SSE 结论只在成功应用时叠加一次。
@@ -1360,6 +1425,125 @@ function seedChatRefStatuses(refs, wsId) {
   return statuses;
 }
 
+/* 完整状态 → 侧栏那一行能承载的简略形状：两条轴、原因词、年龄。详情
+   （detail/title/failing/unresolved/...）只属于胶囊的 statuses，绝不写进
+   侧栏行——那是拿摘要冒充详情。手动刷新是新鲜观测，服务端没给年龄就是 0；
+   cache_only 的年龄原样带过来。 */
+function chatRefSidebarBrief(status) {
+  if (!status || typeof status.state !== "string" || !status.state) return null;
+  const stopped = status.watching === "stopped";
+  const age = Number(status.state_age_secs);
+  return {
+    state: status.state,
+    blocked: !stopped && !!status.blocked,
+    blockers: !stopped && status.blocked ? chatRefStatusBlockers(status) : [],
+    state_age_secs: Number.isFinite(age) ? Math.max(0, age) : 0,
+  };
+}
+
+function applySidebarRefBrief(ref, brief) {
+  if (!ref || !brief) return;
+  ref.state = brief.state;
+  // 与服务端 SessionRefRow 的省略规则一致：false/空数组不落字段。
+  if (brief.blocked) ref.blocked = true;
+  else delete ref.blocked;
+  if (brief.blockers.length) ref.blockers = brief.blockers.slice();
+  else delete ref.blockers;
+  ref.state_age_secs = brief.state_age_secs;
+}
+
+/* 在一个列表缓存里按 URL 改写那些行（同一 workspace 的同 URL 可能被多个
+   会话链接）。返回真正被改到的行，用来补观测时刻；不新增/删除链接。 */
+function patchSidebarRefBrief(list, url, brief) {
+  const patched = [];
+  for (const row of Array.isArray(list) ? list : []) {
+    if (!row || !Array.isArray(row.refs)) continue;
+    let hit = false;
+    for (const ref of row.refs) {
+      if (!ref || ref.url !== url) continue;
+      applySidebarRefBrief(ref, brief);
+      hit = true;
+    }
+    if (hit) patched.push(row);
+  }
+  return patched;
+}
+
+/* 手动刷新成功：胶囊和侧栏同 workspace 同 URL 立刻共用这一份观测。只改
+   列表缓存里的简略行（workspaceLists / lastList / workspaceDetailLists），
+   再就地重画已存在的树节点；不重建树、不动展开/焦点/滚动。 */
+function syncChatRefStatusesToSidebar(wsId, statuses) {
+  const ws = (state.workspaces || []).find((w) => w.id === wsId);
+  if (!ws) return;
+  const detailKey = workspaceIdentityKey(ws, workspaceToken(ws));
+  const patched = new Set();
+  const noteRows = (rows, url, age) => {
+    const observedAt = sidebarRefNow() - age;
+    for (const row of rows) {
+      patched.add(row);
+      // 只记这一条 URL：同一行里没被刷新的链接继续按原观测时刻变老。
+      if (row && row.id) sidebarRefObservedAt.set(sidebarRefObsKey(wsId, row.id, url), observedAt);
+    }
+  };
+  for (const url of Object.keys(statuses || {})) {
+    const brief = chatRefSidebarBrief(statuses[url]);
+    if (!brief) continue;
+    noteRequestLiveRefStatus(ws, url, brief);
+    noteRows(patchSidebarRefBrief((state.workspaceLists || {})[wsId], url, brief), url, brief.state_age_secs);
+    if (ws === state.workspace) {
+      noteRows(patchSidebarRefBrief(state.lastList, url, brief), url, brief.state_age_secs);
+    }
+    noteRows(patchSidebarRefBrief(workspaceDetailLists.get(detailKey), url, brief), url, brief.state_age_secs);
+  }
+  if (!patched.size) return;
+  refreshSidebarRefTitles();
+}
+
+/* 反向同步：侧栏列表（服务端 last-known 简略行）带回当前会话某条链接的
+   状态变化（例如另一个窗口手动刷新过）。绝不能用简略行覆盖胶囊的完整详情；
+   只在差异出现时合并成一次 cache_only 读取，由服务端缓存补全状态。同一份
+   差异只问一次，失败也不每轮重试（等列表再次变化）；读取本身不带 GitHub
+   查询，也没有每轮固定请求。停止监视的链接不参与（胶囊的 unknown 投影与
+   侧栏保留的最后颜色本来就是两种语义，不追着这个差异循环）。 */
+function maybeSyncSidebarRefStatusesFromList(ws, rows) {
+  const st = state.sessionRefs;
+  if (!st || st.supported !== true || !ws || ws !== state.workspace
+      || st.id !== state.sessionId || st.wsId !== ws.id) return;
+  if (st.refreshing || st.retrying || st.statusReads) return;
+  const row = (Array.isArray(rows) ? rows : []).find((s) => s && s.id === st.id);
+  const refs = row && Array.isArray(row.refs) ? row.refs : [];
+  // 只同步胶囊自己链接的 URL：列表行可能带着本会话没有（或已删）的链接，
+  // 为它们反复读缓存没有意义，也是循环的来源。
+  const linked = new Set((st.refs || []).map((ref) => ref && ref.url).filter(Boolean));
+  const diffs = [];
+  for (const ref of refs) {
+    if (!ref || typeof ref.url !== "string" || !ref.state || !linked.has(ref.url)) continue;
+    const status = st.statuses && st.statuses[ref.url];
+    // 停止监视时侧栏只保留 last-known 颜色，blocked/blockers 本来就被服务端
+    // 清空；这里仍比较 state（别的新观测可能已经写进服务端缓存），但不拿
+    // 停止态的旧 blocked/原因去制造永久差异。
+    const stopped = !!(status && status.watching === "stopped");
+    const rowBlockers = Array.isArray(ref.blockers) ? ref.blockers.join("\u0000") : "";
+    const topBlockers = status && !stopped ? chatRefStatusBlockers(status).join("\u0000") : "";
+    const rowBlocked = stopped ? false : !!ref.blocked;
+    const topBlocked = stopped ? false : !!(status && status.blocked);
+    if (!status || status.state !== ref.state || rowBlocked !== topBlocked || rowBlockers !== topBlockers) {
+      // 键包含两侧（含原因词）：列表再次变化、原因变化或胶囊自己变了都会
+      // 重新评估一次；同一份失败差异则保持不动，不每轮重问。
+      diffs.push([ref.url, ref.state, rowBlocked ? 1 : 0, rowBlockers,
+        status ? status.state : "", topBlocked ? 1 : 0, topBlockers].join("\u0000"));
+    }
+  }
+  if (!diffs.length) {
+    st.sidebarSyncKey = "";
+    return;
+  }
+  const key = diffs.join("\n");
+  if (st.sidebarSyncKey === key) return;
+  st.sidebarSyncKey = key;
+  fetchChatRefStatuses(st.id, { fromList: true });
+}
+
 /* 打开会话时拉取；supported=false（JSONL）时整个编辑区隐藏。 */
 async function fetchChatRefs(id) {
   const wsId = state.workspace.id;
@@ -1430,6 +1614,9 @@ async function fetchChatRefStatuses(id, opts) {
   if (st.id !== state.sessionId || st.wsId !== wsId) return;
   const race = chatRefStatusRace(st);
   const started = ++race.seq;
+  // 在途状态读取计数：反向同步（侧栏 → 胶囊）据此避免与打开会话/缓存读取
+  // 并发时再发一次同样的 cache_only。
+  st.statusReads = (st.statusReads || 0) + 1;
   try {
     const res = await api(
       "/api/sessions/" + encodeURIComponent(id) + "/refs/status" + chatRefStatusQuery(opts),
@@ -1448,7 +1635,11 @@ async function fetchChatRefStatuses(id, opts) {
       st.statuses[opts.url] = next[opts.url];
       rememberChatRefStatus(wsId, opts.url, next[opts.url]);
       applyChatRefStatus(st, opts.url);
-      if (!cacheOnly) race.manualUrls.set(opts.url, { start: started, done: ++race.seq });
+      if (!cacheOnly) {
+        race.manualUrls.set(opts.url, { start: started, done: ++race.seq });
+        // 手动刷新成功 → 同 workspace 同 URL 的侧栏行立即共用这份观测。
+        syncChatRefStatusesToSidebar(wsId, { [opts.url]: next[opts.url] });
+      }
       return;
     }
     if (cacheOnly) {
@@ -1463,9 +1654,9 @@ async function fetchChatRefStatuses(id, opts) {
       st.statuses = merged;
       rememberChatRefStatuses(wsId, merged);
       // 读到 stack 的层之后，把还没关联的层关联进 `refs`（一层一次，层集合变了
-      // 才做差量；见 linkChatRefStackLayers）。这一步不发任何状态请求：层进了
-      // `refs` 之后，它自己那条状态由同一份缓存或下次刷新给出。
-      void linkChatRefStackLayers(st);
+      // 才做差量；见 linkChatRefStackLayers）。列表反向触发的同步只读，绝不
+      // 由它去 POST 新链接。
+      if (!(opts && opts.fromList)) void linkChatRefStackLayers(st);
       // 缓存读取：同一次响应就地更新**全部**三处 —— 点颜色、hover 年龄、
       // 浮层详情（状态词 / checks / merge / 评论数）。不重建胶囊条：重建会
       // 关掉正开着的浮层、把正在打字的焦点踢出去，而这里只是同步一个答案。
@@ -1482,10 +1673,15 @@ async function fetchChatRefStatuses(id, opts) {
     race.manualAllDone = ++race.seq;
     st.statuses = merged;
     rememberChatRefStatuses(wsId, merged);
+    // 整表手动刷新成功：侧栏缓存与胶囊在同一拍换成同一份观测（先记在
+    // 在途列表请求上，旧响应晚到时不会把它盖回去）。
+    syncChatRefStatusesToSidebar(wsId, merged);
     void linkChatRefStackLayers(st);
     renderChatRefs();
   } catch (_e) {
     // 状态是附加信息：读不到就没有小圆点，链接本身照常可用。
+  } finally {
+    st.statusReads = Math.max(0, (st.statusReads || 1) - 1);
   }
 }
 
@@ -1506,23 +1702,32 @@ function applyChatRefStatuses(st) {
 function applyChatRefStatus(st, url, deferFit) {
   const host = els.chatRefs;
   if (!host) return;
-  const chip = [...host.querySelectorAll(".chat-ref-chip")]
-    .find((candidate) => candidate.getAttribute("data-ref-url") === url);
-  if (!chip) return;
+  // 同一个 URL 可能出现多颗 chip：两条 stack 共有一层时，这一层会在两条组里
+  // 各画一次。缓存读取必须把**所有**同 URL chip（以及各自开着的浮层）都投影成
+  // 同一份答案，不能只改第一颗。
+  const chips = [...host.querySelectorAll(".chat-ref-chip")]
+    .filter((candidate) => candidate.getAttribute("data-ref-url") === url);
+  if (!chips.length) return;
   const ref = (st.refs || []).find((candidate) => candidate.url === url);
   if (!ref) return;
   const status = chatRefVisibleStatus(st.statuses && st.statuses[url]);
-  paintChatRefChip(chip, ref, status, st);
+  let regroup = false;
+  for (const chip of chips) {
+    paintChatRefChip(chip, ref, status, st);
+    // 一条 stack 链接画出来的是**一组** chip（`⧉ N` + `:` + 每层一颗 PR chip +
+    // `→`）：结构真的变了（不是颜色的变化）就重画条带一次 —— 层是真链接，它们
+    // 的归属决定了同一条链接画在哪儿。多个组同一拍变化也只重画一次。
+    if (ref.kind === "stack" && syncChatRefStackGroup(chip.__stackGroup, ref, st, status)) {
+      regroup = true;
+    }
+  }
+  if (regroup) {
+    renderChatRefs();
+    return;
+  }
   // 就地重投影会改变 chip 的宽度（点、未解决评论徽章出现或消失）：一行放得下
   // 几颗跟着重算。整批调用方传 deferFit，批末尾自己折叠一次。
   if (!deferFit) fitChatRefChips();
-  // 一条 stack 链接画出来的是**一组** chip（`⧉ N` + `:` + 每层一颗 PR chip +
-  // `→`）：缓存读取的落点因此是这一整组，不只是 stack 自己那一颗。层链的结构真的变
-  // 了（不是颜色的变化）就整条带子重画一次 —— 层是真链接，它们的归属决定了同一条
-  // 链接画在哪儿。
-  if (ref.kind === "stack" && syncChatRefStackGroup(chip.__stackGroup, ref, st, status)) {
-    renderChatRefs();
-  }
 }
 
 /* 一颗 chip 的内容完全由「一份状态」投影出来：点、未解决评论徽章、hover 文案、
@@ -1790,8 +1995,11 @@ function fitChatRefChips() {
       ? unit.querySelectorAll(".chat-ref-chip").length : 1;
   }
   // 正开着浮层的那颗 chip 被收起来了：浮层跟着收，它已经没有尺寸可锚。
+  // 普通 chip 自己带 `hidden`，stack 组里的层 chip 则由父组带 `hidden`，
+  // 两处都要看（只看 parentNode 会漏掉普通 chip）。
   const popover = activeChatRefPopover;
-  if (popover && popover.chip && (popover.chip.hidden || popover.chip.parentNode?.hidden)) {
+  if (popover && popover.chip
+      && (popover.chip.hidden || (popover.chip.parentNode && popover.chip.parentNode.hidden))) {
     closeChatRefPopover();
   }
   more.hidden = false;
