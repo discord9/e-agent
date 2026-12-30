@@ -2873,11 +2873,12 @@ impl Agent {
     /// Project one context item to its bounded request copy (see
     /// [`Self::context_request`] for the rules).
     fn project_item(&self, item: &ContextItem) -> Message {
-        // Every `read_output` page the model asked for is served verbatim —
+        // Every `read_output` or `read_file` page the model asked for is served verbatim —
         // several in one round, across rounds, and inside a compaction's
         // retained tail or summarization request. Re-truncating a pager
         // result would hide exactly the bytes the model asked to inspect.
-        if matches!(&item.message, Message::Tool { name, .. } if name == "read_output") {
+        if matches!(&item.message, Message::Tool { name, .. } if matches!(name.as_str(), "read_output" | "read_file"))
+        {
             return item.message.clone();
         }
         let field = match item.field {
