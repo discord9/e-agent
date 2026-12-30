@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """标题栏胶囊（`.chat-refs` chips）用例：
 
-  * refs_chips —— 会话打开的胶囊条 + 缓存读取 + 停止监视 + 浮层焦点 + 滚轮：
+  * refs_chips —— 会话打开的胶囊条 + 缓存读取 + 停止监视 + 浮层焦点 + `+N` 展开/收起：
 
       1. 打开会话：`/refs` 里每条链接一个 chip；点类来自 `/refs/status`
          （ready 实心绿饼、open 空心蓝环带、draft 灰饼、open+blocked 空心蓝环带 +
@@ -16,8 +16,13 @@
          旧的状态行/检查失败行一起撤掉。
       4. 浮层焦点：hover 打开浮层、把焦点放进浮层里的链接，读取一次缓存后
          `document.activeElement` 还是同一个节点（就地同步、行不重排）。
-      5. 滚轮：胶囊条溢出时在条上 `mouse.wheel(0, 240)` 横向滚动 `scrollLeft` 增大；
-         在 `.chat-ref-actions`（按钮行）上滚轮不动条带。
+      5. 溢出收进 `+N`：收起态单排、不横向溢出（`overflow: hidden` + JS 按真实边界
+         收起），放不下的单元（一颗 chip 或**整组** stack）用 `hidden` 收起来，按钮行
+         那颗 `+N` 报数 —— 数字就是看不见的颗数；「看得见几颗」按真实尺寸
+         （`getClientRects()`）算，整组 stack 隐藏时组里的 chip 自己没有 `hidden`。
+         回车/点击展开：`.chat-ref-scroll.expanded` 自动换行显示全部（顺序不变、仍不
+         横溢），按钮变「收起」；再点收起回到单排、`+N` 数字复原。视口更窄只会看得更
+         少；展开/收起全程不发请求。
       6. 切换到只有普通链接的会话，仍只读一次缓存。
       7. stack：一组**各自独立**的 chip —— `(⧉ 10811): (● 10803) -> (● 10804)`
          `-> (● 10691) -> (● 10810)`。stack 自己一颗（`.chat-ref-chip.stack`、
@@ -44,7 +49,7 @@ import json
 import time
 from urllib.parse import parse_qs, urlparse
 
-MAIN = "chips-main"     # 带状态链接 + 一串普通链接（后者顺便把条带撑到溢出）
+MAIN = "chips-main"     # 带状态链接 + 一串普通链接（后者把条带撑到溢出，收起态才有 `+N`）
 PLAIN = "chips-plain"   # 只有普通链接：打开时只读一次缓存
 
 REPO = "https://github.com/acme/widget"
@@ -82,8 +87,8 @@ def layer_ref(number):
     return {"url": layer_url(number), "kind": "pr",
             "label": "acme/widget#%d" % number, "short": "#%d" % number}
 
-# 五条 PR + 两条 stack + 六条普通链接：普通链接只为把条带撑到溢出（滚轮用例），
-# 没有状态也没有点。
+# 五条 PR + 两条 stack + 六条普通链接：普通链接只为把条带撑到溢出（收起态 `+N`
+# 那条用例），没有状态也没有点。
 # `[ref_abbr]`：服务端给配了简称的仓库返回 `short` = `EE#123`，`label` 仍是完整
 # 身份（`owner/repo#123`）。它排在最后：前面的序/计数断言都按位置取值。
 URL_EE = "https://github.com/GreptimeTeam/greptimedb-enterprise/pull/123"
@@ -344,17 +349,6 @@ async def run_refs_chips(c):
                 return True
             await c.page.wait_for_timeout(40)
         return cond()
-
-    async def wait_js(js, timeout=6.0):
-        """轮询一段 JS，返回它第一次为真的值（超时返回最后一次的值）。"""
-        t0 = time.monotonic()
-        val = None
-        while time.monotonic() - t0 < timeout:
-            val = await c.ev(js)
-            if val:
-                return val
-            await c.page.wait_for_timeout(40)
-        return val
 
     async def read_cache():
         # Exercise in-place updates without restoring a periodic reader.
@@ -840,35 +834,77 @@ async def run_refs_chips(c):
             req_brief(layer_reqs))
 
     # =====================================================================
-    # 五、滚轮：条带溢出时滚得动；按钮行上滚不动条带
+    # 五、溢出收进 `+N`：收起单排不横溢；回车换行展开；再点收起
     # =====================================================================
-    await c.page.mouse.move(20, 700)          # 指针离开浮层
-    await c.page.wait_for_timeout(260)        # 让 200ms 的 hover 关闭延迟过去
+    # 「看得见」按真实尺寸（`getClientRects()`）算，不看 `hidden`：一条 stack 是
+    # 「组 + 组里的 chip」，收起时整组一起隐藏，组里的 chip 自己没有 `hidden`。
+    STRIP_JS = """() => {
+      const strip = document.querySelector('.chat-ref-scroll');
+      if (!strip) return null;
+      const more = strip.closest('.chat-refs').querySelector('.chat-ref-more');
+      const chips = [...strip.querySelectorAll('.chat-ref-chip')];
+      const shown = chips.filter((c) => c.getClientRects().length > 0);   // 真显示了吗
+      return {
+        expanded: strip.classList.contains('expanded'),
+        wrap: getComputedStyle(strip).flexWrap,
+        rows: new Set(shown.map((c) => Math.round(c.getBoundingClientRect().top))).size,
+        total: chips.length, shown: shown.length,
+        n: more && !more.hidden ? Number(String(more.textContent).slice(1)) || 0 : 0,
+        overflow: strip.scrollWidth - strip.clientWidth,   // 产品自己的容差是 0.5px
+        urls: chips.map((c) => c.getAttribute('data-ref-url')),
+        aria: more ? more.getAttribute('aria-expanded') : null,
+        focused: document.activeElement === more,
+      };
+    }"""
+
+    async def strip_state():
+        # 条带会被整段重建（先清空再填）：等它出现，null 不许漏进断言变成 TypeError。
+        await c.page.wait_for_selector(".chat-ref-scroll", state="attached", timeout=5000)
+        st = await c.page.evaluate(STRIP_JS)
+        assert st and st["aria"] is not None, "胶囊条或 `+N` 还没渲染：%r" % (st,)
+        return st
+
+    reqs_before_fit = len(reqs)
+    more = c.page.locator(".chat-ref-actions .chat-ref-more")
+    wide = await strip_state()
+    c.check("收起态：nowrap 单排、可见 %d + `+N` %d = %d 颗、不横溢、`+N` 报收起"
+            % (wide["shown"], wide["n"], wide["total"]),
+            wide["wrap"] == "nowrap" and wide["rows"] == 1 and wide["overflow"] <= 1
+            and wide["shown"] + wide["n"] == wide["total"] and wide["shown"] < wide["total"]
+            and wide["aria"] == "false", str(wide))
     await c.page.set_viewport_size({"width": 700, "height": 800})
-    await c.page.wait_for_timeout(150)        # resize 后重新量一次条带
-    size = await strip.evaluate("el => ({sw: el.scrollWidth, cw: el.clientWidth})")
-    c.check("（准备）窄视口下胶囊条溢出（scrollWidth > clientWidth），滚轮才有东西可滚",
-            size["sw"] > size["cw"], str(size))
-    await c.ev("document.querySelector('.chat-ref-scroll').scrollLeft = 0")
-    box = await strip.bounding_box()
-    await c.page.mouse.move(box["x"] + 24, box["y"] + box["height"] / 2)
-    await c.page.mouse.wheel(0, 240)
-    moved = await wait_js("document.querySelector('.chat-ref-scroll').scrollLeft")
-    c.check("在胶囊条上 mouse.wheel(0, 240) → scrollLeft 增大（垂直滚轮映射成横向）",
-            isinstance(moved, (int, float)) and moved > 0, "scrollLeft=%r" % (moved,))
+    await c.page.wait_for_function("n => [...document.querySelectorAll('.chat-ref-chip')]"
+                                   ".filter((c) => c.getClientRects().length > 0).length < n",
+                                   arg=wide["shown"])
+    narrow = await strip_state()
+    c.check("窄屏（700px）重新量：可见更少（%d → %d）、仍单排不横溢"
+            % (wide["shown"], narrow["shown"]),
+            narrow["rows"] == 1 and narrow["shown"] < wide["shown"] and narrow["overflow"] <= 1,
+            str(narrow))
+    await more.focus()
+    await c.page.keyboard.press("Enter")      # 真键盘：不是模拟 click
+    await c.page.wait_for_function(
+        "() => document.querySelector('.chat-ref-scroll').classList.contains('expanded')")
+    full = await strip_state()
+    c.check("回车展开：自动换行成 %d 排、%d 颗全部可见、顺序不变、按钮变「收起」且仍在焦点上"
+            % (full["rows"], full["total"]),
+            full["wrap"] == "wrap" and full["rows"] > 1 and full["shown"] == full["total"]
+            and full["n"] == 0 and full["urls"] == wide["urls"] and full["overflow"] <= 1
+            and full["aria"] == "true" and full["focused"], str(full))
+    await more.click()                        # 收起
+    await c.page.wait_for_function(
+        "() => !document.querySelector('.chat-ref-scroll').classList.contains('expanded')")
+    back = await strip_state()
+    c.check("点「收起」回单排：可见 %d 颗、`+N` 复原（+%d）、不横溢" % (back["shown"], back["n"]),
+            back["rows"] == 1 and back["shown"] == narrow["shown"]
+            and back["n"] == narrow["n"] and back["aria"] == "false"
+            and back["overflow"] <= 1, str(back))
+    c.check("展开 / 收起全程不发请求（纯显示状态）",
+            reqs[reqs_before_fit:] == [], req_brief(reqs[reqs_before_fit:]))
 
-    await c.ev("document.querySelector('.chat-ref-scroll').scrollLeft = 0")
-    abox = await c.page.locator(".chat-ref-actions").bounding_box()
-    await c.page.mouse.move(abox["x"] + 6, abox["y"] + abox["height"] / 2)
-    await c.page.mouse.wheel(0, 240)
-    await c.page.wait_for_timeout(400)
-    left = await c.ev("document.querySelector('.chat-ref-scroll').scrollLeft")
-    c.check("在 .chat-ref-actions（按钮行）上滚轮：胶囊条不动（不劫持按钮行的滚轮）",
-            left == 0, "scrollLeft=%r" % (left,))
-
-    # 上一节的滚轮把指针移到了 chip / 浮层上，详情浮层可能仍开着并盖住下一节
-    # 的按钮。先用真实用户操作点击浮层外的空白聊天区退出它，确认浮层确实关闭
-    # 后，第六节再常规点击 ↻（不强制点击、不绕过可见性）。
+    # 视口回到 1280（上一节把它量窄了），顺手用真实用户操作点击浮层外的空白聊天区
+    # 退出可能还开着的详情浮层，确认它确实关闭后，第六节再常规点击 ↻（不强制点击、
+    # 不绕过可见性）。
     await c.page.set_viewport_size({"width": 1280, "height": 900})
     await c.page.mouse.click(640, 630)
     await c.page.wait_for_function(
@@ -919,6 +955,6 @@ async def run_refs_chips(c):
 CASES = [
     {"name": "refs_chips",
      "desc": "标题栏胶囊：/refs/status 状态点计算样式（blocked 右半橙块/终态无橙块）+ 手动刷新与缓存读取就地更新"
-             "（点/tooltip/浮层状态行同一节点）+ 停止监视 + 浮层焦点 + 滚轮 + 无自动查询",
+             "（点/tooltip/浮层状态行同一节点）+ 停止监视 + 浮层焦点 + 溢出收进 `+N` 的展开/收起 + 无自动查询",
      "run": run_refs_chips},
 ]

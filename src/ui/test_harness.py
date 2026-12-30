@@ -1461,12 +1461,12 @@ async function main(){
           && watchBtn.textContent==="👁"
           && /检查一次/.test(String(watchBtn.title||""))
           && !/刷新全部/.test(String(watchBtn.title||"")));
-        focusedChk("👁 adds no header row: chips row + one 3-button action row",
+        focusedChk("👁 adds no header row: chips row + one button row (incl. the +N toggle)",
           host.children.length===2
           && host.children[1]===actionsRow
-          && rowButtons.length===3
+          && rowButtons.length===4
           && rowButtons.map((b)=>b.className).join("|")
-             ==="chat-ref-add|chat-ref-refresh|chat-ref-watch");
+             ==="chat-ref-more|chat-ref-add|chat-ref-refresh|chat-ref-watch");
 
         const beforeFetch=globalThis.fetch;
         try {
@@ -2261,24 +2261,26 @@ async function main(){
             focusedChk("two axes render on one dot", false, String(e && e.stack || e));
           }
           try {
-            /* ---- 一行定高、横向滚动的 chips 条 ----------------------------
-               假 DOM 没有布局引擎（scrollWidth/clientWidth/offsetWidth 都不
-               存在），所以「一行、定高、可滚动」由两处证明：
-               (a) 这里断言 DOM 形状（chips 只住在一条 inner 滚动区里，按钮和
-                   编辑器在区外）以及定位/渐隐的 JS 计算；
+            /* ---- 单行 chips 行 + 行尾 `+N` 折叠/展开 ----------------------
+               一行装不下就**不横向滚**：装不下的 chip 被 `hidden` 收起来，行尾
+               一颗 `+N` 报数，点开换行显示全部（按钮变「收起」）。
+               假 DOM 没有布局引擎（clientWidth/offsetWidth 都不存在），所以：
+               (a) 这里断言 DOM 形状（chips 与 `+N` 在同一条条带里，按钮行在区
+                   外），并在测试里给 clientWidth/offsetWidth 打桩，验证折叠/
+                   展开的**决定**（哪几颗被藏、按钮文字与 aria-expanded）；
                (b) python 侧静态断言 style.css 的声明（nowrap / 定高 /
-                   overflow-x / flex:0 0 auto / position:fixed）。
+                   overflow:hidden / .expanded 换行 / `+N` 定宽 / hidden 生效）。
                真实像素高度（2 chips == 16 chips）由浏览器测量给出，不在
                gjs 里伪称。 */
             // 上面那次「刷新全部」把状态表整表换成了不含 stack 的答案（层因此收掉，
             // 只剩 stack 自己那颗 chip）：这里把层放回去，下面数的是完整形态 ——
-            // 4 颗普通 chip + 1 颗 stack chip + 4 颗层 chip = 9，全在同一个滚动区里。
+            // 4 颗普通 chip + 1 颗 stack chip + 4 颗层 chip = 9，全在同一条带里。
             state.sessionRefs.statuses[stackUrl]=stackStatus;
             applyChatRefStatuses(state.sessionRefs);
             const stripAfter = host.querySelector(".chat-ref-scroll");
             const wrapAfter = host.querySelector(".chat-ref-scroll-wrap");
             // 5 条链接 = 4 颗普通 chip + 一条 stack（1 颗 stack chip + 4 颗层 chip）。
-            focusedChk("chips live in one inner scroll strip",
+            focusedChk("chips live in one strip, the `+N` toggle included",
               !!stripAfter && !!wrapAfter
               && stripAfter.querySelectorAll(".chat-ref-chip").length === 9
               && wrapAfter.querySelectorAll(".chat-ref-chip").length === 9
@@ -2287,7 +2289,7 @@ async function main(){
               + " wrap=" + (wrapAfter ? wrapAfter.querySelectorAll(".chat-ref-chip").length : -1)
               + " strips=" + host.querySelectorAll(".chat-ref-scroll").length);
             const actionsAfter = host.querySelector(".chat-ref-actions");
-            focusedChk("the actions are pinned on their own row, outside the scroll strip",
+            focusedChk("the actions are pinned on their own row, outside the chips strip",
               !!actionsAfter
               && !stripAfter.querySelector(".chat-ref-add")
               && !stripAfter.querySelector(".chat-ref-refresh")
@@ -2296,10 +2298,16 @@ async function main(){
               && actionsAfter.parentNode === host
               && host.children.length === 2
               && host.children[0]._classes.has("chat-ref-scroll-wrap"));
-            focusedChk("the strip is a keyboard-reachable, named scroll region",
-              stripAfter.getAttribute("tabindex") === "0"
-              && stripAfter.getAttribute("role") === "group"
-              && stripAfter.getAttribute("aria-label") === "会话链接");
+            // 不横向滚了：条带不再是 Tab 停靠的滚动区（没有 tabindex），但仍是
+            // 命名的一组链接；`+N` / `收起` 是按钮行里那颗真按钮。
+            const moreAfter = host.querySelector(".chat-ref-more");
+            focusedChk("the strip is a named group and the toggle is a real button",
+              stripAfter.getAttribute("role") === "group"
+              && stripAfter.getAttribute("aria-label") === "会话链接"
+              && !stripAfter.hasAttribute("tabindex")
+              && !!moreAfter && moreAfter.tag === "button" && moreAfter.type === "button"
+              && moreAfter.parentNode === host.querySelector(".chat-ref-actions")
+              && stripAfter.querySelector(".chat-ref-more") === null);
             focusedChk("chip aria-labels are unchanged by the wrapper",
               chipFor(prUrl).querySelector(".chat-ref-link").getAttribute("aria-label")
                 === "打开 acme/widget#27"
@@ -2319,14 +2327,15 @@ async function main(){
             const strip16 = host.querySelector(".chat-ref-scroll");
             focusedChk("16 links render as one strip of 16 chips",
               host.querySelectorAll(".chat-ref-scroll").length === 1
-              && strip16.children.length === 16
-              && host.querySelectorAll(".chat-ref-chip").length === 16);
+              && strip16.querySelectorAll(".chat-ref-chip").length === 16
+              && host.querySelectorAll(".chat-ref-chip").length === 16
+              && strip16.children.length === 16);
             focusedChk("16 links add no per-link element to the two-row block",
               host.children.length === 2
               && host.children[0]._classes.has("chat-ref-scroll-wrap")
               && host.children[1]._classes.has("chat-ref-actions")
-              // `+ 链接` / `↻` / `👁`：三个全局控件，每个链接不新增任何元素。
-              && host.querySelector(".chat-ref-actions").children.length === 3);
+              // `+N` / `+ 链接` / `↻` / `👁`：四个全局控件，每个链接不新增任何元素。
+              && host.querySelector(".chat-ref-actions").children.length === 4);
 
             // 编辑器是浮层（fixed），不再往头部插内联元素。
             state.sessionRefs.refs = keepRefs;
@@ -2383,108 +2392,215 @@ async function main(){
               && (host.querySelector(".chat-ref-add").getAttribute("aria-expanded")==="false"));
             El.prototype.focus = origFocus;
 
-            // A rebuild (status refresh / add / remove) keeps the owner's
-            // horizontal position instead of snapping back to the left edge.
-            // （重新取一次：上面的浮层开关已经重建过条带。）
-            host.querySelector(".chat-ref-scroll").scrollLeft = 137;
+            /* ---- 折叠/展开：默认单行，装不下的收进 `+N` --------------------
+               `fitChatRefChips` 只看真实边界（行的右边界 + 每个单元的末端），
+               所以这里给 `getBoundingClientRect` 打桩，验证的是决定本身：藏哪些
+               单元、按钮文字/aria、展开时是否全部可见。 */
+            const moreButton = () => host.querySelector(".chat-ref-more");
+            // 收起是按单元做的：一颗 chip 或一整组 stack（组里的 chip 自己不设 hidden）。
+            const chipShown = (chip) =>
+              !chip.hidden && !(chip.parentNode && chip.parentNode.hidden);
+            const hiddenChips = (strip) =>
+              strip.querySelectorAll(".chat-ref-chip").filter((c) => !chipShown(c));
+            const visibleUrls = (strip) =>
+              strip.querySelectorAll(".chat-ref-chip").filter(chipShown)
+                .map((c) => c.getAttribute("data-ref-url"));
+            // 行宽 width，各单元（chip 或整组 stack）按 unitWidths 从左到右排开。
+            const stubRow = (width, unitWidths) => {
+              const strip = host.querySelector(".chat-ref-scroll");
+              strip.getBoundingClientRect = () => ({ left: 0, right: width, width });
+              let x = 0;
+              [...strip.children].forEach((unit, i) => {
+                x += unitWidths[i] == null ? 60 : unitWidths[i];
+                const end = x;
+                const node = unit.classList.contains("chat-ref-stack-group")
+                  ? [...unit.querySelectorAll(".chat-ref-chip")].pop() : unit;
+                node.getBoundingClientRect = () => ({ left: 0, right: end, width: end });
+                x += 4;   // .chat-ref-scroll 的 gap
+              });
+              fitChatRefChips();
+              return strip;
+            };
+            const countRowReads = (strip) => {
+              const rect = strip.getBoundingClientRect;
+              strip.getBoundingClientRect = () => { rowReads += 1; return rect(); };
+              return strip;
+            };
+            let rowReads = 0;
+            const renderWith = (refs) => {
+              state.sessionRefs.refs = refs;
+              state.sessionRefs.expanded = false;
+              renderChatRefs();
+            };
+
+            // 全都放得下：没有 `+N`，一颗都不收。
+            renderWith(many);
+            let fitStrip = stubRow(2000, Array(16).fill(60));
+            focusedChk("a row that fits shows all 16 chips and no `+N`",
+              hiddenChips(fitStrip).length === 0 && moreButton().hidden === true,
+              "hidden=" + hiddenChips(fitStrip).length);
+            // 恰好放得下：7 × 60 + 6 × 4 = 444 ≤ 470，不许凭空多收一颗（旧实现白扣 34px）。
+            renderWith(many.slice(0, 7));
+            fitStrip = stubRow(470, Array(7).fill(60));
+            focusedChk("seven 60px chips fit a 470px row exactly — no `+N`, nothing hidden",
+              hiddenChips(fitStrip).length === 0 && moreButton().hidden === true,
+              "hidden=" + hiddenChips(fitStrip).length + " label=" + moreButton().textContent);
+            // 亚像素宽度不取整：3 × 60.5 + 3 × 4 = 193.5 > 190 → 第 4 颗收起来。
+            renderWith(many.slice(0, 4));
+            fitStrip = stubRow(190, [60.5, 60.5, 60.5, 60.5]);
+            focusedChk("fractional widths are honoured (3 × 60.5 + gaps > 190 hides the 4th)",
+              hiddenChips(fitStrip).length === 1 && moreButton().textContent === "+1",
+              "hidden=" + hiddenChips(fitStrip).length + " label=" + moreButton().textContent);
+
+            // 溢出：只收尾巴（前 7 颗 60px 的 chip + 间距 = 444 ≤ 500）。
+            renderWith(many);
+            fitStrip = stubRow(500, Array(16).fill(60));
+            const fittedMore = moreButton();
+            focusedChk("an overflowing row folds the tail behind `+N`",
+              hiddenChips(fitStrip).length === 9
+              && fittedMore.hidden === false
+              && fittedMore.textContent === "+9"
+              && fittedMore.getAttribute("aria-expanded") === "false"
+              && fittedMore.getAttribute("aria-label") === "展开其余 9 条链接"
+              && !fitStrip._classes.has("expanded"),
+              "hidden=" + hiddenChips(fitStrip).length + " label=" + fittedMore.textContent);
+            focusedChk("…the visible ones stay the FIRST chips, in order",
+              visibleUrls(fitStrip).join("|") === many.slice(0, 7).map((r) => r.url).join("|"),
+              "visible=" + visibleUrls(fitStrip).length);
+            focusedChk("`+N` lives in the button row, not in the chips row",
+              fittedMore.parentNode === host.querySelector(".chat-ref-actions")
+              && fitStrip.querySelector(".chat-ref-more") === null);
+
+            // 点 `+N`（键盘 Enter/Space 在真浏览器里触发同一个 click）→ 展开：
+            // 全部 chip 可见、换行、按钮变「收起」，重建后焦点还落回这颗按钮。
+            fittedMore.focus();
+            fittedMore._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
+            const openStrip = host.querySelector(".chat-ref-scroll");
+            const openMore = moreButton();
+            focusedChk("clicking `+N` expands: every chip visible, the button says 收起",
+              state.sessionRefs.expanded === true
+              && hiddenChips(openStrip).length === 0
+              && openStrip._classes.has("expanded")
+              && openMore.hidden === false
+              && openMore.textContent === "收起"
+              && openMore.getAttribute("aria-expanded") === "true"
+              && document.activeElement === openMore,
+              "expanded=" + state.sessionRefs.expanded + " label=" + openMore.textContent
+              + " focus=" + (document.activeElement === openMore));
+            // 状态刷新 / 增删链接都会重建一次：展开态是用户的，不许折回去。
             renderChatRefs();
-            focusedChk("a chip rebuild keeps the strip's horizontal position",
-              (host.querySelector(".chat-ref-scroll") || {}).scrollLeft === 137);
+            focusedChk("a status-refresh rebuild keeps the strip expanded",
+              state.sessionRefs.expanded === true
+              && hiddenChips(host.querySelector(".chat-ref-scroll")).length === 0
+              && host.querySelector(".chat-ref-scroll")._classes.has("expanded")
+              && moreButton().textContent === "收起");
+            // 再点一次 → 收起，尾巴重新藏起来（宽度没变，还是 9 条）。
+            moreButton()._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
+            fitStrip = stubRow(500, Array(16).fill(60));
+            focusedChk("clicking 收起 folds the line again",
+              state.sessionRefs.expanded === false
+              && hiddenChips(fitStrip).length === 9
+              && moreButton().textContent === "+9");
+
+            // 极窄屏 / 一条比行还长的 chip：照样只有 `+N`，点开就能看到（展开态里
+            // 它会自己折行收缩，不横向溢出）。
+            state.sessionRefs.refs = [many[0]];
+            renderChatRefs();
+            fitStrip = stubRow(300, [900]);
+            focusedChk("one chip wider than the row still folds behind a reachable `+N`",
+              hiddenChips(fitStrip).length === 1 && moreButton().textContent === "+1"
+              && moreButton().hidden === false);
+            moreButton()._listeners["click"][0]({preventDefault(){}, stopPropagation(){}});
+            focusedChk("…and expanding shows it (the chip wraps instead of overflowing)",
+              state.sessionRefs.expanded === true
+              && hiddenChips(host.querySelector(".chat-ref-scroll")).length === 0);
+            state.sessionRefs.expanded = false;
+            state.sessionRefs.refs = many;
+            renderChatRefs();
+
+            // 一条 stack 是「stack chip: 层 → 层 …」一整组：它是一个单元，收起就整组
+            // 收（组里的 `:` / `→` 不许孤零零留在行尾），`+N` 数的是链接条数。
+            state.sessionRefs.refs = keepRefs;    // 4 颗普通 chip + stack 组（1 + 4 层）
+            renderChatRefs();
+            const groupStrip = stubRow(400, [60, 60, 60, 60, 200]);
+            const stackGroupNode = groupStrip.querySelector(".chat-ref-stack-group");
+            focusedChk("a stack group folds as ONE unit: whole group hidden, `+N` counts links",
+              hiddenChips(groupStrip).length === 5
+              && stackGroupNode.hidden === true
+              && moreButton().textContent === "+5"
+              && visibleUrls(groupStrip).length === 4,
+              "hidden=" + hiddenChips(groupStrip).length + " group=" + stackGroupNode.hidden
+              + " label=" + moreButton().textContent
+              + " visible=" + visibleUrls(groupStrip).length);
+
+            // 整批重绘只折叠一次（每颗都量 → O(n²)）；单颗重绘仍然跟着更新。
+            renderWith(many);
+            const batchStrip = countRowReads(stubRow(500, Array(16).fill(60)));
+            rowReads = 0;
+            applyChatRefStatuses(state.sessionRefs);
+            const batchReads = rowReads;
+            rowReads = 0;
+            applyChatRefStatus(state.sessionRefs, many[0].url);
+            focusedChk("a batch repaint measures the row once; a single repaint still folds",
+              batchReads === 1 && rowReads === 1 && hiddenChips(batchStrip).length === 9,
+              "batch=" + batchReads + " single=" + rowReads
+              + " hidden=" + hiddenChips(batchStrip).length);
+
+            // 容器自己变宽变窄（不是 window resize）：ResizeObserver 重新折叠。
+            const prevRO = globalThis.ResizeObserver;
+            let roCallback = null;
+            globalThis.ResizeObserver = class {
+              constructor(fn) { roCallback = fn; }
+              observe() {}
+              disconnect() {}
+            };
+            chatRefWindowBound = false;
+            renderChatRefs();
+            globalThis.ResizeObserver = prevRO;
+            const roStrip = stubRow(2000, Array(16).fill(60));   // 一开始一行放得下
+            const roWide = hiddenChips(roStrip).length;
+            roStrip.getBoundingClientRect = () => ({ left: 0, right: 500, width: 500 });
+            if (roCallback) roCallback();
+            focusedChk("the container getting narrower re-folds through ResizeObserver",
+              roWide === 0 && hiddenChips(roStrip).length === 9 && moreButton().textContent === "+9",
+              "wide=" + roWide + " narrow=" + hiddenChips(roStrip).length
+              + " observer=" + !!roCallback);
+
+            // 切会话 = 另一份 st：展开态不跨会话（新 st 就是收起态）。
+            const prevRefsState = state.sessionRefs;
+            state.sessionRefs.refs = many;
+            state.sessionRefs.expanded = true;
+            renderChatRefs();
+            const prevSwitchFetch = globalThis.fetch;
+            const switchSid = "refs-switch-session";
+            const switchPrevSid = state.sessionId;
+            globalThis.fetch = (url, opts={}) => {
+              const text = String(url);
+              if (text.includes("/refs/status"))
+                return resp(200, JSON.stringify({supported:true, statuses:{}}), opts.signal);
+              if (/\/refs$/.test(text))
+                return resp(200, JSON.stringify({supported:true, refs:many}), opts.signal);
+              return prevSwitchFetch(url, opts);
+            };
+            state.sessionId = switchSid;
+            await fetchChatRefs(switchSid);
+            globalThis.fetch = prevSwitchFetch;
+            const freshRefs = state.sessionRefs;
+            const freshStrip = host.querySelector(".chat-ref-scroll");
+            focusedChk("opening another session starts collapsed again",
+              freshRefs.id === switchSid && freshRefs.expanded === false
+              && !freshStrip._classes.has("expanded")
+              && moreButton().hidden === true
+              && hiddenChips(freshStrip).length === 0);
+            state.sessionId = switchPrevSid;
+            state.sessionRefs = prevRefsState;
             state.sessionRefs.refs = keepRefs;
+            state.sessionRefs.expanded = false;
             state.sessionRefs.editorOpen = false;
             renderChatRefs();
 
-            /* ---- 滚轮：deltaMode 换算 + 监听挂在整块上 --------------------
-               两个真实成因（真实浏览器已验证「监听在、像素模式能滚」）：
-               (1) deltaY 被当成像素吃下去，而 Firefox /「按行滚动」的鼠标发
-                   deltaMode=1、deltaY=±3 —— 一格只走 3px，观感就是滚不动，
-                   还被 preventDefault 把页面滚动一并吃掉；
-               (2) 监听只挂在 22px 的滚动行上，指针落在下半行（按钮行）或那道
-                   4px 缝隙里时，滚轮什么都不滚。
-               假 DOM 没有布局引擎（也没有 scrollLeft 的自动夹紧），所以这里
-               只断言：换算函数、绑定目标（整块一次、滚动行零次）、以及哪些
-               事件归属被劫持。 */
-            focusedChk("wheel deltas are converted by deltaMode, never used as pixels",
-              chatRefWheelStep(120, 0, 500) === 120
-              && chatRefWheelStep(3, 1, 500) === 48
-              && chatRefWheelStep(1, 2, 500) === 500
-              && chatRefWheelStep(-3, 1, 500) === -48,
-              [chatRefWheelStep(120, 0, 500), chatRefWheelStep(3, 1, 500),
-               chatRefWheelStep(1, 2, 500), chatRefWheelStep(-3, 1, 500)].join(" / "));
-
-            // 绑定：`.chat-refs` 上有且只有一个 wheel 监听（重建两次也不叠），
-            // 滚动行自己没有（否则指针在缝隙里就没反应）。
+            state.sessionRefs.editorOpen = false;
             renderChatRefs();
-            renderChatRefs();
-            const wheelStrip = () => host.querySelector(".chat-ref-scroll");
-            const hostWheel = host._listeners["wheel"] || [];
-            focusedChk("the wheel is bound to the whole .chat-refs block, exactly once",
-              hostWheel.length === 1
-              && (wheelStrip()._listeners["wheel"] || []).length === 0,
-              "host=" + hostWheel.length + " strip="
-              + ((wheelStrip()._listeners["wheel"] || []).length));
-
-            // 事件路径：溢出时纵向滚轮才被劫持，且按 deltaMode 换算后滚 strip。
-            const fireWheel = (target, deltaY, deltaX, deltaMode) => {
-              let prevented = false;
-              const ev = { type: "wheel", target, deltaY, deltaX, deltaMode,
-                preventDefault() { prevented = true; } };
-              for (const fn of hostWheel) fn(ev);
-              return prevented;
-            };
-            const armStrip = (width, total) => {
-              const s = wheelStrip();
-              s.scrollLeft = 0; s.clientWidth = width; s.scrollWidth = total;
-              return s;
-            };
-            let wheelCase = armStrip(200, 900);
-            const lowerHalfPrevented = fireWheel(host, 3, 0, 1);
-            focusedChk("a wheel over the block's lower half scrolls the strip (line mode)",
-              wheelCase.scrollLeft === 48 && lowerHalfPrevented === true,
-              "scrollLeft=" + wheelCase.scrollLeft + " prevented=" + lowerHalfPrevented);
-            wheelCase = armStrip(200, 900);
-            const wrapPrevented = fireWheel(host.querySelector(".chat-ref-scroll-wrap"), 120, 0, 0);
-            focusedChk("a wheel over the chip row scrolls it by pixels",
-              wheelCase.scrollLeft === 120 && wrapPrevented === true,
-              "scrollLeft=" + wheelCase.scrollLeft + " prevented=" + wrapPrevented);
-            wheelCase = armStrip(200, 900);
-            const actionsPrevented = fireWheel(host.querySelector(".chat-ref-actions"), 3, 0, 1);
-            const addPrevented = fireWheel(host.querySelector(".chat-ref-add"), 3, 0, 1);
-            const popPrevented = fireWheel(chipFor(prUrl).querySelector(".chat-ref-popover"), 3, 0, 1);
-            focusedChk("the button row and the floats keep their own wheel",
-              wheelCase.scrollLeft === 0 && actionsPrevented === false
-              && addPrevented === false && popPrevented === false,
-              "scrollLeft=" + wheelCase.scrollLeft + " actions=" + actionsPrevented
-              + " button=" + addPrevented + " popover=" + popPrevented);
-            wheelCase = armStrip(200, 900);
-            const trackpadPrevented = fireWheel(host, 6, 40, 0);
-            focusedChk("a trackpad horizontal pan over the block is not hijacked",
-              wheelCase.scrollLeft === 0 && trackpadPrevented === false,
-              "scrollLeft=" + wheelCase.scrollLeft + " prevented=" + trackpadPrevented);
-            wheelCase = armStrip(900, 900);
-            const fitsPrevented = fireWheel(host, 3, 0, 1);
-            focusedChk("a strip that does not overflow leaves the page scrolling alone",
-              wheelCase.scrollLeft === 0 && fitsPrevented === false,
-              "scrollLeft=" + wheelCase.scrollLeft + " prevented=" + fitsPrevented);
-
-            // Edge fades: only the side that still has hidden content.
-            const stripHint = host.querySelector(".chat-ref-scroll");
-            const wrapHint = host.querySelector(".chat-ref-scroll-wrap");
-            stripHint.scrollLeft = 0; stripHint.clientWidth = 200; stripHint.scrollWidth = 900;
-            syncChatRefScrollHint();
-            const hintStart = wrapHint._classes.has("more-right") && !wrapHint._classes.has("more-left");
-            stripHint.scrollLeft = 700;
-            syncChatRefScrollHint();
-            const hintEnd = !wrapHint._classes.has("more-right") && wrapHint._classes.has("more-left");
-            stripHint.scrollLeft = 300;
-            syncChatRefScrollHint();
-            const hintBoth = wrapHint._classes.has("more-right") && wrapHint._classes.has("more-left");
-            stripHint.scrollLeft = 0; stripHint.clientWidth = 900; stripHint.scrollWidth = 900;
-            syncChatRefScrollHint();
-            const hintNone = !wrapHint._classes.has("more-right") && !wrapHint._classes.has("more-left");
-            focusedChk("edge fades appear only where content is hidden",
-              hintStart && hintEnd && hintBoth && hintNone,
-              "start=" + hintStart + " end=" + hintEnd + " both=" + hintBoth + " none=" + hintNone);
 
             // The popover is viewport-anchored: it clamps inside the viewport,
             // flips above the chip when there is no room below, and re-anchors
@@ -16271,9 +16387,10 @@ _usage_responsive_ok = ('@media (max-width: 720px)' in _usage_css
     and 'color: var(--base01);' in _usage_css
     and '@media (prefers-reduced-motion: reduce)' in _usage_css)
 print(("PASS" if _usage_responsive_ok else "FAIL") + " usage responsive/focus/reduced-motion rules")
-# 会话链接 chips 条：gjs 没有布局引擎，所以「一行、定高、横向滚动、按钮钉在
-# 区外、popover 不被裁」在这里只能静态断言 style.css / sessions.js 的声明；
-# 真实像素高度（2 chips vs 16 chips）由浏览器测量，不在这里假装。
+# 会话链接 chips 条：gjs 没有布局引擎，所以「默认单行、不横向滚、装不下的收进
+# `+N`、展开换行、按钮钉在区外、popover 不被裁」在这里只能静态断言
+# style.css / sessions.js 的声明；真实像素高度（2 chips vs 16 chips）与展开后的
+# 换行由浏览器测量，不在这里假装。
 def _rule(sel):
     # 选择器里的空白/逗号按「任意空白」匹配：.a,\n  .b 这类多行写法也能命中。
     pat = re.escape(sel).replace('\\ ', r'\s+').replace(',', r'\s*,\s*')
@@ -16293,18 +16410,25 @@ _refs_strip_css_ok = bool(
     and '.chat-ref-row' not in _usage_css                   # 旧的「一行」包装已删除
     and '.chat-head { gap: 6px; }' in _usage_css            # 移动端覆盖已删（不再分叉）
     and 'flex-wrap: wrap' in _rule('.chat-head')            # 链接块永远独占整行
-    and _refs_strip and 'flex-wrap: nowrap' in _refs_strip  # chips 永不换行
+    and _refs_strip and 'flex-wrap: nowrap' in _refs_strip  # 默认单行
     and 'height: 22px' in _refs_strip                       # 定高：不随链接数变化
-    and 'overflow-x: auto' in _refs_strip
-    and 'overflow-y: hidden' in _refs_strip
-    and 'scrollbar-width: none' in _refs_strip              # 原生滚动条会改变行高
+    and 'overflow: hidden' in _refs_strip                   # 不横向滚：溢出交给 `+N`
+    and 'overflow-x' not in _refs_strip and 'overflow-y' not in _refs_strip
+    # 展开：换行 + 高度封顶 + 只纵向滚（超长列表不把输入区顶出屏幕）
+    and 'flex-wrap: wrap' in _rule('.chat-ref-scroll.expanded')
+    and 'max-height' in _rule('.chat-ref-scroll.expanded')
+    and 'overflow-y: auto' in _rule('.chat-ref-scroll.expanded')
+    # hidden 必须真的不显示 —— `.chat-ref-chip { display: inline-flex }` 会盖掉
+    # UA 的 [hidden]。
+    and 'display: none' in _rule('.chat-ref-more[hidden]')
     and 'flex: 0 0 auto' in _rule('.chat-ref-scroll > .chat-ref-chip')
     # 一条 stack 是一组 chip：组自己不生成盒子（里面的 chip 仍是条带上的直接
     # flex 项目，间距照旧由条带的 gap 给出），里面的 chip 同样不许被压。
     and 'display: contents' in _rule('.chat-ref-stack-group')
     and 'flex: 0 0 auto' in _rule('.chat-ref-scroll > .chat-ref-stack-group > .chat-ref-chip')
-    and '.chat-ref-scroll:focus-visible' in _usage_css
-    and '.chat-ref-scroll-wrap.more-left::before,' in _usage_css
+    # 折叠/展开是 JS 的决定（量宽度），DOM 里必须有那颗按钮和它的 hidden 规则
+    and 'chat-ref-more' in js and 'fitChatRefChips' in js
+    and 'chat-ref-chip[hidden]' in _usage_css
     # 两个浮层共用一套 fixed 盒子（视口内、可内部滚动），且没有内联详情表了
     and 'position: fixed' in _refs_float_css
     and 'max-height: calc(100vh - 16px)' in _refs_float_css
@@ -16314,22 +16438,23 @@ _refs_strip_css_ok = bool(
     # 头部只有链接条让位：其它项目不被挤到换行
     and '.chat-head > :not(.chat-refs) { flex-shrink: 0; }' in _usage_css
     and 'chat-ref-scroll-wrap' in js
-    # 控件组固定在滚动区之外、永不收缩，组内图标按钮统一 22px 正方形
+    # 控件组在 chips 行之外、永不收缩，组内图标按钮统一 22px 正方形（文字按钮
+    # `+ 链接` / `+N` / `收起` 例外）
     and 'flex: none' in _rule('.chat-ref-actions')
     and 'align-self: flex-start' in _rule('.chat-ref-actions')  # 第二行左对齐
     and 'flex: none' in _rule('.chat-ref-actions > button')
     and 'height: 20px' in _rule('.chat-ref-actions > button')   # 组内按钮同高
-    and 'width: 22px' in _rule('.chat-ref-actions > button:not(.chat-ref-add)')
+    and 'width: 22px' in _rule('.chat-ref-actions > button:not(.chat-ref-add):not(.chat-ref-more)')
     )
 # 第三个图标格（`👁` 立即检查）与 `↻` 共用同一条按钮规则和同一个 22px 图标格：
 # gjs 没有布局引擎，头部高度由这两条静态声明保证 —— 组内按钮同高 20px、图标格
 # 同宽 22px，所以多这一格不会让这一行（和头部）变高。
-_refs_watch_css = _rule('.chat-ref-add, .chat-ref-refresh, .chat-ref-watch, .chat-ref-editor button')
+_refs_watch_css = _rule('.chat-ref-add, .chat-ref-refresh, .chat-ref-watch, .chat-ref-more, .chat-ref-editor button')
 _refs_watch_ok = bool(
     _refs_watch_css and 'border: 1px dashed' in _refs_watch_css
     and 'border-radius: 10px' in _refs_watch_css and 'padding: 1px 7px' in _refs_watch_css
     and 'height: 20px' in _rule('.chat-ref-actions > button')
-    and 'width: 22px' in _rule('.chat-ref-actions > button:not(.chat-ref-add)')
+    and 'width: 22px' in _rule('.chat-ref-actions > button:not(.chat-ref-add):not(.chat-ref-more)')
     and '.chat-ref-watch:hover:not(:disabled)' in _usage_css)
 print(("PASS" if _refs_watch_ok else "FAIL")
       + " the 👁 cell shares ↻'s fixed 20x22 button box (no header height change)")
@@ -16465,7 +16590,7 @@ print(("PASS" if _refs_diff_ok else "FAIL")
       + " diff row: additions green / deletions red, AA on the popover")
 _refs_strip_css_ok = _refs_strip_css_ok and _refs_diff_ok
 print(("PASS" if _refs_strip_css_ok else "FAIL")
-      + " refs strip: full-width scroller row + pinned action row, fixed floats")
+      + " refs strip: single folded line, capped wrapping when expanded, pinned action row")
 # GoalBar 折叠态固定单行：任何宽度都不换行（窄屏 wrap 规则已删除）；只有
 # objective 可省略号截断，两个状态图标（.goal-bar-state 目标状态 +
 # .goal-bar-cont 续跑状态）都留在行首，且都只是图标（没有文字）。
