@@ -3100,6 +3100,266 @@ fn context_request_bounds_oversized_tool_content_with_receipt() {
     assert!(images.is_empty());
 }
 
+// Structured tool reads (`notes`, `history`, `get_goal`) are JSON the model
+// parses as a whole: the request copy must never cut them into invalid JSON.
+// The helpers below build the smallest fixture that shows the rule without
+// restating the whole projection setup per test.
+
+/// `entries` restored with a JSONL location per entry (the request copy only
+/// needs the located-key identity), plus its temp root.
+fn agent_with_located_history(
+    session: &str,
+    entries: Vec<SessionEntry>,
+) -> (Agent, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    let locations = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let mut location = jsonl_location(root.path(), session, index as i64);
+            location.entry_hash =
+                crate::session_store::entry_payload_hash(&serde_json::to_string(entry).unwrap());
+            Some(location)
+        })
+        .collect();
+    let mut agent = Agent::new(
+        Box::new(ScriptedModel {
+            replies: vec![],
+            requests: Arc::new(Mutex::new(Vec::new())),
+            delays: Default::default(),
+        }),
+        vec![],
+    );
+    agent.restore_located(entries, locations);
+    (agent, root)
+}
+
+/// One answered tool call: the assistant call plus its result entry.
+fn tool_exchange(call_id: &str, name: &str, content: &str, is_error: bool) -> Vec<SessionEntry> {
+    vec![
+        SessionEntry::Message {
+            message: Message::Assistant(AssistantMessage {
+                content: None,
+                tool_calls: vec![call(call_id, name, "{}")],
+                reasoning: None,
+            }),
+        },
+        SessionEntry::Message {
+            message: Message::Tool {
+                call_id: call_id.into(),
+                name: name.into(),
+                content: content.into(),
+                is_error,
+                synthetic: false,
+                images: vec![],
+            },
+        },
+    ]
+}
+
+fn tool_contents(msgs: &[Message]) -> Vec<&str> {
+    msgs.iter()
+        .filter_map(|message| match message {
+            Message::Tool { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn context_request_keeps_bounded_structured_reads_complete() {
+    // A long-Chinese `notes read` page and a long-Chinese `history read` body
+    // reach the provider byte-identical: past the 12 KiB ordinary bound, they
+    // would otherwise arrive as a head+tail cut the model cannot parse.
+    // A near-full note page: ~60 KiB of Chinese text, far above the ordinary
+    // 12 KiB bound and still inside one bounded page.
+    let note = format!(
+        "{}{}{}",
+        "汉".repeat(10_000),
+        "笔记中间标记",
+        "字".repeat(10_000)
+    );
+    let notes_read = serde_json::json!({
+        "path": "长笔记",
+        "content": note,
+        "offset": 0,
+        "next_offset": null,
+        "has_more": false
+    })
+    .to_string();
+    assert!(notes_read.len() > PROJECTION_THRESHOLD);
+    let body = format!(
+        "{}{}{}",
+        "历".repeat(10_000),
+        "历史中间标记",
+        "史".repeat(10_000)
+    );
+    let history_read = serde_json::json!({
+        "workspace_id": "ws",
+        "session_id": "s",
+        "seq": 1,
+        "kind": "user",
+        "bytes": body.len(),
+        "text": body
+    })
+    .to_string();
+    let mut entries = tool_exchange("call-n", "notes", &notes_read, false);
+    entries.extend(tool_exchange("call-h", "history", &history_read, false));
+    let (agent, _root) = agent_with_located_history("structured-read", entries);
+    let msgs = agent.context_request();
+    assert_eq!(msgs.len(), 4);
+    let contents = tool_contents(&msgs);
+    assert_eq!(contents, vec![notes_read.as_str(), history_read.as_str()]);
+    let parsed: serde_json::Value = serde_json::from_str(contents[1]).unwrap();
+    assert!(
+        parsed["text"].as_str().unwrap().contains("历史中间标记"),
+        "the whole body must arrive, marker included"
+    );
+}
+
+#[test]
+fn context_request_keeps_an_escaped_notes_read_page_complete() {
+    // Worst-case JSON escaping: one control byte serializes to six bytes
+    // (`\u0001`), so a full `notes read` page is far past the regular page
+    // budget. It is still a BOUNDED read page and must arrive whole.
+    let text = "\u{1}".repeat(64 * 1024);
+    let read = serde_json::json!({
+        "path": "escaped",
+        "content": text,
+        "offset": 0,
+        "next_offset": null,
+        "has_more": false
+    })
+    .to_string();
+    assert!(read.len() > STRUCTURED_TOOL_PAGE_BYTES);
+    assert!(read.len() <= NOTES_READ_PAYLOAD_MAX);
+    let entries = tool_exchange("call-n", "notes", &read, false);
+    let (agent, _root) = agent_with_located_history("escaped-read", entries);
+    let msgs = agent.context_request();
+    let contents = tool_contents(&msgs);
+    assert_eq!(contents, vec![read.as_str()]);
+    let parsed: serde_json::Value = serde_json::from_str(contents[0]).expect("still valid JSON");
+    assert_eq!(parsed["content"].as_str().unwrap(), text);
+}
+
+#[tokio::test]
+async fn context_request_marks_an_oversized_structured_result_with_valid_json_and_a_receipt() {
+    // Past the regular page budget a structured read becomes VALID JSON that
+    // names the truncation, both byte counts, the `read_output` ref paging the
+    // whole persisted result, and a head+tail preview.
+    let objective = format!(
+        "{}{}{}",
+        "目".repeat(20_000),
+        "目标中间标记",
+        "标".repeat(20_000)
+    );
+    let goal = serde_json::json!({
+        "id": "g1",
+        "revision": 3,
+        "objective": objective,
+        "status": "active"
+    })
+    .to_string();
+    assert!(goal.len() > STRUCTURED_TOOL_PAGE_BYTES);
+    let entries = tool_exchange("call-g", "get_goal", &goal, false);
+    let (agent, root) = agent_with_located_history("structured-page", entries.clone());
+    let msgs = agent.context_request();
+    let contents = tool_contents(&msgs);
+    assert_eq!(contents.len(), 1);
+    let marker: serde_json::Value =
+        serde_json::from_str(contents[0]).expect("the marker must be valid JSON");
+    assert_eq!(marker["truncated"], serde_json::json!(true));
+    assert_eq!(marker["tool"], serde_json::json!("get_goal"));
+    assert_eq!(marker["bytes"], serde_json::json!(goal.len()));
+    assert!(marker["omitted_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(marker["read_output"], serde_json::json!("eout1.1.t"));
+    let head = marker["head"].as_str().unwrap();
+    let tail = marker["tail"].as_str().unwrap();
+    assert!(goal.starts_with(head), "{head}");
+    assert!(goal.ends_with(tail), "{tail}");
+    assert!(contents[0].len() < goal.len());
+    // The receipt pages the FULL persisted result, not the preview.
+    crate::session::Session::append_located(root.path(), "structured-page", &entries).unwrap();
+    let bytes = crate::session_store::SessionStore::Jsonl
+        .read_field_direct(root.path(), "structured-page", 1, FieldId::ToolContent)
+        .await
+        .unwrap();
+    assert_eq!(bytes, goal.as_bytes());
+}
+
+#[test]
+fn context_request_retained_structured_result_names_the_whole_array() {
+    // A structured result inside a compaction's retained tail is paged by the
+    // `compaction_retained` ref, which returns every retained message: the
+    // marker says so instead of implying a single-entry ref.
+    let page = serde_json::json!({ "entries": ["史".repeat(30_000)] }).to_string();
+    let retained = vec![
+        Message::Assistant(AssistantMessage {
+            content: None,
+            tool_calls: vec![call("call-r", "history", "{}")],
+            reasoning: None,
+        }),
+        Message::Tool {
+            call_id: "call-r".into(),
+            name: "history".into(),
+            content: page,
+            is_error: false,
+            synthetic: false,
+            images: vec![],
+        },
+    ];
+    let compaction = SessionEntry::Compaction {
+        summary: "summary".into(),
+        retained,
+        current_prompt_at: None,
+        no_current_prompt: true,
+    };
+    let (agent, _root) = agent_with_located_history("retained-structured", vec![compaction]);
+    let msgs = agent.context_request();
+    assert_eq!(msgs.len(), 3);
+    let contents = tool_contents(&msgs);
+    assert_eq!(contents.len(), 1);
+    let marker: serde_json::Value =
+        serde_json::from_str(contents[0]).expect("the marker must be valid JSON");
+    assert_eq!(marker["read_output"], serde_json::json!("eout1.0.r"));
+    let note = marker["note"].as_str().unwrap();
+    assert!(note.contains("WHOLE array"), "{note}");
+    assert!(note.contains("not this single entry"), "{note}");
+}
+
+#[test]
+fn context_request_still_bounds_ordinary_results_and_structured_errors() {
+    // Only a SUCCESSFUL structured read gets the JSON rules: an ordinary tool
+    // result and a structured tool ERROR keep the plain head+tail projection
+    // with its receipt.
+    let plain = format!(
+        "{}{}{}",
+        "a".repeat(PROJECTION_HEAD_BYTES),
+        "ORDINARY-MIDDLE",
+        "b".repeat(PROJECTION_TAIL_BYTES)
+    );
+    let error = format!(
+        "{}{}{}",
+        "c".repeat(PROJECTION_HEAD_BYTES),
+        "ERROR-MIDDLE",
+        "d".repeat(PROJECTION_TAIL_BYTES)
+    );
+    let mut entries = tool_exchange("call-b", "bash", &plain, false);
+    entries.extend(tool_exchange("call-n", "notes", &error, true));
+    let (agent, _root) = agent_with_located_history("plain-results", entries);
+    let msgs = agent.context_request();
+    let contents = tool_contents(&msgs);
+    assert_eq!(contents.len(), 2);
+    for (content, middle) in [
+        (contents[0], "ORDINARY-MIDDLE"),
+        (contents[1], "ERROR-MIDDLE"),
+    ] {
+        assert!(content.contains("[truncated:"), "{content}");
+        assert!(content.contains("read_output ref=eout1."), "{content}");
+        assert!(!content.contains(middle), "{content}");
+    }
+}
+
 #[test]
 fn context_request_keeps_historical_user_content_full_but_bounds_notice() {
     let huge = "z".repeat(PROJECTION_THRESHOLD + 10);

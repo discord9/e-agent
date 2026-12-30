@@ -356,6 +356,13 @@ verbatim too — several pages in one batch, consecutive pages, and pages inside
 re-truncated — while ordinary tool results keep their receipt and remain readable through it. `eout1` refs
 issued by older versions for user, assistant, summary or retained fields still resolve.
 
+A successful structured read answers as one JSON document, so it is never cut mid-document: `notes`,
+`history` and `get_goal` replies travel whole while they fit one bounded page (about 64 KiB), and a
+`notes read` page (at most 64 KiB of note text, plus its JSON escaping) always arrives complete. A larger
+structured reply is replaced by valid JSON — `truncated: true`, the total `bytes`, the `omitted_bytes`, a
+`read_output` ref that pages the whole stored result, a `note`, and a `head`/`tail` preview — and inside a
+compaction's retained tail that note says the ref returns the whole retained array, not the single message.
+
 ## History tool
 
 `history` searches/reads past sessions, current entries and tool calls through the session store. Omitted
