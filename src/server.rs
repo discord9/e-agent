@@ -3287,6 +3287,8 @@ struct SessionLinkStatusView {
 /// Only `refresh=1` may contact GitHub. `cache_only=1` always wins.
 /// The default response includes the age of the sidebar's last known
 /// observation and any stop reason, even when the cached state is stale.
+/// A refresh asks at most [`REFRESH_IN_FLIGHT`] links at a time, one logical
+/// refresh per distinct URL — never one more than the sequential walk issued.
 ///
 /// A link GitHub cannot be asked about (another forge, a plain link, a fetch
 /// that failed) stays listed: a PR/issue reports `unknown`, and a plain link
@@ -3305,6 +3307,68 @@ struct LinkStatusQuery {
     /// Limit a refresh to one stored URL (the popover retry).
     #[serde(default)]
     url: Option<String>,
+}
+
+/// How many links ONE `/refs/status` refresh refreshes at a time. The
+/// sequential walk this replaces spent one GitHub round trip after another;
+/// four hides that latency without fanning out against one rate limit, and it
+/// changes NOTHING about how many refreshes happen: one per distinct URL per
+/// request, coalesced by the per-link cache gate.
+const REFRESH_IN_FLIGHT: usize = 4;
+
+/// The `gh`-backed half of one `/refs/status` refresh: one LOGICAL refresh per
+/// distinct stored URL (first occurrence wins, as the sequential walk did; a PR
+/// refresh also reads its review threads, so one refresh may run more than one
+/// `gh` process), at most [`REFRESH_IN_FLIGHT`] in flight.
+///
+/// Two links are never refreshed: a plain link has NO entry at all, and a
+/// PR/issue GitHub cannot be asked about is `unknown`, never a guess. `fetch` is
+/// the test seam; the handler passes [`crate::link_status::refresh`], the same
+/// per-link gate the single-link retry uses, so the fan-out cannot grow the
+/// refresh count.
+async fn refresh_statuses<F, Fut>(
+    links: &[crate::session_store::SessionRef],
+    only: Option<&str>,
+    fetch: F,
+) -> std::collections::BTreeMap<String, crate::link_status::LinkStatus>
+where
+    F: Fn(crate::link_status::Target) -> Fut,
+    Fut: std::future::Future<Output = crate::link_status::LinkStatus>,
+{
+    use futures_util::StreamExt as _;
+
+    let mut statuses = std::collections::BTreeMap::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = Vec::new();
+    for link in links {
+        if only.is_some_and(|url| url != link.url) {
+            continue;
+        }
+        if !seen.insert(link.url.as_str()) {
+            continue;
+        }
+        match crate::link_status::target(&link.kind, &link.url) {
+            Some(target) => pending.push((link.url.clone(), target)),
+            // A plain link has no state; a PR/issue we cannot ask GitHub
+            // about is `unknown`, never a guess.
+            None if link.kind != "link" => {
+                statuses.insert(link.url.clone(), crate::link_status::LinkStatus::unknown());
+            }
+            None => {}
+        }
+    }
+    // Bounded and NOT spawned: the fetches borrow `fetch`, so no `'static`
+    // task is needed and every answer lands in the one map below.
+    let fetch = &fetch;
+    let mut asked = std::pin::pin!(
+        futures_util::stream::iter(pending)
+            .map(|(url, target)| async move { (url, fetch(target).await) })
+            .buffer_unordered(REFRESH_IN_FLIGHT)
+    );
+    while let Some((url, status)) = asked.next().await {
+        statuses.insert(url, status);
+    }
+    statuses
 }
 
 async fn session_link_statuses(
@@ -3331,24 +3395,23 @@ async fn session_link_statuses(
             .cache_only
             .as_deref()
             .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-    let now = std::time::Instant::now();
-    // One fetch per distinct stored URL, even if a backend ever returns the
+    // One answer per distinct stored URL, even if a backend ever returns the
     // same identity twice. A per-link retry only looks at that URL.
-    let mut seen = std::collections::HashSet::new();
-    for link in &refs {
-        if query.url.as_deref().is_some_and(|url| url != link.url) {
-            continue;
-        }
-        if !seen.insert(link.url.clone()) {
-            continue;
-        }
-        if cache_only {
+    let url = query.url.as_deref();
+    if cache_only {
+        let mut seen = std::collections::HashSet::new();
+        for link in &refs {
+            if url.is_some_and(|url| url != link.url) {
+                continue;
+            }
+            if !seen.insert(link.url.as_str()) {
+                continue;
+            }
             // The sidebar's reader, verbatim: the last known observation and
             // its age, no `gh` anywhere near it. A link this process holds no
             // observation for stays ABSENT (no state, no age) — the sidebar
             // paints its empty ring for it, and a made-up `0` here would
             // claim an observation nobody made. A plain link never has one.
-            //
             let stopped = crate::link_status::watch_stopped(&link.kind, &link.url);
             match crate::link_status::last_known_status(&link.kind, &link.url) {
                 Some((mut status, age)) => {
@@ -3369,25 +3432,18 @@ async fn session_link_statuses(
                     }
                 }
             }
-            continue;
         }
-        match crate::link_status::target(&link.kind, &link.url) {
-            Some(target) => {
-                let status =
-                    crate::link_status::refresh(crate::link_status::cache(), &target, now).await;
-                statuses.insert(link.url.clone(), status);
-            }
-            // A plain link has no state; a PR/issue we cannot ask GitHub
-            // about is `unknown`, never a guess.
-            None if link.kind != "link" => {
-                statuses.insert(link.url.clone(), crate::link_status::LinkStatus::unknown());
-            }
-            None => {}
-        }
+        return Ok(Json(SessionLinkStatusView {
+            supported: true,
+            statuses,
+        }));
     }
     Ok(Json(SessionLinkStatusView {
         supported: true,
-        statuses,
+        statuses: refresh_statuses(&refs, url, |target| async move {
+            crate::link_status::refresh(crate::link_status::cache(), &target).await
+        })
+        .await,
     }))
 }
 
@@ -10784,6 +10840,135 @@ model = "deepseek-chat"
                 .is_some_and(|rows| { !rows.contains_key(never) }),
             "and a link with no observation and no stop stays absent: {after}"
         );
+    }
+
+    /// A whole-table refresh refreshes FOUR links at a time instead of one
+    /// after another — and still performs exactly one logical refresh per
+    /// distinct URL. The fan-out changes how long the request takes, never how
+    /// many refreshes it makes.
+    #[tokio::test]
+    async fn a_refresh_asks_four_links_at_a_time_and_each_url_only_once() {
+        use crate::session_store::SessionRef;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let urls: Vec<String> = (0..6)
+            .map(|n| format!("https://github.com/concurrency-probe/widget/pull/{n}"))
+            .collect();
+        let plain = "https://example.org/docs/concurrency".to_owned();
+        // Another forge: a PR GitHub cannot be asked about (a legacy row).
+        let elsewhere = "https://gitlab.com/concurrency-probe/widget/pull/3".to_owned();
+        let link = |kind: &str, url: &str| SessionRef {
+            kind: kind.to_owned(),
+            url: url.to_owned(),
+            label: url.to_owned(),
+        };
+        let mut links: Vec<SessionRef> = urls.iter().map(|url| link("pr", url)).collect();
+        // The same identity twice: one refresh, never two.
+        links.push(link("pr", &urls[0]));
+        links.push(link("link", &plain));
+        links.push(link("pr", &elsewhere));
+
+        let in_flight = std::sync::Arc::new(AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(AtomicUsize::new(0));
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let fetch = {
+            let in_flight = in_flight.clone();
+            let peak = peak.clone();
+            let asked = asked.clone();
+            move |target: crate::link_status::Target| {
+                let in_flight = in_flight.clone();
+                let peak = peak.clone();
+                let asked = asked.clone();
+                async move {
+                    asked.lock().unwrap().push(target.key().to_owned());
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    // Long enough that every permitted fetch overlaps the
+                    // others: a sequential walk could never peak above one.
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    crate::link_status::status_for_test(
+                        crate::link_status::READY,
+                        None,
+                        Vec::new(),
+                        None,
+                    )
+                }
+            }
+        };
+
+        let statuses = refresh_statuses(&links, None, fetch).await;
+
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(
+            asked.len(),
+            urls.len(),
+            "one logical refresh per distinct URL, the duplicate included only once: {asked:?}"
+        );
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            REFRESH_IN_FLIGHT,
+            "the table is refreshed {REFRESH_IN_FLIGHT} at a time, never one by one"
+        );
+        for url in &urls {
+            assert_eq!(statuses[url].state, crate::link_status::READY, "{url}");
+        }
+        assert_eq!(
+            statuses.len(),
+            urls.len() + 1,
+            "six PRs plus the unaskable one — a plain link has no entry"
+        );
+        assert_eq!(statuses[&elsewhere].state, crate::link_status::UNKNOWN);
+        assert!(
+            !statuses.contains_key(&plain),
+            "a plain link is never asked and never answered"
+        );
+    }
+
+    /// The per-link retry (`?url=…`) asks THAT link and nothing else: bounding
+    /// the concurrency must not turn one retry into a whole-table sweep.
+    #[tokio::test]
+    async fn a_one_link_refresh_asks_only_that_url() {
+        use crate::session_store::SessionRef;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let urls: Vec<String> = (0..3)
+            .map(|n| format!("https://github.com/single-retry-probe/widget/pull/{n}"))
+            .collect();
+        let links: Vec<SessionRef> = urls
+            .iter()
+            .map(|url| SessionRef {
+                kind: "pr".to_owned(),
+                url: url.clone(),
+                label: url.clone(),
+            })
+            .collect();
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let fetch = {
+            let calls = calls.clone();
+            move |_target: crate::link_status::Target| {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    crate::link_status::status_for_test(
+                        crate::link_status::OPEN,
+                        None,
+                        Vec::new(),
+                        None,
+                    )
+                }
+            }
+        };
+
+        let statuses = refresh_statuses(&links, Some(&urls[1]), fetch).await;
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "one retry, one logical refresh"
+        );
+        assert_eq!(statuses.len(), 1, "and only that link is answered");
+        assert_eq!(statuses[&urls[1]].state, crate::link_status::OPEN);
     }
 
     /// A session whose links CAN be added and whose numbers CAN be resolved:
