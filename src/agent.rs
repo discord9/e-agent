@@ -141,9 +141,8 @@ pub(crate) fn tool_error_content(error: &str) -> &str {
 /// the compaction. A context of at most this many messages keeps half of
 /// itself instead, so a short-but-large context stays compactable. The tail
 /// is chosen the same way for every session, with no special case for the
-/// current user prompt (an oversized prompt is bounded on the provider wire
-/// by the ordinary field projection and stays retrievable through its
-/// `read_output` ref).
+/// current user prompt (real user content is never bounded on the provider
+/// wire — see [`Agent::context_request`]).
 const RETAIN_TAIL: usize = 20;
 
 /// How a session's compaction chooses its retained tail. The mode is set
@@ -275,7 +274,6 @@ fn repair_item_pairs(items: Vec<ContextItem>) -> Vec<ContextItem> {
                 field: None,
                 field_total: None,
                 actual_user: false,
-                keep_full: false,
                 model_visible: true,
             });
         }
@@ -1794,7 +1792,8 @@ pub(crate) struct CompactionOutput {
 /// One provider-context message plus the metadata the bounded projection
 /// needs: the source entry's located key (when one exists), the eligible
 /// field, the never-bounded message prefix, and whether the message is an
-/// actual user message (the CURRENT one is always kept full).
+/// actual user message (compaction provenance only — real user content is
+/// never bounded).
 struct ContextItem {
     message: Message,
     /// Leading text of `message` that is never bounded (e.g. the
@@ -1805,8 +1804,11 @@ struct ContextItem {
     /// test in-memory entries and synthesized messages — such fields stay
     /// full).
     location: Option<EntryLocation>,
-    /// The field to bound; `None` derives from the message kind (user /
-    /// assistant / tool content). System messages are never bounded.
+    /// The field this item projects to; `None` derives from the message kind
+    /// (user / assistant / tool content). Only tool output, background
+    /// completion output, and notice text are actually bounded — real
+    /// user/assistant prose, the compaction summary, the retained tail, and
+    /// system messages never are.
     field: Option<FieldId>,
     /// The FULL field byte length the receipt must bind. `None` = the
     /// field is exactly this message's own content (`text.len()`); for a
@@ -1818,8 +1820,6 @@ struct ContextItem {
     /// completion / notice projections). Used as compaction provenance: the
     /// last actual-user item inside the retained tail is the current prompt.
     actual_user: bool,
-    /// Never bound (the newest `read_output` page the model asked for).
-    keep_full: bool,
     /// Whether the provider REQUEST copy may contain this item yet. False
     /// only for a deferred background completion that no batch marker proves
     /// delivered; the canonical context (compaction input, transcript) keeps
@@ -1836,7 +1836,6 @@ impl ContextItem {
             field: None,
             field_total: None,
             actual_user: false,
-            keep_full: false,
             model_visible: true,
         }
     }
@@ -2639,17 +2638,16 @@ impl Agent {
     }
 
     /// The bounded provider request copy: identical to [`Self::context`]
-    /// except that eligible oversized persisted fields (background
-    /// completion output, tool content, notice text, historical
-    /// user/assistant content, compaction summary/retained) are projected
-    /// as a UTF-8-safe head+tail plus a session-local `eout1` ref
-    /// (`read_output` ref). System messages, the session goal, the newest
-    /// `read_output` page the model asked for, tool call
-    /// ids/names/arguments, reasoning, and images are kept exact. A field is
-    /// left full when no located key exists for its entry or when no
-    /// registry is installed — never an unusable ref. The current user
-    /// prompt gets no exemption: it is bounded like any other located field
-    /// (the full text stays durable and retrievable via `read_output`).
+    /// except that eligible oversized persisted fields (tool content,
+    /// background completion output, notice text) are projected as a
+    /// UTF-8-safe head+tail plus a session-local `eout1` ref (`read_output`
+    /// ref). The real dialogue — the latest user prompt, historical
+    /// user/assistant content, the compaction summary, and the conversation
+    /// inside a compaction's retained tail — is kept FULL, as are system
+    /// messages, the session goal, EVERY `read_output` page the model asked
+    /// for, tool call ids/names/arguments, reasoning, and images. A
+    /// field is left full when no located key exists for its entry or when
+    /// no registry is installed — never an unusable ref.
     pub fn context_request(&self) -> Vec<Message> {
         self.repaired_items()
             .into_iter()
@@ -2697,13 +2695,6 @@ impl Agent {
             &self.entry_locations,
             self.compaction_reminder.as_deref(),
         ));
-        // The newest pager result must be complete in the next provider
-        // request: it is precisely the page the model asked to inspect.
-        if let Some(last) = items.iter().rposition(
-            |item| matches!(&item.message, Message::Tool { name, .. } if name == "read_output"),
-        ) {
-            items[last].keep_full = true;
-        }
         items
     }
 
@@ -2751,7 +2742,6 @@ impl Agent {
                 field: Some(FieldId::CompactionSummary),
                 field_total: None,
                 actual_user: false,
-                keep_full: false,
                 model_visible: true,
             });
             // The compaction's retained tail is persisted inside the
@@ -2788,7 +2778,6 @@ impl Agent {
                     field: Some(FieldId::CompactionRetained),
                     field_total: Some(retained_total),
                     actual_user: is_user && Some(i) == current_prompt_at,
-                    keep_full: false,
                     model_visible: true,
                 });
             }
@@ -2805,7 +2794,6 @@ impl Agent {
                     field: None,
                     field_total: None,
                     actual_user: matches!(message, Message::User { .. }),
-                    keep_full: false,
                     model_visible: true,
                 }),
                 // Notices are system-injected events; surface them to the
@@ -2823,7 +2811,6 @@ impl Agent {
                     field: Some(FieldId::NoticeText),
                     field_total: None,
                     actual_user: false,
-                    keep_full: false,
                     model_visible: true,
                 }),
                 // Structured background completion. The canonical context
@@ -2855,7 +2842,6 @@ impl Agent {
                         field: Some(FieldId::BgOutput),
                         field_total: None,
                         actual_user: false,
-                        keep_full: false,
                         // Archive-only completions never reach the provider;
                         // their batched Notice is the model-facing form.
                         // Legacy and subagent rows (`false`) project exactly
@@ -2887,7 +2873,11 @@ impl Agent {
     /// Project one context item to its bounded request copy (see
     /// [`Self::context_request`] for the rules).
     fn project_item(&self, item: &ContextItem) -> Message {
-        if item.keep_full {
+        // Every `read_output` page the model asked for is served verbatim —
+        // several in one round, across rounds, and inside a compaction's
+        // retained tail or summarization request. Re-truncating a pager
+        // result would hide exactly the bytes the model asked to inspect.
+        if matches!(&item.message, Message::Tool { name, .. } if name == "read_output") {
             return item.message.clone();
         }
         let field = match item.field {
@@ -2904,6 +2894,27 @@ impl Agent {
         let Some(location) = &item.location else {
             return item.message.clone();
         };
+        // The real dialogue is never bounded: the latest prompt, every
+        // historical user/assistant turn, the compaction summary, and the
+        // conversation captured inside a compaction's retained tail travel at
+        // full length (this is what the model must actually read). A retained
+        // tail stores plain `Message`s with no per-message provenance, so a
+        // retained notice / background report cannot be told apart from a
+        // real user turn and is left full as well (its full text was
+        // persisted either way). Only tool output, background completion
+        // reports, and system-generated notices keep the head+tail projection
+        // plus its `read_output` ref.
+        let unbounded = !matches!(&item.message, Message::Tool { .. })
+            && matches!(
+                field,
+                FieldId::UserContent
+                    | FieldId::AssistantContent
+                    | FieldId::CompactionSummary
+                    | FieldId::CompactionRetained
+            );
+        if unbounded {
+            return item.message.clone();
+        }
         let field_total = |text_len: usize| item.field_total.unwrap_or(text_len);
         match &item.message {
             Message::User { content, images } => {
@@ -2914,19 +2925,9 @@ impl Agent {
                     images: images.clone(),
                 }
             }
-            Message::Assistant(assistant) => {
-                debug_assert!(item.prefix.is_empty());
-                let mut assistant = assistant.clone();
-                if let Some(content) = &assistant.content {
-                    assistant.content = Some(bound_field(
-                        content,
-                        location,
-                        field,
-                        field_total(content.len()),
-                    ));
-                }
-                Message::Assistant(assistant)
-            }
+            // Assistant prose is real dialogue (returned above), so this arm
+            // only keeps the projection total.
+            Message::Assistant(_) => item.message.clone(),
             Message::Tool {
                 call_id,
                 name,
@@ -3369,8 +3370,10 @@ impl Agent {
     ) -> anyhow::Result<RoundOutput> {
         let mut produced_content_delta = false;
         // The BOUNDED request copy: canonical `context()` stays full and
-        // lossless; oversized eligible persisted fields are projected as
-        // head+tail + a session-local `read_output` ref.
+        // lossless; oversized eligible persisted fields (tool output,
+        // background completion output, notice text) are projected as
+        // head+tail + a session-local `read_output` ref, and every
+        // `read_output` result stays verbatim.
         let has_static_prefix = self.context_prefix.is_some();
         let mut context = self.context_request();
         // Non-vision models cannot consume image parts. Strip them from the
