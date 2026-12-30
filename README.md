@@ -349,7 +349,12 @@ evidence collected so far — and click it again to collapse.
 ## Session output receipts (`eout1`) and `read_output`
 
 Long tool output is stored once and referenced by an `eout1` receipt; the model pages it with `read_output`
-instead of re-reading the transcript.
+instead of re-reading the transcript. Only durable tool results, background reports and system-injected
+notices are bounded (UTF-8-safe head+tail plus the receipt): normal user/assistant dialogue, the compaction
+summary and a compaction's retained conversation travel at full length. Every `read_output` page is replayed
+verbatim too — several pages in one batch, consecutive pages, and pages inside a retained tail are never
+re-truncated — while ordinary tool results keep their receipt and remain readable through it. `eout1` refs
+issued by older versions for user, assistant, summary or retained fields still resolve.
 
 ## History tool
 

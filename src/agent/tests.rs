@@ -2500,9 +2500,11 @@ fn background_completion_and_notice_coexist_in_context() {
 // ── Provider-context projection: full canonical vs bounded request ────
 // The canonical `context()` is FULL/LOSSLESS (no bounding at all); only
 // request copies (`context_request`, and the compaction request derived
-// from it) bound eligible oversized persisted fields, replacing them with a
-// UTF-8-safe head+tail plus a direct eout1 ref (`read_output`
-// ref). A field without a located key stays FULL (never an unusable ref).
+// from it) bound durable tool output, background reports and system
+// notices to a UTF-8-safe head+tail plus a direct eout1 ref (`read_output`
+// ref). Real dialogue (user/assistant prose, the compaction summary and the
+// conversation inside a retained tail) and every `read_output` page stay
+// FULL. A field without a located key stays FULL (never an unusable ref).
 
 /// A JSONL located key for `ordinal` inside a tempdir-backed session file.
 fn jsonl_location(root: &std::path::Path, session: &str, ordinal: i64) -> EntryLocation {
@@ -2517,6 +2519,33 @@ fn jsonl_location(root: &std::path::Path, session: &str, ordinal: i64) -> EntryL
         key: crate::session_store::LocatedKey::Jsonl { ordinal },
         entry_hash: String::new(), // filled by the caller when known
     }
+}
+
+/// A >12 KiB Chinese body with `marker` in the middle: multibyte-safe and
+/// far past the old projection threshold, so any truncation would drop the
+/// middle bytes.
+fn long_chinese(marker: &str) -> String {
+    format!("{}{}{}", "汉".repeat(4000), marker, "字".repeat(4000))
+}
+
+/// Resolve the direct `eout1.<id>.<field>` receipt an older version would
+/// have issued for `location`/`field` through the real JSONL store.
+async fn read_direct_receipt(
+    root: &std::path::Path,
+    session: &str,
+    location: &EntryLocation,
+    field: FieldId,
+) -> Vec<u8> {
+    let reference = crate::output_receipt::issue_direct(location, field);
+    let crate::output_receipt::OutputRef::Direct { entry_id, field } =
+        crate::output_receipt::parse_ref(&reference).unwrap()
+    else {
+        panic!("expected a direct receipt: {reference}");
+    };
+    crate::session_store::SessionStore::Jsonl
+        .read_field_direct(root, session, entry_id, field)
+        .await
+        .unwrap()
 }
 
 #[test]
@@ -3072,7 +3101,7 @@ fn context_request_bounds_oversized_tool_content_with_receipt() {
 }
 
 #[test]
-fn context_request_bounds_notice_and_historical_user_content() {
+fn context_request_keeps_historical_user_content_full_but_bounds_notice() {
     let huge = "z".repeat(PROJECTION_THRESHOLD + 10);
     let user = SessionEntry::Message {
         message: Message::User {
@@ -3112,8 +3141,8 @@ fn context_request_bounds_notice_and_historical_user_content() {
     let Message::User { content, .. } = &msgs[0] else {
         panic!("expected user, got {:?}", msgs[0]);
     };
-    assert!(content.contains("ref=eout1."));
-    assert!(!content.contains(&huge));
+    assert_eq!(content, &huge, "historical user prose is replayed full");
+    assert!(!content.contains("ref=eout1."));
     let Message::User { content, .. } = &msgs[1] else {
         panic!("expected notice user, got {:?}", msgs[1]);
     };
@@ -3126,11 +3155,10 @@ fn context_request_bounds_notice_and_historical_user_content() {
 }
 
 #[test]
-fn context_request_bounds_oversized_current_prompt_with_receipt() {
-    // The current user prompt gets NO exemption: an oversized prompt is
-    // projected like any other located field (head+tail plus a `read_output`
-    // ref), so it can never become a non-shrinkable floor on the wire. The
-    // full text stays durable and retrievable through the receipt.
+fn context_request_keeps_oversized_current_prompt_full() {
+    // The current user prompt is real dialogue: an oversized prompt is sent
+    // at full length, exactly as persisted. Only tool output, background
+    // reports and notices are bounded.
     let huge = format!(
         "{}{}{}",
         "y".repeat(PROJECTION_HEAD_BYTES),
@@ -3164,13 +3192,11 @@ fn context_request_bounds_oversized_current_prompt_with_receipt() {
     let Message::User { content, .. } = &msgs[1] else {
         panic!("expected the current user, got {:?}", msgs[1]);
     };
-    assert!(content.starts_with(&"y".repeat(PROJECTION_HEAD_BYTES)));
-    assert!(content.ends_with(&"t".repeat(PROJECTION_TAIL_BYTES)));
+    assert_eq!(content, &huge, "the current prompt is replayed full");
     assert!(
-        content.contains("ref=eout1."),
-        "the bounded prompt must carry a read_output receipt: {content:?}"
+        !content.contains("ref=eout1."),
+        "real dialogue never carries a truncation receipt: {content:?}"
     );
-    assert!(!content.contains(&huge));
 }
 
 #[test]
@@ -3207,9 +3233,8 @@ fn context_request_keeps_goal_tool_calls_and_reasoning_exact() {
             images: vec![],
         },
     };
-    // A user message after the assistant makes the assistant "historical"
-    // (the user becomes the current message and stays full; the assistant
-    // content is eligible).
+    // A user message after the assistant makes the assistant "historical";
+    // both are real dialogue and stay full.
     let user = SessionEntry::Message {
         message: Message::User {
             content: "now what?".into(),
@@ -3222,17 +3247,18 @@ fn context_request_keeps_goal_tool_calls_and_reasoning_exact() {
     );
     let msgs = agent.context_request();
     assert_eq!(msgs.len(), 3);
-    let Message::Assistant(bounded) = &msgs[0] else {
+    let Message::Assistant(historical) = &msgs[0] else {
         panic!("expected assistant, got {:?}", msgs[0]);
     };
-    assert!(
-        bounded.content.as_ref().unwrap().contains("ref=eout1."),
-        "historical assistant content must be bounded"
+    assert_eq!(
+        historical.content.as_deref(),
+        Some(huge.as_str()),
+        "historical assistant prose is replayed full"
     );
-    assert!(!bounded.content.as_ref().unwrap().contains(&huge));
+    assert!(!historical.content.as_ref().unwrap().contains("ref=eout1."));
     // Tool calls and reasoning are EXACT (DeepSeek replay semantics intact).
-    assert_eq!(bounded.tool_calls, vec![tool_call]);
-    assert_eq!(bounded.reasoning.as_deref(), Some("DEEPSEEK-REASONING"));
+    assert_eq!(historical.tool_calls, vec![tool_call]);
+    assert_eq!(historical.reasoning.as_deref(), Some("DEEPSEEK-REASONING"));
 }
 
 #[test]
@@ -3285,12 +3311,11 @@ fn context_request_with_location_uses_direct_ref() {
 }
 
 #[tokio::test]
-async fn compaction_retained_stays_full_and_request_is_bounded() {
+async fn compaction_retained_stays_full_and_request_carries_only_prefix() {
     // An oversized background completion lands inside the retained tail: the
-    // persisted Compaction.retained keeps it FULL (lossless), while the
-    // compaction REQUEST carries only the bounded projection of the replaced
-    // prefix. The tail is the plain last-RETAIN_TAIL slice — no prompt is
-    // prepended to it.
+    // persisted Compaction.retained keeps it FULL (lossless), and the
+    // compaction REQUEST carries only the replaced prefix. The tail is the
+    // plain last-RETAIN_TAIL slice — no prompt is prepended to it.
     let requests = Arc::new(Mutex::new(Vec::new()));
 
     let model = ScriptedModel {
@@ -3448,10 +3473,9 @@ async fn compaction_retained_stays_full_and_request_is_bounded() {
 
     // The NEXT request (after the compaction): the retained projection
     // uses the persisted provenance — the current prompt is the actual
-    // user, the LATER background completion is NOT (it stays full only
-    // because the direct-Agent compaction entry has no located key; a
-    // located retained projection is bounded — see
-    // `context_request_bounds_second_retained_projection` and
+    // user, the LATER background completion is NOT. Both are retained
+    // dialogue and render full (see
+    // `context_request_keeps_second_retained_projection_full` and
     // `main_compaction_provenance_ignores_background_completion`).
     let next = agent.context_request();
     assert_eq!(next.len(), retained.len() + 1); // summary + retained tail
@@ -3557,8 +3581,8 @@ async fn main_compaction_provenance_ignores_background_completion() {
         Message::User { content, .. } if content == "the actual prompt"
     )));
 
-    // Replay marks EXACTLY the prompt as actual-user: the completion stays
-    // boundable (it is not the current prompt).
+    // Replay marks EXACTLY the prompt as actual-user: the completion is not
+    // the current prompt (both still render full as retained dialogue).
     let items = agent.context_items();
     let actual: Vec<usize> = items
         .iter()
@@ -3572,10 +3596,6 @@ async fn main_compaction_provenance_ignores_background_completion() {
         Message::User { content, .. } if content.starts_with("[background task 7 completed]")
     ));
     assert!(!items[1 + RETAIN_TAIL - 1].actual_user);
-    assert!(
-        !items[1 + RETAIN_TAIL - 3].keep_full,
-        "no keep_full exemption"
-    );
     // The provenance index survives real serialization (not only the
     // absence marker): the persisted entry carries the index, and the
     // explicit "no current prompt" marker stays absent.
@@ -3592,15 +3612,17 @@ fn resumed_projection_keeps_actual_user_provenance() {
     // A compaction entry persisted by the fixed code carries
     // `current_prompt_at`: on RESUME the retained projection marks exactly
     // that message as the current prompt — a background completion earlier
-    // in the retained array is NOT the current prompt and stays boundable.
+    // in the retained array is NOT the current prompt. Both retained
+    // messages are real retained conversation and travel full.
 
     let huge = "p".repeat(PROJECTION_THRESHOLD + 10);
+    let completion = format!("[background task 3 completed]\n{huge}");
     let retained = vec![
         // A user-shaped background completion projected into the retained
         // array BEFORE the current prompt (a legacy-compaction shape the
         // old guess would misread as the current prompt).
         Message::User {
-            content: format!("[background task 3 completed]\n{huge}"),
+            content: completion.clone(),
             images: vec![],
         },
         Message::User {
@@ -3632,42 +3654,46 @@ fn resumed_projection_keeps_actual_user_provenance() {
     let msgs = agent.context_request();
     // Summary + the two retained messages.
     assert_eq!(msgs.len(), 3);
-    // The background completion (retained[0]) is NOT the current prompt:
-    // it is bounded with a receipt, not kept full.
+    // The background completion (retained[0]) is NOT the current prompt, but
+    // it is still retained dialogue: full, with no truncation receipt.
     let Message::User { content, .. } = &msgs[1] else {
         panic!("expected the completion projection, got {:?}", msgs[1]);
     };
-    assert!(
-        content.contains("ref=eout1.") && !content.contains(&huge),
-        "the completion must be bounded, not treated as the current prompt: {content:?}"
-    );
+    assert_eq!(content, &completion);
+    assert!(!content.contains("ref=eout1."));
     // The ACTUAL prompt (retained[1]) is the current prompt: full.
     assert!(matches!(
         &msgs[2],
         Message::User { content, .. } if content == "the actual prompt"
     ));
-    // And the receipt resolves against the compaction_retained field.
-    let ref_start = content.find("ref=eout1.").unwrap() + "ref=".len();
-    let ref_end = content[ref_start..].find(']').unwrap() + ref_start;
-    let receipt = &content[ref_start..ref_end];
-    assert_eq!(receipt, "eout1.0.r");
+    // Provenance is exact even though full rendering no longer depends on it:
+    // item 0 is the summary; retained[1] is the only actual user.
+    let actual: Vec<usize> = agent
+        .context_items()
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.actual_user)
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(actual, vec![2]);
 }
 
 #[test]
-fn context_request_bounds_second_retained_projection() {
+fn context_request_keeps_second_retained_projection_full() {
     // retained = [real current prompt, background-completion projection]:
-    // the FIRST user is the current prompt (full), the SECOND user-shaped
-    // message is a projection and is bounded with a compaction_retained
-    // receipt.
+    // the FIRST user is the current prompt, the SECOND user-shaped message
+    // is a retained projection. Both are retained conversation, so both
+    // travel full; the receipt-based bounding no longer applies here.
 
     let huge = "p".repeat(PROJECTION_THRESHOLD + 10);
+    let completion = format!("[background task 3 completed]\n{huge}");
     let retained = vec![
         Message::User {
             content: "current prompt".into(),
             images: vec![],
         },
         Message::User {
-            content: format!("[background task 3 completed]\n{huge}"),
+            content: completion.clone(),
             images: vec![],
         },
     ];
@@ -3699,20 +3725,24 @@ fn context_request_bounds_second_retained_projection() {
     let Message::User { content, .. } = &msgs[2] else {
         panic!("expected the projected completion, got {:?}", msgs[2]);
     };
-    assert!(content.contains("ref=eout1."), "{content:?}");
-    assert!(!content.contains(&huge));
-    let ref_start = content.find("ref=eout1.").unwrap() + "ref=".len();
-    let ref_end = content[ref_start..].find(']').unwrap() + ref_start;
-    let receipt = &content[ref_start..ref_end];
-    assert_eq!(receipt, "eout1.0.r");
+    assert_eq!(content, &completion);
+    assert!(!content.contains("ref=eout1."));
+    // Legacy provenance fallback still marks the FIRST user-shaped retained
+    // message as the current prompt, even though both render full.
+    let actual: Vec<usize> = agent
+        .context_items()
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.actual_user)
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(actual, vec![1]);
 }
 
 #[tokio::test]
-async fn compaction_request_bounds_oversized_old_prompt() {
-    // An oversized CURRENT prompt that sits before the cut (a long tool loop
-    // follows it) is bounded on the compaction request too: the ordinary
-    // field projection applies with its `read_output` receipt, so the
-    // summary request can never carry an unbounded prompt.
+async fn compaction_request_keeps_oversized_old_prompt_full() {
+    // An oversized user prompt before the cut is real dialogue: the
+    // compaction request carries it verbatim, never a truncation receipt.
     let requests = Arc::new(Mutex::new(Vec::new()));
 
     let model = ScriptedModel {
@@ -3751,22 +3781,19 @@ async fn compaction_request_bounds_oversized_old_prompt() {
 
     agent.compact().await.unwrap();
 
-    // The compaction request carries the BOUNDED prompt projection.
+    // The compaction request carries the FULL prompt.
     let request = &requests.lock().unwrap()[0];
     assert_eq!(request.len(), history_len - RETAIN_TAIL + 1);
     let Message::User { content, .. } = &request[0] else {
-        panic!("expected the prompt projection, got {:?}", request[0]);
+        panic!("expected the prompt, got {:?}", request[0]);
     };
-    assert!(content.starts_with(&"h".repeat(PROJECTION_HEAD_BYTES)));
-    assert!(content.ends_with(&"t".repeat(PROJECTION_TAIL_BYTES)));
+    assert_eq!(content, &huge, "the compacted prompt is replayed full");
     assert!(
-        content.contains("ref=eout1."),
-        "the bounded prompt must carry a receipt: {content:?}"
+        !request
+            .iter()
+            .any(|message| matches!(message, Message::User { content, .. } if content.contains("ref=eout1."))),
+        "real dialogue never carries a truncation receipt"
     );
-    assert!(!request.iter().any(|message| matches!(
-        message,
-        Message::User { content, .. } if content.contains("OMITTED-MIDDLE")
-    )));
     assert!(matches!(
         request.last().unwrap(),
         Message::User { content, .. } if content.contains("Summarize the earlier conversation")
@@ -3860,6 +3887,230 @@ async fn context_request_retained_receipt_binds_the_full_retained_array() {
         .await
         .unwrap();
     assert_eq!(bytes, serde_json::to_vec(&retained).unwrap());
+}
+
+#[tokio::test]
+async fn ordinary_request_keeps_long_chinese_dialogue_full_and_bounds_tool_output() {
+    // Real persisted locations: a long Chinese user/assistant exchange with
+    // middle markers travels verbatim, while a huge ordinary tool result is
+    // still head+tail bounded and its receipt reads the full persisted field.
+    let user_text = long_chinese("用户中间标记");
+    let assistant_text = long_chinese("助手中间标记");
+    let tool_text = long_chinese("工具中间标记");
+    let entries: Vec<SessionEntry> = vec![
+        Message::User {
+            content: user_text.clone(),
+            images: vec![],
+        }
+        .into(),
+        Message::Assistant(AssistantMessage {
+            content: Some(assistant_text.clone()),
+            tool_calls: vec![],
+            reasoning: None,
+        })
+        .into(),
+        Message::User {
+            content: "继续".into(),
+            images: vec![],
+        }
+        .into(),
+        Message::Assistant(AssistantMessage {
+            content: None,
+            tool_calls: vec![call("call-long", "bash", r#"{}"#)],
+            reasoning: None,
+        })
+        .into(),
+        Message::Tool {
+            call_id: "call-long".into(),
+            name: "bash".into(),
+            content: tool_text.clone(),
+            is_error: false,
+            synthetic: false,
+            images: vec![],
+        }
+        .into(),
+        Message::User {
+            content: "最后提问".into(),
+            images: vec![],
+        }
+        .into(),
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let session = "long-chinese-dialogue";
+    let locations = crate::session::Session::append_located(root, session, &entries).unwrap();
+    let mut agent = Agent::new(
+        Box::new(ScriptedModel {
+            replies: vec![],
+            requests: Arc::new(Mutex::new(Vec::new())),
+            delays: Default::default(),
+        }),
+        vec![],
+    );
+    agent.restore_located(
+        entries,
+        locations.iter().cloned().map(Some).collect::<Vec<_>>(),
+    );
+
+    let msgs = agent.context_request();
+    assert_eq!(msgs.len(), 6);
+    assert!(matches!(
+        &msgs[0],
+        Message::User { content, .. } if content == &user_text
+    ));
+    let Message::Assistant(assistant) = &msgs[1] else {
+        panic!("expected assistant, got {:?}", msgs[1]);
+    };
+    assert_eq!(assistant.content.as_deref(), Some(assistant_text.as_str()));
+    let Message::Tool {
+        content: bounded, ..
+    } = &msgs[4]
+    else {
+        panic!("expected tool result, got {:?}", msgs[4]);
+    };
+    assert!(bounded.contains("[truncated:"), "tool output stays bounded");
+    assert!(
+        !bounded.contains("工具中间标记"),
+        "the middle of a huge tool result is not in the request"
+    );
+    let reference = bounded
+        .split("read_output ref=")
+        .nth(1)
+        .and_then(|rest| rest.split(']').next())
+        .expect("a read_output receipt");
+    let crate::output_receipt::OutputRef::Direct { entry_id, field } =
+        crate::output_receipt::parse_ref(reference).unwrap()
+    else {
+        panic!("expected a direct receipt: {reference}");
+    };
+    assert_eq!(field, FieldId::ToolContent);
+    let bytes = crate::session_store::SessionStore::Jsonl
+        .read_field_direct(root, session, entry_id, field)
+        .await
+        .unwrap();
+    assert_eq!(bytes, tool_text.as_bytes(), "tool receipt reads it back");
+
+    // Old `eout1` receipts for fields that are no longer bounded still read.
+    assert_eq!(
+        read_direct_receipt(root, session, &locations[0], FieldId::UserContent).await,
+        user_text.as_bytes()
+    );
+    assert_eq!(
+        read_direct_receipt(root, session, &locations[1], FieldId::AssistantContent).await,
+        assistant_text.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn compaction_replay_keeps_summary_retained_and_read_output_full() {
+    // A persisted compaction is resumed/read back: its long Chinese summary
+    // and retained conversation travel full, a read_output page inside the
+    // retained tail is also verbatim, and the next compaction request keeps
+    // that page full. Old summary/retained receipts still resolve.
+    let summary = long_chinese("摘要中间标记");
+    let retained_user = long_chinese("保留用户标记");
+    let retained_assistant = long_chinese("保留助手标记");
+    let retained_page = long_chinese("保留分页标记");
+    let retained = vec![
+        Message::User {
+            content: retained_user.clone(),
+            images: vec![],
+        },
+        Message::Assistant(AssistantMessage {
+            content: Some(retained_assistant.clone()),
+            tool_calls: vec![ToolCall {
+                id: "ret-page".into(),
+                name: "read_output".into(),
+                arguments: "{}".into(),
+            }],
+            reasoning: None,
+        }),
+        Message::Tool {
+            call_id: "ret-page".into(),
+            name: "read_output".into(),
+            content: retained_page.clone(),
+            is_error: false,
+            synthetic: false,
+            images: vec![],
+        },
+    ];
+    let compaction = SessionEntry::Compaction {
+        summary: summary.clone(),
+        retained: retained.clone(),
+        current_prompt_at: Some(0),
+        no_current_prompt: false,
+    };
+    let mut history: Vec<SessionEntry> = vec![compaction];
+    history.extend(tool_loop("post", 11).into_iter().map(Into::into));
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let session = "compaction-replay";
+    let locations = crate::session::Session::append_located(root, session, &history).unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let mut agent = Agent::new(
+        Box::new(ScriptedModel {
+            replies: vec![AssistantMessage {
+                content: Some("second summary".into()),
+                tool_calls: vec![],
+                reasoning: None,
+            }],
+            requests: requests.clone(),
+            delays: Default::default(),
+        }),
+        vec![],
+    );
+    agent.restore_located(
+        history,
+        locations.iter().cloned().map(Some).collect::<Vec<_>>(),
+    );
+
+    let msgs = agent.context_request();
+    let Message::User { content, .. } = &msgs[0] else {
+        panic!("expected the summary, got {:?}", msgs[0]);
+    };
+    assert_eq!(
+        content,
+        &format!("[compacted summary of earlier conversation]\n{summary}"),
+        "the summary is replayed full"
+    );
+    assert!(matches!(
+        &msgs[1],
+        Message::User { content, .. } if content == &retained_user
+    ));
+    let Message::Assistant(assistant) = &msgs[2] else {
+        panic!("expected retained assistant, got {:?}", msgs[2]);
+    };
+    assert_eq!(
+        assistant.content.as_deref(),
+        Some(retained_assistant.as_str())
+    );
+    let Message::Tool { name, content, .. } = &msgs[3] else {
+        panic!("expected retained read_output, got {:?}", msgs[3]);
+    };
+    assert_eq!(name, "read_output");
+    assert_eq!(content, &retained_page, "retained read_output stays full");
+
+    assert_eq!(
+        read_direct_receipt(root, session, &locations[0], FieldId::CompactionSummary).await,
+        summary.as_bytes()
+    );
+    assert_eq!(
+        read_direct_receipt(root, session, &locations[0], FieldId::CompactionRetained).await,
+        serde_json::to_vec(&retained).unwrap()
+    );
+
+    // The compaction request derived from this history also carries the
+    // retained read_output page verbatim.
+    agent.compact().await.unwrap();
+    let request = &requests.lock().unwrap()[0];
+    assert!(
+        request.iter().any(|message| matches!(
+            message,
+            Message::Tool { name, content, .. }
+                if name == "read_output" && content == &retained_page
+        )),
+        "the retained read_output page stays full in the compaction request"
+    );
 }
 
 // ── fork_prefix ──────────────────────────────────────────────────────
@@ -7053,15 +7304,17 @@ fn single_task_retained_background_completion_is_not_the_current_prompt() {
     let msgs = agent.context_request();
     // Summary + retained assistant + retained tool + retained completion.
     assert_eq!(msgs.len(), 4);
-    // The completion is NOT treated as the current prompt: it is bounded
-    // with a receipt instead of kept full.
+    // The completion is NOT treated as the current prompt, but it is still
+    // retained conversation and renders full.
     let Message::User { content, .. } = &msgs[3] else {
         panic!("expected the projected completion, got {:?}", msgs[3]);
     };
-    assert!(
-        content.contains("ref=eout1.") && !content.contains(&huge),
-        "the retained completion must be bounded, not mistaken for the current prompt: {content:?}"
+    assert_eq!(
+        content,
+        &format!("[background task 3 completed]\n{huge}"),
+        "retained dialogue is replayed full"
     );
+    assert!(!content.contains("ref=eout1."));
     // A REAL current prompt arriving after the compaction is the only
     // actual user and stays full.
     agent.push_entry(
@@ -8436,8 +8689,68 @@ fn compaction_without_reminder_keeps_existing_projection_bytes() {
 }
 
 #[test]
-fn latest_read_output_result_stays_full_in_request_context() {
-    let huge = "page ".repeat(PROJECTION_THRESHOLD);
+fn every_read_output_page_stays_full_in_request_context() {
+    // Three >12 KiB pages: two calls in ONE batch (an earlier page is the
+    // one the old newest-only exemption would have re-truncated) and a
+    // later round. Every page the model explicitly asked for is verbatim.
+    let page_one = long_chinese("第一页中间标记");
+    let page_two = long_chinese("第二页中间标记");
+    let page_three = long_chinese("第三页中间标记");
+    let read_output = |id: &str| ToolCall {
+        id: id.into(),
+        name: "read_output".into(),
+        arguments: "{}".into(),
+    };
+    let entries = vec![
+        SessionEntry::Message {
+            message: Message::Assistant(AssistantMessage {
+                content: None,
+                tool_calls: vec![read_output("page-1"), read_output("page-2")],
+                reasoning: None,
+            }),
+        },
+        SessionEntry::Message {
+            message: Message::Tool {
+                call_id: "page-1".into(),
+                name: "read_output".into(),
+                content: page_one.clone(),
+                images: vec![],
+                is_error: false,
+                synthetic: false,
+            },
+        },
+        SessionEntry::Message {
+            message: Message::Tool {
+                call_id: "page-2".into(),
+                name: "read_output".into(),
+                content: page_two.clone(),
+                images: vec![],
+                is_error: false,
+                synthetic: false,
+            },
+        },
+        SessionEntry::Message {
+            message: Message::Assistant(AssistantMessage {
+                content: None,
+                tool_calls: vec![read_output("page-3")],
+                reasoning: None,
+            }),
+        },
+        SessionEntry::Message {
+            message: Message::Tool {
+                call_id: "page-3".into(),
+                name: "read_output".into(),
+                content: page_three.clone(),
+                images: vec![],
+                is_error: false,
+                synthetic: false,
+            },
+        },
+    ];
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let session = "read-output-pages";
+    let locations = crate::session::Session::append_located(root, session, &entries).unwrap();
     let mut agent = Agent::new(
         Box::new(ScriptedModel {
             replies: vec![],
@@ -8446,38 +8759,26 @@ fn latest_read_output_result_stays_full_in_request_context() {
         }),
         vec![],
     );
-    let root = tempfile::tempdir().unwrap();
-    let location = jsonl_location(root.path(), "latest-read-output", 0);
-    agent.restore_located(
-        vec![
-            SessionEntry::Message {
-                message: Message::Assistant(AssistantMessage {
-                    content: None,
-                    tool_calls: vec![ToolCall {
-                        id: "id".into(),
-                        name: "read_output".into(),
-                        arguments: "{}".into(),
-                    }],
-                    reasoning: None,
-                }),
-            },
-            SessionEntry::Message {
-                message: Message::Tool {
-                    call_id: "id".into(),
-                    name: "read_output".into(),
-                    content: huge.clone(),
-                    images: vec![],
-                    is_error: false,
-                    synthetic: false,
-                },
-            },
-        ],
-        vec![Some(location.clone()), Some(location)],
+    agent.restore_located(entries, locations.into_iter().map(Some).collect::<Vec<_>>());
+    let msgs = agent.context_request();
+    let pages: Vec<&str> = msgs
+        .iter()
+        .filter_map(|message| match message {
+            Message::Tool { name, content, .. } if name == "read_output" => Some(content.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        pages,
+        vec![page_one.as_str(), page_two.as_str(), page_three.as_str()],
+        "every read_output page (same batch and earlier rounds) stays full"
     );
-    let Message::Tool { content, .. } = &agent.context_request()[1] else {
-        panic!("expected tool result")
-    };
-    assert_eq!(content, &huge);
+    for page in &pages {
+        assert!(
+            !page.contains("[truncated:"),
+            "pager result must be verbatim"
+        );
+    }
 }
 
 #[test]
