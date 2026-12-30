@@ -1756,9 +1756,15 @@ function fitChatRefChips() {
   const expanded = !!(state.sessionRefs && state.sessionRefs.expanded);
   strip.classList.toggle("expanded", expanded);
   for (const unit of units) unit.hidden = false;
-  more.hidden = true;
   more.setAttribute("aria-expanded", expanded ? "true" : "false");
-  if (!units.length) return;
+  // `more` 住在按钮行、不在 chips 行，它是显示还是隐藏都不参与宽度测量：所以只在
+  // 终态真的用不上它时才隐藏，量宽这一段一个 `hidden` 都不写。隐藏一颗有焦点的
+  // 按钮会把它 blur 掉，而展开后 ResizeObserver 会立刻再量一次 —— 无条件先隐藏
+  // 再显示，键盘用户就在这里丢掉焦点。
+  if (!units.length) {
+    more.hidden = true;
+    return;
+  }
   if (expanded) {
     more.hidden = false;
     more.textContent = "收起";
@@ -1772,7 +1778,10 @@ function fitChatRefChips() {
   const ends = units.map(chatRefUnitEnd);
   if (!(row.width > 0) || ends.some((end) => !(end > 0))) return;
   const fits = (end) => end <= row.right + 0.5;   // 半像素容差：整颗可见就别收
-  if (fits(ends[ends.length - 1])) return;        // 全都放得下：没有 `+N`
+  if (fits(ends[ends.length - 1])) {              // 全都放得下：没有 `+N`
+    more.hidden = true;                           // 量完了才收：真用不上它才隐藏
+    return;
+  }
   const cut = ends.findIndex((end) => !fits(end));
   let hidden = 0;
   for (const unit of units.slice(cut)) {
