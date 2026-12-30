@@ -77,29 +77,76 @@ impl Tool for ReadFile {
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         let total = lines.len();
-        let page: Vec<&str> = lines.iter().skip(offset - 1).take(limit).copied().collect();
-        let mut output = page.join("\n");
-        if output.len() > READ_LIMIT {
-            // Back off to the nearest UTF-8 char boundary: a raw
-            // `truncate(READ_LIMIT)` panics when the byte limit lands inside
-            // a multi-byte character (e.g. CJK).
-            let mut end = READ_LIMIT;
-            while end > 0 && !output.is_char_boundary(end) {
-                end -= 1;
-            }
-            output.truncate(end);
-            output.push_str("\n...[truncated]");
-        }
         if offset > total && offset > 1 {
-            output = format!("[offset {offset} is past end of file ({total} lines)]");
+            return Ok(ToolOutput::text(format!(
+                "[offset {offset} is past end of file ({total} lines)]"
+            )));
+        }
+        let start = offset - 1;
+        // Page by whole lines only: cutting inside a line would make the
+        // continuation hint skip that line's unread remainder (and on the
+        // last page the cut tail would simply be lost).
+        let mut end = start;
+        let mut used = 0;
+        while end < total && end - start < limit {
+            let mut extra = lines[end].len();
+            if end > start {
+                extra += 1; // the "\n" joining it to the previous line
+            }
+            if used + extra > READ_LIMIT {
+                break;
+            }
+            used += extra;
+            end += 1;
+        }
+        let mut output;
+        let mut overlong = None;
+        if end == start && start < total {
+            // One line alone is bigger than the whole per-call byte budget,
+            // so no complete line fits. Show the longest UTF-8 prefix that
+            // does and spell out the lossless byte-range continuation; a
+            // line `offset` hint would silently skip the rest of this line.
+            let line = lines[start];
+            let mut cut = READ_LIMIT;
+            // Back off to the nearest UTF-8 char boundary: cutting at a raw
+            // byte index can split a multi-byte character (e.g. CJK).
+            while !line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            // File byte offset of this line's first byte, so the `tail`
+            // continuation below stays file-relative even when the long
+            // line is not the first one.
+            let mut line_start = 0;
+            for _ in 0..start {
+                match bytes[line_start..].iter().position(|&byte| byte == b'\n') {
+                    Some(newline) => line_start += newline + 1,
+                    None => break,
+                }
+            }
+            output = line[..cut].to_owned();
+            overlong = Some((start + 1, line.len(), cut, line_start + cut + 1));
         } else {
-            let end = offset - 1 + page.len();
-            if end < total {
+            output = lines[start..end].join("\n");
+        }
+        if let Some((number, line_bytes, cut, next_byte)) = overlong {
+            output.push_str(&format!(
+                "\n...[line {number} is {line_bytes} bytes, over the {READ_LIMIT}-byte per-read limit; read_file cannot page inside a line, so this is only its first {cut} bytes]"
+            ));
+            output.push_str(&format!(
+                "\n[continue line {number} losslessly with `bash`: `tail -c +{next_byte} <path> | head -c {READ_LIMIT}`; raise the byte offset by {READ_LIMIT} per call and restart up to 3 bytes earlier if a chunk ends inside a UTF-8 character. Without `bash`, the rest of this line cannot be read: it exceeds the per-call limit and read_file has no byte-offset parameter.]"
+            ));
+            if number < total {
                 output.push_str(&format!(
-                    "\n[showing lines {offset}-{end} of {total}; use offset {} to continue]",
-                    end + 1
+                    "\n[use offset {} to continue with line {}]",
+                    number + 1,
+                    number + 1
                 ));
             }
+        } else if end < total {
+            output.push_str(&format!(
+                "\n[showing lines {offset}-{end} of {total}; use offset {} to continue]",
+                end + 1
+            ));
         }
         if output.is_empty() {
             output = "[empty file]".into();
