@@ -65,8 +65,9 @@ const state = {
   webHeadEntries: [],        // 当前 Web bootstrap head；用于填补重连时的物理 gap
   webGapCursor: null,        // 新 head 与已加载旧页之间尚未读取的物理区间
   webGapAnchor: null,        // 当前已加载 gap 中最早页的第一个物理位置
-  sessionRefs: null,         // {id, supported, refs, editorOpen, kind, draft, error, busy} 当前会话 PR/issue 链接；
-                             // supported=false（JSONL）时整个编辑区隐藏，而不是显示空列表
+  sessionRefs: null,         // {id, supported, refs, editorOpen, expanded, kind, draft, error, busy} 当前会话 PR/issue 链接；
+                             // supported=false（JSONL）时整个编辑区隐藏，而不是显示空列表。expanded = chips 行
+                             // 是否展开成多行（默认单行，装不下的收进行尾的 `+N`）
   chatRefStatusByUrl: {},    // 圆点的「上一次观测」记忆：键 = workspace.id + "\n" + url（上限 256 条，
                              // 按写入顺序淘汰）。切换/重开会话时先用它把 chips 的圆点画上，再让后台那一次
                              // 请求校正（服务端 60 秒缓存省掉的是 GitHub 调用，不是这一次往返）。按 workspace

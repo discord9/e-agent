@@ -1365,7 +1365,7 @@ async function fetchChatRefs(id) {
   const wsId = state.workspace.id;
   const epoch = sessionOpenEpoch;
   state.sessionRefs = {
-    id, wsId, supported: null, refs: [], statuses: {}, editorOpen: false,
+    id, wsId, supported: null, refs: [], statuses: {}, editorOpen: false, expanded: false,
     draft: "", error: "", busy: false, retrying: "", refreshing: false, checking: false,
   };
   renderChatRefs();
@@ -1385,14 +1385,14 @@ async function fetchChatRefs(id) {
       refs,
       // 第一帧就有圆点：先用记忆里这些 URL 的上一次观测填上，不等 /refs/status。
       statuses: seedChatRefStatuses(refs, wsId),
-      editorOpen: false, draft: "", error: "", busy: false,
+      editorOpen: false, expanded: false, draft: "", error: "", busy: false,
       retrying: "", refreshing: false, checking: false,
     };
   } catch (_e) {
     if (state.sessionId !== id || state.workspace.id !== wsId || epoch !== sessionOpenEpoch) return;
     // 读取失败不冒充「无链接」：隐藏编辑区，会话其余功能不受影响。
     state.sessionRefs = {
-      id, wsId, supported: null, refs: [], statuses: {}, editorOpen: false,
+      id, wsId, supported: null, refs: [], statuses: {}, editorOpen: false, expanded: false,
       draft: "", error: "", busy: false, retrying: "", refreshing: false, checking: false,
     };
   }
@@ -1489,11 +1489,13 @@ async function fetchChatRefStatuses(id, opts) {
   }
 }
 
-/* 没有状态的链接连点一起收掉。 */
+/* 没有状态的链接连点一起收掉。整批只折叠一次：每颗都量一遍会把长列表的
+   强制排版放大成 O(n²)。 */
 function applyChatRefStatuses(st) {
   for (const ref of st.refs || []) {
-    if (ref && typeof ref.url === "string") applyChatRefStatus(st, ref.url);
+    if (ref && typeof ref.url === "string") applyChatRefStatus(st, ref.url, true);
   }
+  fitChatRefChips();
 }
 
 /* Rebuild one chip's dot, hover title and popover content from the current
@@ -1501,7 +1503,7 @@ function applyChatRefStatuses(st) {
    open popover survives the update — and so the three surfaces always quote
    the ONE status the server just handed out (a dot repainted from a new answer
    over a popover still printing the old one would be two truths again). */
-function applyChatRefStatus(st, url) {
+function applyChatRefStatus(st, url, deferFit) {
   const host = els.chatRefs;
   if (!host) return;
   const chip = [...host.querySelectorAll(".chat-ref-chip")]
@@ -1511,6 +1513,9 @@ function applyChatRefStatus(st, url) {
   if (!ref) return;
   const status = chatRefVisibleStatus(st.statuses && st.statuses[url]);
   paintChatRefChip(chip, ref, status, st);
+  // 就地重投影会改变 chip 的宽度（点、未解决评论徽章出现或消失）：一行放得下
+  // 几颗跟着重算。整批调用方传 deferFit，批末尾自己折叠一次。
+  if (!deferFit) fitChatRefChips();
   // 一条 stack 链接画出来的是**一组** chip（`⧉ N` + `:` + 每层一颗 PR chip +
   // `→`）：缓存读取的落点因此是这一整组，不只是 stack 自己那一颗。层链的结构真的变
   // 了（不是颜色的变化）就整条带子重画一次 —— 层是真链接，它们的归属决定了同一条
@@ -1660,13 +1665,12 @@ function closeChatRefPopover() {
 
 /* Anchor an open float (chip detail popover or the add-link editor) to its
    anchor in VIEWPORT coordinates. Both floats are `position:fixed` because the
-   chips live in an `overflow-x:auto` strip, and `overflow-x:auto` also clips the
-   y axis — an absolutely positioned float would be cut off by that strip.
-   Placement: preferred below the anchor, flipped above when there is no room
-   below, and clamped inside the viewport on both axes. Called on open and again
-   on every scroll/resize while the float stays open (the strip can scroll under
-   it). The harness has no layout engine, so a rect without numbers simply leaves
-   the float unpositioned. */
+   chips live in an `overflow: hidden` strip: an absolutely positioned float
+   would be clipped by that strip (and by the header). Placement: preferred below
+   the anchor, flipped above when there is no room below, and clamped inside the
+   viewport on both axes. Called on open and again on every scroll/resize while
+   the float stays open (the page can scroll under it). The harness has no layout
+   engine, so a rect without numbers simply leaves the float unpositioned. */
 function positionChatRefFloat(anchor, float) {
   if (!anchor || !float || typeof anchor.getBoundingClientRect !== "function") return;
   const rect = anchor.getBoundingClientRect();
@@ -1731,40 +1735,66 @@ function makeChatRefEditorFloat(st) {
   return float;
 }
 
-/* Keyboard reachability: when a chip is only partly visible, Chromium/Firefox
-   may leave it clipped until it is entirely outside the scroller (measured), so
-   Tab can land on a chip the owner cannot see. Scroll the chip fully into the
-   strip explicitly — only the strip's own scrollLeft moves, never the page. */
-function revealChatRefChip(chip) {
-  const strip = chip && chip.closest ? chip.closest(".chat-ref-scroll") : null;
-  if (!strip || typeof strip.getBoundingClientRect !== "function") return;
-  const box = strip.getBoundingClientRect();
-  const rect = chip.getBoundingClientRect();
-  if (!Number.isFinite(box.left) || !Number.isFinite(rect.left)) return;
-  const pad = 2;
-  if (rect.left < box.left + pad) strip.scrollLeft -= box.left + pad - rect.left;
-  else if (rect.right > box.right - pad) strip.scrollLeft += rect.right - (box.right - pad);
+/* 一个单元的右边界 x：一颗 chip，或一整组 stack（组的盒子是 `display: contents`，
+   没有自己的边界，取组里最后一颗 chip）。 */
+function chatRefUnitEnd(unit) {
+  const node = unit.classList.contains("chat-ref-stack-group")
+    ? [...unit.querySelectorAll(".chat-ref-chip")].pop() : unit;
+  const rect = node && node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+  return rect && rect.right > 0 ? rect.right : NaN;
 }
 
-/* Show the "there is more to the right/left" edge fades, and only then. */
-function syncChatRefScrollHint() {
+/* 默认单行：装不下的单元（chip 或整组 stack）用 `hidden` 收起来，动作行的 `+N`
+   报数，点开换行显示全部（按钮变「收起」）。折叠只看真实 DOM 边界：全都放得下
+   就没有 `+N`；量不到布局时一颗都不收（CSS 的 `overflow: hidden` 兜底）。 */
+function fitChatRefChips() {
   const host = els.chatRefs;
-  const wrap = host && host.querySelector(".chat-ref-scroll-wrap");
-  const strip = wrap && wrap.querySelector(".chat-ref-scroll");
-  if (!wrap || !strip) return;
-  const left = strip.scrollLeft;
-  const width = strip.clientWidth;
-  const total = strip.scrollWidth;
-  if (!Number.isFinite(left) || !Number.isFinite(width) || !Number.isFinite(total)) return;
-  wrap.classList.toggle("more-left", left > 1);
-  wrap.classList.toggle("more-right", total - width - left > 1);
+  const strip = host && host.querySelector(".chat-ref-scroll");
+  const more = host && host.querySelector(".chat-ref-more");
+  if (!strip || !more) return;
+  const units = [...strip.children];
+  const expanded = !!(state.sessionRefs && state.sessionRefs.expanded);
+  strip.classList.toggle("expanded", expanded);
+  for (const unit of units) unit.hidden = false;
+  more.hidden = true;
+  more.setAttribute("aria-expanded", expanded ? "true" : "false");
+  if (!units.length) return;
+  if (expanded) {
+    more.hidden = false;
+    more.textContent = "收起";
+    more.title = "收起链接列表";
+    more.setAttribute("aria-label", "收起链接列表");
+    return;
+  }
+  // 一次排版读：行的右边界 + 每个单元的末端（写在前、读在后，中间不再写）。
+  // 单元的位置已经把间距、stack 的分隔符、亚像素宽度都算进去了。
+  const row = strip.getBoundingClientRect();
+  const ends = units.map(chatRefUnitEnd);
+  if (!(row.width > 0) || ends.some((end) => !(end > 0))) return;
+  const fits = (end) => end <= row.right + 0.5;   // 半像素容差：整颗可见就别收
+  if (fits(ends[ends.length - 1])) return;        // 全都放得下：没有 `+N`
+  const cut = ends.findIndex((end) => !fits(end));
+  let hidden = 0;
+  for (const unit of units.slice(cut)) {
+    unit.hidden = true;
+    hidden += unit.classList.contains("chat-ref-stack-group")
+      ? unit.querySelectorAll(".chat-ref-chip").length : 1;
+  }
+  // 正开着浮层的那颗 chip 被收起来了：浮层跟着收，它已经没有尺寸可锚。
+  const popover = activeChatRefPopover;
+  if (popover && popover.chip && (popover.chip.hidden || popover.chip.parentNode?.hidden)) {
+    closeChatRefPopover();
+  }
+  more.hidden = false;
+  more.textContent = "+" + hidden;
+  more.title = "展开其余 " + hidden + " 条链接";
+  more.setAttribute("aria-label", "展开其余 " + hidden + " 条链接");
 }
 
-/* The strip scrolls its chips sideways and both floats are fixed to the
-   viewport, so their anchors and the edge fades must follow any scroll (the
-   strip's own scroll included — capture phase, because element scroll events do
-   not bubble) and any resize. Registered once. */
+/* 浮层是 fixed 的，锚点要跟着任何滚动（capture 阶段，元素的 scroll 不冒泡）和
+   尺寸变化走；宽度一变，一行放得下几颗 chip 也跟着变。只绑一次。 */
 let chatRefWindowBound = false;
+let chatRefResizeObserver = null;
 function bindChatRefWindowListeners() {
   if (chatRefWindowBound) return;
   if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
@@ -1779,22 +1809,22 @@ function bindChatRefWindowListeners() {
       positionChatRefFloat(editor.anchor, editor.root);
     }
   };
-  window.addEventListener("scroll", (ev) => {
+  window.addEventListener("scroll", () => {
     followFloats();
-    // 只有滚动区自己的横向滚动会改变渐隐状态：会话消息滚动时不必重算布局。
-    const target = ev && ev.target;
-    if (target && target.classList && target.classList.contains("chat-ref-scroll")) {
-      syncChatRefScrollHint();
-    }
   }, true);
   window.addEventListener("resize", () => {
     followFloats();
-    syncChatRefScrollHint();
+    fitChatRefChips();
   });
+  // window 不是唯一的宽度来源（侧栏、布局变化也算）：观察宿主块本身。
+  if (typeof ResizeObserver === "function") {
+    chatRefResizeObserver = new ResizeObserver(() => fitChatRefChips());
+    chatRefResizeObserver.observe(els.chatRefs);
+  }
   // 点击浮层/按钮组之外关闭编辑器。用 pointerdown 而不是 click：滚轮、
   // 键盘、触控板滚动根本不产生 pointerdown，所以「滚着看 chips」不会顺手把
-  // 浮层关掉；滚动期间浮层跟着锚点走（上面的 scroll 监听）。而 chips 滚动区
-  // 和按钮组内部的按下不算「外面」，这样在条带里拖拽/点按钮不会误关。
+  // 浮层关掉；滚动期间浮层跟着锚点走（上面的 scroll 监听）。而 chips 那一行
+  // 和按钮组内部的按下不算「外面」，这样点 chip / 点按钮不会误关。
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
     document.addEventListener("pointerdown", (ev) => {
       // 触屏没有 hover/focusout：点到浮层和它那颗 chip 之外就收起详情浮层。
@@ -2430,60 +2460,19 @@ function buildChatRefChip(ref, st) {
   return chip;
 }
 
-/* 滚轮的 delta 不是像素：deltaMode 说明单位。DOM_DELTA_LINE(1) 的一格是「几
-   行」（Firefox / 「按行滚动」的鼠标发 ±3），DOM_DELTA_PAGE(2) 是「几页」。直接
-   加到 scrollLeft 上的话，按行滚动的鼠标一格只走 3px —— 观感就是滚不动，而
-   它被 preventDefault 吃掉的页面滚动也回不来。换算成像素再滚。 */
-const CHAT_REF_WHEEL_LINE_PX = 16;
-function chatRefWheelStep(deltaY, deltaMode, pageWidth) {
-  const d = Number(deltaY);
-  if (!Number.isFinite(d)) return 0;
-  if (deltaMode === 1) return d * CHAT_REF_WHEEL_LINE_PX;
-  if (deltaMode === 2) {
-    const page = Number(pageWidth);
-    return d * (Number.isFinite(page) && page > 0 ? page : 0);
-  }
-  return d;   // DOM_DELTA_PIXEL（以及未知单位：按像素，最保守）
-}
-
-/* 鼠标只有垂直滚轮：把它映射成胶囊条的横向滚动，否则窄屏时右边的胶囊永远够
-   不着（触控板/Shift+滚轮本来就能横向滚）。监听挂在整块 `.chat-refs`（滚动行
-   22px + 4px 间隙 + 按钮行 20px）上，而不是只挂在 22px 的滚动行上：指针落在
-   按钮行或那道缝隙里时，滚轮以前什么都不滚。按钮行与浮层不劫持（它们有自己的
-   滚轮语义）。host 跨重建不变，所以只绑一次，strip 在事件里现取 —— 重建不会
-   叠出第二个监听、滚两倍。 */
-let chatRefWheelHost = null;
-function bindChatRefWheel(host) {
-  if (!host || host === chatRefWheelHost || typeof host.addEventListener !== "function") return;
-  chatRefWheelHost = host;
-  host.addEventListener("wheel", (ev) => {
-    const target = ev && ev.target;
-    if (target && typeof target.closest === "function"
-      && target.closest(".chat-ref-actions, .chat-ref-popover, .chat-ref-float")) return;
-    const strip = host.querySelector(".chat-ref-scroll");
-    if (!strip || strip.scrollWidth <= strip.clientWidth) return;   // 没溢出：页面自己滚
-    // 触控板横滚（|deltaX| ≥ |deltaY|）本来就能滚这条带子，不劫持。
-    if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
-    ev.preventDefault();
-    strip.scrollLeft += chatRefWheelStep(ev.deltaY, ev.deltaMode, strip.clientWidth);
-    syncChatRefScrollHint();
-  }, { passive: false });
-}
-
 function renderChatRefs() {
   const host = els.chatRefs;
   if (!host) return;
   closeChatRefPopover();
   const st = state.sessionRefs;
-  // A status refresh (or an add/remove) rebuilds the strip; the owner's
-  // horizontal position in it is theirs, so carry it across the rebuild.
-  const prevStrip = host.querySelector(".chat-ref-scroll");
-  const prevLeft = prevStrip && prevStrip.scrollLeft ? prevStrip.scrollLeft : 0;
   // 浮层会被重建：如果焦点本来在编辑器里（后台状态刷新触发的重建），重建后
   // 把焦点和光标还给输入框，别把正在打字的人踢出去。
   const prevInput = host.querySelector(".chat-ref-input");
   const focusedEl = document.activeElement;
   const editorHadFocus = !!(prevInput && focusedEl && prevInput === focusedEl);
+  // 展开/收起那颗按钮同样是「用户的位置」：重建后焦点还给它，别把键盘用户踢回页首。
+  const moreHadFocus = !!(focusedEl && focusedEl.classList
+    && focusedEl.classList.contains("chat-ref-more"));
   host.innerHTML = "";
   if (!st || !state.sessionId || st.id !== state.sessionId || st.supported !== true) {
     host.hidden = true;
@@ -2491,20 +2480,15 @@ function renderChatRefs() {
   }
   host.hidden = false;
   // 固定两行，宽度再窄也不会把按钮塞到 chips 那一行：
-  //   行 1 = `.chat-ref-scroll-wrap > .chat-ref-scroll`（只装 chips，满宽、横向滚动）
-  //   行 2 = `.chat-ref-actions`（`+ 链接` / `↻`，右对齐，不随 chips 滚动）
-  // wrap 同时是边缘渐隐提示的定位锚点（渐隐只属于滚动区那一行）。编辑器和
-  // 详情浮层都不在这两行里，否则会被横向裁切、跟着 chips 一起滚。
+  //   行 1 = `.chat-ref-scroll-wrap > .chat-ref-scroll`（只装 chips，满宽；折叠态
+  //          单行，装不下的收进行尾的 `+N`，点开就换行显示全部）
+  //   行 2 = `.chat-ref-actions`（`+ 链接` / `↻`，左对齐，不随 chips 换行）
+  // wrap 同时是浮层的定位锚点。编辑器和详情浮层都不在这两行里（`position:
+  // fixed`），否则会被 chips 行的 `overflow: hidden` 裁切。
   const wrap = el("span", "chat-ref-scroll-wrap");
   const strip = el("span", "chat-ref-scroll");
-  strip.setAttribute("tabindex", "0");   // 键盘可达：Tab 进来后方向键横向滚动
   strip.setAttribute("role", "group");
   strip.setAttribute("aria-label", "会话链接");
-  strip.addEventListener("focusin", (ev) => {
-    const target = ev && ev.target;
-    if (!target || !target.closest) return;
-    revealChatRefChip(target.closest(".chat-ref-chip"));
-  });
   const groupedLayers = chatRefGroupedLayerUrls(st);
   for (const ref of st.refs) {
     // 一条 stack 链接画的是**一组** chip（`(⧉ N): (● #63) → (● #64) → …`）：
@@ -2516,8 +2500,17 @@ function renderChatRefs() {
   }
   wrap.append(strip);
   host.append(wrap);
-  if (prevLeft) strip.scrollLeft = prevLeft;
-  bindChatRefWheel(host);
+  // 溢出时的 `+N` / 展开后的 `收起`：真按钮，住在按钮行（chips 行外面的纵向
+  // 溢出区里它会被推出视野）。显示与否和数字由 fitChatRefChips 定。
+  const more = el("button", "chat-ref-more");
+  more.type = "button";
+  more.hidden = true;
+  more.addEventListener("click", () => {
+    const cur = state.sessionRefs;
+    if (!cur) return;
+    cur.expanded = !cur.expanded;
+    renderChatRefs();
+  });
   // `+ 链接` 是开关：打开时文字变「关闭」，编辑器本身是一个锚在这个按钮上的
   // 浮层（头部里不再插入任何内联元素）。
   const add = el("button", "chat-ref-add", st.editorOpen ? "关闭" : "+ 链接");
@@ -2536,7 +2529,7 @@ function renderChatRefs() {
     }
   });
   const actions = el("span", "chat-ref-actions");
-  actions.append(add);
+  actions.append(more, add);
   host.append(actions);
   const refresh = el("button", "chat-ref-refresh", st.refreshing ? "刷新中…" : "↻");
   refresh.type = "button";
@@ -2574,7 +2567,10 @@ function renderChatRefs() {
     activeChatRefEditor = null;
   }
   bindChatRefWindowListeners();
-  syncChatRefScrollHint();
+  // 一行放得下几颗 chip 是布局说了算：每次重建后重新量（刷新重绘不会把展开态
+  // 折回去 —— `st.expanded` 没变）。
+  fitChatRefChips();
+  if (moreHadFocus && !more.hidden) more.focus();
 }
 
 function buildChatRefEditor(st) {
