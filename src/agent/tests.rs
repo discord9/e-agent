@@ -3071,6 +3071,134 @@ fn context_request_bounds_oversized_tool_content_with_receipt() {
     assert!(images.is_empty());
 }
 
+/// A `read_file` page larger than the generic projection threshold, ending
+/// with the continuation footer the model needs to keep paging.
+fn large_read_file_page() -> String {
+    format!(
+        "{}[showing lines 1-1024 of 9000; use offset 1025 to continue]",
+        "0123456789abcdef\n".repeat(1024)
+    )
+}
+
+#[test]
+fn context_request_keeps_a_large_located_read_file_page_verbatim() {
+    // `read_file` bounds its own page; project_item must not bound it a
+    // second time, or the page (and its footer) would be cut.
+    let content = large_read_file_page();
+    assert!(content.len() > PROJECTION_THRESHOLD);
+    let tool_call = call("call-rf", "read_file", r#"{"path":"big.txt"}"#);
+    let entry = SessionEntry::Message {
+        message: Message::Tool {
+            call_id: tool_call.id.clone(),
+            name: "read_file".into(),
+            content: content.clone(),
+            is_error: false,
+            synthetic: false,
+            images: vec![],
+        },
+    };
+    let mut agent = Agent::new(
+        Box::new(ScriptedModel {
+            replies: vec![],
+            requests: Arc::new(Mutex::new(Vec::new())),
+            delays: Default::default(),
+        }),
+        vec![],
+    );
+    let root = tempfile::tempdir().unwrap();
+    let session = "proj-read-file".to_owned();
+    let mut location = jsonl_location(root.path(), &session, 1);
+    location.entry_hash =
+        crate::session_store::entry_payload_hash(&serde_json::to_string(&entry).unwrap());
+    agent.restore_located(
+        vec![
+            SessionEntry::Message {
+                message: Message::Assistant(AssistantMessage {
+                    content: None,
+                    tool_calls: vec![tool_call],
+                    reasoning: None,
+                }),
+            },
+            entry,
+        ],
+        vec![None, Some(location)],
+    );
+    let msgs = agent.context_request();
+    assert_eq!(msgs.len(), 2);
+    let Message::Tool {
+        name,
+        content: sent,
+        ..
+    } = &msgs[1]
+    else {
+        panic!("expected a tool message, got {:?}", msgs[1]);
+    };
+    assert_eq!(name, "read_file");
+    assert_eq!(*sent, content);
+    assert!(sent.ends_with("[showing lines 1-1024 of 9000; use offset 1025 to continue]"));
+    assert!(!sent.contains("[truncated:"));
+    assert!(!sent.contains("ref=eout1."));
+}
+
+#[test]
+fn context_request_keeps_a_large_retained_read_file_page_verbatim() {
+    // Retained compaction messages project through the same boundary, so
+    // the read_file exemption covers them too.
+    let content = large_read_file_page();
+    let tool_call = call("call-rr", "read_file", r#"{"path":"big.txt"}"#);
+    let retained = vec![
+        Message::Assistant(AssistantMessage {
+            content: None,
+            tool_calls: vec![tool_call],
+            reasoning: None,
+        }),
+        Message::Tool {
+            call_id: "call-rr".into(),
+            name: "read_file".into(),
+            content: content.clone(),
+            is_error: false,
+            synthetic: false,
+            images: vec![],
+        },
+    ];
+    let compaction = SessionEntry::Compaction {
+        summary: "summary".into(),
+        retained,
+        current_prompt_at: None,
+        no_current_prompt: true,
+    };
+    let mut agent = Agent::new(
+        Box::new(ScriptedModel {
+            replies: vec![],
+            requests: Arc::new(Mutex::new(Vec::new())),
+            delays: Default::default(),
+        }),
+        vec![],
+    );
+    let root = tempfile::tempdir().unwrap();
+    let session = "retained-read-file".to_owned();
+    let mut location = jsonl_location(root.path(), &session, 0);
+    location.entry_hash =
+        crate::session_store::entry_payload_hash(&serde_json::to_string(&compaction).unwrap());
+    agent.restore_located(vec![compaction], vec![Some(location)]);
+    let msgs = agent.context_request();
+    // Compaction summary + retained assistant + retained tool result.
+    assert_eq!(msgs.len(), 3);
+    let Message::Tool {
+        name,
+        content: sent,
+        ..
+    } = &msgs[2]
+    else {
+        panic!("expected a retained tool message, got {:?}", msgs[2]);
+    };
+    assert_eq!(name, "read_file");
+    assert_eq!(*sent, content);
+    assert!(sent.ends_with("[showing lines 1-1024 of 9000; use offset 1025 to continue]"));
+    assert!(!sent.contains("[truncated:"));
+    assert!(!sent.contains("ref=eout1."));
+}
+
 #[test]
 fn context_request_bounds_notice_and_historical_user_content() {
     let huge = "z".repeat(PROJECTION_THRESHOLD + 10);

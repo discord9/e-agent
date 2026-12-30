@@ -2887,6 +2887,16 @@ impl Agent {
     /// Project one context item to its bounded request copy (see
     /// [`Self::context_request`] for the rules).
     fn project_item(&self, item: &ContextItem) -> Message {
+        // `read_file` already bounds its own page and its footer is part of
+        // the answer the model acts on; bounding it again here would cut the
+        // page (and the footer) off and force a `read_output` round trip for
+        // a page the model just asked for. This covers compaction-retained
+        // messages too, since they project through the same path.
+        if let Message::Tool { name, .. } = &item.message
+            && name == "read_file"
+        {
+            return item.message.clone();
+        }
         if item.keep_full {
             return item.message.clone();
         }

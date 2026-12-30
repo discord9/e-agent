@@ -103,9 +103,8 @@ impl Tool for ReadFile {
         let mut overlong = None;
         if end == start && start < total {
             // One line alone is bigger than the whole per-call byte budget,
-            // so no complete line fits. Show the longest UTF-8 prefix that
-            // does and spell out the lossless byte-range continuation; a
-            // line `offset` hint would silently skip the rest of this line.
+            // so no complete line fits: return the longest UTF-8 prefix and
+            // say plainly that this line has no line-offset continuation.
             let line = lines[start];
             let mut cut = READ_LIMIT;
             // Back off to the nearest UTF-8 char boundary: cutting at a raw
@@ -113,27 +112,14 @@ impl Tool for ReadFile {
             while !line.is_char_boundary(cut) {
                 cut -= 1;
             }
-            // File byte offset of this line's first byte, so the `tail`
-            // continuation below stays file-relative even when the long
-            // line is not the first one.
-            let mut line_start = 0;
-            for _ in 0..start {
-                match bytes[line_start..].iter().position(|&byte| byte == b'\n') {
-                    Some(newline) => line_start += newline + 1,
-                    None => break,
-                }
-            }
             output = line[..cut].to_owned();
-            overlong = Some((start + 1, line.len(), cut, line_start + cut + 1));
+            overlong = Some((start + 1, cut));
         } else {
             output = lines[start..end].join("\n");
         }
-        if let Some((number, line_bytes, cut, next_byte)) = overlong {
+        if let Some((number, cut)) = overlong {
             output.push_str(&format!(
-                "\n...[line {number} is {line_bytes} bytes, over the {READ_LIMIT}-byte per-read limit; read_file cannot page inside a line, so this is only its first {cut} bytes]"
-            ));
-            output.push_str(&format!(
-                "\n[continue line {number} losslessly with `bash`: `tail -c +{next_byte} <path> | head -c {READ_LIMIT}`; raise the byte offset by {READ_LIMIT} per call and restart up to 3 bytes earlier if a chunk ends inside a UTF-8 character. Without `bash`, the rest of this line cannot be read: it exceeds the per-call limit and read_file has no byte-offset parameter.]"
+                "\n...[line {number} is longer than the {READ_LIMIT}-byte per-read limit; only its first {cut} bytes are returned and the rest of this line cannot be read through a line `offset`]"
             ));
             if number < total {
                 output.push_str(&format!(
@@ -148,7 +134,9 @@ impl Tool for ReadFile {
                 end + 1
             ));
         }
-        if output.is_empty() {
+        // Only a zero-line file is empty. A page that happens to consist of
+        // one empty line has empty content, not an empty file.
+        if total == 0 {
             output = "[empty file]".into();
         }
         Ok(ToolOutput::text(output))

@@ -2231,26 +2231,45 @@ async fn read_reports_offset_past_end_and_empty_files() {
 }
 
 #[tokio::test]
-async fn read_overlong_line_explains_the_limit_and_a_lossless_continuation() {
+async fn read_empty_last_line_is_not_reported_as_an_empty_file() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("blank.txt"), "a\n\n").unwrap();
+    // Line 2 exists but is empty: its page content is empty, while
+    // "[empty file]" belongs only to a file with no lines at all.
+    assert_eq!(
+        read(&temp, json!({"path": "blank.txt", "offset": 2}))
+            .await
+            .unwrap()
+            .content,
+        ""
+    );
+    std::fs::write(temp.path().join("empty.txt"), "").unwrap();
+    assert_eq!(
+        read(&temp, json!({"path": "empty.txt"}))
+            .await
+            .unwrap()
+            .content,
+        "[empty file]"
+    );
+}
+
+#[tokio::test]
+async fn read_overlong_line_returns_only_a_prefix_and_states_the_limit() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(temp.path().join("file.txt"), "x".repeat(READ_LIMIT + 1)).unwrap();
     let output = read(&temp, json!({"path": "file.txt"}))
         .await
         .unwrap()
         .content;
-    // The whole byte budget goes to the line's prefix, and the note names
-    // the limit instead of hinting a line offset that would skip the unread
-    // remainder of this one-line file.
+    // The whole byte budget goes to the line's prefix. The note names the
+    // limit and the missing line-offset continuation, without pointing the
+    // model at a workaround outside the tool.
     assert!(output.starts_with(&"x".repeat(READ_LIMIT)));
-    assert!(output.contains("line 1 is 65537 bytes"));
-    assert!(output.contains("read_file cannot page inside a line"));
-    assert!(output.contains("this is only its first 65536 bytes"));
-    // Lossless continuation through the existing bash tool, with the
-    // returned page still bounded by the byte budget plus a short note.
-    assert!(output.contains("tail -c +65537"));
-    // If no `bash` is available, the tool states the limitation instead of
-    // pretending the rest of the line is reachable.
-    assert!(output.contains("Without `bash`, the rest of this line cannot be read"));
+    assert!(output.contains("line 1 is longer than the 65536-byte per-read limit"));
+    assert!(output.contains("only its first 65536 bytes are returned"));
+    assert!(output.contains("cannot be read through a line `offset`"));
+    assert!(!output.contains("bash"));
+    assert!(!output.contains("tail -c"));
     assert!(output.len() < READ_LIMIT + 1024);
     assert!(!output.contains("use offset 2"));
 }
@@ -2269,9 +2288,9 @@ async fn read_cuts_an_overlong_line_at_a_utf8_char_boundary() {
         .content;
     assert!(std::str::from_utf8(output.as_bytes()).is_ok());
     assert!(output.starts_with(&"测".repeat(READ_LIMIT / 3)));
-    assert!(output.contains("line 1 is 65565 bytes"));
-    assert!(output.contains("this is only its first 65535 bytes"));
-    assert!(output.contains("tail -c +65536"));
+    assert!(output.contains("line 1 is longer than the 65536-byte per-read limit"));
+    assert!(output.contains("only its first 65535 bytes are returned"));
+    assert!(!output.contains("bash"));
 }
 
 #[tokio::test]
@@ -2336,13 +2355,11 @@ async fn read_overlong_line_in_the_middle_keeps_later_lines_reachable() {
         .unwrap()
         .content;
     assert!(page.starts_with(&long[..READ_LIMIT]));
-    assert!(page.contains("line 2 is 131079 bytes"));
-    assert!(page.contains("this is only its first 65536 bytes"));
-    // File-relative: "head\n" occupies bytes 1-5, so line 2 resumes at
-    // byte 5 + 65536 + 1 = 65542.
-    assert!(page.contains("tail -c +65542"));
-    // The remainder of line 2 is not line-addressable, but the lines after
-    // it still are.
+    assert!(page.contains("line 2 is longer than the 65536-byte per-read limit"));
+    assert!(page.contains("only its first 65536 bytes are returned"));
+    assert!(!page.contains("bash"));
+    // The rest of line 2 has no line-offset path, but the lines after it
+    // still do.
     assert!(page.contains("use offset 3 to continue with line 3"));
     assert_eq!(
         read(&temp, json!({"path": "mixed.txt", "offset": 3}))
