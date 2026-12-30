@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 
 use crate::model::ImageRejection;
-use crate::output_receipt::{FieldId, bound_field};
+use crate::output_receipt::{
+    FieldId, PROJECTION_HEAD_BYTES, PROJECTION_TAIL_BYTES, bound_field, issue_direct,
+    utf8_back_boundary, utf8_front_boundary,
+};
 use crate::poll_score;
 use crate::session_store::EntryLocation;
 
@@ -1958,6 +1961,37 @@ pub struct Agent {
     background_reported_upto: usize,
 }
 
+/// Request-side page budget for a SUCCESSFUL structured tool read (`notes`,
+/// `history`, `get_goal`). Their result is JSON the model parses as a whole,
+/// so the ordinary head+tail projection would hand it invalid JSON at the
+/// 12 KiB boundary: a result that fits this page travels byte-identical, and
+/// only a larger one is replaced by a valid JSON marker (see
+/// [`Agent::structured_tool_request`]).
+const STRUCTURED_TOOL_PAGE_BYTES: usize = 64 * 1024;
+
+/// Ceiling for recognizing a `notes read` page by its JSON shape. The tool
+/// serves at most 64 KiB of raw note text per page, and JSON escaping expands
+/// one byte to at most six (`\u00XX`), so a bounded read payload stays under
+/// 384 KiB. This bound is why an UNBOUNDED result is never parsed.
+const NOTES_READ_PAYLOAD_MAX: usize = 512 * 1024;
+
+/// Recognize a bounded `notes read` page by its JSON shape: the note path,
+/// its content window, and the stateless paging fields. Only a payload under
+/// [`NOTES_READ_PAYLOAD_MAX`] is parsed — an unbounded result never is.
+fn notes_read_payload(content: &str) -> bool {
+    if content.len() > NOTES_READ_PAYLOAD_MAX {
+        return false;
+    }
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(content) else {
+        return false;
+    };
+    map.get("path").is_some_and(Value::is_string)
+        && map.get("content").is_some_and(Value::is_string)
+        && map.get("offset").is_some_and(Value::is_u64)
+        && map.contains_key("next_offset")
+        && map.get("has_more").is_some_and(Value::is_boolean)
+}
+
 impl Agent {
     pub fn new(model: Box<dyn Model>, mut tools: Vec<Box<dyn Tool>>) -> Self {
         let (background_sender, background_receiver) = mpsc::unbounded_channel();
@@ -2646,8 +2680,11 @@ impl Agent {
     /// inside a compaction's retained tail — is kept FULL, as are system
     /// messages, the session goal, EVERY `read_output` page the model asked
     /// for, tool call ids/names/arguments, reasoning, and images. A
-    /// field is left full when no located key exists for its entry or when
-    /// no registry is installed — never an unusable ref.
+    /// successful structured read (`notes`/`history`/`get_goal`) is JSON and
+    /// follows its own rule: whole up to one bounded page, then a valid JSON
+    /// marker (see [`Self::structured_tool_request`]). A field is left full
+    /// when no located key exists for its entry or when no registry is
+    /// installed — never an unusable ref.
     pub fn context_request(&self) -> Vec<Message> {
         self.repaired_items()
             .into_iter()
@@ -2941,7 +2978,12 @@ impl Agent {
                 Message::Tool {
                     call_id: call_id.clone(),
                     name: name.clone(),
-                    content: bound_field(content, location, field, field_total(content.len())),
+                    content: Self::structured_tool_request(
+                        content, name, *is_error, location, field,
+                    )
+                    .unwrap_or_else(|| {
+                        bound_field(content, location, field, field_total(content.len()))
+                    }),
                     images: images.clone(),
                     is_error: *is_error,
                     synthetic: *synthetic,
@@ -2949,6 +2991,60 @@ impl Agent {
             }
             Message::System { .. } => item.message.clone(),
         }
+    }
+
+    /// The request copy of ONE tool result — `None` means the ordinary
+    /// projection ([`bound_field`]) applies. A SUCCESSFUL structured read
+    /// from `notes`, `history` or `get_goal` is JSON the model consumes as a
+    /// whole, so a mid-document cut would leave it unparseable: it travels
+    /// byte-identical while it fits one bounded page, and past that it becomes
+    /// a VALID JSON marker naming the omitted bytes, the `read_output` ref
+    /// paging the whole persisted field, and a head+tail preview. A
+    /// `notes read` page (producer-capped at 64 KiB of note text plus JSON
+    /// escaping) is exempt from the page budget and always arrives complete.
+    fn structured_tool_request(
+        content: &str,
+        name: &str,
+        is_error: bool,
+        location: &EntryLocation,
+        field: FieldId,
+    ) -> Option<String> {
+        if is_error || !matches!(name, "notes" | "history" | "get_goal") {
+            return None;
+        }
+        if content.len() <= STRUCTURED_TOOL_PAGE_BYTES {
+            return Some(content.to_owned());
+        }
+        // Only a page this large can be the escaped ceiling of a `notes read`
+        // page, so the shape is parsed here and not for every result.
+        if name == "notes" && notes_read_payload(content) {
+            return Some(content.to_owned());
+        }
+        // Already past one full page, so both preview windows sit inside
+        // `content` and can never overlap.
+        let receipt = issue_direct(location, field);
+        let head = &content[..utf8_back_boundary(content.as_bytes(), PROJECTION_HEAD_BYTES)];
+        let tail_start =
+            utf8_front_boundary(content.as_bytes(), content.len() - PROJECTION_TAIL_BYTES);
+        let tail = &content[tail_start..];
+        let mut marker = serde_json::json!({
+            "truncated": true,
+            "tool": name,
+            "bytes": content.len(),
+            "omitted_bytes": content.len() - head.len() - tail.len(),
+            "read_output": receipt,
+            "head": head,
+            "tail": tail,
+        });
+        // The retained tail is ONE persisted array: its ref pages every
+        // retained message, not this single entry, and the note says so.
+        if field == FieldId::CompactionRetained {
+            marker["note"] = serde_json::json!(
+                "this result is one message of the compaction's retained array; read_output \
+                 returns that whole array, not this single entry"
+            );
+        }
+        Some(marker.to_string())
     }
 
     pub fn subscribe(&mut self, sender: mpsc::UnboundedSender<AgentEvent>) {

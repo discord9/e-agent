@@ -356,6 +356,14 @@ verbatim too — several pages in one batch, consecutive pages, and pages inside
 re-truncated — while ordinary tool results keep their receipt and remain readable through it. `eout1` refs
 issued by older versions for user, assistant, summary or retained fields still resolve.
 
+A successful JSON response from `notes`, `history` or `get_goal` is never cut mid-document: it travels whole
+while it fits one bounded page (about 64 KiB), and a `notes read` page (at most 64 KiB of note text plus its
+JSON escaping) always arrives complete. A larger successful response is replaced by valid JSON —
+`truncated: true`, the total `bytes`, the `omitted_bytes`, a `read_output` ref that pages the whole stored
+result, and a `head`/`tail` preview; inside a compaction's retained tail an extra `note` says that ref returns
+the whole retained array, not the single message. A failed call stays plain text under the ordinary head+tail
+bound.
+
 ## History tool
 
 `history` searches/reads past sessions, current entries and tool calls through the session store. Omitted

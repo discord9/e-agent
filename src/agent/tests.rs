@@ -3228,6 +3228,234 @@ fn context_request_keeps_a_large_retained_read_file_page_verbatim() {
     assert!(!sent.contains("ref=eout1."));
 }
 
+// Structured tool reads (`notes`, `history`, `get_goal`) are JSON the model
+// parses as a whole: the request copy must never cut them into invalid JSON.
+// Every fixture is persisted for real, so an emitted ref is resolvable.
+
+/// `entries` persisted through the JSONL store and restored with the located
+/// keys that store assigned them.
+fn restored_with_refs(session: &str, entries: Vec<SessionEntry>) -> (Agent, tempfile::TempDir) {
+    let root = tempfile::tempdir().unwrap();
+    let locations =
+        crate::session::Session::append_located(root.path(), session, &entries).unwrap();
+    let mut agent = Agent::new(
+        Box::new(ScriptedModel {
+            replies: vec![],
+            requests: Arc::new(Mutex::new(Vec::new())),
+            delays: Default::default(),
+        }),
+        vec![],
+    );
+    agent.restore_located(entries, locations.into_iter().map(Some).collect());
+    (agent, root)
+}
+
+/// One answered tool call: the assistant call plus its result entry.
+fn tool_exchange(call_id: &str, name: &str, content: &str, is_error: bool) -> Vec<SessionEntry> {
+    vec![
+        SessionEntry::Message {
+            message: Message::Assistant(AssistantMessage {
+                content: None,
+                tool_calls: vec![call(call_id, name, "{}")],
+                reasoning: None,
+            }),
+        },
+        SessionEntry::Message {
+            message: Message::Tool {
+                call_id: call_id.into(),
+                name: name.into(),
+                content: content.into(),
+                is_error,
+                synthetic: false,
+                images: vec![],
+            },
+        },
+    ]
+}
+
+/// The request copy's tool results, in order.
+fn tool_contents(msgs: &[Message]) -> Vec<&str> {
+    msgs.iter()
+        .filter_map(|message| match message {
+            Message::Tool { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Read the whole persisted field the emitted request-side ref names.
+async fn ref_bytes(root: &std::path::Path, session: &str, reference: &str) -> Vec<u8> {
+    let crate::output_receipt::OutputRef::Direct { entry_id, field } =
+        crate::output_receipt::parse_ref(reference).unwrap()
+    else {
+        panic!("expected a direct ref: {reference}");
+    };
+    crate::session_store::SessionStore::Jsonl
+        .read_field_direct(root, session, entry_id, field)
+        .await
+        .unwrap()
+}
+
+#[test]
+fn context_request_keeps_bounded_structured_reads_complete() {
+    // Long Chinese note text and history body, both past the ordinary 12 KiB
+    // bound and still inside one page.
+    let note = format!("{}笔记中间标记{}", "汉".repeat(10_000), "字".repeat(10_000));
+    let notes_read = serde_json::json!({
+        "path": "长笔记", "content": note, "offset": 0, "next_offset": null, "has_more": false
+    })
+    .to_string();
+    let body = format!("{}历史中间标记{}", "历".repeat(10_000), "史".repeat(10_000));
+    let history_read = serde_json::json!({"seq": 1, "kind": "user", "text": body}).to_string();
+    assert!(notes_read.len() > PROJECTION_THRESHOLD);
+    let mut entries = tool_exchange("call-n", "notes", &notes_read, false);
+    entries.extend(tool_exchange("call-h", "history", &history_read, false));
+    let (agent, _root) = restored_with_refs("structured-read", entries);
+    let msgs = agent.context_request();
+    let contents = tool_contents(&msgs);
+    assert_eq!(contents, vec![notes_read.as_str(), history_read.as_str()]);
+    assert!(contents[0].contains("笔记中间标记"));
+}
+
+#[test]
+fn context_request_keeps_an_escaped_notes_read_page_complete() {
+    // 64 KiB of control bytes escape to ~384 KiB: a full read page far past
+    // the page budget, still BOUNDED, so it arrives whole.
+    let text = "\u{1}".repeat(64 * 1024);
+    let read = serde_json::json!({
+        "path": "escaped", "content": text, "offset": 0, "next_offset": null, "has_more": false
+    })
+    .to_string();
+    assert!(read.len() > STRUCTURED_TOOL_PAGE_BYTES);
+    assert!(read.len() <= NOTES_READ_PAYLOAD_MAX);
+    let (agent, _root) = restored_with_refs(
+        "escaped-read",
+        tool_exchange("call-n", "notes", &read, false),
+    );
+    let msgs = agent.context_request();
+    let contents = tool_contents(&msgs);
+    assert_eq!(contents, vec![read.as_str()]);
+    let parsed: serde_json::Value = serde_json::from_str(contents[0]).expect("still valid JSON");
+    assert_eq!(parsed["content"].as_str().unwrap(), text);
+}
+
+#[tokio::test]
+async fn context_request_marks_an_oversized_non_read_notes_result() {
+    // A big `notes search` page is not a read page: it is replaced by valid
+    // JSON whose ref pages the whole stored result.
+    let page = serde_json::json!({
+        "results": [{"path": "a", "content": "搜".repeat(30_000)}],
+        "has_more": false,
+        "cursor": null,
+        "incomplete": false,
+        "errors": []
+    })
+    .to_string();
+    assert!(page.len() > STRUCTURED_TOOL_PAGE_BYTES);
+    let (agent, root) = restored_with_refs(
+        "structured-page",
+        tool_exchange("call-s", "notes", &page, false),
+    );
+    let msgs = agent.context_request();
+    let contents = tool_contents(&msgs);
+    assert_eq!(contents.len(), 1);
+    let marker: serde_json::Value = serde_json::from_str(contents[0]).expect("valid JSON marker");
+    assert_eq!(marker["truncated"], serde_json::json!(true));
+    assert_eq!(marker["tool"], serde_json::json!("notes"));
+    assert_eq!(marker["bytes"], serde_json::json!(page.len()));
+    assert!(marker["omitted_bytes"].as_u64().unwrap() > 0);
+    assert!(
+        marker.get("note").is_none(),
+        "no repeated-ref note: {marker}"
+    );
+    let (head, tail) = (
+        marker["head"].as_str().unwrap(),
+        marker["tail"].as_str().unwrap(),
+    );
+    assert!(page.starts_with(head) && page.ends_with(tail));
+    assert_eq!(
+        ref_bytes(
+            root.path(),
+            "structured-page",
+            marker["read_output"].as_str().unwrap()
+        )
+        .await,
+        page.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn context_request_retained_structured_result_names_the_whole_array() {
+    // Its ref pages the WHOLE retained array, and the note says so.
+    let page = serde_json::json!({"entries": ["史".repeat(30_000)]}).to_string();
+    let retained = vec![
+        Message::Assistant(AssistantMessage {
+            content: None,
+            tool_calls: vec![call("call-r", "history", "{}")],
+            reasoning: None,
+        }),
+        Message::Tool {
+            call_id: "call-r".into(),
+            name: "history".into(),
+            content: page,
+            is_error: false,
+            synthetic: false,
+            images: vec![],
+        },
+    ];
+    let compaction = SessionEntry::Compaction {
+        summary: "summary".into(),
+        retained: retained.clone(),
+        current_prompt_at: None,
+        no_current_prompt: true,
+    };
+    let (agent, root) = restored_with_refs("retained-structured", vec![compaction]);
+    let msgs = agent.context_request();
+    let contents = tool_contents(&msgs);
+    assert_eq!(contents.len(), 1);
+    let marker: serde_json::Value = serde_json::from_str(contents[0]).expect("valid JSON marker");
+    let note = marker["note"].as_str().unwrap();
+    assert!(note.contains("whole array"), "{note}");
+    assert_eq!(
+        ref_bytes(
+            root.path(),
+            "retained-structured",
+            marker["read_output"].as_str().unwrap()
+        )
+        .await,
+        serde_json::to_vec(&retained).unwrap()
+    );
+}
+
+#[test]
+fn context_request_still_bounds_ordinary_results_and_structured_errors() {
+    // Only a SUCCESSFUL structured read follows the JSON rule.
+    let plain = format!(
+        "{}ORDINARY-MIDDLE{}",
+        "a".repeat(PROJECTION_HEAD_BYTES),
+        "b".repeat(PROJECTION_TAIL_BYTES)
+    );
+    let error = format!(
+        "{}ERROR-MIDDLE{}",
+        "c".repeat(PROJECTION_HEAD_BYTES),
+        "d".repeat(PROJECTION_TAIL_BYTES)
+    );
+    let mut entries = tool_exchange("call-b", "bash", &plain, false);
+    entries.extend(tool_exchange("call-n", "notes", &error, true));
+    let (agent, _root) = restored_with_refs("plain-results", entries);
+    let msgs = agent.context_request();
+    let contents = tool_contents(&msgs);
+    assert_eq!(contents.len(), 2);
+    for (content, middle) in [
+        (contents[0], "ORDINARY-MIDDLE"),
+        (contents[1], "ERROR-MIDDLE"),
+    ] {
+        assert!(content.contains("[truncated:"), "{content}");
+        assert!(content.contains("read_output ref=eout1."), "{content}");
+        assert!(!content.contains(middle), "{content}");
+    }
+}
+
 #[test]
 fn context_request_keeps_historical_user_content_full_but_bounds_notice() {
     let huge = "z".repeat(PROJECTION_THRESHOLD + 10);
