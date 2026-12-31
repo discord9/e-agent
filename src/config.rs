@@ -124,7 +124,9 @@ pub const DEFAULT_PET_LOOP_MS: u64 = 1_200;
 pub struct BackgroundConfig {
     /// Background bash timeout in seconds. `0` disables the timeout
     /// (runs until the task finishes or is cancelled). Absent defaults
-    /// to [`DEFAULT_BACKGROUND_TIMEOUT_SECS`].
+    /// to [`DEFAULT_BACKGROUND_TIMEOUT_SECS`]. An explicit background task
+    /// counts from its spawn; a foreground command promoted into the
+    /// background counts from the promotion.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }
@@ -138,7 +140,8 @@ pub struct BashConfig {
     /// Foreground residence threshold in seconds: a command still running
     /// after this long continues in the background. `0` disables adoption
     /// (runs until the command finishes). Absent defaults to
-    /// [`DEFAULT_BASH_TIMEOUT_SECS`].
+    /// [`DEFAULT_BASH_TIMEOUT_SECS`]. A promoted command then counts the
+    /// `[background]` timeout from the promotion.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
 }

@@ -2269,9 +2269,51 @@ pub(super) async fn run_bash(
         spool,
         sandbox,
         exit_slot,
+        // No stall monitor.
+        None,
+        // Synchronous callers (Windows sandbox, tests): no deferred
+        // background deadline, the configured timeout applies from spawn.
         None,
     )
     .await
+}
+
+/// Await `run` under a deadline that `adopt` can defer.
+///
+/// `Err(())` means the deadline expired. `adopt` carries the instant a
+/// foreground command was promoted into the background, and the deadline is
+/// `promoted_at + timeout` — fixed at the promotion, not started when this
+/// future happens to poll the signal, so a command finishing at that instant
+/// is not killed by a later timer. `None` (explicit background/detached)
+/// counts from `spawned_at`. A dropped signal (the foreground caller was
+/// cancelled) arms nothing.
+async fn run_with_deadline<F>(
+    run: F,
+    timeout: Option<Duration>,
+    adopt: Option<tokio::sync::oneshot::Receiver<tokio::time::Instant>>,
+) -> Result<F::Output, ()>
+where
+    F: std::future::Future,
+{
+    let spawned_at = tokio::time::Instant::now();
+    let deadline = async move {
+        let armed_at = match adopt {
+            Some(adopt) => adopt.await.ok(),
+            None => Some(spawned_at),
+        };
+        match (armed_at, timeout) {
+            (Some(armed_at), Some(timeout)) => tokio::time::sleep_until(armed_at + timeout).await,
+            _ => std::future::pending().await,
+        }
+    };
+    tokio::pin!(run, deadline);
+    tokio::select! {
+        // A command that finished at (or before) the deadline wins the
+        // tie: the deadline can only report a command that is still running.
+        biased;
+        result = run.as_mut() => Ok(result),
+        _ = deadline.as_mut() => Err(()),
+    }
 }
 
 /// Run a shell command while optionally closing a background stall monitor's
@@ -2290,11 +2332,18 @@ pub(super) async fn run_bash_with_stall_state(
     sandbox: Option<&crate::config::Sandbox>,
     exit_slot: Option<ExitSlot>,
     stall_state: Option<Arc<std::sync::Mutex<super::background::MonitoredTaskState>>>,
+    // `Some` for a foreground command: the configured `timeout` is not armed
+    // until the caller promotes the command into the background. `None`
+    // arms it at spawn (an explicit background/detached task).
+    adopt: Option<tokio::sync::oneshot::Receiver<tokio::time::Instant>>,
 ) -> Result<String, String> {
     #[cfg(windows)]
     if let Some(policy) = sandbox {
         // Sandboxed Windows execution retains kill-on-timeout; auto-adoption is
-        // intentionally deferred there, so the shared threshold is not cross-platform.
+        // intentionally deferred there (a foreground command runs through
+        // `run_bash` directly), so no deferred deadline is ever passed here and
+        // the shared threshold is not cross-platform.
+        debug_assert!(adopt.is_none());
         return super::windows_sandbox::run(
             shell,
             workspace,
@@ -2407,6 +2456,12 @@ pub(super) async fn run_bash_with_stall_state(
     let mut cancel_guard = ProcessGroupGuard::armed(child_pid);
     let stdout = child.stdout.take().ok_or("failed to capture stdout")?;
     let stderr = child.stderr.take().ok_or("failed to capture stderr")?;
+    // The capture state lives OUTSIDE `run`: a deadline drops the run future,
+    // but everything its captures already read stays here. In particular a
+    // stream that hits EOF early keeps its output while the other stream (or
+    // the process itself) is still running.
+    let mut stdout_capture = Captured::default();
+    let mut stderr_capture = Captured::default();
     let run = async {
         let wait = async {
             let result = child.wait().await;
@@ -2417,60 +2472,85 @@ pub(super) async fn run_bash_with_stall_state(
             }
             result
         };
-        let (stdout, stderr, status) = tokio::join!(
-            capture(stdout, output_slot.clone(), spool.clone()),
-            capture(stderr, output_slot, spool),
+        let (stdout_result, stderr_result, status) = tokio::join!(
+            capture_into(
+                stdout,
+                output_slot.clone(),
+                spool.clone(),
+                BASH_CAPTURE,
+                &mut stdout_capture,
+            ),
+            capture_into(
+                stderr,
+                output_slot,
+                spool,
+                BASH_CAPTURE,
+                &mut stderr_capture
+            ),
             wait
         );
-        Ok::<_, std::io::Error>((stdout?, stderr?, status?))
+        stdout_result?;
+        stderr_result?;
+        Ok::<_, std::io::Error>(status)
     };
-    let result = match timeout {
-        Some(timeout) => match tokio::time::timeout(timeout, run).await {
-            Ok(result) => result,
-            Err(_) => {
-                // Timeout wins the race with the monitor: close the gate
-                // before any kill/wait cleanup can yield another Notice.
-                if let Some(state) = &stall_state {
-                    state.lock().unwrap().eligible = false;
-                }
-                #[cfg(unix)]
-                let kill_error = match rustix::process::kill_process_group(
-                    process_group,
-                    rustix::process::Signal::KILL,
-                ) {
-                    Ok(()) | Err(rustix::io::Errno::SRCH) => None,
-                    Err(error) => Some(error),
-                };
-                #[cfg(unix)]
-                let _ = child.wait().await;
-                #[cfg(not(unix))]
-                let _ = child.kill().await;
-                #[cfg(not(unix))]
-                let _ = child.wait().await;
-                if let Some(slot) = &process_group_slot {
-                    slot.store(0, Ordering::Release);
-                }
-                if let Some(slot) = &exit_slot {
-                    *slot.lock().unwrap() = TaskExit {
-                        exit_code: None,
-                        signal: Some("SIGKILL".into()),
-                        status: Some("killed".into()),
-                        cancellation_source: Some(CancellationSource::System),
-                    };
-                }
-                #[cfg(unix)]
-                if let Some(error) = kill_error {
-                    return Err(format!("failed to kill bash process group: {error}"));
-                }
-                return Err(format!(
-                    "exit code: signal\nstdout:\n\nstderr:\n\n[command timed out after {} seconds]",
-                    timeout.as_secs_f64()
-                ));
+    let status = match run_with_deadline(run, timeout, adopt).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => return Err(format!("shell I/O failed: {error}")),
+        Err(()) => {
+            // Timeout wins the race with the monitor: close the gate
+            // before any kill/wait cleanup can yield another Notice.
+            if let Some(state) = &stall_state {
+                state.lock().unwrap().eligible = false;
             }
-        },
-        None => run.await,
+            #[cfg(unix)]
+            let kill_error = match rustix::process::kill_process_group(
+                process_group,
+                rustix::process::Signal::KILL,
+            ) {
+                Ok(()) | Err(rustix::io::Errno::SRCH) => None,
+                Err(error) => Some(error),
+            };
+            #[cfg(unix)]
+            let _ = child.wait().await;
+            #[cfg(not(unix))]
+            let _ = child.kill().await;
+            #[cfg(not(unix))]
+            let _ = child.wait().await;
+            if let Some(slot) = &process_group_slot {
+                slot.store(0, Ordering::Release);
+            }
+            if let Some(slot) = &exit_slot {
+                *slot.lock().unwrap() = TaskExit {
+                    exit_code: None,
+                    signal: Some("SIGKILL".into()),
+                    status: Some("killed".into()),
+                    cancellation_source: Some(CancellationSource::System),
+                };
+            }
+            #[cfg(unix)]
+            if let Some(error) = kill_error {
+                return Err(format!("failed to kill bash process group: {error}"));
+            }
+            // The run future is gone, but the captured output is not: render
+            // what was read before the deadline (truncated streams keep the
+            // same recoverable-log hint as a normal completion).
+            finalize_captured(&mut stdout_capture);
+            finalize_captured(&mut stderr_capture);
+            let mut text = format_output(None, &stdout_capture, &stderr_capture);
+            append_full_output_log(
+                workspace,
+                command,
+                &stdout_capture,
+                &stderr_capture,
+                &mut text,
+            );
+            text.push_str(&format!(
+                "\n[command timed out after {} seconds]",
+                timeout.unwrap_or_default().as_secs_f64()
+            ));
+            return Err(text);
+        }
     };
-    let (stdout, stderr, status) = result.map_err(|error| format!("shell I/O failed: {error}"))?;
     #[cfg(any(unix, windows))]
     cancel_guard.disarm();
     if let Some(slot) = &process_group_slot {
@@ -2487,16 +2567,14 @@ pub(super) async fn run_bash_with_stall_state(
             cancellation_source: None,
         };
     }
-    let mut text = format_output(status.code(), &stdout, &stderr);
-    // A truncated visible projection needs a recoverable log regardless of
-    // exit status. Archive errors deliberately leave the command result
-    // unchanged: a successful command must remain successful when its log
-    // cannot be written.
-    if (stdout.truncated || stderr.truncated)
-        && let Some(path) = persist_full_output(workspace.root(), command, &stdout, &stderr)
-    {
-        text.push_str(&format!("\n[full output: {}]", path.display()));
-    }
+    let mut text = format_output(status.code(), &stdout_capture, &stderr_capture);
+    append_full_output_log(
+        workspace,
+        command,
+        &stdout_capture,
+        &stderr_capture,
+        &mut text,
+    );
     if status.success() {
         Ok(text)
     } else {
@@ -2528,6 +2606,7 @@ pub(super) const BASH_CAPTURE: CaptureLimits = (HEAD_LIMIT, TAIL_LIMIT, OUTPUT_L
 /// run_rust per-stage capture: first 24 KiB and last 8 KiB per stream kept.
 pub(super) const RUST_CAPTURE: CaptureLimits = (24 * 1024, 8 * 1024, 32 * 1024, FULL_LIMIT);
 
+#[derive(Default)]
 pub(super) struct Captured {
     /// Head segment: the first `HEAD_LIMIT` bytes of the stream (the whole
     /// stream when `total ≤ HEAD_LIMIT`). When `truncated`, its end is
@@ -2546,6 +2625,9 @@ pub(super) struct Captured {
     pub(super) full: Vec<u8>,
 }
 
+/// Capture a reader directly with the bash budget (test-only: a command's
+/// capture goes through [`capture_into`] so a timeout can still report it).
+#[cfg(test)]
 pub(super) async fn capture(
     reader: impl AsyncRead + Unpin,
     slot: Option<OutputSlot>,
@@ -2555,19 +2637,26 @@ pub(super) async fn capture(
 }
 
 pub(super) async fn capture_with(
-    mut reader: impl AsyncRead + Unpin,
+    reader: impl AsyncRead + Unpin,
     slot: Option<OutputSlot>,
     spool: Option<Arc<TaskSpool>>,
     limits: CaptureLimits,
 ) -> std::io::Result<Captured> {
-    let (head_limit, tail_limit, output_limit, full_limit) = limits;
-    let mut captured = Captured {
-        bytes: Vec::new(),
-        tail: Vec::new(),
-        total: 0,
-        truncated: false,
-        full: Vec::new(),
-    };
+    let mut captured = Captured::default();
+    capture_into(reader, slot, spool, limits, &mut captured).await?;
+    Ok(captured)
+}
+
+/// Read `reader` to EOF into `captured`, feeding each chunk to the panel slot
+/// and full spool as it arrives. The CALLER owns `captured`: dropping this
+/// future (a deadline) leaves everything already read behind.
+async fn capture_into(
+    mut reader: impl AsyncRead + Unpin,
+    slot: Option<OutputSlot>,
+    spool: Option<Arc<TaskSpool>>,
+    limits: CaptureLimits,
+    captured: &mut Captured,
+) -> std::io::Result<()> {
     let mut buffer = [0; 8192];
     loop {
         let count = reader.read(&mut buffer).await?;
@@ -2576,27 +2665,42 @@ pub(super) async fn capture_with(
         }
         let data = &buffer[..count];
         super::background::TaskSpool::capture_append(slot.as_ref(), spool.as_ref(), data);
-        captured.total += count;
-        // Full output for potential truncated-output persistence, capped at full_limit.
-        if captured.full.len() < full_limit {
-            let room = full_limit - captured.full.len();
-            captured.full.extend_from_slice(&data[..count.min(room)]);
-        }
-        if captured.bytes.len() < head_limit {
-            let room = head_limit - captured.bytes.len();
-            captured.bytes.extend_from_slice(&data[..count.min(room)]);
-        }
-        // Tail: rolling window of the last tail_limit bytes.
-        captured.tail.extend_from_slice(data);
-        if captured.tail.len() > tail_limit {
-            let excess = captured.tail.len() - tail_limit;
-            captured.tail.drain(..excess);
-        }
-        captured.truncated |= captured.total > output_limit;
+        absorb(captured, data, limits);
     }
+    finalize_captured(captured);
+    Ok(())
+}
+
+/// Feed one read chunk into `captured` under `limits`.
+fn absorb(captured: &mut Captured, data: &[u8], limits: CaptureLimits) {
+    let (head_limit, tail_limit, output_limit, full_limit) = limits;
+    captured.total += data.len();
+    // Full output for potential truncated-output persistence, capped at full_limit.
+    if captured.full.len() < full_limit {
+        let room = full_limit - captured.full.len();
+        captured
+            .full
+            .extend_from_slice(&data[..data.len().min(room)]);
+    }
+    if captured.bytes.len() < head_limit {
+        let room = head_limit - captured.bytes.len();
+        captured
+            .bytes
+            .extend_from_slice(&data[..data.len().min(room)]);
+    }
+    // Tail: rolling window of the last tail_limit bytes.
+    captured.tail.extend_from_slice(data);
+    if captured.tail.len() > tail_limit {
+        let excess = captured.tail.len() - tail_limit;
+        captured.tail.drain(..excess);
+    }
+    captured.truncated |= captured.total > output_limit;
+}
+
+/// Align both head/tail seams to UTF-8 char boundaries so a truncated render
+/// never splits a multibyte character (which would show an extra U+FFFD).
+fn finalize_captured(captured: &mut Captured) {
     if captured.truncated {
-        // Align both seams to UTF-8 char boundaries so the head/tail never
-        // split a multibyte character (which would render extra U+FFFD).
         let keep = utf8_back_boundary(&captured.bytes, captured.bytes.len());
         captured.bytes.truncate(keep);
         let skip = utf8_front_boundary(&captured.tail, 0);
@@ -2604,7 +2708,6 @@ pub(super) async fn capture_with(
             captured.tail.drain(..skip);
         }
     }
-    Ok(captured)
 }
 
 pub(super) fn format_output(code: Option<i32>, stdout: &Captured, stderr: &Captured) -> String {
@@ -2785,6 +2888,24 @@ pub(super) fn persist_full_output(
     }
     file.write_all(b"\n").ok()?;
     Some(path)
+}
+
+/// Append the `[full output: …]` hint when a stream's visible projection was
+/// truncated, persisting the retained full bytes to a log the model can
+/// `read_file`. Archive errors deliberately leave the result unchanged: a
+/// successful command must remain successful when its log cannot be written.
+fn append_full_output_log(
+    workspace: &Workspace,
+    command: &str,
+    stdout: &Captured,
+    stderr: &Captured,
+    text: &mut String,
+) {
+    if (stdout.truncated || stderr.truncated)
+        && let Some(path) = persist_full_output(workspace.root(), command, stdout, stderr)
+    {
+        text.push_str(&format!("\n[full output: {}]", path.display()));
+    }
 }
 
 /// Filesystem-safe short slug for log filenames derived from the command
