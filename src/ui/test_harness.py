@@ -1018,6 +1018,106 @@ async function main(){
     state.globalToken="test-token";   // 全局回退 token（workspaceToken 的兜底）
     state.token="test-token";         // 激活 workspace 派生 token（兼容既有引用）
     await pollSessions();
+    if (MODE === 'long-delegate-wait') {
+      /* 主会话长等待 delegate 子任务：紧凑响应只带窗口行，但完整
+         long_delegate_wait_ids 覆盖窗口外已加载行；经真实轮询/afterPollRound
+         出现并清除。既有语义不动：空闲不因徽章变忙、busy 仍 busy、等待回答
+         徽章照旧；双徽章不占行级 flex，标题和 pin/archive 保留。 */
+      const ws = {id:"long-wait-ws", name:"Long wait", url:"", token:""};
+      const identity = {url: ws.url, token: workspaceToken(ws)};
+      const key = workspaceIdentityKey(ws, identity.token);
+      const beforeFetch = globalThis.fetch;
+      const base = (id, extra) => Object.assign({
+        id, title: null, model: "flash", role: "main", status: "Busy", busy: true,
+        active: true, parent_session_id: null, entry_count: 2,
+        long_delegate_wait: false,
+      }, extra || {});
+      // 17 个根：紧凑窗口只留前 16 个，long-main 在窗口外；行自身布尔故意
+      // 为 false，证明徽章来自快照的完整 ID 集合而不是这一行。
+      const roots = Array.from({length: 15}, (_, i) => base("root-" + i));
+      const busyLong = base("busy-long", {long_delegate_wait: true});
+      const longRow = base("long-main", {long_delegate_wait: false, pending_question: true,
+        status: "Idle", busy: false});
+      const baseline = [...roots, busyLong, longRow];
+      let windowRows = baseline.slice(0, 16).map((row) => Object.assign({}, row));
+      let waitIds = ["long-main", "busy-long"];
+      const totals = {roots: 17, archived: 0, historical_children: 0, all: 17};
+      globalThis.fetch = (url, opts = {}) => {
+        if (String(url) === POLL_LIST_URL) {
+          return resp(200, {partial: true, sessions: windowRows, totals,
+            child_counts: {}, summaries: {}, pending_question_ids: ["long-main"],
+            long_delegate_wait_ids: waitIds});
+        }
+        return beforeFetch(url, opts);
+      };
+      try {
+        state.workspaces = [ws]; state.workspace = ws; state.token = "";
+        state.workspaceLists = {[ws.id]: baseline.slice()};
+        state.workspaceErrors = {}; state.lastList = baseline.slice();
+        state.sessionId = null; state.sidebar.filter = "";
+        state.sidebar.expanded = new Set();
+        state.sidebar.showAllWs = new Set([ws.id]);   // 渲染窗口外已加载行
+        state.sidebar.draggingPin = false; state.renameActive = false;
+        elsById["sidebar"].hidden = false;   // 侧栏可见：轮询收尾会自动重绘
+        state.tasks.list = []; state.tasks.byWorkspace = {};
+        state.sse.stopped = true; state.sse.gen = 0; state.sse.ctrl = null;
+        state.sse.retryTimer = null;
+        workspaceSidebarSnapshots.delete(key);
+        workspaceDetailLists.set(key, baseline.slice());
+        workspaceDetailsLoaded.add(key);
+        workspaceDetailsStale.delete(key); workspaceDetailErrors.delete(key);
+        if (state.workspaceListPending) delete state.workspaceListPending[ws.id];
+
+        await pollWorkspaceSessionsNow(ws, identity);
+        await flush();   // afterPollRound 的微任务：真实轮询收尾负责重绘
+        const rowEl = (id) => [...elsById["sidebarTree"].querySelectorAll(".tree-row")]
+          .find((row) => {
+            const t = row.querySelector(".tree-id");
+            if (!t) return false;
+            const idline = t.querySelector(".tree-idline");
+            return idline ? idline.textContent === id : t.textContent === id;
+          });
+        const badgeOf = (id) => {
+          const row = rowEl(id);
+          return row ? row.querySelector(".tree-status.delegate-wait") : null;
+        };
+        const longBadge = badgeOf("long-main");
+        chk("the complete id set lights the row the compact window dropped",
+          !!rowEl("long-main") && !!longBadge
+          && longBadge.textContent === "等待子任务 ≥10 分钟",
+          longBadge ? longBadge.textContent : "missing");
+        chk("window-outside pending stays; idle is not repainted busy",
+          !!rowEl("long-main").querySelector(".tree-status.waiting")
+          && !rowEl("long-main").querySelector(".main-dot.busy"), "");
+        chk("a genuinely busy long-wait turn keeps its existing busy dot",
+          !!rowEl("busy-long").querySelector(".main-dot.busy")
+          && !!badgeOf("busy-long"), "");
+        chk("both badges keep the title column and row action buttons",
+          longBadge.parentNode.classList.contains("tree-main")
+          && rowEl("long-main").querySelector(".tree-status.waiting").parentNode
+            .classList.contains("tree-row")
+          && !!rowEl("long-main").querySelector(".pin-btn")
+          && !!rowEl("long-main").querySelector(".archive-btn"), "");
+        chk("the badge speaks of waiting, never of a stuck/failed session",
+          !!longBadge && longBadge.title.includes("等待子任务")
+          && !/卡死|无响应|失败/.test(longBadge.title + " " + rowEl("long-main").title),
+          longBadge ? longBadge.title : "missing");
+        chk("a row outside the id set draws no badge", !badgeOf("root-0"), "");
+
+        const sigOn = sidebarTreeSig();
+        waitIds = [];
+        await pollWorkspaceSessionsNow(ws, identity);
+        await flush();
+        chk("an empty complete set clears the window-outside badge on the next poll",
+          !badgeOf("long-main") && !badgeOf("busy-long"), "");
+        chk("the tree signature covers the snapshot set (poll repainted)",
+          sidebarTreeSig() !== sigOn && !!rowEl("long-main"), "");
+      } finally {
+        globalThis.fetch = beforeFetch;
+      }
+      console.log(fail === 0 ? "ALL PASS" : fail + " FAILURES");
+      imports.system.exit(fail === 0 ? 0 : 1);
+    }
     if (MODE === 'refs') {
       let focusedFail=0;
       const focusedChk=(name, ok, extra)=>{
@@ -16283,6 +16383,7 @@ main();
    .replace("MODE === 'refresh-deep-link'", 'true' if MODE == 'refresh-deep-link' else 'false') \
    .replace("MODE === 'fragment'", 'true' if MODE == 'fragment' else 'false') \
    .replace("MODE === 'read-image'", 'true' if MODE == 'read-image' else 'false') \
+   .replace("MODE === 'long-delegate-wait'", 'true' if MODE == 'long-delegate-wait' else 'false') \
    .replace("MODE === 'refs'", 'true' if MODE == 'refs' else 'false')
 
 # DEEP_LINK env → location.search 注入（init() 启动时 URL 解析入口）
@@ -16388,6 +16489,7 @@ _status_rules_ok = bool(
     and re.search(r'\.busy-dot-wrap\s+\.orbit-badge\s+text\s*\{[^}]*fill:\s*var\(--red\)', _css)
     and re.search(r'\.composer-status\.finished\s*\{\s*color:\s*var\(--status-inactive\)', _css)
     and re.search(r'\.tree-status\.waiting\s*\{\s*color:\s*var\(--status-cyan\)', _css)
+    and re.search(r'\.tree-main\s*>\s*\.tree-status\.delegate-wait\s*\{[^}]*max-width:\s*100%[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis', _css)
     and re.search(r'\.conn-state\.err\s*\{\s*color:\s*var\(--status-yellow\)', _css)
     and re.search(r'\.msg-error\s*\{[^}]*color:\s*var\(--status-yellow\)', _css)
     and re.search(r'\.tool-card\s+\.tool-result\.err\s*\{[^}]*color:\s*var\(--status-yellow\)', _css)
@@ -16894,4 +16996,6 @@ if MODE == 'connector':
     sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _task_card_indent_ok and _task_connector_ok else 1)
 if MODE == 'header':
     sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _header_busy_ok else 1)
+if MODE == 'long-delegate-wait':
+    sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _status_rules_ok else 1)
 sys.exit(0 if ("ALL PASS" in r.stdout + r.stderr) and _refs_watch_ok and _refs_strip_css_ok and _css_ok and _spin_ok and _status_rules_ok and _status_contrast_ok and _status_scope_ok and _header_busy_ok and _marker_ok and _empty_ok and _diagram_font_ok and _usage_mobile_ok and _chip_ok and _diff_rules_ok and _args_expand_css_ok and _txt_ok and _contrast_ok and _viewport_ok and _zoom_guard_ok and _icon_ok and _usage_shell_ok and _usage_contract_ok and _usage_states_ok and _usage_responsive_ok and _goal_cont_css_ok else 1)

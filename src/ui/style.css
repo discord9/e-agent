@@ -1860,6 +1860,16 @@
     white-space: nowrap;
   }
   .tree-status.waiting { color: var(--status-cyan); }
+  /* 主会话长等待子任务（≥10 分钟）：信息性子句，不是错误/卡死，用状态蓝
+     而非红/黄；行首 busy 点仍是原有的处理中红色。徽章在标题列内独占一行，
+     不参与行级 flex，窄侧栏双徽章也不会挤掉标题和 pin/archive。 */
+  .tree-main > .tree-status.delegate-wait {
+    align-self: flex-start;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tree-status.delegate-wait { color: var(--status-blue); }
 
   /* 排队提示条（queueBar）：固定在输入区上方，不随消息滚动。 */
   .queue-bar {

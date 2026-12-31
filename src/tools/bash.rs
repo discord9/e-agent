@@ -2491,7 +2491,7 @@ pub(super) async fn run_bash_with_stall_state(
         );
         stdout_result?;
         stderr_result?;
-        Ok::<_, std::io::Error>(status)
+        status
     };
     let status = match run_with_deadline(run, timeout, adopt).await {
         Ok(Ok(status)) => status,
@@ -2503,15 +2503,19 @@ pub(super) async fn run_bash_with_stall_state(
                 state.lock().unwrap().eligible = false;
             }
             #[cfg(unix)]
-            let kill_error = match rustix::process::kill_process_group(
+            let (kill_error, group_gone) = match rustix::process::kill_process_group(
                 process_group,
                 rustix::process::Signal::KILL,
             ) {
-                Ok(()) | Err(rustix::io::Errno::SRCH) => None,
-                Err(error) => Some(error),
+                Ok(()) => (None, false),
+                // The group is already gone: there is nothing left to kill.
+                Err(rustix::io::Errno::SRCH) => (None, true),
+                Err(error) => (Some(error), false),
             };
+            // A killed child still has to be reaped; on Unix the wait result
+            // decides whether the armed guard may be disarmed below.
             #[cfg(unix)]
-            let _ = child.wait().await;
+            let reaped = child.wait().await.is_ok();
             #[cfg(not(unix))]
             let _ = child.kill().await;
             #[cfg(not(unix))]
@@ -2530,6 +2534,14 @@ pub(super) async fn run_bash_with_stall_state(
             #[cfg(unix)]
             if let Some(error) = kill_error {
                 return Err(format!("failed to kill bash process group: {error}"));
+            }
+            // The group is dead (kill succeeded, or it was already gone) and
+            // the child reaped: the armed guard must not kill a pid the OS may
+            // already have recycled. A failed kill or wait leaves it armed so
+            // Drop retries the cleanup (Windows keeps its handle-based drop).
+            #[cfg(unix)]
+            if group_gone || reaped {
+                cancel_guard.disarm();
             }
             // The run future is gone, but the captured output is not: render
             // what was read before the deadline (truncated streams keep the

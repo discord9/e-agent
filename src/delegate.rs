@@ -1601,7 +1601,7 @@ impl Delegate {
                         Err(poisoned) => *poisoned.into_inner() = Some(id),
                     }
                     if let Some(parent) = &goal_registration {
-                        parent.register_goal_child(id);
+                        parent.register_goal_child(id, true);
                     }
                     sessions.insert(id, entry_hook);
                     spawn_subagent_meta_create(
@@ -2006,7 +2006,7 @@ pub async fn spawn_btw_subagent(
                 Ok(mut slot) => *slot = Some(id),
                 Err(poisoned) => *poisoned.into_inner() = Some(id),
             }
-            goal_registration.register_goal_child(id);
+            goal_registration.register_goal_child(id, false);
             sessions_hook.insert(id, entry_for_hook);
             spawn_subagent_meta_create(
                 meta_store.clone(),
@@ -2569,7 +2569,7 @@ impl Tool for Delegate {
                     Err(poisoned) => *poisoned.into_inner() = Some(id),
                 }
                 if let Some(parent) = &goal_registration {
-                    parent.register_goal_child(id);
+                    parent.register_goal_child(id, true);
                 }
                 sessions.insert(id, entry_for_hook);
                 spawn_subagent_meta_create(

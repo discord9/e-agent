@@ -354,6 +354,11 @@ const USER_INPUT_UNAVAILABLE: &str = "this session cannot ask the user questions
 /// itself arms/wakes nothing.
 const GOAL_TURN_NOTICE: &str = "[goal continuation] Check the current goal with the `get_goal` tool, assess its status, remaining work, and evidence, then continue the relevant work — or update the goal with `update_goal` so it stays truthful.";
 
+/// Continuous Idle wait on delegated children before the main session asks its
+/// model to re-evaluate that wait. One reminder per child; unrelated to the
+/// child-side `delegate::DELEGATE_STALL`.
+const LONG_DELEGATE_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// Transient display notice published when a qualifying image rejection is
 /// recovered by one image-free retry.
 const IMAGE_RETRY_NOTICE: &str = "Retrying once without image attachments. Their references remain in history; matching attachments will be skipped until the model is replaced or this session is resumed.";
@@ -887,6 +892,14 @@ struct Shared {
     /// removal, Cancel, or a failed append. It owns no work and gates FRESH
     /// automatic Goal turns only.
     goal_children: std::collections::HashSet<u64>,
+    /// The subset of [`Self::goal_children`] spawned by `delegate` (and its
+    /// forks/resumes). An interactive `/btw` fork gates Goal admission the same
+    /// way but is not delegated work, so only these count as a long wait.
+    delegated_children: std::collections::HashSet<u64>,
+    /// Delegated child ids a long-wait reminder already named (de-duplication,
+    /// and the [`SessionHandle::long_delegate_wait`] flag). Removed where the id
+    /// leaves `goal_children`, i.e. when its completion is committed.
+    long_wait_ids: std::collections::HashSet<u64>,
     /// Whether the session's current model accepts image input. Kept in sync
     /// at construction and runtime model switches so Web image admission can
     /// reject an image prompt explicitly instead of queueing something the
@@ -914,6 +927,9 @@ impl Shared {
                 self.idle_since = Some(tokio::time::Instant::now());
             }
             _ => self.idle_since = None,
+        }
+        if matches!(status, SessionStatus::Finished(_)) {
+            self.long_wait_ids.clear();
         }
         self.status.send_replace(status);
         previous
@@ -1119,7 +1135,11 @@ impl WeakSessionHandle {
     /// from the spawn path's `on_id` hook, i.e. before the wrapper work is
     /// released; `false` means the session is no longer live (nothing to
     /// gate). The child itself is never affected.
-    pub fn register_goal_child(&self, id: u64) -> bool {
+    ///
+    /// `delegated` is decided by the spawner, not guessed later: `delegate` and
+    /// its forks say `true`, an interactive `/btw` fork says `false` (it gates
+    /// Goal admission exactly the same, but is not delegated work).
+    pub fn register_goal_child(&self, id: u64, delegated: bool) -> bool {
         let Some(shared) = self.shared.upgrade() else {
             return false;
         };
@@ -1128,6 +1148,9 @@ impl WeakSessionHandle {
             return false;
         }
         shared.goal_children.insert(id);
+        if delegated {
+            shared.delegated_children.insert(id);
+        }
         true
     }
 
@@ -1180,6 +1203,14 @@ impl SessionHandle {
     pub(crate) fn is_admitting(&self) -> bool {
         let shared = self.shared.lock().unwrap();
         self.admits(&shared)
+    }
+    /// Read-only flag: this session already asked its model to re-evaluate a
+    /// long wait on delegated children that are still running.
+    ///
+    /// It stays true across the turn the reminder woke, so a frontend polling it
+    /// cannot miss the state, and turns false when those children end.
+    pub fn long_delegate_wait(&self) -> bool {
+        !self.shared.lock().unwrap().long_wait_ids.is_empty()
     }
     /// Deliver one automatic background `Notice` through the session's
     /// existing background ingress (the PR watcher's channel). The runner
@@ -1811,6 +1842,8 @@ pub(crate) fn session_test_channel() -> (
         goal_continuation: crate::agent::GoalContinuation::off(),
         live_model: None,
         goal_children: std::collections::HashSet::new(),
+        delegated_children: std::collections::HashSet::new(),
+        long_wait_ids: std::collections::HashSet::new(),
         // Test channel has no model; admit image prompts so HTTP/queue tests
         // exercise their transport without a real runner.
         supports_vision: true,
@@ -2075,6 +2108,8 @@ impl Drop for SessionRunner {
             // stall watcher that already collected a candidate must not publish
             // it after the runner is gone just because status still reads Idle.
             shared.idle_since = None;
+            // An aborted runner may skip the Finished publish.
+            shared.long_wait_ids.clear();
         }
         // The PR watcher is a registry task, and the registry outlives one
         // session (it is shared by the whole process). Its lifecycle is tied
@@ -2351,6 +2386,8 @@ impl SessionRunner {
             goal_continuation: crate::agent::GoalContinuation::off(),
             live_model: None,
             goal_children: std::collections::HashSet::new(),
+            delegated_children: std::collections::HashSet::new(),
+            long_wait_ids: std::collections::HashSet::new(),
             supports_vision: agent.supports_vision(),
         }));
         let handler_shared = shared.clone();
@@ -4132,6 +4169,121 @@ impl SessionRunner {
             self.pending_background_delivery && !self.pending_regular_reaction;
     }
 
+    /// Unnamed delegated children of this session: the batch a long-wait
+    /// reminder is about, and the ids it names. Delegation was decided at
+    /// registration, so this reads no registry.
+    fn unnamed_delegate_children(&self) -> Vec<u64> {
+        let shared = self.shared.lock().unwrap();
+        let mut ids: Vec<u64> = shared
+            .delegated_children
+            .iter()
+            .copied()
+            .filter(|id| !shared.long_wait_ids.contains(id))
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// When this main session must re-evaluate a long wait on delegated
+    /// children, or `None` when nothing is due.
+    ///
+    /// `WaitForInput` is the main runner (children are `FinishWhenIdle` and have
+    /// no `delegate` tool, so their sets are empty anyway). The deadline is the
+    /// start of the current CONTINUOUS Idle stretch ([`Shared::idle_since`])
+    /// plus [`LONG_DELEGATE_WAIT`], so the reminder's own turn re-arms the full
+    /// wait, and a Cancel pause is honoured instead of being revoked by an
+    /// automatic wake-up.
+    fn long_delegate_wait_deadline(&self) -> Option<tokio::time::Instant> {
+        if self.policy != IdlePolicy::WaitForInput || self.background_delivery_after_cancel {
+            return None;
+        }
+        let shared = self.shared.lock().unwrap();
+        if !shared
+            .delegated_children
+            .iter()
+            .any(|id| !shared.long_wait_ids.contains(id))
+        {
+            return None;
+        }
+        shared.idle_since.map(|since| since + LONG_DELEGATE_WAIT)
+    }
+
+    /// The one long-wait reminder: commit its Notice and arm one ordinary turn.
+    ///
+    /// Runs at the idle safe point only, so nothing is interrupted, and it uses
+    /// the same durable `SessionEntry::Notice` → one Background turn path as any
+    /// other automatic Notice. Nothing is cancelled or judged.
+    ///
+    /// The registry drops a task BEFORE its completion is delivered, so
+    /// `delegated_children` alone can name a child that is already gone. One
+    /// registry snapshot decides what is still active, and only that
+    /// intersection is reminded, counted and latched.
+    async fn remind_long_delegate_wait(&mut self) -> anyhow::Result<()> {
+        let unnamed = self.unnamed_delegate_children();
+        if unnamed.is_empty() {
+            return Ok(());
+        }
+        // The ONE registry read, at expiry: it supplies both "still active" and
+        // the labels, so a child that just ended cannot turn a stale candidate
+        // into a reminder.
+        let active = self
+            .background
+            .as_ref()
+            .map(crate::tools::BackgroundTasks::metadata)
+            .unwrap_or_default();
+        let mut ids = Vec::with_capacity(unnamed.len());
+        let mut lines = Vec::with_capacity(unnamed.len());
+        let mut gone = Vec::new();
+        for id in unnamed {
+            let Some(row) = active.iter().find(|row| row.id == id) else {
+                gone.push(id);
+                continue;
+            };
+            let Some(session) = row.subagent_session_id.as_deref() else {
+                gone.push(id);
+                continue;
+            };
+            let label = if row.label.is_empty() {
+                "delegate"
+            } else {
+                row.label.as_str()
+            };
+            ids.push(id);
+            lines.push(format!("- task {id} · {label} · session {session}"));
+        }
+        if !gone.is_empty() {
+            // Stop arming the timer for them. `goal_children` keeps its id: its
+            // release belongs to the completion commit, not to this timeout.
+            let mut shared = self.shared.lock().unwrap();
+            for id in &gone {
+                shared.delegated_children.remove(id);
+            }
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let idle_for = self
+            .shared
+            .lock()
+            .unwrap()
+            .idle_since
+            .map(|since| tokio::time::Instant::now().saturating_duration_since(since))
+            .unwrap_or_default();
+        let text = format!(
+            "{} 主会话已连续空闲等待 {minutes} 分钟，仍有 {count} 个委派子任务未结束：\n{tasks}\n请评估是否继续等待；本提醒不改动、也不取消任何任务。",
+            crate::ref_watch::HEADER,
+            minutes = idle_for.as_secs() / 60,
+            count = ids.len(),
+            tasks = lines.join("\n"),
+        );
+        self.commit(SessionEntry::Notice { text }).await?;
+        // Latch exactly the ids this Notice named: a failed append must not claim
+        // a reminder that never landed.
+        self.shared.lock().unwrap().long_wait_ids.extend(ids);
+        self.pending_regular_reaction = true;
+        Ok(())
+    }
+
     /// Queued user prompts are the only commands that make a Cancel preserve
     /// an existing continuation: maintenance, direct agent messages, async
     /// answers and Goal commands are not queued user work. Both the runner
@@ -4248,7 +4400,10 @@ impl SessionRunner {
             let location = locations.into_iter().next();
             self.agent.ack_background_entry();
             if let Some(id) = child_id {
-                self.shared.lock().unwrap().goal_children.remove(&id);
+                let mut shared = self.shared.lock().unwrap();
+                shared.goal_children.remove(&id);
+                shared.delegated_children.remove(&id);
+                shared.long_wait_ids.remove(&id);
             }
             self.sync_background_projection().await;
             let event = match &entry {
@@ -5012,6 +5167,15 @@ impl SessionRunner {
                 // FinishWhenIdle waits indefinitely for blocking background
                 // tasks. Their completion is injected as a follow-up turn.
                 self.prepare_web_attach();
+                // Long-wait reminder; `None` parks on a future that never
+                // resolves, so an ineligible session gets no wake-up at all.
+                let long_wait_at = self.long_delegate_wait_deadline();
+                let long_wait = async move {
+                    match long_wait_at {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
                 // One-shot idle projection tick: a fresh `interval` would fire
                 // its first tick immediately and spin this loop. Sleeping a
                 // real second keeps the durable projection fresh while the
@@ -5042,6 +5206,19 @@ impl SessionRunner {
                         if ready { continue; }
                         self.terminate(SessionResult::Closed, Vec::new()).await;
                         return;
+                    }
+                    // Last on purpose: a queued command or own ingress that is
+                    // ready in the same poll wins this tie.
+                    _ = long_wait => {
+                        if let Err(error) = self.remind_long_delegate_wait().await {
+                            self.terminate(
+                                SessionResult::Failed(format!("{error:#}")),
+                                Vec::new(),
+                            )
+                            .await;
+                            return;
+                        }
+                        continue;
                     }
                 }
             }
