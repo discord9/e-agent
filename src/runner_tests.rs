@@ -26654,6 +26654,13 @@ async fn notices_during(
     notices
 }
 
+/// The long-wait reminder is the only automatic Notice this feature emits;
+/// matching it by its opening phrase lets a test assert its ABSENCE while an
+/// unrelated (legitimate) completion report is in flight.
+fn is_long_wait_reminder(text: &str) -> bool {
+    text.starts_with(crate::ref_watch::HEADER) && text.contains("连续空闲等待")
+}
+
 /// One delegate-shaped registry task, running until the returned notify fires;
 /// its completion then arrives on the parent's own ingress.
 fn spawn_child(
@@ -27056,12 +27063,24 @@ async fn main_long_delegate_wait_skips_a_task_the_registry_already_dropped() {
         "only the completion's batched request"
     );
     assert!(!handle.long_delegate_wait());
-    assert!(
-        notices_during(&mut events, std::time::Duration::from_secs(60 * 30))
-            .await
-            .is_empty(),
-        "and nothing re-arms afterwards"
+    // The batch policy reports the completion as ONE Notice. That report is the
+    // only Notice allowed here: no long-wait reminder may follow it, and no
+    // unknown Notice is accepted.
+    let after = notices_during(&mut events, std::time::Duration::from_secs(60 * 30)).await;
+    assert_eq!(
+        after.len(),
+        1,
+        "exactly the batched completion report: {after:?}"
     );
+    assert!(
+        after[0].starts_with("[background completions delivered as a batch]"),
+        "{after:?}"
+    );
+    assert!(
+        after[0].contains(&format!(" #{child} fixer: gone")),
+        "{after:?}"
+    );
+    assert!(!is_long_wait_reminder(&after[0]), "{after:?}");
     assert_eq!(calls.lock().unwrap().len(), 2, "no extra provider call");
     task.abort();
 }
