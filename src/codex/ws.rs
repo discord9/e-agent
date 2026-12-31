@@ -279,7 +279,7 @@ fn ws_stream_failure(error: anyhow::Error, emitted_delta: bool) -> Outcome {
 /// or any error drops it. A new connection always sends a full request
 /// because the server's continuation cache is connection-local.
 pub(super) async fn complete(
-    state: &mut Option<WsState>,
+    state: &mut Option<Box<WsState>>,
     disabled: &mut bool,
     url: &str,
     request: &ResponsesRequest<'_>,
@@ -308,11 +308,11 @@ pub(super) async fn complete(
                 request_header_pairs(request, bearer.as_deref(), account_id.as_deref());
             headers.push(("OpenAI-Beta", WS_BETA_HEADER_VALUE.to_owned()));
             match Connection::connect(url, &headers, WS_CONNECT_TIMEOUT).await {
-                Ok(connection) => WsState {
+                Ok(connection) => Box::new(WsState {
                     connection,
                     handshake,
                     continuation: None,
-                },
+                }),
                 Err(_) => {
                     // Sticky: do not retry the same failing upgrade on every
                     // turn of this model instance.
@@ -355,8 +355,10 @@ pub(super) async fn complete(
         Ok(Err(_)) | Err(_) => return Outcome::Fallback,
     }
 
-    let mut accumulator = StreamAccumulator::default();
-    accumulator.capture_output = true;
+    let mut accumulator = StreamAccumulator {
+        capture_output: true,
+        ..Default::default()
+    };
     loop {
         let text = match tokio::time::timeout_at(deadline, ws_state.connection.next_text()).await {
             Ok(Ok(Some(text))) => text,

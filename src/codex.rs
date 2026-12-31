@@ -232,8 +232,9 @@ pub struct CodexModel {
     /// [`Model::wire_request_images`]; never reconstructed from the store.
     last_request_images: Vec<ImagePart>,
     /// ChatGPT Responses WebSocket transport state. Always `None` on the
-    /// public API-key wire and before the first turn.
-    ws: Option<WsState>,
+    /// public API-key wire and before the first turn. Boxed to keep
+    /// `ConfiguredModelKind` small.
+    ws: Option<Box<WsState>>,
     /// Sticky per-instance fallback: a failed WebSocket handshake means this
     /// model instance uses HTTP SSE for the rest of its life instead of
     /// retrying the same failing upgrade every turn.
