@@ -225,14 +225,15 @@ output raises one stall notice (runtime, silence duration, full command, output 
 session; new output re-arms it. Only session-owned tasks (not main-session tasks) are monitored.
 Adoption also starts the background deadline: the command is stopped after `[background].timeout_secs`
 (default 30 minutes; `0` disables it) instead of running forever. The timeout report shows the
-stdout/stderr captured before the kill, under the same 64 KiB per-stream capture and truncation rules
-as any result (including its full-output log hint), plus a timed-out marker. The adoption result still
-reports that the command exceeded the foreground threshold and continues in the background;
-`[bash].timeout_secs` is only the foreground residence threshold.
+stdout/stderr captured before the kill, with the same 64 KiB per-stream capture/truncation and
+full-output log rules as any result, plus a timed-out marker. The adoption result reports that the
+command exceeded the foreground threshold and continues in the background; `[bash].timeout_secs` is
+only the foreground residence threshold.
 
 A delegated subagent or one-shot CLI session waits for its blocking background tasks without a separate
-wait deadline; `[background].timeout_secs` limits Bash commands, not a subagent's lifetime. Each completion is injected and
-acknowledged for a follow-up turn. Detached tasks do not block finalization and may outlive the session.
+wait deadline. `[background].timeout_secs` limits Bash commands, not a subagent's lifetime. Each
+completion is injected and acknowledged for a follow-up turn. Detached tasks do not block finalization
+and may outlive the session.
 
 The durable task table is a live view of this session's tasks, not history (detached excluded). On
 restart, leftover rows are reported killed with the process then cleared. Two processes on one
@@ -262,11 +263,11 @@ Always background (no foreground mode; legacy `background` args rejected). The i
 background task number and subagent session ID; the report arrives in the main session's batched
 completion notice.
 
-Long-wait reminder: a main session continuously idle for 10 minutes while its own delegated children
-are still running gets one merged notice naming the children not named yet and asking the agent to
-re-evaluate. It fires even when a child is busy, excludes `/btw` forks, and needs no `/goal continue`.
-A child is named once while it runs, so this is not a periodic reminder; the web sidebar shows a
-waiting-on-subagent badge. It is advisory only.
+Long-wait reminder: an interactive main session continuously idle for 10 minutes while its own
+delegated children are still running gets one merged notice naming the children not named yet and
+asking the agent to re-evaluate. It fires even when a child is busy, excludes `/btw` forks, and
+needs no `/goal continue`. A child is named once while it runs, so this is not a periodic reminder;
+the web sidebar shows a waiting-on-subagent badge. It is advisory only.
 
 Wait warning: a delegated child continuously idle 10 minutes waiting for own background work, with
 one own non-detached `bash` task running 15 minutes and silent 10 minutes, puts one notice on the

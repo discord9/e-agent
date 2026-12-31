@@ -22,11 +22,11 @@ does not yet follow semantic versioning strictly.
   unchanged and still one rule — only a task owned by a session is watched, so
   a main-session task (`owner_session = None`) stays unmonitored on BOTH paths,
   and a detached task still has no completion channel and no monitor.
-- **A long foreground command adopted into the background now has a deadline** — it obeys
-  `[background].timeout_secs` (default 30 minutes; `0` disables) from adoption
-  instead of running forever. When it is killed, the report includes the
-  stdout/stderr captured so far under the same 64 KiB capture/truncation and
-  full-output-log rules as a normal result, plus a timeout marker.
+- **A long foreground command adopted into the background now has a deadline** —
+  it obeys `[background].timeout_secs` (default 30 minutes; `0` disables) from
+  adoption instead of running forever. When it is killed, the report includes
+  the stdout/stderr captured so far under the same 64 KiB capture/truncation
+  and full-output-log rules as a normal result, plus a timeout marker.
   `[bash].timeout_secs` remains only the residence threshold.
 
 ### Added
@@ -57,13 +57,15 @@ does not yet follow semantic versioning strictly.
   been continuously idle for 10 minutes while one of its own non-detached
   `bash` tasks ran for 15 minutes and was silent for 10; one notice per silent
   stretch (new output re-arms it). Busy children, other sessions' tasks,
-  detached tasks and `/btw` never trigger it. Advisory only.
-- **A long-waiting main session gets one re-evaluation reminder** — a main
-  session continuously idle for 10 minutes with its own `delegate` children
+  detached tasks and `/btw` never trigger it. Advisory only: nothing is
+  declared stuck or cancelled.
+- **A long-waiting main session gets one re-evaluation reminder** — an interactive
+  main session continuously idle for 10 minutes with its own `delegate` children
   still running (busy children included, `/btw` forks excluded) gets one
-  merged notice naming the children not named yet; it needs no `/goal
-  continue`. Each child is named once while it runs, so there is no cadence;
-  the web sidebar shows a waiting-on-subagent badge. Advisory only.
+  merged notice naming the children not named yet; it needs no `/goal continue`.
+  Each child is named once while it runs, so there is no cadence; the web
+  sidebar shows a waiting-on-subagent badge. Advisory only: no stuck verdict
+  or automatic cancel.
 - **GitHub stacked pull requests are linkable, with their layers on the chip** —
   a new link kind `stack`. `link_ref` takes `owner/repo/stack/N` (or a
   `/stack/N` URL) and stores `https://github.com/owner/repo/stack/N`; its number
