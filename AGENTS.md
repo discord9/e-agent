@@ -92,13 +92,20 @@ result or user correction challenges an assumption.
 ## Non-negotiables (current scope)
 
 - Single crate: `src/lib.rs` core + `src/main.rs` thin frontend.
-- Streaming `/chat/completions` and ChatGPT Codex `/responses` (SSE) with full
-  transcript replay; persisted reasoning is display/audit only and is never
+- Streaming `/chat/completions` and ChatGPT Codex `/responses`; the full
+  transcript stays local and is replayed in full whenever continuation is not
+  eligible. The session-bound ChatGPT Codex wire prefers, when supported, a
+  same-connection WebSocket `response.create` with
+  `previous_response_id`: it sends only new input once the previous response
+  is confirmed complete and the history and request parameters still match;
+  otherwise it sends the full context, and with no WebSocket it keeps HTTP
+  SSE. Output already shown to the user is never silently re-sent.
+  `store: false` stays; persisted reasoning is display/audit only and is never
   replayed to either provider wire — the sole exception is an explicit
   DeepSeek Chat compatibility profile (`deepseek_compat = true`), which
   replays `reasoning_content` on every historical assistant turn when the
   Chat request carries tools (and, without tools, on thinking-mode tool-call
-  assistant turns). The `responses` wire is unchanged.
+  assistant turns). API-key `responses` and Chat are unchanged.
 - Tool errors return to the model as `role:"tool"` messages; they never
   crash the agent loop.
 - File tools stay cap-std capability-relative; `bash` is not sandboxed by

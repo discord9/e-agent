@@ -53,14 +53,22 @@ every historical assistant turn's persisted `reasoning_content` (missing/`None` 
 as `content: ""`), independent of `thinking` and `tool_calls`; without tools, replay is limited to
 thinking-mode tool-call turns. DeepSeek thinks by default, so set `reasoning_effort = "none"` to disable
 thinking (`thinking = true` only forces it on). Everything else keeps the standard wire where reasoning is
-display-only, and the `responses` wire is unchanged.
+display-only, and the `responses` wire still never replays reasoning.
 
-`api_format` selects `chat_completions` (default when absent) or `responses`. A `responses` provider POSTs to `{base_url}/responses` (trailing slashes trimmed)
-with plain `Authorization: Bearer` (omitted when no key), using the same SSE stream and function-call replay as the
-ChatGPT Codex backend. No Codex-specific header, no ChatGPT login loading/refresh; a 401 is a
-rejected API key, not a subscription problem. `--base-url` replaces the provider root for that run. `auth = "chatgpt"`
-always speaks `responses` (subscription auth/quota behavior); explicit `api_format = "chat_completions"` with it is a config error, and
-any other `api_format` value is rejected. Wire only: `api_key_file` / `api_key_env`, `model`, `reasoning_effort`, `vision`, `context_window` keep their meaning.
+`api_format` selects `chat_completions` (default when absent) or `responses`. An API-key `responses` provider POSTs to `{base_url}/responses` (trailing slashes trimmed)
+with plain `Authorization: Bearer` (omitted when no key), over HTTP SSE with function-call replay.
+No Codex-specific header, no ChatGPT login loading/refresh; a 401 is a
+rejected API key, not a subscription problem. `--base-url` replaces the provider root for that run. A session-bound
+ChatGPT provider (`auth = "chatgpt"`) always speaks `responses` (subscription auth/quota behavior) and prefers, when
+supported, a same-connection WebSocket `response.create` with `previous_response_id`: it sends only new input once the
+previous response is confirmed complete and the history and request parameters still match; otherwise it sends the full
+context, and with no WebSocket, HTTP SSE. Output already shown to the user is never silently re-sent. The local
+transcript stays complete for full replay; `store: false` and the no-historical-reasoning rule hold, and API-key
+`responses` and Chat are unchanged. Each HTTP POST to the official ChatGPT Codex endpoint carries the full replay as a
+zstd (level 3) body when that is smaller than the JSON, keeping the same `Content-Type: application/json` and SSE
+`Accept` headers; if the server answers an explicit HTTP 415 the original JSON is re-sent once and the turn continues,
+and no other status, wire, or WebSocket frame is compressed.
+Explicit `api_format = "chat_completions"` with it is a config error, and any other `api_format` value is rejected. Wire only: `api_key_file` / `api_key_env`, `model`, `reasoning_effort`, `vision`, `context_window` keep their meaning.
 
 ```toml
 [providers.openai]
@@ -756,6 +764,12 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
 - `api_format` is one two-value enum with one adapter each, not a protocol framework: no sniffing, protocol
   catalog, third wire, or per-format auth; API-key `responses` has no OAuth login/token refresh (401
   reported, not retried).
+- ChatGPT Codex incremental upload is best-effort, not a token-billing promise: no cross-connection
+  continuation and no `previous_response_id` persisted or resumed after restart.
+- Request-body compression has no knobs and no other wire: only the full-replay HTTP POST to the official ChatGPT
+  Codex endpoint is zstd-compressed (skipped when it would not shrink the body), with no content-encoding negotiation,
+  no gzip/br, no per-provider switch, and no compression of WebSocket frames, Chat, or API-key `responses` bodies;
+  only an explicit HTTP 415 falls back to the plain body, once.
 - Model-call retries have no configuration surface: the exact Responses overload message
   (`Our servers are currently overloaded`) uses the fixed whole-request retry budget only before
   any visible delta streams, while other provider terminal errors surface without retry.
