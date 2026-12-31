@@ -1,4 +1,5 @@
 use anyhow::{Context, anyhow, bail};
+use axum::body::Bytes;
 use base64::Engine;
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
@@ -13,7 +14,15 @@ use crate::agent::{
 use crate::codex_auth::CodexAuth;
 use crate::model::ImageRejection;
 
+mod ws;
+
 const RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
+
+/// zstd level for a full-replay ChatGPT Responses HTTP body, matching the
+/// official Codex CLI (`zstd::stream::encode_all(body, 3)`). Compression is an
+/// upload optimization only: it never changes the JSON the server ends up
+/// parsing, and a body that does not shrink is sent as plain JSON.
+const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
 /// Shared transient retry policy for model requests (both the codex wire here
 /// and the chat wire in src/model.rs). Three independent layers, matching how
@@ -168,7 +177,35 @@ enum ResponsesAuth {
     ApiKey { api_key: String },
 }
 
-#[derive(Clone)]
+/// The single persistent Responses WebSocket of one `CodexModel` instance.
+/// The connection is moved out across awaits; cancellation or any error drops
+/// it instead of sharing or persisting it.
+struct WsState {
+    connection: ws::Connection,
+    /// Digest of the handshake identity (endpoint, account, auth material,
+    /// session). Any change requires dropping this socket and opening a new
+    /// one instead of reusing the old authenticated handshake.
+    handshake: [u8; 32],
+    /// Continuation proof for the response most recently completed on this
+    /// connection. `None` means the next request must be a full request.
+    continuation: Option<WsContinuation>,
+}
+
+/// What the last completed response on this connection proved. A rolling
+/// SHA-256 over the full-wire input plus the canonical replay items replaces
+/// a second copy of the wire input (which can contain large base64 images).
+struct WsContinuation {
+    response_id: String,
+    /// Number of full-wire input items covered by `prefix_digest`: the
+    /// request that produced `response_id` plus its replay items.
+    prefix_len: usize,
+    /// SHA-256 chain over those items, in order.
+    prefix_digest: [u8; 32],
+    /// Model/instructions/tools/identity fingerprint; any change forces a
+    /// full request.
+    request: [u8; 32],
+}
+
 pub struct CodexModel {
     client: reqwest::Client,
     auth: ResponsesAuth,
@@ -185,11 +222,44 @@ pub struct CodexModel {
     /// raw path or session name). `None` until an identity is bound and
     /// always `None` on the public API-key Responses wire.
     prompt_cache_key: Option<String>,
+    /// zstd-compress the HTTP POST body. Opted into only for the official
+    /// ChatGPT Codex endpoint (never the API-key wire, a custom `base_url`,
+    /// the WebSocket frames, or Chat); no user configuration.
+    zstd_http: bool,
     /// Images actually encoded as `input_image` parts on the last successful
     /// request (wire order, missing store files excluded). Recorded during
     /// request assembly and exposed to the agent through
     /// [`Model::wire_request_images`]; never reconstructed from the store.
     last_request_images: Vec<ImagePart>,
+    /// ChatGPT Responses WebSocket transport state. Always `None` on the
+    /// public API-key wire and before the first turn. Boxed to keep
+    /// `ConfiguredModelKind` small.
+    ws: Option<Box<WsState>>,
+    /// Sticky per-instance fallback: a failed WebSocket handshake means this
+    /// model instance uses HTTP SSE for the rest of its life instead of
+    /// retrying the same failing upgrade every turn.
+    ws_disabled: bool,
+}
+
+/// A clone is a new model instance: it inherits configuration and the sticky
+/// HTTP fallback decision but never the live socket or continuation.
+impl Clone for CodexModel {
+    fn clone(&self) -> Self {
+        Self {
+            client: self.client.clone(),
+            auth: self.auth.clone(),
+            model: self.model.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            endpoint: self.endpoint.clone(),
+            vision: self.vision,
+            image_store: self.image_store.clone(),
+            prompt_cache_key: self.prompt_cache_key.clone(),
+            zstd_http: self.zstd_http,
+            last_request_images: self.last_request_images.clone(),
+            ws: None,
+            ws_disabled: self.ws_disabled,
+        }
+    }
 }
 
 impl CodexModel {
@@ -209,7 +279,10 @@ impl CodexModel {
             vision: false,
             image_store: crate::agent::image_store_dir(),
             prompt_cache_key: None,
+            zstd_http: true,
             last_request_images: Vec::new(),
+            ws: None,
+            ws_disabled: false,
         })
     }
 
@@ -235,7 +308,10 @@ impl CodexModel {
             vision: false,
             image_store: crate::agent::image_store_dir(),
             prompt_cache_key: None,
+            zstd_http: false,
             last_request_images: Vec::new(),
+            ws: None,
+            ws_disabled: false,
         })
     }
 
@@ -244,32 +320,6 @@ impl CodexModel {
             ResponsesAuth::ChatGpt(_) => ResponsesWire::ChatGpt,
             ResponsesAuth::ApiKey { .. } => ResponsesWire::ApiKey,
         }
-    }
-
-    /// Build the wire body for one model call. Only the ChatGPT Responses
-    /// wire carries the session-scoped `prompt_cache_key` and, when the
-    /// Agent's structured marker says so, moves the first System message to
-    /// the static `developer` input item; the public API-key Responses body
-    /// is unchanged.
-    fn responses_request<'a>(
-        &'a self,
-        messages: &[Message],
-        tools: &[ToolSpec],
-        has_static_prefix: bool,
-    ) -> ResponsesRequest<'a> {
-        let mut request = ResponsesRequest::from_internal(
-            &self.model,
-            self.reasoning_effort.as_deref(),
-            self.wire(),
-            messages,
-            tools,
-            self.image_store.as_deref(),
-            has_static_prefix,
-        );
-        if self.wire() == ResponsesWire::ChatGpt {
-            request.prompt_cache_key = self.prompt_cache_key.clone();
-        }
-        request
     }
 
     /// Mark the model as vision-capable so user messages with attached
@@ -299,7 +349,21 @@ impl CodexModel {
             vision: false,
             image_store: crate::agent::image_store_dir(),
             prompt_cache_key: None,
+            zstd_http: false,
             last_request_images: Vec::new(),
+            ws: None,
+            ws_disabled: false,
+        }
+    }
+
+    /// Test constructor for the ChatGPT wire whose loopback endpoint asks for
+    /// the same zstd HTTP body the official endpoint gets; every other
+    /// existing mock keeps plain JSON through [`CodexModel::with_endpoint`].
+    #[cfg(test)]
+    fn with_zstd_endpoint(auth: CodexAuth, endpoint: String) -> Self {
+        Self {
+            zstd_http: true,
+            ..Self::with_endpoint(auth, endpoint)
         }
     }
 
@@ -321,76 +385,131 @@ impl CodexModel {
         model
     }
 
-    async fn send(
-        &self,
-        request: &ResponsesRequest<'_>,
-        refresh: bool,
-    ) -> anyhow::Result<(reqwest::Response, Option<String>)> {
-        let (bearer, account_id) = match &self.auth {
+    /// HTTP URL for the configured endpoint. A test (or a WS-only custom
+    /// endpoint) may set `ws://`/`wss://`; the full fallback then talks to the
+    /// same authority and path over `http://`/`https://`.
+    fn http_endpoint(&self) -> String {
+        if let Some(rest) = self.endpoint.strip_prefix("ws://") {
+            format!("http://{rest}")
+        } else if let Some(rest) = self.endpoint.strip_prefix("wss://") {
+            format!("https://{rest}")
+        } else {
+            self.endpoint.clone()
+        }
+    }
+
+    /// WebSocket URL for the configured endpoint. `https://` (the production
+    /// ChatGPT backend) derives `wss://`; explicit `ws://`/`wss://` endpoints
+    /// are used as-is. A plain `http://` endpoint never attempts an upgrade,
+    /// so existing custom HTTP test endpoints and local shims stay HTTP-only.
+    fn websocket_endpoint(&self) -> Option<String> {
+        ws::url(&self.endpoint)
+    }
+
+    /// The persistent WebSocket is used only for a ChatGPT Responses session
+    /// whose prompt cache key is bound, with no proxy configured that the
+    /// direct socket cannot reuse, and after no handshake has failed.
+    fn ws_eligible(&self) -> bool {
+        self.wire() == ResponsesWire::ChatGpt
+            && self.prompt_cache_key.is_some()
+            && !self.ws_disabled
+            && self.websocket_endpoint().is_some()
+            && !ws_endpoint_uses_unusable_proxy(&self.endpoint)
+    }
+
+    async fn auth_tokens(&self, refresh: bool) -> anyhow::Result<(Option<String>, Option<String>)> {
+        match &self.auth {
             ResponsesAuth::ChatGpt(auth) => {
                 let (access_token, account_id) = if refresh {
                     auth.access_token_and_account().await?
                 } else {
                     auth.current_access_token_and_account().await?
                 };
-                (Some(access_token), Some(account_id))
+                Ok((Some(access_token), Some(account_id)))
             }
             // Bearer only for a non-empty key: an unauthenticated local
             // Responses shim (vLLM/Ollama) gets the same treatment as the
             // chat wire, and no Codex-specific header is ever sent.
             ResponsesAuth::ApiKey { api_key } => {
-                ((!api_key.is_empty()).then(|| api_key.clone()), None)
+                Ok(((!api_key.is_empty()).then(|| api_key.clone()), None))
             }
+        }
+    }
+
+    /// One POST attempt with the body form currently selected by `bodies`.
+    async fn send_once(
+        &self,
+        request: &ResponsesRequest<'_>,
+        bodies: &HttpBodies,
+        bearer: Option<&str>,
+        account_id: Option<&str>,
+    ) -> reqwest::Result<reqwest::Response> {
+        let mut builder = self
+            .client
+            .post(self.http_endpoint())
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        // The same `Accept`/`Content-Type` headers as the plain JSON POST;
+        // only `Content-Encoding` and the bytes differ. A `Bytes` clone shares
+        // the allocation, so an attempt never copies the body.
+        builder = match &bodies.zstd {
+            Some(compressed) => builder
+                .header(reqwest::header::CONTENT_ENCODING, "zstd")
+                .body(compressed.clone()),
+            None => builder.body(bodies.json.clone()),
         };
+        for (name, value) in request_header_pairs(request, bearer, account_id) {
+            builder = builder.header(name, value);
+        }
+        builder.send().await
+    }
+
+    /// POST one Responses request. Connection/timeout failures use the
+    /// `CONNECT_RETRY_ATTEMPTS` budget; an explicit HTTP 415 for the zstd body
+    /// is not a connection failure: it clears `zstd` and resends the plain
+    /// JSON once, even when the budget is already exhausted. A second 415 is
+    /// returned as a normal HTTP error.
+    async fn send(
+        &self,
+        request: &ResponsesRequest<'_>,
+        bodies: &mut HttpBodies,
+        refresh: bool,
+    ) -> anyhow::Result<(reqwest::Response, Option<String>)> {
+        let (bearer, account_id) = self.auth_tokens(refresh).await?;
         let label = self.wire().label();
-        // Transient connectivity hiccups (e.g. "tls handshake eof") recover on
-        // retry; only connection/timeout errors qualify, HTTP status errors are
-        // handled by the caller (401 refresh, then the HTTP 403/5xx retry loop
-        // in complete()). 8 attempts with exponential backoff
-        // (0.5/1/2/4/8/16/32s, ~63.5s window) so network jitter lasting tens of
-        // seconds self-heals; shared with src/model.rs's chat wire.
-        let mut last_error = None;
-        for attempt in 1..=CONNECT_RETRY_ATTEMPTS {
-            let mut builder = self
-                .client
-                .post(&self.endpoint)
-                .header(reqwest::header::ACCEPT, "text/event-stream")
-                .json(request);
-            if let Some(bearer) = bearer.as_deref() {
-                builder = builder.bearer_auth(bearer);
-            }
-            // Mirror the body's session-scoped `prompt_cache_key` into the two
-            // ChatGPT Responses headers. The key is `None` on the API-key wire
-            // and until a session identity is bound, so nothing is sent there.
-            if let Some(key) = request.prompt_cache_key.as_deref() {
-                builder = builder
-                    .header("session-id", key)
-                    .header("x-client-request-id", key);
-            }
-            if let Some(account_id) = account_id.as_deref() {
-                builder = builder
-                    .header("ChatGPT-Account-ID", account_id)
-                    .header("originator", "codex_cli_rs")
-                    .header(reqwest::header::USER_AGENT, "codex_cli_rs/0.0.0 (e-agent)");
-            }
-            match builder.send().await {
-                Ok(response) => return Ok((response, bearer)),
+        let mut failures = 0u32;
+        loop {
+            match self
+                .send_once(request, bodies, bearer.as_deref(), account_id.as_deref())
+                .await
+            {
+                Ok(response) => {
+                    // An explicit 415 means the endpoint does not accept this
+                    // `Content-Encoding: zstd`: remove the compressed body and
+                    // resend plain JSON once. This does not consume the
+                    // connection-failure budget, and `take()` makes a second
+                    // 415 return normally instead of looping.
+                    if response.status() == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE
+                        && bodies.zstd.take().is_some()
+                    {
+                        continue;
+                    }
+                    return Ok((response, bearer));
+                }
                 Err(error)
-                    if attempt < CONNECT_RETRY_ATTEMPTS
+                    if failures + 1 < CONNECT_RETRY_ATTEMPTS
                         && (error.is_timeout() || error.is_connect() || error.is_request()) =>
                 {
-                    last_error = Some(error);
+                    failures += 1;
                     tokio::time::sleep(Duration::from_millis(retry_backoff_ms(
                         CONNECT_RETRY_BASE_BACKOFF_MS,
-                        attempt,
+                        failures,
                     )))
                     .await;
                 }
                 Err(error) => return Err(error).context(format!("{label} request failed")),
             }
         }
-        // Unreachable in practice (every arm above returns); defensive.
-        Err(anyhow::anyhow!("{label} request failed: {last_error:?}"))
     }
 }
 
@@ -408,6 +527,91 @@ fn prompt_cache_key(session_id: &str) -> String {
         .take(16)
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// All non-`Accept` headers of a ChatGPT Responses request. Shared by the
+/// HTTP wire and the WebSocket handshake so both authenticate identically.
+fn request_header_pairs(
+    request: &ResponsesRequest<'_>,
+    bearer: Option<&str>,
+    account_id: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let mut headers = Vec::new();
+    if let Some(bearer) = bearer {
+        headers.push(("Authorization", format!("Bearer {bearer}")));
+    }
+    // Mirror the body's session-scoped `prompt_cache_key` into the two
+    // ChatGPT Responses headers. The key is `None` on the API-key wire and
+    // until a session identity is bound, so nothing is sent there.
+    if let Some(key) = request.prompt_cache_key.as_deref() {
+        headers.push(("session-id", key.to_string()));
+        headers.push(("x-client-request-id", key.to_string()));
+    }
+    if let Some(account_id) = account_id {
+        headers.push(("ChatGPT-Account-ID", account_id.to_string()));
+        headers.push(("originator", "codex_cli_rs".to_string()));
+        headers.push(("User-Agent", "codex_cli_rs/0.0.0 (e-agent)".to_string()));
+    }
+    headers
+}
+
+/// Wire bodies of one Responses HTTP POST, built once per turn from shared
+/// `Bytes`: `json` is the full request exactly as serialized and `zstd` its
+/// level-3 form, kept only when compression actually shrinks it. Retries and
+/// clones share one allocation, so neither serialization nor compression
+/// repeats and no attempt copies the body. `zstd: None` also records that a
+/// server already refused the compressed body.
+struct HttpBodies {
+    json: Bytes,
+    zstd: Option<Bytes>,
+}
+
+impl HttpBodies {
+    /// Only serialization can fail: a failed or useless compression just
+    /// leaves `zstd` empty, so the request goes out as the plain JSON.
+    fn new(request: &ResponsesRequest<'_>, compress: bool) -> anyhow::Result<Self> {
+        let json = Bytes::from(serde_json::to_vec(request).context("serialize request")?);
+        let zstd = if compress {
+            zstd::stream::encode_all(&json[..], ZSTD_COMPRESSION_LEVEL)
+                .ok()
+                .map(Bytes::from)
+                // A body that does not shrink is never sent larger than plain JSON.
+                .filter(|compressed| compressed.len() < json.len())
+        } else {
+            None
+        };
+        Ok(Self { json, zstd })
+    }
+}
+
+/// A WebSocket upgrade bypasses reqwest's proxy support. When any proxy
+/// environment variable is configured, keep the HTTP SSE transport unless
+/// the target is loopback (which never needs a proxy).
+fn ws_endpoint_uses_unusable_proxy(endpoint: &str) -> bool {
+    let proxy_configured = [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    if !proxy_configured {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(endpoint) else {
+        return true;
+    };
+    let loopback = url.host_str().is_some_and(|host| {
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    });
+    !loopback
 }
 
 #[async_trait::async_trait]
@@ -464,22 +668,67 @@ impl CodexModel {
     ) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
         crate::agent::ensure_vision_supported(&self.model, self.vision, messages)?;
         let wire = self.wire();
-        let request = self.responses_request(messages, tools, has_static_prefix);
+        // Resolve WebSocket eligibility and auth before building the request:
+        // the request borrows only `model`/`reasoning_effort`, leaving the
+        // WebSocket state disjoint for the mutable take-out.
+        let ws_eligible = self.ws_eligible();
+        let ws_url = self.websocket_endpoint();
+        let ws_auth = if ws_eligible {
+            Some(self.auth_tokens(true).await?)
+        } else {
+            None
+        };
+        let mut request = ResponsesRequest::from_internal(
+            &self.model,
+            self.reasoning_effort.as_deref(),
+            wire,
+            messages,
+            tools,
+            self.image_store.as_deref(),
+            has_static_prefix,
+        );
+        if wire == ResponsesWire::ChatGpt {
+            request.prompt_cache_key = self.prompt_cache_key.clone();
+        }
+        if let (true, Some(url), Some((bearer, account_id))) = (ws_eligible, ws_url, ws_auth) {
+            match ws::complete(
+                &mut self.ws,
+                &mut self.ws_disabled,
+                &url,
+                &request,
+                bearer,
+                account_id,
+                &mut on_delta,
+            )
+            .await
+            {
+                ws::Outcome::Complete { message, usage } => {
+                    self.last_request_images = request.encoded_images.clone();
+                    return Ok((message, usage));
+                }
+                ws::Outcome::Fatal(error) => return Err(error),
+                ws::Outcome::Fallback => {}
+            }
+        }
+        // Serialize the request once, and zstd-compress it once on the
+        // official ChatGPT endpoint: every retry below reuses these exact
+        // bytes instead of re-serializing or re-compressing the full replay.
+        let mut bodies = HttpBodies::new(&request, self.zstd_http)?;
+
         // Whole-request retry loop: HTTP 403/5xx responses, SSE streams cut
         // short mid-flight, and the Responses provider's overloaded terminal
         // error on a delta-free attempt all restart the idempotent request
         // (see is_retryable_http_status / is_retryable_stream_failure).
         // Connect/timeout errors never reach this loop — send() already
-        // exhausted CONNECT_RETRY_ATTEMPTS and returned. Deltas streamed to
-        // on_delta before a decode failure are discarded: only the last
-        // successful attempt's accumulation is returned, and re-running an
-        // idempotent generation request is safe. An overloaded error after a
-        // visible delta is not retried (consume_stream records it), so the
-        // streamed fragment is never duplicated.
+        // exhausted CONNECT_RETRY_ATTEMPTS and returned. The API-key wire
+        // keeps its existing decode retry; on the ChatGPT wire a visible
+        // text/reasoning delta forbids that retry. An overloaded error after
+        // a visible delta is not retried either, so nothing is duplicated.
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            let (mut response, rejected_access_token) = self.send(&request, true).await?;
+            let (mut response, rejected_access_token) =
+                self.send(&request, &mut bodies, true).await?;
             if response.status() == reqwest::StatusCode::UNAUTHORIZED {
                 match &self.auth {
                     // The subscription path keeps its established refresh.
@@ -488,7 +737,7 @@ impl CodexModel {
                             rejected_access_token.as_deref().unwrap_or_default(),
                         )
                         .await?;
-                        response = self.send(&request, false).await?.0;
+                        response = self.send(&request, &mut bodies, false).await?.0;
                     }
                     // An API-key endpoint has no refresh: report the rejected
                     // key, never a login/subscription problem.
@@ -542,13 +791,18 @@ impl CodexModel {
                     preview(&body, 500)
                 );
             }
-            match consume_stream(response, &mut on_delta, wire).await {
+            let (result, emitted_visible) = consume_stream(response, &mut on_delta, wire).await;
+            match result {
                 Ok(result) => {
                     self.last_request_images = request.encoded_images.clone();
                     return Ok(result);
                 }
                 Err(error)
-                    if attempt < HTTP_RETRY_ATTEMPTS && is_retryable_stream_failure(&error) =>
+                    if attempt < HTTP_RETRY_ATTEMPTS
+                        && is_retryable_stream_failure(&error)
+                        && !(wire == ResponsesWire::ChatGpt
+                            && emitted_visible
+                            && is_stream_decode_error(&error)) =>
                 {
                     tokio::time::sleep(Duration::from_millis(retry_backoff_ms(
                         HTTP_RETRY_BASE_BACKOFF_MS,
@@ -562,60 +816,74 @@ impl CodexModel {
     }
 }
 
-/// Consume an SSE response stream, accumulating content / reasoning / tool
-/// calls / usage into an assistant message. Returns Err for any stream
-/// failure; the caller decides retryability (`is_retryable_stream_failure`).
-async fn consume_stream(
-    response: reqwest::Response,
-    on_delta: &mut DeltaSink<'_>,
-    wire: ResponsesWire,
-) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
-    let mut content = String::new();
-    let mut reasoning = String::new();
-    let mut calls = Vec::new();
-    let mut usage = None;
-    let mut completed = false;
-    let mut emitted_delta = false;
-    let mut events = response.bytes_stream().eventsource();
-    while let Some(event) = events.next().await {
-        let event = event.with_context(|| format!("cannot parse {} event", wire.label()))?;
-        if event.data == "[DONE]" {
-            break;
-        }
-        let value: Value = serde_json::from_str(&event.data)
-            .with_context(|| format!("cannot decode {} event", wire.label()))?;
+/// One Responses stream's accumulated output. Shared by the HTTP SSE reader
+/// and the WebSocket reader so both wires interpret provider events
+/// identically.
+#[derive(Default)]
+struct StreamAccumulator {
+    content: String,
+    reasoning: String,
+    calls: Vec<ToolCall>,
+    usage: Option<Usage>,
+    completed: bool,
+    emitted_delta: bool,
+    response_id: Option<String>,
+    /// `response.output_item.done` items, in stream order. Official Codex
+    /// accumulates these for continuation; the terminal `response.output`
+    /// may be absent.
+    done_items: Vec<Value>,
+    /// Terminal `response.output`, when the provider includes it.
+    terminal_output: Option<Vec<Value>>,
+    /// Capture output items for the WebSocket continuation proof. HTTP SSE
+    /// leaves this false and never clones output payloads.
+    capture_output: bool,
+}
+
+impl StreamAccumulator {
+    fn handle_event(
+        &mut self,
+        value: &Value,
+        fallback_kind: &str,
+        wire: ResponsesWire,
+        on_delta: &mut DeltaSink<'_>,
+    ) -> anyhow::Result<()> {
         let kind = value
             .get("type")
             .and_then(Value::as_str)
-            .unwrap_or(event.event.as_str());
+            .unwrap_or(fallback_kind);
         match kind {
             "response.output_text.delta" => {
                 if let Some(delta) = value.get("delta").and_then(Value::as_str) {
-                    content.push_str(delta);
+                    self.content.push_str(delta);
                     if let Some(callback) = on_delta {
                         callback(ModelDeltaKind::Content, delta);
-                        emitted_delta = true;
+                        self.emitted_delta = true;
                     }
                 }
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
                 if let Some(delta) = value.get("delta").and_then(Value::as_str) {
-                    reasoning.push_str(delta);
+                    self.reasoning.push_str(delta);
                     if let Some(callback) = on_delta {
                         callback(ModelDeltaKind::Reasoning, delta);
-                        emitted_delta = true;
+                        self.emitted_delta = true;
                     }
                 }
             }
-            "response.reasoning_summary_part.added" if !reasoning.is_empty() => {
-                reasoning.push_str("\n\n");
+            "response.reasoning_summary_part.added" if !self.reasoning.is_empty() => {
+                self.reasoning.push_str("\n\n");
                 if let Some(callback) = on_delta {
                     callback(ModelDeltaKind::Reasoning, "\n\n");
-                    emitted_delta = true;
+                    self.emitted_delta = true;
                 }
             }
             "response.output_item.done" => {
-                let item = value.get("item").unwrap_or(&value);
+                let item = value.get("item").unwrap_or(value);
+                // Keep the raw item only for the WS continuation proof.
+                // Reasoning items are filtered later and never replayed.
+                if self.capture_output {
+                    self.done_items.push(item.clone());
+                }
                 if item.get("type").and_then(Value::as_str) == Some("function_call") {
                     let id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
                     let name = item.get("name").and_then(Value::as_str).unwrap_or("");
@@ -623,7 +891,7 @@ async fn consume_stream(
                     if id.is_empty() || name.is_empty() {
                         bail!("{} returned an incomplete function call", wire.label());
                     }
-                    calls.push(ToolCall {
+                    self.calls.push(ToolCall {
                         id: id.into(),
                         name: name.into(),
                         arguments: arguments.into(),
@@ -631,34 +899,226 @@ async fn consume_stream(
                 }
             }
             "response.completed" => {
-                let response = value.get("response").unwrap_or(&value);
-                usage = response_usage(response, wire)?;
-                completed = true;
+                let response = value.get("response").unwrap_or(value);
+                if self.capture_output
+                    && let Some(id) = response.get("id").and_then(Value::as_str)
+                {
+                    self.response_id = Some(id.to_owned());
+                }
+                if self.capture_output
+                    && let Some(output) = response.get("output")
+                    && !output.is_null()
+                {
+                    let Some(output) = output.as_array() else {
+                        bail!("Responses WebSocket terminal output is not an array");
+                    };
+                    self.terminal_output = Some(output.clone());
+                }
+                self.usage = response_usage(response, wire)?;
+                self.completed = true;
             }
             "response.failed" | "response.incomplete" | "error" | "response.error" => {
-                let message = provider_error(&value);
+                let message = provider_error(value);
                 if message.contains(PROVIDER_OVERLOADED_MESSAGE) {
                     return Err(anyhow::Error::new(ProviderOverloaded {
                         message: format!("{} {kind}: {message}", wire.label()),
-                        emitted_delta,
+                        emitted_delta: self.emitted_delta,
                     }));
                 }
                 bail!("{} {kind}: {message}", wire.label())
             }
             _ => {}
         }
+        Ok(())
     }
-    if !completed {
-        bail!("{} stream ended before response.completed", wire.label());
-    }
-    Ok((
+
+    fn take_message(&mut self) -> AssistantMessage {
         AssistantMessage {
-            content: (!content.is_empty()).then_some(content),
-            tool_calls: calls,
-            reasoning: (!reasoning.is_empty()).then_some(reasoning),
-        },
-        usage,
-    ))
+            content: (!self.content.is_empty()).then(|| std::mem::take(&mut self.content)),
+            tool_calls: std::mem::take(&mut self.calls),
+            reasoning: (!self.reasoning.is_empty()).then(|| std::mem::take(&mut self.reasoning)),
+        }
+    }
+
+    fn finish(mut self, wire: ResponsesWire) -> anyhow::Result<(AssistantMessage, Option<Usage>)> {
+        if !self.completed {
+            bail!("{} stream ended before response.completed", wire.label());
+        }
+        let message = self.take_message();
+        Ok((message, self.usage))
+    }
+}
+
+/// Text/function calls recovered from one ordered output-item list (`done`
+/// events or the terminal `response.output`). Reasoning items are ignored.
+#[derive(Default)]
+struct OutputSummary {
+    text: String,
+    calls: Vec<ToolCall>,
+}
+
+fn summarize_output(items: &[Value]) -> anyhow::Result<OutputSummary> {
+    let mut summary = OutputSummary::default();
+    let mut saw_call = false;
+    for item in items {
+        match item.get("type").and_then(Value::as_str) {
+            Some("reasoning") => {}
+            Some("message") => {
+                if saw_call {
+                    bail!("Responses WebSocket returned a message after a function call");
+                }
+                if item.get("role").and_then(Value::as_str) != Some("assistant") {
+                    bail!("Responses WebSocket returned a non-assistant message item");
+                }
+                let Some(content) = item.get("content").and_then(Value::as_array) else {
+                    bail!("Responses WebSocket returned a message without content");
+                };
+                for part in content {
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("output_text") => {
+                            let Some(text) = part.get("text").and_then(Value::as_str) else {
+                                bail!(
+                                    "Responses WebSocket returned an output_text part without text"
+                                );
+                            };
+                            summary.text.push_str(text);
+                        }
+                        _ => bail!("Responses WebSocket returned unsupported message content"),
+                    }
+                }
+            }
+            Some("function_call") => {
+                saw_call = true;
+                let Some(id) = item.get("call_id").and_then(Value::as_str) else {
+                    bail!("Responses WebSocket returned a function call without call_id");
+                };
+                let Some(name) = item.get("name").and_then(Value::as_str) else {
+                    bail!("Responses WebSocket returned a function call without a name");
+                };
+                let Some(arguments) = item.get("arguments").and_then(Value::as_str) else {
+                    bail!("Responses WebSocket returned a function call without arguments");
+                };
+                if id.is_empty() || name.is_empty() {
+                    bail!("Responses WebSocket returned an incomplete function call");
+                }
+                summary.calls.push(ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: arguments.into(),
+                });
+            }
+            Some(other) => bail!("Responses WebSocket returned unsupported output item {other}"),
+            None => bail!("Responses WebSocket returned an output item without a type"),
+        }
+    }
+    Ok(summary)
+}
+
+/// Every observed call must match a distinct terminal call (call_id, name and
+/// arguments). Terminal calls may extend the observed list.
+fn calls_fit(done: &[ToolCall], terminal: &[ToolCall]) -> bool {
+    let mut used = vec![false; terminal.len()];
+    for call in done {
+        let mut matched = false;
+        for (index, candidate) in terminal.iter().enumerate() {
+            if !used[index] && candidate == call {
+                used[index] = true;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            return false;
+        }
+    }
+    true
+}
+
+impl StreamAccumulator {
+    /// Reconcile streamed deltas, `response.output_item.done`, and the terminal
+    /// `response.output` before returning a WS success. The terminal output is
+    /// complete; done items and deltas are prefixes/subsets that must agree with
+    /// it. Missing suffixes are filled from the terminal, while contradictions
+    /// fail explicitly instead of returning an empty/partial success.
+    fn reconcile_output(&mut self) -> anyhow::Result<()> {
+        if !self.capture_output {
+            return Ok(());
+        }
+        let done = summarize_output(&self.done_items)?;
+        let streamed = std::mem::take(&mut self.content);
+        let (text, calls) = match self.terminal_output.as_deref() {
+            Some(items) => {
+                let terminal = summarize_output(items)?;
+                if !streamed.is_empty() && !terminal.text.starts_with(streamed.as_str()) {
+                    bail!("Responses WebSocket text deltas disagree with the completed output");
+                }
+                if !done.text.is_empty() && !terminal.text.starts_with(done.text.as_str()) {
+                    bail!(
+                        "Responses WebSocket streamed output text disagrees with the terminal response"
+                    );
+                }
+                if !calls_fit(&done.calls, &terminal.calls) {
+                    bail!(
+                        "Responses WebSocket streamed function calls disagree with the terminal response"
+                    );
+                }
+                (terminal.text, terminal.calls)
+            }
+            None => {
+                let text = if done.text.is_empty() {
+                    streamed
+                } else {
+                    if !streamed.is_empty() && !done.text.starts_with(streamed.as_str()) {
+                        bail!("Responses WebSocket text deltas disagree with the completed output");
+                    }
+                    done.text
+                };
+                (text, done.calls)
+            }
+        };
+        self.content = text;
+        self.calls = calls;
+        Ok(())
+    }
+}
+
+/// Consume an SSE response stream, accumulating content / reasoning / tool
+/// calls / usage into an assistant message. Returns the result plus whether a
+/// visible delta was emitted, so the caller can decide retryability
+/// (`is_retryable_stream_failure`) without replaying shown fragments.
+async fn consume_stream(
+    response: reqwest::Response,
+    on_delta: &mut DeltaSink<'_>,
+    wire: ResponsesWire,
+) -> (anyhow::Result<(AssistantMessage, Option<Usage>)>, bool) {
+    let mut accumulator = StreamAccumulator::default();
+    let mut events = response.bytes_stream().eventsource();
+    while let Some(event) = events.next().await {
+        let event = match event {
+            Ok(event) => event,
+            Err(error) => {
+                let error = anyhow::Error::new(error)
+                    .context(format!("cannot parse {} event", wire.label()));
+                return (Err(error), accumulator.emitted_delta);
+            }
+        };
+        if event.data == "[DONE]" {
+            break;
+        }
+        let value: Value = match serde_json::from_str(&event.data) {
+            Ok(value) => value,
+            Err(error) => {
+                let error = anyhow::Error::new(error)
+                    .context(format!("cannot decode {} event", wire.label()));
+                return (Err(error), accumulator.emitted_delta);
+            }
+        };
+        if let Err(error) = accumulator.handle_event(&value, event.event.as_str(), wire, on_delta) {
+            return (Err(error), accumulator.emitted_delta);
+        }
+    }
+    let emitted = accumulator.emitted_delta;
+    (accumulator.finish(wire), emitted)
 }
 
 /// Read the token usage of a `response.completed` payload into the
@@ -705,7 +1165,18 @@ fn provider_error(value: &Value) -> String {
     value
         .get("error")
         .and_then(|v| v.get("message"))
+        .or_else(|| {
+            value
+                .get("response")
+                .and_then(|response| response.get("error"))
+                .and_then(|error| error.get("message"))
+        })
         .or_else(|| value.get("message"))
+        .or_else(|| {
+            value
+                .get("response")
+                .and_then(|response| response.get("message"))
+        })
         .and_then(Value::as_str)
         .map(|v| preview(v, 500))
         .unwrap_or_else(|| preview(&value.to_string(), 500))
@@ -735,6 +1206,11 @@ struct ResponsesRequest<'a> {
     /// for [`Model::wire_request_images`], never wire data.
     #[serde(skip)]
     encoded_images: Vec<ImagePart>,
+    /// Whether messages carried image references (including store-missing
+    /// placeholders that HTTP image rejection also considers). Internal
+    /// bookkeeping for the WS image-recovery fallback; never wire data.
+    #[serde(skip)]
+    has_image_refs: bool,
 }
 
 impl<'a> ResponsesRequest<'a> {
@@ -772,6 +1248,10 @@ impl<'a> ResponsesRequest<'a> {
             (ResponsesWire::ChatGpt, true) => None,
             _ => Some(systems.join("\n\n")),
         };
+        let has_image_refs = messages.iter().any(|message| match message {
+            Message::User { images, .. } | Message::Tool { images, .. } => !images.is_empty(),
+            Message::System { .. } | Message::Assistant(_) => false,
+        });
         let mut encoded_images = Vec::new();
         let mut input = Vec::new();
         if let Some(prefix) = static_prefix {
@@ -865,6 +1345,7 @@ impl<'a> ResponsesRequest<'a> {
                 ResponsesWire::ApiKey => json!({"effort": effort}),
             }),
             encoded_images,
+            has_image_refs,
         }
     }
 }

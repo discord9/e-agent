@@ -37,12 +37,19 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-util", "time", "net", "sync", "signal"] }
+# Persistent Responses WebSocket transport for ChatGPT Codex sessions. Same
+# rustls/webpki trust roots as reqwest; HTTP SSE stays the fallback.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 toml = "0.9"
 unicode-width = "0.2.2"
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"], optional = true }
 turso = { version = "=0.7.2", optional = true }
 url = "2"
 webbrowser = "1"
+# zstd request-body compression for the official ChatGPT Codex `/responses`
+# POST (level 3, matching the official Codex CLI); the C library already
+# resolves through the lock file. No other wire is compressed.
+zstd = "0.13"
 
 [dev-dependencies]
 tempfile = "3"
