@@ -22,6 +22,12 @@ does not yet follow semantic versioning strictly.
   unchanged and still one rule — only a task owned by a session is watched, so
   a main-session task (`owner_session = None`) stays unmonitored on BOTH paths,
   and a detached task still has no completion channel and no monitor.
+- **A long foreground command adopted into the background now has a deadline** —
+  it obeys `[background].timeout_secs` (default 30 minutes; `0` disables) from
+  adoption instead of running forever. When it is killed, the report includes
+  the stdout/stderr captured so far under the same 64 KiB capture/truncation
+  and full-output-log rules as a normal result, plus a timeout marker.
+  `[bash].timeout_secs` remains only the residence threshold.
 
 ### Added
 
@@ -45,38 +51,21 @@ does not yet follow semantic versioning strictly.
   main-session only).
 - **GitHub stacked pull requests are linkable, with one chip per layer** —
 
-- **A delegated subagent that runs past 30 minutes reminds its parent once** —
-  until now a stuck child was silent: the 5-minute background-bash stall warning
-  only ever reaches the session that owns the bash task (the child itself), a
-  delegate task registers no monitored bash task, and the end-of-turn
-  background reminder is written into the same session. So a fixer that answered
-  at 08:53 and then stayed parked for three hours because an adopted background
-  `bash` never exits left its parent with nothing to look at. The delegate spawn
-  path now arms a one-shot timer at spawn time
-  (`DELEGATE_STALL_THRESHOLD` = 30 minutes: one full `cargo` build is a normal
-  first tool call, and past 30 minutes no role is doing routine work any more).
-  When it fires with the child still running it sends one
-  `AgentEvent::Notice` — `subagent <label> (session <sub-id>, role <role>) has
-  been running for 30 minutes without finishing; it may be stuck on a
-  background task of its own. Check its transcript or cancel it from the task
-  panel.` — on the same parent event channel `BackgroundCompleted` already
-  uses, so a busy parent sees it at its next model-call boundary and an idle
-  parent starts a turn from it. One notice only, never a cadence. Both spawn
-  paths arm it — a plain `delegate`/`resume` and `fork: true` (a fork is a
-  one-shot task too, and its notice says `role none` because it runs without a
-  role); `/btw` forks are interactive and get none, and production tokio keeps
-  its default features (paused-clock tests are the only user of the new
-  `test-util` dev-dependency). The disarm tracks the CHILD RUNNER, not the
-  wrapper's cleanup: it happens the moment `runner_result` returns, before the
-  wrapper joins the child's background tasks and writes the terminal task
-  projection. A cleanup that crosses the deadline therefore cannot report a
-  child that already answered as stuck — the old placement (guard held by the
-  whole wrapper future) could, and the cancel test could not see it because it
-  only advanced the clock after cleanup had finished. A `#[cfg(test)]` gate
-  parks exactly that cleanup so the negative test can advance past the
-  threshold while it runs; regression-proven (moving the disarm back after the
-  cleanup makes the test fail with "cleanup crossing the deadline must not
-  report a finished child as running").
+- **A delegated child parked on a silent background command gets one parent
+  notice** — the old 30-minute lifetime alarm is gone: 30 minutes of healthy
+  work is not evidence of a stall. The parent is told only after the child has
+  been continuously idle for 10 minutes while one of its own non-detached
+  `bash` tasks ran for 15 minutes and was silent for 10; one notice per silent
+  stretch (new output re-arms it). Busy children, other sessions' tasks,
+  detached tasks and `/btw` never trigger it. Advisory only: nothing is
+  declared stuck or cancelled.
+- **A long-waiting main session gets one re-evaluation reminder** — an interactive
+  main session continuously idle for 10 minutes with its own `delegate` children
+  still running (busy children included, `/btw` forks excluded) gets one
+  merged notice naming the children not named yet; it needs no `/goal continue`.
+  Each child is named once while it runs, so there is no cadence; the web
+  sidebar shows a waiting-on-subagent badge. Advisory only: no stuck verdict
+  or automatic cancel.
 - **GitHub stacked pull requests are linkable, with their layers on the chip** —
   a new link kind `stack`. `link_ref` takes `owner/repo/stack/N` (or a
   `/stack/N` URL) and stores `https://github.com/owner/repo/stack/N`; its number

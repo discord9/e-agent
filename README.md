@@ -98,7 +98,8 @@ reasoning_effort = "high"
 | `[sandbox].writable_paths` / `readable_paths` | extra mounts |
 | `[session].backend` | `sqlite` (default), `jsonl`, or `greptime` |
 | `[roles]` | role → model profile routing |
-| `[bash].timeout_secs`, `[background].timeout_secs` | command timeouts |
+| `[bash].timeout_secs` | foreground residence before background adoption (default 30s; `0` = never adopt; sandboxed Windows kills instead) |
+| `[background].timeout_secs` | background-task limit (default 30 minutes; `0` = no limit) |
 | `[github].notifications` | GitHub notifications switch: `POST`/`PUT /api/github/notifications` and the automatic linked-session notices (default true; global-only; server restart required) |
 | `[web].listen` | headless server listen IP literals (IPv4/IPv6; replaces the default `127.0.0.1`; global-only; server restart required; explicit `--host` overrides) |
 
@@ -200,7 +201,8 @@ resolved `[sandbox]` policy; a changed policy takes effect after restart.
 
 The `bash` tool accepts `background: true`. Bash tasks and subagents share one running-task registry with no built-in
 concurrency limit (callers own resource use). Background bash keeps workspace cwd, process-group
-handling and per-stream 64 KiB limit with a 30-minute timeout. F2 toggles the tasks panel. One-shot
+handling and per-stream 64 KiB limit with a `[background].timeout_secs` limit (default 30 minutes; `0`
+disables it). F2 toggles the tasks panel. One-shot
 mode reports a still-running task before exit, then best-effort kills its process group. Uninjected
 background results are not persisted.
 
@@ -221,10 +223,17 @@ the answer; the question is not ended early and the report is never lost.
 An adopted foreground command is monitored like an explicit background task: five minutes without
 output raises one stall notice (runtime, silence duration, full command, output tail) to its owning
 session; new output re-arms it. Only session-owned tasks (not main-session tasks) are monitored.
+Adoption also starts the background deadline: the command is stopped after `[background].timeout_secs`
+(default 30 minutes; `0` disables it) instead of running forever. The timeout report shows the
+stdout/stderr captured before the kill, with the same 64 KiB per-stream capture/truncation and
+full-output log rules as any result, plus a timed-out marker. The adoption result reports that the
+command exceeded the foreground threshold and continues in the background; `[bash].timeout_secs` is
+only the foreground residence threshold.
 
-A delegated subagent or one-shot CLI session waits indefinitely for its blocking background tasks
-before finalizing; each completion is injected and acknowledged for a follow-up turn. Detached tasks
-do not block finalization and may outlive the session.
+A delegated subagent or one-shot CLI session waits for its blocking background tasks without a separate
+wait deadline. `[background].timeout_secs` limits Bash commands, not a subagent's lifetime. Each
+completion is injected and acknowledged for a follow-up turn. Detached tasks do not block finalization
+and may outlive the session.
 
 The durable task table is a live view of this session's tasks, not history (detached excluded). On
 restart, leftover rows are reported killed with the process then cleared. Two processes on one
@@ -253,6 +262,12 @@ parent needs a completed turn (mid-turn compaction rejected). Only `fork: true` 
 Always background (no foreground mode; legacy `background` args rejected). The immediate result includes
 background task number and subagent session ID; the report arrives in the main session's batched
 completion notice.
+
+Long-wait reminder: an interactive main session continuously idle for 10 minutes while its own
+delegated children are still running gets one merged notice naming the children not named yet and
+asking the agent to re-evaluate. It fires even when a child is busy, excludes `/btw` forks, and
+needs no `/goal continue`. A child is named once while it runs, so this is not a periodic reminder;
+the web sidebar shows a waiting-on-subagent badge. It is advisory only.
 
 Wait warning: a delegated child continuously idle 10 minutes waiting for own background work, with
 one own non-detached `bash` task running 15 minutes and silent 10 minutes, puts one notice on the
@@ -779,7 +794,8 @@ Default features are `greptime` and `sqlite`; the `e-agent-import-jsonl` binary 
 - A delegate parked on a silent background command gets one parent notice per silent stretch and
   nothing more: no cancel/pause/restart/escalation, no per-role threshold or scheduler/config knob
   (thresholds are constants), never for a `/btw` fork; evidence is continuous waiting plus a silent own
-  task.
+  task. The main-session long-wait reminder is advisory in the same way: no stuck verdict and no
+  automatic cancel, message, or other action against a child.
 - Cancellation is a release, not a termination.
 - No idle-runner GC, shell-command classifier, or forced turn ending for background waits.
 - Goal editing is literal `progress` text only: no structured task tree/subtasks, no dedicated goal-editing

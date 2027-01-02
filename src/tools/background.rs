@@ -18,7 +18,9 @@ pub struct BackgroundTasks {
     /// every other clone (e.g. the LiveSession's), which share the registry.
     pub(crate) sender:
         Arc<std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<AgentEvent>>>>,
-    /// Background bash timeout; `None` = no timeout (run forever).
+    /// Background bash timeout; `None` = no timeout (run forever). Explicit
+    /// background/detached tasks count from spawn, a promoted foreground
+    /// command from its promotion.
     timeout: Option<Duration>,
     /// `[sandbox]` cell for registry-origin spawns ([`BackgroundTasks::start`]);
     /// bash facades pass their own per-dispatch snapshot.
@@ -503,9 +505,9 @@ struct RunningTask {
     /// then follows the same clock as `MonitoredTaskState::last_output`, and a
     /// paused test clock can advance both together.
     started_at: tokio::time::Instant,
-    /// The command timeout this task was started with (`None` = unlimited),
-    /// carried for the parent-side stall diagnostic. It does not change
-    /// execution: the timeout was applied when the command was spawned.
+    /// The command timeout this task runs under (`None` = unlimited), for
+    /// the parent-side stall diagnostic. A foreground task arms it only when
+    /// promoted; the command's own run applies the deadline.
     timeout: Option<Duration>,
     /// Exit metadata out-slot written by the work closure (bash:
     /// `run_bash`'s out-slot; delegate: the subagent result success flag).
@@ -1029,6 +1031,9 @@ impl BackgroundTasks {
         });
         let label = title.unwrap_or_else(|| preview(&command, 100));
         let (tx, mut rx) = tokio::sync::oneshot::channel();
+        // Fires with the promotion instant: that is when `[background]`'s
+        // timeout starts.
+        let (adopt_tx, adopt_rx) = tokio::sync::oneshot::channel();
         let route = Arc::new(std::sync::Mutex::new(ForegroundRoute::Open(tx)));
         let registered_id = Arc::new(AtomicU64::new(0));
         let registered_id_for_hook = registered_id.clone();
@@ -1051,6 +1056,7 @@ impl BackgroundTasks {
             owner_session,
             stall_sender,
             Some(result_slot),
+            Some(adopt_rx),
             move |id| registered_id_for_hook.store(id, Ordering::Release),
             move |id, output, trace| match std::mem::replace(
                 &mut *route_done.lock().unwrap(),
@@ -1099,6 +1105,10 @@ impl BackgroundTasks {
                         }
                     };
                     if adopted {
+                        // The exact promotion instant, so the deadline is
+                        // `promotion + timeout` rather than a timer that starts
+                        // whenever the signal is polled.
+                        let _ = adopt_tx.send(tokio::time::Instant::now());
                         let id = registered_id.load(Ordering::Acquire);
                         if let Some(task) = self
                             .registry
@@ -1109,6 +1119,8 @@ impl BackgroundTasks {
                             .find(|task| task.id == id)
                         {
                             task.visible = true;
+                            // The effective timeout is armed now, not at spawn.
+                            task.timeout = self.timeout;
                         }
                         Ok(ForegroundOutcome::Adopted(receipt))
                     } else {
@@ -1158,6 +1170,9 @@ impl BackgroundTasks {
             sandbox,
             owner_session.clone(),
             owner_session.as_ref().map(|_| sender.clone()),
+            None,
+            // Explicit background: no deferred deadline, the timeout applies
+            // from spawn.
             None,
             |_| {},
             move |id, output, trace| {
@@ -1209,6 +1224,9 @@ impl BackgroundTasks {
             owner_session,
             None,
             None,
+            // Detached tasks keep the explicit-spawn rule: the timeout is
+            // armed at spawn.
+            None,
             |_| {},
             // Detached: on_complete is a no-op, so no completion entry is
             // ever produced for this task.
@@ -1233,6 +1251,9 @@ impl BackgroundTasks {
         owner_session: Option<String>,
         stall_sender: Option<tokio::sync::mpsc::UnboundedSender<AgentEvent>>,
         foreground_result: Option<ForegroundResult>,
+        // `Some` for the foreground path: this resolves with the promotion
+        // instant, which is when `[background]`'s timeout starts counting.
+        adopt: Option<tokio::sync::oneshot::Receiver<tokio::time::Instant>>,
         on_id: impl FnOnce(u64) + Send + 'static,
         on_complete: impl FnOnce(u64, String, BackgroundTrace) + Send + 'static,
     ) -> Result<String, String> {
@@ -1255,11 +1276,13 @@ impl BackgroundTasks {
         let slot = output.clone();
         let full = spool.clone();
         let command_for_detail = command.clone();
-        // Adoption currently does not arm the background timeout retroactively.
-        let timeout = if foreground_result.is_some() {
+        let timeout = self.timeout;
+        // A foreground task has no armed deadline before promotion, so its
+        // diagnostic stays empty until adoption records the same value.
+        let registered_timeout = if foreground_result.is_some() {
             None
         } else {
-            self.timeout
+            timeout
         };
 
         let running = self.registry.clone();
@@ -1293,8 +1316,9 @@ impl BackgroundTasks {
                     task.full_command = Some(command_for_detail);
                     task.shell_name = Some(shell_name.clone());
                     task.monitored = output_state_for_id.clone();
-                    // Diagnostic only: the timeout was applied at spawn.
-                    task.timeout = timeout;
+                    // Diagnostic: an explicit background task was armed at
+                    // spawn; a foreground one arms at promotion.
+                    task.timeout = registered_timeout;
                 }
             },
             move || async move {
@@ -1310,6 +1334,7 @@ impl BackgroundTasks {
                     sandbox.as_ref(),
                     Some(exit_slot.clone()),
                     output_state.clone(),
+                    adopt,
                 );
                 let result = if let Some(sender) = stall_sender {
                     tokio::pin!(run);
@@ -1931,6 +1956,141 @@ mod tests {
         );
     }
 
+    /// The residence threshold is LONGER than the background timeout: a
+    /// spawn-based clock would kill the command before adoption, so reaching
+    /// `Adopted` proves it was not killed while still foreground. The
+    /// released command must then finish normally.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn foreground_promotion_defers_background_timeout_to_promotion() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = crate::workspace::Workspace::new(temp.path()).unwrap();
+        let gate = temp.path().join("gate");
+        let background =
+            BackgroundTasks::new(Some(Duration::from_millis(300)), SandboxPolicy::fixed(None));
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let command = format!(
+            "printf before; while [ ! -f '{}' ]; do sleep 0.01; done; printf after",
+            gate.display()
+        );
+        let outcome = background
+            .run_foreground_or_adopt(
+                workspace,
+                command,
+                false,
+                Some(sender),
+                None,
+                Some("sub-adopt-clock".into()),
+                None,
+                Some(Duration::from_millis(500)),
+                Shell::detect().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ForegroundOutcome::Adopted(_)));
+        // Promoted, not killed: the task is visible and carries the timeout
+        // that was just armed.
+        assert_eq!(background.running().len(), 1);
+        assert_eq!(
+            background.registry.running.lock().unwrap()[0].timeout,
+            Some(Duration::from_millis(300))
+        );
+        // Release the parked command well inside the post-promotion deadline:
+        // it must finish normally, with its output intact.
+        std::fs::write(&gate, "").unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("a promoted command must complete")
+            .expect("completion channel closed");
+        let AgentEvent::BackgroundCompleted {
+            output,
+            status,
+            exit_code,
+            ..
+        } = event
+        else {
+            panic!("expected a background completion");
+        };
+        assert_eq!(status.as_deref(), Some("completed"), "{output}");
+        assert_eq!(exit_code, Some(0));
+        assert!(output.contains("before"), "{output}");
+        assert!(output.contains("after"), "{output}");
+        assert!(background.running().is_empty());
+    }
+
+    /// Once promoted, `[background]`'s timeout kills the command, and the
+    /// completion still shows what each stream printed before the deadline —
+    /// including a stream that already hit EOF (fd 1 closed) while the other
+    /// was still open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn foreground_promotion_then_background_timeout_kills() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = crate::workspace::Workspace::new(temp.path()).unwrap();
+        let background =
+            BackgroundTasks::new(Some(Duration::from_millis(100)), SandboxPolicy::fixed(None));
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = background
+            .run_foreground_or_adopt(
+                workspace,
+                "printf before; exec 1>&-; printf err >&2; sleep 30".into(),
+                false,
+                Some(sender),
+                None,
+                Some("sub-adopt-timeout".into()),
+                None,
+                // Longer than the background timeout: a spawn-based clock
+                // would kill the command while still foreground.
+                Some(Duration::from_millis(300)),
+                Shell::detect().unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ForegroundOutcome::Adopted(_)));
+        let id = background.running()[0].id;
+        let spool = background.spool(id).expect("bash task has a full spool");
+        let promoted = std::time::Instant::now();
+        let event = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("the promoted command was never killed by the background timeout")
+            .expect("completion channel closed");
+        let AgentEvent::BackgroundCompleted {
+            output,
+            status,
+            signal,
+            cancellation_source,
+            ..
+        } = event
+        else {
+            panic!("expected a background completion");
+        };
+        assert!(
+            output.contains("stdout:\nbefore"),
+            "captured stdout missing: {output}"
+        );
+        assert!(
+            output.contains("stderr:\nerr"),
+            "captured stderr missing: {output}"
+        );
+        assert!(output.contains("command timed out"), "{output}");
+        assert_eq!(status.as_deref(), Some("killed"), "{output}");
+        assert_eq!(signal.as_deref(), Some("SIGKILL"));
+        assert_eq!(cancellation_source, Some(CancellationSource::System));
+        // The full spool keeps the pre-timeout output after the task is gone.
+        assert!(
+            String::from_utf8_lossy(&spool.bytes()).contains("before"),
+            "the full spool must keep the pre-timeout output"
+        );
+        // The deadline is `promotion + timeout`, not a timer started on signal
+        // receipt, so it cannot have expired at the promotion itself.
+        assert!(
+            promoted.elapsed() >= Duration::from_millis(50),
+            "the deadline must count from the promotion, elapsed {:?}",
+            promoted.elapsed()
+        );
+        assert!(background.running().is_empty());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn timeout_closes_stall_warning_gate() {
@@ -1967,6 +2127,8 @@ mod tests {
                     None,
                     None,
                     Some(state),
+                    // Not a foreground adoption: the timeout is armed at spawn.
+                    None,
                 )
                 .await
             });
@@ -2023,6 +2185,8 @@ mod tests {
             None,
             None,
             Some(state.clone()),
+            // Not a foreground adoption: no timeout is configured here.
+            None,
         );
         let monitor = monitor_stalls(
             Arc::new(std::sync::Mutex::new(Vec::new())),

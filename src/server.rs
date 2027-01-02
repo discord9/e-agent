@@ -965,6 +965,17 @@ pub struct SessionMeta {
     /// older server and the full list.
     #[serde(default)]
     pub pending_question: bool,
+    /// Live-only context: the main session has been waiting on its live
+    /// delegated children for at least ten minutes, read from the runner's
+    /// own latch (`SessionHandle::long_delegate_wait`). It becomes true after
+    /// that wait's re-evaluation is committed and stays true across the turn
+    /// it wakes, so a poll cannot miss it; it clears when the named children
+    /// end. The sidebar prints a separate "waiting on subagent" badge from
+    /// it. Display only: it never changes `busy`/`status`/`pending_question`
+    /// (a long wait is not a stall), and `false` on historical rows and for
+    /// older servers.
+    #[serde(default)]
+    pub long_delegate_wait: bool,
 }
 
 /// One stored PR/issue link as `GET /api/sessions` shows it: enough for the
@@ -1030,6 +1041,9 @@ async fn session_meta(id: &str, session: &LiveSession, root: &std::path::Path) -
         .map(|count| count.max(0) as usize)
         .unwrap_or(0);
     let (status, pending_question) = session.handle.status_with_pending_question();
+    // The wait latch belongs to the runner; never infer it from idle time or
+    // `busy` here. It is a display fact only, false when nothing is waiting.
+    let long_delegate_wait = session.handle.long_delegate_wait();
     SessionMeta {
         id: id.to_owned(),
         model: session.model_name(),
@@ -1060,6 +1074,7 @@ async fn session_meta(id: &str, session: &LiveSession, root: &std::path::Path) -
         // this from one batched read after the merge.
         refs: Vec::new(),
         pending_question,
+        long_delegate_wait,
     }
 }
 
@@ -1212,6 +1227,7 @@ fn merge_session_metas(
                     // Links are filled by `list_sessions` from the batched read.
                     refs: Vec::new(),
                     pending_question: false,
+                    long_delegate_wait: false,
                 });
             }
         }
@@ -1550,6 +1566,14 @@ struct SidebarSnapshot {
     /// row's own `pending_question`).
     #[serde(default)]
     pending_question_ids: Vec<String>,
+    /// Ids of every session in the merged list with `long_delegate_wait`,
+    /// complete for the workspace like `pending_question_ids`: the compact
+    /// window drops most rows, and those already-loaded rows must still clear
+    /// or show their long-wait badge from this snapshot. ALWAYS serialized:
+    /// an empty array is the authoritative clear; only an older server omits
+    /// the key (the frontend then falls back to the row's own bool).
+    #[serde(default)]
+    long_delegate_wait_ids: Vec<String>,
 }
 
 /// The summarizer's one cached reply, split for its two readers: `short`
@@ -1569,6 +1593,11 @@ fn compact_sidebar(merged: Vec<SessionMeta>) -> SidebarSnapshot {
     let pending_question_ids: Vec<String> = merged
         .iter()
         .filter(|meta| meta.pending_question)
+        .map(|meta| meta.id.clone())
+        .collect();
+    let long_delegate_wait_ids: Vec<String> = merged
+        .iter()
+        .filter(|meta| meta.long_delegate_wait)
         .map(|meta| meta.id.clone())
         .collect();
     let totals = SidebarTotals {
@@ -1648,6 +1677,7 @@ fn compact_sidebar(merged: Vec<SessionMeta>) -> SidebarSnapshot {
         child_counts,
         summaries: HashMap::new(),
         pending_question_ids,
+        long_delegate_wait_ids,
     }
 }
 
@@ -5773,6 +5803,7 @@ mod tests {
             label: None,
             refs: Vec::new(),
             pending_question: false,
+            long_delegate_wait: false,
         }
     }
 
@@ -5851,6 +5882,36 @@ mod tests {
         assert!(wire.get("blocked").is_none(), "{wire}");
         assert!(wire.get("blockers").is_none(), "{wire}");
         assert_eq!(wire["state"], OPEN, "{wire}");
+    }
+
+    #[test]
+    fn sidebar_snapshot_ships_long_delegate_wait_ids_outside_the_compact_window() {
+        let mut rows: Vec<SessionMeta> = (0..SIDEBAR_WINDOW_ROOTS)
+            .map(|i| sample_meta(&format!("root-{i}"), None, true, false, false))
+            .collect();
+        let mut waiting = sample_meta("long-wait", None, true, false, false);
+        waiting.long_delegate_wait = true;
+        rows.push(waiting);
+        let snapshot = compact_sidebar(rows);
+        assert!(
+            !snapshot.sessions.iter().any(|m| m.id == "long-wait"),
+            "the fixture must overflow the compact window"
+        );
+        assert_eq!(
+            snapshot.long_delegate_wait_ids,
+            vec!["long-wait".to_owned()]
+        );
+        let wire = serde_json::to_value(&snapshot).expect("snapshot serializes");
+        assert_eq!(
+            wire["long_delegate_wait_ids"],
+            serde_json::json!(["long-wait"])
+        );
+
+        // An empty complete set is the authoritative clear, always on the wire.
+        let snapshot = compact_sidebar(vec![sample_meta("plain", None, true, false, false)]);
+        assert!(snapshot.long_delegate_wait_ids.is_empty());
+        let wire = serde_json::to_value(&snapshot).expect("snapshot serializes");
+        assert_eq!(wire["long_delegate_wait_ids"], serde_json::json!([]));
     }
 
     #[test]
@@ -12390,10 +12451,10 @@ model = "deepseek-chat"
     }
 
     /// Frontend contract: `GET /api/sessions` items carry `status` as a
-    /// CamelCase string plus `entry_count`, `busy`, `active` and
-    /// `parent_session_id` (index.html reads `s.id`, `s.status`, `s.model`,
-    /// `s.created_at`, `s.entry_count`, `s.busy`, `s.active`,
-    /// `s.parent_session_id`).
+    /// CamelCase string plus `entry_count`, `busy`, `active`,
+    /// `parent_session_id`, `pending_question` and `long_delegate_wait`
+    /// (index.html reads `s.id`, `s.status`, `s.model`, `s.created_at`,
+    /// `s.entry_count`, `s.busy`, `s.active`, `s.parent_session_id`).
     #[tokio::test]
     async fn session_meta_has_frontend_fields() {
         let (id, session) = live_session("web-abc");
@@ -12414,6 +12475,8 @@ model = "deepseek-chat"
             "pinned",
             "archived",
             "label",
+            "pending_question",
+            "long_delegate_wait",
         ] {
             assert!(value.get(key).is_some(), "missing field {key}");
         }
@@ -12421,6 +12484,7 @@ model = "deepseek-chat"
         assert_eq!(value["busy"], false);
         assert_eq!(value["active"], true, "registry sessions are active");
         assert_eq!(value["entry_count"], 0);
+        assert_eq!(value["long_delegate_wait"], false);
     }
 
     /// The list merge: registry sessions stay active (and win over an
@@ -12452,6 +12516,7 @@ model = "deepseek-chat"
             label: None,
             refs: Vec::new(),
             pending_question: false,
+            long_delegate_wait: false,
         };
         let history = |id: &str, created: i64, count: i64, title: Option<&str>| HistoryMeta {
             session_id: id.to_owned(),
@@ -12579,6 +12644,7 @@ model = "deepseek-chat"
             archived: None,
             label: None,
             pending_question: false,
+            long_delegate_wait: false,
             refs: Vec::new(),
         };
         let history = |id: &str, created: i64, count: i64, archived: Option<bool>| HistoryMeta {
@@ -12669,6 +12735,7 @@ model = "deepseek-chat"
             pinned: None,
             archived: None,
             pending_question: false,
+            long_delegate_wait: false,
             label: None,
             refs: Vec::new(),
         };
@@ -12985,6 +13052,7 @@ model = "deepseek-chat"
             title: None,
             pinned,
             pending_question: false,
+            long_delegate_wait: false,
             archived,
             label: None,
             refs: Vec::new(),

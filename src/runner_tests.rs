@@ -23241,7 +23241,7 @@ async fn goal_notice_append_race_child_registration_reuses_the_unseen_notice() {
     runner.before_goal_notice_drain = Some(Box::new(move || {
         // Stands in for a `delegate`/btw spawn's `on_id` registration: the
         // child is live from here on.
-        assert!(child_endpoint.register_goal_child(999));
+        assert!(child_endpoint.register_goal_child(999, true));
         registered_hook.notify_one();
     }));
     let task = runner.start(None);
@@ -26602,4 +26602,528 @@ async fn queued_rejected_image_after_cancel_keeps_goal_armed_and_runs_next_turn(
     assert!(loaded.entries.iter().any(|e| matches!(e, SessionEntry::GoalContinuation { continuation } if continuation.reason.as_deref() == Some("turn limit reached") && continuation.remaining == Some(0))));
     drop(handle);
     task.join().await.unwrap();
+}
+
+// ----------------------------------------------------------------------
+// Main-session long wait on delegated children
+// ----------------------------------------------------------------------
+
+/// Let every woken task run before the test continues (paused clock only).
+async fn settle_paused() {
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+}
+
+/// Drive the paused clock until the session is Idle again after `expected`
+/// provider calls.
+async fn await_idle_after_calls(
+    calls: &Arc<Mutex<Vec<String>>>,
+    expected: usize,
+    status: &mut watch::Receiver<SessionStatus>,
+) {
+    for _ in 0..2000 {
+        if calls.lock().unwrap().len() >= expected
+            && matches!(&*status.borrow(), SessionStatus::Idle)
+        {
+            return;
+        }
+        settle_paused().await;
+    }
+    panic!(
+        "no Idle after {expected} model call(s): calls={} status={:?}",
+        calls.lock().unwrap().len(),
+        *status.borrow()
+    );
+}
+
+/// Drain the live stream for `step` of the paused clock; return its Notices.
+async fn notices_during(
+    events: &mut tokio::sync::broadcast::Receiver<AgentEvent>,
+    step: std::time::Duration,
+) -> Vec<String> {
+    tokio::time::advance(step).await;
+    let mut notices = Vec::new();
+    while let Ok(Ok(event)) =
+        tokio::time::timeout(std::time::Duration::from_millis(50), events.recv()).await
+    {
+        if let AgentEvent::Notice(text) = event {
+            notices.push(text);
+        }
+    }
+    notices
+}
+
+/// The long-wait reminder is the only automatic Notice this feature emits;
+/// matching it by its opening phrase lets a test assert its ABSENCE while an
+/// unrelated (legitimate) completion report is in flight.
+fn is_long_wait_reminder(text: &str) -> bool {
+    text.starts_with(crate::ref_watch::HEADER) && text.contains("连续空闲等待")
+}
+
+/// One delegate-shaped registry task, running until the returned notify fires;
+/// its completion then arrives on the parent's own ingress.
+fn spawn_child(
+    background: &crate::tools::BackgroundTasks,
+    handle: &SessionHandle,
+    label: &str,
+    child_session: &str,
+) -> (u64, Arc<Notify>) {
+    let release = Arc::new(Notify::new());
+    let work_release = release.clone();
+    let id_slot = Arc::new(Mutex::new(None));
+    let slot = id_slot.clone();
+    background
+        .spawn_with_id_target(
+            Some(handle.background.clone()),
+            label.to_owned(),
+            None,
+            None,
+            Some(crate::tools::TaskDisplayMeta {
+                background: true,
+                workspace: None,
+                subagent_session_id: Some(child_session.to_owned()),
+                resume: None,
+            }),
+            crate::tools::new_exit_slot(),
+            None,
+            move |id| *slot.lock().unwrap() = Some(id),
+            move || async move {
+                work_release.notified().await;
+                "child answer".to_owned()
+            },
+        )
+        .expect("the delegate-shaped task starts");
+    let id = id_slot.lock().unwrap().expect("spawn allocates an id");
+    (id, release)
+}
+
+/// [`spawn_child`] whose completion lands in the returned channel instead of the
+/// session: the registry has already dropped the task, but the parent has not
+/// seen the completion yet — the real ordering, pinned deterministically.
+fn hold_child_completion(
+    background: &crate::tools::BackgroundTasks,
+    label: &str,
+    child_session: &str,
+) -> (
+    u64,
+    Arc<Notify>,
+    tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+) {
+    let release = Arc::new(Notify::new());
+    let work_release = release.clone();
+    let id_slot = Arc::new(Mutex::new(None));
+    let slot = id_slot.clone();
+    let (sender, held) = tokio::sync::mpsc::unbounded_channel();
+    background
+        .spawn_with_id_target(
+            Some(sender),
+            label.to_owned(),
+            None,
+            None,
+            Some(crate::tools::TaskDisplayMeta {
+                background: true,
+                workspace: None,
+                subagent_session_id: Some(child_session.to_owned()),
+                resume: None,
+            }),
+            crate::tools::new_exit_slot(),
+            None,
+            move |id| *slot.lock().unwrap() = Some(id),
+            move || async move {
+                work_release.notified().await;
+                "child answer".to_owned()
+            },
+        )
+        .expect("the delegate-shaped task starts");
+    let id = id_slot.lock().unwrap().expect("spawn allocates an id");
+    (id, release, held)
+}
+
+/// A main-shaped session (`WaitForInput`) with its own background registry.
+fn long_wait_session(
+    temp: &tempfile::TempDir,
+    session: &str,
+) -> (
+    SessionRunner,
+    SessionHandle,
+    crate::tools::BackgroundTasks,
+    Arc<Mutex<Vec<String>>>,
+) {
+    long_wait_session_with(temp, session, false)
+}
+
+/// [`long_wait_session`] with the real main-session completion policy (one
+/// batched delivery Notice instead of a per-completion reaction).
+fn long_wait_session_with(
+    temp: &tempfile::TempDir,
+    session: &str,
+    deferred: bool,
+) -> (
+    SessionRunner,
+    SessionHandle,
+    crate::tools::BackgroundTasks,
+    Arc<Mutex<Vec<String>>>,
+) {
+    let (_, background) = crate::tools::builtins(
+        crate::workspace::Workspace::new(temp.path()).unwrap(),
+        SandboxPolicy::fixed(None),
+        false,
+        None,
+    );
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = Agent::new(
+        Box::new(NamedRecordingModel {
+            name: "main".into(),
+            calls: calls.clone(),
+        }),
+        vec![],
+    );
+    let agent = match deferred {
+        true => agent.with_deferred_background_delivery(),
+        false => agent,
+    };
+    let (runner, handle) = SessionRunner::new(
+        agent,
+        SessionStore::Jsonl,
+        temp.path().into(),
+        session.into(),
+        IdlePolicy::WaitForInput,
+    );
+    let runner = runner.with_background_tasks(background.clone());
+    (runner, handle, background, calls)
+}
+
+/// One reminder per child: the first names the child, a later one names only the
+/// child added since, and the flag survives the turns they wake.
+#[tokio::test(start_paused = true)]
+async fn main_long_delegate_wait_reminds_once_and_lists_only_new_children() {
+    let temp = tempfile::tempdir().unwrap();
+    let (runner, handle, background, calls) = long_wait_session(&temp, "long-wait-main");
+    let (_, mut events, mut status) = handle.attach();
+    let mut task = runner.start(Some("start".into()));
+    await_idle_after_calls(&calls, 1, &mut status).await;
+
+    let (first, first_release) = spawn_child(&background, &handle, "fixer: long job", "sub-first");
+    assert!(handle.downgrade().register_goal_child(first, true));
+
+    assert!(
+        notices_during(
+            &mut events,
+            LONG_DELEGATE_WAIT - std::time::Duration::from_secs(120)
+        )
+        .await
+        .is_empty(),
+        "nothing is due before the full wait"
+    );
+    assert!(!handle.long_delegate_wait());
+
+    let texts = notices_during(&mut events, std::time::Duration::from_secs(180)).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    let text = &texts[0];
+    assert!(text.starts_with(crate::ref_watch::HEADER), "{text}");
+    assert!(text.contains("连续空闲等待"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "- task {first} · fixer: long job · session sub-first"
+        )),
+        "{text}"
+    );
+    assert!(text.contains("请评估是否继续等待"), "{text}");
+    await_idle_after_calls(&calls, 2, &mut status).await;
+    assert_eq!(calls.lock().unwrap().len(), 2, "one wake-up, not a cadence");
+    assert!(
+        handle.long_delegate_wait(),
+        "the flag must survive the turn the reminder woke"
+    );
+
+    // A second child registered while the first still runs: the later reminder
+    // names ONLY the new one, so the named child never resurfaces.
+    let (second, second_release) =
+        spawn_child(&background, &handle, "fixer: next job", "sub-second");
+    assert!(handle.downgrade().register_goal_child(second, true));
+    assert!(
+        notices_during(&mut events, std::time::Duration::from_secs(9 * 60))
+            .await
+            .is_empty(),
+        "the new child restarts the wait"
+    );
+    let texts = notices_during(&mut events, std::time::Duration::from_secs(180)).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("sub-second"), "{}", texts[0]);
+    assert!(
+        !texts[0].contains("sub-first"),
+        "an already-named child is not listed again: {}",
+        texts[0]
+    );
+    await_idle_after_calls(&calls, 3, &mut status).await;
+
+    // The first child ends: the flag stays while the second (named, running) is
+    // still the wait; the last one ending clears it.
+    first_release.notify_one();
+    await_idle_after_calls(&calls, 4, &mut status).await;
+    assert!(handle.long_delegate_wait());
+    second_release.notify_one();
+    await_idle_after_calls(&calls, 5, &mut status).await;
+    assert!(!handle.long_delegate_wait());
+    assert!(
+        notices_during(&mut events, std::time::Duration::from_secs(60 * 30))
+            .await
+            .is_empty(),
+        "nothing is being waited on any more"
+    );
+    task.abort();
+}
+
+/// Only Main's own delegations count: an interactive `/btw` fork is excluded
+/// (without touching its goal semantics), and so is a delegate-shaped task this
+/// session never registered.
+#[tokio::test(start_paused = true)]
+async fn main_long_delegate_wait_ignores_btw_and_unowned_tasks() {
+    let temp = tempfile::tempdir().unwrap();
+    let (runner, handle, background, calls) = long_wait_session(&temp, "long-wait-excluded");
+    let (_, mut events, mut status) = handle.attach();
+    let mut task = runner.start(Some("start".into()));
+    await_idle_after_calls(&calls, 1, &mut status).await;
+
+    let (btw, btw_release) = spawn_child(&background, &handle, "btw: side chat", "btw-side");
+    assert!(
+        handle.downgrade().register_goal_child(btw, false),
+        "a btw fork still gates Goal admission exactly as before"
+    );
+    let (foreign, foreign_release) =
+        spawn_child(&background, &handle, "foreign job", "sub-foreign");
+    assert!(
+        background.running().iter().any(|info| info.id == foreign),
+        "the unowned task really is running"
+    );
+
+    assert!(
+        notices_during(&mut events, std::time::Duration::from_secs(60 * 60))
+            .await
+            .is_empty(),
+        "neither a btw conversation nor a task this session does not own is its wait"
+    );
+    assert!(!handle.long_delegate_wait());
+    assert_eq!(calls.lock().unwrap().len(), 1, "nothing was woken");
+    btw_release.notify_one();
+    foreign_release.notify_one();
+    task.abort();
+}
+
+/// A Cancel pauses the reminder instead of being revoked by it; the next user
+/// turn restarts the wait from the new continuous-Idle start.
+#[tokio::test(start_paused = true)]
+async fn main_long_delegate_wait_waits_out_a_cancel_and_restarts_after_a_user_turn() {
+    let temp = tempfile::tempdir().unwrap();
+    let (runner, handle, background, calls) = long_wait_session(&temp, "long-wait-cancel");
+    let (_, mut events, mut status) = handle.attach();
+    let mut task = runner.start(Some("start".into()));
+    await_idle_after_calls(&calls, 1, &mut status).await;
+    let (child, release) = spawn_child(&background, &handle, "fixer: cancelled soon", "sub-cancel");
+    assert!(handle.downgrade().register_goal_child(child, true));
+
+    handle.cancel();
+    // Take the command at the idle safe point before the clock can move.
+    for _ in 0..10 {
+        settle_paused().await;
+    }
+    assert!(
+        notices_during(&mut events, std::time::Duration::from_secs(60 * 40))
+            .await
+            .is_empty(),
+        "a cancel pauses the reminder instead of being undone by it"
+    );
+    assert!(!handle.long_delegate_wait());
+
+    handle.submit_prompt("still there?".into());
+    await_idle_after_calls(&calls, 2, &mut status).await;
+    assert!(
+        notices_during(
+            &mut events,
+            LONG_DELEGATE_WAIT - std::time::Duration::from_secs(120)
+        )
+        .await
+        .is_empty(),
+        "the user turn restarted the continuous wait"
+    );
+    let texts = notices_during(&mut events, std::time::Duration::from_secs(180)).await;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("sub-cancel"), "{}", texts[0]);
+    assert!(handle.long_delegate_wait());
+    release.notify_one();
+    task.abort();
+}
+
+/// Delegation is decided where the child is registered, so a `/btw` fork never
+/// becomes a candidate and the deadline itself needs no registry read (the
+/// reminder intersects this list with one active snapshot).
+#[tokio::test(start_paused = true)]
+async fn long_delegate_wait_candidates_come_from_the_registration_kind() {
+    let temp = tempfile::tempdir().unwrap();
+    let (runner, handle, background, _calls) = long_wait_session(&temp, "long-wait-candidates");
+    let (delegate, delegate_release) = spawn_child(&background, &handle, "fixer: job", "sub-live");
+    let (btw, btw_release) = spawn_child(&background, &handle, "btw: chat", "btw-live");
+    let weak = handle.downgrade();
+    assert!(weak.register_goal_child(delegate, true));
+    assert!(weak.register_goal_child(btw, false));
+    assert!(
+        weak.register_goal_child(4242, true),
+        "no registry row at all"
+    );
+    {
+        let mut shared = handle.shared.lock().unwrap();
+        shared.idle_since = Some(tokio::time::Instant::now());
+    }
+    // Both delegations, row or no row; the interactive fork and nothing else is
+    // excluded, and all three still gate Goal admission.
+    assert_eq!(runner.unnamed_delegate_children(), vec![delegate, 4242]);
+    assert_eq!(
+        handle.downgrade().goal_children(),
+        vec![delegate, btw, 4242],
+        "registration kind never changes goal admission"
+    );
+    assert!(runner.long_delegate_wait_deadline().is_some());
+
+    // Naming them empties the list: no reminder, no deadline.
+    handle
+        .shared
+        .lock()
+        .unwrap()
+        .long_wait_ids
+        .extend([delegate, 4242]);
+    assert!(runner.unnamed_delegate_children().is_empty());
+    assert!(runner.long_delegate_wait_deadline().is_none());
+    delegate_release.notify_one();
+    btw_release.notify_one();
+}
+
+/// The registry drops a task BEFORE its completion is delivered, so the parent's
+/// delegated set can still hold it at expiry: the reminder intersects that set
+/// with one active snapshot, so a vanished task is neither listed nor counted,
+/// its id stops arming the timer, and the buffered completion stays the only
+/// request.
+#[tokio::test(start_paused = true)]
+async fn main_long_delegate_wait_skips_a_task_the_registry_already_dropped() {
+    let temp = tempfile::tempdir().unwrap();
+    let (runner, handle, background, calls) = long_wait_session_with(&temp, "long-wait-race", true);
+    let (_, mut events, mut status) = handle.attach();
+    let mut task = runner.start(Some("start".into()));
+    await_idle_after_calls(&calls, 1, &mut status).await;
+
+    let (child, release, mut held) = hold_child_completion(&background, "fixer: gone", "sub-gone");
+    assert!(handle.downgrade().register_goal_child(child, true));
+    release.notify_one();
+    for _ in 0..500 {
+        if !background.running().iter().any(|info| info.id == child) {
+            break;
+        }
+        settle_paused().await;
+    }
+    assert!(
+        !background.running().iter().any(|info| info.id == child),
+        "the registry already dropped the task"
+    );
+    assert!(
+        handle.shared.lock().unwrap().goal_children.contains(&child),
+        "its completion has not been committed yet"
+    );
+
+    let texts = notices_during(
+        &mut events,
+        LONG_DELEGATE_WAIT + std::time::Duration::from_secs(180),
+    )
+    .await;
+    assert!(
+        texts.is_empty(),
+        "a task the registry dropped is no candidate: {texts:?}"
+    );
+    assert!(!handle.long_delegate_wait());
+    assert_eq!(calls.lock().unwrap().len(), 1, "no reminder request");
+    assert!(
+        !handle
+            .shared
+            .lock()
+            .unwrap()
+            .delegated_children
+            .contains(&child),
+        "the vanished id must stop arming the reminder timer"
+    );
+
+    // The held completion is the ONLY thing that wakes this session, and the
+    // main-session batching policy still spends exactly one request on it.
+    handle
+        .background
+        .send(held.recv().await.expect("the held completion"))
+        .unwrap();
+    await_idle_after_calls(&calls, 2, &mut status).await;
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        2,
+        "only the completion's batched request"
+    );
+    assert!(!handle.long_delegate_wait());
+    // The batch policy reports the completion as ONE Notice. That report is the
+    // only Notice allowed here: no long-wait reminder may follow it, and no
+    // unknown Notice is accepted.
+    let after = notices_during(&mut events, std::time::Duration::from_secs(60 * 30)).await;
+    assert_eq!(
+        after.len(),
+        1,
+        "exactly the batched completion report: {after:?}"
+    );
+    assert!(
+        after[0].starts_with("[background completions delivered as a batch]"),
+        "{after:?}"
+    );
+    assert!(
+        after[0].contains(&format!(" #{child} fixer: gone")),
+        "{after:?}"
+    );
+    assert!(!is_long_wait_reminder(&after[0]), "{after:?}");
+    assert_eq!(calls.lock().unwrap().len(), 2, "no extra provider call");
+    task.abort();
+}
+
+/// The flag is the named-and-still-running set: it survives Busy/Idle and clears
+/// when the named children end (the id is removed where its completion commits).
+#[test]
+fn long_delegate_wait_flag_tracks_live_named_children() {
+    let (handle, emitter, _commands) = session_test_channel();
+    let shared = emitter.shared.clone();
+    assert!(!handle.long_delegate_wait(), "no reminder, no flag");
+    {
+        let mut shared = shared.lock().unwrap();
+        shared.goal_children.extend([7u64, 9]);
+        shared.long_wait_ids.extend([7u64, 9]);
+    }
+    assert!(handle.long_delegate_wait());
+    emitter.set_status(SessionStatus::Busy);
+    assert!(
+        handle.long_delegate_wait(),
+        "the reminder's own turn keeps it"
+    );
+    emitter.set_status(SessionStatus::Idle);
+    {
+        let mut shared = shared.lock().unwrap();
+        shared.goal_children.remove(&7);
+        shared.long_wait_ids.remove(&7);
+    }
+    assert!(handle.long_delegate_wait(), "9 is still a live wait");
+    {
+        let mut shared = shared.lock().unwrap();
+        shared.goal_children.remove(&9);
+        shared.long_wait_ids.remove(&9);
+    }
+    assert!(!handle.long_delegate_wait());
+    {
+        let mut shared = shared.lock().unwrap();
+        shared.goal_children.insert(11);
+        shared.long_wait_ids.insert(11);
+    }
+    emitter.set_status(SessionStatus::Finished(SessionResult::Completed(None)));
+    assert!(
+        !handle.long_delegate_wait(),
+        "a finished session waits for nothing"
+    );
 }

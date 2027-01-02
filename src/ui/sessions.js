@@ -20,6 +20,7 @@ function validateSession(s) {
   if (typeof s.status !== "string") problems.push("status 缺失或非字符串");
   if (s.entry_count !== undefined && typeof s.entry_count !== "number") problems.push("entry_count 非数字");
   if (s.busy !== undefined && typeof s.busy !== "boolean") problems.push("busy 非布尔");
+  if (s.long_delegate_wait !== undefined && typeof s.long_delegate_wait !== "boolean") problems.push("long_delegate_wait 非布尔");
   if (s.active !== undefined && typeof s.active !== "boolean") problems.push("active 非布尔");
   if (s.parent_session_id !== undefined && s.parent_session_id !== null && typeof s.parent_session_id !== "string") problems.push("parent_session_id 非字符串");
   if (s.model !== undefined && s.model !== null && typeof s.model !== "string") problems.push("model 非字符串");
@@ -445,6 +446,29 @@ function sidebarPending(snapshot, s) {
     && snapshot.pending_question_ids.includes(s.id);
 }
 
+/* 长等待 ID 的完整集合：紧凑响应自带数组（含空数组）是权威；全量行只在
+   每行都给布尔时重算；缺字段保留上一份。窗口外行也按它覆盖。 */
+function longWaitIdsForSnapshot(data, rows, previous) {
+  if (!Array.isArray(data) && Array.isArray(data.long_delegate_wait_ids)) {
+    return data.long_delegate_wait_ids.filter((id) => typeof id === "string");
+  }
+  if (Array.isArray(data) && Array.isArray(rows)
+      && rows.every((row) => row && typeof row.long_delegate_wait === "boolean")) {
+    return rows.filter((row) => row.long_delegate_wait)
+      .map((row) => row.id).filter((id) => typeof id === "string");
+  }
+  return previous;
+}
+
+/* 长等待徽章只认快照的完整 ID 集合；旧 server 没有该数组时回退行布尔。 */
+function sidebarLongDelegateWait(snapshot, s) {
+  if (!s) return false;
+  if (snapshot && Array.isArray(snapshot.long_delegate_wait_ids)) {
+    return snapshot.long_delegate_wait_ids.includes(s.id);
+  }
+  return s.long_delegate_wait === true;
+}
+
 /* Full detail rows are durable cache entries; window rows are a replaceable
    snapshot. Fresh window data wins, while absence from the window never deletes
    a detail row. 待答布尔不在这里特判：快照的 pending_question_ids 在渲染与
@@ -500,6 +524,7 @@ async function pollWorkspaceSessionsNow(ws, identity) {
     } else {
       const data = response.json;
       const previousPending = (workspaceSidebarSnapshots.get(fullKey) || {}).pending_question_ids;
+      const previousLongWait = (workspaceSidebarSnapshots.get(fullKey) || {}).long_delegate_wait_ids;
       const responseRows = Array.isArray(data) ? data : data.sessions;
       lastObservedRows = responseRows;
       // 刷新覆盖先落到响应行上，再参与观测时刻/合并/缓存写入。
@@ -508,14 +533,17 @@ async function pollWorkspaceSessionsNow(ws, identity) {
       // 缺失字段保留上一份快照值（缺字段不是清空）；本请求在途期间确认的
       // 结论再叠加一次；完整结论才作废更早请求。两个列表入口共用同一处。
       const pendingIds = resolveListPending(request, data, responseRows, previousPending);
+      const longWaitIds = longWaitIdsForSnapshot(data, responseRows, previousLongWait);
       const snapshot = Array.isArray(data) ? {
         partial: false, sessions: responseRows, totals: null, child_counts: null,
         summaries: {}, pending_question_ids: pendingIds,
+        long_delegate_wait_ids: longWaitIds,
       } : {
         partial: true, sessions: responseRows,
         totals: data.totals || null, child_counts: data.child_counts || {},
         summaries: data.summaries || {},
         pending_question_ids: pendingIds,
+        long_delegate_wait_ids: longWaitIds,
       };
       // 观测时刻只按**响应真正返回的行**记录：紧凑轮询没带回来的行继续从
       // 上一次观测算年龄（不重置、不变年轻）——这份快照之后会被合并进更大
@@ -716,15 +744,19 @@ async function fetchAllSessionsNow(ws, identity) {
     // 全量；显式布尔/明确 Finished 给出逐行结论）；字段缺失时保留上一份
     // 快照值（缺字段不是清空），在途 SSE 结论只在成功应用时叠加一次。
     const previousPending = (workspaceSidebarSnapshots.get(key) || {}).pending_question_ids;
+    const previousLongWait = (workspaceSidebarSnapshots.get(key) || {}).long_delegate_wait_ids;
     const pendingIds = resolveListPending(request, full, full, previousPending);
+    const longWaitIds = longWaitIdsForSnapshot(full, full, previousLongWait);
     let snapshot = workspaceSidebarSnapshots.get(key);
     if (!stale) {
       if (!snapshot) {
         snapshot = {partial:false, sessions:full, totals:null, child_counts:null,
-          summaries:{}, pending_question_ids:pendingIds};
+          summaries:{}, pending_question_ids:pendingIds,
+          long_delegate_wait_ids:longWaitIds};
         workspaceSidebarSnapshots.set(key, snapshot);
       } else {
         snapshot.pending_question_ids = pendingIds;
+        snapshot.long_delegate_wait_ids = longWaitIds;
       }
     }
     renderSidebarTree(true);
@@ -5561,6 +5593,7 @@ function sidebarTreeSig() {
       + JSON.stringify([...(state.sidebar.filterRefs.get(ws.id) || [])].sort()) + ":"
       + JSON.stringify(list.map((s) => [
         s.id, s.title || "", s.label || "", s.status, s.busy ? 1 : 0, s.active === false ? 0 : 1,
+        sidebarLongDelegateWait(snapshot, s) ? 1 : 0,
         sidebarPending(snapshot, s) ? 1 : 0, s.entry_count ?? null, s.parent_session_id || "", s.pinned === true ? 1 : 0,
         s.archived === true ? 1 : 0, s.model || "",
         // PR/issue 行：url 是链接的身份（仓库 A 的 #47 换成仓库 B 的 #47 必须
@@ -5743,6 +5776,14 @@ function renderSidebarTree(force) {
 function isMainSession(s) {
   return !s.parent_session_id && !/^(sub|btw)-/i.test(String(s.id || ""));
 }
+
+/* 主会话等待 delegate 子任务 ≥10 分钟的侧栏徽章。数据源是紧凑快照的完整
+   long_delegate_wait_ids（服务端读 SessionHandle::long_delegate_wait() 的
+   进程内 latch；窗口外已加载行也按这份集合覆盖）；旧 server 没有该数组时
+   sidebarLongDelegateWait 回退行布尔。它只是「已等 ≥10 分钟」的上下文，
+   不是状态：busy 点、pending「等待回答」徽章和 status 语义全部保持原样，
+   文案不得说成卡死/无响应/失败。 */
+const LONG_DELEGATE_WAIT_TEXT = "等待子任务 ≥10 分钟";
 
 /* subagent 是否正在运行（环绕红点 / 子行 busy 点）：busy===true 权威；
    旧 server 无 busy 字段时由 status 回退（Busy/Compacting）。busy:false
@@ -6322,6 +6363,10 @@ function buildTreeRoot(s, kids, wsId) {
   const statusBadge = s.status === "WaitingInput" || waitingForAsync
     ? el("span", "tree-status waiting", "等待回答") : null;
   if (statusBadge) statusBadge.setAttribute("aria-label", "会话状态：等待回答");
+  // 长等待是「主会话已等待子任务 ≥10 分钟」的上下文，不是卡死：保留上方的
+  // 等待回答徽章和行首 busy/idle 点。徽章放进标题列（不占行级 flex），
+  // 窄侧栏里双徽章也不会挤掉标题和 pin/archive。
+  const longWait = isMainSession(s) && sidebarLongDelegateWait(snapshot, s);
   // 📌 置顶按钮（仅主会话根节点）：放行尾。subagent 子节点不加——
   // pin 是会话级操作，subagent 的置顶语义后续需要时再单独支持。
   const pin = el("button", "pin-btn" + (s.pinned === true ? " on" : ""));
@@ -6358,6 +6403,12 @@ function buildTreeRoot(s, kids, wsId) {
     ? String(summary.short || "").trim() : "";
   const main = el("div", "tree-main");
   main.append(titleEl);
+  if (longWait) {
+    const badge = el("span", "tree-status delegate-wait", LONG_DELEGATE_WAIT_TEXT);
+    badge.title = "主会话已等待子任务 ≥10 分钟；子任务可能仍在工作";
+    badge.setAttribute("aria-label", "会话已等待子任务 ≥10 分钟，子任务可能仍在工作");
+    main.append(badge);
+  }
   if (activityShort) {
     const activity = el("div", "tree-activity", activityShort);
     activity.title = String(summary.full || activityShort);   // 完整 30 字摘要留给 hover
@@ -6374,6 +6425,7 @@ function buildTreeRoot(s, kids, wsId) {
   row.append(pin, archive);
   row.title = (s.title || s.id) + " · " + countHint + (s.model ? " · " + s.model : "")
     + (s.status === "WaitingInput" ? "（等待回答）" : s.busy ? "（处理中）" : "")
+    + (longWait ? "（已等待子任务 ≥10 分钟）" : "")
     + (hasRunningKids ? "（任务处理中）" : "");
   row.addEventListener("click", (ev) => {
     if (row.classList.contains("pin-drag-click-block")) {
